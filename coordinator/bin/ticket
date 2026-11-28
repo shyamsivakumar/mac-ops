@@ -1342,15 +1342,17 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     if own_hot:
         if not isinstance(prs, list) or len(prs) >= 100:
             raise Refuse("open PR list was unreadable or truncated at 100 PRs")
-        for pull in sorted(prs, key=lambda p: p.get("number", 0) if isinstance(p, dict) else 0):
-            if not isinstance(pull, dict) or not isinstance(pull.get("number"), int) or not isinstance(pull.get("files"), list):
+        for pull in sorted(prs, key=lambda p: p.get("number", 0) if isinstance(p, dict) and type(p.get("number")) is int else 0):
+            if not isinstance(pull, dict) or type(pull.get("number")) is not int or not isinstance(pull.get("files"), list):
                 raise Refuse("open PR list was unreadable (malformed PR entry)")
             if references_issue(pull.get("body"), issue["number"], repo):
                 continue
+            paths = []
             for entry in pull["files"]:
                 if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
                     raise Refuse("open PR list was unreadable (malformed file entry)")
-                path = entry["path"].removeprefix("./")
+                paths.append(entry["path"].removeprefix("./"))
+            for path in sorted(paths):
                 if path in own_hot:
                     raise Refuse(f"hot file {path} is changed by open PR #{pull['number']}")
     started = gh_json(["issue", "list", "-R", repo, "--label", STARTED_LABEL, "--state", "open",
