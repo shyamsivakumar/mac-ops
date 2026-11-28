@@ -6946,7 +6946,6 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
-    ticket_preflight()
 
 
 def close_check_card():
