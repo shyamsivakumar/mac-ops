@@ -6946,6 +6946,7 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
+    hot_file_guard()
 
 
 def close_check_card():
@@ -7033,6 +7034,53 @@ def gatekeep_parallel_reads():
     exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
 
 
+def hot_file_guard():
+    ticket = load_ticket()
+    cfg = ticket.load_config()
+    repo = "shyamsivakumar/mac-ops"
+    hot = cfg["repos"][repo].get("hotFiles", [])
+    exact(("coordinator/bin/coordq" in hot, "coordinator/overnight/selftest.py" in hot), (True, True))
+    body = "\n".join([
+        "## Goal and why\nFix queue.", "## Context\nQueue.",
+        "## Scope and non-goals\nIn:\n- `coordinator/bin/coordq`: edit.\nOut: none.\nSize: about 10 code lines, 1 code files.",
+        "## Design fit\nRequires: origin/main. Provides: fix.", "## Blocked by\nNone.",
+        "## Acceptance and proof\nProof command: true", "## CI\nLocal.", "## Must not cause\nNothing.",
+        "## Data/secrets and stop conditions\nNone.", "## Rollback\nRevert.", "## Gate\nAstra.", "## Finish\nReport.",
+    ])
+    issue = {"number": 2002, "title": "MO-2002 · Second hot-file ticket", "state": "OPEN", "body": body,
+             "url": "https://github.com/shyamsivakumar/mac-ops/issues/2002",
+             "labels": [{"name": "stage:todo"}, {"name": "type:risky"}, {"name": "priority:2"}], "comments": []}
+    pr_list = [[{"number": 10, "body": "Refs #2001", "files": [{"path": "coordinator/bin/coordq"}]}]]
+    pr_calls = []
+
+    def fake_gh(args, fresh=False):
+        if args[:2] == ["pr", "list"]:
+            pr_calls.append(list(args))
+            if pr_list[0] is None:
+                raise ticket.GhError("offline", "api unavailable")
+            return pr_list[0]
+        if args[:2] == ["issue", "list"]:
+            return []
+        return []
+
+    with patch.object(ticket, "gh_json", side_effect=fake_gh),          patch.object(ticket, "pull_guard_reasons", return_value=[]),          patch.object(ticket, "blockers_of", return_value=[]),          patch.object(ticket, "text_blocker_reasons", return_value=[]):
+        try:
+            ticket.validate_start(cfg, repo, issue)
+            raise AssertionError("expected hot file refusal while PR #10 is open")
+        except ticket.Refuse as exc:
+            exact(str(exc), "hot file coordinator/bin/coordq is changed by open PR #10")
+        exact(len(pr_calls), 1)
+        pr_list[0] = []
+        started = ticket.validate_start(cfg, repo, issue)
+        exact(started["number"], 2002)
+        pr_list[0] = None
+        try:
+            ticket.validate_start(cfg, repo, issue)
+            raise AssertionError("expected refusal on unreadable PR list")
+        except ticket.Refuse as exc:
+            exact("unreadable" in str(exc), True)
+
+
 def ticket_preflight():
     ticket = load_ticket()
     with tempfile.TemporaryDirectory(prefix="preflight-fixture-") as td:
@@ -7045,20 +7093,21 @@ def ticket_preflight():
         git(work, "add", "app.py", "other.py"); git(work, "commit", "-m", "base"); git(work, "push", "-u", "origin", "main")
         body = "## Scope and non-goals\nIn:\n- `app.py`: edit.\nOut: `other.py`.\n\n## Acceptance and proof\nProof command: python3 -c \"import app,sys; sys.exit(0 if app.V==2 else 1)\"\n"
         issue = {"number": 55, "title": "MO-55 · Preflight", "body": body}
-        check = lambda iss: [(k, ok) for k, ok, _ in ticket.run_preflight("o/r", 55, repo_dir=work)]
+        check = lambda **kw: [(k, ok) for k, ok, _ in ticket.run_preflight("o/r", 55, repo_dir=work, **kw)]
         git(work, "checkout", "-b", "ok"); Path(work, "app.py").write_text("V=2\n"); git(work, "commit", "-am", "ok")
-        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", True), ("proof", True), ("merge", True)])
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(), [("scope", True), ("proof", True), ("merge", True)])
         git(work, "checkout", "-b", "bad-scope", "ok"); Path(work, "other.py").write_text("O=2\n"); git(work, "commit", "-am", "oob")
-        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", False), ("proof", True), ("merge", True)])
+        with patch.object(ticket, "fetch_issue", return_value=issue), patch.object(ticket.close_check_module(), "gh_json", return_value={"baseRefName": "main", "body": "Refs #55"}):
+            exact(check(), [("scope", False), ("proof", True), ("merge", True)])
+            exact(check(pr=9), [("scope", False), ("proof", True), ("merge", True)])
         git(work, "checkout", "-b", "bad-proof", "origin/main"); Path(work, "app.py").write_text("V=9\n"); git(work, "commit", "-am", "bad")
-        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", True), ("proof", False), ("merge", True)])
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(), [("scope", True), ("proof", False), ("merge", True)])
         git(work, "checkout", "main"); Path(work, "app.py").write_text("V=3\n"); git(work, "commit", "-am", "c"); git(work, "push", "origin", "main")
         git(work, "checkout", "ok")
-        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", True), ("proof", True), ("merge", False)])
-        with patch.object(ticket, "fetch_issue", side_effect=ticket.GhError("offline", "err")): exact(check(issue), [("scope", False), ("proof", False), ("merge", False)])
-        with patch.object(ticket, "fetch_issue", return_value=issue), patch.object(ticket.close_check_module(), "run_check", return_value={"items": [{"item": "scope", "status": "pass", "detail": "ok"}]}) as rc:
-            exact([(k, ok) for k, ok, _ in ticket.run_preflight("o/r", 55, pr=9, repo_dir=work)], [("scope", True), ("proof", True), ("merge", False)])
-            exact(callable(rc.call_args.kwargs["reader"]), True)
+        with patch.object(ticket, "fetch_issue", return_value=issue), patch.object(ticket.close_check_module(), "gh_json", return_value={"baseRefName": "main", "body": "Refs #55"}):
+            exact(check(), [("scope", True), ("proof", True), ("merge", False)])
+            exact(check(pr=9), [("scope", True), ("proof", True), ("merge", False)])
+        with patch.object(ticket, "fetch_issue", side_effect=ticket.GhError("offline", "err")): exact(check(), [("scope", False), ("proof", False), ("merge", False)])
         exact(git(work, "status", "--porcelain").stdout, "")
 
 

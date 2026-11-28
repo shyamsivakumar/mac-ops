@@ -1317,20 +1317,46 @@ def ledger_of(issue, login):
     return entries
 
 
-def scope_overlap(repo, issue, alongside=False):
+def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):
         return name == other or alongside and (name.endswith("/") and other.startswith(name)
                                                or other.endswith("/") and name.startswith(other))
+
+    def hot_match(path, token):
+        return path == token or (token.endswith("/") and path.startswith(token))
 
     own = scope_files(issue["body"], alongside)
     if not own:
         if alongside:
             raise Refuse("--alongside needs a Scope In that names a readable file")
         return []
+    hot = {p.removeprefix("./") for p in (hot_files or ())}
+    own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
+    try:
+        prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
+                       "--limit", "100"], fresh=alongside)
+    except GhError as exc:
+        if own_hot:
+            raise Refuse(f"open PR list was unreadable: {exc}") from exc
+        raise
+    if own_hot:
+        if not isinstance(prs, list) or len(prs) >= 100:
+            raise Refuse("open PR list was unreadable or truncated at 100 PRs")
+        for pull in sorted(prs, key=lambda p: p.get("number", 0) if isinstance(p, dict) and type(p.get("number")) is int else 0):
+            if not isinstance(pull, dict) or type(pull.get("number")) is not int or not isinstance(pull.get("files"), list):
+                raise Refuse("open PR list was unreadable (malformed PR entry)")
+            if references_issue(pull.get("body"), issue["number"], repo):
+                continue
+            paths = []
+            for entry in pull["files"]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    raise Refuse("open PR list was unreadable (malformed file entry)")
+                paths.append(entry["path"].removeprefix("./"))
+            for path in sorted(paths):
+                if path in own_hot:
+                    raise Refuse(f"hot file {path} is changed by open PR #{pull['number']}")
     started = gh_json(["issue", "list", "-R", repo, "--label", STARTED_LABEL, "--state", "open",
                        "--json", "number,body", "--limit", "100"], fresh=alongside)
-    prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
-                   "--limit", "100"], fresh=alongside)
     if max(len(started), len(prs)) >= 100:
         raise Refuse(f"{repo} has 100 or more open started tickets or pull requests")
     hits = set()
@@ -1404,7 +1430,7 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False):
         raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
     if reasons:
         raise Refuse("text blockers: " + "; ".join(reasons))
-    overlaps = scope_overlap(repo, issue, alongside)
+    overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
         raise Overlap(overlaps)
     builder, reviewer = resolve_models(cfg, t)
@@ -2336,9 +2362,6 @@ def cmd_set(a):
     print(json.dumps(sorted((set(names) | set(add)) - set(remove))))
 
 
-
-
-
 def git_local_reader(repo_dir):
     pf = close_check_module().proof_file
 
@@ -2356,12 +2379,26 @@ def git_local_reader(repo_dir):
     return read
 
 
-def run_preflight(repo, number, pr=None, repo_dir=None, base="origin/main"):
+def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
     import shutil, signal, tempfile
     repo_dir = os.path.abspath(repo_dir or os.getcwd())
     grun = lambda args, cwd=repo_dir: subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=60)
+    cc = close_check_module()
+    pr_body, pr_err, base_ref = "", "", base
+    if pr is not None:
+        try:
+            pull = cc.gh_json(["pr", "view", str(pr), "-R", repo, "--json", "baseRefName,body"])
+            if not isinstance(pull, dict):
+                raise RuntimeError("PR response is not an object")
+            pr_body = pull.get("body") or ""
+            if base_ref is None and pull.get("baseRefName"):
+                base_ref = f"origin/{pull['baseRefName']}"
+        except (RuntimeError, GhError, OSError, ValueError, TypeError) as exc:
+            pr_err = str(exc)
+    base_ref = base_ref or "origin/main"
     try:
-        hp, bp = grun(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]), grun(["rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"])
+        hp = grun(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
+        bp = grun(["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"])
     except (OSError, subprocess.SubprocessError) as exc:
         hp = bp = subprocess.CompletedProcess([], 1, "", str(exc))
     head_sha, base_sha = (hp.stdout.strip() if hp.returncode == 0 else ""), (bp.stdout.strip() if bp.returncode == 0 else "")
@@ -2374,29 +2411,21 @@ def run_preflight(repo, number, pr=None, repo_dir=None, base="origin/main"):
     except (GhError, RuntimeError, OSError, ValueError) as exc:
         issue_err = str(exc)
 
-    cc = close_check_module()
-    if pr is not None:
-        try:
-            res = cc.run_check(repo, pr, number, reader=git_local_reader(repo_dir))
-            item = next((i for i in (res.get("items") or []) if isinstance(i, dict) and i.get("item") == "scope"), None)
-            if item is None:
-                scope_ok, scope_detail = False, "scope item missing from close_check result"
-            elif head_sha and res.get("merge") and res["merge"] != head_sha:
-                scope_ok, scope_detail = False, f"PR #{pr} head {res['merge'][:8]} differs from local HEAD {head_sha[:8]}; push before checking --pr"
-            else:
-                scope_ok, scope_detail = item.get("status") == cc.PASS, str(item.get("detail") or "")
-        except (RuntimeError, GhError, OSError, ValueError, TypeError) as exc:
-            scope_ok, scope_detail = False, f"scope check unreadable: {exc}"
+    if pr_err:
+        scope_ok, scope_detail = False, f"PR #{pr} unreadable: {pr_err}"
     elif issue is None or not head_sha or not base_sha:
-        scope_ok, scope_detail = False, (f"ticket unreadable: {issue_err}" if issue is None else f"cannot resolve {base} or HEAD")
+        scope_ok, scope_detail = False, (f"ticket unreadable: {issue_err}" if issue is None else f"cannot resolve {base_ref} or HEAD")
     else:
         try:
             diff = grun(["diff", "--name-only", "--no-renames", "-z", f"{base_sha}...{head_sha}"])
             if diff.returncode != 0:
                 scope_ok, scope_detail = False, f"git diff failed: {diff.stderr.strip()}"
             else:
-                ev = cc.evidence_dir(cc.proof_file.path_for(cc.ticket_key(issue.get("title") or ""), number))
-                item = cc.item_scope(issue["body"], [p for p in diff.stdout.split("\0") if p], ev)
+                changed = [p for p in diff.stdout.split("\0") if p]
+                proof_path = cc.proof_file.path_for(cc.ticket_key(issue.get("title") or ""), number)
+                pstate, ptext = git_local_reader(repo_dir)(proof_path, head_sha)
+                items = cc.checklist(issue["body"], pr_body, changed, pstate, ptext, proof_path, "absent")
+                item = next(i for i in items if i["item"] == "scope")
                 scope_ok, scope_detail = item["status"] == cc.PASS, item["detail"]
         except (OSError, subprocess.SubprocessError) as exc:
             scope_ok, scope_detail = False, f"git diff failed: {exc}"
@@ -2445,14 +2474,14 @@ def run_preflight(repo, number, pr=None, repo_dir=None, base="origin/main"):
                     proof_detail = "exit 0" if proof_ok else (f"timed out after {proof_run.TIMEOUT}s" if timed_out else (f"exit {rc}: {tail[:160]}" if tail else f"exit {rc}"))
 
         if not base_sha or not chk_ok:
-            merge_ok, merge_detail = False, (f"cannot resolve {base}: {(bp.stderr or '').strip()}" if not base_sha else f"clean checkout failed: {chk_err}")
+            merge_ok, merge_detail = False, (f"cannot resolve {base_ref}: {(bp.stderr or '').strip()}" if not base_sha else f"clean checkout failed: {chk_err}")
         else:
             try:
                 mt = grun(["merge-tree", "--write-tree", base_sha, head_sha], cwd=chk)
                 lines = [l.strip() for l in (mt.stdout + "\n" + mt.stderr).splitlines() if l.strip()]
                 merge_ok = mt.returncode == 0
                 summary = ("; ".join(l for l in lines if l.startswith("CONFLICT")) or (lines[0] if lines else "git merge-tree failed"))[:160]
-                merge_detail = f"clean merge with {base} ({base_sha[:8]})" if merge_ok else (f"merge conflict with {base}: {summary}" if mt.returncode == 1 else f"merge check error ({mt.returncode}): {summary}")
+                merge_detail = f"clean merge with {base_ref} ({base_sha[:8]})" if merge_ok else (f"merge conflict with {base_ref}: {summary}" if mt.returncode == 1 else f"merge check error ({mt.returncode}): {summary}")
             except (OSError, subprocess.SubprocessError) as exc:
                 merge_ok, merge_detail = False, f"merge check error: {exc}"
     finally:
@@ -2527,7 +2556,7 @@ def main():
     s.add_argument("ref")
     s.add_argument("--pr", type=int)
     s.add_argument("--repo-dir")
-    s.add_argument("--base", default="origin/main")
+    s.add_argument("--base", default=None)
     s.set_defaults(fn=cmd_preflight)
     s = sub.add_parser("show")
     s.add_argument("ref")
