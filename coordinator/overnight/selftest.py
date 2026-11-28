@@ -5104,6 +5104,8 @@ def key_mint():
                   ["MO-9", "MO-9", "MO-9"])
 
 def close_evidence():
+    close_check_card()
+    gate_removed_tests()
     check = load_ticket().close_check_module()
     head = "a" * 40
     ticket_body = "In: coordinator/bin/close_check.py."
@@ -6925,6 +6927,53 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
+
+
+def close_check_card():
+    ticket = load_ticket()
+    head, merge = "b" * 40, "c" * 40
+    items = [{"item": "scope", "status": "fail", "detail": "outside scope"}]
+    fake_check = SimpleNamespace(run_check=lambda *a, **k: {"items": items},
+                                 blocking=lambda rows: rows,
+                                 report=lambda rows, label: f"{label}: FAIL scope")
+    with tempfile.TemporaryDirectory() as scratch:
+        board = Path(scratch, "decisions.json")
+        board.write_text('{"items": []}\n')
+        jdir = Path(scratch, "journal")
+        comments, sends = [], []
+        args = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1")
+        pull = {"state": "MERGED", "headRefOid": head, "body": "Refs #524", "mergeCommit": {"oid": merge}}
+        gate = {"items": [{"type": "assistant_message", "text": f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"}]}
+        with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(board), "COORD_JOURNAL_DIR": str(jdir)}),              patch.object(ticket, "gh", lambda cmd, **k: comments.append(cmd) or ""),              patch.object(ticket, "gh_json", lambda cmd: pull),              patch.object(ticket, "t3_call", lambda *a: gate),              patch.object(ticket, "run", lambda *a, **k: sends.append(a)),              patch.object(ticket, "close_check_module", lambda: fake_check):
+            for _ in range(2):
+                try:
+                    ticket.cmd_close(args)
+                except ticket.Refuse:
+                    pass
+                else:
+                    raise AssertionError("failed close check did not refuse")
+            exact((len(json.loads(board.read_text())["items"]), len(sends), len(comments)), (1, 0, 2))
+            dry = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1", dry_run=True)
+            before = board.read_text()
+            try:
+                ticket.cmd_close(dry)
+            except ticket.Refuse:
+                pass
+            exact((board.read_text(), len(comments)), (before, 2))
+            with patch.object(ticket.alarms, "route_update", return_value="failed"), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    ticket.cmd_close(args)
+                except SystemExit as exc:
+                    exact(exc.code != 0, True)
+                else:
+                    raise AssertionError("failed owner card did not exit non-zero")
+            exact((len(sends), len(comments)), (0, 3))
+
+
+def gate_removed_tests():
+    gate_policy = importlib.import_module("gate_policy")
+    brief = gate_policy.build_gate_brief({"key": "MO"}, "shyamsivakumar/fixture", 1, 2, "a" * 40, False)
+    exact(("removes test or selftest lines" in brief, "fixture lines" in brief), (True, True))
 
 
 EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}
