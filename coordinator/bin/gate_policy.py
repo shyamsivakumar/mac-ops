@@ -226,6 +226,7 @@ Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{
 {proof_text}
 Re-read prior gate findings and say whether each is resolved.
 Tag findings critical, major, minor with file:line. Runtime changes outside the task, unrelated test weakening, circular proof and workflow files are major; secrets are critical.
+List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding.
 {GATE_BAR}
 {ANSWER_FORMAT}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
