@@ -4,7 +4,7 @@
 usage: kpane <image.svg|image.png> [title]
 
 The picture opens as a Herdr overlay: a near full window popup over the
-layout, drawn by the kpane mod (coordinator/mods/kpane). Esc closes it. The
+layout, drawn by the kpane mod (in the Herdr board repo). Esc closes it. The
 earlier version split a narrow pane beside the coordinator tab, which was
 easy to miss and could not be enlarged.
 
@@ -192,6 +192,10 @@ def main() -> int:
             return fail(f"the zoom has to be a number: {args[2]}")
         if zoom < 1 or zoom > 8:
             return fail("the zoom has to be between 1 and 8")
+
+    if not (APP_HOME / "mods" / MOD).is_dir():
+        print(f"kpane: the {MOD} mod is not installed at {APP_HOME / 'mods' / MOD}", file=sys.stderr)
+        return 1
 
     try:
         OUT_DIR.mkdir(parents=True, exist_ok=True)

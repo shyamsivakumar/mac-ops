@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-import argparse, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -32,6 +33,7 @@ gh_gateway.set_runner(lambda: subprocess.run)
 gh_gateway.set_etag_dir(lambda: DIR)
 
 DIR = os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue"))
+GATE_ACT = os.environ.get("COORDQ_GATE_ACT", "")
 DECISIONS_PATH = os.environ.get(
     "COORDINATOR_DECISIONS", "/Users/shyamsivakumar/Code/coordinator/decisions.json")
 T3MCP = os.environ.get("COORDQ_T3MCP", "t3mcp")
@@ -165,6 +167,26 @@ def note_slots(queue, live_count):
     save(queue)
     journal.emit("slots", "coordq", live=triple[0], reserved=triple[1], cap=triple[2],
                  over_cap=triple[0] + triple[1] > triple[2])
+
+
+GATE_PHASES = {}
+LIST_WORKERS = 6
+
+
+@contextlib.contextmanager
+def timed(phase):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        GATE_PHASES[phase] = GATE_PHASES.get(phase, 0) + time.monotonic() - start
+
+
+def timing_line(total):
+    phases = ["pr_list", "pr_reads", "scope", "proof", "queue"]
+    spent = {name: GATE_PHASES.get(name, 0) for name in phases}
+    spent["other"] = max(total - sum(spent.values()), 0)
+    return "gatekeep timing: " + " ".join(f"{name}={seconds:.1f}s" for name, seconds in [("total", total), *spent.items()])
 
 
 def stamped(text):
@@ -375,6 +397,24 @@ def queued_launch_args(tool, args):
 DEFAULT_BASE_REF = "origin/main"
 
 
+def coerce_launch_args(tool, args):
+    """A launch queued by hand can carry the right values in the wrong shape.
+
+    T3 takes the first prompt as `message` and a workspace strategy as an
+    object, and refuses `prompt` and a bare string such as "root". Seven launches
+    died at dispatch on these two shapes (2026-11-25). Each rewrite is logged."""
+    if tool != "t3_thread_launch":
+        return args
+    fixed = dict(args)
+    if isinstance(fixed.get("workspaceStrategy"), str):
+        fixed["workspaceStrategy"] = {"type": fixed["workspaceStrategy"]}
+        log("t3_thread_launch workspaceStrategy string coerced to an object")
+    if "prompt" in fixed and "message" not in fixed:
+        fixed["message"] = fixed.pop("prompt")
+        log("t3_thread_launch prompt renamed to message")
+    return fixed
+
+
 def worktree_base(tool, args):
     """A worktree launch always names the ref it branches from.
 
@@ -520,7 +560,24 @@ def with_rules(args, rules):
     return {**args, "message": f"## Agent rules\n\n{rules}\n\n## Brief\n\n{args['message']}"}
 
 
+def unsettle_before_send(thread_id):
+    code, out = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 1})
+    if code:
+        log(f"thread {thread_id} not read before the send: {out[:200]}")
+        return
+    try:
+        settled = bool((json.loads(out).get("thread") or {}).get("settled"))
+    except (ValueError, AttributeError):
+        log(f"thread {thread_id} read before the send is not JSON")
+        return
+    if settled:
+        code, out = t3_call("t3_thread_organize", {"threadId": thread_id, "action": "unsettle"})
+        if code:
+            log(f"thread {thread_id} not unsettled before the send: {out[:200]}")
+
+
 def call(tool, args, rules=None):
+    args = coerce_launch_args(tool, args)
     if tool == "t3_thread_launch":
         task_type = args.get("taskType")
         args, refusal = with_model(args)
@@ -532,6 +589,8 @@ def call(tool, args, rules=None):
             args = with_rules(args, rules)
     args = worktree_base(tool, args)
     args = {key: value for key, value in args.items() if key != "taskType"}
+    if tool == "t3_thread_send" and args.get("threadId"):
+        unsettle_before_send(args["threadId"])
     return t3_call(tool, args)
 
 
@@ -877,8 +936,8 @@ def drain():
     statuses = {}
     while True:
         queue = load()
-        if dispatch_stopped():
-            log("dispatch.stopped exists, nothing started")
+        if dispatch_stopped() or kill_switch_on():
+            log("dispatch.stopped or the kill switch exists, nothing started")
             return
         dispatchable = []
         dropped = set()
@@ -1014,12 +1073,15 @@ def drain():
                     receipts["brief:" + thread_id] = brief_merger(item["args"].get("message", ""))
                     if item.get("voters"):
                         receipts["voters:" + thread_id] = item["voters"]
+                    record_gate_builder_models(receipts, thread_id, item)
                 elif request_id.startswith("vote:"):
                     from gate_policy import brief_base
                     receipts["base:" + thread_id] = brief_base(item["args"].get("message", ""), request_id.split(":")[2])
                 with open(receipts_path + ".tmp", "w") as f:
                     json.dump(receipts, f)
                 os.replace(receipts_path + ".tmp", receipts_path)
+                if GATE_ACT and receipts.get("brief:" + thread_id) == "lane-merges":
+                    watch_gate(request_id.split(":")[1], thread_id)
             queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
             record_started(queue, item, started_thread(queue, item, reservation))
             if item.get("actionKey"):
@@ -1826,8 +1888,8 @@ def refill(a):
     the tickets that cannot start and reaches the tickets further down the
     board, which the old first-REFILL_MAX window never did.
     """
-    if dispatch_stopped():
-        log("dispatch.stopped exists, refill refused")
+    if dispatch_stopped() or kill_switch_on():
+        log("dispatch.stopped or the kill switch exists, refill refused")
         return
     with Lock(False, "refill.lock") as lock:
         if lock is None:
@@ -1938,6 +2000,61 @@ def refill(a):
             f"skipped {skipped} unchanged refusal(s), attempted {attempted}, started {filled}")
 
 
+def kill_switch_on():
+    try:
+        os.stat(path("kill.switch"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def cmd_kill(a):
+    if a.state == "on":
+        open(path("kill.switch"), "w").close()
+    elif a.state == "off" and kill_switch_on():
+        os.remove(path("kill.switch"))
+    print("kill switch: " + ("on, no new work starts" if kill_switch_on() else "off"))
+
+
+def trial_runs(trial):
+    try:
+        with open(path("trial-runs.jsonl")) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    runs = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("trial") == trial:
+            runs.append(row)
+    return runs
+
+
+def trial_report(trial):
+    with open(path("config.json")) as f:
+        limits = (json.load(f).get("trials") or {}).get(trial) or {}
+    runs = trial_runs(trial)
+    report = {"trial": trial, "killSwitch": "on" if kill_switch_on() else "off",
+              "capUsd": limits.get("capUsd", "unknown"), "days": limits.get("days", "unknown")}
+    if runs is None:
+        return {**report, "runs": "unknown", "tokens": "unknown", "usd": "unknown"}
+    priced = [r["cost_usd"] for r in runs if isinstance(r.get("cost_usd"), (int, float))]
+    tokens = [r["tokens"] for r in runs if isinstance(r.get("tokens"), int)]
+    report.update(runs=len(runs), tokens=sum(tokens) if tokens else "unknown",
+                  usd=round(sum(priced), 2) if priced else "unknown", runsWithoutCost=len(runs) - len(priced))
+    started = [r["at"] for r in runs if isinstance(r.get("at"), (int, float))]
+    if started and isinstance(report["days"], (int, float)):
+        report["dayOfTrial"] = int((time.time() - min(started)) // 86400) + 1
+    if isinstance(report["usd"], (int, float)) and isinstance(report["capUsd"], (int, float)):
+        report["overCap"] = report["usd"] >= report["capUsd"]
+    return report
+
+
 def safe_refill(a):
     try:
         refill(a)
@@ -1946,6 +2063,10 @@ def safe_refill(a):
 
 
 def cmd_dispatch(a):
+    if kill_switch_on():
+        log("kill switch is on, dispatch refused")
+        print("kill switch is on: no new work starts, running work is left alone")
+        return
     if dispatch_stopped():
         log("dispatch.stopped exists, dispatch refused")
         return
@@ -1953,6 +2074,7 @@ def cmd_dispatch(a):
         f.write(str(int(time.time())))
     if a.dry_run:
         log("dry run: the queue is left alone")
+        print("kill switch is off: dispatch would start work, a dry run starts nothing")
         safe_refill(a)
         return
     with Lock(False) as lock:
@@ -2079,6 +2201,13 @@ def scorecard_module():
 
 
 def cmd_spend(a):
+    if bool(a.trial) != a.report:
+        die("spend --trial and --report go together")
+    if a.trial:
+        print(json.dumps(trial_report(a.trial)))
+        return
+    if kill_switch_on():
+        print(stamped("kill switch is on: no new work starts"), file=sys.stderr)
     token_cap, stall_minutes = card_limits()
     scorecard = scorecard_module()
     sources = scorecard.load_cost_sources()
@@ -3075,7 +3204,11 @@ def gate_candidates(config, rounds=None):
     `rounds` is the lane's ledger, read once by the caller that owns the
     run (`cmd_gatekeep`). A caller that passes none reads no ledger, so a
     test of the gate path never touches the live one.
+
+    `config["only"]` is one `(repo, number)`: the scan then reads that pull
+    request alone and runs it through the same checks as the full scan.
     """
+    only = config.get("only")
     def read_login():
         login_run = gh_gateway.run(["gh", "api", "user", "--jq", ".login"],
                                    timeout=40, limit=FLOOR)
@@ -3089,9 +3222,25 @@ def gate_candidates(config, rounds=None):
     rounds = rounds or {}
     skipped = set()
     noted = set()
+    def read_pulls(repo):
+        try:
+            if only:
+                return gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True), None
+            return gh_json(f"repos/{repo}/pulls?state=open&per_page=100"), None
+        except Exception as e:
+            return None, e
+
+    scanned = [only[0]] if only else list(config["repos"])
+    with timed("pr_list"), ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
     for repo, settings in config["repos"].items():
-        for pr in gh_json(f"repos/{repo}/pulls?state=open&per_page=100"):
-            if pr["draft"]:
+        if repo not in pulls:
+            continue
+        prs, error = pulls[repo]
+        if error:
+            raise error
+        for pr in prs:
+            if pr["draft"] or pr.get("state", "open") != "open":
                 continue
             head, number = pr["head"]["sha"], pr["number"]
             # The lane's round count is read before anything else, so a
@@ -3111,7 +3260,8 @@ def gate_candidates(config, rounds=None):
                 if gate_thread_to_judge(queue, gated_key, receipts) is None:
                     continue
             if settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench"):
-                state = publisher_state(publisher_checks(repo, head))
+                with timed("pr_reads"):
+                    state = publisher_state(publisher_checks(repo, head))
                 if state != "success":
                     print(stamped(f"skip {repo}#{number}: srw/agent-check is {state}, no gate queued"),
                           file=sys.stderr)
@@ -3123,7 +3273,8 @@ def gate_candidates(config, rounds=None):
             for issue in dict.fromkeys(refs):
                 ledger = []
                 try:
-                    comments = gh_json(f"repos/{repo}/issues/{issue}/comments?per_page=100")
+                    with timed("pr_reads"):
+                        comments = gh_json(f"repos/{repo}/issues/{issue}/comments?per_page=100")
                 except GhReadError as e:
                     reason = unreadable_ticket_reason(e, issue, body, pr.get("title") or "")
                     print(stamped(f"skip {repo}#{number}: Refs #{issue} cannot be read ({reason})"),
@@ -3145,7 +3296,12 @@ def gate_candidates(config, rounds=None):
                     continue
                 # The receipt names the builder run. A build that no receipt
                 # covers is found through the ticket key of the issue.
-                thread_id = receipts.get(receipt["requestId"]) or builder_thread_for_issue(repo, issue)
+                try:
+                    thread_id = receipts.get(receipt["requestId"]) or builder_thread_for_issue(repo, issue)
+                except GhReadError as e:
+                    print(stamped(f"skip {repo}#{number}: {e}"), file=sys.stderr)
+                    yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head, "reason": str(e)}
+                    break
                 if not thread_id:
                     if (repo, number) not in skipped:
                         print(stamped(f"skip {repo}#{number}: builder run not found"), file=sys.stderr)
@@ -3175,7 +3331,8 @@ def gate_candidates(config, rounds=None):
                                       f"{model['instanceId']} {model['model']}"), file=sys.stderr)
                         noted.add((repo, number))
                 # The gatekeep scan is optional polling: the floor applies.
-                checks = publisher_checks(repo, head)
+                with timed("pr_reads"):
+                    checks = publisher_checks(repo, head)
                 publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
                 if publisher:
                     passed = publisher_state(checks) == "success"
@@ -3184,9 +3341,11 @@ def gate_candidates(config, rounds=None):
                 if not passed:
                     continue
                 key = gated_key
-                proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
-                prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                                           (pr.get("base") or {}).get("ref"), head)
+                with timed("proof"):
+                    proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
+                with timed("pr_reads"):
+                    prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
+                                               (pr.get("base") or {}).get("ref"), head)
                 if prompt == prompt_paths.UNKNOWN:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3205,7 +3364,8 @@ def gate_candidates(config, rounds=None):
                                          | {"clientRequestId": key}}
                 break
             else:
-                found = gate_request(repo, pr, settings, config, receipts, login)
+                with timed("pr_reads"):
+                    found = gate_request(repo, pr, settings, config, receipts, login)
                 if found is DEFER:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3241,13 +3401,17 @@ def cmd_gatekeep(a):
     if remaining and min(remaining.values()) < FLOOR:
         print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
         return
+    started = time.monotonic()
     try:
+        only = parse_ref(a.pr) if getattr(a, "pr", None) else None
+        if only and only[0] not in config["repos"]:
+            die(f"refused: {only[0]} is not on the board")
         counts = load_counts()
         seen = set()
         stuck = []
         attempted = set()
         ran = set()
-        for event in gate_candidates(config, lane_ledger()):
+        for event in gate_candidates({**config, "only": only}, lane_ledger()):
             if event["kind"] == "skip":
                 pr = event["pr"]
                 previous = counts.get(pr)
@@ -3300,10 +3464,13 @@ def cmd_gatekeep(a):
                 continue
             repo_name, pr_number = event["pr"].rsplit("#", 1)
             settings = config.get("repos", {}).get(repo_name, {})
-            if event.get("scopeIssue") and not scope_gate(settings, repo_name, pr_number, event, key, a.dry_run):
+            with timed("scope"):
+                scoped = not event.get("scopeIssue") or scope_gate(settings, repo_name, pr_number, event, key, a.dry_run)
+            if not scoped:
                 continue
             if settings.get("proofOnOpen") and event.get("scopeIssue"):
-                proof = proof_gate(settings, repo_name, pr_number, event, key, a.dry_run, ran)
+                with timed("proof"):
+                    proof = proof_gate(settings, repo_name, pr_number, event, key, a.dry_run, ran)
                 if proof is None:
                     continue
                 args["message"] += proof
@@ -3314,7 +3481,7 @@ def cmd_gatekeep(a):
             dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
             if dead is not None and not a.dry_run:
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
-            with model_list.blocked_lock(), Lock(True):
+            with timed("queue"), model_list.blocked_lock(), Lock(True):
                 queue = load()
                 heads = queue.setdefault("gatedHeads", {})
                 if key in attempted:
@@ -3392,13 +3559,36 @@ def cmd_gatekeep(a):
                              reviewer=args["modelSelection"]["model"],
                              model=args["modelSelection"]["model"], model_source="requested",
                              size=size, **ids, arm=gate_arm)
-        write_counts(counts, seen, stuck, a.dry_run)
+        if not only:
+            write_counts(counts, seen, stuck, a.dry_run)
     except gh_gateway.ApiBudgetExhausted as e:
         # The quota fell below the floor mid-run: the gate is optional, so
         # this run stops where it is instead of spending the last calls.
         print(stamped(f"gatekeep skipped: {e}"), flush=True)
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as e:
         die(stamped(f"gatekeep stopped: {e}"))
+    finally:
+        print(stamped(timing_line(time.monotonic() - started)), flush=True)
+
+
+def record_gate_builder_models(receipts, thread_id, item):
+    models = [m.strip() for m in (item.get("builderModels") or []) if isinstance(m, str) and m.strip()]
+    if models:
+        receipts["builder_model:" + thread_id] = models[0]
+        receipts["builder_models:" + thread_id] = models
+
+
+def watch_gate(ref, thread_id):
+    """Start the lane's check for a pull request once its gate thread ends.
+
+    The lane merges on a PASS only in its own pass, so without this the
+    merge waits for that pass's timer after the verdict. A watcher that
+    cannot start leaves the scheduled pass to merge, as before."""
+    try:
+        subprocess.Popen([GATE_ACT, "act", ref, "--after", thread_id], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log(f"no watcher for {ref}: {e}")
 
 
 def load_counts():
@@ -3695,18 +3885,31 @@ def decision_rows():
     return rows
 
 
+def decision_card(it):
+    options = [o["label"] for o in it.get("options") or [] if o.get("label")]
+    rec = [o["label"] for o in it.get("options") or [] if o.get("recommended")]
+    return {"title": (it.get("title") or "")[:300], "options": options, "recommended": rec[0] if rec else None}
+
+
 def cmd_decision(a):
-    states = {r["item"]: (r["event"], r.get("kind")) for r in decision_rows()}
+    rows = {r["item"]: r for r in decision_rows()}
+    states = {i: (r["event"], r.get("kind")) for i, r in rows.items()}
     if a.action == "answered":
-        for item in a.ids:
+        for arg in a.ids:
+            item, _, choice = arg.partition("=")
             if states.get(item, ("",))[0] == "decision_shown":
-                journal.emit("decision_answered", "coordq", item=item, kind=states[item][1])
+                shown = rows[item].get("data") or {}
+                options = shown.get("options") or []
+                mapped = choice in options
+                journal.emit("decision_answered", "coordq", item=item, kind=states[item][1],
+                             title=shown.get("title"), options=options, recommended=shown.get("recommended"),
+                             answer=choice or None, mapped=mapped)
         return
     with open(DECISIONS_PATH) as f:
-        live = {str(i["id"]): i.get("group") for i in json.load(f)["items"]}
-    for item, group in live.items():
+        live = {str(i["id"]): i for i in json.load(f)["items"]}
+    for item, it in live.items():
         if states.get(item, ("",))[0] in ("", "decision_expired", "decision_cleared"):
-            journal.emit("decision_shown", "coordq", item=item, kind=group)
+            journal.emit("decision_shown", "coordq", item=item, kind=it.get("group"), **decision_card(it))
     for item, (event, kind) in states.items():
         if item in live:
             continue
@@ -3763,14 +3966,19 @@ def main():
     sub.add_parser("status").set_defaults(fn=cmd_status)
     sp = sub.add_parser("spend", help="stop a ticket thread over its token cap or idle past the stall limit")
     sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--trial", help="report the spend of the runs tagged with this trial")
+    sp.add_argument("--report", action="store_true", help="print the trial spend and stop nothing")
     sp.set_defaults(fn=cmd_spend)
     de = sub.add_parser("decision", help="record decision inbox rows: sync shown and expired, or mark ids answered")
     de.add_argument("action", choices=("sync", "answered"))
-    de.add_argument("ids", nargs="*")
+    de.add_argument("ids", nargs="*", help="for answered: <id> or <id>=<chosen option label>")
     de.set_defaults(fn=cmd_decision)
     ar = sub.add_parser("actrate", help="print how often decision items are acted on, per kind")
     ar.add_argument("--days", type=int, default=7)
     ar.set_defaults(fn=cmd_actrate)
+    k = sub.add_parser("kill", help="stop new work from starting (on), allow it again (off), or show the state")
+    k.add_argument("state", choices=("on", "off", "status"))
+    k.set_defaults(fn=cmd_kill)
     w = sub.add_parser("wait", help="record that an approval wait started or ended, and who owns it")
     w.add_argument("action", choices=("start", "end"))
     w.add_argument("id", help="the card or action key the wait is about")
@@ -3790,6 +3998,7 @@ def main():
     d.set_defaults(fn=cmd_dispatch)
     g = sub.add_parser("gatekeep")
     g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--pr", help="gate this pull request only, as owner/repo#number")
     g.add_argument("--config", default=os.path.expanduser("~/.coordinator/tickets.json"))
     g.set_defaults(fn=cmd_gatekeep)
     o = sub.add_parser("gate")

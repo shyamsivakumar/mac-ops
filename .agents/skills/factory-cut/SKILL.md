@@ -14,7 +14,7 @@ Use this for any spec, plan or oversized pull request that has to become tickets
 3. Cut along seams so each ticket is at most 150 code lines in at most 3 code files. Aim for 120 so a review fix still fits.
    - One behavior per ticket. Order them so the pure helper or owner comes first and the wiring comes last.
    - A file over 150 lines splits by function group inside the same file, one group per ticket.
-   - Proof scripts, fixtures and evidence ride with the ticket that needs them. They do not count.
+   - Proof scripts, fixtures and evidence ride with the ticket that needs them. They do not count: the cap is runtime code lines only, and the builder pastes `Runtime code lines: <n>` and `Proof lines: <n>` in the PR body.
    - Never use `type:large` to get past the cap.
 4. Give each behavior ticket one proof command that is red on `origin/main` for the reason the ticket fixes (the proof section below).
 5. Write one body file per ticket from the template, in dependency order.
@@ -67,6 +67,7 @@ Expected red signature: <regex that matches the output on origin/main>
 - A ticket's proof must pass on (main plus that ticket's blockers plus that ticket), never only on the finished upstream PR. If a proof needs something a later ticket adds (an export, a helper, a fixture), move that part into this ticket or prove through what is already reachable.
 - To check it, build the chain on a scratch branch one ticket at a time from the source's base commit. At each step run that ticket's proof: red on the step before, green on the step after. Never push the scratch branch.
 - A docs or config ticket says `Proof command: none (prose)` and states the prose acceptance.
+- Each acceptance case names a fixture (a path in the repo) or carries a waiver line `Waiver: <case> — <reason>`. The gate accepts a named waiver as meeting that case, may reject a reason that does not hold, and still demands a case that names neither. Use a waiver for a case the repository cannot prove, such as a legacy or partial persisted row with no fixture on main.
 - Also add `Builder check: PASS <full sha>` as the last acceptance line.
 
 ## Blocked by
