@@ -5123,6 +5123,8 @@ def key_mint():
                   ["MO-9", "MO-9", "MO-9"])
 
 def close_evidence():
+    close_check_card()
+    gate_removed_tests()
     check = load_ticket().close_check_module()
     head = "a" * 40
     ticket_body = "In: coordinator/bin/close_check.py."
@@ -6945,6 +6947,53 @@ def held_merge():
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
     hot_file_guard()
+
+
+def close_check_card():
+    ticket = load_ticket()
+    head, merge = "b" * 40, "c" * 40
+    items = [{"item": "scope", "status": "fail", "detail": "outside scope"}]
+    fake_check = SimpleNamespace(run_check=lambda *a, **k: {"items": items},
+                                 blocking=lambda rows: rows,
+                                 report=lambda rows, label: f"{label}: FAIL scope")
+    with tempfile.TemporaryDirectory() as scratch:
+        board = Path(scratch, "decisions.json")
+        board.write_text('{"items": []}\n')
+        jdir = Path(scratch, "journal")
+        comments, sends = [], []
+        args = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1")
+        pull = {"state": "MERGED", "headRefOid": head, "body": "Refs #524", "mergeCommit": {"oid": merge}}
+        gate = {"items": [{"type": "assistant_message", "text": f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"}]}
+        with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(board), "COORD_JOURNAL_DIR": str(jdir)}),              patch.object(ticket, "gh", lambda cmd, **k: comments.append(cmd) or ""),              patch.object(ticket, "gh_json", lambda cmd: pull),              patch.object(ticket, "t3_call", lambda *a: gate),              patch.object(ticket, "run", lambda *a, **k: sends.append(a)),              patch.object(ticket, "close_check_module", lambda: fake_check):
+            for _ in range(2):
+                try:
+                    ticket.cmd_close(args)
+                except ticket.Refuse:
+                    pass
+                else:
+                    raise AssertionError("failed close check did not refuse")
+            exact((len(json.loads(board.read_text())["items"]), len(sends), len(comments)), (1, 0, 2))
+            dry = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1", dry_run=True)
+            before = board.read_text()
+            try:
+                ticket.cmd_close(dry)
+            except ticket.Refuse:
+                pass
+            exact((board.read_text(), len(comments)), (before, 2))
+            with patch.object(ticket.alarms, "route_update", return_value="failed"), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    ticket.cmd_close(args)
+                except SystemExit as exc:
+                    exact(exc.code != 0, True)
+                else:
+                    raise AssertionError("failed owner card did not exit non-zero")
+            exact((len(sends), len(comments)), (0, 3))
+
+
+def gate_removed_tests():
+    gate_policy = importlib.import_module("gate_policy")
+    brief = gate_policy.build_gate_brief({"key": "MO"}, "shyamsivakumar/fixture", 1, 2, "a" * 40, False)
+    exact(("removes test or selftest lines" in brief, "fixture lines" in brief), (True, True))
 
 
 def gatekeep_parallel_reads():
