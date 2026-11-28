@@ -141,12 +141,25 @@ def board_snapshot(ledger, force=False):
     cached = ledger.get("_board_snapshot")
     current_pass = ledger.get("_pass", 0) + 1
     ledger["_pass"] = current_pass
-    if isinstance(cached, dict) and any(
-        "headRefName" not in pr or "baseRefName" not in pr
-        for data in cached.get("repos", {}).values() for pr in data.get("prs", [])
+    cached_repos = cached.get("repos") if isinstance(cached, dict) else None
+    refreshed_pass = cached.get("refreshed_pass") if isinstance(cached, dict) else None
+    if (
+        not isinstance(cached_repos, dict)
+        or not isinstance(refreshed_pass, int) or isinstance(refreshed_pass, bool)
+        or any(
+            not isinstance(cached_repos.get(repo), dict)
+            or not isinstance(cached_repos[repo].get("prs"), list)
+            or not isinstance(cached_repos[repo].get("issues"), list)
+            for repo in LANE_REPOS
+        )
+        or any(
+            not isinstance(pr, dict) or "headRefName" not in pr or "baseRefName" not in pr
+            for data in cached_repos.values() if isinstance(data, dict)
+            for pr in (data.get("prs") if isinstance(data.get("prs"), list) else ())
+        )
     ):
         force = True
-    if not force and isinstance(cached, dict) and 0 <= current_pass - cached.get("refreshed_pass", -BOARD_REFRESH_PASSES) < BOARD_REFRESH_PASSES:
+    if not force and isinstance(cached, dict) and 0 <= current_pass - refreshed_pass < BOARD_REFRESH_PASSES:
         return cached
     snapshot = {"tickets": read_json(["ticket", "list", "--json", "--fresh"]).get("issues", []), "repos": {}}
     PASS_PRS.clear()
