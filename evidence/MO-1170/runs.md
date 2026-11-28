@@ -32,4 +32,4 @@ optional arguments:
 ```
 
 ## Selftest eval
-`python3 -c "import sys; sys.path.insert(0, 'coordinator/overnight'); import selftest; selftest.ticket_preflight()"` -> PASS (passing branch, out-of-scope failure with other checks still running, failing proof in clean sandboxed checkout, merge conflict against `origin/main`, unreadable ticket, `--pr` via `close_check.run_check` with local reader, and clean working tree with zero writes).
+`python3 -c "import sys; sys.path.insert(0, 'coordinator/overnight'); import selftest; selftest.ticket_preflight()"` -> PASS (passing branch, out-of-scope failure with other checks still running, failing proof in clean sandboxed checkout, merge conflict against `origin/main`, unreadable ticket, `--pr` mode checking local `base...HEAD` diff via `close_check.checklist` + `git_local_reader` (catching newly committed out-of-scope files before push), and clean working tree with zero writes).
