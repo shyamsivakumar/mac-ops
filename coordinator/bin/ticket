@@ -2115,6 +2115,21 @@ def builder_thread(repo, number):
     return None
 
 
+DEFAULT_DECISIONS = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
+
+
+def decisions_path():
+    if os.environ.get("COORDINATOR_DECISIONS"):
+        return os.environ["COORDINATOR_DECISIONS"]
+    if alarms.DECISIONS_PATH == DEFAULT_DECISIONS and os.environ.get("COORDINATOR_TEST_ISOLATION_DIR"):
+        path = os.path.join(os.environ["COORDINATOR_TEST_ISOLATION_DIR"], "decisions.json")
+        if not os.path.exists(path):
+            with open(path, "w") as handle:
+                handle.write('{"items": []}\n')
+        return path
+    return alarms.DECISIONS_PATH
+
+
 def keep_open_partial(repo, number, pr, head, merge, left):
     issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
     marker = f"<!-- partial-merged #{pr} -->"
@@ -2168,23 +2183,21 @@ def cmd_close(a):
     items = close_check.run_check(repo, a.pr, number)["items"]
     failed = close_check.blocking(items)
     if failed:
-        builder = builder_thread(repo, number)
+        if getattr(a, "dry_run", False):
+            raise Refuse("the close checklist failed; the ticket stays open")
         body = close_check.report(items, f"{repo}#{number}")
-        comment = (f"The close checklist did not pass, so the ticket stays open and the work goes "
-                   f"back to its builder.\n\n```\n{body}\n```\n")
-        if builder:
-            comment += f"Builder thread: {builder}.\n"
-            message = (f"The close checklist failed on {repo}#{number} (merged via #{a.pr} at "
-                       f"{merge}). Fix the failing item and open a new pull request.\n\n{body}")
-            payload = {"threadId": builder, "message": message}
-            try:
-                run([COORDQ, "start", json.dumps(payload), "--tool", "t3_thread_send",
-                     "--priority", "800", "--title", f"close-check {repo}#{number}"], CALL_TIMEOUT)
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                comment += f"The send to the builder thread did not go through: {exc}\n"
+        item = {"id": f"close-check-{repo.split('/')[1]}-{number}-{a.pr}", "group": "Coordinator", "kind": "action",
+                "title": f"{repo}#{number} close checklist failed after #{a.pr} merged: review and follow up",
+                "why": f"Merged via #{a.pr} ({merge}), but close check failed:\n{body[:1500]}"}
+        raised = alarms.route_update(decisions_path(), item["id"], "raise", item) == "wrote"
+        status_note = ("an owner card was raised." if raised
+                       else "the owner card could not be raised; rerun ticket close.")
+        comment = f"The close checklist did not pass, so the ticket stays open and {status_note}\n\n```\n{body}\n```\n"
         gh(["issue", "comment", str(number), "-R", repo, "--body", comment])
         journal.emit("close_failed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
                      check=failed[0]["item"])
+        if not raised:
+            die(f"{repo}#{number} close checklist failed and the owner card could not be raised; rerun ticket close")
         raise Refuse("the close checklist failed; the ticket stays open")
     gh(["issue", "close", str(number), "-R", repo, "--comment",
         f"Provides verified by gate {a.gate_thread} on {a.head}; merged via #{a.pr} ({merge})."])
