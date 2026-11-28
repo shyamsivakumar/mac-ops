@@ -2958,6 +2958,7 @@ def gatekeep_round_cap():
         Path(scratch, "corrupt.json").write_text("{not json")
         with patch.object(coordq, "LANE_LEDGER", str(Path(scratch) / "corrupt.json")):
             exact(coordq.lane_ledger(), {})
+    gatekeep_parallel_reads()
 
 
 def decisions_board_guard():
@@ -3436,6 +3437,24 @@ def refill_busy():
     exact(refill_calls({"o/r": 1}, (0, "started")), [(1, False, False)])
     exact(refill_calls({"o/r": 2}, (0, "started")), [(1, False, False), (2, False, True)])
     exact(len(refill_calls({}, (2, "refused: no"))), 3)
+    def refill_many(numbers, responder, max_attempts=40):
+        asked = []
+        board = coordq.Candidates([{**todo, "number": n, "title": str(n)} for n in numbers], [], (), {}, {"o/r": 1})
+        with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch), \
+             patch.object(coordq, "REFILL_MAX", max_attempts), \
+             patch.object(coordq, "board_candidates", return_value=board), patch.object(coordq, "used_slots", return_value=0), \
+             patch.object(coordq, "cap", return_value=9), patch.object(coordq, "last_refill", return_value=None), \
+             patch.object(coordq, "ticket_start", side_effect=lambda r, n, *rest: asked.append(n) or responder(n)):
+            coordq.refill(SimpleNamespace(dry_run=False))
+            state = json.loads(Path(scratch, coordq.REFILL_STATE_FILE).read_text())
+        return asked, state
+    asked, state = refill_many(range(1, 8), lambda n: (0, "started") if n == 7 else (
+        2, "refused: blocked by open o/r#99" if n <= 3 else "refused: text blockers: waiting on X"))
+    exact(asked, [1, 2, 3, 4, 5, 6, 7])
+    exact(sorted(state["refusals"]), [f"o/r#{n}" for n in range(1, 7)])
+    exact(refill_many(range(1, 8), lambda n: (2, "refused: no"))[0], [1, 2, 3, 4, 5])
+    exact(refill_many(range(1, 10), lambda n: (2, "refused: blocked by open o/r#99"), max_attempts=7)[0],
+          [1, 2, 3, 4, 5, 6, 7])
     started = [{**todo, "number": n, "labels": [{"name": "stage:started"}]} for n in (5, 6, 7)]
     exact([row["number"] for row in coordq.stale_started(started, {"o/r#5", "o/r#pr9"}, {}, {"o/r": {9: {7}}})], [6])
     def limit(value):
@@ -6974,6 +6993,44 @@ def gate_removed_tests():
     gate_policy = importlib.import_module("gate_policy")
     brief = gate_policy.build_gate_brief({"key": "MO"}, "shyamsivakumar/fixture", 1, 2, "a" * 40, False)
     exact(("removes test or selftest lines" in brief, "fixture lines" in brief), (True, True))
+
+
+def gatekeep_parallel_reads():
+    coordq, repo = load_coordq(), "proof/repo"
+    config = {"repos": {repo: {"key": "R", "projectId": "fixture"}}}
+    prs = [{"number": n, "draft": False, "state": "open", "title": f"PR {n}", "user": {"login": "me"},
+            "body": (f"Refs #{n}\n" if n in (2, 3) else "") + f"Builder check: PASS {n:040x}",
+            "changed_files": 1, "head": {"sha": f"{n:040x}"}, "base": {"ref": "main"}} for n in range(1, 5)]
+
+    def run_pass(workers, delay):
+        slept = []
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["gh", "api", "user"]:
+                return SimpleNamespace(returncode=0, stdout="me\n", stderr="")
+            ep = argv[-1]
+            if "pulls?state=open" in ep:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([prs]), stderr="")
+            if "git/ref/heads/" in ep:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"object": {"sha": "b" * 40}}]), stderr="")
+            if any(k in ep for k in ("/statuses", "/comments", "/compare/")):
+                if delay:
+                    time.sleep(delay)
+                    slept.append(ep)
+                if "/issues/2/comments" in ep:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+                if "/compare/" in ep:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="transient")
+                return SimpleNamespace(returncode=0, stdout="[[]]", stderr="")
+            raise AssertionError(f"unexpected endpoint: {ep}")
+        with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch),              patch.object(coordq, "LIST_WORKERS", workers), patch.object(coordq, "_base_pins", {}),              patch.object(coordq, "gate_proof", return_value=("none", "", "path")),              patch.object(coordq, "builder_thread_for_issue", return_value=None),              patch.object(coordq.gh_gateway, "run", fake_run),              patch.object(coordq.gh_gateway, "cached_login", lambda _d, read: read()),              contextlib.redirect_stderr(io.StringIO()):
+            t0 = time.monotonic()
+            return list(coordq.gate_candidates(config, {})), time.monotonic() - t0, len(slept)
+
+    seq, _, _ = run_pass(1, 0.0)
+    par, elapsed, slept = run_pass(coordq.LIST_WORKERS, 0.08)
+    exact((par, [e["pr"] for e in par], "Refs #2 cannot be read" in par[1]["reason"]),
+          (seq, [f"{repo}#{n}" for n in range(1, 5)], True))
+    exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
 
 
 EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}

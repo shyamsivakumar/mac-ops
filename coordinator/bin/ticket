@@ -2186,14 +2186,13 @@ def cmd_close(a):
         if getattr(a, "dry_run", False):
             raise Refuse("the close checklist failed; the ticket stays open")
         body = close_check.report(items, f"{repo}#{number}")
-        comment = (f"The close checklist did not pass, so the ticket stays open and an owner card "
-                   f"was raised.\n\n```\n{body}\n```\n")
         item = {"id": f"close-check-{repo.split('/')[1]}-{number}-{a.pr}", "group": "Coordinator", "kind": "action",
                 "title": f"{repo}#{number} close checklist failed after #{a.pr} merged: review and follow up",
                 "why": f"Merged via #{a.pr} ({merge}), but close check failed:\n{body[:1500]}"}
         raised = alarms.route_update(decisions_path(), item["id"], "raise", item) == "wrote"
-        if not raised:
-            comment += "The owner card could not be raised; rerun ticket close.\n"
+        status_note = ("an owner card was raised." if raised
+                       else "the owner card could not be raised; rerun ticket close.")
+        comment = f"The close checklist did not pass, so the ticket stays open and {status_note}\n\n```\n{body}\n```\n"
         gh(["issue", "comment", str(number), "-R", repo, "--body", comment])
         journal.emit("close_failed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
                      check=failed[0]["item"])
