@@ -25,11 +25,11 @@ Use this for any spec, plan or oversized pull request that has to become tickets
 
 ## Design pass
 
-Before writing the body files, spend one short pass naming three things for each ticket:
+Skip this pass for prose-only or documentation-only slices. For every behavior ticket, spend one short pass before writing the body files (keep the notes to at most six short lines):
 
-- Owning module: found by searching the repository, not guessed from the spec or PR title.
-- Files to change: every file the change touches, verified on `origin/main`. List every file found under `Scope and non-goals` (`In:`); if the pass finds files or lines outside the size cap, cut the ticket smaller before opening it, as the size rule requires.
-- Failure paths: check bad input, partial failure, and a state that changes mid-wait. State how the ticket handles them, and make the ticket's proof command exercise at least one failure path.
+- Owning module and data/state owner: found by searching the repository, not guessed from the spec or PR title, naming which file or store owns the state.
+- Files to change and hard invariants: every file the change touches verified on `origin/main`, plus the invariants the change must preserve. List every file found under `Scope and non-goals` (`In:`); if the pass finds files or lines outside the size cap, cut the ticket smaller before opening it, as the size rule requires.
+- Failure paths: check bad input, partial failure, and a state that changes mid-wait. State how the ticket handles them, and make the behavior ticket's proof command exercise at least one failure path.
 
 ## Size rule
 
