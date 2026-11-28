@@ -2323,6 +2323,113 @@ def cmd_set(a):
     print(json.dumps(sorted((set(names) | set(add)) - set(remove))))
 
 
+
+def git_local_reader(repo_dir):
+    pf = close_check_module().proof_file
+
+    def read(path, ref):
+        p = subprocess.run(["git", "-C", repo_dir, "show", f"{ref}:{path}"], capture_output=True, text=True)
+        if p.returncode == 0:
+            return pf.FOUND, p.stdout
+        if "does not exist" in p.stderr or "exists on disk, but not in" in p.stderr:
+            return pf.MISSING, None
+        return pf.ERROR, p.stderr.strip()
+
+    return read
+
+
+def run_preflight(repo, number, pr=None, repo_dir=None, base="origin/main"):
+    import shutil, tempfile
+    repo_dir = os.path.abspath(repo_dir or os.getcwd())
+    rev = lambda r: subprocess.run(["git", "-C", repo_dir, "rev-parse", "--verify", "--end-of-options", f"{r}^{{commit}}"], capture_output=True, text=True)
+    hp, bp = rev("HEAD"), rev(base)
+    head_sha, base_sha = (hp.stdout.strip() if hp.returncode == 0 else ""), (bp.stdout.strip() if bp.returncode == 0 else "")
+    issue, issue_err = None, ""
+    try:
+        issue = fetch_issue(repo, number)
+    except (GhError, RuntimeError, OSError) as exc:
+        issue_err = str(exc)
+
+    cc = close_check_module()
+    if pr is not None:
+        try:
+            item = next(i for i in cc.run_check(repo, pr, number, reader=git_local_reader(repo_dir))["items"] if i["item"] == "scope")
+            scope_ok, scope_detail = item["status"] == cc.PASS, item["detail"]
+        except (RuntimeError, GhError, OSError, StopIteration) as exc:
+            scope_ok, scope_detail = False, f"scope check unreadable: {exc}"
+    elif issue is None or not head_sha or not base_sha:
+        scope_ok, scope_detail = False, (f"ticket unreadable: {issue_err}" if issue is None else f"cannot resolve {base} or HEAD")
+    else:
+        diff = subprocess.run(["git", "-C", repo_dir, "diff", "--name-only", f"{base_sha}...{head_sha}"], capture_output=True, text=True)
+        if diff.returncode != 0:
+            scope_ok, scope_detail = False, f"git diff failed: {diff.stderr.strip()}"
+        else:
+            files = [l.strip() for l in diff.stdout.splitlines() if l.strip()]
+            ev = cc.evidence_dir(cc.proof_file.path_for(cc.ticket_key(issue.get("title") or ""), number))
+            item = cc.item_scope(issue.get("body") or "", files, ev)
+            scope_ok, scope_detail = item["status"] == cc.PASS, item["detail"]
+
+    tmp = tempfile.mkdtemp(prefix="ticket-preflight-")
+    chk = os.path.join(tmp, "checkout")
+    chk_ok, chk_err = False, (hp.stderr or "HEAD could not be resolved").strip()
+    try:
+        if head_sha:
+            c = subprocess.run(["git", "clone", "--shared", "--no-checkout", repo_dir, chk], capture_output=True, text=True)
+            if c.returncode == 0:
+                c = subprocess.run(["git", "-C", chk, "checkout", "--detach", head_sha], capture_output=True, text=True)
+            chk_ok, chk_err = c.returncode == 0, (c.stderr or c.stdout or "").strip()
+
+        if issue is None:
+            proof_ok, proof_detail = False, f"ticket unreadable: {issue_err}"
+        else:
+            try:
+                cmd = proof_run.parse_body(issue.get("body") or "")["cmd"]
+            except ValueError as exc:
+                proof_ok, proof_detail = False, str(exc)
+            else:
+                if cmd.lower().startswith("none (prose)"):
+                    proof_ok, proof_detail = True, "prose ticket (no proof command)"
+                elif not chk_ok:
+                    proof_ok, proof_detail = False, f"clean checkout failed: {chk_err}"
+                else:
+                    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+                    for d, k in (("home", "HOME"), ("coordq", "COORDQ_DIR"), ("journal", "COORD_JOURNAL_DIR"), ("tmp", "TMPDIR")):
+                        env[k] = os.path.join(tmp, d)
+                        os.makedirs(env[k], exist_ok=True)
+                    argv = (["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", "/bin/sh", "-c", cmd]
+                            if os.path.exists("/usr/bin/sandbox-exec") else ["/bin/sh", "-c", cmd])
+                    proc = subprocess.Popen(argv, cwd=chk, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                    try:
+                        out, _ = proc.communicate(timeout=proof_run.TIMEOUT)
+                        rc, timed_out = proc.returncode, False
+                    except subprocess.TimeoutExpired:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        out, _ = proc.communicate()
+                        rc, timed_out = 124, True
+                    proof_ok = rc == 0 and not timed_out
+                    tail = next((l.strip() for l in reversed((out or "").splitlines()) if l.strip()), "")
+                    proof_detail = "exit 0" if proof_ok else (f"timed out after {proof_run.TIMEOUT}s" if timed_out else (f"exit {rc}: {tail[:160]}" if tail else f"exit {rc}"))
+
+        if not base_sha or not chk_ok:
+            merge_ok, merge_detail = False, (f"cannot resolve {base}: {(bp.stderr or '').strip()}" if not base_sha else f"clean checkout failed: {chk_err}")
+        else:
+            mt = subprocess.run(["git", "-C", chk, "merge-tree", "--write-tree", base_sha, head_sha], capture_output=True, text=True)
+            lines = [l.strip() for l in (mt.stdout + "\n" + mt.stderr).splitlines() if l.strip()]
+            merge_ok = mt.returncode == 0
+            merge_detail = f"clean merge with {base} ({base_sha[:8]})" if merge_ok else f"merge conflict with {base}: {('; '.join(l for l in lines if l.startswith('CONFLICT')) or (lines[0] if lines else 'conflict'))[:160]}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [("scope", scope_ok, scope_detail), ("proof", proof_ok, proof_detail), ("merge", merge_ok, merge_detail)]
+
+
+def cmd_preflight(a):
+    repo, number = parse_ref(a.ref)
+    results = run_preflight(repo, number, pr=a.pr, repo_dir=a.repo_dir, base=a.base)
+    for name, ok, detail in results:
+        print(f"{name}: {'PASS' if ok else 'FAIL'} - {detail}")
+    if not all(ok for _, ok, _ in results):
+        sys.exit(1)
+
 def main():
     p = argparse.ArgumentParser(prog="ticket")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2378,6 +2485,12 @@ def main():
     s.add_argument("--reviewer")
     s.add_argument("--stage")
     s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("preflight", help="run scope, proof and merge checks locally")
+    s.add_argument("ref")
+    s.add_argument("--pr", type=int)
+    s.add_argument("--repo-dir")
+    s.add_argument("--base", default="origin/main")
+    s.set_defaults(fn=cmd_preflight)
     s = sub.add_parser("show")
     s.add_argument("ref")
     s.add_argument("--json", action="store_true")

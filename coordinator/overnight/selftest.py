@@ -6944,6 +6944,7 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
+    ticket_preflight()
 
 
 def gatekeep_parallel_reads():
@@ -6982,6 +6983,35 @@ def gatekeep_parallel_reads():
     exact((par, [e["pr"] for e in par], "Refs #2 cannot be read" in par[1]["reason"]),
           (seq, [f"{repo}#{n}" for n in range(1, 5)], True))
     exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
+
+
+def ticket_preflight():
+    ticket = load_ticket()
+    with tempfile.TemporaryDirectory(prefix="preflight-fixture-") as td:
+        origin, work = os.path.join(td, "origin.git"), os.path.join(td, "work")
+        git = lambda cwd, *a: subprocess.run(["git", "-C", cwd, *a], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "init", "--bare", origin], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "clone", origin, work], check=True, capture_output=True, text=True)
+        git(work, "config", "user.email", "t@e.com"); git(work, "config", "user.name", "T"); git(work, "checkout", "-b", "main")
+        Path(work, "app.py").write_text("V=1\n"); Path(work, "other.py").write_text("O=1\n")
+        git(work, "add", "app.py", "other.py"); git(work, "commit", "-m", "base"); git(work, "push", "-u", "origin", "main")
+        body = "## Scope and non-goals\nIn:\n- `app.py`: edit.\nOut: `other.py`.\n\n## Acceptance and proof\nProof command: python3 -c \"import app,sys; sys.exit(0 if app.V==2 else 1)\"\n"
+        issue = {"number": 55, "title": "MO-55 · Preflight", "body": body}
+        check = lambda iss: [(k, ok) for k, ok, _ in ticket.run_preflight("o/r", 55, repo_dir=work)]
+        git(work, "checkout", "-b", "ok"); Path(work, "app.py").write_text("V=2\n"); git(work, "commit", "-am", "ok")
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", True), ("proof", True), ("merge", True)])
+        git(work, "checkout", "-b", "bad-scope", "ok"); Path(work, "other.py").write_text("O=2\n"); git(work, "commit", "-am", "oob")
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", False), ("proof", True), ("merge", True)])
+        git(work, "checkout", "-b", "bad-proof", "origin/main"); Path(work, "app.py").write_text("V=9\n"); git(work, "commit", "-am", "bad")
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", True), ("proof", False), ("merge", True)])
+        git(work, "checkout", "main"); Path(work, "app.py").write_text("V=3\n"); git(work, "commit", "-am", "c"); git(work, "push", "origin", "main")
+        git(work, "checkout", "ok")
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(issue), [("scope", True), ("proof", True), ("merge", False)])
+        with patch.object(ticket, "fetch_issue", side_effect=ticket.GhError("offline", "err")): exact(check(issue), [("scope", False), ("proof", False), ("merge", False)])
+        with patch.object(ticket, "fetch_issue", return_value=issue), patch.object(ticket.close_check_module(), "run_check", return_value={"items": [{"item": "scope", "status": "pass", "detail": "ok"}]}) as rc:
+            exact([(k, ok) for k, ok, _ in ticket.run_preflight("o/r", 55, pr=9, repo_dir=work)], [("scope", True), ("proof", True), ("merge", False)])
+            exact(callable(rc.call_args.kwargs["reader"]), True)
+        exact(git(work, "status", "--porcelain").stdout, "")
 
 
 EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}
