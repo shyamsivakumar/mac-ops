@@ -2958,6 +2958,7 @@ def gatekeep_round_cap():
         Path(scratch, "corrupt.json").write_text("{not json")
         with patch.object(coordq, "LANE_LEDGER", str(Path(scratch) / "corrupt.json")):
             exact(coordq.lane_ledger(), {})
+    gatekeep_parallel_reads()
 
 
 def decisions_board_guard():
@@ -6925,6 +6926,44 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
+
+
+def gatekeep_parallel_reads():
+    coordq, repo = load_coordq(), "proof/repo"
+    config = {"repos": {repo: {"key": "R", "projectId": "fixture"}}}
+    prs = [{"number": n, "draft": False, "state": "open", "title": f"PR {n}", "user": {"login": "me"},
+            "body": (f"Refs #{n}\n" if n in (2, 3) else "") + f"Builder check: PASS {n:040x}",
+            "changed_files": 1, "head": {"sha": f"{n:040x}"}, "base": {"ref": "main"}} for n in range(1, 5)]
+
+    def run_pass(workers, delay):
+        slept = []
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["gh", "api", "user"]:
+                return SimpleNamespace(returncode=0, stdout="me\n", stderr="")
+            ep = argv[-1]
+            if "pulls?state=open" in ep:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([prs]), stderr="")
+            if "git/ref/heads/" in ep:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"object": {"sha": "b" * 40}}]), stderr="")
+            if any(k in ep for k in ("/statuses", "/comments", "/compare/")):
+                if delay:
+                    time.sleep(delay)
+                    slept.append(ep)
+                if "/issues/2/comments" in ep:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+                if "/compare/" in ep:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="transient")
+                return SimpleNamespace(returncode=0, stdout="[[]]", stderr="")
+            raise AssertionError(f"unexpected endpoint: {ep}")
+        with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch),              patch.object(coordq, "LIST_WORKERS", workers), patch.object(coordq, "_base_pins", {}),              patch.object(coordq, "gate_proof", return_value=("none", "", "path")),              patch.object(coordq, "builder_thread_for_issue", return_value=None),              patch.object(coordq.gh_gateway, "run", fake_run),              patch.object(coordq.gh_gateway, "cached_login", lambda _d, read: read()),              contextlib.redirect_stderr(io.StringIO()):
+            t0 = time.monotonic()
+            return list(coordq.gate_candidates(config, {})), time.monotonic() - t0, len(slept)
+
+    seq, _, _ = run_pass(1, 0.0)
+    par, elapsed, slept = run_pass(coordq.LIST_WORKERS, 0.08)
+    exact((par, [e["pr"] for e in par], "Refs #2 cannot be read" in par[1]["reason"]),
+          (seq, [f"{repo}#{n}" for n in range(1, 5)], True))
+    exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
 
 
 EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}

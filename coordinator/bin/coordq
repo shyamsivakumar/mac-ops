@@ -3190,6 +3190,42 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
     return False
 
 
+def _capture(fn):
+    try:
+        return True, fn()
+    except Exception as exc:
+        return False, exc
+
+
+def _take(prefetched, key, fallback):
+    if prefetched is not None and key in prefetched:
+        ok, value = prefetched[key]
+        if ok:
+            return value
+        raise value
+    return fallback()
+
+
+def prefetch_gate_reads(targets):
+    """Run independent per-PR reads in parallel, storing each result or error."""
+    jobs = {}
+    for repo, pr in targets:
+        head, number, body = pr["head"]["sha"], pr["number"], pr.get("body") or ""
+        jobs.setdefault(("checks", repo, head), lambda r=repo, h=head: publisher_checks(r, h))
+        for issue in dict.fromkeys(pr_ticket_refs(pr.get("title") or "", body, repo)):
+            jobs.setdefault(("comments", repo, issue),
+                            lambda r=repo, i=issue: gh_json(f"repos/{r}/issues/{i}/comments?per_page=100"))
+        base = (pr.get("base") or {}).get("ref")
+        jobs.setdefault(("prompt", repo, number, head),
+                        lambda r=repo, n=number, c=pr.get("changed_files"), b=base, h=head:
+                        gate_prompt_state(r, n, c, b, h))
+    if not jobs:
+        return {}
+    with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        futures = {key: pool.submit(_capture, fn) for key, fn in jobs.items()}
+        return {key: fut.result() for key, fut in futures.items()}
+
+
 def gate_candidates(config, rounds=None):
     """The gate candidates and the skips of one gatekeep run.
 
@@ -3226,8 +3262,29 @@ def gate_candidates(config, rounds=None):
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
+    def active_pr(repo, pr):
+        if pr["draft"] or pr.get("state", "open") != "open":
+            return False
+        head, number = pr["head"]["sha"], pr["number"]
+        if gate_rounds_used(repo, number, rounds):
+            return False
+        key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
+        if queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
+            return False
+        return not ((key in queue.get("gatedHeads", {}) or lane_gated(receipts, key))
+                    and gate_thread_to_judge(queue, key, receipts) is None)
+
     with timed("pr_list"), ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
         pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    targets = []
+    for repo in config["repos"]:
+        if repo in pulls:
+            prs, error = pulls[repo]
+            if error:
+                break
+            targets.extend((repo, pr) for pr in prs if active_pr(repo, pr))
+    with timed("pr_reads"):
+        prefetched = prefetch_gate_reads(targets)
     for repo, settings in config["repos"].items():
         if repo not in pulls:
             continue
@@ -3256,7 +3313,7 @@ def gate_candidates(config, rounds=None):
                     continue
             if settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench"):
                 with timed("pr_reads"):
-                    state = publisher_state(publisher_checks(repo, head))
+                    state = publisher_state(_take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head)))
                 if state != "success":
                     print(stamped(f"skip {repo}#{number}: srw/agent-check is {state}, no gate queued"),
                           file=sys.stderr)
@@ -3269,7 +3326,7 @@ def gate_candidates(config, rounds=None):
                 ledger = []
                 try:
                     with timed("pr_reads"):
-                        comments = gh_json(f"repos/{repo}/issues/{issue}/comments?per_page=100")
+                        comments = _take(prefetched, ("comments", repo, issue), lambda: gh_json(f"repos/{repo}/issues/{issue}/comments?per_page=100"))
                 except GhReadError as e:
                     reason = unreadable_ticket_reason(e, issue, body, pr.get("title") or "")
                     print(stamped(f"skip {repo}#{number}: Refs #{issue} cannot be read ({reason})"),
@@ -3327,7 +3384,7 @@ def gate_candidates(config, rounds=None):
                         noted.add((repo, number))
                 # The gatekeep scan is optional polling: the floor applies.
                 with timed("pr_reads"):
-                    checks = publisher_checks(repo, head)
+                    checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head))
                 publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
                 if publisher:
                     passed = publisher_state(checks) == "success"
@@ -3339,8 +3396,7 @@ def gate_candidates(config, rounds=None):
                 with timed("proof"):
                     proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
                 with timed("pr_reads"):
-                    prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                                               (pr.get("base") or {}).get("ref"), head)
+                    prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
                 if prompt == prompt_paths.UNKNOWN:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3360,7 +3416,7 @@ def gate_candidates(config, rounds=None):
                 break
             else:
                 with timed("pr_reads"):
-                    found = gate_request(repo, pr, settings, config, receipts, login)
+                    found = gate_request(repo, pr, settings, config, receipts, login, prefetched=prefetched)
                 if found is DEFER:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3723,8 +3779,7 @@ def check_names_head(body, head, publisher, checks):
                for line in (body or "").splitlines())
 
 
-def gate_request(repo, pr, settings, config, receipts, login, optional=True,
-                 fresh=False):
+def gate_request(repo, pr, settings, config, receipts, login, optional=True, fresh=False, prefetched=None):
     """Return the gate request of one open pull request, or None.
 
     The backstop gates a head the queue's own gatekeeper left alone. The
@@ -3741,14 +3796,13 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True,
         model = reviewer_model(builder_models(thread, runs))
         if model is None:
             return None
-        checks = publisher_checks(repo, head, optional=optional, fresh=fresh)
+        checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
         publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
         if not check_names_head(body, head, publisher, checks):
             return None
         key = f"gate:{repo}#{number}:{head}"
         proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
-        prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                                   (pr.get("base") or {}).get("ref"), head)
+        prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
         if prompt == prompt_paths.UNKNOWN:
             return DEFER
         return key, gate_args(settings, repo, issue, number, head, publisher, model,
@@ -3756,7 +3810,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True,
                                prompt=prompt == prompt_paths.HOLD,
                                base=(pr.get("base") or {}).get("ref") or "main",
                                partial=partial_head(repo, number, pr)), builder_models(thread, runs)
-    checks = publisher_checks(repo, head, optional=optional, fresh=fresh)
+    checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
     publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
     if not check_names_head(body, head, publisher, checks):
         return None
@@ -3765,8 +3819,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True,
         return None
     key = f"gate:{repo}#{number}:{head}"
     proof_state, proof, proof_path = gate_proof(settings, repo, None, head)
-    prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                               (pr.get("base") or {}).get("ref"), head)
+    prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
     if prompt == prompt_paths.UNKNOWN:
         return DEFER
     return key, gate_args(settings, repo, None, number, head, publisher, model,
