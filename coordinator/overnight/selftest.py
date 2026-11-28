@@ -6944,6 +6944,7 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
+    hot_file_guard()
 
 
 def gatekeep_parallel_reads():
@@ -6982,6 +6983,53 @@ def gatekeep_parallel_reads():
     exact((par, [e["pr"] for e in par], "Refs #2 cannot be read" in par[1]["reason"]),
           (seq, [f"{repo}#{n}" for n in range(1, 5)], True))
     exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
+
+
+def hot_file_guard():
+    ticket = load_ticket()
+    cfg = ticket.load_config()
+    repo = "shyamsivakumar/mac-ops"
+    hot = cfg["repos"][repo].get("hotFiles", [])
+    exact(("coordinator/bin/coordq" in hot, "coordinator/overnight/selftest.py" in hot), (True, True))
+    body = "\n".join([
+        "## Goal and why\nFix queue.", "## Context\nQueue.",
+        "## Scope and non-goals\nIn:\n- `coordinator/bin/coordq`: edit.\nOut: none.\nSize: about 10 code lines, 1 code files.",
+        "## Design fit\nRequires: origin/main. Provides: fix.", "## Blocked by\nNone.",
+        "## Acceptance and proof\nProof command: true", "## CI\nLocal.", "## Must not cause\nNothing.",
+        "## Data/secrets and stop conditions\nNone.", "## Rollback\nRevert.", "## Gate\nAstra.", "## Finish\nReport.",
+    ])
+    issue = {"number": 2002, "title": "MO-2002 · Second hot-file ticket", "state": "OPEN", "body": body,
+             "url": "https://github.com/shyamsivakumar/mac-ops/issues/2002",
+             "labels": [{"name": "stage:todo"}, {"name": "type:risky"}, {"name": "priority:2"}], "comments": []}
+    pr_list = [[{"number": 10, "body": "Refs #2001", "files": [{"path": "coordinator/bin/coordq"}]}]]
+    pr_calls = []
+
+    def fake_gh(args, fresh=False):
+        if args[:2] == ["pr", "list"]:
+            pr_calls.append(list(args))
+            if pr_list[0] is None:
+                raise ticket.GhError("offline", "api unavailable")
+            return pr_list[0]
+        if args[:2] == ["issue", "list"]:
+            return []
+        return []
+
+    with patch.object(ticket, "gh_json", side_effect=fake_gh),          patch.object(ticket, "pull_guard_reasons", return_value=[]),          patch.object(ticket, "blockers_of", return_value=[]),          patch.object(ticket, "text_blocker_reasons", return_value=[]):
+        try:
+            ticket.validate_start(cfg, repo, issue)
+            raise AssertionError("expected hot file refusal while PR #10 is open")
+        except ticket.Refuse as exc:
+            exact(str(exc), "hot file coordinator/bin/coordq is changed by open PR #10")
+        exact(len(pr_calls), 1)
+        pr_list[0] = []
+        started = ticket.validate_start(cfg, repo, issue)
+        exact(started["number"], 2002)
+        pr_list[0] = None
+        try:
+            ticket.validate_start(cfg, repo, issue)
+            raise AssertionError("expected refusal on unreadable PR list")
+        except ticket.Refuse as exc:
+            exact("unreadable" in str(exc), True)
 
 
 EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}

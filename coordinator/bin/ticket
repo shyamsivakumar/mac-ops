@@ -1317,20 +1317,44 @@ def ledger_of(issue, login):
     return entries
 
 
-def scope_overlap(repo, issue, alongside=False):
+def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):
         return name == other or alongside and (name.endswith("/") and other.startswith(name)
                                                or other.endswith("/") and name.startswith(other))
+
+    def hot_match(path, token):
+        return path == token or (token.endswith("/") and path.startswith(token))
 
     own = scope_files(issue["body"], alongside)
     if not own:
         if alongside:
             raise Refuse("--alongside needs a Scope In that names a readable file")
         return []
+    hot = {p.removeprefix("./") for p in (hot_files or ())}
+    own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
+    try:
+        prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
+                       "--limit", "100"], fresh=alongside)
+    except GhError as exc:
+        if own_hot:
+            raise Refuse(f"open PR list was unreadable: {exc}") from exc
+        raise
+    if own_hot:
+        if not isinstance(prs, list) or len(prs) >= 100:
+            raise Refuse("open PR list was unreadable or truncated at 100 PRs")
+        for pull in sorted(prs, key=lambda p: p.get("number", 0) if isinstance(p, dict) else 0):
+            if not isinstance(pull, dict) or not isinstance(pull.get("number"), int) or not isinstance(pull.get("files"), list):
+                raise Refuse("open PR list was unreadable (malformed PR entry)")
+            if references_issue(pull.get("body"), issue["number"], repo):
+                continue
+            for entry in pull["files"]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    raise Refuse("open PR list was unreadable (malformed file entry)")
+                path = entry["path"].removeprefix("./")
+                if path in own_hot:
+                    raise Refuse(f"hot file {path} is changed by open PR #{pull['number']}")
     started = gh_json(["issue", "list", "-R", repo, "--label", STARTED_LABEL, "--state", "open",
                        "--json", "number,body", "--limit", "100"], fresh=alongside)
-    prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
-                   "--limit", "100"], fresh=alongside)
     if max(len(started), len(prs)) >= 100:
         raise Refuse(f"{repo} has 100 or more open started tickets or pull requests")
     hits = set()
@@ -1404,7 +1428,7 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False):
         raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
     if reasons:
         raise Refuse("text blockers: " + "; ".join(reasons))
-    overlaps = scope_overlap(repo, issue, alongside)
+    overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
         raise Overlap(overlaps)
     builder, reviewer = resolve_models(cfg, t)
