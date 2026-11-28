@@ -1735,6 +1735,14 @@ def api_budget():
             lane.board_snapshot(ledger)
             exact(ledger["_pass"], number)
             exact(len(commands), ((number - 1) // 5 + 1) * 3)
+    # A partial snapshot missing any repo in LANE_REPOS must be treated as stale and refreshed.
+    other = "fixture/other"
+    partial_ledger = {"_pass": 10, "_board_snapshot": {"tickets": [], "repos": {repo: {"prs": [], "issues": []}}, "refreshed_pass": 10}}
+    commands.clear()
+    with patch.object(lane, "LANE_REPOS", [repo, other]), patch.object(lane, "read_json", side_effect=read):
+        refreshed = lane.board_snapshot(partial_ledger)
+        exact(sorted(refreshed["repos"].keys()), sorted([repo, other]))
+        exact(len(commands), 5)
     now = dt.datetime(2026, 11, 16, tzinfo=dt.timezone.utc)
     class Clock(dt.datetime):
         @classmethod
@@ -2808,6 +2816,35 @@ def overnight_act():
         exact((act(Path(scratch), stop_during_wait=True), [c for c in calls if isinstance(c, tuple)]), (0, []))
     with tempfile.TemporaryDirectory() as scratch, patch.object(runner.time, "monotonic", side_effect=[0, 0, 1000, 1000, 1000]):
         exact((act(Path(scratch), lock=False), [c for c in calls if isinstance(c, tuple)]), (0, []))
+    # cmd_act merges into an existing multi-repo snapshot and never persists a 1-repo snapshot.
+    other_repo = "shyamsivakumar/strategy-replay-workbench"
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        (root / "run").mkdir(exist_ok=True)
+        (root / ".coordinator").mkdir(exist_ok=True)
+        (root / ".coordinator" / "tickets.json").write_text(json.dumps({"repos": {repo: {"key": "MO"}, other_repo: {"key": "SRW"}}}))
+        args = argparse.Namespace(ref=f"{repo}#7", after="", wait=900, root=str(root))
+        saved = []
+        full_prior = {"_pass": 20, "_board_snapshot": {"tickets": ["old"], "refreshed_pass": 19, "repos": {
+            repo: {"prs": [{"number": 1}], "issues": []}, other_repo: {"prs": [{"number": 2}], "issues": [{"number": 3}]}}}}
+        fresh_one = {"tickets": ["new"], "refreshed_pass": 21, "repos": {repo: {"prs": [{"number": 7}], "issues": []}}}
+        def fake_bs(ldg, force=False):
+            ldg["_pass"] = ldg.get("_pass", 0) + 1
+            ldg["_board_snapshot"] = fresh_one
+            return fresh_one
+        for initial, expected_repos in [(full_prior, sorted([repo, other_repo])), ({}, None), ({"_pass": 5, "_board_snapshot": {"repos": {repo: {"prs": [], "issues": []}}}}, None)]:
+            saved.clear()
+            ldg = json.loads(json.dumps(initial))
+            with patch.object(runner, "load_policy", return_value=({"repos": [repo, other_repo]}, "")),                  patch.object(runner, "cycle_allow", return_value=[repo, other_repo]),                  patch.object(runner, "take_shift_lock", return_value=(3, "")),                  patch.object(runner, "release_shift_lock"),                  patch.object(runner.Path, "home", return_value=root),                  patch.object(lane, "load_ledger", return_value=ldg),                  patch.object(lane, "save_ledger", side_effect=lambda d: saved.append(json.loads(json.dumps(d)))),                  patch.object(lane, "board_snapshot", side_effect=fake_bs),                  patch.object(lane, "act_on_pr", return_value="merged"),                  patch.object(lane, "print", create=True),                  patch.object(runner, "emit"),                  patch.object(lane, "LANE_REPOS", [repo, other_repo]):
+                exact(runner.cmd_act(args), 0)
+            exact(len(saved), 1)
+            if expected_repos is None:
+                exact("_board_snapshot" in saved[0], False)
+            else:
+                exact(sorted(saved[0]["_board_snapshot"]["repos"].keys()), expected_repos)
+                exact(saved[0]["_board_snapshot"]["repos"][repo]["prs"], [{"number": 7}])
+                exact(saved[0]["_board_snapshot"]["repos"][other_repo]["prs"], [{"number": 2}])
+                exact(saved[0]["_pass"], 20)
 
 
 def gatekeep_round_cap():
@@ -2958,6 +2995,7 @@ def gatekeep_round_cap():
         Path(scratch, "corrupt.json").write_text("{not json")
         with patch.object(coordq, "LANE_LEDGER", str(Path(scratch) / "corrupt.json")):
             exact(coordq.lane_ledger(), {})
+    gatekeep_parallel_reads()
 
 
 def decisions_board_guard():
@@ -3436,6 +3474,24 @@ def refill_busy():
     exact(refill_calls({"o/r": 1}, (0, "started")), [(1, False, False)])
     exact(refill_calls({"o/r": 2}, (0, "started")), [(1, False, False), (2, False, True)])
     exact(len(refill_calls({}, (2, "refused: no"))), 3)
+    def refill_many(numbers, responder, max_attempts=40):
+        asked = []
+        board = coordq.Candidates([{**todo, "number": n, "title": str(n)} for n in numbers], [], (), {}, {"o/r": 1})
+        with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch), \
+             patch.object(coordq, "REFILL_MAX", max_attempts), \
+             patch.object(coordq, "board_candidates", return_value=board), patch.object(coordq, "used_slots", return_value=0), \
+             patch.object(coordq, "cap", return_value=9), patch.object(coordq, "last_refill", return_value=None), \
+             patch.object(coordq, "ticket_start", side_effect=lambda r, n, *rest: asked.append(n) or responder(n)):
+            coordq.refill(SimpleNamespace(dry_run=False))
+            state = json.loads(Path(scratch, coordq.REFILL_STATE_FILE).read_text())
+        return asked, state
+    asked, state = refill_many(range(1, 8), lambda n: (0, "started") if n == 7 else (
+        2, "refused: blocked by open o/r#99" if n <= 3 else "refused: text blockers: waiting on X"))
+    exact(asked, [1, 2, 3, 4, 5, 6, 7])
+    exact(sorted(state["refusals"]), [f"o/r#{n}" for n in range(1, 7)])
+    exact(refill_many(range(1, 8), lambda n: (2, "refused: no"))[0], [1, 2, 3, 4, 5])
+    exact(refill_many(range(1, 10), lambda n: (2, "refused: blocked by open o/r#99"), max_attempts=7)[0],
+          [1, 2, 3, 4, 5, 6, 7])
     started = [{**todo, "number": n, "labels": [{"name": "stage:started"}]} for n in (5, 6, 7)]
     exact([row["number"] for row in coordq.stale_started(started, {"o/r#5", "o/r#pr9"}, {}, {"o/r": {9: {7}}})], [6])
     def limit(value):
@@ -5104,6 +5160,8 @@ def key_mint():
                   ["MO-9", "MO-9", "MO-9"])
 
 def close_evidence():
+    close_check_card()
+    gate_removed_tests()
     check = load_ticket().close_check_module()
     head = "a" * 40
     ticket_body = "In: coordinator/bin/close_check.py."
@@ -6925,6 +6983,169 @@ def held_merge():
                     raise AssertionError("a held send was queued")
         exact(err.getvalue().count("o/r#7 is held for Shyam (loop code hold)"), 4)
         exact(os.listdir(queue_dir), [])
+    hot_file_guard()
+
+
+def close_check_card():
+    ticket = load_ticket()
+    head, merge = "b" * 40, "c" * 40
+    items = [{"item": "scope", "status": "fail", "detail": "outside scope"}]
+    fake_check = SimpleNamespace(run_check=lambda *a, **k: {"items": items},
+                                 blocking=lambda rows: rows,
+                                 report=lambda rows, label: f"{label}: FAIL scope")
+    with tempfile.TemporaryDirectory() as scratch:
+        board = Path(scratch, "decisions.json")
+        board.write_text('{"items": []}\n')
+        jdir = Path(scratch, "journal")
+        comments, sends = [], []
+        args = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1")
+        pull = {"state": "MERGED", "headRefOid": head, "body": "Refs #524", "mergeCommit": {"oid": merge}}
+        gate = {"items": [{"type": "assistant_message", "text": f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"}]}
+        with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(board), "COORD_JOURNAL_DIR": str(jdir)}),              patch.object(ticket, "gh", lambda cmd, **k: comments.append(cmd) or ""),              patch.object(ticket, "gh_json", lambda cmd: pull),              patch.object(ticket, "t3_call", lambda *a: gate),              patch.object(ticket, "run", lambda *a, **k: sends.append(a)),              patch.object(ticket, "close_check_module", lambda: fake_check):
+            for _ in range(2):
+                try:
+                    ticket.cmd_close(args)
+                except ticket.Refuse:
+                    pass
+                else:
+                    raise AssertionError("failed close check did not refuse")
+            exact((len(json.loads(board.read_text())["items"]), len(sends), len(comments)), (1, 0, 2))
+            dry = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1", dry_run=True)
+            before = board.read_text()
+            try:
+                ticket.cmd_close(dry)
+            except ticket.Refuse:
+                pass
+            exact((board.read_text(), len(comments)), (before, 2))
+            with patch.object(ticket.alarms, "route_update", return_value="failed"), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    ticket.cmd_close(args)
+                except SystemExit as exc:
+                    exact(exc.code != 0, True)
+                else:
+                    raise AssertionError("failed owner card did not exit non-zero")
+            exact((len(sends), len(comments)), (0, 3))
+
+
+def gate_removed_tests():
+    gate_policy = importlib.import_module("gate_policy")
+    brief = gate_policy.build_gate_brief({"key": "MO"}, "shyamsivakumar/fixture", 1, 2, "a" * 40, False)
+    exact(("removes test or selftest lines" in brief, "fixture lines" in brief), (True, True))
+
+
+def gatekeep_parallel_reads():
+    coordq, repo = load_coordq(), "proof/repo"
+    config = {"repos": {repo: {"key": "R", "projectId": "fixture"}}}
+    prs = [{"number": n, "draft": False, "state": "open", "title": f"PR {n}", "user": {"login": "me"},
+            "body": (f"Refs #{n}\n" if n in (2, 3) else "") + f"Builder check: PASS {n:040x}",
+            "changed_files": 1, "head": {"sha": f"{n:040x}"}, "base": {"ref": "main"}} for n in range(1, 5)]
+
+    def run_pass(workers, delay):
+        slept = []
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["gh", "api", "user"]:
+                return SimpleNamespace(returncode=0, stdout="me\n", stderr="")
+            ep = argv[-1]
+            if "pulls?state=open" in ep:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([prs]), stderr="")
+            if "git/ref/heads/" in ep:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"object": {"sha": "b" * 40}}]), stderr="")
+            if any(k in ep for k in ("/statuses", "/comments", "/compare/")):
+                if delay:
+                    time.sleep(delay)
+                    slept.append(ep)
+                if "/issues/2/comments" in ep:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
+                if "/compare/" in ep:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="transient")
+                return SimpleNamespace(returncode=0, stdout="[[]]", stderr="")
+            raise AssertionError(f"unexpected endpoint: {ep}")
+        with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch),              patch.object(coordq, "LIST_WORKERS", workers), patch.object(coordq, "_base_pins", {}),              patch.object(coordq, "gate_proof", return_value=("none", "", "path")),              patch.object(coordq, "builder_thread_for_issue", return_value=None),              patch.object(coordq.gh_gateway, "run", fake_run),              patch.object(coordq.gh_gateway, "cached_login", lambda _d, read: read()),              contextlib.redirect_stderr(io.StringIO()):
+            t0 = time.monotonic()
+            return list(coordq.gate_candidates(config, {})), time.monotonic() - t0, len(slept)
+
+    seq, _, _ = run_pass(1, 0.0)
+    par, elapsed, slept = run_pass(coordq.LIST_WORKERS, 0.08)
+    exact((par, [e["pr"] for e in par], "Refs #2 cannot be read" in par[1]["reason"]),
+          (seq, [f"{repo}#{n}" for n in range(1, 5)], True))
+    exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
+
+
+def hot_file_guard():
+    ticket = load_ticket()
+    cfg = ticket.load_config()
+    repo = "shyamsivakumar/mac-ops"
+    hot = cfg["repos"][repo].get("hotFiles", [])
+    exact(("coordinator/bin/coordq" in hot, "coordinator/overnight/selftest.py" in hot), (True, True))
+    body = "\n".join([
+        "## Goal and why\nFix queue.", "## Context\nQueue.",
+        "## Scope and non-goals\nIn:\n- `coordinator/bin/coordq`: edit.\nOut: none.\nSize: about 10 code lines, 1 code files.",
+        "## Design fit\nRequires: origin/main. Provides: fix.", "## Blocked by\nNone.",
+        "## Acceptance and proof\nProof command: true", "## CI\nLocal.", "## Must not cause\nNothing.",
+        "## Data/secrets and stop conditions\nNone.", "## Rollback\nRevert.", "## Gate\nAstra.", "## Finish\nReport.",
+    ])
+    issue = {"number": 2002, "title": "MO-2002 · Second hot-file ticket", "state": "OPEN", "body": body,
+             "url": "https://github.com/shyamsivakumar/mac-ops/issues/2002",
+             "labels": [{"name": "stage:todo"}, {"name": "type:risky"}, {"name": "priority:2"}], "comments": []}
+    pr_list = [[{"number": 10, "body": "Refs #2001", "files": [{"path": "coordinator/bin/coordq"}]}]]
+    pr_calls = []
+
+    def fake_gh(args, fresh=False):
+        if args[:2] == ["pr", "list"]:
+            pr_calls.append(list(args))
+            if pr_list[0] is None:
+                raise ticket.GhError("offline", "api unavailable")
+            return pr_list[0]
+        if args[:2] == ["issue", "list"]:
+            return []
+        return []
+
+    with patch.object(ticket, "gh_json", side_effect=fake_gh),          patch.object(ticket, "pull_guard_reasons", return_value=[]),          patch.object(ticket, "blockers_of", return_value=[]),          patch.object(ticket, "text_blocker_reasons", return_value=[]):
+        try:
+            ticket.validate_start(cfg, repo, issue)
+            raise AssertionError("expected hot file refusal while PR #10 is open")
+        except ticket.Refuse as exc:
+            exact(str(exc), "hot file coordinator/bin/coordq is changed by open PR #10")
+        exact(len(pr_calls), 1)
+        pr_list[0] = []
+        started = ticket.validate_start(cfg, repo, issue)
+        exact(started["number"], 2002)
+        pr_list[0] = None
+        try:
+            ticket.validate_start(cfg, repo, issue)
+            raise AssertionError("expected refusal on unreadable PR list")
+        except ticket.Refuse as exc:
+            exact("unreadable" in str(exc), True)
+
+
+def ticket_preflight():
+    ticket = load_ticket()
+    with tempfile.TemporaryDirectory(prefix="preflight-fixture-") as td:
+        origin, work = os.path.join(td, "origin.git"), os.path.join(td, "work")
+        git = lambda cwd, *a: subprocess.run(["git", "-C", cwd, *a], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "init", "--bare", origin], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "clone", origin, work], check=True, capture_output=True, text=True)
+        git(work, "config", "user.email", "t@e.com"); git(work, "config", "user.name", "T"); git(work, "checkout", "-b", "main")
+        Path(work, "app.py").write_text("V=1\n"); Path(work, "other.py").write_text("O=1\n")
+        git(work, "add", "app.py", "other.py"); git(work, "commit", "-m", "base"); git(work, "push", "-u", "origin", "main")
+        body = "## Scope and non-goals\nIn:\n- `app.py`: edit.\nOut: `other.py`.\n\n## Acceptance and proof\nProof command: python3 -c \"import app,sys; sys.exit(0 if app.V==2 else 1)\"\n"
+        issue = {"number": 55, "title": "MO-55 · Preflight", "body": body}
+        check = lambda **kw: [(k, ok) for k, ok, _ in ticket.run_preflight("o/r", 55, repo_dir=work, **kw)]
+        git(work, "checkout", "-b", "ok"); Path(work, "app.py").write_text("V=2\n"); git(work, "commit", "-am", "ok")
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(), [("scope", True), ("proof", True), ("merge", True)])
+        git(work, "checkout", "-b", "bad-scope", "ok"); Path(work, "other.py").write_text("O=2\n"); git(work, "commit", "-am", "oob")
+        with patch.object(ticket, "fetch_issue", return_value=issue), patch.object(ticket.close_check_module(), "gh_json", return_value={"baseRefName": "main", "body": "Refs #55"}):
+            exact(check(), [("scope", False), ("proof", True), ("merge", True)])
+            exact(check(pr=9), [("scope", False), ("proof", True), ("merge", True)])
+        git(work, "checkout", "-b", "bad-proof", "origin/main"); Path(work, "app.py").write_text("V=9\n"); git(work, "commit", "-am", "bad")
+        with patch.object(ticket, "fetch_issue", return_value=issue): exact(check(), [("scope", True), ("proof", False), ("merge", True)])
+        git(work, "checkout", "main"); Path(work, "app.py").write_text("V=3\n"); git(work, "commit", "-am", "c"); git(work, "push", "origin", "main")
+        git(work, "checkout", "ok")
+        with patch.object(ticket, "fetch_issue", return_value=issue), patch.object(ticket.close_check_module(), "gh_json", return_value={"baseRefName": "main", "body": "Refs #55"}):
+            exact(check(), [("scope", True), ("proof", True), ("merge", False)])
+            exact(check(pr=9), [("scope", True), ("proof", True), ("merge", False)])
+        with patch.object(ticket, "fetch_issue", side_effect=ticket.GhError("offline", "err")): exact(check(), [("scope", False), ("proof", False), ("merge", False)])
+        exact(git(work, "status", "--porcelain").stdout, "")
 
 
 EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}

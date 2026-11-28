@@ -107,18 +107,42 @@ def size_text(files, cap_lines, cap_files):
 
 def edited_proof_or_test(files):
     return [f["filename"] for f in files
-            if f.get("status") != "added" and not f["filename"].startswith(SIZE_EXCLUDED_PREFIXES)
-            and (is_test_file(f) or "proof" in f["filename"].rsplit("/", 1)[-1])]
+            if f.get("status") != "added"
+            and (is_test_file(f) or "proof" in f["filename"].rsplit("/", 1)[-1]
+                 or f["filename"].startswith("evidence/"))]
 
 
 def diff_files(base="origin/main", cwd=None):
     def git(*args):
         return subprocess.run(["git", *args, f"{base}...HEAD"], capture_output=True, text=True, check=True, cwd=cwd).stdout
-    added = {line.split("\t", 1)[1]: line[0] == "A" for line in git("diff", "--no-renames", "--name-status").splitlines()}
-    files = []
-    for line in git("diff", "--no-renames", "--numstat").splitlines():
-        plus, minus, name = line.split("\t", 2)
-        files.append({"filename": name, "status": "added" if added[name] else "modified",
+    ns = [x for x in git("diff", "--name-status", "-z").split("\0") if x]
+    added, i = {}, 0
+    while i < len(ns):
+        code = ns[i]
+        if code.startswith(("R", "C")):
+            if i + 2 >= len(ns):
+                raise ValueError(f"truncated rename status: {code}")
+            added[ns[i + 2]] = False
+            i += 3
+        else:
+            if i + 1 >= len(ns):
+                raise ValueError(f"truncated status: {code}")
+            added[ns[i + 1]] = code == "A"
+            i += 2
+    raw = git("diff", "--numstat", "-z").split("\0")
+    if raw and raw[-1] == "":
+        raw.pop()
+    files, j = [], 0
+    while j < len(raw):
+        plus, minus, name = raw[j].split("\t", 2)
+        if name == "":
+            if j + 2 >= len(raw):
+                raise ValueError(f"truncated rename numstat: {raw[j]}")
+            name = raw[j + 2]
+            j += 3
+        else:
+            j += 1
+        files.append({"filename": name, "status": "added" if added.get(name, False) else "modified",
                       "additions": int(plus) if plus != "-" else 0, "deletions": int(minus) if minus != "-" else 0})
     return files
 
@@ -266,6 +290,7 @@ Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{
 {proof_text}
 Re-read prior gate findings and say whether each is resolved.
 Tag findings critical, major, minor with file:line. Runtime changes outside the task, unrelated test weakening, circular proof and workflow files are major; secrets are critical.
+List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding.
 {GATE_BAR}
 {ANSWER_FORMAT}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.

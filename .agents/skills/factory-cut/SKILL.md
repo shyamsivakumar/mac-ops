@@ -16,11 +16,20 @@ Use this for any spec, plan or oversized pull request that has to become tickets
    - A file over 150 lines splits by function group inside the same file, one group per ticket.
    - Proof scripts, fixtures and evidence ride with the ticket that needs them. They do not count: the cap is runtime code lines only, and the builder pastes `Runtime code lines: <n>` and `Proof lines: <n>` in the PR body.
    - Never use `type:large` to get past the cap.
-4. Give each behavior ticket one proof command that is red on `origin/main` for the reason the ticket fixes (the proof section below).
-5. Write one body file per ticket from the template, in dependency order.
-6. Chain with Blocked by: each ticket names the real issue number of the ticket it needs, not a title or a plan key.
-7. Dry-run every body, then open them in order.
-8. For a re-cut, comment once on the pull request, "Superseded by #<a>, #<b>, ...", and leave it open.
+4. Run the short design pass below for each cut piece before writing any body file.
+5. Give each behavior ticket one proof command that is red on `origin/main` for the reason the ticket fixes and exercises one failure path from the design pass (the proof section below).
+6. Write one body file per ticket from the template, in dependency order, with `Scope and non-goals` listing every file the design pass found.
+7. Chain with Blocked by: each ticket names the real issue number of the ticket it needs, not a title or a plan key.
+8. Dry-run every body, then open them in order.
+9. For a re-cut, comment once on the pull request, "Superseded by #<a>, #<b>, ...", and leave it open.
+
+## Design pass
+
+Skip this pass for prose-only or documentation-only slices. For every behavior ticket, spend one short pass before writing the body files (keep the notes to at most six short lines):
+
+- Owning module and data/state owner: found by searching the repository, not guessed from the spec or PR title, naming which file or store owns the state.
+- Files to change and hard invariants: every file the change touches verified on `origin/main`, plus the invariants the change must preserve. List every file found under `Scope and non-goals` (`In:`); if the pass finds files or lines outside the size cap, cut the ticket smaller before opening it, as the size rule requires.
+- Failure paths: check bad input, partial failure, and a state that changes mid-wait. State how the ticket handles them, and make the behavior ticket's proof command exercise at least one failure path.
 
 ## Size rule
 
