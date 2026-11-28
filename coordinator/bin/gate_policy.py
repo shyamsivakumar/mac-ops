@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -66,6 +67,13 @@ def partial_claim(body):
     return NEXT_HEADING.split(text[heading.end():], 1)[0].strip() if heading else ""
 
 
+def is_test_file(f):
+    name = f["filename"]
+    base = name.rsplit("/", 1)[-1]
+    return (base.startswith("test_") or base.endswith("_test.py")
+            or "selftest" in name or "tests" in name.split("/"))
+
+
 def counted_code_file(f):
     name = f["filename"]
     base = name.rsplit("/", 1)[-1]
@@ -73,9 +81,7 @@ def counted_code_file(f):
         return False
     if "fixtures" in name.split("/") or "proof" in base:
         return False
-    is_test = (base.startswith("test_") or base.endswith("_test.py")
-               or "selftest" in name or "tests" in name.split("/"))
-    if f.get("status") != "added" and is_test:
+    if f.get("status") != "added" and is_test_file(f):
         return False
     return True
 
@@ -83,6 +89,62 @@ def counted_code_file(f):
 def code_size(files):
     code = [f for f in files if counted_code_file(f)]
     return sum(f["additions"] + f["deletions"] for f in code), len(code)
+
+
+def size_numbers(files):
+    proof = [f for f in files if not counted_code_file(f) and not f["filename"].startswith("docs/")
+             and (f["filename"].startswith("evidence/") or not f["filename"].endswith(".md"))]
+    runtime, count = code_size(files)
+    return {"runtime": runtime, "proof": sum(f["additions"] + f["deletions"] for f in proof), "files": count}
+
+
+def size_text(files, cap_lines, cap_files):
+    n = size_numbers(files)
+    return (f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in "
+            f"{n['files']} code files (caps {cap_lines} lines, {cap_files} files); proof, fixture and evidence lines {n['proof']}. "
+            "The cap counts runtime code only.")
+
+
+def edited_proof_or_test(files):
+    return [f["filename"] for f in files
+            if f.get("status") != "added"
+            and (is_test_file(f) or "proof" in f["filename"].rsplit("/", 1)[-1]
+                 or f["filename"].startswith("evidence/"))]
+
+
+def diff_files(base="origin/main", cwd=None):
+    def git(*args):
+        return subprocess.run(["git", *args, f"{base}...HEAD"], capture_output=True, text=True, check=True, cwd=cwd).stdout
+    ns = [x for x in git("diff", "--name-status", "-z").split("\0") if x]
+    added, i = {}, 0
+    while i < len(ns):
+        code = ns[i]
+        if code.startswith(("R", "C")):
+            if i + 2 >= len(ns):
+                raise ValueError(f"truncated rename status: {code}")
+            added[ns[i + 2]] = False
+            i += 3
+        else:
+            if i + 1 >= len(ns):
+                raise ValueError(f"truncated status: {code}")
+            added[ns[i + 1]] = code == "A"
+            i += 2
+    raw = git("diff", "--numstat", "-z").split("\0")
+    if raw and raw[-1] == "":
+        raw.pop()
+    files, j = [], 0
+    while j < len(raw):
+        plus, minus, name = raw[j].split("\t", 2)
+        if name == "":
+            if j + 2 >= len(raw):
+                raise ValueError(f"truncated rename numstat: {raw[j]}")
+            name = raw[j + 2]
+            j += 3
+        else:
+            j += 1
+        files.append({"filename": name, "status": "added" if added.get(name, False) else "modified",
+                      "additions": int(plus) if plus != "-" else 0, "deletions": int(minus) if minus != "-" else 0})
+    return files
 
 
 def partial_state(body, read_files):
@@ -179,7 +241,7 @@ def manual_gate_ending():
     return "Do not merge or close; Shyam merges passed PRs himself." + NO_LATER_MERGE
 
 
-def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None):
+def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None):
     import proof_file
     mode = merge_mode(repo, settings, ascend_override)
     merge = (PROMPT_NO_MERGE + NO_LATER_MERGE if prompt else
@@ -219,6 +281,8 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
     source = "ticket" if issue is not None else "PR description"
     proof_text = proof_file.section(proof_state or (proof_file.FOUND if proof else proof_file.MISSING),
                                     proof, proof_path)
+    if sizes:
+        proof_text += "\n" + sizes
     message = f"""{label} {'review only' if prompt else 'review and merge'} · #{number} {head}
 Type: review gate · finish in 4 minutes. Task: {task}
 Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`. Check out nothing. Do NOT rerun the suite.
