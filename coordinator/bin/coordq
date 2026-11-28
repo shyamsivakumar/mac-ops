@@ -1812,6 +1812,17 @@ def is_refusal(code, out):
     return any(line.startswith(REFUSE_PREFIX) for line in out.splitlines())
 
 
+def is_blocker_refusal(out):
+    """True when the refusal is for an open or text blocker, so it does not
+    spend the repository's per-pass retry budget."""
+    for line in out.splitlines():
+        if line.startswith(REFUSE_PREFIX):
+            reason = line[len(REFUSE_PREFIX):].strip()
+            if reason.startswith(("blocked by", "text blockers")):
+                return True
+    return False
+
+
 def load_refill_state():
     """The refusals of the earlier passes and the count of the passes."""
     try:
@@ -1959,10 +1970,11 @@ def refill(a):
             number = candidate["number"]
             code, out = ticket_start(repo, number, a.dry_run, bool(active) or started.get(repo, 0) > 0)
             attempted += 1
-            tries[repo] = tries.get(repo, 0) + 1
             examined += 1
             if code != 0:
                 if is_refusal(code, out):
+                    if not is_blocker_refusal(out):
+                        tries[repo] = tries.get(repo, 0) + 1
                     refusals[key] = {"state": board_state, "reason": one_line(out)[:200],
                                      "at": time.time(), "pass": pass_no}
                     pass_refusals.append({"key": key, "reason": one_line(out)[:200]})
@@ -1974,6 +1986,7 @@ def refill(a):
                     tries[repo] = 5
                     log(f"refill could not check {key}: {one_line(out)[:200]}")
                 continue
+            tries[repo] = tries.get(repo, 0) + 1
             filled += 1
             started[repo] = started.get(repo, 0) + 1
             refusals.pop(key, None)

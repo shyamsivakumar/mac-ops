@@ -3436,6 +3436,24 @@ def refill_busy():
     exact(refill_calls({"o/r": 1}, (0, "started")), [(1, False, False)])
     exact(refill_calls({"o/r": 2}, (0, "started")), [(1, False, False), (2, False, True)])
     exact(len(refill_calls({}, (2, "refused: no"))), 3)
+    def refill_many(numbers, responder, max_attempts=40):
+        asked = []
+        board = coordq.Candidates([{**todo, "number": n, "title": str(n)} for n in numbers], [], (), {}, {"o/r": 1})
+        with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch), \
+             patch.object(coordq, "REFILL_MAX", max_attempts), \
+             patch.object(coordq, "board_candidates", return_value=board), patch.object(coordq, "used_slots", return_value=0), \
+             patch.object(coordq, "cap", return_value=9), patch.object(coordq, "last_refill", return_value=None), \
+             patch.object(coordq, "ticket_start", side_effect=lambda r, n, *rest: asked.append(n) or responder(n)):
+            coordq.refill(SimpleNamespace(dry_run=False))
+            state = json.loads(Path(scratch, coordq.REFILL_STATE_FILE).read_text())
+        return asked, state
+    asked, state = refill_many(range(1, 8), lambda n: (0, "started") if n == 7 else (
+        2, "refused: blocked by open o/r#99" if n <= 3 else "refused: text blockers: waiting on X"))
+    exact(asked, [1, 2, 3, 4, 5, 6, 7])
+    exact(sorted(state["refusals"]), [f"o/r#{n}" for n in range(1, 7)])
+    exact(refill_many(range(1, 8), lambda n: (2, "refused: no"))[0], [1, 2, 3, 4, 5])
+    exact(refill_many(range(1, 10), lambda n: (2, "refused: blocked by open o/r#99"), max_attempts=7)[0],
+          [1, 2, 3, 4, 5, 6, 7])
     started = [{**todo, "number": n, "labels": [{"name": "stage:started"}]} for n in (5, 6, 7)]
     exact([row["number"] for row in coordq.stale_started(started, {"o/r#5", "o/r#pr9"}, {}, {"o/r": {9: {7}}})], [6])
     def limit(value):
