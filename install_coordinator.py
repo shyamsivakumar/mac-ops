@@ -148,7 +148,7 @@ DRIFT_CODE_SUFFIXES = (".py", ".sh", ".mjs", ".ts")
 DRIFT_SKIP_DIRS = frozenset(
     ("archive", "backups", "evidence", "inbox", "notes", "thoughts", "migration", "__pycache__")
 )
-LOCAL_ONLY_CODE = ("set-posthog*.sh",)
+LOCAL_ONLY_CODE = ("set-posthog*.sh", "set-alpha-*.sh")
 GITIGNORE_ENTRY = ".overnight/"
 GITIGNORE_BLOCK = (
     "# Overnight runner scratch, installed by mac-ops\n"
