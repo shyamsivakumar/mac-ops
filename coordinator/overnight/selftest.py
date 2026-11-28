@@ -1735,6 +1735,14 @@ def api_budget():
             lane.board_snapshot(ledger)
             exact(ledger["_pass"], number)
             exact(len(commands), ((number - 1) // 5 + 1) * 3)
+    # A partial snapshot missing any repo in LANE_REPOS must be treated as stale and refreshed.
+    other = "fixture/other"
+    partial_ledger = {"_pass": 10, "_board_snapshot": {"tickets": [], "repos": {repo: {"prs": [], "issues": []}}, "refreshed_pass": 10}}
+    commands.clear()
+    with patch.object(lane, "LANE_REPOS", [repo, other]), patch.object(lane, "read_json", side_effect=read):
+        refreshed = lane.board_snapshot(partial_ledger)
+        exact(sorted(refreshed["repos"].keys()), sorted([repo, other]))
+        exact(len(commands), 5)
     now = dt.datetime(2026, 11, 16, tzinfo=dt.timezone.utc)
     class Clock(dt.datetime):
         @classmethod
@@ -2808,6 +2816,35 @@ def overnight_act():
         exact((act(Path(scratch), stop_during_wait=True), [c for c in calls if isinstance(c, tuple)]), (0, []))
     with tempfile.TemporaryDirectory() as scratch, patch.object(runner.time, "monotonic", side_effect=[0, 0, 1000, 1000, 1000]):
         exact((act(Path(scratch), lock=False), [c for c in calls if isinstance(c, tuple)]), (0, []))
+    # cmd_act merges into an existing multi-repo snapshot and never persists a 1-repo snapshot.
+    other_repo = "shyamsivakumar/strategy-replay-workbench"
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        (root / "run").mkdir(exist_ok=True)
+        (root / ".coordinator").mkdir(exist_ok=True)
+        (root / ".coordinator" / "tickets.json").write_text(json.dumps({"repos": {repo: {"key": "MO"}, other_repo: {"key": "SRW"}}}))
+        args = argparse.Namespace(ref=f"{repo}#7", after="", wait=900, root=str(root))
+        saved = []
+        full_prior = {"_pass": 20, "_board_snapshot": {"tickets": ["old"], "refreshed_pass": 19, "repos": {
+            repo: {"prs": [{"number": 1}], "issues": []}, other_repo: {"prs": [{"number": 2}], "issues": [{"number": 3}]}}}}
+        fresh_one = {"tickets": ["new"], "refreshed_pass": 21, "repos": {repo: {"prs": [{"number": 7}], "issues": []}}}
+        def fake_bs(ldg, force=False):
+            ldg["_pass"] = ldg.get("_pass", 0) + 1
+            ldg["_board_snapshot"] = fresh_one
+            return fresh_one
+        for initial, expected_repos in [(full_prior, sorted([repo, other_repo])), ({}, None), ({"_pass": 5, "_board_snapshot": {"repos": {repo: {"prs": [], "issues": []}}}}, None)]:
+            saved.clear()
+            ldg = json.loads(json.dumps(initial))
+            with patch.object(runner, "load_policy", return_value=({"repos": [repo, other_repo]}, "")),                  patch.object(runner, "cycle_allow", return_value=[repo, other_repo]),                  patch.object(runner, "take_shift_lock", return_value=(3, "")),                  patch.object(runner, "release_shift_lock"),                  patch.object(runner.Path, "home", return_value=root),                  patch.object(lane, "load_ledger", return_value=ldg),                  patch.object(lane, "save_ledger", side_effect=lambda d: saved.append(json.loads(json.dumps(d)))),                  patch.object(lane, "board_snapshot", side_effect=fake_bs),                  patch.object(lane, "act_on_pr", return_value="merged"),                  patch.object(lane, "print", create=True),                  patch.object(runner, "emit"),                  patch.object(lane, "LANE_REPOS", [repo, other_repo]):
+                exact(runner.cmd_act(args), 0)
+            exact(len(saved), 1)
+            if expected_repos is None:
+                exact("_board_snapshot" in saved[0], False)
+            else:
+                exact(sorted(saved[0]["_board_snapshot"]["repos"].keys()), expected_repos)
+                exact(saved[0]["_board_snapshot"]["repos"][repo]["prs"], [{"number": 7}])
+                exact(saved[0]["_board_snapshot"]["repos"][other_repo]["prs"], [{"number": 2}])
+                exact(saved[0]["_pass"], 20)
 
 
 def gatekeep_round_cap():
