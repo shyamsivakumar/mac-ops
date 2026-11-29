@@ -28,6 +28,8 @@ def remember(thread, project_id, title=None, state=None):
         with open(str(path) + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path, rows = registry()
+            if isinstance(rows.get(thread), dict) and rows[thread].get("state") in {"completed", "failed"}:
+                return
             rows[thread] = {"projectId": project_id, "title": title, "state": state or "running"}
             temp = Path(f"{path}.{os.getpid()}.tmp")
             temp.write_text(json.dumps(rows))
@@ -50,10 +52,12 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     projects = registry()[1]
     seen, jobs = set(), []
     for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
-        info = projects.get(thread) or {}
-        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen or isinstance(info, dict) and info.get("state") in {"completed", "failed"}:
+        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen:
             continue
         seen.add(thread)
+        info = projects.get(thread) or {}
+        if isinstance(info, dict) and info.get("state") in {"completed", "failed"}:
+            continue
         jobs.append((title, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
         responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1]})), jobs)
@@ -61,7 +65,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
         shown = info.get("title") or title if isinstance(info, dict) else title
-        if isinstance(info, dict) and isinstance(result, dict):
+        if isinstance(result, dict):
             remember(thread, project, shown, result["thread"]["status"])
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
@@ -97,8 +101,10 @@ def call(tool, args, project=None, cwd=None):
                 "items": [{"type": "assistant_message", "text": text}] if text else []}
     if tool != "t3_thread_launch":
         return None
-    name = ((project or {}).get("repositoryIdentity", {}).get("displayName") or (project or {}).get("title", "")).split("/")[-1]
-    if name in LOCAL - {"mac-ops"}:
+    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [project.get("repositoryIdentity", {}).get("displayName")]
+    if not any(values[1:]):
+        return 1, "orb dispatch cannot resolve the project identity; local start refused"
+    if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
         return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
     if not eligible(project or {}):
         return None

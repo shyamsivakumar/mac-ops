@@ -37,6 +37,8 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
             else:
                 self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
+        for p in ({}, {"id": "openscan", "title": "iOS workspace"}):
+            self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
         with patch.dict(os.environ, {"ORB_REPOS": "other"}):
             self.assertIsNone(bridge.call("t3_thread_launch", {}, self.project))
 
@@ -56,9 +58,14 @@ class OrbBridgeTests(unittest.TestCase):
             Path(root, "orb-projects.json").write_text(json.dumps({"T-live": "p1", "T-other": "p2"}))
             status = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
             with patch.object(bridge, "call", side_effect=status):
-                result = json.loads(bridge.with_orbs('{"total":1,"threads":[{"threadId":"local"}]}', {"ticket:owner/r#1:full-request-id": "T-live", "ticket:r#1": "T-live", "ticket:o/r#2": "mcp:x"}, {"projectId": "p1"}))
+                result = json.loads(bridge.with_orbs('{"total":1,"threads":[{"threadId":"local"}]}', {"ticket:owner/r#1:full-request-id": "T-live", "ticket:r#1": "T-live", "ticket:o/r#2": "mcp:x", "voters:T-live": [{"id": "a"}]}, {"projectId": "p1"}))
             other = bridge.thread_rows({"gate:o/r#1": "T-other"}, "p2", True)
             self.assertEqual((result["total"], [x["threadId"] for x in result["threads"]], other[0]["projectId"]), (2, ["T-live", "local"], "p2"))
+        Path(self.queue.name, "orb-projects.json").write_text('{"T-legacy":"p1"}')
+        done = lambda tool, args: {"thread": {"status": "completed"}}
+        with patch.object(bridge, "call", side_effect=done) as read:
+            self.assertEqual(bridge.thread_rows({"gate:r#1": "T-legacy"}, "p1"), [])
+            self.assertEqual((bridge.thread_rows({"gate:r#1": "T-legacy"}, "p1"), read.call_count), ([], 1))
 
     def test_lane_lists_are_dicts_and_respect_completed_only(self):
         driver = load("orb_list_driver_test", Path(BIN).parent / "overnight" / "lane_driver.py")
@@ -78,6 +85,8 @@ class OrbBridgeTests(unittest.TestCase):
                             filtered = driver.t3("t3_thread_list", {"projectId": "p1", "statuses": driver.LIVE_THREAD_STATUSES, **more})
                             self.assertEqual((filtered["total"], filtered["threads"]), (0, []), more)
                         self.assertEqual(len(transcripts), 3 if state == "running" else 1)
+        bridge.remember("T-live", "p1", "ticket:owner/repo#3", "running")
+        self.assertEqual(bridge.registry()[1]["T-live"]["state"], "completed")
 
     def test_simultaneous_launches_keep_every_project(self):
         original = bridge.registry
