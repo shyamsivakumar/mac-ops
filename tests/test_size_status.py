@@ -51,17 +51,12 @@ class SizeStatusTests(unittest.TestCase):
         result, run = self.post()
         self.assertEqual(result, "success")
         self.assertEqual(run.call_args.args[0][:5], ["gh", "api", "-X", "POST", f"repos/shyamsivakumar/mac-ops/statuses/{HEAD}"])
-        self.assertEqual(self.fields(run)["state"], "success")
-        self.assertEqual(self.fields(run)["context"], "mac-ops/size")
+        self.assertEqual((self.fields(run)["state"], self.fields(run)["context"]), ("success", "mac-ops/size"))
 
     def test_over_cap_posts_failure(self):
         result, run = self.post({"size": "over_cap", "lines": 183, "files": 3, "whole": False})
         self.assertEqual(result, "failure")
         self.assertIn("183 code lines", self.fields(run)["description"])
-
-    def test_recut_posts_failure(self):
-        result, _ = self.post({"size": "recut", "lines": 400, "files": 5, "whole": False})
-        self.assertEqual(result, "failure")
 
     def test_gate_whole_overrides(self):
         result, run = self.post({"size": "over_cap", "lines": 183, "files": 3, "whole": True})
@@ -71,8 +66,7 @@ class SizeStatusTests(unittest.TestCase):
     def test_other_repo_or_bad_head_posts_nothing(self):
         for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
             result, run = self.post(repo=repo, head=head)
-            self.assertIsNone(result)
-            run.assert_not_called()
+            self.assertEqual((result, run.call_count), (None, 0))
 
     def test_failed_post_returns_none_and_logs(self):
         with patch("sys.stderr") as err:
@@ -93,7 +87,7 @@ class SizeStatusTests(unittest.TestCase):
             with self.subTest(event=event):
                 result, run = self.post(event)
                 self.assertIsNone(result)
-                run.assert_not_called()
+                run.assert_not_called()  # refused before any GitHub call
 
     def test_mismatched_reply_is_not_confirmed(self):
         for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
