@@ -1,8 +1,12 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
+import fcntl
 import json
 import os
 from pathlib import Path
+import threading
 import orb_dispatch as orb
+
+WRITE_LOCK = threading.Lock()
 
 LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
@@ -24,6 +28,19 @@ def registry():
         return path, {}
 
 
+def remember(thread, project_id, title=None):
+    """Keep another launcher's project rows, and publish this one atomically."""
+    with WRITE_LOCK:
+        path, _ = registry()
+        with open(path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path, rows = registry()
+            rows[thread] = {"projectId": project_id, "title": title}
+            temp = Path(path + f".{os.getpid()}.tmp")
+            temp.write_text(json.dumps(rows))
+            os.replace(temp, path)
+
+
 def on():
     return os.environ.get("ORB_DISPATCH", "").lower() in {"1", "true", "yes"}
 
@@ -38,15 +55,20 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     """The live subset of receipt-known orb threads; missing/read failures stay live."""
     rows = []
     projects = registry()[1]
-    for title, thread in receipts.items():
-        if not isinstance(thread, str) or not thread.startswith("T-"):
+    seen = set()
+    for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
+        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen:
             continue
+        seen.add(thread)
         result = call("t3_thread_read", {"threadId": thread})
         live = {"running", "starting", "preparing", "queued", "waiting"}
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
-        row = {"threadId": thread, "title": title, "clientRequestId": title, "projectId": projects.get(thread)}
-        if not project_id and all_projects or project_id and projects.get(thread) == project_id:
+        info = projects.get(thread) or {}
+        project = info.get("projectId") if isinstance(info, dict) else info
+        shown = info.get("title") or title if isinstance(info, dict) else title
+        row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
+        if not project_id and all_projects or project_id and project == project_id:
             rows.append(row)
     return rows
 
@@ -54,9 +76,11 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
 def with_orbs(text, receipts, args):
     """Merge real T3 thread pages with the live orb records from this queue."""
     data = json.loads(text)
-    rows = thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
+    rows = [] if args.get("cursor") else thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
+    needle = args.get("titleContains", "").lower()
+    rows = [row for row in rows if needle in row["title"].lower()]
+    data["total"] = data.get("total", len(data.get("threads", []))) + len(rows)
     data["threads"] = rows + data.get("threads", [])
-    data["total"] = data.get("total", len(data["threads"])) + len(rows)
     return json.dumps(data)
 
 
@@ -90,9 +114,7 @@ def call(tool, args, project=None, cwd=None):
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
-        path, rows = registry()
-        rows[thread] = args.get("projectId")
-        Path(path).write_text(json.dumps(rows))
+        remember(thread, args.get("projectId"), args.get("title"))
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}
