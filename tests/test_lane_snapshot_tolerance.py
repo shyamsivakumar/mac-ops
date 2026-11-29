@@ -83,6 +83,16 @@ class SnapshotToleranceTests(unittest.TestCase):
         self.assertNotIn("_read_failures", ledger)
         self.assertNotIn("stale", ledger["_board_snapshot"]["repos"]["shyamsivakumar/alpha-agent"])
 
+    def test_a_stale_repository_keeps_a_live_pr_round_cap_until_it_reads_clean(self):
+        cap = "roundcap:shyamsivakumar/mac-ops#42"
+        ledger = {cap: {"repo": "shyamsivakumar/mac-ops", "pr": 42}}
+        stale = {"repos": {"shyamsivakumar/mac-ops": {"prs": [], "issues": [], "stale": True}}}
+        self.lane.prune_round_caps(stale, ledger)
+        self.assertIn(cap, ledger)  # the last good read had no #42, but it is not a read now
+        clean = {"repos": {"shyamsivakumar/mac-ops": {"prs": [], "issues": []}}}
+        self.lane.prune_round_caps(clean, ledger)
+        self.assertNotIn(cap, ledger)  # a read taken now and truly empty still cleans up
+
     def test_stale_pr_is_re_read_before_merge(self):
         src = (ROOT / "coordinator/overnight/lane_driver.py").read_text()
         start = src.index("def merge_on_reviewed_base(")

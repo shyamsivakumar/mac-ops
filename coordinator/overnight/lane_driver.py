@@ -1247,8 +1247,8 @@ def prune_round_caps(snapshot, ledger):
 
     A repository that is whole in the snapshot and short of the read
     limit is read whole, so a pull request missing from it is closed. A
-    repository that is missing or at the limit is unread or truncated,
-    and keeps its keys.
+    repository that is missing, stale or at the limit is unread or
+    truncated, and keeps its keys.
     """
     repos = snapshot.get("repos") or {}
     for key in list(ledger):
@@ -1259,7 +1259,8 @@ def prune_round_caps(snapshot, ledger):
             del ledger[key]
             continue
         repo = value.get("repo")
-        if repo not in repos or len(repos[repo]["prs"]) >= OPEN_PR_LIMIT:
+        if repo not in repos or repos[repo].get("stale") is True \
+                or len(repos[repo]["prs"]) >= OPEN_PR_LIMIT:
             continue
         if value.get("pr") not in [pr["number"] for pr in repos[repo]["prs"]]:
             del ledger[key]
