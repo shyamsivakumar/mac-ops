@@ -173,7 +173,7 @@ def board_snapshot(ledger, force=False):
                 "prs": list(open_prs(repo).values()),
                 "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"]),
             }
-        except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        except (RuntimeError, ValueError, subprocess.SubprocessError):
             # One unreadable repository never stops the pass. Its last good
             # entry is kept and marked stale, so nothing reads it as "nothing
             # open"; a stale PR is still re-read before any merge.
