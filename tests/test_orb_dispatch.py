@@ -38,7 +38,11 @@ class OrbDispatch(unittest.TestCase):
                      [("assistant", [{"type": "tool_use", "name": "shell"}])], [("assistant", text(""))]):
             self.assertEqual(read(*msgs)["state"], "running", msgs)
         self.assertEqual(read(("assistant", text("error: build broke")))["state"], "failed")
-        with self.assertRaises(od.RateLimited): read(("assistant", text("429 rate limit exceeded")))
+        for msg in ("429 rate limit exceeded", '{"detail":"Rate limit exceeded. Limit: 24290 uncached input tokens/minute."}',
+                    "HTTP 429", "Error: 429 Too Many Requests"):
+            with self.assertRaises(od.RateLimited): read(("assistant", text(msg)))
+        for msg in ("VERDICT: PASS at a429bcd", "VERDICT: FAIL for PR #429", "line 429 of foo.js", "## Findings\nnone"):
+            self.assertEqual(read(("assistant", text(msg)))["state"], "done", msg)
         with self.assertRaises(od.OrbError): self.runwith("echo not-json", call=od.transcript, thread_id="T-1")
 
     def test_errors_never_carry_the_brief(self):
