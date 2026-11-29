@@ -40,6 +40,16 @@ User-level rules for pi board workers, linked by mac-ops from
 - Read skills from the shared catalog; in print mode, read the skill file
   path explicitly if slash invocation does not load the body.
 
+## Worktrees (flagged clove pilot)
+
+- Default worktree creation stays `git worktree add` unless `CLOVE_WORKTREES=1`.
+- When `CLOVE_WORKTREES=1` in an initialized personal repo (`clove repos`), call
+  `scripts/worktree_create.py` (or Pi's `clove_new` tool). It falls back to
+  `git worktree add` when `clove` is missing, the repo is not initialized, or
+  the repo is excluded.
+- Never use `clove` on Ascend (`~/Code/slash-eureka/*`), `cairn`, or `strata`,
+  never copy `.env*` secret files, and never enable `prune.auto`.
+
 ## Verification
 
 - Before claiming done, follow `verification-before-completion`: exercise

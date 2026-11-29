@@ -1,0 +1,5 @@
+base = "origin/main"
+copy = []
+
+[prune]
+auto = false
