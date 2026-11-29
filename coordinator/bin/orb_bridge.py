@@ -28,8 +28,7 @@ def remember(thread, project_id, title=None, state=None):
         with open(str(path) + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path, rows = registry()
-            rows[thread] = {"projectId": project_id, "title": title}
-            if state: rows[thread]["state"] = state
+            rows[thread] = {"projectId": project_id, "title": title, "state": state or "running"}
             temp = Path(f"{path}.{os.getpid()}.tmp")
             temp.write_text(json.dumps(rows))
             os.replace(temp, path)
