@@ -46,7 +46,6 @@ class ReviewerVendorSplitTest(unittest.TestCase):
                         excluded_vendor,
                         {e["vendor"] for e in q.model_list.reviewers([model])},
                     )
-                # The pre-read stays on the vendor rule; the gate is Astra whatever built it.
                 with patch.object(q, "builder_models", return_value=[model]):
                     self.assertEqual(q.backstop_model({}, []), review_selection(q, "astra-api"))
 
@@ -79,13 +78,13 @@ class ReviewerVendorSplitTest(unittest.TestCase):
 
     def test_unknown_routes(self):
         q = load_coordq()
-        kimi = review_selection(q, "astra-api")
+        astra = review_selection(q, "astra-api")
         for route in (['claude-sonnet-5'],
                       ['claude-sonnet-5', 'gpt-6.1-terra'],
                       ['openai/gpt-6.1-sol'],
                       ['minimax/MiniMax-M3']):
             with self.subTest(route=route), patch.object(q, 'builder_models', return_value=[]), patch.object(q, 'router_chain', return_value=route):
-                self.assertEqual(q.backstop_model({'providerInstanceId': 'router', 'model': 'task/test'}, []), kimi)
+                self.assertEqual(q.backstop_model({'providerInstanceId': 'router', 'model': 'task/test'}, []), astra)
 
     def test_unknown_builder_fallback(self):
         q = load_coordq()

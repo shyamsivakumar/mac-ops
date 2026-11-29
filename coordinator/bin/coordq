@@ -348,6 +348,9 @@ def gate_state(value):
                  "givenUp": bool(value.get("givenUp"))}
         if isinstance(value.get("retryOf"), str) and value["retryOf"]:
             state["retryOf"] = value["retryOf"]
+        until = value.get("cooldownUntil")
+        if type(until) in (int, float) and isinstance(value.get("cooldownOf"), str):
+            state.update(cooldownOf=value["cooldownOf"], cooldownUntil=until)
         return state
     return {"id": value, "retries": 0, "at": None, "givenUp": False}
 
@@ -362,6 +365,8 @@ def gate_thread_to_judge(queue, key, receipts):
     state = gate_state(queue.get("gatedHeads", {}).get(key))
     thread_id = receipts.get(key)
     if state["givenUp"] or not thread_id or thread_id == state.get("retryOf"):
+        return None
+    if state.get("cooldownOf") == thread_id and time.time() < state["cooldownUntil"]:
         return None
     return thread_id
 
@@ -2599,15 +2604,15 @@ def cached_gate_reviewer(models, blocked, key, exclude_vendors):
     return choices[0]["selection"] if choices else None
 
 
-def gate_model(models=None, key=None, exclude_vendors=()):
+def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
     """The merge gate reviewer: Astra for every PR whatever the builder's vendor,
     Opus only when Astra is blocked, then the rotated rule. `exclude_vendors` is
     honoured only on that last fallback, so a prereview vendor never keeps Astra
     from gating."""
-    if reviewer_model is not _DEFAULT_REVIEWER_MODEL:  # the seam a test pins decides the whole choice
+    if reviewer_model is not _DEFAULT_REVIEWER_MODEL:
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
     global LAST_REVIEW_MODELS
-    blocked = {model_list.identity(pending[0]) for pending in pending_blocks}
+    blocked = set(blocked) | {model_list.identity(pending[0]) for pending in pending_blocks}
     try:
         blocked.update(model_list.blocked_identities())
         LAST_REVIEW_MODELS = model_list.in_order("review")
@@ -2616,14 +2621,15 @@ def gate_model(models=None, key=None, exclude_vendors=()):
     review = LAST_REVIEW_MODELS or ()
     if not review:
         return None
-    for entry in review:
-        if entry["vendor"] in GATE_ORDER and not model_list.entry_blocked(entry, blocked):
-            return entry["selection"]
+    for vendor in GATE_ORDER:
+        for entry in review:
+            if entry["vendor"] == vendor and not model_list.entry_blocked(entry, blocked):
+                return entry["selection"]
     return cached_gate_reviewer(models or [], blocked, key, exclude_vendors)
 
 
 def _pick_reviewer(models, key=None, exclude_vendors=()):
-    """The pre-read reviewer: a vendor other than the builder's, rotated by `key`."""
+    """Call `reviewer_model` with rotation kwargs, keeping 1-arg test doubles working."""
     if reviewer_model is _DEFAULT_REVIEWER_MODEL:
         return reviewer_model(models, key=key, exclude_vendors=exclude_vendors)
     try:
@@ -2694,45 +2700,9 @@ def rate_limit_failure(value):
     return failure_word(value, RATE_LIMIT_WORDS)
 
 
-RATE_LIMIT_MARKERS = ("rate limit exceeded", "rate limit reached", "too many requests")
-RATE_LIMIT_STATUS = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|http(?:/\S+)?\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
-RATE_LIMIT_BLOCK_SECONDS = 120
-
-
-def rate_limited(failure):
-    """The marker of a per-minute 429, or False. A quota failure is not a rate limit."""
-    if quota_failure(failure):
-        return False
-    if isinstance(failure, str):
-        try:
-            failure = json.loads(failure)
-        except ValueError:
-            return False
-    if not isinstance(failure, dict):
-        return False
-    if "thread" in failure:
-        thread = failure.get("thread") or {}
-        runs = failure.get("recentRuns") or []
-        failure = next((run for run in runs if run.get("runId") == thread.get("latestRunId")), thread)
-    error = failure.get("error")
-    text = " ".join(str(error.get(f) or "") for f in ("code", "message")) if isinstance(error, dict) else str(error or "")
-    if failure.get("status") == "failed" and not text:
-        text = json.dumps(failure)
-    if not RATE_LIMIT_STATUS.search(text):
-        return False
-    return next((w for w in RATE_LIMIT_MARKERS if w in text.lower()), False)
-
-
 def block_quota_provider(selection, failure, key):
     word = quota_failure(failure)
     if not word:
-        marker = rate_limited(failure)
-        if not marker:
-            return
-        # A per-minute cap clears on its own, so the block is short. A longer
-        # block already on the provider (a quota) is kept by block_provider.
-        model_list.block_provider(selection, time.time() + RATE_LIMIT_BLOCK_SECONDS)
-        log(f"cooled provider {model_list.identity(selection)} for {RATE_LIMIT_BLOCK_SECONDS}s: {marker}")
         return
     model_list.block_provider(selection, time.time() + PROVIDER_BLOCK_SECONDS)
     provider = model_list.identity(selection)
@@ -3708,7 +3678,7 @@ def gate_candidates(config, rounds=None):
                 models = builder_models(thread, runs)
                 exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
-                    model = gate_model(models, key=gated_key)
+                    model = gate_model(models, key=gated_key, exclude_vendors=exclude)
                     if model is None:
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer of a vendor other than the builder's is blocked"}
@@ -3873,20 +3843,22 @@ def cmd_gatekeep(a):
             adopted = lane_gated(load_receipts(), key)
             dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
             if dead is not None and not a.dry_run:
-                block_failed_provider(thread_selection(dead[1]), dead[1], key)
+                block_quota_provider(thread_selection(dead[1]), dead[1], key)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
                 queue = load()
                 heads = queue.setdefault("gatedHeads", {})
                 if key in attempted:
                     continue
                 state = gate_state(heads.get(key))
-                retries = 0
+                retries = state["retries"]
                 retry_of = None
+                builders = event.get("builderModels", [])
+                exclude = prereview_vendor(queue, event["pr"], event["head"])
                 if key in heads or adopted:
                     # A head whose retries ran out is left alone until its
                     # head changes, so a reviewer that cannot run is not
                     # relaunched on every run.
-                    if dead is None or state != gate_state(observed["gatedHeads"].get(key)):
+                    if dead is None or state != gate_state(observed.get("gatedHeads", {}).get(key)):
                         continue
                     thread_id, data = dead
                     if load_receipts().get(key) != thread_id:
@@ -3899,33 +3871,38 @@ def cmd_gatekeep(a):
                         continue
                     if has_verdict(report):
                         continue
-                    retries = state["retries"] + 1
-                    if retries > GATE_RETRY_LIMIT:
-                        print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
-                              flush=True)
-                        if not a.dry_run:
-                            heads[key] = {**state, "givenUp": True}
-                            save(queue)
-                        continue
-                    if rate_limited(data):
-                        # A per-minute cap is already cooling that provider; the next
-                        # gate reviewer is tried, never a park on the rate-limited one.
-                        if not a.dry_run:
-                            pending_blocks.append((thread_selection(data), data, key))
-                        model = gate_model(event.get("builderModels", []), key=key)
+                    current = thread_selection(data)
+                    if rate_limit_failure(data) and not quota_failure(data):
+                        new_cooldown = state.get("cooldownOf") != thread_id
+                        blocked = (model_list.identity(current),) if new_cooldown else ()
+                        if new_cooldown and not a.dry_run:
+                            pending_blocks.append((current, data, key))
+                        model = gate_model(builders, key=key, exclude_vendors=exclude, blocked=blocked)
+                        if model is None:
+                            attempted.add(key)
+                            if new_cooldown and not a.dry_run:
+                                heads[key] = {**state, "cooldownOf": thread_id,
+                                              "cooldownUntil": time.time() + RATE_LIMIT_COOLDOWN_SECONDS}
+                                save(queue)
+                            print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
+                            continue
                     else:
-                        model = failed_gate_reviewer(queue, key, thread_selection(data), data, event.get("builderModels", []))
-                    if model is None:
-                        if not a.dry_run:
-                            heads[key] = {**state, "givenUp": True}
-                            save(queue)
-                        continue
+                        retries += 1
+                        model = (failed_gate_reviewer(queue, key, current, data, builders)
+                                 if retries <= GATE_RETRY_LIMIT else None)
+                        if model is None:
+                            print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
+                                  flush=True)
+                            if not a.dry_run:
+                                heads[key] = {**state, "givenUp": True}
+                                save(queue)
+                            continue
                     args["modelSelection"] = model
-                    args["clientRequestId"] = key + ":" + model["model"] + ":retry"
+                    args["clientRequestId"] = f"{key}:{thread_id}:retry"
                     retry_of = thread_id
                     print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 if model_list.is_blocked(args["modelSelection"]):
-                    chosen = gate_model(event.get("builderModels", []), key=key)
+                    chosen = gate_model(builders, key=key, exclude_vendors=exclude)
                     if chosen is None:
                         print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
                         continue
@@ -3939,7 +3916,7 @@ def cmd_gatekeep(a):
                         event.get("builderModels", []),
                         key,
                     )
-                    if journal.treatment_names(gate_arm, "gate", "vote3") and not retries
+                    if journal.treatment_names(gate_arm, "gate", "vote3") and not retry_of
                     else [with_json_ask(args, gate_arm)]
                 )
                 for ballot in ballots:
@@ -3959,7 +3936,7 @@ def cmd_gatekeep(a):
                     item["voters"] = len(items)
                 queue["items"].extend(items)
                 heads[key] = {"id": item["id"], "retries": retries,
-                              "at": time.time() if retries else None, "givenUp": False}
+                              "at": time.time() if retry_of else None, "givenUp": False}
                 if retry_of:
                     heads[key]["retryOf"] = retry_of
                 save(queue)

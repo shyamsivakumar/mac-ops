@@ -28,7 +28,8 @@ def load(name, path):
 class GateReviewerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        env = {"COORDQ_DIR": self.tmp.name, "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}
+        env = {"COORDQ_DIR": self.tmp.name, "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal"),
+               "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}
         self.patches = [patch.dict(os.environ, env), patch("sys.stderr")]
         for p in self.patches:
             p.start()
@@ -89,7 +90,7 @@ class GateReviewerTests(unittest.TestCase):
             self.assertEqual(len(self.q.pending_blocks), 1)
 
     def test_rate_limited_gate_cools_the_provider_and_moves_to_the_gate_reviewer(self):
-        self.q.block_quota_provider(KIMI, LIVE, "gate:r#1:" + "a" * 40)
+        self.q.block_failed_provider(KIMI, LIVE, "gate:r#1:" + "a" * 40)
         self.assertIn(self.m.identity(KIMI), self.blocked())
         self.assertEqual(self.q.gate_model([]), ASTRA)
 
