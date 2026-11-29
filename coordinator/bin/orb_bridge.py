@@ -107,7 +107,7 @@ def call(tool, args, project=None, cwd=None):
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
         return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
     if not eligible(project or {}):
-        return None
+        return None if any(str(value).lower().split("/")[-1] == "mac-ops" for value in values if value) else (1, "project is not orb-enabled; local start refused")
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
     if not root:
         return 1, "the orb project has no workspace root"

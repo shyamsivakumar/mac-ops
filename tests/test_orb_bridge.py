@@ -40,7 +40,7 @@ class OrbBridgeTests(unittest.TestCase):
         for p in ({}, {"id": "openscan", "title": "iOS workspace"}):
             self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
         with patch.dict(os.environ, {"ORB_REPOS": "other"}):
-            self.assertIsNone(bridge.call("t3_thread_launch", {}, self.project))
+            self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
 
     def test_launch_and_read_keep_the_existing_thread_shape(self):
         with tempfile.TemporaryDirectory() as root:
