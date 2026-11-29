@@ -45,7 +45,6 @@ def eligible(project):
 
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
-    """The live subset of receipt-known orb threads; missing/read failures stay live."""
     rows, projects, seen, jobs = [], registry()[1], set(), []
     for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
         if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen:
