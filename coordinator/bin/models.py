@@ -340,9 +340,15 @@ def known_identities():
     return known
 
 
+def ended_cooldown(entry, now):
+    """A rate-limit cooldown stops blocking at its expiry; a quota block waits for a probe."""
+    return isinstance(entry, dict) and bool(entry.get("cooldown")) and expiry(entry) <= now
+
+
 def blocked_identities():
+    now = time.time()
     blocked = read_blocked_file(blocked_path())["blocked"]
-    return set(blocked) & known_identities()
+    return {key for key in set(blocked) & known_identities() if not ended_cooldown(blocked[key], now)}
 
 
 def blocked_at(entry):
@@ -354,7 +360,9 @@ def stale_blocks(max_age_seconds, now=None):
     """The temporary blocked identities not set or probed in the last `max_age_seconds`. A manual block is never listed."""
     now = time.time() if now is None else now
     blocked = read_blocked_file(blocked_path())["blocked"]
-    return [key for key in sorted(set(blocked) & known_identities()) if expiry(blocked[key]) != math.inf and now - blocked_at(blocked[key]) > max_age_seconds]
+    return [key for key in sorted(set(blocked) & known_identities())
+            if expiry(blocked[key]) != math.inf and now - blocked_at(blocked[key]) > max_age_seconds
+            and not ended_cooldown(blocked[key], now)]
 
 
 def selection_of(key):
@@ -377,7 +385,7 @@ def blocked_lock():
         yield
 
 
-def block_provider(selection, expires_at, now=None):
+def block_provider(selection, expires_at, now=None, cooldown=False):
     """Block a provider until `expires_at` (epoch seconds), keeping every other entry.
 
     A manual block or a longer block is kept, so a late refusal never releases
@@ -397,7 +405,11 @@ def block_provider(selection, expires_at, now=None):
         blocked = data["blocked"]
         if expires_at <= now or (key in blocked and expiry(blocked[key]) >= expires_at):
             return
-        data["blocked"] = {**blocked, key: {**blocked.get(key, {}), "expires_at": expires_at, "blocked_at": now}}
+        entry = {**blocked.get(key, {}), "expires_at": expires_at, "blocked_at": now}
+        entry.pop("cooldown", None)
+        if cooldown:
+            entry["cooldown"] = True
+        data["blocked"] = {**blocked, key: entry}
         write_blocked(file_path, data)
 
 

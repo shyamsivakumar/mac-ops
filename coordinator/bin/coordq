@@ -48,7 +48,6 @@ LIVE_STATUSES = ["running", "starting", "preparing", "queued"]
 # cap keeps its own list, so this does not change how many slots are used.
 LANE_STATUSES = LIVE_STATUSES + ["waiting"]
 MAX_ATTEMPTS = 3
-# A per-minute rate limit clears on its own, so it cools the provider for minutes, not the hour a spent quota takes.
 PROVIDER_BLOCK_SECONDS = 3600
 RATE_LIMIT_COOLDOWN_SECONDS = 120
 RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "rate-limit", "rate limited", "too many requests")
@@ -2613,48 +2612,43 @@ def diversify_ballots(ballots, builder_models, key):
     ]
 
 
-def failure_text(value):
-    """The error text of a failed run, or None when the value names no failure."""
+def failure_word(value, words):
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
-            return None
+            return False
     if not isinstance(value, dict):
-        return None
+        return False
     if "thread" in value:
         thread = value.get("thread") or {}
         runs = value.get("recentRuns") or []
         failure = next((run for run in runs
                         if run.get("runId") == thread.get("latestRunId")), thread)
         if failure.get("status") != "failed":
-            return None
+            return False
     else:
         failure = value
     error = failure.get("error")
     if isinstance(error, dict):
-        return " ".join(str(error.get(field) or "") for field in ("code", "message"))
-    return error if isinstance(error, str) else None
+        text = " ".join(str(error.get(field) or "") for field in ("code", "message"))
+    elif isinstance(error, str):
+        text = error
+    else:
+        return False
+    return next((word for word in words if word in text.lower()), False)
 
 
 def quota_failure(value):
-    text = failure_text(value)
-    if text is None:
-        return False
-    return next((word for word in (
+    return failure_word(value, (
         "spend limit", "usage limit", "quota exhausted", "quota exceeded",
         "insufficient_quota", "exceeded your current quota",
-        "no credits remaining", "credit balance") if word in text.lower()), False)
+        "no credits remaining", "credit balance"))
 
 
 def rate_limit_failure(value):
-    """The rate-limit marker in a failed run, or False.
-
-    A bare 429 status is no marker on its own: the text has to name a rate limit."""
-    text = failure_text(value)
-    if text is None:
-        return False
-    return next((word for word in RATE_LIMIT_WORDS if word in text.lower()), False)
+    """The rate-limit marker in a failed run, or False. A bare 429 status is no marker."""
+    return failure_word(value, RATE_LIMIT_WORDS)
 
 
 def block_quota_provider(selection, failure, key):
@@ -2669,13 +2663,13 @@ def block_quota_provider(selection, failure, key):
 
 
 def block_failed_provider(selection, failure, key):
-    """Block a failed run's provider: a spent quota for 1h, a rate limit for the short cooldown."""
+    """Block a spent quota for 1h, and a per-minute rate limit for the short cooldown."""
     if quota_failure(failure):
         return block_quota_provider(selection, failure, key)
     word = rate_limit_failure(failure)
     if not word:
         return
-    model_list.block_provider(selection, time.time() + RATE_LIMIT_COOLDOWN_SECONDS)
+    model_list.block_provider(selection, time.time() + RATE_LIMIT_COOLDOWN_SECONDS, cooldown=True)
     provider = model_list.identity(selection)
     log(f"cooled provider {provider} for {RATE_LIMIT_COOLDOWN_SECONDS}s: {word}")
     journal.emit("provider_rate_limited", "coordq", provider=provider, reason=word,
