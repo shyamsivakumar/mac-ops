@@ -1,21 +1,14 @@
-# MO-1228 runs
+# Proof runs for #1228 (MO-1407)
 
-Proof command (from the ticket):
+## Red (origin/main 2fc5db16)
+`clove fallback hardening missing` (exit 1)
 
-    python3 -c "import runpy, json, pathlib; s=runpy.run_path('scripts/install_deny_rules.py', run_name='proof'); r=s['claude_rules'](json.load(open('runtime/agents/deny-rules.json')), pathlib.Path.home())['ask']; assert 'Bash(gh pr merge:*)' in r and 'Bash(git push:*)' in r, r"
+## Green (branch)
+`python3 scripts/proof_clove_worktrees.py`: cases 1-4 plus
+- PASS 6 clove_new_failed (fail): fake `clove new` exits 3 -> git-worktree fallback
+- PASS 6 clove_new_failed (junk): fake `clove new` prints non-JSON -> git-worktree fallback (previously a traceback)
+- PASS 7 path_requested: `--path` honored via git-worktree
+`--live` case 5: real clove clone on mac-ops created and removed cleanly.
 
-On origin/main (9217dab5): exit 1, AssertionError, ask list ends with
-`Bash(git push origin main:*)`, `Bash(git push origin master:*)`.
-
-On the branch: exit 0.
-
-Installer dry run against a temp HOME (`install_deny_rules.py --root <tmp> --dry-run install`): ask_entries 0 -> 22 on main, 0 -> 24 on the branch; deny_entries 0 -> 24 on both. The real ~/.claude/settings.json was not touched.
-
-Entry comparison of claude_rules, main vs branch, temp HOME:
-
-    deny unchanged: True
-    ask added: ['Bash(gh pr merge:*)', 'Bash(git push:*)']
-    ask removed: []
-    allow key present: False
-
-Extended case (tests/test_install_deny_rules.py, test_claude_list_splits_ask_and_deny_and_covers_token_files): two assertIn lines for the new ask entries.
+## Pi extension (Node harness)
+Flag off: 0 tools, 0 clove calls. Repo whose remote is `.../cairn.git` under a non-excluded path: 0 tools, 0 clove calls. Enabled mac-ops: 3 tools; a tool call from a `slash-eureka` cwd is refused ("not enabled").

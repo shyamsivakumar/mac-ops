@@ -24,7 +24,7 @@ def is_excluded(repo: Path) -> bool:
     return any(tok in res.stdout.strip().casefold() for tok in EXCLUDED)
 
 
-def try_clove(repo: Path, branch: str, base: str) -> tuple[dict | None, str | None]:
+def try_clove(repo: Path, branch: str, base: str, dest: Path | None = None) -> tuple[dict | None, str | None]:
     if os.environ.get("CLOVE_WORKTREES", "").strip().lower() not in TRUTHY:
         return None, "flag_off"
     if is_excluded(repo):
@@ -32,14 +32,24 @@ def try_clove(repo: Path, branch: str, base: str) -> tuple[dict | None, str | No
     if shutil.which("clove") is None:
         return None, "clove_missing"
     chk = subprocess.run(["clove", "-C", str(repo), "hook", "check"], capture_output=True, text=True, check=False)
-    if chk.returncode != 0 or not chk.stdout.strip().startswith("{") or json.loads(chk.stdout).get("managed") is not True:
+    if chk.returncode != 0 or read_json(chk.stdout).get("managed") is not True:
         return None, "repo_not_inited"
+    if dest is not None:
+        return None, "path_requested"
     res = subprocess.run(["clove", "-C", str(repo), "new", "--json", "--base", base, "--", branch], capture_output=True, text=True, check=False)
-    if res.returncode != 0 or not res.stdout.strip().startswith("{"):
+    data = read_json(res.stdout)
+    if res.returncode != 0 or not isinstance(data.get("path"), str) or not data["path"]:
         return None, "clove_new_failed"
-    data = json.loads(res.stdout)
     return {"backend": "clove", "path": data["path"], "branch": data.get("branch", branch),
             "repo": str(repo.resolve()), "fallback_reason": None}, None
+
+
+def read_json(text: str) -> dict:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def git_worktree_add(repo: Path, branch: str, base: str, dest: Path | None, reason: str) -> dict:
@@ -70,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     if subprocess.run(["git", "check-ref-format", "--branch", args.branch], capture_output=True, check=False).returncode != 0:
         sys.stderr.write(f"invalid branch name: {args.branch}\n")
         return 2
-    created, reason = try_clove(repo, args.branch, args.base)
+    created, reason = try_clove(repo, args.branch, args.base, args.path)
     if created is None:
         created = git_worktree_add(repo, args.branch, args.base, args.path, reason or "fallback")
     print(json.dumps(created) if args.as_json else created["path"])
