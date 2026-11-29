@@ -89,7 +89,6 @@ def transcript(thread_id, cwd=None, timeout=120):
 
 
 def verdict(text):
-    """The provider, check and verdict lines of a finished gate's own turn, or nothing.
-    Pass `transcript()["text"]`, which is already only the assistant's last turn."""
+    """The verdict lines of `transcript()["text"]` (the gate's own last turn), or nothing."""
     lines = VERDICT_LINE.findall(text or "")
     return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}
