@@ -222,6 +222,29 @@ class GatekeepBackstopTest(GatekeepBase):
         self.assertFalse(candidates[0]["backstop"])
         self.assertEqual(candidates[0]["builderModels"], ["morph/morph-dsv41flash"])
 
+    def test_opaque_amp_exit_1_with_suffix_defers(self):
+        """Astra A4: only the bare exit-1 diagnostic is expected-missing."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-exit1-suffix"}
+        Path(QUEUE_DIR, "orb-projects.json").write_text(json.dumps({
+            "T-orb-exit1-suffix": {"projectId": "P", "model": "morph/morph-dsv41flash", "state": "completed"}
+        }))
+        coordq.call = lambda *args: (1, "amp threads exited 1: permission denied")
+        events = self.candidates()
+        self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
+                         ["skip"])
+        self.assertIn("orb builder read deferred", events[0]["reason"])
+
+    def test_transcript_reader_auth_failure_defers(self):
+        """Astra A2: reader/auth failures are not evidence the transcript is absent."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-reader-auth"}
+        coordq.call = lambda *args: (1, "transcript reader unavailable: authentication failed")
+        events = self.candidates()
+        self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
+                         ["skip"])
+        self.assertIn("orb builder read deferred", events[0]["reason"])
+
     def test_opaque_amp_export_exit_2_defers(self):
         """Astra: opaque exit codes other than 1 stay transient and must DEFER."""
         coordq.read_builder_thread = self.saved["read_builder_thread"]

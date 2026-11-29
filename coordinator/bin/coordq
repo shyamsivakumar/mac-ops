@@ -2567,14 +2567,16 @@ class BuilderReadDeferred(Exception):
 # say "unavailable" are transient and must defer, not backstop.
 _ORB_MISSING = re.compile(
     r"no (?:such )?transcript|no mirror|unknown thread|"
-    r"(?:transcript|mirror|thread)\b.{0,40}\b(?:unavailable|not found)|"
-    r"\b(?:unavailable|not found)\b.{0,40}\b(?:transcript|mirror|thread)|"
-    # Opaque export failure (stderr stripped to avoid leaking brief/creds): treat as
-    # gone so a recorded model or the Astra-first backstop can run, not defer forever.
-    r"amp threads exited 1(?:\D|$)", re.I)
+    # Exact absence phrases only — "transcript reader unavailable" is not missing.
+    r"(?:transcript|mirror|thread)(?:\s+is)?\s+(?:unavailable|not found|missing)\b|"
+    r"\b(?:unavailable|not found|missing)\s+(?:transcript|mirror|thread)\b|"
+    # Opaque export failure (stderr stripped to avoid leaking brief/creds): bare
+    # exit 1 only — a suffix means a different failure and must defer.
+    r"^amp threads exited 1\s*$", re.I | re.M)
 _ORB_TRANSIENT = re.compile(
     r"429|rate.?limit|timed? ?out|temporar|connection reset|econn|try again|"
-    r"service unavailable|\b503\b", re.I)
+    r"service unavailable|\b503\b|authentication|unauthorized|\b401\b|\b403\b|"
+    r"permission denied|reader unavailable", re.I)
 
 
 def read_builder_thread(thread_id):
