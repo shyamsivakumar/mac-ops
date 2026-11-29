@@ -155,14 +155,14 @@ class GatekeepBackstopTest(GatekeepBase):
         events = self.candidates()
         self.assertEqual([e for e in events if e["kind"] == "candidate"], [])
 
-    def test_a_builder_with_a_known_model_keeps_its_reviewer(self):
+    def test_a_builder_with_a_known_model_is_gated_by_astra(self):
         coordq.read_builder_thread = lambda thread_id: (
             {"providerInstanceId": "claudeAgent", "model": "claude-sonnet-5"}, [])
         events = self.candidates()
         candidates = [e for e in events if e["kind"] == "candidate"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
-                         coordq.reviewer_model(["claude-sonnet-5"], key=GATE_KEY))
+                         coordq.gate_model(["claude-sonnet-5"], key=GATE_KEY))
         self.assertEqual([l for l in self.errors.splitlines() if l.startswith("backstop ")], [])
 
     def test_a_minimax_builder_gets_astra(self):
@@ -172,7 +172,7 @@ class GatekeepBackstopTest(GatekeepBase):
         candidates = [e for e in events if e["kind"] == "candidate"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
-                         coordq.reviewer_model(["minimax/MiniMax-M3.1-Flash"], key=GATE_KEY))
+                         coordq.gate_model(["minimax/MiniMax-M3.1-Flash"], key=GATE_KEY))
 
 
 class GatekeepQueueTest(GatekeepBase):
