@@ -35,7 +35,7 @@ def _run(args, cwd=None, timeout=300):
     if not binary:
         raise OrbError("the amp CLI is not on PATH; orb dispatch cannot start")
     try:
-        done = subprocess.run([binary, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run([binary, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise OrbError(f"amp {args[0]} timed out after {timeout}s") from None  # the command holds the brief
     except OSError as exc:

@@ -1,6 +1,7 @@
 import importlib.util, json, os, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("orb_dispatch", ROOT / "coordinator/bin/orb_dispatch.py")
@@ -38,6 +39,9 @@ class OrbDispatch(unittest.TestCase):
                      [("assistant", [{"type": "tool_use", "name": "shell"}])], [("assistant", text(""))]):
             self.assertEqual(read(*msgs)["state"], "running", msgs)
         self.assertEqual(read(("assistant", text("error: build broke")))["state"], "failed")
+        with patch.object(od.subprocess, "run", return_value=Mock(returncode=0, stdout='{"messages": []}')) as run:
+            od.transcript("T-stdin")
+            self.assertIs(run.call_args.kwargs["stdin"], od.subprocess.DEVNULL)
         for msg in ("429 rate limit exceeded", '{"detail":"Rate limit exceeded. Limit: 24290 uncached input tokens/minute."}',
                     "HTTP 429", "HTTP 429 Too Many Requests", "status code 429: Too Many Requests", "Error: 429 Too Many Requests"):
             with self.assertRaises(od.RateLimited): read(("assistant", text(msg)))
