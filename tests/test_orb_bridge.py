@@ -1,12 +1,14 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
+import time
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 
 BIN = str(Path(__file__).resolve().parents[1] / "coordinator" / "bin")
 sys.path.insert(0, BIN)
@@ -57,7 +59,7 @@ class OrbBridgeTests(unittest.TestCase):
             def status(tool, args):
                 return {"thread": {"threadId": args["threadId"], "status": "running"}}
             with patch.object(bridge, "call", side_effect=status):
-                result = json.loads(bridge.with_orbs('{"total":1,"threads":[{"threadId":"local"}]}', {"ticket:r#1": "T-live", "ticket:o/r#2": "mcp:x"}, {"projectId": "p1"}))
+                result = json.loads(bridge.with_orbs('{"total":1,"threads":[{"threadId":"local"}]}', {"ticket:owner/r#1:full-request-id": "T-live", "ticket:r#1": "T-live", "ticket:o/r#2": "mcp:x"}, {"projectId": "p1"}))
             self.assertEqual(result["total"], 2)
             self.assertEqual([x["threadId"] for x in result["threads"]], ["T-live", "local"])
             self.assertEqual(bridge.thread_rows({"gate:o/r#1": "T-other"}, "p2", True)[0]["projectId"], "p2")
@@ -73,6 +75,15 @@ class OrbBridgeTests(unittest.TestCase):
                     with patch.object(driver.orb_bridge, "call", side_effect=status):
                         self.assertEqual(driver.idle_completed_threads(), [])
                         self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3" if state == "running" else "")
+
+    def test_simultaneous_launches_keep_every_project(self):
+        original = bridge.registry
+        with patch.object(bridge, "registry", side_effect=lambda: time.sleep(0.002) or original()):
+            with patch.object(bridge.orb, "launch", side_effect=lambda brief, model, root: {"threadId": brief}):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    launched = list(pool.map(lambda n: bridge.call("t3_thread_launch", {"message": f"T-{n}", "projectId": "p1"}, self.project), range(12)))
+        self.assertEqual(len(launched), 12)
+        self.assertEqual(bridge.registry()[1], {f"T-{n}": "p1" for n in range(12)})
 
     def test_both_dispatch_entry_points_route_to_orbs(self):
         coordq = load("orb_coordq_test", Path(BIN, "coordq"))
