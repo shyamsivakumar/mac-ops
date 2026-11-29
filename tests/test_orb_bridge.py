@@ -37,6 +37,7 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
             else:
                 self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
+        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops"}))
         for p in ({}, {"id": "openscan", "title": "iOS workspace"}):
             self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
         with patch.dict(os.environ, {"ORB_REPOS": "other"}):
@@ -52,6 +53,8 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertEqual((out["thread"]["threadId"], out["thread"]["status"]), ("T-abc", "running"))
                 read = bridge.call("t3_thread_read", {"threadId": "T-abc"})
                 self.assertEqual((read["thread"]["status"], read["items"][0]["text"]), ("completed", "final report"))
+        with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")):
+            self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
 
     def test_live_orbs_merge_into_thread_count_and_project(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"COORDQ_DIR": root}):

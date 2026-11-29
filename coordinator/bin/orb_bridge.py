@@ -4,8 +4,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
 
-WRITE_LOCK = threading.Lock()
-LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
+WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
 
 def read_rows(filename):
@@ -93,7 +92,7 @@ def call(tool, args, project=None, cwd=None):
         try:
             result = orb.transcript(args["threadId"])
         except orb.OrbError as error:
-            status, text = "preparing", str(error)
+            status, text = ("failed" if isinstance(error, orb.RateLimited) else "preparing"), str(error)
         else:
             status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
             text = result["text"]
@@ -102,7 +101,7 @@ def call(tool, args, project=None, cwd=None):
     if tool != "t3_thread_launch":
         return None
     values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [project.get("repositoryIdentity", {}).get("displayName")]
-    if not any(values[1:]):
+    if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
         return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
