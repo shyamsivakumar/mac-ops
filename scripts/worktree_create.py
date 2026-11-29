@@ -20,12 +20,8 @@ def is_excluded(repo: Path) -> bool:
     parts = {p.casefold() for p in repo.resolve().parts}
     if parts & EXCLUDED:
         return True
-    res = subprocess.run(
-        ["git", "-C", str(repo), "config", "--get", "remote.origin.url"],
-        capture_output=True, text=True, check=False,
-    )
-    remote = res.stdout.strip().casefold()
-    return any(tok in remote for tok in EXCLUDED)
+    res = subprocess.run(["git", "-C", str(repo), "config", "--get", "remote.origin.url"], capture_output=True, text=True, check=False)
+    return any(tok in res.stdout.strip().casefold() for tok in EXCLUDED)
 
 
 def try_clove(repo: Path, branch: str, base: str) -> tuple[dict | None, str | None]:
@@ -38,10 +34,7 @@ def try_clove(repo: Path, branch: str, base: str) -> tuple[dict | None, str | No
     chk = subprocess.run(["clove", "-C", str(repo), "hook", "check"], capture_output=True, text=True, check=False)
     if chk.returncode != 0 or not chk.stdout.strip().startswith("{") or json.loads(chk.stdout).get("managed") is not True:
         return None, "repo_not_inited"
-    res = subprocess.run(
-        ["clove", "-C", str(repo), "new", "--json", "--base", base, "--", branch],
-        capture_output=True, text=True, check=False,
-    )
+    res = subprocess.run(["clove", "-C", str(repo), "new", "--json", "--base", base, "--", branch], capture_output=True, text=True, check=False)
     if res.returncode != 0 or not res.stdout.strip().startswith("{"):
         return None, "clove_new_failed"
     data = json.loads(res.stdout)
@@ -51,10 +44,7 @@ def try_clove(repo: Path, branch: str, base: str) -> tuple[dict | None, str | No
 
 def git_worktree_add(repo: Path, branch: str, base: str, dest: Path | None, reason: str) -> dict:
     target = dest if dest is not None else Path(tempfile.mkdtemp(prefix=f"{repo.name}-wt-"))
-    has_branch = subprocess.run(
-        ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-        check=False,
-    ).returncode == 0
+    has_branch = subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False).returncode == 0
     cmd = ["git", "-C", str(repo), "worktree", "add"]
     cmd += [str(target), branch] if has_branch else ["-b", branch, str(target), base]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
