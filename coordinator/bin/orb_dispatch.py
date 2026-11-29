@@ -5,6 +5,7 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -104,6 +105,8 @@ class Bucket:
         try:
             data = json.loads(self.path.read_text())
             held, at = float(data["tokens"]), float(data["at"])
+            if not (math.isfinite(held) and math.isfinite(at)) or held < 0:
+                raise ValueError("token state is not a finite count")
         except FileNotFoundError:
             held, at = float(self.per_minute), now  # a first run is never delayed
         except (OSError, ValueError, KeyError, TypeError) as exc:

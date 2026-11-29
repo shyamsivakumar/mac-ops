@@ -65,8 +65,10 @@ class OrbDispatch(unittest.TestCase):
             self.assertEqual(od.Bucket(Path(tmp) / "d.json").per_minute, 24290)
             self.assertTrue(b.take(100, now=0.0))  # no state file yet: the first run starts full
             self.assertFalse(b.take(1, now=0.0))  # no tokens left, so the caller moves on
-            self.assertFalse(b.take(60, now=30.0))  # half a minute refills only half
-            self.assertTrue(b.take(60, now=60.0))  # a full minute refills the bucket
+            self.assertTrue(b.take(50, now=30.0))  # half a minute refills half
+            self.assertFalse(b.take(51, now=30.0))  # ... and only half
+            self.assertTrue(b.take(100, now=90.0))  # a full idle minute refills the bucket
+            self.assertFalse(b.take(101, now=90.0))  # never more than one minute's tokens
 
     def test_bucket_is_one_state_file_per_account(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(od, "DEFAULT_STATE", Path(tmp) / "orb-bucket.json"):
@@ -76,7 +78,8 @@ class OrbDispatch(unittest.TestCase):
 
     def test_bucket_fails_closed_on_a_state_file_it_cannot_parse(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for body in ("not json", "{}", "[]", '{"tokens": "many", "at": 0}'):
+            for body in ("not json", "{}", "[]", '{"tokens": "many", "at": 0}',
+                         '{"tokens": NaN, "at": 0}', '{"tokens": -5, "at": 0}'):
                 b = od.Bucket(Path(tmp) / "b.json", per_minute=100)
                 b.path.write_text(body)
                 log = io.StringIO()
@@ -84,6 +87,11 @@ class OrbDispatch(unittest.TestCase):
                     self.assertFalse(b.take(1, now=5.0), body)  # grants nothing, never crashes
                 self.assertEqual(len(log.getvalue().splitlines()), 1, body)
                 self.assertEqual(b.path.read_text(), body)
+            b = od.Bucket(Path(tmp) / "c.json", per_minute=100)
+            log = io.StringIO()
+            with patch.object(Path, "read_text", side_effect=PermissionError("denied")), contextlib.redirect_stderr(log):
+                self.assertFalse(b.take(1, now=5.0))  # an unreadable file grants nothing either
+            self.assertEqual(len(log.getvalue().splitlines()), 1)
 
     def test_bucket_raises_when_its_state_cannot_be_written(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "write_text", side_effect=OSError("read-only")):
