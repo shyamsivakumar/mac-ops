@@ -38,10 +38,8 @@ class OrbBridgeTests(unittest.TestCase):
             else:
                 self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
         self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops"}))
-        for p in ({}, {"id": "openscan", "title": "iOS workspace"}):
-            self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
-        with patch.dict(os.environ, {"ORB_REPOS": "other"}):
-            self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
+        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in ({}, {"id": "openscan", "title": "iOS workspace"})))
+        with patch.dict(os.environ, {"ORB_REPOS": "other"}): self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
 
     def test_launch_and_read_keep_the_existing_thread_shape(self):
         with tempfile.TemporaryDirectory() as root:
@@ -54,12 +52,9 @@ class OrbBridgeTests(unittest.TestCase):
                 read = bridge.call("t3_thread_read", {"threadId": "T-abc"})
                 self.assertEqual((read["thread"]["status"], read["items"][0]["text"]), ("completed", "final report"))
         for selected, expected in (("gpt-6.2-astra", "openai/gpt-6.2-astra"), ("openai/gpt-6.2-sol", "openai/gpt-6.2-sol"), ("anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"), ("morph/morph-dsv41flash-1017", "morph/morph-dsv41flash-1017"), ("grok-4.7", "xai/grok-4.7")):
-            with patch.object(bridge.orb, "launch", return_value={"threadId": "T-model"}) as picked:
-                bridge.call("t3_thread_launch", {"modelSelection": {"model": selected}, "projectId": "p1"}, self.project)
-                self.assertEqual(picked.call_args.args[1], expected)
+            with patch.object(bridge.orb, "launch", return_value={"threadId": "T-model"}) as picked: bridge.call("t3_thread_launch", {"modelSelection": {"model": selected}, "projectId": "p1"}, self.project); self.assertEqual(picked.call_args.args[1], expected)
         self.assertEqual(bridge.call("t3_thread_launch", {"modelSelection": {"model": "default"}, "projectId": "p1"}, self.project)[0], 1)
-        with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")):
-            self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
+        with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")): self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
 
     def test_live_orbs_merge_into_thread_count_and_project(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"COORDQ_DIR": root}):
@@ -98,8 +93,7 @@ class OrbBridgeTests(unittest.TestCase):
 
     def test_simultaneous_launches_keep_every_project(self):
         original = bridge.registry
-        with patch.object(bridge, "registry", side_effect=lambda: time.sleep(0.002) or original()):
-            with patch.object(bridge.orb, "launch", side_effect=lambda brief, model, root: {"threadId": brief}):
+        with patch.object(bridge, "registry", side_effect=lambda: time.sleep(0.002) or original()), patch.object(bridge.orb, "launch", side_effect=lambda brief, model, root: {"threadId": brief}):
                 with ThreadPoolExecutor(max_workers=8) as pool: launched = list(pool.map(lambda n: bridge.call("t3_thread_launch", {"message": f"T-{n}", "projectId": "p1"}, self.project), range(12)))
         self.assertEqual((len(launched), len(bridge.registry()[1]), [r["projectId"] for r in bridge.registry()[1].values()]), (12, 12, ["p1"] * 12))
 

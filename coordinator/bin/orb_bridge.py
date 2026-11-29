@@ -62,7 +62,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
         shown = info.get("title") or title if isinstance(info, dict) else title
-        if isinstance(result, dict):
+        if isinstance(result, dict) and result["thread"]["status"] in {"completed", "failed"}:
             remember(thread, project, shown, result["thread"]["status"])
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
@@ -109,10 +109,8 @@ def call(tool, args, project=None, cwd=None):
     if not root:
         return 1, "the orb project has no workspace root"
     gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
-    model = str((args.get("modelSelection") or {}).get("model") or "").strip()
-    for prefix, bare in (("openai/", "gpt-"), ("anthropic/", "claude-"), ("morph/", "morph-"), ("xai/", "grok-")):
-        model = prefix + model if model.startswith(bare) else model
-    if not model: model = os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    model = str((args.get("modelSelection") or {}).get("model") or "").strip() or os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
     if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
         return 1, f"caller model {model!r} is not available on Amp"
     try:
