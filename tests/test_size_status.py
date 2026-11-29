@@ -34,9 +34,6 @@ class SizeStatusTests(unittest.TestCase):
 
     EVENT = {"size": "ok", "lines": 40, "files": 2, "whole": False, "number": 20}
 
-    def setUp(self):
-        self.q.save({"next": 1, "items": []})
-
     def post(self, event=None, repo="shyamsivakumar/mac-ops", head=HEAD, rc=0, reply=None):
         event = dict(self.EVENT, **(event or {}))
         state = "success" if event.get("size") == "ok" or event.get("whole") is True else "failure"
@@ -69,10 +66,6 @@ class SizeStatusTests(unittest.TestCase):
             result, run = self.post(event)
             self.assertEqual((result, "gate:whole override" in self.fields(run)["description"]), ("success", True), event)
 
-    def test_unchanged_verdict_is_not_reposted(self):
-        self.assertEqual(self.post()[1].call_count, 1)
-        self.assertEqual(self.post()[1].call_count, 0)  # same head and state
-        self.assertEqual(self.post({"lines": 183, "size": "over_cap"})[1].call_count, 1)  # state changed
 
     def test_other_repo_or_bad_head_posts_nothing(self):
         for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):

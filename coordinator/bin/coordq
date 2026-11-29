@@ -2964,10 +2964,6 @@ def post_size_status(repo, head, event):
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: size class disagrees with counts"), file=sys.stderr)
         return None
     state = "success" if size == "ok" or whole else "failure"
-    queue = load()
-    posted = queue.setdefault("sizeStatuses", {})
-    if posted.get(str(number)) == [head, state]:
-        return state  # unchanged since the last confirmed post; GitHub caps statuses per SHA
     note = f"PR #{number}: {lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
     note += "; gate:whole override" if whole and size != "ok" else ""
     try:
@@ -2980,8 +2976,6 @@ def post_size_status(repo, head, event):
     if not isinstance(reply, dict) or reply.get("state") != state or reply.get("context") != SIZE_STATUS_CONTEXT:
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not confirmed: {(run.stderr or 'reply did not match').strip()[:200]}"), file=sys.stderr)
         return None
-    posted[str(number)] = [head, state]
-    save(queue)
     return state
 
 
