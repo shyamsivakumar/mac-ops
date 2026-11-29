@@ -50,6 +50,22 @@ User-level rules for pi board workers, linked by mac-ops from
 - Never use `clove` on Ascend (`~/Code/slash-eureka/*`), `cairn`, or `strata`,
   never copy `.env*` secret files, and never enable `prune.auto`.
 
+## Standing rule: move-37 before any change Shyam asks for (2026-11-29)
+
+Before spec, ticket or build for any change Shyam asks for, run the `move-37`
+skill (`/move-37`, in the shared skills catalog):
+
+1. Restate the real problem, not the proposed solution.
+2. Name 2 to 3 hidden assumptions in the request.
+3. Give three moves: Direct (baseline), Upstream/Elimination, and a bold
+   Move 37. Each with its biggest risk and one cheap first test.
+4. Recommend one, then **stop and wait for Shyam's pick** before writing a
+   spec, opening a ticket, or changing code.
+
+There is no exception: not routine mechanical edits, not crash or dead-job
+fixes, not a docs-only change, and not work he has already picked in the thread.
+Check own records (traces, `decisions.md`, PR comments) before any web search.
+
 ## Verification
 
 - Before claiming done, follow `verification-before-completion`: exercise
