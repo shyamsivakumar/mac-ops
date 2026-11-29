@@ -37,7 +37,7 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
             else:
                 self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
-        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops"}))
+        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops", "repositoryIdentity": None}))
         self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in ({}, {"id": "openscan", "title": "iOS workspace"})))
         with patch.dict(os.environ, {"ORB_REPOS": "other"}): self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
         self.assertIsNone(bridge.call("t3_thread_launch", {"scratch": True, "modelSelection": {"model": "gpt-6.2-astra"}}, {}))
@@ -54,7 +54,7 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertEqual((read["thread"]["status"], read["items"][0]["text"]), ("completed", "final report"))
         for selected, expected in (("gpt-6.2-astra", "openai/gpt-6.2-astra"), ("openai/gpt-6.2-sol", "openai/gpt-6.2-sol"), ("anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"), ("morph/morph-dsv41flash-1017", "morph/morph-dsv41flash-1017"), ("grok-4.7", "xai/grok-4.7")):
             with patch.object(bridge.orb, "launch", return_value={"threadId": "T-model"}) as picked: bridge.call("t3_thread_launch", {"modelSelection": {"model": selected}, "projectId": "p1"}, self.project); self.assertEqual(picked.call_args.args[1], expected)
-        self.assertTrue(all(bridge.call("t3_thread_launch", {"modelSelection": selected, "projectId": "p1"}, self.project)[0] == 1 for selected in ({"model": "default"}, {"instanceId": "cursor"}, {"model": ""})))
+        self.assertTrue(all(bridge.call("t3_thread_launch", {"modelSelection": selected, "projectId": "p1"}, self.project)[0] == 1 for selected in ({"model": "default"}, {"instanceId": "cursor"}, {"model": ""}, {"id": "openscan", "title": "iOS workspace", "repositoryIdentity": None})))
         with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")): self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
 
     def test_live_orbs_merge_into_thread_count_and_project(self):
@@ -112,5 +112,5 @@ class OrbBridgeTests(unittest.TestCase):
                     self.assertEqual((code, json.loads(payload)), (0, route.return_value))
                 else:
                     route = lambda tool, args, project=None, cwd=None: ({"thread": {"threadId": "T-x"}} if tool == "t3_thread_launch" else None)
-                    with patch.object(module.orb_bridge, "call", side_effect=route), patch.object(module, "run", return_value=json.dumps(self.project)):
+                    with patch.object(module.orb_bridge, "call", side_effect=route), patch.object(module, "run", return_value=json.dumps(dict(self.project, repositoryIdentity=None))):
                         self.assertEqual(function("t3_thread_launch", {"projectId": "p1"}), {"thread": {"threadId": "T-x"}})

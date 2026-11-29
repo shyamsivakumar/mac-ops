@@ -40,7 +40,7 @@ def on():
 
 def eligible(project):
     repos = {x.strip() for x in os.environ.get("ORB_REPOS", "").split(",") if x.strip()}
-    name = (project.get("repositoryIdentity", {}).get("displayName") or project.get("title") or "").split("/")[-1]
+    name = ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
     return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
 
 
@@ -95,7 +95,7 @@ def call(tool, args, project=None, cwd=None):
                 "items": [{"type": "assistant_message", "text": text}] if text else []}
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
-    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [project.get("repositoryIdentity", {}).get("displayName")]
+    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [(project.get("repositoryIdentity") or {}).get("displayName")]
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):

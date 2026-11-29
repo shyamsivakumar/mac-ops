@@ -222,7 +222,7 @@ def t3(tool, args):
     if orb_bridge.on():
         if tool == "t3_thread_launch":
             project = t3("t3_project_read", {"projectId": args.get("projectId")})
-            routed = orb_bridge.call(tool, args, project, PATHS.get(str(project.get("repositoryIdentity", {}).get("displayName", ""))))
+            routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
         else:
             routed = orb_bridge.call(tool, args)
         if routed is not None:
