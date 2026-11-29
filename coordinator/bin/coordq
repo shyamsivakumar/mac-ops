@@ -2950,17 +2950,25 @@ SIZE_STATUS_CONTEXT = "mac-ops/size"
 def post_size_status(repo, head, event):
     """Post the size verdict as a commit status that branch protection can require.
 
-    Success needs a known size class, whole-number counts and a boolean override;
-    anything else posts nothing, so a required check keeps the merge held."""
-    if repo not in SIZE_STATUS_REPOS or not re.fullmatch(r"[0-9a-f]{40}", str(head or "")):
+    A status is attached to a head SHA, so success is published only when the
+    verdict is self-consistent and the event carries the PR number it was
+    measured on; anything else posts nothing and a required check keeps the
+    merge held."""
+    number = event.get("number")
+    if repo not in SIZE_STATUS_REPOS or not re.fullmatch(r"[0-9a-f]{40}", str(head or "")) or type(number) is not int:
         return None
     size, lines, files, whole = event.get("size"), event.get("lines"), event.get("files"), event.get("whole")
     counts = all(type(n) is int and n >= 0 for n in (lines, files))
     if size not in ("ok", "over_cap", "recut") or not counts or type(whole) is not bool:
-        print(stamped(f"size status for {repo}@{head[:8]} not posted: unreadable size verdict"), file=sys.stderr)
+        print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: unreadable size verdict"), file=sys.stderr)
+        return None
+    # The class is recomputed from the counts, so a class that disagrees with
+    # its own counts (for example "ok" with 183 lines) can never post success.
+    if size_class_counts(lines, files) != size:
+        print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: size class disagrees with counts"), file=sys.stderr)
         return None
     state = "success" if size == "ok" or whole else "failure"
-    note = f"{lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
+    note = f"PR #{number}: {lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
     note += "; gate:whole override" if whole and size != "ok" else ""
     try:
         run = gh_gateway.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
@@ -2970,16 +2978,22 @@ def post_size_status(repo, head, event):
     except Exception as exc:  # best effort: a missing status holds the merge, it never stops the gate
         run, reply = subprocess.CompletedProcess([], 1, "", f"{type(exc).__name__}: {exc}"), None
     if not isinstance(reply, dict) or reply.get("state") != state or reply.get("context") != SIZE_STATUS_CONTEXT:
-        print(stamped(f"size status for {repo}@{head[:8]} not confirmed: {(run.stderr or 'reply did not match').strip()[:200]}"), file=sys.stderr)
+        print(stamped(f"size status for {repo}#{number}@{head[:8]} not confirmed: {(run.stderr or 'reply did not match').strip()[:200]}"), file=sys.stderr)
         return None
     return state
+
+
+def size_class_counts(lines, files):
+    if lines > OVER_CAP_LINES or files > OVER_CAP_FILES:
+        return "recut" if lines > RECUT_LINES else "over_cap"
+    return "ok"
 
 
 def pr_size(repo, number, pr):
     files = gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")
     lines, count = code_size(files)
     whole = gate_whole(pr)
-    return {"size": size_class(files, whole), "lines": lines, "files": count, "whole": whole,
+    return {"size": size_class(files, whole), "lines": lines, "files": count, "whole": whole, "number": number,
             "paths": [f["filename"] for f in files]}
 
 
