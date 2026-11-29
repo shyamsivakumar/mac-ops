@@ -18,10 +18,7 @@ GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "morph/morph-kimik31"
 
 
-class OrbError(RuntimeError):
-    """A launch or a read that could not be trusted."""
-
-
+class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
 
 
@@ -52,8 +49,7 @@ def _run(args, cwd=None, timeout=300):
 
 
 def assistant_text(markdown):
-    """The final turn's text if the assistant spoke it. Headings inside code fences
-    (tool output, quoted examples) are not speaker changes; a later speaker yields ""."""
+    """The final turn's text if the assistant spoke it; headings inside code fences do not count."""
     speaker, body, fenced = None, [], False
     for line in (markdown or "").splitlines():
         if line.lstrip().startswith("```"):
