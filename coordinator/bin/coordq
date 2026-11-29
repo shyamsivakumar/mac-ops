@@ -1020,6 +1020,16 @@ def flush_provider_blocks():
         block_failed_provider(*pending_blocks.pop(0))
 
 
+def reviewer_cooling(selection):
+    identity = model_list.identity(selection)
+    try:
+        entry = model_list.read_blocked_file(model_list.blocked_path())["blocked"].get(identity)
+    except (OSError, ValueError, model_list.ModelsError):
+        return False
+    return (isinstance(entry, dict) and entry.get("cooldown") is True
+            and not model_list.ended_cooldown(entry, time.time()))
+
+
 def drain():
     statuses = {}
     while True:
@@ -1073,7 +1083,13 @@ def drain():
         used = collections.Counter({"review": reviews, "build": max(n - reviews, 0)}) + reserved_costs(queue, active)
         fits = lambda i: not item_costs(i) or (sum(used.values()) + sum(item_costs(i).values()) <= cap()
                                                and all(used[kind] + count <= slot_limit(kind) for kind, count in item_costs(i).items()))
-        item = next((i for i in ready if fits(i)), None)
+        eligible = [i for i in ready
+                    if not ((i["args"].get("clientRequestId") or "").startswith("gate:")
+                            and reviewer_cooling(i["args"].get("modelSelection")))]
+        if not eligible:
+            log(f"{len(ready)} gates waiting for reviewer cooldown")
+            return
+        item = next((i for i in eligible if fits(i)), None)
         if item is None:
             log(f"at cap {sum(used.values())}/{cap()} (builds {used['build']}, reviews {used['review']}), {len(ready)} waiting")
             return
@@ -1193,6 +1209,10 @@ def drain():
             queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
                 set_action_key_state(queue, item["actionKey"], "queued")
+            if request_id and request_id.startswith("gate:") and reviewer_cooling(item["args"]["modelSelection"]):
+                save(queue)
+                log(f"gate #{item['id']}: waiting for reviewer cooldown")
+                return
             item["attempts"] = item.get("attempts", 0) + 1
             item["last_error"] = out[:200]
             if request_id and request_id.startswith("gate:"):
@@ -3629,9 +3649,9 @@ def gate_candidates(config, rounds=None):
             if (queue.get("recutHeads", {}).get(gated_key, {}).get("rule", 0) >= RECUT_RULE
                     and not gate_whole(pr)):
                 continue
-            if gated_key in queue.get("gatedHeads", {}) or lane_gated(receipts, gated_key):
-                if gate_thread_to_judge(queue, gated_key, receipts) is None:
-                    continue
+            judging = gated_key in queue.get("gatedHeads", {}) or lane_gated(receipts, gated_key)
+            if judging and gate_thread_to_judge(queue, gated_key, receipts) is None:
+                continue
             if settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench"):
                 with timed("pr_reads"):
                     state = publisher_state(_take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head)))
@@ -3687,7 +3707,7 @@ def gate_candidates(config, rounds=None):
                 exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
                     model = gate_model(models, key=gated_key, exclude_vendors=exclude)
-                    if model is None:
+                    if model is None and not judging:
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer of a vendor other than the builder's is blocked"}
                         continue
@@ -3696,7 +3716,7 @@ def gate_candidates(config, rounds=None):
                     # gated, on the backstop reviewer. The check below
                     # still decides whether the pull request is gated.
                     model = backstop_model(thread, runs, key=gated_key, exclude_vendors=exclude)
-                    if model is None:
+                    if model is None and not judging:
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer is blocked"}
                         continue
@@ -3883,8 +3903,9 @@ def cmd_gatekeep(a):
                     if rate_limit_failure(data) and not quota_failure(data):
                         new_cooldown = state.get("cooldownOf") != thread_id
                         blocked = (model_list.identity(current),) if new_cooldown else ()
-                        if new_cooldown and not a.dry_run:
-                            pending_blocks.append((current, data, key))
+                        if new_cooldown and not a.dry_run and not reviewer_cooling(current):
+                            if not any(model_list.same_selection(current, p[0]) for p in pending_blocks):
+                                pending_blocks.append((current, data, key))
                         model = gate_model(builders, key=key, exclude_vendors=exclude, blocked=blocked)
                         if model is None:
                             attempted.add(key)
@@ -3909,7 +3930,9 @@ def cmd_gatekeep(a):
                     args["clientRequestId"] = f"{key}:{thread_id}:retry"
                     retry_of = thread_id
                     print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
-                if model_list.is_blocked(args["modelSelection"]):
+                selection = args["modelSelection"]
+                if (selection is None or model_list.is_blocked(selection)
+                        or any(model_list.same_selection(selection, p[0]) for p in pending_blocks)):
                     chosen = gate_model(builders, key=key, exclude_vendors=exclude)
                     if chosen is None:
                         print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
