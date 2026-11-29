@@ -209,6 +209,29 @@ class GatekeepBackstopTest(GatekeepBase):
         self.assertEqual(candidates[0]["args"]["modelSelection"],
                          coordq.gate_model(["morph/morph-dsv41flash"], key=GATE_KEY))
 
+    def test_opaque_amp_export_exit_uses_recorded_model(self):
+        """Astra: `amp threads exited 1` must not defer forever when a model was recorded."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-gone"}
+        Path(QUEUE_DIR, "orb-projects.json").write_text(json.dumps({
+            "T-orb-gone": {"projectId": "P", "model": "morph/morph-dsv41flash", "state": "completed"}
+        }))
+        coordq.call = lambda *args: (1, "amp threads exited 1")
+        candidates = [e for e in self.candidates() if e["kind"] == "candidate"]
+        self.assertEqual(len(candidates), 1)
+        self.assertFalse(candidates[0]["backstop"])
+        self.assertEqual(candidates[0]["builderModels"], ["morph/morph-dsv41flash"])
+
+    def test_opaque_amp_export_exit_without_record_uses_backstop(self):
+        """Astra: a permanently missing Amp thread with no record still gets Astra-first."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-gone-bare"}
+        coordq.call = lambda *args: (1, "amp threads exited 1")
+        candidates = [e for e in self.candidates() if e["kind"] == "candidate"]
+        self.assertEqual((len(candidates), candidates[0]["backstop"]), (1, True))
+        self.assertEqual(
+            candidates[0]["args"]["modelSelection"], coordq.backstop_model({}, []))
+
     def test_already_gated_head_does_not_read_builder_metadata(self):
         queue_file = Path(QUEUE_DIR, "queue.json")
         self.addCleanup(queue_file.unlink, missing_ok=True)
