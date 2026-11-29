@@ -40,6 +40,14 @@ User-level rules for pi board workers, linked by mac-ops from
 - Read skills from the shared catalog; in print mode, read the skill file
   path explicitly if slash invocation does not load the body.
 
+## Amp orb concurrency (2026-11-30)
+
+While `ORB_DISPATCH` is enabled, mapped `ORB_REPOS` work runs in parallel on
+Amp orbs, not behind a per-repository live lane. Missing queue capacity and
+review capacity default to 999 in orb mode; explicit queue configuration wins.
+mac-ops and the named iOS repositories stay one-lane local. The latest orb
+policy in `~/Code/coordinator/specs/lane.md` supersedes its older local caps.
+
 ## Worktrees (flagged clove pilot)
 
 - Default worktree creation stays `git worktree add` unless `CLOVE_WORKTREES=1`.
