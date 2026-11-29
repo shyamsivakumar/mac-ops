@@ -7041,7 +7041,7 @@ def gatekeep_parallel_reads():
             "changed_files": 1, "head": {"sha": f"{n:040x}"}, "base": {"ref": "main"}} for n in range(1, 5)]
 
     def run_pass(workers, delay):
-        slept = []
+        slept, live, peak, lock = [], [0], [0], threading.Lock()
         def fake_run(argv, **kwargs):
             if argv[:3] == ["gh", "api", "user"]:
                 return SimpleNamespace(returncode=0, stdout="me\n", stderr="")
@@ -7052,8 +7052,13 @@ def gatekeep_parallel_reads():
                 return SimpleNamespace(returncode=0, stdout=json.dumps([{"object": {"sha": "b" * 40}}]), stderr="")
             if any(k in ep for k in ("/statuses", "/comments", "/compare/")):
                 if delay:
+                    with lock:
+                        live[0] += 1
+                        peak[0] = max(peak[0], live[0])
                     time.sleep(delay)
-                    slept.append(ep)
+                    with lock:
+                        live[0] -= 1
+                        slept.append(ep)
                 if "/issues/2/comments" in ep:
                     return SimpleNamespace(returncode=1, stdout="", stderr="gh: Not Found (HTTP 404)")
                 if "/compare/" in ep:
@@ -7061,14 +7066,13 @@ def gatekeep_parallel_reads():
                 return SimpleNamespace(returncode=0, stdout="[[]]", stderr="")
             raise AssertionError(f"unexpected endpoint: {ep}")
         with tempfile.TemporaryDirectory() as scratch, patch.object(coordq, "DIR", scratch),              patch.object(coordq, "LIST_WORKERS", workers), patch.object(coordq, "_base_pins", {}),              patch.object(coordq, "gate_proof", return_value=("none", "", "path")),              patch.object(coordq, "builder_thread_for_issue", return_value=None),              patch.object(coordq.gh_gateway, "run", fake_run),              patch.object(coordq.gh_gateway, "cached_login", lambda _d, read: read()),              contextlib.redirect_stderr(io.StringIO()):
-            t0 = time.monotonic()
-            return list(coordq.gate_candidates(config, {})), time.monotonic() - t0, len(slept)
+            return list(coordq.gate_candidates(config, {})), peak[0], len(slept)
 
     seq, _, _ = run_pass(1, 0.0)
-    par, elapsed, slept = run_pass(coordq.LIST_WORKERS, 0.08)
+    par, peak, slept = run_pass(coordq.LIST_WORKERS, 0.08)
     exact((par, [e["pr"] for e in par], "Refs #2 cannot be read" in par[1]["reason"]),
           (seq, [f"{repo}#{n}" for n in range(1, 5)], True))
-    exact(slept >= 10 and elapsed < slept * 0.08 * 0.6, True)
+    exact((slept >= 10, peak >= 2), (True, True))
 
 
 def hot_file_guard():
