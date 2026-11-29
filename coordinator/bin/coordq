@@ -2955,11 +2955,11 @@ def post_size_status(repo, head, event):
     note = f"{event.get('lines')} code lines in {event.get('files')} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
     note += "; gate:whole override" if event.get("whole") and event.get("size") != "ok" else ""
     try:
-        run = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
+        run = gh_gateway.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
                               "-f", f"state={'success' if ok else 'failure'}", "-f", f"context={SIZE_STATUS_CONTEXT}",
-                              "-f", f"description={note[:140]}"], capture_output=True, text=True, timeout=40)
-    except (OSError, subprocess.SubprocessError) as exc:
-        run = subprocess.CompletedProcess([], 1, "", str(exc))
+                              "-f", f"description={note[:140]}"], timeout=40, fresh=True)
+    except Exception as exc:  # best effort: a missing status holds the merge, it never stops the gate
+        run = subprocess.CompletedProcess([], 1, "", f"{type(exc).__name__}: {exc}")
     if run.returncode:
         print(stamped(f"size status for {repo}@{head[:8]} not posted: {(run.stderr or '').strip()[:200]}"), file=sys.stderr)
         return None

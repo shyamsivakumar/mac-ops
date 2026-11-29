@@ -33,7 +33,7 @@ class SizeStatusTests(unittest.TestCase):
 
     def post(self, event, repo="shyamsivakumar/mac-ops", head=HEAD, rc=0):
         done = subprocess.CompletedProcess([], rc, "{}", "boom" if rc else "")
-        with patch.object(self.q.subprocess, "run", return_value=done) as run:
+        with patch.object(self.q.gh_gateway, "run", return_value=done) as run:
             result = self.q.post_size_status(repo, head, event)
         return result, run
 
@@ -75,7 +75,7 @@ class SizeStatusTests(unittest.TestCase):
         self.assertTrue(any("not posted" in str(c) for c in err.write.call_args_list))
 
     def test_timeout_returns_none(self):
-        with patch.object(self.q.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 40)):
+        with patch.object(self.q.gh_gateway, "run", side_effect=subprocess.TimeoutExpired("gh", 40)):
             self.assertIsNone(self.q.post_size_status("shyamsivakumar/mac-ops", HEAD, {"size": "ok"}))
 
     def test_dry_run_guard_in_gatekeep(self):
