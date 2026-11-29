@@ -62,9 +62,9 @@ skill (`/move-37`, in the shared skills catalog):
 4. Recommend one, then **stop and wait for Shyam's pick** before writing a
    spec, opening a ticket, or changing code.
 
-Check own records first (traces, `decisions.md`, PR comments) before any web
-search. Skip only for routine mechanical edits, crash or dead-job fixes, and
-work Shyam has already picked in this thread.
+There is no exception: not routine mechanical edits, not crash or dead-job
+fixes, not a docs-only change, and not work he has already picked in the thread.
+Check own records (traces, `decisions.md`, PR comments) before any web search.
 
 ## Verification
 
