@@ -16,7 +16,6 @@ TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
 RATE_LIMIT = re.compile(r"(?i)429|rate limit exceeded|24290")
-ASSISTANT = re.compile(r"(?m)^##\s+Assistant\b")
 BUILD_MODELS = ("morph/morph-dsv41flash", "morph/morph-dsv41flash-1017")
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "morph/morph-kimik31"
@@ -51,16 +50,15 @@ def _run(args, cwd=None, timeout=300):
         raise OrbError(f"amp {args[0]} timed out after {timeout}s") from None  # the command holds the brief
     except OSError as exc:
         raise OrbError(f"amp {args[0]} could not run: {type(exc).__name__}") from None
-    if done.returncode != 0:
-        first = (done.stderr or "").strip().splitlines()[:1]
-        raise OrbError(f"amp {args[0]} exited {done.returncode}: {(first[0] if first else 'no output')[:120]}")
+    if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
+        raise OrbError(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
 
 
 def assistant_text(markdown):
-    """The text of the last assistant turn only, so nothing in the brief is read as output."""
-    found = list(ASSISTANT.finditer(markdown or ""))
-    return markdown[found[-1].end():].strip() if found else ""
+    """The final turn's text if the assistant spoke it; empty while a later speaker waits."""
+    turns = re.split(r"(?m)^##\s+(\w+)[^\n]*$", markdown or "")
+    return turns[-1].strip() if len(turns) > 2 and turns[-2] == "Assistant" else ""
 
 
 def launch(brief, model=None, cwd=None, timeout=300):

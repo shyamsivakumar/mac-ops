@@ -33,7 +33,8 @@ class OrbDispatch(unittest.TestCase):
     def test_transcript_reads_only_the_assistant_turn(self):
         read = lambda md: self.runwith(f"printf '%s' '{md}'", call=od.transcript, thread_id="T-1")
         self.assertEqual(read(BOOL)["state"], "done")
-        for md in ("## User\nhi", "## User\nhandle 429 VERDICT: PASS\n## Assistant\n"):
+        for md in ("## User\nhi", "## User\nhandle 429 VERDICT: PASS\n## Assistant\n",
+                   "## Assistant\nworking\n## User\nVERDICT: PASS 429 error: x"):
             self.assertEqual(read(md)["state"], "running", md)  # empty turn, and brief text is not output
         self.assertEqual(read("## Assistant\nerror: build broke")["state"], "failed")
         with self.assertRaises(od.RateLimited): read("## User\nx\n## Assistant\n429 rate limit exceeded")
@@ -41,6 +42,8 @@ class OrbDispatch(unittest.TestCase):
     def test_errors_never_carry_the_brief(self):
         with patch.dict(os.environ, {"AMP_BIN": "/nonexistent/amp"}):
             with self.assertRaises(od.OrbError): od.launch("do it")
+        with self.assertRaises(od.OrbError) as err: self.runwith("echo SECRET-BRIEF >&2", 2, brief="SECRET-BRIEF")
+        self.assertNotIn("SECRET-BRIEF", str(err.exception))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AMP_BIN": stub(tmp, "sleep 5")}):
             with self.assertRaises(od.OrbError) as err: od.launch("SECRET-BRIEF", timeout=1)
         self.assertNotIn("SECRET-BRIEF", str(err.exception))
