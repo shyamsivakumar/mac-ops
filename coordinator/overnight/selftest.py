@@ -6738,7 +6738,7 @@ def main_cases():
         job = plistlib.loads(plist.read_bytes())
         settings = job["EnvironmentVariables"]
         exact((sorted(settings), settings["COORD_INBOX_SHADOW"], settings["COORD_INBOX_POLL_EVERY"], "KeepAlive" in job),
-              (["COORD_INBOX_POLL_EVERY", "COORD_INBOX_REPOS", "COORD_INBOX_SHADOW", "HOME", "PATH"], "1", "300", False))
+              (["COORD_INBOX_POLL_EVERY", "COORD_INBOX_REPOS", "COORD_INBOX_SHADOW", "HOME", "ORB_DISPATCH", "ORB_REPOS", "PATH"], "1", "300", False))
         with patch.dict(os.environ, {"COORD_INBOX_REPOS": settings["COORD_INBOX_REPOS"]}):
             exact(inbox_poll.configured_repos(), ["shyamsivakumar/mac-ops", "shyamsivakumar/strategy-replay-workbench"])
         exact((job["StartInterval"], job["RunAtLoad"], job["ProgramArguments"][1].endswith("/.local/bin/inbox_worker.py")), (60, True, True))

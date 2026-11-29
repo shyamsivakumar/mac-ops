@@ -22,6 +22,7 @@ for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.pa
 import alarms
 import models as model_list
 import stall
+import orb_bridge
 
 # The GitHub call path and the prompt paths live next to the coordq and ticket
 # binaries: one cache, one floor and one usage log for every caller, and the
@@ -248,8 +249,17 @@ def item_boundary(repo, item, ledger):
 
 
 def t3(tool, args):
+    if orb_bridge.on():
+        if tool == "t3_thread_launch":
+            project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
+            routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
+        else:
+            routed = orb_bridge.call(tool, args)
+        if routed is not None:
+            return routed if isinstance(routed, dict) else {}
     try:
-        return json.loads(run(["t3mcp", "call", tool, json.dumps(args)]) or "{}")
+        text = run(["t3mcp", "call", tool, json.dumps(args)]) or "{}"
+        return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
     except ValueError:
         return {}
 

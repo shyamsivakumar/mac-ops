@@ -1,0 +1,126 @@
+"""Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
+import fcntl, json, os, threading
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import orb_dispatch as orb
+
+WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
+
+
+def read_rows(filename):
+    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
+    try:
+        rows = json.loads(path.read_text())
+        return path, rows if isinstance(rows, dict) else {}
+    except (OSError, ValueError):
+        return path, {}
+
+
+def receipts(): return read_rows("dispatch-receipts.json")[1]
+def registry(): return read_rows("orb-projects.json")
+
+
+def remember(thread, project_id, title=None, state=None):
+    with WRITE_LOCK:
+        path, _ = registry()
+        with open(str(path) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path, rows = registry()
+            if isinstance(rows.get(thread), dict) and rows[thread].get("state") in {"completed", "failed"}:
+                return
+            rows[thread] = {"projectId": project_id, "title": title, "state": state or "running"}
+            temp = Path(f"{path}.{os.getpid()}.tmp")
+            temp.write_text(json.dumps(rows))
+            os.replace(temp, path)
+
+
+def on():
+    return os.environ.get("ORB_DISPATCH", "").lower() in {"1", "true", "yes"}
+
+
+def eligible(project):
+    repos = {x.strip() for x in os.environ.get("ORB_REPOS", "").split(",") if x.strip()}
+    name = ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
+    return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
+
+
+def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
+    rows, projects, seen, jobs = [], registry()[1], set(), []
+    for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
+        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen:
+            continue
+        seen.add(thread)
+        info = projects.get(thread) or {}
+        if isinstance(info, dict) and info.get("state") in {"completed", "failed"}:
+            continue
+        jobs.append((title, thread, info))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1]})), jobs)
+    live = {"running", "starting", "preparing", "queued", "waiting"}
+    for (title, thread, info), result in responses:
+        project = info.get("projectId") if isinstance(info, dict) else info
+        shown = info.get("title") or title if isinstance(info, dict) else title
+        if isinstance(result, dict) and result["thread"]["status"] in {"completed", "failed"}:
+            remember(thread, project, shown, result["thread"]["status"])
+        if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
+            continue
+        row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
+        if not project_id and all_projects or project_id and project == project_id:
+            rows.append(row)
+    return rows
+
+
+def with_orbs(text, receipts, args):
+    data = json.loads(text)
+    rows = [] if args.get("cursor") else thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
+    needle = args.get("titleContains", "").lower()
+    rows = [row for row in rows if needle in row["title"].lower()]
+    data["total"] = data.get("total", len(data.get("threads", []))) + len(rows)
+    data["threads"] = rows + data.get("threads", [])
+    return json.dumps(data)
+
+
+def call(tool, args, project=None, cwd=None):
+    if not on():
+        return None
+    if tool == "t3_thread_read" and str(args.get("threadId", "")).startswith("T-"):
+        try:
+            result = orb.transcript(args["threadId"])
+        except orb.OrbError as error:
+            status, text = ("failed" if isinstance(error, orb.RateLimited) else "preparing"), str(error)
+        else:
+            status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
+            text = result["text"]
+        return {"thread": {"threadId": args["threadId"], "status": status},
+                "items": [{"type": "assistant_message", "text": text}] if text else []}
+    if tool != "t3_thread_launch" or args.get("scratch") is True:
+        return None
+    project = project or {}
+    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [(project.get("repositoryIdentity") or {}).get("displayName")]
+    if project.get("id") != "mac-ops" and not any(values[1:]):
+        return 1, "orb dispatch cannot resolve the project identity; local start refused"
+    if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
+        return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
+    if not eligible(project or {}):
+        return None if any(str(value).lower().split("/")[-1] == "mac-ops" for value in values if value) else (1, "project is not orb-enabled; local start refused")
+    root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
+    if not root:
+        return 1, "the orb project has no workspace root"
+    gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
+    model = str((args.get("modelSelection") or {}).get("model") or "").strip()
+    if "modelSelection" in args and not model: return 1, "an explicit modelSelection must contain a usable Amp model"
+    # Router aliases (task/standard etc.) are not Amp models; map to Morph/Astra.
+    if model.startswith("task/"):
+        model = os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL",
+                               "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    model = model or os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
+    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
+        return 1, f"caller model {model!r} is not available on Amp"
+    try:
+        result = orb.launch(str(args.get("message", "")), model, root)
+        thread = result["threadId"]
+        remember(thread, args.get("projectId"), args.get("title"))
+    except orb.OrbError as error:
+        return 1, str(error)
+    return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

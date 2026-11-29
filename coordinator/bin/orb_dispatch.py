@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Launch and read one Amp orb job per unit of work, behind ORB_DISPATCH.
+The Amp CLI owns every credential: no key is read, written, passed in argv, or logged."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+
+TRUTHY = {"1", "true", "yes", "on"}
+THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
+VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
+RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
+BUILD_MODELS = ("morph/morph-dsv41flash", "morph/morph-dsv41flash-1017")
+GATE_MODEL = "openai/gpt-6.2-astra"
+PREREAD_MODEL = "morph/morph-kimik31"
+
+class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
+class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
+
+def enabled(env=None):
+    """Whether orb dispatch is on. Unset means off, so dispatch is unchanged."""
+    return ((env if env is not None else os.environ).get("ORB_DISPATCH", "")).strip().lower() in TRUTHY
+
+def model_for(kind):
+    """The model a job kind runs on. A gate never shares the builder's vendor."""
+    kind = (kind or "").strip().lower()
+    return GATE_MODEL if kind in ("review", "gate") else PREREAD_MODEL if kind.startswith(("preread", "pre-")) else BUILD_MODELS[0]
+
+def _run(args, cwd=None, timeout=300):
+    binary = os.environ.get("AMP_BIN") or shutil.which("amp") or ""
+    if not binary:
+        raise OrbError("the amp CLI is not on PATH; orb dispatch cannot start")
+    try:
+        done = subprocess.run([binary, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise OrbError(f"amp {args[0]} timed out after {timeout}s") from None  # the command holds the brief
+    except OSError as exc:
+        raise OrbError(f"amp {args[0]} could not run: {type(exc).__name__}") from None
+    if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
+        raise OrbError(f"amp {args[0]} exited {done.returncode}")
+    return done.stdout
+
+def final_text(export):
+    """The last message's text if the assistant sent it with no tool call pending; else "".
+    Roles come from `amp threads export` JSON, so no quoted text can pose as a speaker."""
+    messages = (export or {}).get("messages") if isinstance(export, dict) else None
+    last = messages[-1] if isinstance(messages, list) and messages else {}
+    blocks = last.get("content") if isinstance(last, dict) and isinstance(last.get("content"), list) else []
+    if last.get("role") != "assistant" or any(isinstance(x, dict) and x.get("type") == "tool_use" for x in blocks):
+        return ""
+    return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
+
+def launch(brief, model=None, cwd=None, timeout=300):
+    """Start one orb thread and return its id; `amp -x` returns before the work ends."""
+    if not isinstance(brief, str) or not brief.strip():
+        raise OrbError("a launch needs a brief")
+    chosen = model or model_for("build")
+    out = _run(["--executor", "orb", "--model", chosen, "-x", brief], cwd, timeout)
+    found = THREAD_URL.search(out)
+    if not found:
+        raise OrbError("no thread URL in the launch output, so the job would be lost")
+    return {"threadId": found.group(1), "url": found.group(0), "model": chosen}
+
+def transcript(thread_id, cwd=None, timeout=120):
+    """Read one thread through its JSON export: `running`, `done`, or `failed`, plus the text."""
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise OrbError("a transcript needs a thread id")
+    try:
+        text = final_text(json.loads(_run(["threads", "export", thread_id.strip()], cwd, timeout)))
+    except ValueError:
+        raise OrbError(f"{thread_id}: the thread export was not JSON") from None
+    if not text:
+        return {"state": "running", "text": ""}
+    limited = RATE_LIMIT.search(text)
+    if limited:
+        raise RateLimited(f"{thread_id} was rate limited: {limited.group(0)}")
+    return {"state": "failed" if re.search(r"(?im)^\s*(?:error|fatal)[:\s]", text) else "done", "text": text}
+
+def verdict(text):
+    """The verdict lines of `transcript()["text"]` (the gate's own final message), or nothing."""
+    lines = VERDICT_LINE.findall(text or "")
+    return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}
