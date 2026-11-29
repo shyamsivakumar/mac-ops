@@ -33,7 +33,7 @@ class OrbError(RuntimeError):
 
 
 class RateLimited(OrbError):
-    """The provider refused for rate, so the caller moves on instead of waiting."""
+    """The provider refused for rate: the caller moves on instead of waiting."""
 
 
 def enabled(env=None):
@@ -62,8 +62,7 @@ def _run(args, cwd=None, timeout=300):
 
 
 def launch(brief, model=None, cwd=None, timeout=300):
-    """Start one orb thread and return its id. `amp -x` returns before the work ends,
-    so a caller polls `transcript` instead of reading work out of this output."""
+    """Start one orb thread and return its id; `amp -x` returns before the work ends."""
     if not isinstance(brief, str) or not brief.strip():
         raise OrbError("a launch needs a brief")
     chosen = model or model_for("build")
@@ -75,7 +74,7 @@ def launch(brief, model=None, cwd=None, timeout=300):
 
 
 def transcript(thread_id, cwd=None, timeout=120):
-    """Read one thread as markdown: `running`, `done`, or `failed`, plus the text."""
+    """Read one thread: `running`, `done`, or `failed`, plus the text."""
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise OrbError("a transcript needs a thread id")
     text = _run(["threads", "markdown", thread_id.strip()], cwd, timeout)
@@ -94,8 +93,7 @@ def verdict(text):
 
 
 class Bucket:
-    """A per-account token bucket, so one shared key is not asked faster than it allows.
-    An unreadable or unwritable state file grants nothing: failing closed costs a delay."""
+    """A per-account token bucket; a state file it cannot trust grants nothing."""
 
     def __init__(self, path=None, per_minute=KIMI_TOKENS_PER_MINUTE):
         self.path, self.per_minute = Path(path or DEFAULT_STATE), int(per_minute)
