@@ -21,7 +21,6 @@ def registry(): return read_rows("orb-projects.json")
 
 
 def remember(thread, project_id, title=None, state=None):
-    """Keep another launcher's project rows, and publish this one atomically."""
     with WRITE_LOCK:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
@@ -73,7 +72,6 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
 
 
 def with_orbs(text, receipts, args):
-    """Merge real T3 thread pages with the live orb records from this queue."""
     data = json.loads(text)
     rows = [] if args.get("cursor") else thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
     needle = args.get("titleContains", "").lower()
@@ -96,7 +94,7 @@ def call(tool, args, project=None, cwd=None):
             text = result["text"]
         return {"thread": {"threadId": args["threadId"], "status": status},
                 "items": [{"type": "assistant_message", "text": text}] if text else []}
-    if tool != "t3_thread_launch":
+    if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
     values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [project.get("repositoryIdentity", {}).get("displayName")]
     if project.get("id") != "mac-ops" and not any(values[1:]):
@@ -109,7 +107,9 @@ def call(tool, args, project=None, cwd=None):
     if not root:
         return 1, "the orb project has no workspace root"
     gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
-    model = str((args.get("modelSelection") or {}).get("model") or "").strip() or os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    model = str((args.get("modelSelection") or {}).get("model") or "").strip()
+    if "modelSelection" in args and not model: return 1, "an explicit modelSelection must contain a usable Amp model"
+    model = model or os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
     model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
     if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
         return 1, f"caller model {model!r} is not available on Amp"
