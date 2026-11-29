@@ -2586,16 +2586,22 @@ _DEFAULT_REVIEWER_MODEL = reviewer_model
 
 GATE_ORDER = ("openai", "anthropic")
 LAST_REVIEW_MODELS = None
+LAST_MODEL_TABLE = None
 
 
 def cached_gate_reviewer(models, blocked, key, exclude_vendors):
-    """Pick only from the last good in-memory reviewer list, never a reread."""
     excluded = set(exclude_vendors)
+    named_vendors = {}
+    for group in model_list.LISTS:
+        for entry in (LAST_MODEL_TABLE or {}).get(group, ()):
+            name = entry["selection"]["model"].rsplit("/", 1)[-1]
+            named_vendors.setdefault(name, entry["vendor"])
     for selection in models:
-        try:
-            vendor = model_list.vendor_of(selection)
-        except (OSError, ValueError, model_list.ModelsError):
-            continue
+        model = selection.get("model") if isinstance(selection, dict) else selection
+        name = str(model or "").rsplit("/", 1)[-1].split(":")[0]
+        vendor = named_vendors.get(name) or next(
+            (vendor for prefix, vendor in model_list.VENDOR_PREFIXES if name.lower().startswith(prefix)), None
+        )
         if vendor:
             excluded.add(vendor)
     eligible = [entry for entry in LAST_REVIEW_MODELS or ()
@@ -2611,11 +2617,13 @@ def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
     from gating."""
     if reviewer_model is not _DEFAULT_REVIEWER_MODEL:
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
-    global LAST_REVIEW_MODELS
+    global LAST_REVIEW_MODELS, LAST_MODEL_TABLE
     blocked = set(blocked) | {model_list.identity(pending[0]) for pending in pending_blocks}
     try:
         blocked.update(model_list.blocked_identities())
+        table = model_list.load()
         LAST_REVIEW_MODELS = model_list.in_order("review")
+        LAST_MODEL_TABLE = table
     except (OSError, ValueError, model_list.ModelsError):
         pass
     review = LAST_REVIEW_MODELS or ()

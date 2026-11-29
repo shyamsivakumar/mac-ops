@@ -80,6 +80,18 @@ class GateReviewerTests(unittest.TestCase):
         with patch.object(self.q, "LAST_REVIEW_MODELS", None), patch.object(self.m, "in_order", side_effect=OSError("unreadable")):
             self.assertIsNone(self.q.gate_model([]))
 
+    def test_cached_fallback_keeps_builder_vendor_without_table_reads(self):
+        self.q.gate_model([])
+        selections = (ASTRA, ASTRA_SUB, OPUS,
+                      {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+        blocked = {self.m.identity(selection) for selection in selections}
+        with (patch.object(self.m, "in_order", side_effect=OSError("unreadable")),
+              patch.object(self.m, "blocked_identities", return_value=blocked),
+              patch.object(self.m, "load", side_effect=OSError("unreadable"))):
+            selection = self.q.gate_model(["gpt-6.2-sol"], key="gate:o/r#7:" + "a" * 40)
+        self.assertIsNotNone(selection)
+        self.assertNotIn(self.m.vendor_of(selection), ("openai", "anthropic"))
+
     def test_dry_run_does_not_flush_pending_cooldowns(self):
         with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"COORDQ_DIR": scratch}), patch.object(self.q, "DIR", scratch):
             self.q.pending_blocks.append((KIMI, LIVE, "gate:r#1:" + "a" * 40))
