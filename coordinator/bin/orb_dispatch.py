@@ -104,13 +104,16 @@ class Bucket:
         now = time.time() if now is None else float(now)
         try:
             data = json.loads(self.path.read_text())
-            held, at = float(data["tokens"]), float(data["at"])
+            raw_held, raw_at = data["tokens"], data["at"]
+            if type(raw_held) not in (int, float) or type(raw_at) not in (int, float):
+                raise ValueError("token state must be JSON numbers, not booleans or text")
+            held, at = float(raw_held), float(raw_at)
             if not (math.isfinite(held) and math.isfinite(at)) or held < 0:
                 raise ValueError("token state is not a finite count")
         except FileNotFoundError:
             held, at = float(self.per_minute), now  # a first run is never delayed
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"orb bucket unreadable, granting nothing: {type(exc).__name__}", file=sys.stderr)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            print("orb bucket unreadable, granting nothing", file=sys.stderr)
             return False
         held = min(self.per_minute, held + max(0.0, now - at) * (self.per_minute / 60.0))
         if tokens > held:
@@ -118,6 +121,6 @@ class Bucket:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps({"tokens": round(held - tokens, 3), "at": now}))
-        except OSError as exc:
-            raise OrbError(f"the token bucket cannot be written: {exc}") from exc
+        except OSError:
+            raise OrbError("the token bucket cannot be written") from None
         return True

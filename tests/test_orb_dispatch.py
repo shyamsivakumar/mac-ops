@@ -93,11 +93,22 @@ class OrbDispatch(unittest.TestCase):
                 self.assertFalse(b.take(1, now=5.0))  # an unreadable file grants nothing either
             self.assertEqual(len(log.getvalue().splitlines()), 1)
 
+    def test_bucket_rejects_boolean_and_overflow_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in [("bool", True), ("huge", 10**400)]:
+                b = od.Bucket(Path(tmp) / (name + ".json"), per_minute=100)
+                b.path.write_text(json.dumps({"tokens": data, "at": 0}))
+                original = b.path.read_bytes()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertFalse(b.take(1, now=0.0), name)
+                self.assertEqual(b.path.read_bytes(), original)
+
     def test_bucket_raises_when_its_state_cannot_be_written(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "write_text", side_effect=OSError("read-only")):
             with self.assertRaises(od.OrbError) as err:
                 od.Bucket(Path(tmp) / "b.json").take(1, now=0.0)
         self.assertIn("cannot be written", str(err.exception))
+        self.assertEqual(("read-only" in str(err.exception), err.exception.__cause__), (False, None))
 
     def test_bucket_is_not_charged_again_for_a_refusal(self):
         with tempfile.TemporaryDirectory() as tmp:
