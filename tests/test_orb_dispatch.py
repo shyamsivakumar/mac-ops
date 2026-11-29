@@ -1,4 +1,4 @@
-import importlib.util, json, os, tempfile, unittest
+import contextlib, importlib.util, io, json, os, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 from unittest.mock import Mock
@@ -58,6 +58,50 @@ class OrbDispatch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AMP_BIN": stub(tmp, "sleep 5")}):
             with self.assertRaises(od.OrbError) as err: od.launch("SECRET-BRIEF", timeout=1)
         self.assertNotIn("SECRET-BRIEF", str(err.exception))
+
+    def test_bucket_starts_full_refills_by_the_clock_and_never_waits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = od.Bucket(Path(tmp) / "b.json", per_minute=100)
+            self.assertEqual(od.Bucket(Path(tmp) / "d.json").per_minute, 24290)
+            self.assertTrue(b.take(100, now=0.0))  # no state file yet: the first run starts full
+            self.assertFalse(b.take(1, now=0.0))  # no tokens left, so the caller moves on
+            self.assertFalse(b.take(60, now=30.0))  # half a minute refills only half
+            self.assertTrue(b.take(60, now=60.0))  # a full minute refills the bucket
+
+    def test_bucket_is_one_state_file_per_account(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(od, "DEFAULT_STATE", Path(tmp) / "orb-bucket.json"):
+            self.assertNotEqual(od.Bucket().path, od.Bucket(account="kimi-2").path)
+            self.assertTrue(od.Bucket(per_minute=10, account="a").take(10, now=0.0))
+            self.assertTrue(od.Bucket(per_minute=10, account="b").take(10, now=0.0))  # its own file, still full
+
+    def test_bucket_fails_closed_on_a_state_file_it_cannot_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for body in ("not json", "{}", "[]", '{"tokens": "many", "at": 0}'):
+                b = od.Bucket(Path(tmp) / "b.json", per_minute=100)
+                b.path.write_text(body)
+                log = io.StringIO()
+                with contextlib.redirect_stderr(log):
+                    self.assertFalse(b.take(1, now=5.0), body)  # grants nothing, never crashes
+                self.assertEqual(len(log.getvalue().splitlines()), 1, body)
+                self.assertEqual(b.path.read_text(), body)
+
+    def test_bucket_raises_when_its_state_cannot_be_written(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "write_text", side_effect=OSError("read-only")):
+            with self.assertRaises(od.OrbError) as err:
+                od.Bucket(Path(tmp) / "b.json").take(1, now=0.0)
+        self.assertIn("cannot be written", str(err.exception))
+
+    def test_bucket_is_not_charged_again_for_a_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = od.Bucket(Path(tmp) / "b.json", per_minute=100)
+            self.assertTrue(b.take(40, now=0.0))
+            before = b.path.read_bytes()
+            body = json.dumps({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "429 rate limit exceeded"}]}]}).replace("'", "'\\''")
+            with patch.object(od.Bucket, "take") as take:
+                with self.assertRaises(od.RateLimited):
+                    self.runwith(f"printf '%s' '{body}'", call=od.transcript, thread_id="T-429")
+                take.assert_not_called()
+            self.assertEqual(b.path.read_bytes(), before)
 
     def test_verdict_lines(self):
         v = od.verdict("noise\nPROVIDES: PASS abc\nCHECK: PASS abc\nVERDICT: PASS\n")

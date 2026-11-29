@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import time
 
 TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
@@ -17,6 +20,8 @@ RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?
 BUILD_MODELS = ("morph/morph-dsv41flash", "morph/morph-dsv41flash-1017")
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "morph/morph-kimik31"
+KIMI_TOKENS_PER_MINUTE = 24290
+DEFAULT_STATE = Path(os.path.expanduser("~")) / "Code" / "coordinator" / "queue" / "orb-bucket.json"
 
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
@@ -84,3 +89,32 @@ def verdict(text):
     """The verdict lines of `transcript()["text"]` (the gate's own final message), or nothing."""
     lines = VERDICT_LINE.findall(text or "")
     return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}
+
+
+class Bucket:
+    """A per-account token bucket; a state file it cannot trust grants nothing."""
+
+    def __init__(self, path=None, per_minute=KIMI_TOKENS_PER_MINUTE, account="kimi"):
+        self.per_minute = int(per_minute)
+        self.path = Path(path or DEFAULT_STATE.with_name(f"orb-bucket-{account}.json"))
+
+    def take(self, tokens, now=None):
+        """Spend `tokens` if the bucket holds them, refilling by the time elapsed."""
+        now = time.time() if now is None else float(now)
+        try:
+            data = json.loads(self.path.read_text())
+            held, at = float(data["tokens"]), float(data["at"])
+        except FileNotFoundError:
+            held, at = float(self.per_minute), now  # a first run is never delayed
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"orb bucket unreadable, granting nothing: {type(exc).__name__}", file=sys.stderr)
+            return False
+        held = min(self.per_minute, held + max(0.0, now - at) * (self.per_minute / 60.0))
+        if tokens > held:
+            return False  # no wait: the caller moves to the next reviewer
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps({"tokens": round(held - tokens, 3), "at": now}))
+        except OSError as exc:
+            raise OrbError(f"the token bucket cannot be written: {exc}") from exc
+        return True
