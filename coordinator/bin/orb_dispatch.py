@@ -47,12 +47,20 @@ def _run(args, cwd=None, timeout=300):
         raise OrbError("the amp CLI is not on PATH; orb dispatch cannot start")
     try:
         done = subprocess.run([binary, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise OrbError(f"amp {args[0]} could not run: {exc}") from exc
+    except subprocess.TimeoutExpired:
+        raise OrbError(f"amp {args[0]} timed out after {timeout}s") from None  # the command holds the brief
+    except OSError as exc:
+        raise OrbError(f"amp {args[0]} could not run: {type(exc).__name__}") from None
     if done.returncode != 0:
-        first = (done.stderr or done.stdout or "").strip().splitlines()[:1]
-        raise OrbError(f"amp {args[0]} exited {done.returncode}: {first[0] if first else 'no output'}")
+        first = (done.stderr or "").strip().splitlines()[:1]
+        raise OrbError(f"amp {args[0]} exited {done.returncode}: {(first[0] if first else 'no output')[:120]}")
     return done.stdout
+
+
+def assistant_text(markdown):
+    """The text of the last assistant turn only, so nothing in the brief is read as output."""
+    found = list(ASSISTANT.finditer(markdown or ""))
+    return markdown[found[-1].end():].strip() if found else ""
 
 
 def launch(brief, model=None, cwd=None, timeout=300):
@@ -71,16 +79,17 @@ def transcript(thread_id, cwd=None, timeout=120):
     """Read one thread: `running`, `done`, or `failed`, plus the text."""
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise OrbError("a transcript needs a thread id")
-    text = _run(["threads", "markdown", thread_id.strip()], cwd, timeout)
+    text = assistant_text(_run(["threads", "markdown", thread_id.strip()], cwd, timeout))
+    if not text:
+        return {"state": "running", "text": ""}
     limited = RATE_LIMIT.search(text)
     if limited:
         raise RateLimited(f"{thread_id} was rate limited: {limited.group(0)}")
-    if not ASSISTANT.search(text):
-        return {"state": "running", "text": text}
     return {"state": "failed" if re.search(r"(?im)^\s*(?:error|fatal)[:\s]", text) else "done", "text": text}
 
 
 def verdict(text):
-    """The provider, check and verdict lines of a finished gate, or nothing."""
+    """The provider, check and verdict lines of a finished gate's own turn, or nothing.
+    Pass `transcript()["text"]`, which is already only the assistant's last turn."""
     lines = VERDICT_LINE.findall(text or "")
     return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}

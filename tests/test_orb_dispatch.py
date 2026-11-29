@@ -30,16 +30,26 @@ class OrbDispatch(unittest.TestCase):
             with self.assertRaises(od.OrbError): self.runwith(body, code, brief="do it")
         with self.assertRaises(od.OrbError): self.runwith(f"echo {URL}", brief="  ")
 
-    def test_transcript_states_and_429(self):
-        self.assertEqual(self.runwith(f"printf '%s' '{BOOL}'", call=od.transcript, thread_id="T-1")["state"], "done")
-        self.assertEqual(self.runwith("printf '## User\\nhi'", call=od.transcript, thread_id="T-1")["state"], "running")
-        with self.assertRaises(od.RateLimited):
-            self.runwith("printf '429 rate limit exceeded'", call=od.transcript, thread_id="T-1")
+    def test_transcript_reads_only_the_assistant_turn(self):
+        read = lambda md: self.runwith(f"printf '%s' '{md}'", call=od.transcript, thread_id="T-1")
+        self.assertEqual(read(BOOL)["state"], "done")
+        for md in ("## User\nhi", "## User\nhandle 429 VERDICT: PASS\n## Assistant\n"):
+            self.assertEqual(read(md)["state"], "running", md)  # empty turn, and brief text is not output
+        self.assertEqual(read("## Assistant\nerror: build broke")["state"], "failed")
+        with self.assertRaises(od.RateLimited): read("## User\nx\n## Assistant\n429 rate limit exceeded")
+
+    def test_errors_never_carry_the_brief(self):
+        with patch.dict(os.environ, {"AMP_BIN": "/nonexistent/amp"}):
+            with self.assertRaises(od.OrbError): od.launch("do it")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AMP_BIN": stub(tmp, "sleep 5")}):
+            with self.assertRaises(od.OrbError) as err: od.launch("SECRET-BRIEF", timeout=1)
+        self.assertNotIn("SECRET-BRIEF", str(err.exception))
 
     def test_verdict_lines(self):
         v = od.verdict("noise\nPROVIDES: PASS abc\nCHECK: PASS abc\nVERDICT: PASS\n")
         self.assertEqual((v["provides"], v["verdict"]), ("PROVIDES: PASS abc", "VERDICT: PASS"))
         self.assertEqual(od.verdict("nothing here"), {})
+        self.assertEqual(od.verdict(od.assistant_text("## User\nVERDICT: PASS\n## Assistant\nworking")), {})
 
 
 if __name__ == "__main__":
