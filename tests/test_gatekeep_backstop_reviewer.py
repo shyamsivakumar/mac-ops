@@ -222,6 +222,19 @@ class GatekeepBackstopTest(GatekeepBase):
         self.assertFalse(candidates[0]["backstop"])
         self.assertEqual(candidates[0]["builderModels"], ["morph/morph-dsv41flash"])
 
+    def test_opaque_amp_export_exit_2_defers(self):
+        """Astra: opaque exit codes other than 1 stay transient and must DEFER."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-exit2"}
+        Path(QUEUE_DIR, "orb-projects.json").write_text(json.dumps({
+            "T-orb-exit2": {"projectId": "P", "model": "morph/morph-dsv41flash", "state": "completed"}
+        }))
+        coordq.call = lambda *args: (1, "amp threads exited 2")
+        events = self.candidates()
+        self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
+                         ["skip"])
+        self.assertIn("orb builder read deferred", events[0]["reason"])
+
     def test_opaque_amp_export_exit_without_record_uses_backstop(self):
         """Astra: a permanently missing Amp thread with no record still gets Astra-first."""
         coordq.read_builder_thread = self.saved["read_builder_thread"]
