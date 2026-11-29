@@ -25,8 +25,7 @@ class OrbError(RuntimeError):
     """A launch or a read that could not be trusted."""
 
 
-class RateLimited(OrbError):
-    """The provider refused for rate: the caller moves on instead of waiting."""
+class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
 
 
 def enabled(env=None):
