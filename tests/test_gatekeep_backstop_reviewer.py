@@ -145,6 +145,29 @@ class GatekeepBackstopTest(GatekeepBase):
         with self.assertRaisesRegex(RuntimeError, "cannot read builder run"):
             self.candidates()
 
+    def test_transient_orb_read_defers_instead_of_backstop(self):
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-rate"}
+        coordq.call = lambda *args: (1, "429 rate limit from amp")
+        events = self.candidates()
+        self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
+                         ["skip"])
+        self.assertIn("orb builder read deferred", events[0]["reason"])
+
+    def test_remembered_orb_model_keeps_vendor_exclusion(self):
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-known"}
+        Path(QUEUE_DIR, "orb-projects.json").write_text(json.dumps({
+            "T-orb-known": {"projectId": "P", "model": "morph/morph-dsv41flash", "state": "completed"}
+        }))
+        coordq.call = lambda *args: (1, "orb transcript unavailable")
+        candidates = [e for e in self.candidates() if e["kind"] == "candidate"]
+        self.assertEqual(len(candidates), 1)
+        self.assertFalse(candidates[0]["backstop"])
+        self.assertEqual(candidates[0]["builderModels"], ["morph/morph-dsv41flash"])
+        self.assertEqual(candidates[0]["args"]["modelSelection"],
+                         coordq.gate_model(["morph/morph-dsv41flash"], key=GATE_KEY))
+
     def test_already_gated_head_does_not_read_builder_metadata(self):
         queue_file = Path(QUEUE_DIR, "queue.json")
         self.addCleanup(queue_file.unlink, missing_ok=True)

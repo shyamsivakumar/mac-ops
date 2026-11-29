@@ -2559,11 +2559,31 @@ def router_chain(route):
     return entries
 
 
+class BuilderReadDeferred(Exception):
+    """A transient orb builder read; gatekeep skips this head and tries next pass."""
+
+
+_ORB_MISSING = re.compile(
+    r"unavailable|not found|no (?:such )?transcript|no mirror|unknown thread", re.I)
+_ORB_TRANSIENT = re.compile(
+    r"429|rate.?limit|timed? ?out|temporar|connection reset|econn|try again", re.I)
+
+
 def read_builder_thread(thread_id):
     code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1, "runLimit": 5})
     if code and str(thread_id).startswith("T-"):
-        # An Amp orb need not have a local T3 mirror; use the expected backstop.
-        return {}, []
+        err = out or ""
+        # Expected missing orb metadata uses the backstop. Transient failures
+        # defer so a rate limit cannot wipe builder-vendor exclusion forever.
+        if _ORB_TRANSIENT.search(err) and not _ORB_MISSING.search(err):
+            raise BuilderReadDeferred(err)
+        if _ORB_MISSING.search(err):
+            remembered = orb_bridge.recorded_model(thread_id)
+            if remembered:
+                return {"threadId": thread_id, "providerInstanceId": "amp",
+                        "model": remembered}, []
+            return {"threadId": thread_id}, []
+        raise BuilderReadDeferred(err)
     if code:
         raise RuntimeError("cannot read builder run")
     result = json.loads(out)
@@ -3716,7 +3736,14 @@ def gate_candidates(config, rounds=None):
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "builder run not found"}
                     continue
-                thread, runs = read_builder_thread(thread_id)
+                try:
+                    thread, runs = read_builder_thread(thread_id)
+                except BuilderReadDeferred as exc:
+                    print(stamped(f"skip {repo}#{number}: orb builder read deferred ({exc})"),
+                          file=sys.stderr)
+                    yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
+                           "reason": f"orb builder read deferred ({exc})"}
+                    break
                 models = builder_models(thread, runs)
                 exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
@@ -3779,7 +3806,8 @@ def gate_candidates(config, rounds=None):
                     key, args, models = found
                     if key != gated_key:
                         key, args = gated_key, {**args, "clientRequestId": gated_key}
-                    yield {"kind": "candidate", "pr": f"{repo}#{number}", "head": head,
+                    yield {"kind": "candidate", "backstop": not models,
+                           "pr": f"{repo}#{number}", "head": head,
                            "key": key, "builderModels": models, "args": args,
                            "scopeIssue": scope_issue(None, pr.get("body")), "login": login,
                            "prAuthor": (pr.get("user") or {}).get("login"),
@@ -3894,7 +3922,7 @@ def cmd_gatekeep(a):
                 state = gate_state(heads.get(key))
                 retries = state["retries"]
                 retry_of = None
-                builders = event.get("builderModels", [])
+                builders = list(event.get("builderModels") or [])
                 exclude = prereview_vendor(queue, event["pr"], event["head"])
                 if key in heads or adopted:
                     # A head whose retries ran out is left alone until its
@@ -3905,6 +3933,10 @@ def cmd_gatekeep(a):
                     thread_id, data = dead
                     if load_receipts().get(key) != thread_id:
                         continue
+                    recorded = load_receipts().get("builder_models:" + thread_id)
+                    if isinstance(recorded, list) and recorded:
+                        builders = [m.strip() for m in recorded
+                                    if isinstance(m, str) and m.strip()]
                     thread = data.get("thread") or {}
                     texts = [i.get("text") or "" for i in (data.get("items") or [])
                              if i.get("type") == "assistant_message"]
@@ -4180,7 +4212,10 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
         if not thread_id:
             continue
         key = f"gate:{repo}#{number}:{head}"
-        thread, runs = read_builder_thread(thread_id)
+        try:
+            thread, runs = read_builder_thread(thread_id)
+        except BuilderReadDeferred:
+            return DEFER
         model = gate_model(builder_models(thread, runs), key=key)
         if model is None:
             return None

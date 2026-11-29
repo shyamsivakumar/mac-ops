@@ -20,18 +20,29 @@ def receipts(): return read_rows("dispatch-receipts.json")[1]
 def registry(): return read_rows("orb-projects.json")
 
 
-def remember(thread, project_id, title=None, state=None):
+def remember(thread, project_id, title=None, state=None, model=None):
     with WRITE_LOCK:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path, rows = registry()
-            if isinstance(rows.get(thread), dict) and rows[thread].get("state") in {"completed", "failed"}:
+            prior = rows.get(thread) if isinstance(rows.get(thread), dict) else {}
+            if prior.get("state") in {"completed", "failed"}:
                 return
-            rows[thread] = {"projectId": project_id, "title": title, "state": state or "running"}
+            row = {"projectId": project_id, "title": title, "state": state or "running"}
+            kept = model or prior.get("model")
+            if isinstance(kept, str) and kept.strip():
+                row["model"] = kept.strip()
+            rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
             temp.write_text(json.dumps(rows))
             os.replace(temp, path)
+
+
+def recorded_model(thread_id):
+    info = registry()[1].get(thread_id)
+    model = info.get("model") if isinstance(info, dict) else None
+    return model.strip() if isinstance(model, str) and model.strip() else None
 
 
 def on():
@@ -120,7 +131,7 @@ def call(tool, args, project=None, cwd=None):
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
-        remember(thread, args.get("projectId"), args.get("title"))
+        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model"))
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}
