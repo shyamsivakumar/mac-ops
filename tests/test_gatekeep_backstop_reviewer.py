@@ -12,6 +12,7 @@ import os
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -153,6 +154,46 @@ class GatekeepBackstopTest(GatekeepBase):
         self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
                          ["skip"])
         self.assertIn("orb builder read deferred", events[0]["reason"])
+
+
+    def test_service_outage_defers_even_when_unavailable_appears(self):
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-503"}
+        coordq.call = lambda *args: (1, "503 Service Unavailable, try again")
+        events = self.candidates()
+        self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
+                         ["skip"])
+        self.assertIn("orb builder read deferred", events[0]["reason"])
+
+    def test_orb_bridge_rate_limit_defers_through_t3_call(self):
+        """Astra F1: bridge must not convert RateLimited into exit-0 empty metadata."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-bridge-rate"}
+        Path(QUEUE_DIR, "orb-projects.json").write_text(json.dumps({
+            "T-orb-bridge-rate": {"projectId": "P", "model": "morph/morph-dsv41flash", "state": "completed"}
+        }))
+        with patch.dict(os.environ, {"ORB_DISPATCH": "1"}), \
+             patch.object(coordq.orb_bridge.orb, "transcript",
+                          side_effect=coordq.orb_bridge.orb.RateLimited("T-orb-bridge-rate was rate limited: 429")):
+            events = self.candidates()
+        self.assertEqual([e["kind"] for e in events if e["kind"] in {"candidate", "skip"}],
+                         ["skip"])
+        self.assertIn("orb builder read deferred", events[0]["reason"])
+
+    def test_orb_bridge_success_uses_recorded_model(self):
+        """Astra F1: successful orb transcript read must keep vendor exclusion."""
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-ok"}
+        Path(QUEUE_DIR, "orb-projects.json").write_text(json.dumps({
+            "T-orb-ok": {"projectId": "P", "model": "morph/morph-dsv41flash", "state": "completed"}
+        }))
+        with patch.dict(os.environ, {"ORB_DISPATCH": "1"}), \
+             patch.object(coordq.orb_bridge.orb, "transcript",
+                          return_value={"state": "done", "text": "builder done"}):
+            candidates = [e for e in self.candidates() if e["kind"] == "candidate"]
+        self.assertEqual(len(candidates), 1)
+        self.assertFalse(candidates[0]["backstop"])
+        self.assertEqual(candidates[0]["builderModels"], ["morph/morph-dsv41flash"])
 
     def test_remembered_orb_model_keeps_vendor_exclusion(self):
         coordq.read_builder_thread = self.saved["read_builder_thread"]

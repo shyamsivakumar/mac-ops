@@ -71,6 +71,10 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
         shown = info.get("title") or title if isinstance(info, dict) else title
+        # A nonzero read (rate limit / missing) still counts as preparing so a
+        # transient Amp blip does not drop a live orb from the lane list.
+        if isinstance(result, tuple) and result and result[0]:
+            result = {"thread": {"threadId": thread, "status": "preparing"}}
         if isinstance(result, dict) and result["thread"]["status"] in {"completed", "failed"}:
             remember(thread, project, shown, result["thread"]["status"])
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
@@ -98,11 +102,16 @@ def call(tool, args, project=None, cwd=None):
         try:
             result = orb.transcript(args["threadId"])
         except orb.OrbError as error:
-            status, text = ("failed" if isinstance(error, orb.RateLimited) else "preparing"), str(error)
-        else:
-            status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
-            text = result["text"]
-        return {"thread": {"threadId": args["threadId"], "status": status},
+            # Nonzero so read_builder_thread can defer transients / use remembered model.
+            return 1, str(error)
+        status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
+        text = result["text"]
+        thread = {"threadId": args["threadId"], "status": status}
+        model = recorded_model(args["threadId"])
+        if model:
+            thread["model"] = model
+            thread["providerInstanceId"] = "amp"
+        return {"thread": thread,
                 "items": [{"type": "assistant_message", "text": text}] if text else []}
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
@@ -131,7 +140,7 @@ def call(tool, args, project=None, cwd=None):
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
-        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model"))
+        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model)
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

@@ -2563,21 +2563,24 @@ class BuilderReadDeferred(Exception):
     """A transient orb builder read; gatekeep skips this head and tries next pass."""
 
 
+# Missing means an absent thread/mirror/transcript only. Service outages that
+# say "unavailable" are transient and must defer, not backstop.
 _ORB_MISSING = re.compile(
-    r"unavailable|not found|no (?:such )?transcript|no mirror|unknown thread", re.I)
+    r"no (?:such )?transcript|no mirror|unknown thread|"
+    r"(?:transcript|mirror|thread)\b.{0,40}\b(?:unavailable|not found)|"
+    r"\b(?:unavailable|not found)\b.{0,40}\b(?:transcript|mirror|thread)", re.I)
 _ORB_TRANSIENT = re.compile(
-    r"429|rate.?limit|timed? ?out|temporar|connection reset|econn|try again", re.I)
+    r"429|rate.?limit|timed? ?out|temporar|connection reset|econn|try again|"
+    r"service unavailable|\b503\b", re.I)
 
 
 def read_builder_thread(thread_id):
     code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1, "runLimit": 5})
     if code and str(thread_id).startswith("T-"):
         err = out or ""
-        # Expected missing orb metadata uses the backstop. Transient failures
-        # defer so a rate limit cannot wipe builder-vendor exclusion forever.
-        if _ORB_TRANSIENT.search(err) and not _ORB_MISSING.search(err):
-            raise BuilderReadDeferred(err)
-        if _ORB_MISSING.search(err):
+        # Expected missing orb metadata uses the backstop. Transient or
+        # ambiguous failures defer so they cannot wipe builder-vendor exclusion.
+        if _ORB_MISSING.search(err) and not _ORB_TRANSIENT.search(err):
             remembered = orb_bridge.recorded_model(thread_id)
             if remembered:
                 return {"threadId": thread_id, "providerInstanceId": "amp",
@@ -2587,7 +2590,13 @@ def read_builder_thread(thread_id):
     if code:
         raise RuntimeError("cannot read builder run")
     result = json.loads(out)
-    return result.get("thread", {}), result.get("recentRuns", [])
+    thread = result.get("thread") or {}
+    if str(thread_id).startswith("T-") and not thread.get("model"):
+        remembered = orb_bridge.recorded_model(thread_id)
+        if remembered:
+            thread = {**thread, "threadId": thread_id, "providerInstanceId": thread.get("providerInstanceId") or "amp",
+                      "model": remembered}
+    return thread, result.get("recentRuns", [])
 
 
 def is_anthropic(model):
