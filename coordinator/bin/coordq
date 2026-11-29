@@ -2943,6 +2943,29 @@ def gate_sizes(repo, number):
     return size_text(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"), OVER_CAP_LINES, OVER_CAP_FILES)
 
 
+SIZE_STATUS_REPOS = {"shyamsivakumar/mac-ops"}
+SIZE_STATUS_CONTEXT = "mac-ops/size"
+
+
+def post_size_status(repo, head, event):
+    """Post the size verdict as a commit status that branch protection can require."""
+    if repo not in SIZE_STATUS_REPOS or not re.fullmatch(r"[0-9a-f]{40}", str(head or "")):
+        return None
+    ok = event.get("size") == "ok" or bool(event.get("whole"))
+    note = f"{event.get('lines')} code lines in {event.get('files')} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
+    note += "; gate:whole override" if event.get("whole") and event.get("size") != "ok" else ""
+    try:
+        run = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
+                              "-f", f"state={'success' if ok else 'failure'}", "-f", f"context={SIZE_STATUS_CONTEXT}",
+                              "-f", f"description={note[:140]}"], capture_output=True, text=True, timeout=40)
+    except (OSError, subprocess.SubprocessError) as exc:
+        run = subprocess.CompletedProcess([], 1, "", str(exc))
+    if run.returncode:
+        print(stamped(f"size status for {repo}@{head[:8]} not posted: {(run.stderr or '').strip()[:200]}"), file=sys.stderr)
+        return None
+    return "success" if ok else "failure"
+
+
 def pr_size(repo, number, pr):
     files = gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")
     lines, count = code_size(files)
@@ -3659,6 +3682,8 @@ def cmd_gatekeep(a):
             counts.pop(event["pr"], None)
             key, args = event["key"], event["args"]
             size = event.get("size")
+            if not a.dry_run:
+                post_size_status(event["pr"].rsplit("#", 1)[0], event.get("head"), event)
             if event.get("whole") and key in load().get("recutHeads", {}) and not a.dry_run:
                 repo_name, pr_number = event["pr"].rsplit("#", 1)
                 alarms.route_update(DECISIONS_PATH, f"recut-{config['repos'][repo_name]['key']}-{pr_number}", "remove")
