@@ -69,7 +69,7 @@ class OrbBridgeTests(unittest.TestCase):
         with patch.object(driver, "run", return_value='{"total":0,"threads":[]}'), patch.object(driver, "CFG", {"repo": {"projectId": "p1"}}):
             for state in ("running", "completed"):
                 with self.subTest(state=state):
-                    status = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": state}} if tool == "t3_thread_read" else None
+                    status = lambda tool, args, state=state: {"thread": {"threadId": args["threadId"], "status": state}} if tool == "t3_thread_read" else None
                     with patch.object(driver.orb_bridge, "call", side_effect=status):
                         self.assertEqual(driver.idle_completed_threads(), [])
                         self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3" if state == "running" else "")
