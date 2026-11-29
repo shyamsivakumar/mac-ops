@@ -136,19 +136,14 @@ class GatekeepBackstopTest(GatekeepBase):
         skips = [e for e in events if e["kind"] == "skip"]
         self.assertEqual([e["reason"] for e in skips], [])
 
-    def test_the_backstop_line_is_logged_once(self):
+    def test_unreadable_builder_is_marked_not_logged_during_scanning(self):
         self.candidates()
-        expected = coordq.reviewer_model([], key=GATE_KEY)
-        lines = [line for line in self.errors.splitlines() if "backstop " in line]
-        self.assertEqual(len(lines), 1)
-        self.assertIn(f"backstop {REPO}#7: executed model unavailable", lines[0])
-        self.assertIn(f"reviewer {expected['instanceId']} {expected['model']}", lines[0])
+        self.assertEqual(self.errors, "")
 
-    def test_the_backstop_line_is_logged_once_for_two_issues(self):
-        self.pr["body"] = "Refs #9\nRefs #10\n"
-        self.candidates()
-        lines = [line for line in self.errors.splitlines() if "backstop " in line]
-        self.assertEqual(len(lines), 1)
+    def test_two_issue_receipts_keep_one_backstop_gate(self):
+        self.pr["body"] = f"Refs #9\nRefs #10\nBuilder check: PASS {HEAD}\n"
+        candidates = [event for event in self.candidates() if event["kind"] == "candidate"]
+        self.assertEqual((len(candidates), candidates[0]["backstop"], self.errors), (1, True, ""))
 
     def test_a_pull_request_without_a_passing_check_is_not_gated(self):
         self.pr["body"] = "Refs #9\n"
@@ -180,6 +175,7 @@ class GatekeepQueueTest(GatekeepBase):
 
     def setUp(self):
         super().setUp()
+        self.stderrs = []
         self.config = os.path.join(QUEUE_DIR, "gatekeep-config.json")
         with open(self.config, "w") as f:
             json.dump(CONFIG, f)
@@ -189,10 +185,17 @@ class GatekeepQueueTest(GatekeepBase):
 
     def run_gatekeep(self):
         args = argparse.Namespace(config=self.config, dry_run=False)
-        out = io.StringIO()
-        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
             coordq.cmd_gatekeep(args)
+        self.stderrs.append(err.getvalue())
         return out.getvalue()
+
+    def test_backstop_message_appears_only_for_a_new_gate(self):
+        self.run_gatekeep()
+        self.assertEqual(self.stderrs[0].count("executedModel unreadable (orb/common); using gate reviewer"), 1)
+        self.run_gatekeep()
+        self.assertEqual(self.stderrs[1].count("backstop "), 0)
 
     def test_two_runs_queue_one_gate(self):
         self.run_gatekeep()
