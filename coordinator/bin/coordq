@@ -3492,7 +3492,6 @@ def gate_candidates(config, rounds=None):
     queue = load()
     rounds = rounds or {}
     skipped = set()
-    noted = set()
     def read_pulls(repo):
         try:
             if only:
@@ -3619,10 +3618,6 @@ def gate_candidates(config, rounds=None):
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer is blocked"}
                         continue
-                    if (repo, number) not in noted:
-                        print(stamped(f"backstop {repo}#{number}: executed model unavailable, reviewer "
-                                      f"{model['instanceId']} {model['model']}"), file=sys.stderr)
-                        noted.add((repo, number))
                 # The gatekeep scan is optional polling: the floor applies.
                 with timed("pr_reads"):
                     checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head))
@@ -3644,7 +3639,7 @@ def gate_candidates(config, rounds=None):
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                            "reason": "changed-file list unreadable, gate deferred"}
                     break
-                yield {"kind": "candidate", "pr": f"{repo}#{number}", "head": head, "key": key,
+                yield {"kind": "candidate", "backstop": not models, "pr": f"{repo}#{number}", "head": head, "key": key,
                        "issue": issue, "scopeIssue": scope_issue(issue, body),
                        "builderModels": models, "login": login,
                        "prAuthor": (pr.get("user") or {}).get("login"), **pr_size(repo, number, pr),
@@ -3702,7 +3697,7 @@ def cmd_gatekeep(a):
         seen = set()
         stuck = []
         attempted = set()
-        ran = set()
+        ran, backstop_emitted = set(), set()
         for event in gate_candidates({**config, "only": only}, lane_ledger()):
             if event["kind"] == "skip":
                 pr = event["pr"]
@@ -3862,6 +3857,12 @@ def cmd_gatekeep(a):
                              reviewer=args["modelSelection"]["model"],
                              model=args["modelSelection"]["model"], model_source="requested",
                              size=size, **ids, arm=gate_arm)
+                if event.get("backstop") and key not in backstop_emitted:
+                    # This is not Astra quota exhaustion: subscription Astra is the backstop reviewer.
+                    print(stamped(f"backstop {repo_name}#{pr_number}: builder executedModel unreadable "
+                                  f"(orb/common); using gate reviewer {args['modelSelection']['instanceId']} "
+                                  f"{args['modelSelection']['model']}"), file=sys.stderr)
+                    backstop_emitted.add(key)
         if not only:
             write_counts(counts, seen, stuck, a.dry_run)
     except gh_gateway.ApiBudgetExhausted as e:
