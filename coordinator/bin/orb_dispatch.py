@@ -18,21 +18,17 @@ BUILD_MODELS = ("morph/morph-dsv41flash", "morph/morph-dsv41flash-1017")
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "morph/morph-kimik31"
 
-
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
-
 
 def enabled(env=None):
     """Whether orb dispatch is on. Unset means off, so dispatch is unchanged."""
     return ((env if env is not None else os.environ).get("ORB_DISPATCH", "")).strip().lower() in TRUTHY
 
-
 def model_for(kind):
     """The model a job kind runs on. A gate never shares the builder's vendor."""
     kind = (kind or "").strip().lower()
     return GATE_MODEL if kind in ("review", "gate") else PREREAD_MODEL if kind.startswith(("preread", "pre-")) else BUILD_MODELS[0]
-
 
 def _run(args, cwd=None, timeout=300):
     binary = os.environ.get("AMP_BIN") or shutil.which("amp") or ""
@@ -48,7 +44,6 @@ def _run(args, cwd=None, timeout=300):
         raise OrbError(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
 
-
 def final_text(export):
     """The last message's text if the assistant sent it with no tool call pending; else "".
     Roles come from `amp threads export` JSON, so no quoted text can pose as a speaker."""
@@ -58,7 +53,6 @@ def final_text(export):
     if last.get("role") != "assistant" or any(isinstance(x, dict) and x.get("type") == "tool_use" for x in blocks):
         return ""
     return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
-
 
 def launch(brief, model=None, cwd=None, timeout=300):
     """Start one orb thread and return its id; `amp -x` returns before the work ends."""
@@ -70,7 +64,6 @@ def launch(brief, model=None, cwd=None, timeout=300):
     if not found:
         raise OrbError("no thread URL in the launch output, so the job would be lost")
     return {"threadId": found.group(1), "url": found.group(0), "model": chosen}
-
 
 def transcript(thread_id, cwd=None, timeout=120):
     """Read one thread through its JSON export: `running`, `done`, or `failed`, plus the text."""
@@ -86,7 +79,6 @@ def transcript(thread_id, cwd=None, timeout=120):
     if limited:
         raise RateLimited(f"{thread_id} was rate limited: {limited.group(0)}")
     return {"state": "failed" if re.search(r"(?im)^\s*(?:error|fatal)[:\s]", text) else "done", "text": text}
-
 
 def verdict(text):
     """The verdict lines of `transcript()["text"]` (the gate's own final message), or nothing."""

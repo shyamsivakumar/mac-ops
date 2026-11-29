@@ -7,10 +7,8 @@ spec = importlib.util.spec_from_file_location("orb_dispatch", ROOT / "coordinato
 od = importlib.util.module_from_spec(spec); spec.loader.exec_module(od)
 URL = "https://ampcode.com/threads/T-01a227b3-8b9a-73c3-b63e-6754b384d2a9"
 
-
 def stub(tmp, body, code=0):
     path = Path(tmp) / "amp"; path.write_text(f"#!/bin/sh\n{body}\nexit {code}\n"); path.chmod(0o755); return str(path)
-
 
 class OrbDispatch(unittest.TestCase):
     def runwith(self, body, code=0, call=None, **kw):
@@ -56,7 +54,6 @@ class OrbDispatch(unittest.TestCase):
         v = od.verdict("noise\nPROVIDES: PASS abc\nCHECK: PASS abc\nVERDICT: PASS\n")
         self.assertEqual((v["provides"], v["verdict"]), ("PROVIDES: PASS abc", "VERDICT: PASS"))
         self.assertEqual(od.verdict("nothing here"), {})
-
 
 if __name__ == "__main__":
     unittest.main()
