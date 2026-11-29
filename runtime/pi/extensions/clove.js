@@ -14,6 +14,8 @@ function excluded(cwd) {
 async function isEligible(pi, cwd) {
   if (!flagOn() || excluded(cwd)) return false;
   try {
+    const remote = await pi.exec("git", ["config", "--get", "remote.origin.url"], { cwd, timeout: 3000 });
+    if (excluded(remote.stdout)) return false;
     const res = await pi.exec("clove", ["hook", "check"], { cwd, timeout: 3000 });
     return res.code === 0 && res.stdout.trim().startsWith("{") && JSON.parse(res.stdout)?.managed === true;
   } catch { return false; }
@@ -44,6 +46,7 @@ export default function (pi) {
     registered = true;
     for (const { args, ...tool } of TOOLS) {
       pi.registerTool({ ...tool, async execute(_id, params, signal, _onUpdate, ctx2) {
+        if (!(await isEligible(pi, ctx2.cwd))) throw new Error("clove is not enabled for this repo (flag off, excluded, or not initialized)");
         const details = await cloveJson(pi, args(params ?? {}), ctx2.cwd, signal);
         return { content: [{ type: "text", text: JSON.stringify(details) }], details };
       } });

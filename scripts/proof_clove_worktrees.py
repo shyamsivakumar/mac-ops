@@ -91,6 +91,32 @@ def main() -> int:
         run(["git", "-C", str(plain_repo), "worktree", "remove", out4["path"]])
         print("PASS 4 clove_missing:", out4["backend"], out4["fallback_reason"])
 
+        # 6. Fake clove on PATH: managed repo, but `new` fails / returns junk -> clove_new_failed; --path -> path_requested
+        fake_bin = tmp / "fakebin"
+        fake_bin.mkdir()
+        for mode, body in (("fail", 'echo "{\\"error\\": \\"boom\\"}"; exit 3'), ("junk", "echo not-json; exit 0")):
+            fake = fake_bin / "clove"
+            fake.write_text('#!/bin/sh\ncase "$*" in *"hook check"*) echo \'{"managed": true}\';; *) ' + body + ';; esac\n')
+            fake.chmod(0o755)
+            env_fake = {**env_on, "PATH": f"{fake_bin}:/usr/bin:/bin"}
+            out6 = json.loads(run(
+                [sys.executable, str(SCRIPT), "--repo", str(plain_repo), "--branch", f"test-{mode}",
+                 "--base", "main", "--json"],
+                env=env_fake,
+            ).stdout)
+            assert out6["backend"] == "git-worktree" and out6["fallback_reason"] == "clove_new_failed", out6
+            run(["git", "-C", str(plain_repo), "worktree", "remove", out6["path"]])
+            print(f"PASS 6 clove_new_failed ({mode}):", out6["backend"], out6["fallback_reason"])
+        out7 = json.loads(run(
+            [sys.executable, str(SCRIPT), "--repo", str(plain_repo), "--branch", "test-path",
+             "--base", "main", "--path", str(tmp / "wt-path"), "--json"],
+            env={**env_on, "PATH": f"{fake_bin}:/usr/bin:/bin"},
+        ).stdout)
+        assert out7["backend"] == "git-worktree" and out7["fallback_reason"] == "path_requested", out7
+        assert Path(out7["path"]) == (tmp / "wt-path").resolve(), out7
+        run(["git", "-C", str(plain_repo), "worktree", "remove", out7["path"]])
+        print("PASS 7 path_requested:", out7["backend"], out7["fallback_reason"])
+
         # 5. CLOVE_WORKTREES=1 on clove-inited mac-ops -> clove backend, clean, no secrets, clean rm
         if "--live" in sys.argv[1:] and shutil.which("clove"):
             out5 = json.loads(run(
