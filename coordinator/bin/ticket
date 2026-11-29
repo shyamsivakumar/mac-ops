@@ -10,7 +10,7 @@ from gate_bar import GATE_BAR, SEVERITY_BAR
 from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, size_numbers, size_text
 import gh_gateway
 import journal
-from pr_refs import FENCED_BLOCK, references_issue, same_repo
+from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
 import alarms
@@ -2413,11 +2413,40 @@ def git_local_reader(repo_dir):
     return read
 
 
+def read_issue(repo, number):
+    """The issue record and its read error, so a caller names a missing input."""
+    try:
+        raw = fetch_issue(repo, number)
+    except (GhError, RuntimeError, OSError, ValueError) as exc:
+        return None, str(exc)
+    return (raw, "") if isinstance(raw, dict) and isinstance(raw.get("body"), str) else (None, "issue response missing string body")
+
+
+def ticket_of_ref(repo, number, pr):
+    """The pull request, ticket number and ticket a pre-flight ref names.
+
+    A ref can name the pull request the builder opened, which is the number
+    in the builder's hand. Gatekeep reads the ticket from that pull request's
+    `Refs` line, so the pre-flight reads the same line: a pull request body
+    names no scope file and carries no proof command, so reading one as the
+    ticket refuses a ticket that is fine.
+    """
+    issue, issue_err = read_issue(repo, number)
+    if issue is None or "/pull/" not in str(issue.get("url") or ""):
+        return pr, number, issue, issue_err
+    pr = number if pr is None else pr
+    refs = pr_ticket_refs(issue.get("title") or "", issue["body"], repo)
+    if not refs:
+        return pr, number, None, f"pull request #{number} names no ticket: its body has no `Refs #n` line"
+    return pr, int(refs[0]), *read_issue(repo, int(refs[0]))
+
+
 def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
     import shutil, signal, tempfile
     repo_dir = os.path.abspath(repo_dir or os.getcwd())
     grun = lambda args, cwd=repo_dir: subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=60)
     cc = close_check_module()
+    pr, number, issue, issue_err = ticket_of_ref(repo, number, pr)
     pr_body, pr_err, base_ref = "", "", base
     if pr is not None:
         try:
@@ -2436,14 +2465,6 @@ def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
     except (OSError, subprocess.SubprocessError) as exc:
         hp = bp = subprocess.CompletedProcess([], 1, "", str(exc))
     head_sha, base_sha = (hp.stdout.strip() if hp.returncode == 0 else ""), (bp.stdout.strip() if bp.returncode == 0 else "")
-    issue, issue_err = None, ""
-    try:
-        raw = fetch_issue(repo, number)
-        if not isinstance(raw, dict) or not isinstance(raw.get("body"), str):
-            raise RuntimeError("issue response missing string body")
-        issue = raw
-    except (GhError, RuntimeError, OSError, ValueError) as exc:
-        issue_err = str(exc)
 
     if pr_err:
         scope_ok, scope_detail = False, f"PR #{pr} unreadable: {pr_err}"
