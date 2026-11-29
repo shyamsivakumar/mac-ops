@@ -166,6 +166,20 @@ class CapacityTests(unittest.TestCase):
                 self.q, "call", return_value=(0, "{}")) as start:
             self.q.drain()
         start.assert_not_called()
+        Path(self.tmp.name, "dispatch-receipts.json").write_text(json.dumps({"gate:o/r#1:aaa": None}))
+        self.assertIsNone(self.q.used_slots())
+        self.assertIsNone(self.q.used_slots("build"))
+
+    def test_used_slots_counts_unseen_launch_reservations(self):
+        self.q.live = lambda: 0
+        self.q.save({"next": 2, "items": [],
+                     "reserved": {"1": self.q.time.time(), "2": self.q.time.time()},
+                     "reservedThreads": {"1": "launch:b1", "2": "send-only"},
+                     "reservedClass": {"1": "build", "2": "build"}})
+        self.assertEqual(self.q.used_slots("build"), 1)
+        self.assertEqual(self.q.used_slots(), 1)
+        with patch.object(self.q, "active_thread_ids", return_value={"b1"}):
+            self.assertEqual(self.q.used_slots("build"), 1)
 
     def test_failed_start_releases_reservation(self):
         self.queue_sends()

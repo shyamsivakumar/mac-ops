@@ -216,19 +216,29 @@ def slot_limit(kind):
 
 
 def launch_class(args):
-    return "review" if str(args.get("clientRequestId") or "").startswith(REVIEW_PREFIXES) else "build"
+    rid = args.get("clientRequestId") if isinstance(args, dict) else ""
+    return "review" if str(rid or "").startswith(REVIEW_PREFIXES) else "build"
 
 
 def item_costs(item):
-    steps = item.get("pre", []) + [{"tool": item["tool"], "args": item["args"]}]
-    return collections.Counter(launch_class(step["args"]) for step in steps if step["tool"] == "t3_thread_launch")
+    steps = (item.get("pre") or []) + [{"tool": item.get("tool"), "args": item.get("args")}]
+    return collections.Counter(launch_class(step.get("args")) for step in steps
+                               if isinstance(step, dict) and step.get("tool") == "t3_thread_launch")
 
 
-def reserved_costs(queue):
+def reserved_costs(queue, active=()):
     threads = queue.get("reservedThreads") or {}
     classes = queue.get("reservedClass") or {}
-    return collections.Counter(classes.get(key, "build") for key in queue["reserved"]
-                               if not threads.get(key) or str(threads[key]).startswith(LAUNCH_RECORD))
+    costs = collections.Counter()
+    for key in queue.get("reserved") or {}:
+        record = threads.get(key)
+        if record and not str(record).startswith(LAUNCH_RECORD):
+            continue
+        if isinstance(record, str) and record.startswith(LAUNCH_RECORD) and record[len(LAUNCH_RECORD):] in active:
+            continue
+        kind = classes.get(key, "build")
+        costs[kind if kind in ("build", "review") else "build"] += 1
+    return costs
 
 
 def review_threads(active):
@@ -241,9 +251,16 @@ def review_threads(active):
         return None
     if not isinstance(receipts, dict):
         return None
-    return {thread for key, thread in receipts.items()
-            if isinstance(key, str) and isinstance(thread, str)
-            and key.startswith(REVIEW_PREFIXES) and thread in active}
+    found = set()
+    for key, thread in receipts.items():
+        if not isinstance(key, str):
+            return None
+        if key.startswith(REVIEW_PREFIXES):
+            if not isinstance(thread, str) or not thread:
+                return None
+            if thread in active:
+                found.add(thread)
+    return found
 
 
 def proofs_per_run():
@@ -1026,7 +1043,7 @@ def drain():
             log("cannot read dispatch receipts, nothing started")
             return
         reviews = len(rev)
-        used = collections.Counter({"review": reviews, "build": max(n - reviews, 0)}) + reserved_costs(queue)
+        used = collections.Counter({"review": reviews, "build": max(n - reviews, 0)}) + reserved_costs(queue, active)
         fits = lambda i: not item_costs(i) or (sum(used.values()) + sum(item_costs(i).values()) <= cap()
                                                and all(used[kind] + count <= slot_limit(kind) for kind, count in item_costs(i).items()))
         item = next((i for i in ready if fits(i)), None)
@@ -1943,10 +1960,12 @@ def used_slots(kind=None):
     if rev is None:
         return None
     n = max(n, len(active))
-    reviews = len(rev)
-    builds = max(n - reviews, 0)
+    queue = load()
+    reserved = reserved_costs(queue, active)
+    reviews = len(rev) + reserved["review"]
+    builds = max(n - len(rev), 0) + reserved["build"]
     queued = collections.Counter()
-    for item in load()["items"]:
+    for item in queue["items"]:
         queued += item_costs(item)
     if kind == "review":
         return reviews + queued["review"]
