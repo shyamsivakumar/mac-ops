@@ -2587,8 +2587,14 @@ def gate_model(models=None, key=None, exclude_vendors=()):
     Opus only when Astra is blocked, then the rotated rule. `exclude_vendors` is
     honoured only on that last fallback, so a prereview vendor never keeps Astra
     from gating."""
-    blocked = model_list.blocked_identities()
-    for entry in model_list.in_order("review"):
+    if reviewer_model is not _DEFAULT_REVIEWER_MODEL:  # the seam a test pins decides the whole choice
+        return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
+    try:
+        blocked = model_list.blocked_identities()
+        review = model_list.in_order("review")
+    except (OSError, ValueError, model_list.ModelsError):
+        review = ()  # an unreadable table never stops the gate; the rotated rule decides
+    for entry in review:
         if entry["vendor"] in GATE_ORDER and not model_list.entry_blocked(entry, blocked):
             return entry["selection"]
     return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
