@@ -7,7 +7,7 @@
 # ~/.local/state/mac-ops/session-traces/ and tables under session-evals/;
 # copies into coordinator/evidence when present.
 set -eu
-PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+PATH=${HOME:+$HOME/.local/bin:}/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
 export PATH
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
