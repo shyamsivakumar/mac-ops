@@ -95,6 +95,7 @@ def call(tool, args, project=None, cwd=None):
                 "items": [{"type": "assistant_message", "text": text}] if text else []}
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
+    project = project or {}
     values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [(project.get("repositoryIdentity") or {}).get("displayName")]
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"

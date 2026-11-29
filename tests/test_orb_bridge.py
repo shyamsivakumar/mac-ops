@@ -38,7 +38,7 @@ class OrbBridgeTests(unittest.TestCase):
             else:
                 self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
         self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops", "repositoryIdentity": None}))
-        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in ({}, {"id": "openscan", "title": "iOS workspace"})))
+        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in (None, {}, {"id": "openscan", "title": "iOS workspace"})))
         with patch.dict(os.environ, {"ORB_REPOS": "other"}): self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
         self.assertIsNone(bridge.call("t3_thread_launch", {"scratch": True, "modelSelection": {"model": "gpt-6.2-astra"}}, {}))
 
