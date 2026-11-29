@@ -80,13 +80,15 @@ class SizeStatusTests(unittest.TestCase):
         refused = ({"size": "ok", "lines": None}, {"size": "ok", "lines": True, "files": 1, "whole": False},
                    {"size": "huge", "lines": 1, "files": 1, "whole": False},
                    {"size": "over_cap", "lines": 183, "files": 3, "whole": "false"},
-                   {"size": "ok", "lines": 183, "files": 3, "whole": False}, {"size": "recut", "lines": 40, "files": 2, "whole": False},
-                   {"number": None}, {"number": "20"})
+                   {"size": "ok", "lines": 183, "files": 3, "whole": False},
+                   {"size": "recut", "lines": 40, "files": 2, "whole": False}, {"number": None}, {"number": "20"})
         for event in refused:
             with self.subTest(event=event):
                 result, run = self.post(event)
-                self.assertIsNone(result)
-                run.assert_not_called()  # refused before any GitHub call
+                self.assertEqual((result, run.call_count), (None, 0))
+        for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
+            result, run = self.post(repo=repo, head=head)
+            self.assertEqual((result, run.call_count), (None, 0))
 
     def test_mismatched_reply_is_not_confirmed(self):
         for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
