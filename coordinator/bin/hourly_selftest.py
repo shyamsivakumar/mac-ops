@@ -16,7 +16,8 @@ EXECUTABLE = "overnight"
 # check compares against, and the suite's own registry is pinned to it in
 # `hourly_selftest_fixture`, so the two cannot drift apart unnoticed.
 EXPECTED = frozenset("send-integrity root-workspace worktree-base-ref consolidation-guard script-results start-routing "
-                     "dead-run-recovery gate-pipeline merged-restart merge-pass gate-round-cap decisions-board-guard "
+                     "dead-run-recovery gate-pipeline merged-restart merge-pass gate-round-cap stale-board "
+                     "decisions-board-guard "
                      "no-parking turncap watchdog "
                      "zero-merge board-integrity api-budget ff-drift cycle-health "
                      "stall alarm-mute router-build router-blocked key-mint credit-block close-evidence build-here "

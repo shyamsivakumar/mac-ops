@@ -83,6 +83,9 @@ MERGE_WAIT_PASSES = 5
 # driver, gatekeep and the overnight shift share this one floor.
 API_FLOOR = gh_gateway.floor()
 BOARD_REFRESH_PASSES = 5
+# A failed repository read is tried again next pass; the refresh after two in a row waits once.
+READ_BACKOFF_AFTER = 2
+READ_BACKOFF_SECONDS = 60
 # The stall events of the last pass: an item that was reported as stalled
 # and a board that stopped moving. The shift writes the records for them.
 STALL_EVENTS = []
@@ -138,6 +141,12 @@ def open_prs(repo):
     return PASS_PRS[repo]
 
 
+def repo_board(snapshot, repo):
+    """The board's entry for one repository, or an empty one when it has none."""
+    data = (snapshot.get("repos") or {}).get(repo)
+    return data if isinstance(data, dict) else {}
+
+
 def board_snapshot(ledger, force=False):
     cached = ledger.get("_board_snapshot")
     current_pass = ledger.get("_pass", 0) + 1
@@ -151,6 +160,9 @@ def board_snapshot(ledger, force=False):
             not isinstance(cached_repos.get(repo), dict)
             or not isinstance(cached_repos[repo].get("prs"), list)
             or not isinstance(cached_repos[repo].get("issues"), list)
+            # A repository the last refresh could not read is read again
+            # on the next pass, so a stale entry lasts this pass only.
+            or cached_repos[repo].get("stale") is True
             for repo in LANE_REPOS
         )
         or any(
@@ -162,16 +174,40 @@ def board_snapshot(ledger, force=False):
         force = True
     if not force and isinstance(cached, dict) and 0 <= current_pass - refreshed_pass < BOARD_REFRESH_PASSES:
         return cached
+    failed_last = ledger.get("_read_failures") if isinstance(ledger.get("_read_failures"), int) else 0
+    if failed_last == READ_BACKOFF_AFTER:
+        print(f"SNAPSHOT backoff: {failed_last} refreshes in a row could not read every repository; waiting {READ_BACKOFF_SECONDS}s")
+        time.sleep(READ_BACKOFF_SECONDS)
     snapshot = {"tickets": read_json(["ticket", "list", "--json", "--fresh"]).get("issues", []), "repos": {}}
     PASS_PRS.clear()
+    failed = False
     for repo in LANE_REPOS:
-        snapshot["repos"][repo] = {
-            "prs": list(open_prs(repo).values()),
-            "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"]),
-        }
+        try:
+            entry = {"prs": list(open_prs(repo).values()),
+                     "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"])}
+            if not isinstance(entry["issues"], list):
+                raise ValueError("the issue list is not a list")
+            snapshot["repos"][repo] = entry
+        except ApiBudgetExhausted:
+            raise
+        except (RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
+            # One unreadable repository is its own stale pass, not the pass's end:
+            # the rest of the board is read and the last good entry is kept, so an
+            # empty list is never read as nothing open.
+            failed = True
+            previous = (cached_repos or {}).get(repo)
+            if all(isinstance(previous, dict) and isinstance(previous.get(field), list) for field in ("prs", "issues")):
+                snapshot["repos"][repo] = {**previous, "stale": True}
+                print(f"SNAPSHOT {repo}: {exc}; keeping the last good snapshot, marked stale")
+            else:
+                print(f"SNAPSHOT {repo}: {exc}; no previous snapshot, skipped this pass")
     snapshot["refreshed_at"] = time.time()
     snapshot["refreshed_pass"] = current_pass
     ledger["_board_snapshot"] = snapshot
+    if failed:
+        ledger["_read_failures"] = failed_last + 1
+    else:
+        ledger.pop("_read_failures", None)
     return snapshot
 
 ORDER = {
@@ -811,8 +847,19 @@ def start(args, prio, ledger, lkey):
 
 
 def pr_action_skip(repo, number):
-    pr = open_prs(repo).get(number) or read_json(
-        ["gh", "pr", "view", str(number), "-R", repo, "--json", PR_FIELDS])
+    if repo_board(SNAPSHOT, repo).get("stale"):
+        # Its board is the last good read, so its own state is read before anything is done to it.
+        try:
+            pr = read_json(["gh", "pr", "view", str(number), "-R", repo, "--json", PR_FIELDS])
+            if not isinstance(pr, dict):
+                raise ValueError("the reply is not a pull request")
+        except ApiBudgetExhausted:
+            raise
+        except (RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as exc:
+            return {}, f"skip #{number}: its own state could not be read ({exc})"
+    else:
+        pr = open_prs(repo).get(number) or read_json(
+            ["gh", "pr", "view", str(number), "-R", repo, "--json", PR_FIELDS])
     branches = [pr.get(field) for field in ("headRefName", "baseRefName")]
     if any(not isinstance(branch, str) or not branch for branch in branches):
         return pr, f"skip #{number}: missing PR branch names"
@@ -1137,7 +1184,7 @@ def record_round_cap(repo, number, head, ledger, gate):
     if DRY:
         return f"DRY #{number}: no fix round, the round cap goes to coordq status"
     removed = clear_gate_round_decision(repo, number, ledger)
-    pr = next((p for p in SNAPSHOT["repos"][repo]["prs"] if p["number"] == number), {})
+    pr = next((p for p in repo_board(SNAPSHOT, repo).get("prs") or [] if p["number"] == number), {})
     lines = pr["additions"] + pr["deletions"] if "additions" in pr and "deletions" in pr else None
     ledger[key] = {"repo": repo, "pr": number, "head": head,
                    "rounds": failed_reviews(repo, number, ledger)[0],
@@ -1650,7 +1697,7 @@ def superseded_by(repo, number, issue):
     is superseded: its findings belong to the newer work, and a message to
     it is a message nobody reads.
     """
-    for other in SNAPSHOT["repos"][repo]["prs"]:
+    for other in repo_board(SNAPSHOT, repo).get("prs") or []:
         if other["number"] <= number or other.get("isDraft"):
             continue
         if re.search(rf"\bRefs #{issue}\b", other.get("body") or ""):
@@ -1958,7 +2005,7 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
 def act_on_pr(repo, number, ledger):
     if repo not in LANE_REPOS:
         return None
-    pr = next((p for p in SNAPSHOT["repos"][repo]["prs"] if p["number"] == number), {})
+    pr = next((p for p in repo_board(SNAPSHOT, repo).get("prs") or [] if p["number"] == number), {})
     if pr.get("state") != "OPEN":
         return None
     current_pr, skip = pr_action_skip(repo, number)
@@ -2190,8 +2237,8 @@ LIVE_THREAD_STATUSES = ["preparing", "queued", "starting", "running", "waiting"]
 
 
 def unstick(repo, ledger, excl=frozenset()):
-    issues = SNAPSHOT["repos"][repo]["issues"]
-    referenced = {int(x) for pr in SNAPSHOT["repos"][repo]["prs"]
+    issues = repo_board(SNAPSHOT, repo).get("issues") or []
+    referenced = {int(x) for pr in repo_board(SNAPSHOT, repo).get("prs") or []
                   for x in re.findall(r"\bRefs #(\d+)", pr.get("body") or "")}
     held = {i["number"] for i in issues if any(l["name"] == "stage:started" for l in i["labels"])}
     orphans = [i["number"] for i in issues if (i["number"] in held or not any(l["name"].startswith("stage:") for l in i["labels"]))
@@ -3141,11 +3188,12 @@ def run_pass(ledger):
     tickets = SNAPSHOT["tickets"]
     recover_dead_runs(ledger)
     for repo in LANE_REPOS:
-        if repo not in busy_by_repo:
+        if repo not in busy_by_repo or not repo_board(SNAPSHOT, repo):
+            # Unread with no last good snapshot: nothing is started there.
             continue
         with item_boundary(repo, "lane", ledger):
             prs = list(ORDER.get(repo, []))
-            others = SNAPSHOT["repos"][repo]["prs"]
+            others = repo_board(SNAPSHOT, repo).get("prs") or []
             prs += sorted(p["number"] for p in others if p["number"] not in prs and not p["isDraft"])
             with item_boundary(repo, "after-merge", ledger):
                 settle_merged_prs(repo, ledger)
@@ -3163,6 +3211,10 @@ def run_pass(ledger):
                         continue
                     done = True
             if CFG[repo].get("build") == "here":
+                continue
+            if repo_board(SNAPSHOT, repo).get("stale"):
+                # Stale issues could start a ticket twice; its pull requests were worked above.
+                print(f"{CFG[repo]['key']:5} stale: the board was not read this pass, nothing is started")
                 continue
             if repo != "shyamsivakumar/strategy-replay-workbench" and done and not DRY and not b:
                 u = unstick(repo, ledger)

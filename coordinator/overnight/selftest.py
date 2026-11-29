@@ -794,6 +794,91 @@ def merge_pass():
         exact((actions, items), (["merge"] * passes, expected))
 
 
+def stale_board():
+    """A 504 on one repository's board is that repository's stale pass, not the pass.
+
+    The unread repository keeps its last good entry, marked stale, and the
+    repository that was read is refreshed and merged as it is today. The
+    stale repository's own pull request is read on its own first, so a list
+    that still says OPEN never lands one that has since closed. A repository
+    with no last good entry is skipped, a reply of the wrong shape is a failed
+    read like any other, and the refresh after two failed refreshes in a row
+    waits once before it reads.
+    """
+    import lane_driver as lane
+    bad, odd, null_prs, gone, good = ("shyamsivakumar/mac-ops", "shyamsivakumar/catalouge",
+                                       "shyamsivakumar/recoup", "shyamsivakumar/scrapers",
+                                       "shyamsivakumar/tunerise")
+    head = "a" * 40
+    landed, slept, lines = [], [], []
+    failing = {}
+    wrong_shape = set()
+
+    def read(cmd, **_):
+        if cmd[0] == "ticket":
+            return {"issues": []}
+        if cmd[1:3] == ["pr", "view"]:
+            return dict(number=20, state="CLOSED", headRefName="builder/x", baseRefName="main")
+        if cmd[cmd.index("-R") + 1] in failing:
+            raise failing[cmd[cmd.index("-R") + 1]]
+        if (cmd[cmd.index("-R") + 1], cmd[1]) in wrong_shape:
+            return None
+        return ([dict(number=20, state="OPEN", headRefName="builder/x", baseRefName="main",
+                      headRefOid=head, body="Refs #1")] if cmd[1] == "pr" else [])
+
+    receipts = {"base:gate": "main", "brief:gate": "lane-merges"}
+    receipts.update({f"gate:{repo}#20:{head}": "gate" for repo in (bad, good)})
+    ledger = {}
+    with tempfile.TemporaryDirectory() as scratch, \
+         patch.dict(os.environ, {"COORD_JOURNAL_DIR": scratch}), \
+         patch.object(lane, "LANE_REPOS", [bad, odd, null_prs, gone, good]), \
+         patch.object(lane, "RECEIPTS", str(Path(scratch, "r.json"))), \
+         patch.object(lane, "CFG", {repo: dict(key="MO", projectId="fixture") for repo in (bad, gone, good)}), \
+         patch.object(lane, "read_json", read), patch.object(lane, "PASS_PRS", {}), patch.object(lane, "DRY", False), \
+         patch.object(lane, "BOARD_REFRESH_PASSES", 1), \
+         patch.object(lane, "gate_verdict", lambda *a, **k: ("PASS", {"threadId": "gate"}, "PASS")), \
+         patch.object(lane, "t3", lambda tool, args: {"sequence": 1}), \
+         patch.object(lane, "merge_passed_pr", lambda repo, *a: landed.append(repo) or "merged"), \
+         patch.object(lane, "print", lines.append, create=True), patch.object(lane.time, "sleep", slept.append):
+        Path(lane.RECEIPTS).write_text(json.dumps(receipts))
+        # One repository hangs until the read times out, one answers 504, and two
+        # answer a reply of the wrong shape: a null where a list belongs.
+        failing[gone] = subprocess.TimeoutExpired("gh pr list", 300)
+        wrong_shape.update({(odd, "issue"), (null_prs, "pr")})
+        first = lane.board_snapshot(ledger)
+        failing[bad] = RuntimeError("snapshot read failed: gh pr list (exit 1)")
+        second = lane.board_snapshot(ledger)
+        before_wait = list(slept)
+        third = lane.board_snapshot(ledger)
+        fourth = lane.board_snapshot(ledger)
+        with patch.object(lane, "SNAPSHOT", fourth):
+            lane.merge_pass(bad, ledger)
+            lane.merge_pass(good, ledger)
+            closed = lane.pr_action_skip(bad, 20)[1]
+        with patch.object(lane, "SNAPSHOT", fourth), patch.object(lane, "read_json", lambda *a, **k: None):
+            unreadable = lane.pr_action_skip(bad, 20)[1]
+        with patch.object(lane, "SNAPSHOT", fourth), patch.object(lane, "read_json", side_effect=subprocess.TimeoutExpired("gh pr view", 300)):
+            timed_out = lane.pr_action_skip(bad, 20)[1]
+    # The repository that was read once keeps that read, marked stale; the one
+    # that was never read has no entry at all, so no list reads as nothing open.
+    exact(sorted(first["repos"]), sorted([bad, good]))
+    exact(first["repos"][bad].get("stale"), None)
+    exact(second["repos"][bad], {**first["repos"][bad], "stale": True})
+    exact([repo for repo in (gone, odd, null_prs) if repo in second["repos"]], [])
+    exact([repo for repo in (bad, good) if repo in third["repos"]], [bad, good])
+    exact("the issue list is not a list" in "".join(lines), True)
+    exact((closed, unreadable), ("skip #20: PR is merged or closed",
+                                "skip #20: its own state could not be read (the reply is not a pull request)"))
+    exact(timed_out.startswith("skip #20: its own state could not be read (Command 'gh pr view' timed out"), True)
+    exact((second["repos"][good].get("stale"), [row["number"] for row in second["repos"][good]["prs"]]), (None, [20]))
+    # Two failed refreshes in a row, then the waiting refresh, logged once: the
+    # counter passes the threshold once, so the pass's own extra reads never wait.
+    exact(before_wait, [])
+    exact((slept, len([line for line in lines if "SNAPSHOT backoff" in line])), ([lane.READ_BACKOFF_SECONDS], 1))
+    exact(landed, [good])
+    exact(ledger.get(f"merge-pass:{bad}#20:{head}:gate"), "skip #20: PR is merged or closed")
+
+
 def main_update_boundary():
     import lane_driver as lane
     repo = "shyamsivakumar/mac-ops"
@@ -7152,7 +7237,7 @@ def ticket_preflight():
         exact(git(work, "status", "--porcelain").stdout, "")
 
 
-EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}
+EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "worktree-base-ref": worktree_base_ref, "consolidation-guard": consolidation_guard, "script-results": script_results,"start-routing": start_routing, "dead-run-recovery": dead_run_recovery, "gate-pipeline": gate_pipeline, "gate-settle": gate_settle, "merged-restart": merged_restart, "merge-pass": merge_pass, "gate-round-cap": gate_round_cap, "stale-board": stale_board, "decisions-board-guard": decisions_board_guard, "no-parking": no_parking, "turncap": turncap, "watchdog": watchdog, "zero-merge": zero_merge, "board-integrity": board_integrity, "api-budget": api_budget, "ff-drift": ff_drift, "cycle-health": cycle_health, "stall": stall, "alarm-mute": alarm_mute, "router-build": router_build, "router-blocked": router_blocked, "key-mint": key_mint, "credit-block": credit_block, "provider-until": provider_until, "refill-busy": refill_busy, "stale-started-refill": stale_started_refill, "close-evidence": close_evidence, "build-here": build_here, "journal-migration": journal_migration, "builder-receipt": builder_receipt, "closed-ticket-merge": closed_ticket_merge, "inbox": inbox, "held-merge": held_merge, "stop-rules": stop_rules}
 
 
 def main():
