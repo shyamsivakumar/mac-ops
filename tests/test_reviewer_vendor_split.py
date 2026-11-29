@@ -47,7 +47,7 @@ class ReviewerVendorSplitTest(unittest.TestCase):
                         {e["vendor"] for e in q.model_list.reviewers([model])},
                     )
                 with patch.object(q, "builder_models", return_value=[model]):
-                    self.assertEqual(q.backstop_model({}, []), kimi)
+                    self.assertEqual(q.backstop_model({}, []), review_selection(q, "astra-api"))
 
     def test_prereview_exclusion_and_vote3_diversity_and_wants_rules(self):
         q = load_coordq()
@@ -78,17 +78,17 @@ class ReviewerVendorSplitTest(unittest.TestCase):
 
     def test_unknown_routes(self):
         q = load_coordq()
-        kimi = review_selection(q, "kimi")
+        astra = review_selection(q, "astra-api")
         for route in (['claude-sonnet-5'],
                       ['claude-sonnet-5', 'gpt-6.1-terra'],
                       ['openai/gpt-6.1-sol'],
                       ['minimax/MiniMax-M3']):
             with self.subTest(route=route), patch.object(q, 'builder_models', return_value=[]), patch.object(q, 'router_chain', return_value=route):
-                self.assertEqual(q.backstop_model({'providerInstanceId': 'router', 'model': 'task/test'}, []), kimi)
+                self.assertEqual(q.backstop_model({'providerInstanceId': 'router', 'model': 'task/test'}, []), astra)
 
     def test_unknown_builder_fallback(self):
         q = load_coordq()
-        self.assertEqual(q.backstop_model({}, []), review_selection(q, "kimi"))
+        self.assertEqual(q.backstop_model({}, []), review_selection(q, "astra-api"))
 
     def test_head_refusal(self):
         q = load_coordq()

@@ -59,7 +59,7 @@ def fixture_models():
     with patch.dict(os.environ, env):
         import lane_driver as lane
         lists = lane.model_list.load()
-        with patch.object(lane.model_list, "entries", side_effect=lambda name: lists[name]), \
+        with patch.object(lane.model_list, "entries", side_effect=lambda name, table=None: (table or lists)[name]), \
              patch.object(lane.model_list, "blocked_identities", return_value=set()):
             yield
 
