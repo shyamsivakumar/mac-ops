@@ -13,7 +13,7 @@ import subprocess
 TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
-RATE_LIMIT = re.compile(r"(?i)\bHTTP\s*429\b|\b429\s+(?:Too Many Requests|rate limit)|rate limit exceeded|too many requests|uncached input tokens/minute")
+RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429(?:\n|$)|status(?:\s+code)?\s*:?\s*429(?:\n|$))')
 BUILD_MODELS = ("morph/morph-dsv41flash", "morph/morph-dsv41flash-1017")
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "morph/morph-kimik31"
