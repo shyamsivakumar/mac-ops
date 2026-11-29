@@ -4,6 +4,7 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -48,15 +49,15 @@ def _run(args, cwd=None, timeout=300):
     return done.stdout
 
 
-def assistant_text(markdown):
-    """The final turn's text if the assistant spoke it; headings inside code fences do not count."""
-    speaker, body, fenced = None, [], False
-    for line in (markdown or "").splitlines():
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
-        heading = None if fenced else re.match(r"##\s+(\w+)", line)
-        speaker, body = (heading.group(1), []) if heading else (speaker, body + [line])
-    return "\n".join(body).strip() if speaker == "Assistant" else ""
+def final_text(export):
+    """The last message's text if the assistant sent it with no tool call pending; else "".
+    Roles come from `amp threads export` JSON, so no quoted text can pose as a speaker."""
+    messages = (export or {}).get("messages") if isinstance(export, dict) else None
+    last = messages[-1] if isinstance(messages, list) and messages else {}
+    blocks = last.get("content") if isinstance(last, dict) and isinstance(last.get("content"), list) else []
+    if last.get("role") != "assistant" or any(isinstance(x, dict) and x.get("type") == "tool_use" for x in blocks):
+        return ""
+    return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
 
 
 def launch(brief, model=None, cwd=None, timeout=300):
@@ -72,10 +73,13 @@ def launch(brief, model=None, cwd=None, timeout=300):
 
 
 def transcript(thread_id, cwd=None, timeout=120):
-    """Read one thread: `running`, `done`, or `failed`, plus the text."""
+    """Read one thread through its JSON export: `running`, `done`, or `failed`, plus the text."""
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise OrbError("a transcript needs a thread id")
-    text = assistant_text(_run(["threads", "markdown", thread_id.strip()], cwd, timeout))
+    try:
+        text = final_text(json.loads(_run(["threads", "export", thread_id.strip()], cwd, timeout)))
+    except ValueError:
+        raise OrbError(f"{thread_id}: the thread export was not JSON") from None
     if not text:
         return {"state": "running", "text": ""}
     limited = RATE_LIMIT.search(text)
@@ -85,6 +89,6 @@ def transcript(thread_id, cwd=None, timeout=120):
 
 
 def verdict(text):
-    """The verdict lines of `transcript()["text"]` (the gate's own last turn), or nothing."""
+    """The verdict lines of `transcript()["text"]` (the gate's own final message), or nothing."""
     lines = VERDICT_LINE.findall(text or "")
     return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}
