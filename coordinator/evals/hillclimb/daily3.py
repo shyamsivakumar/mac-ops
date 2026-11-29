@@ -223,8 +223,8 @@ def cmd_post(args):
     else:
         chosen, _ = choose(args.n, today)
     if not chosen:
-        print("daily3: nothing to ask; the inbox and the backlog hold no question with two options", file=sys.stderr)
-        return 1
+        print("daily3: nothing to ask; the inbox and the backlog hold no question with two options")
+        return 0
     failed = 0
     for item in chosen:
         card = {
