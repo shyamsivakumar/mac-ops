@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-import argparse, collections, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -32,6 +33,7 @@ gh_gateway.set_runner(lambda: subprocess.run)
 gh_gateway.set_etag_dir(lambda: DIR)
 
 DIR = os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue"))
+GATE_ACT = os.environ.get("COORDQ_GATE_ACT", "")
 DECISIONS_PATH = os.environ.get(
     "COORDINATOR_DECISIONS", "/Users/shyamsivakumar/Code/coordinator/decisions.json")
 T3MCP = os.environ.get("COORDQ_T3MCP", "t3mcp")
@@ -169,6 +171,26 @@ def note_slots(queue, live_count):
                  over_cap=triple[0] + triple[1] > triple[2])
 
 
+GATE_PHASES = {}
+LIST_WORKERS = 6
+
+
+@contextlib.contextmanager
+def timed(phase):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        GATE_PHASES[phase] = GATE_PHASES.get(phase, 0) + time.monotonic() - start
+
+
+def timing_line(total):
+    phases = ["pr_list", "pr_reads", "scope", "proof", "queue"]
+    spent = {name: GATE_PHASES.get(name, 0) for name in phases}
+    spent["other"] = max(total - sum(spent.values()), 0)
+    return "gatekeep timing: " + " ".join(f"{name}={seconds:.1f}s" for name, seconds in [("total", total), *spent.items()])
+
+
 def stamped(text):
     return f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}"
 
@@ -185,11 +207,12 @@ def cap():
 
 def review_max():
     with open(path("config.json")) as f:
-        return json.load(f).get("reviewMax", 3)
+        value = json.load(f).get("reviewMax", 3)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 3
 
 
 def slot_limit(kind):
-    return cap() - REVIEW_RESERVE if kind == "build" else min(review_max(), cap())
+    return max(0, cap() - REVIEW_RESERVE) if kind == "build" else min(review_max(), cap())
 
 
 def launch_class(args):
@@ -214,7 +237,13 @@ def review_threads(active):
             receipts = json.load(f)
     except FileNotFoundError:
         return set()
-    return {thread for key, thread in receipts.items() if key.startswith(REVIEW_PREFIXES) and thread in active}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipts, dict):
+        return None
+    return {thread for key, thread in receipts.items()
+            if isinstance(key, str) and isinstance(thread, str)
+            and key.startswith(REVIEW_PREFIXES) and thread in active}
 
 
 def proofs_per_run():
@@ -411,6 +440,24 @@ def queued_launch_args(tool, args):
 DEFAULT_BASE_REF = "origin/main"
 
 
+def coerce_launch_args(tool, args):
+    """A launch queued by hand can carry the right values in the wrong shape.
+
+    T3 takes the first prompt as `message` and a workspace strategy as an
+    object, and refuses `prompt` and a bare string such as "root". Seven launches
+    died at dispatch on these two shapes (2026-11-25). Each rewrite is logged."""
+    if tool != "t3_thread_launch":
+        return args
+    fixed = dict(args)
+    if isinstance(fixed.get("workspaceStrategy"), str):
+        fixed["workspaceStrategy"] = {"type": fixed["workspaceStrategy"]}
+        log("t3_thread_launch workspaceStrategy string coerced to an object")
+    if "prompt" in fixed and "message" not in fixed:
+        fixed["message"] = fixed.pop("prompt")
+        log("t3_thread_launch prompt renamed to message")
+    return fixed
+
+
 def worktree_base(tool, args):
     """A worktree launch always names the ref it branches from.
 
@@ -573,6 +620,7 @@ def unsettle_before_send(thread_id):
 
 
 def call(tool, args, rules=None):
+    args = coerce_launch_args(tool, args)
     if tool == "t3_thread_launch":
         task_type = args.get("taskType")
         args, refusal = with_model(args)
@@ -973,7 +1021,11 @@ def drain():
         if not ready:
             return
         n = max(n, len(active))
-        reviews = len(review_threads(active))
+        rev = review_threads(active)
+        if rev is None:
+            log("cannot read dispatch receipts, nothing started")
+            return
+        reviews = len(rev)
         used = collections.Counter({"review": reviews, "build": max(n - reviews, 0)}) + reserved_costs(queue)
         fits = lambda i: not item_costs(i) or (sum(used.values()) + sum(item_costs(i).values()) <= cap()
                                                and all(used[kind] + count <= slot_limit(kind) for kind, count in item_costs(i).items()))
@@ -1013,6 +1065,7 @@ def drain():
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
                     queue["reservedThreads"].pop(unused, None)
+                    queue.get("reservedClass", {}).pop(unused, None)
                 item["pre"] = item.get("pre", [])[index:]
                 if item.get("actionKey"):
                     set_action_key_state(queue, item["actionKey"], "queued")
@@ -1025,6 +1078,7 @@ def drain():
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
                     queue["reservedThreads"].pop(unused, None)
+                    queue.get("reservedClass", {}).pop(unused, None)
                 item["pre"] = item.get("pre", [])[index:]
                 save(queue)
                 break
@@ -1071,12 +1125,15 @@ def drain():
                     receipts["brief:" + thread_id] = brief_merger(item["args"].get("message", ""))
                     if item.get("voters"):
                         receipts["voters:" + thread_id] = item["voters"]
+                    record_gate_builder_models(receipts, thread_id, item)
                 elif request_id.startswith("vote:"):
                     from gate_policy import brief_base
                     receipts["base:" + thread_id] = brief_base(item["args"].get("message", ""), request_id.split(":")[2])
                 with open(receipts_path + ".tmp", "w") as f:
                     json.dump(receipts, f)
                 os.replace(receipts_path + ".tmp", receipts_path)
+                if GATE_ACT and receipts.get("brief:" + thread_id) == "lane-merges":
+                    watch_gate(request_id.split(":")[1], thread_id)
             queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
             record_started(queue, item, started_thread(queue, item, reservation))
             if item.get("actionKey"):
@@ -1089,6 +1146,7 @@ def drain():
         else:
             queue["reserved"].pop(reservation, None)
             queue["reservedThreads"].pop(reservation, None)
+            queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
                 set_action_key_state(queue, item["actionKey"], "queued")
             item["attempts"] = item.get("attempts", 0) + 1
@@ -1807,6 +1865,17 @@ def is_refusal(code, out):
     return any(line.startswith(REFUSE_PREFIX) for line in out.splitlines())
 
 
+def is_blocker_refusal(out):
+    """True when the refusal is for an open or text blocker, so it does not
+    spend the repository's per-pass retry budget."""
+    for line in out.splitlines():
+        if line.startswith(REFUSE_PREFIX):
+            reason = line[len(REFUSE_PREFIX):].strip()
+            if reason.startswith(("blocked by", "text blockers")):
+                return True
+    return False
+
+
 def load_refill_state():
     """The refusals of the earlier passes and the count of the passes."""
     try:
@@ -1867,16 +1936,25 @@ def used_slots(kind=None):
     n = live()
     if n is None:
         return None
-    queued = collections.Counter()
-    for item in load()["items"]:
-        queued += item_costs(item)
-    if kind is None:
-        return n + sum(queued.values())
     active = live_thread_ids()
     if active is None:
         return None
-    reviews = len(review_threads(active))
-    return (reviews if kind == "review" else max(n - reviews, 0)) + queued[kind]
+    rev = review_threads(active)
+    if rev is None:
+        return None
+    n = max(n, len(active))
+    reviews = len(rev)
+    builds = max(n - reviews, 0)
+    queued = collections.Counter()
+    for item in load()["items"]:
+        queued += item_costs(item)
+    if kind == "review":
+        return reviews + queued["review"]
+    if kind == "build":
+        return builds + queued["build"]
+    if kind is None:
+        return builds + queued["build"] + max(reviews, min(reviews + queued["review"], slot_limit("review")))
+    raise ValueError(f"unknown slot kind: {kind!r}")
 
 
 def refill(a):
@@ -1909,7 +1987,10 @@ def refill(a):
             return
         build_limit = slot_limit("build")
         builds = used_slots("build")
-        if builds is None or builds >= build_limit:
+        if builds is None:
+            log("refill skipped: cannot read the live thread count")
+            return
+        if builds >= build_limit:
             log(f"refill skipped: builds at {builds}/{build_limit}")
             return
         last = last_refill()
@@ -1967,15 +2048,16 @@ def refill(a):
                 log("refill stopped: cannot read the live thread count")
                 break
             if used >= limit or max(built, builds + filled) >= build_limit:
-                log(f"refill stopped: the slots are full ({used}/{limit}, builds {built}/{build_limit})")
+                log(f"refill stopped: the slots are full ({used}/{limit}, builds {max(built, builds + filled)}/{build_limit})")
                 break
             number = candidate["number"]
             code, out = ticket_start(repo, number, a.dry_run, bool(active) or started.get(repo, 0) > 0)
             attempted += 1
-            tries[repo] = tries.get(repo, 0) + 1
             examined += 1
             if code != 0:
                 if is_refusal(code, out):
+                    if not is_blocker_refusal(out):
+                        tries[repo] = tries.get(repo, 0) + 1
                     refusals[key] = {"state": board_state, "reason": one_line(out)[:200],
                                      "at": time.time(), "pass": pass_no}
                     pass_refusals.append({"key": key, "reason": one_line(out)[:200]})
@@ -1987,6 +2069,7 @@ def refill(a):
                     tries[repo] = 5
                     log(f"refill could not check {key}: {one_line(out)[:200]}")
                 continue
+            tries[repo] = tries.get(repo, 0) + 1
             filled += 1
             started[repo] = started.get(repo, 0) + 1
             refusals.pop(key, None)
@@ -2648,7 +2731,7 @@ def with_json_ask(args, arm):
     return {**args, "message": args["message"] + "\n" + JSON_VERDICT_ASK}
 
 
-def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None):
+def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None):
     """The launch arguments of the gate for one pull request.
 
     One brief for every gate: the queue's own gatekeeper and the tick's
@@ -2658,7 +2741,7 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
     from gate_policy import build_gate_brief
     message = build_gate_brief(settings, repo, issue, number, head, publisher, base=base,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
-                               prompt=prompt, partial=partial)
+                               prompt=prompt, partial=partial, sizes=sizes)
     return {"projectId": settings["projectId"], "title": f"{settings['key']}-{issue if issue is not None else 'PR'} review #{number} {head[:8]}",
             "taskType": "review", "modelSelection": model, "runtimeMode": "full-access", "workspaceStrategy": {"type": "worktree"},
             "clientRequestId": key, "message": message}
@@ -2773,6 +2856,11 @@ def size_class(files, whole=False):
     if lines > OVER_CAP_LINES or count > OVER_CAP_FILES:
         return "over_cap"
     return "ok"
+
+
+def gate_sizes(repo, number):
+    from gate_policy import size_text
+    return size_text(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"), OVER_CAP_LINES, OVER_CAP_FILES)
 
 
 def pr_size(repo, number, pr):
@@ -3203,6 +3291,42 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
     return False
 
 
+def _capture(fn):
+    try:
+        return True, fn()
+    except Exception as exc:
+        return False, exc
+
+
+def _take(prefetched, key, fallback):
+    if prefetched is not None and key in prefetched:
+        ok, value = prefetched[key]
+        if ok:
+            return value
+        raise value
+    return fallback()
+
+
+def prefetch_gate_reads(targets):
+    """Run independent per-PR reads in parallel, storing each result or error."""
+    jobs = {}
+    for repo, pr in targets:
+        head, number, body = pr["head"]["sha"], pr["number"], pr.get("body") or ""
+        jobs.setdefault(("checks", repo, head), lambda r=repo, h=head: publisher_checks(r, h))
+        for issue in dict.fromkeys(pr_ticket_refs(pr.get("title") or "", body, repo)):
+            jobs.setdefault(("comments", repo, issue),
+                            lambda r=repo, i=issue: gh_json(f"repos/{r}/issues/{i}/comments?per_page=100"))
+        base = (pr.get("base") or {}).get("ref")
+        jobs.setdefault(("prompt", repo, number, head),
+                        lambda r=repo, n=number, c=pr.get("changed_files"), b=base, h=head:
+                        gate_prompt_state(r, n, c, b, h))
+    if not jobs:
+        return {}
+    with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        futures = {key: pool.submit(_capture, fn) for key, fn in jobs.items()}
+        return {key: fut.result() for key, fut in futures.items()}
+
+
 def gate_candidates(config, rounds=None):
     """The gate candidates and the skips of one gatekeep run.
 
@@ -3230,11 +3354,45 @@ def gate_candidates(config, rounds=None):
     rounds = rounds or {}
     skipped = set()
     noted = set()
+    def read_pulls(repo):
+        try:
+            if only:
+                return gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True), None
+            return gh_json(f"repos/{repo}/pulls?state=open&per_page=100"), None
+        except Exception as e:
+            return None, e
+
+    scanned = [only[0]] if only else list(config["repos"])
+    def active_pr(repo, pr):
+        if pr["draft"] or pr.get("state", "open") != "open":
+            return False
+        head, number = pr["head"]["sha"], pr["number"]
+        if gate_rounds_used(repo, number, rounds):
+            return False
+        key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
+        if queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
+            return False
+        return not ((key in queue.get("gatedHeads", {}) or lane_gated(receipts, key))
+                    and gate_thread_to_judge(queue, key, receipts) is None)
+
+    with timed("pr_list"), ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    targets = []
+    for repo in config["repos"]:
+        if repo in pulls:
+            prs, error = pulls[repo]
+            if error:
+                break
+            targets.extend((repo, pr) for pr in prs if active_pr(repo, pr))
+    with timed("pr_reads"):
+        prefetched = prefetch_gate_reads(targets)
     for repo, settings in config["repos"].items():
-        if only and repo != only[0]:
+        if repo not in pulls:
             continue
-        for pr in (gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True) if only
-                   else gh_json(f"repos/{repo}/pulls?state=open&per_page=100")):
+        prs, error = pulls[repo]
+        if error:
+            raise error
+        for pr in prs:
             if pr["draft"] or pr.get("state", "open") != "open":
                 continue
             head, number = pr["head"]["sha"], pr["number"]
@@ -3255,7 +3413,8 @@ def gate_candidates(config, rounds=None):
                 if gate_thread_to_judge(queue, gated_key, receipts) is None:
                     continue
             if settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench"):
-                state = publisher_state(publisher_checks(repo, head))
+                with timed("pr_reads"):
+                    state = publisher_state(_take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head)))
                 if state != "success":
                     print(stamped(f"skip {repo}#{number}: srw/agent-check is {state}, no gate queued"),
                           file=sys.stderr)
@@ -3267,7 +3426,8 @@ def gate_candidates(config, rounds=None):
             for issue in dict.fromkeys(refs):
                 ledger = []
                 try:
-                    comments = gh_json(f"repos/{repo}/issues/{issue}/comments?per_page=100")
+                    with timed("pr_reads"):
+                        comments = _take(prefetched, ("comments", repo, issue), lambda: gh_json(f"repos/{repo}/issues/{issue}/comments?per_page=100"))
                 except GhReadError as e:
                     reason = unreadable_ticket_reason(e, issue, body, pr.get("title") or "")
                     print(stamped(f"skip {repo}#{number}: Refs #{issue} cannot be read ({reason})"),
@@ -3324,7 +3484,8 @@ def gate_candidates(config, rounds=None):
                                       f"{model['instanceId']} {model['model']}"), file=sys.stderr)
                         noted.add((repo, number))
                 # The gatekeep scan is optional polling: the floor applies.
-                checks = publisher_checks(repo, head)
+                with timed("pr_reads"):
+                    checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head))
                 publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
                 if publisher:
                     passed = publisher_state(checks) == "success"
@@ -3333,9 +3494,10 @@ def gate_candidates(config, rounds=None):
                 if not passed:
                     continue
                 key = gated_key
-                proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
-                prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                                           (pr.get("base") or {}).get("ref"), head)
+                with timed("proof"):
+                    proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
+                with timed("pr_reads"):
+                    prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
                 if prompt == prompt_paths.UNKNOWN:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3350,11 +3512,12 @@ def gate_candidates(config, rounds=None):
                                          proof=proof, proof_path=proof_path, proof_state=proof_state,
                                          prompt=prompt == prompt_paths.HOLD,
                                          base=(pr.get("base") or {}).get("ref") or "main",
-                                         partial=partial_head(repo, number, pr))
+                                         partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number))
                                          | {"clientRequestId": key}}
                 break
             else:
-                found = gate_request(repo, pr, settings, config, receipts, login)
+                with timed("pr_reads"):
+                    found = gate_request(repo, pr, settings, config, receipts, login, prefetched=prefetched)
                 if found is DEFER:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3390,6 +3553,7 @@ def cmd_gatekeep(a):
     if remaining and min(remaining.values()) < FLOOR:
         print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
         return
+    started = time.monotonic()
     try:
         only = parse_ref(a.pr) if getattr(a, "pr", None) else None
         if only and only[0] not in config["repos"]:
@@ -3452,10 +3616,13 @@ def cmd_gatekeep(a):
                 continue
             repo_name, pr_number = event["pr"].rsplit("#", 1)
             settings = config.get("repos", {}).get(repo_name, {})
-            if event.get("scopeIssue") and not scope_gate(settings, repo_name, pr_number, event, key, a.dry_run):
+            with timed("scope"):
+                scoped = not event.get("scopeIssue") or scope_gate(settings, repo_name, pr_number, event, key, a.dry_run)
+            if not scoped:
                 continue
             if settings.get("proofOnOpen") and event.get("scopeIssue"):
-                proof = proof_gate(settings, repo_name, pr_number, event, key, a.dry_run, ran)
+                with timed("proof"):
+                    proof = proof_gate(settings, repo_name, pr_number, event, key, a.dry_run, ran)
                 if proof is None:
                     continue
                 args["message"] += proof
@@ -3466,7 +3633,7 @@ def cmd_gatekeep(a):
             dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
             if dead is not None and not a.dry_run:
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
-            with model_list.blocked_lock(), Lock(True):
+            with timed("queue"), model_list.blocked_lock(), Lock(True):
                 queue = load()
                 heads = queue.setdefault("gatedHeads", {})
                 if key in attempted:
@@ -3552,6 +3719,28 @@ def cmd_gatekeep(a):
         print(stamped(f"gatekeep skipped: {e}"), flush=True)
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as e:
         die(stamped(f"gatekeep stopped: {e}"))
+    finally:
+        print(stamped(timing_line(time.monotonic() - started)), flush=True)
+
+
+def record_gate_builder_models(receipts, thread_id, item):
+    models = [m.strip() for m in (item.get("builderModels") or []) if isinstance(m, str) and m.strip()]
+    if models:
+        receipts["builder_model:" + thread_id] = models[0]
+        receipts["builder_models:" + thread_id] = models
+
+
+def watch_gate(ref, thread_id):
+    """Start the lane's check for a pull request once its gate thread ends.
+
+    The lane merges on a PASS only in its own pass, so without this the
+    merge waits for that pass's timer after the verdict. A watcher that
+    cannot start leaves the scheduled pass to merge, as before."""
+    try:
+        subprocess.Popen([GATE_ACT, "act", ref, "--after", thread_id], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log(f"no watcher for {ref}: {e}")
 
 
 def load_counts():
@@ -3691,8 +3880,7 @@ def check_names_head(body, head, publisher, checks):
                for line in (body or "").splitlines())
 
 
-def gate_request(repo, pr, settings, config, receipts, login, optional=True,
-                 fresh=False):
+def gate_request(repo, pr, settings, config, receipts, login, optional=True, fresh=False, prefetched=None):
     """Return the gate request of one open pull request, or None.
 
     The backstop gates a head the queue's own gatekeeper left alone. The
@@ -3709,22 +3897,21 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True,
         model = reviewer_model(builder_models(thread, runs))
         if model is None:
             return None
-        checks = publisher_checks(repo, head, optional=optional, fresh=fresh)
+        checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
         publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
         if not check_names_head(body, head, publisher, checks):
             return None
         key = f"gate:{repo}#{number}:{head}"
         proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
-        prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                                   (pr.get("base") or {}).get("ref"), head)
+        prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
         if prompt == prompt_paths.UNKNOWN:
             return DEFER
         return key, gate_args(settings, repo, issue, number, head, publisher, model,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
                                prompt=prompt == prompt_paths.HOLD,
                                base=(pr.get("base") or {}).get("ref") or "main",
-                               partial=partial_head(repo, number, pr)), builder_models(thread, runs)
-    checks = publisher_checks(repo, head, optional=optional, fresh=fresh)
+                               partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number)), builder_models(thread, runs)
+    checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
     publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
     if not check_names_head(body, head, publisher, checks):
         return None
@@ -3733,15 +3920,14 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True,
         return None
     key = f"gate:{repo}#{number}:{head}"
     proof_state, proof, proof_path = gate_proof(settings, repo, None, head)
-    prompt = gate_prompt_state(repo, number, pr.get("changed_files"),
-                               (pr.get("base") or {}).get("ref"), head)
+    prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
     if prompt == prompt_paths.UNKNOWN:
         return DEFER
     return key, gate_args(settings, repo, None, number, head, publisher, model,
                            proof=proof, proof_path=proof_path, proof_state=proof_state,
                            prompt=prompt == prompt_paths.HOLD,
                            base=(pr.get("base") or {}).get("ref") or "main",
-                           partial=partial_head(repo, number, pr)), []
+                           partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number)), []
 
 
 def parse_ref(ref):
@@ -3848,18 +4034,31 @@ def decision_rows():
     return rows
 
 
+def decision_card(it):
+    options = [o["label"] for o in it.get("options") or [] if o.get("label")]
+    rec = [o["label"] for o in it.get("options") or [] if o.get("recommended")]
+    return {"title": (it.get("title") or "")[:300], "options": options, "recommended": rec[0] if rec else None}
+
+
 def cmd_decision(a):
-    states = {r["item"]: (r["event"], r.get("kind")) for r in decision_rows()}
+    rows = {r["item"]: r for r in decision_rows()}
+    states = {i: (r["event"], r.get("kind")) for i, r in rows.items()}
     if a.action == "answered":
-        for item in a.ids:
+        for arg in a.ids:
+            item, _, choice = arg.partition("=")
             if states.get(item, ("",))[0] == "decision_shown":
-                journal.emit("decision_answered", "coordq", item=item, kind=states[item][1])
+                shown = rows[item].get("data") or {}
+                options = shown.get("options") or []
+                mapped = choice in options
+                journal.emit("decision_answered", "coordq", item=item, kind=states[item][1],
+                             title=shown.get("title"), options=options, recommended=shown.get("recommended"),
+                             answer=choice or None, mapped=mapped)
         return
     with open(DECISIONS_PATH) as f:
-        live = {str(i["id"]): i.get("group") for i in json.load(f)["items"]}
-    for item, group in live.items():
+        live = {str(i["id"]): i for i in json.load(f)["items"]}
+    for item, it in live.items():
         if states.get(item, ("",))[0] in ("", "decision_expired", "decision_cleared"):
-            journal.emit("decision_shown", "coordq", item=item, kind=group)
+            journal.emit("decision_shown", "coordq", item=item, kind=it.get("group"), **decision_card(it))
     for item, (event, kind) in states.items():
         if item in live:
             continue
@@ -3921,7 +4120,7 @@ def main():
     sp.set_defaults(fn=cmd_spend)
     de = sub.add_parser("decision", help="record decision inbox rows: sync shown and expired, or mark ids answered")
     de.add_argument("action", choices=("sync", "answered"))
-    de.add_argument("ids", nargs="*")
+    de.add_argument("ids", nargs="*", help="for answered: <id> or <id>=<chosen option label>")
     de.set_defaults(fn=cmd_decision)
     ar = sub.add_parser("actrate", help="print how often decision items are acted on, per kind")
     ar.add_argument("--days", type=int, default=7)

@@ -146,6 +146,27 @@ class CapacityTests(unittest.TestCase):
         started = self.run_drain(live_builds=4, reviews=(1,))
         self.assertEqual(started, ["ticket:o/r#2:a1"])
 
+    def test_refill_starts_builds_when_review_backlog_queued(self):
+        self.queue_burst(lambda n: f"gate:o/r#{n}:{'a' * 40}")
+        data = self.q.load()
+        data["items"] = data["items"][:10]
+        self.q.save(data)
+        self.assertEqual(self.q.used_slots("review"), 10)
+        self.assertEqual(self.q.used_slots("build"), 0)
+        self.assertEqual(self.q.used_slots(), 3)
+        self.assertEqual(self.refill(), 3)
+
+    def test_unreadable_receipts_stop_drain_and_refill(self):
+        Path(self.tmp.name, "dispatch-receipts.json").write_text("{corrupt")
+        self.assertIsNone(self.q.used_slots())
+        self.assertIsNone(self.q.used_slots("build"))
+        self.assertEqual(self.refill(), 0)
+        self.q.live = lambda: 0
+        with patch.object(self.q, "active_thread_ids", return_value=set()), patch.object(
+                self.q, "call", return_value=(0, "{}")) as start:
+            self.q.drain()
+        start.assert_not_called()
+
     def test_failed_start_releases_reservation(self):
         self.queue_sends()
         data = self.q.load()

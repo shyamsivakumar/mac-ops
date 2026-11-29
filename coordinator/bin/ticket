@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 import argparse, fcntl, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import complete_pass, partial_claim, partial_state
+from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, size_numbers, size_text
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, references_issue, same_repo
@@ -24,6 +25,7 @@ CACHE_DIR = os.environ.get("TICKET_CACHE", os.path.expanduser("~/.cache/tickets"
 # reads. A caller that needs the list now asks for it with `--fresh`.
 CACHE_TTL = float(os.environ.get("TICKET_CACHE_TTL", "240"))
 GH_TIMEOUT = 40
+LIST_WORKERS = 6
 CALL_TIMEOUT = 30
 COORDQ_TIMEOUT = 120
 LIVE_STATUSES = ["preparing", "queued", "starting", "running", "waiting"]
@@ -53,7 +55,9 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 DECISIONS_HEADING = "## Coordinator decisions (override the body)"
 SIZE_RULE = ("Size rule: count code lines as the gate does, added plus deleted, leaving out evidence, docs, Markdown, "
-             "fixtures, proof scripts and edits to existing tests. Aim for this ticket's own cap. If the work would pass "
+             "fixtures, proof scripts and edits to existing tests. The cap counts runtime code lines only; proof scripts "
+             "and `evidence/**` have their own budget. Paste both counts in the PR body as `Runtime code lines: <n>` and "
+             "`Proof lines: <n>`. Aim for this ticket's own cap. If the work would pass "
              "300, stop before 300 at a point that works on its own and open the PR with `Refs #n` (never Closes or "
              "Fixes), the line `Partial: yes` outside a code block, and the rest under `## Left for later`. Open no "
              "issue for it; the Coordinator cuts the rest.\n\n"
@@ -372,27 +376,43 @@ def search_owner(owner, stage):
         limit = min(limit * 2, 1000)
 
 
+def read_repo_issues(cfg, repo, fresh, optional):
+    pages = gh_json(["api", "--paginate", "--slurp",
+                     f"repos/{repo}/issues?state=open&per_page=100"],
+                    fresh=fresh, optional=optional)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise GhError("invalid_response", f"invalid open issue pages for {repo}")
+    return [normalize_issue(cfg, repo, {**row, "url": row["html_url"], "updatedAt": row["updated_at"]})
+            for page in pages for row in page if "pull_request" not in row]
+
+
 def fetch_list(cfg, fresh=False, optional=True):
-    """Read every board list.
+    """Read every board list, one repo per worker.
 
     A board refresh is optional work: it takes the shared floor, so below it
     the caller keeps its stale cache instead of spending the last calls. A
-    required read passes `optional=False`."""
-    seen = {}
-    for repo in cfg["repos"]:
-        pages = gh_json(["api", "--paginate", "--slurp",
-                         f"repos/{repo}/issues?state=open&per_page=100"],
-                        fresh=fresh, optional=optional)
-        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
-            raise GhError("invalid_response", f"invalid open issue pages for {repo}")
-        for page in pages:
-            for row in page:
-                if "pull_request" in row:
-                    continue
-                raw = {**row, "url": row["html_url"], "updatedAt": row["updated_at"]}
-                seen[(repo, row["number"])] = normalize_issue(cfg, repo, raw)
+    required read passes `optional=False`. A repo that fails is named on
+    stderr and in the returned `failed` list; the others are kept. Only when
+    every repo failed is the first error raised."""
+    repos = list(cfg["repos"])
+
+    def read(repo):
+        try:
+            return read_repo_issues(cfg, repo, fresh, optional), None
+        except GhError as e:
+            return [], e
+
+    with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        results = list(pool.map(read, repos))
+    failed = [repo for repo, (_, error) in zip(repos, results) if error]
+    if len(failed) == len(repos):
+        raise results[0][1]
+    for repo, (_, error) in zip(repos, results):
+        if error:
+            print(f"list: {repo} failed ({error.kind}): {error}", file=sys.stderr)
+    seen = {(i["repo"], i["number"]): i for issues, _ in results for i in issues}
     issues = sorted(seen.values(), key=lambda i: (i["priority"] is None, i["priority"] or 0, i["updatedAt"]))
-    return issues
+    return issues, failed
 
 
 def read_cache():
@@ -695,7 +715,8 @@ def cmd_list(a):
             out = {**cache, "stale": False, "cached": True}
         else:
             try:
-                data = {"fetchedAt": now(), "issues": fetch_list(cfg, fresh=a.fresh)}
+                issues, failed = fetch_list(cfg, fresh=a.fresh)
+                data = {"fetchedAt": now(), "issues": issues, "failed": failed}
             except GhError as e:
                 if cache is None:
                     die(f"list failed ({e.kind}) and no cache exists: {e}")
@@ -703,6 +724,7 @@ def cmd_list(a):
             else:
                 write_cache(data)
                 out = {**data, "stale": False, "cached": False}
+    out.setdefault("failed", [])
     if a.json:
         print(json.dumps(out, indent=1))
         return
@@ -711,6 +733,8 @@ def cmd_list(a):
     for i in out["issues"]:
         flags = f" !{'; '.join(i['problems'])}" if i["problems"] else ""
         print(f"{i['repo']}#{i['number']} {i['stage']} p{i['priority']} {i['type']} {i['builder'] or '-'}/{i['reviewer'] or '-'} {i['title']}{flags}")
+    if out["failed"]:
+        print(f"failed: {', '.join(out['failed'])}")
     print(f"{len(out['issues'])} issues, fetched {out['fetchedAt']}")
 
 
@@ -1293,20 +1317,46 @@ def ledger_of(issue, login):
     return entries
 
 
-def scope_overlap(repo, issue, alongside=False):
+def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):
         return name == other or alongside and (name.endswith("/") and other.startswith(name)
                                                or other.endswith("/") and name.startswith(other))
+
+    def hot_match(path, token):
+        return path == token or (token.endswith("/") and path.startswith(token))
 
     own = scope_files(issue["body"], alongside)
     if not own:
         if alongside:
             raise Refuse("--alongside needs a Scope In that names a readable file")
         return []
+    hot = {p.removeprefix("./") for p in (hot_files or ())}
+    own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
+    try:
+        prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
+                       "--limit", "100"], fresh=alongside)
+    except GhError as exc:
+        if own_hot:
+            raise Refuse(f"open PR list was unreadable: {exc}") from exc
+        raise
+    if own_hot:
+        if not isinstance(prs, list) or len(prs) >= 100:
+            raise Refuse("open PR list was unreadable or truncated at 100 PRs")
+        for pull in sorted(prs, key=lambda p: p.get("number", 0) if isinstance(p, dict) and type(p.get("number")) is int else 0):
+            if not isinstance(pull, dict) or type(pull.get("number")) is not int or not isinstance(pull.get("files"), list):
+                raise Refuse("open PR list was unreadable (malformed PR entry)")
+            if references_issue(pull.get("body"), issue["number"], repo):
+                continue
+            paths = []
+            for entry in pull["files"]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    raise Refuse("open PR list was unreadable (malformed file entry)")
+                paths.append(entry["path"].removeprefix("./"))
+            for path in sorted(paths):
+                if path in own_hot:
+                    raise Refuse(f"hot file {path} is changed by open PR #{pull['number']}")
     started = gh_json(["issue", "list", "-R", repo, "--label", STARTED_LABEL, "--state", "open",
                        "--json", "number,body", "--limit", "100"], fresh=alongside)
-    prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
-                   "--limit", "100"], fresh=alongside)
     if max(len(started), len(prs)) >= 100:
         raise Refuse(f"{repo} has 100 or more open started tickets or pull requests")
     hits = set()
@@ -1380,7 +1430,7 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False):
         raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
     if reasons:
         raise Refuse("text blockers: " + "; ".join(reasons))
-    overlaps = scope_overlap(repo, issue, alongside)
+    overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
         raise Overlap(overlaps)
     builder, reviewer = resolve_models(cfg, t)
@@ -1510,8 +1560,16 @@ def bar_visible(t):
     return journal.treatment_names(arm(t), "builder", "severity_bar")
 
 
+PREGATE_RULE = ("Before you open the PR, run `ticket size --issue <n>`. It prints runtime lines, proof lines, code files and "
+                "whether the proof file exists, and exits non-zero over the caps or on an edit to an existing proof or test.")
+RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/research/SKILL.md"
+RESEARCH_SKILL_LINE = (
+    f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
+)
+
+
 def brief_prefix():
-    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE])
+    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE])
 
 
 def brief_prefix_sha():
@@ -1527,6 +1585,8 @@ def assemble_brief(cfg, t, request_id, issue):
     head = [f"Ticket: {t['url']}", f"Reviewer for the gate: {brief_reviewer(cfg, t)}"]
     if not filled:
         head.append(f"Run id: `{request_id}`")
+    if t.get("type") == "research":
+        head.append(RESEARCH_SKILL_LINE)
     parts = [brief_prefix()]
     if bar_visible(t):
         parts.append(builder_bar_section())
@@ -1895,13 +1955,13 @@ def ascend_repo(repo, rcfg):
             or any(marker in repo for marker in ASCEND_MARKERS))
 
 
-def gate_brief(repo, rcfg, issue_number, pr, head, base, publisher, ascend, proof=None, proof_path=None, proof_state=None, prompt=False, partial=None):
+def gate_brief(repo, rcfg, issue_number, pr, head, base, publisher, ascend, proof=None, proof_path=None, proof_state=None, prompt=False, partial=None, sizes=None):
     """The brief the gate thread receives, with every value filled in."""
     from gate_policy import build_gate_brief
     return build_gate_brief(rcfg, repo, issue_number, pr, head, publisher, base,
                             fast_forward_main=False, ascend_override=ascend,
                             proof=proof, proof_path=proof_path, proof_state=proof_state,
-                            prompt=prompt, partial=partial)
+                            prompt=prompt, partial=partial, sizes=sizes)
 
 
 def pull_changed_count(repo, number):
@@ -1995,12 +2055,13 @@ def cmd_gate(a):
         title = f"{rcfg['key']}-{issue_number} review #{number} {head[:8]}"
         proof_path = proof_file.path_for(rcfg.get("key"), issue_number)
         proof_state, proof = proof_file.fetch(repo, proof_path, head)
+        files = gh_json(["api", f"repos/{repo}/pulls/{number}/files?per_page=100"])
         brief = gate_brief(repo, rcfg, issue_number, number, head, base, publisher, ascend,
                            proof=proof, proof_path=proof_path, proof_state=proof_state,
                            prompt=prompt_hold(repo, number, pull.get("changedFiles"),
                                               base, head),
-                           partial=partial_state(pull.get("body"), lambda: gh_json(
-                               ["api", f"repos/{repo}/pulls/{number}/files?per_page=100"])))
+                           partial=partial_state(pull.get("body"), lambda: files),
+                           sizes=size_text(files, *size_caps(cfg)))
         gate_id = f"gate:{repo}#{number}:{head}"
         payload = {"projectId": rcfg["projectId"], "title": title, "taskType": "review", "modelSelection": model,
                    "runtimeMode": "full-access", "workspaceStrategy": {"type": "root"},
@@ -2083,6 +2144,21 @@ def builder_thread(repo, number):
     return None
 
 
+DEFAULT_DECISIONS = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
+
+
+def decisions_path():
+    if os.environ.get("COORDINATOR_DECISIONS"):
+        return os.environ["COORDINATOR_DECISIONS"]
+    if alarms.DECISIONS_PATH == DEFAULT_DECISIONS and os.environ.get("COORDINATOR_TEST_ISOLATION_DIR"):
+        path = os.path.join(os.environ["COORDINATOR_TEST_ISOLATION_DIR"], "decisions.json")
+        if not os.path.exists(path):
+            with open(path, "w") as handle:
+                handle.write('{"items": []}\n')
+        return path
+    return alarms.DECISIONS_PATH
+
+
 def keep_open_partial(repo, number, pr, head, merge, left):
     issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
     marker = f"<!-- partial-merged #{pr} -->"
@@ -2136,23 +2212,21 @@ def cmd_close(a):
     items = close_check.run_check(repo, a.pr, number)["items"]
     failed = close_check.blocking(items)
     if failed:
-        builder = builder_thread(repo, number)
+        if getattr(a, "dry_run", False):
+            raise Refuse("the close checklist failed; the ticket stays open")
         body = close_check.report(items, f"{repo}#{number}")
-        comment = (f"The close checklist did not pass, so the ticket stays open and the work goes "
-                   f"back to its builder.\n\n```\n{body}\n```\n")
-        if builder:
-            comment += f"Builder thread: {builder}.\n"
-            message = (f"The close checklist failed on {repo}#{number} (merged via #{a.pr} at "
-                       f"{merge}). Fix the failing item and open a new pull request.\n\n{body}")
-            payload = {"threadId": builder, "message": message}
-            try:
-                run([COORDQ, "start", json.dumps(payload), "--tool", "t3_thread_send",
-                     "--priority", "800", "--title", f"close-check {repo}#{number}"], CALL_TIMEOUT)
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                comment += f"The send to the builder thread did not go through: {exc}\n"
+        item = {"id": f"close-check-{repo.split('/')[1]}-{number}-{a.pr}", "group": "Coordinator", "kind": "action",
+                "title": f"{repo}#{number} close checklist failed after #{a.pr} merged: review and follow up",
+                "why": f"Merged via #{a.pr} ({merge}), but close check failed:\n{body[:1500]}"}
+        raised = alarms.route_update(decisions_path(), item["id"], "raise", item) == "wrote"
+        status_note = ("an owner card was raised." if raised
+                       else "the owner card could not be raised; rerun ticket close.")
+        comment = f"The close checklist did not pass, so the ticket stays open and {status_note}\n\n```\n{body}\n```\n"
         gh(["issue", "comment", str(number), "-R", repo, "--body", comment])
         journal.emit("close_failed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
                      check=failed[0]["item"])
+        if not raised:
+            die(f"{repo}#{number} close checklist failed and the owner card could not be raised; rerun ticket close")
         raise Refuse("the close checklist failed; the ticket stays open")
     gh(["issue", "close", str(number), "-R", repo, "--comment",
         f"Provides verified by gate {a.gate_thread} on {a.head}; merged via #{a.pr} ({merge})."])
@@ -2291,6 +2365,173 @@ def cmd_set(a):
     print(json.dumps(sorted((set(names) | set(add)) - set(remove))))
 
 
+def size_caps(cfg):
+    limits = cfg.get("limits", {})
+    return limits.get("maxCodeLines", MAX_CODE_LINES), limits.get("maxCodeFiles", MAX_CODE_FILES)
+
+
+def cmd_size(a):
+    import proof_file
+    cfg = load_config()
+    cap_lines, cap_files = size_caps(cfg)
+    try:
+        files = diff_files(a.base)
+    except subprocess.CalledProcessError as e:
+        die(e.stderr.strip() or "git diff failed", 2)
+    except ValueError as e:
+        die(f"unreadable diff line: {e}", 2)
+    numbers = size_numbers(files)
+    proof_path = proof_file.path_for(cfg["repos"][a.repo]["key"], a.issue)
+    print(f"runtime lines: {numbers['runtime']} (cap {cap_lines})")
+    print(f"proof lines: {numbers['proof']}")
+    print(f"code files: {numbers['files']} (cap {cap_files})")
+    print(f"proof file: {proof_path} {'present' if os.path.exists(proof_path) else 'missing'}")
+    problems = []
+    if numbers["runtime"] > cap_lines:
+        problems.append(f"over the cap: {numbers['runtime']} runtime lines, cap {cap_lines}")
+    if numbers["files"] > cap_files:
+        problems.append(f"over the cap: {numbers['files']} code files, cap {cap_files}")
+    problems += [f"edited an existing proof or test: {name}" for name in edited_proof_or_test(files)]
+    if problems:
+        die("\n".join(problems), 1)
+
+
+def git_local_reader(repo_dir):
+    pf = close_check_module().proof_file
+
+    def read(path, ref):
+        try:
+            chk = subprocess.run(["git", "-C", repo_dir, "cat-file", "-e", f"{ref}:{path}"], capture_output=True, text=True, timeout=30)
+            if chk.returncode != 0:
+                ref_ok = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True, timeout=30)
+                return (pf.MISSING, None) if ref_ok.returncode == 0 else (pf.ERROR, (chk.stderr or ref_ok.stderr).strip())
+            p = subprocess.run(["git", "-C", repo_dir, "show", f"{ref}:{path}"], capture_output=True, text=True, timeout=30)
+            return (pf.FOUND, p.stdout) if p.returncode == 0 else (pf.ERROR, p.stderr.strip())
+        except (OSError, subprocess.SubprocessError) as exc:
+            return pf.ERROR, str(exc)
+
+    return read
+
+
+def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
+    import shutil, signal, tempfile
+    repo_dir = os.path.abspath(repo_dir or os.getcwd())
+    grun = lambda args, cwd=repo_dir: subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=60)
+    cc = close_check_module()
+    pr_body, pr_err, base_ref = "", "", base
+    if pr is not None:
+        try:
+            pull = cc.gh_json(["pr", "view", str(pr), "-R", repo, "--json", "baseRefName,body"])
+            if not isinstance(pull, dict):
+                raise RuntimeError("PR response is not an object")
+            pr_body = pull.get("body") or ""
+            if base_ref is None and pull.get("baseRefName"):
+                base_ref = f"origin/{pull['baseRefName']}"
+        except (RuntimeError, GhError, OSError, ValueError, TypeError) as exc:
+            pr_err = str(exc)
+    base_ref = base_ref or "origin/main"
+    try:
+        hp = grun(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
+        bp = grun(["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        hp = bp = subprocess.CompletedProcess([], 1, "", str(exc))
+    head_sha, base_sha = (hp.stdout.strip() if hp.returncode == 0 else ""), (bp.stdout.strip() if bp.returncode == 0 else "")
+    issue, issue_err = None, ""
+    try:
+        raw = fetch_issue(repo, number)
+        if not isinstance(raw, dict) or not isinstance(raw.get("body"), str):
+            raise RuntimeError("issue response missing string body")
+        issue = raw
+    except (GhError, RuntimeError, OSError, ValueError) as exc:
+        issue_err = str(exc)
+
+    if pr_err:
+        scope_ok, scope_detail = False, f"PR #{pr} unreadable: {pr_err}"
+    elif issue is None or not head_sha or not base_sha:
+        scope_ok, scope_detail = False, (f"ticket unreadable: {issue_err}" if issue is None else f"cannot resolve {base_ref} or HEAD")
+    else:
+        try:
+            diff = grun(["diff", "--name-only", "--no-renames", "-z", f"{base_sha}...{head_sha}"])
+            if diff.returncode != 0:
+                scope_ok, scope_detail = False, f"git diff failed: {diff.stderr.strip()}"
+            else:
+                changed = [p for p in diff.stdout.split("\0") if p]
+                proof_path = cc.proof_file.path_for(cc.ticket_key(issue.get("title") or ""), number)
+                pstate, ptext = git_local_reader(repo_dir)(proof_path, head_sha)
+                items = cc.checklist(issue["body"], pr_body, changed, pstate, ptext, proof_path, "absent")
+                item = next(i for i in items if i["item"] == "scope")
+                scope_ok, scope_detail = item["status"] == cc.PASS, item["detail"]
+        except (OSError, subprocess.SubprocessError) as exc:
+            scope_ok, scope_detail = False, f"git diff failed: {exc}"
+
+    tmp = tempfile.mkdtemp(prefix="ticket-preflight-")
+    chk = os.path.join(tmp, "checkout")
+    chk_ok, chk_err = False, (hp.stderr or "HEAD could not be resolved").strip()
+    try:
+        if head_sha:
+            try:
+                c = subprocess.run(["git", "clone", "--shared", "--no-checkout", repo_dir, chk], capture_output=True, text=True, timeout=60)
+                if c.returncode == 0:
+                    c = grun(["checkout", "--detach", head_sha], cwd=chk)
+                chk_ok, chk_err = c.returncode == 0, (c.stderr or c.stdout or "").strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                chk_ok, chk_err = False, str(exc)
+
+        if issue is None:
+            proof_ok, proof_detail = False, f"ticket unreadable: {issue_err}"
+        else:
+            try:
+                cmd = proof_run.parse_body(issue["body"])["cmd"]
+            except ValueError as exc:
+                proof_ok, proof_detail = False, str(exc)
+            else:
+                if cmd.strip().lower() == "none (prose)":
+                    proof_ok, proof_detail = True, "prose ticket (no proof command)"
+                elif not chk_ok or not os.path.exists("/usr/bin/sandbox-exec"):
+                    proof_ok, proof_detail = False, (f"clean checkout failed: {chk_err}" if not chk_ok else "no-network sandbox (/usr/bin/sandbox-exec) unavailable")
+                else:
+                    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+                    for d, k in (("home", "HOME"), ("coordq", "COORDQ_DIR"), ("journal", "COORD_JOURNAL_DIR"), ("tmp", "TMPDIR")):
+                        env[k] = os.path.join(tmp, d); os.makedirs(env[k], exist_ok=True)
+                    argv = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", "/bin/sh", "-c", cmd]
+                    proc = subprocess.Popen(argv, cwd=chk, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+                    try:
+                        out, _ = proc.communicate(timeout=proof_run.TIMEOUT); rc, timed_out = proc.returncode, False
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        out, _ = proc.communicate(timeout=5); rc, timed_out = 124, True
+                    proof_ok = rc == 0 and not timed_out
+                    tail = next((l.strip() for l in reversed((out or "").splitlines()) if l.strip()), "")
+                    proof_detail = "exit 0" if proof_ok else (f"timed out after {proof_run.TIMEOUT}s" if timed_out else (f"exit {rc}: {tail[:160]}" if tail else f"exit {rc}"))
+
+        if not base_sha or not chk_ok:
+            merge_ok, merge_detail = False, (f"cannot resolve {base_ref}: {(bp.stderr or '').strip()}" if not base_sha else f"clean checkout failed: {chk_err}")
+        else:
+            try:
+                mt = grun(["merge-tree", "--write-tree", base_sha, head_sha], cwd=chk)
+                lines = [l.strip() for l in (mt.stdout + "\n" + mt.stderr).splitlines() if l.strip()]
+                merge_ok = mt.returncode == 0
+                summary = ("; ".join(l for l in lines if l.startswith("CONFLICT")) or (lines[0] if lines else "git merge-tree failed"))[:160]
+                merge_detail = f"clean merge with {base_ref} ({base_sha[:8]})" if merge_ok else (f"merge conflict with {base_ref}: {summary}" if mt.returncode == 1 else f"merge check error ({mt.returncode}): {summary}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                merge_ok, merge_detail = False, f"merge check error: {exc}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [("scope", scope_ok, scope_detail), ("proof", proof_ok, proof_detail), ("merge", merge_ok, merge_detail)]
+
+
+def cmd_preflight(a):
+    repo, number = parse_ref(a.ref)
+    results = run_preflight(repo, number, pr=a.pr, repo_dir=a.repo_dir, base=a.base)
+    for name, ok, detail in results:
+        print(f"{name}: {'PASS' if ok else 'FAIL'} - {detail}")
+    if not all(ok for _, ok, _ in results):
+        sys.exit(1)
+
+
 def main():
     p = argparse.ArgumentParser(prog="ticket")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2346,6 +2587,17 @@ def main():
     s.add_argument("--reviewer")
     s.add_argument("--stage")
     s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("size", help="print the runtime and proof line counts of this branch against the caps")
+    s.add_argument("--issue", type=int)
+    s.add_argument("--repo", default="shyamsivakumar/mac-ops")
+    s.add_argument("--base", default="origin/main")
+    s.set_defaults(fn=cmd_size)
+    s = sub.add_parser("preflight", help="run scope, proof and merge checks locally")
+    s.add_argument("ref")
+    s.add_argument("--pr", type=int)
+    s.add_argument("--repo-dir")
+    s.add_argument("--base", default=None)
+    s.set_defaults(fn=cmd_preflight)
     s = sub.add_parser("show")
     s.add_argument("ref")
     s.add_argument("--json", action="store_true")
