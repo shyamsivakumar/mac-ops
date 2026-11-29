@@ -229,7 +229,7 @@ def t3(tool, args):
             return routed if isinstance(routed, dict) else {}
     try:
         text = run(["t3mcp", "call", tool, json.dumps(args)]) or "{}"
-        return orb_bridge.with_orbs(text, orb_bridge.receipts(), args) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
+        return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
     except ValueError:
         return {}
 

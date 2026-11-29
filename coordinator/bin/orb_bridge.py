@@ -34,7 +34,7 @@ def eligible(project):
     return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
 
 
-def thread_rows(receipts, project_id=None, all_projects=False):
+def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     """The live subset of receipt-known orb threads; missing/read failures stay live."""
     rows = []
     projects = registry()[1]
@@ -44,7 +44,7 @@ def thread_rows(receipts, project_id=None, all_projects=False):
         result = call("t3_thread_read", {"threadId": thread})
         if isinstance(result, dict) and result["thread"]["status"] == "failed":
             continue
-        if not isinstance(result, dict) or result["thread"]["status"] not in {"running", "starting", "preparing", "queued", "waiting"}:
+        if not isinstance(result, dict) or result["thread"]["status"] not in (statuses or {"running", "starting", "preparing", "queued", "waiting"}):
             continue
         row = {"threadId": thread, "title": title, "clientRequestId": title, "projectId": projects.get(thread)}
         if not project_id and all_projects or project_id and projects.get(thread) == project_id:
@@ -55,7 +55,7 @@ def thread_rows(receipts, project_id=None, all_projects=False):
 def with_orbs(text, receipts, args):
     """Merge real T3 thread pages with the live orb records from this queue."""
     data = json.loads(text)
-    rows = thread_rows(receipts, args.get("projectId"), args.get("allProjects", False))
+    rows = thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
     data["threads"] = rows + data.get("threads", [])
     data["total"] = data.get("total", len(data["threads"])) + len(rows)
     return json.dumps(data)

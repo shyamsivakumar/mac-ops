@@ -62,6 +62,16 @@ class OrbBridgeTests(unittest.TestCase):
             self.assertEqual([x["threadId"] for x in result["threads"]], ["T-live", "local"])
             self.assertEqual(bridge.thread_rows({"gate:o/r#1": "T-other"}, "p2", True)[0]["projectId"], "p2")
 
+    def test_lane_lists_are_dicts_and_respect_completed_only(self):
+        driver = load("orb_list_driver_test", Path(BIN).parent / "overnight" / "lane_driver.py")
+        Path(self.queue.name, "orb-projects.json").write_text(json.dumps({"T-live": "p1"}))
+        Path(self.queue.name, "dispatch-receipts.json").write_text(json.dumps({"ticket:owner/repo#3": "T-live"}))
+        with patch.object(driver, "run", return_value='{"total":0,"threads":[]}'), patch.object(driver, "CFG", {"repo": {"projectId": "p1"}}):
+            status = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
+            with patch.object(driver.orb_bridge, "call", side_effect=status):
+                self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3")
+                self.assertEqual(driver.idle_completed_threads(), [])
+
     def test_both_dispatch_entry_points_route_to_orbs(self):
         coordq = load("orb_coordq_test", Path(BIN, "coordq"))
         driver = load("orb_driver_test", Path(BIN).parent / "overnight" / "lane_driver.py")
