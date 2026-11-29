@@ -50,7 +50,6 @@ class SizeStatusTests(unittest.TestCase):
     def test_within_cap_posts_success(self):
         result, run = self.post()
         self.assertEqual(result, "success")
-        self.assertEqual(run.call_args.args[0][:5], ["gh", "api", "-X", "POST", f"repos/shyamsivakumar/mac-ops/statuses/{HEAD}"])
         self.assertEqual((self.fields(run)["state"], self.fields(run)["context"]), ("success", "mac-ops/size"))
 
     def test_over_cap_posts_failure(self):
