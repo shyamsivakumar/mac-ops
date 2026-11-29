@@ -76,7 +76,7 @@ def call(tool, args, project=None, cwd=None):
                 "items": [{"type": "assistant_message", "text": text}] if text else []}
     if tool != "t3_thread_launch":
         return None
-    name = (project or {}).get("title", "")
+    name = ((project or {}).get("repositoryIdentity", {}).get("displayName") or (project or {}).get("title", "")).split("/")[-1]
     if name in LOCAL - {"mac-ops"}:
         return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
     if not eligible(project or {}):
