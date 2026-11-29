@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Launch and read one Amp orb job per unit of work, behind ORB_DISPATCH.
-
-Nothing here runs unless the flag is truthy. The Amp CLI owns every credential,
-so no key is read, written, passed on a command line, or logged here.
-"""
+The Amp CLI owns every credential: no key is read, written, passed in argv, or logged."""
 
 from __future__ import annotations
 
@@ -55,9 +52,15 @@ def _run(args, cwd=None, timeout=300):
 
 
 def assistant_text(markdown):
-    """The final turn's text if the assistant spoke it; empty while a later speaker waits."""
-    turns = re.split(r"(?m)^##\s+(\w+)[^\n]*$", markdown or "")
-    return turns[-1].strip() if len(turns) > 2 and turns[-2] == "Assistant" else ""
+    """The final turn's text if the assistant spoke it. Headings inside code fences
+    (tool output, quoted examples) are not speaker changes; a later speaker yields ""."""
+    speaker, body, fenced = None, [], False
+    for line in (markdown or "").splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        heading = None if fenced else re.match(r"##\s+(\w+)", line)
+        speaker, body = (heading.group(1), []) if heading else (speaker, body + [line])
+    return "\n".join(body).strip() if speaker == "Assistant" else ""
 
 
 def launch(brief, model=None, cwd=None, timeout=300):
