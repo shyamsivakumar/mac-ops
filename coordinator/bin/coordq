@@ -49,6 +49,8 @@ LIVE_STATUSES = ["running", "starting", "preparing", "queued"]
 LANE_STATUSES = LIVE_STATUSES + ["waiting"]
 MAX_ATTEMPTS = 3
 PROVIDER_BLOCK_SECONDS = 3600
+RATE_LIMIT_COOLDOWN_SECONDS = 120
+RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "rate-limit", "rate limited", "too many requests")
 PROBE_INTERVAL = float(os.environ.get("COORDQ_PROBE_MINUTES", "30")) * 60
 PROBE_WAIT = 90
 PROBE_POLL = 5
@@ -1010,7 +1012,7 @@ pending_blocks = []
 
 def flush_provider_blocks():
     while pending_blocks:
-        block_quota_provider(*pending_blocks.pop(0))
+        block_failed_provider(*pending_blocks.pop(0))
 
 
 def drain():
@@ -2610,7 +2612,7 @@ def diversify_ballots(ballots, builder_models, key):
     ]
 
 
-def quota_failure(value):
+def failure_word(value, words):
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -2634,10 +2636,19 @@ def quota_failure(value):
         text = error
     else:
         return False
-    return next((word for word in (
+    return next((word for word in words if word in text.lower()), False)
+
+
+def quota_failure(value):
+    return failure_word(value, (
         "spend limit", "usage limit", "quota exhausted", "quota exceeded",
         "insufficient_quota", "exceeded your current quota",
-        "no credits remaining", "credit balance") if word in text.lower()), False)
+        "no credits remaining", "credit balance"))
+
+
+def rate_limit_failure(value):
+    """The rate-limit marker in a failed run, or False. A bare 429 status is no marker."""
+    return failure_word(value, RATE_LIMIT_WORDS)
 
 
 def block_quota_provider(selection, failure, key):
@@ -2649,6 +2660,20 @@ def block_quota_provider(selection, failure, key):
     log(f"blocked provider {provider} for 1h: {word}")
     journal.emit("provider_blocked", "coordq", provider=provider, reason=word,
                  seconds=PROVIDER_BLOCK_SECONDS, **journal.parse_request_id(key))
+
+
+def block_failed_provider(selection, failure, key):
+    """Block a spent quota for 1h, and a per-minute rate limit for the short cooldown."""
+    if quota_failure(failure):
+        return block_quota_provider(selection, failure, key)
+    word = rate_limit_failure(failure)
+    if not word:
+        return
+    model_list.block_provider(selection, time.time() + RATE_LIMIT_COOLDOWN_SECONDS, cooldown=True)
+    provider = model_list.identity(selection)
+    log(f"cooled provider {provider} for {RATE_LIMIT_COOLDOWN_SECONDS}s: {word}")
+    journal.emit("provider_rate_limited", "coordq", provider=provider, reason=word,
+                 seconds=RATE_LIMIT_COOLDOWN_SECONDS, **journal.parse_request_id(key))
 
 
 def time_left(deadline):
@@ -3774,7 +3799,7 @@ def cmd_gatekeep(a):
             adopted = lane_gated(load_receipts(), key)
             dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
             if dead is not None and not a.dry_run:
-                block_quota_provider(thread_selection(dead[1]), dead[1], key)
+                block_failed_provider(thread_selection(dead[1]), dead[1], key)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
                 queue = load()
                 heads = queue.setdefault("gatedHeads", {})
