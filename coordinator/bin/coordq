@@ -2589,8 +2589,10 @@ def gate_model(models=None, key=None, exclude_vendors=()):
     from gating."""
     if reviewer_model is not _DEFAULT_REVIEWER_MODEL:  # the seam a test pins decides the whole choice
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
+    blocked = set()
     try:
         blocked = model_list.blocked_identities()
+        blocked.update(model_list.identity(pending[0]) for pending in pending_blocks)
         review = model_list.in_order("review")
     except (OSError, ValueError, model_list.ModelsError):
         review = ()  # an unreadable table never stops the gate; the rotated rule decides
@@ -2673,6 +2675,7 @@ def rate_limit_failure(value):
 
 
 RATE_LIMIT_MARKERS = ("rate limit exceeded", "rate limit reached", "too many requests")
+RATE_LIMIT_STATUS = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|http(?:/\S+)?\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
 RATE_LIMIT_BLOCK_SECONDS = 120
 
 
@@ -2695,6 +2698,8 @@ def rate_limited(failure):
     text = " ".join(str(error.get(f) or "") for f in ("code", "message")) if isinstance(error, dict) else str(error or "")
     if failure.get("status") == "failed" and not text:
         text = json.dumps(failure)
+    if not RATE_LIMIT_STATUS.search(text):
+        return False
     return next((w for w in RATE_LIMIT_MARKERS if w in text.lower()), False)
 
 
@@ -3885,7 +3890,7 @@ def cmd_gatekeep(a):
                     if rate_limited(data):
                         # A per-minute cap is already cooling that provider; the next
                         # gate reviewer is tried, never a park on the rate-limited one.
-                        block_quota_provider(thread_selection(data), data, key)
+                        pending_blocks.append((thread_selection(data), data, key))
                         model = gate_model(event.get("builderModels", []), key=key)
                     else:
                         model = failed_gate_reviewer(queue, key, thread_selection(data), data, event.get("builderModels", []))
@@ -3957,6 +3962,7 @@ def cmd_gatekeep(a):
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as e:
         die(stamped(f"gatekeep stopped: {e}"))
     finally:
+        flush_provider_blocks()
         print(stamped(timing_line(time.monotonic() - started)), flush=True)
 
 
