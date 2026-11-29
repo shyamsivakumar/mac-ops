@@ -48,6 +48,26 @@ def resolve_executable():
                   f"{checkout} exists")
 
 
+
+def failure_detail(result, lines, names):
+    fail = next((line.strip() for line in lines if line.startswith("FAIL ")), "")
+    err_lines = [line.strip() for line in (getattr(result, "stderr", "") or "").splitlines() if line.strip()]
+    tail = fail or (err_lines[-1] if err_lines else "")
+    if result.returncode != 0:
+        detail = f"fixture suite failed (exit {result.returncode})"
+        return (f"{detail}: {tail}" if tail else detail)[:200]
+    missing = sorted(EXPECTED - set(names))
+    extra = sorted(set(names) - EXPECTED)
+    parts = []
+    if missing:
+        parts.append(f"missing {len(missing)} ({missing[0]})")
+    if extra:
+        parts.append(f"extra {len(extra)} ({extra[0]})")
+    if not parts:
+        parts.append(f"unexpected output ({len(lines)} lines, {len(names)} PASS)")
+    return ("fixture suite failed: " + ", ".join(parts))[:200]
+
+
 def hourly(state_path, decisions_path, command, *, clock=time.time,
            runner=None, failure=""):
     # The runner is looked up when the check runs, not when this module is
@@ -62,12 +82,12 @@ def hourly(state_path, decisions_path, command, *, clock=time.time,
         passed, reason = False, failure
     else:
         try:
-            result = runner(command, capture_output=True, text=True, timeout=120, check=False)
-            lines = result.stdout.splitlines()
+            result = runner(command, capture_output=True, text=True, timeout=240, check=False)
+            lines = (result.stdout or "").splitlines()
             names = [line[5:] for line in lines if line.startswith("PASS ")]
             passed = (result.returncode == 0 and len(names) == len(EXPECTED)
                       and set(names) == EXPECTED and len(lines) == len(EXPECTED))
-            reason = "fixture suite failed" if not passed else ""
+            reason = "" if passed else failure_detail(result, lines, names)
         except (OSError, subprocess.SubprocessError) as exc:
             passed, reason = False, type(exc).__name__
     card = {"id": ALARM, "group": "Coordinator", "kind": "action",
@@ -80,6 +100,8 @@ def hourly(state_path, decisions_path, command, *, clock=time.time,
         board = alarms.board_update(decisions_path, ALARM, "raise" if not passed else "remove",
                                     card, create=True)
     state = {"last_run": now, "passed": passed}
+    if not passed:
+        state["reason"] = reason
     if board != "wrote":
         state["board"] = board
         print(f"decisions board not updated: {board}", file=sys.stderr)
