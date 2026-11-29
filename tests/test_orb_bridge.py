@@ -22,7 +22,9 @@ def load(name, path):
 
 class OrbBridgeTests(unittest.TestCase):
     def setUp(self):
-        self.env = patch.dict(os.environ, {"ORB_DISPATCH": "1"}, clear=False)
+        self.queue = tempfile.TemporaryDirectory()
+        self.addCleanup(self.queue.cleanup)
+        self.env = patch.dict(os.environ, {"ORB_DISPATCH": "1", "COORDQ_DIR": self.queue.name}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop)
         self.project = {"id": "p1", "title": "repo", "workspaceRoot": str(Path.home())}
