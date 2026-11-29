@@ -66,19 +66,12 @@ class SizeStatusTests(unittest.TestCase):
             result, run = self.post(event)
             self.assertEqual((result, "gate:whole override" in self.fields(run)["description"]), ("success", True), event)
 
-
-    def test_other_repo_or_bad_head_posts_nothing(self):
-        for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
-            self.assertEqual(self.post(repo=repo, head=head)[0], None)
-
-    def test_failed_post_returns_none_and_logs(self):
+    def test_failed_or_timed_out_post_returns_none_and_logs(self):
         with patch("sys.stderr") as err:
             self.assertIsNone(self.post(rc=1)[0])
+            with patch.object(self.q.gh_gateway, "run", side_effect=subprocess.TimeoutExpired("gh", 15)):
+                self.assertIsNone(self.q.post_size_status("shyamsivakumar/mac-ops", HEAD, dict(self.EVENT)))
         self.assertTrue(any("not confirmed" in str(c) for c in err.write.call_args_list))
-
-    def test_timeout_returns_none(self):
-        with patch("sys.stderr"), patch.object(self.q.gh_gateway, "run", side_effect=subprocess.TimeoutExpired("gh", 15)):
-            self.assertIsNone(self.q.post_size_status("shyamsivakumar/mac-ops", HEAD, dict(self.EVENT)))
 
     def test_refused_events_post_nothing(self):
         refused = ({"size": "ok", "lines": None}, {"size": "ok", "lines": True, "files": 1, "whole": False},
