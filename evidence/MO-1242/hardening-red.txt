@@ -1,0 +1,28 @@
+...FF.
+======================================================================
+FAIL: test_bucket_raises_when_its_state_cannot_be_written (tests.test_orb_dispatch.OrbDispatch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/shyamsivakumar/Code/.worktrees/mac-ops/kimi-bucket-hardening/tests/test_orb_dispatch.py", line 111, in test_bucket_raises_when_its_state_cannot_be_written
+    self.assertEqual(("read-only" in str(err.exception), err.exception.__cause__), (False, None))
+AssertionError: Tuples differ: (True, OSError('read-only')) != (False, None)
+
+First differing element 0:
+True
+False
+
+- (True, OSError('read-only'))
++ (False, None)
+
+======================================================================
+FAIL: test_bucket_rejects_boolean_and_overflow_state (tests.test_orb_dispatch.OrbDispatch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/shyamsivakumar/Code/.worktrees/mac-ops/kimi-bucket-hardening/tests/test_orb_dispatch.py", line 103, in test_bucket_rejects_boolean_and_overflow_state
+    self.assertFalse(b.take(1, now=0.0), name)
+AssertionError: True is not false : bool
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.254s
+
+FAILED (failures=2)
