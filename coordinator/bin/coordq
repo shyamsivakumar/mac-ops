@@ -2578,6 +2578,23 @@ _DEFAULT_REVIEWER_MODEL = reviewer_model
 
 
 GATE_ORDER = ("openai", "anthropic")
+LAST_REVIEW_MODELS = None
+
+
+def cached_gate_reviewer(models, blocked, key, exclude_vendors):
+    """Pick only from the last good in-memory reviewer list, never a reread."""
+    excluded = set(exclude_vendors)
+    for selection in models:
+        try:
+            vendor = model_list.vendor_of(selection)
+        except (OSError, ValueError, model_list.ModelsError):
+            continue
+        if vendor:
+            excluded.add(vendor)
+    eligible = [entry for entry in LAST_REVIEW_MODELS or ()
+                if entry["vendor"] not in excluded and model_list.identity(entry["selection"]) not in blocked]
+    choices = model_list._rotate_by_vendor(eligible, key)
+    return choices[0]["selection"] if choices else None
 
 
 def gate_model(models=None, key=None, exclude_vendors=()):
@@ -2587,17 +2604,20 @@ def gate_model(models=None, key=None, exclude_vendors=()):
     from gating."""
     if reviewer_model is not _DEFAULT_REVIEWER_MODEL:  # the seam a test pins decides the whole choice
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
-    blocked = set()
+    global LAST_REVIEW_MODELS
+    blocked = {model_list.identity(pending[0]) for pending in pending_blocks}
     try:
-        blocked = model_list.blocked_identities()
-        blocked.update(model_list.identity(pending[0]) for pending in pending_blocks)
-        review = model_list.in_order("review")
+        blocked.update(model_list.blocked_identities())
+        LAST_REVIEW_MODELS = model_list.in_order("review")
     except (OSError, ValueError, model_list.ModelsError):
-        review = ()  # an unreadable table never stops the gate; the rotated rule decides
+        pass
+    review = LAST_REVIEW_MODELS or ()
+    if not review:
+        return None
     for entry in review:
         if entry["vendor"] in GATE_ORDER and not model_list.entry_blocked(entry, blocked):
             return entry["selection"]
-    return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
+    return cached_gate_reviewer(models or [], blocked, key, exclude_vendors)
 
 
 def _pick_reviewer(models, key=None, exclude_vendors=()):
@@ -3870,7 +3890,8 @@ def cmd_gatekeep(a):
                     if rate_limited(data):
                         # A per-minute cap is already cooling that provider; the next
                         # gate reviewer is tried, never a park on the rate-limited one.
-                        pending_blocks.append((thread_selection(data), data, key))
+                        if not a.dry_run:
+                            pending_blocks.append((thread_selection(data), data, key))
                         model = gate_model(event.get("builderModels", []), key=key)
                     else:
                         model = failed_gate_reviewer(queue, key, thread_selection(data), data, event.get("builderModels", []))
@@ -3884,7 +3905,6 @@ def cmd_gatekeep(a):
                     retry_of = thread_id
                     print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 if model_list.is_blocked(args["modelSelection"]):
-                    exclude = prereview_vendor(queue, event["pr"], event["head"])
                     chosen = gate_model(event.get("builderModels", []), key=key)
                     if chosen is None:
                         print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
@@ -3936,7 +3956,8 @@ def cmd_gatekeep(a):
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as e:
         die(stamped(f"gatekeep stopped: {e}"))
     finally:
-        flush_provider_blocks()
+        if not a.dry_run:
+            flush_provider_blocks()
         print(stamped(timing_line(time.monotonic() - started)), flush=True)
 
 
