@@ -67,7 +67,7 @@ class OrbBridgeTests(unittest.TestCase):
         Path(self.queue.name, "orb-projects.json").write_text(json.dumps({"T-live": "p1"}))
         Path(self.queue.name, "dispatch-receipts.json").write_text(json.dumps({"ticket:owner/repo#3": "T-live"}))
         with patch.object(driver, "run", return_value='{"total":0,"threads":[]}'), patch.object(driver, "CFG", {"repo": {"projectId": "p1"}}):
-            status = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
+            status = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}} if tool == "t3_thread_read" else None
             with patch.object(driver.orb_bridge, "call", side_effect=status):
                 self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3")
                 self.assertEqual(driver.idle_completed_threads(), [])
