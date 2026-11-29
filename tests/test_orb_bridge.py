@@ -65,18 +65,22 @@ class OrbBridgeTests(unittest.TestCase):
 
     def test_lane_lists_are_dicts_and_respect_completed_only(self):
         driver = load("orb_list_driver_test", Path(BIN).parent / "overnight" / "lane_driver.py")
-        Path(self.queue.name, "orb-projects.json").write_text(json.dumps({"T-live": "p1"}))
+        Path(self.queue.name, "orb-projects.json").write_text(json.dumps({"T-live": {"projectId": "p1", "title": "ticket:owner/repo#3"}}))
         Path(self.queue.name, "dispatch-receipts.json").write_text(json.dumps({"ticket:owner/repo#3": "T-live"}))
         with patch.object(driver, "run", return_value='{"total":0,"threads":[]}'), patch.object(driver, "CFG", {"repo": {"projectId": "p1"}}):
             for state in ("running", "completed"):
                 with self.subTest(state=state):
-                    status = lambda tool, args, state=state: {"thread": {"threadId": args["threadId"], "status": state}} if tool == "t3_thread_read" else None
+                    transcripts = []
+                    def status(tool, args, state=state, transcripts=transcripts):
+                        if tool == "t3_thread_read": transcripts.append(args["threadId"])
+                        return {"thread": {"threadId": args["threadId"], "status": state}} if tool == "t3_thread_read" else None
                     with patch.object(driver.orb_bridge, "call", side_effect=status):
                         self.assertEqual(driver.idle_completed_threads(), [])
                         self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3" if state == "running" else "")
                         for more in ({"titleContains": "other"}, {"cursor": "next-page"}):
                             filtered = driver.t3("t3_thread_list", {"projectId": "p1", "statuses": driver.LIVE_THREAD_STATUSES, **more})
                             self.assertEqual((filtered["total"], filtered["threads"]), (0, []), more)
+                        self.assertEqual(len(transcripts), 3 if state == "running" else 1)
 
     def test_simultaneous_launches_keep_every_project(self):
         original = bridge.registry

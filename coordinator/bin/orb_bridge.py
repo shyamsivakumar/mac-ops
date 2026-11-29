@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
 
 WRITE_LOCK = threading.Lock()
@@ -28,7 +29,7 @@ def registry():
         return path, {}
 
 
-def remember(thread, project_id, title=None):
+def remember(thread, project_id, title=None, state=None):
     """Keep another launcher's project rows, and publish this one atomically."""
     with WRITE_LOCK:
         path, _ = registry()
@@ -36,6 +37,8 @@ def remember(thread, project_id, title=None):
             fcntl.flock(lock, fcntl.LOCK_EX)
             path, rows = registry()
             rows[thread] = {"projectId": project_id, "title": title}
+            if state:
+                rows[thread]["state"] = state
             temp = Path(path + f".{os.getpid()}.tmp")
             temp.write_text(json.dumps(rows))
             os.replace(temp, path)
@@ -55,18 +58,23 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     """The live subset of receipt-known orb threads; missing/read failures stay live."""
     rows = []
     projects = registry()[1]
-    seen = set()
+    seen, jobs = set(), []
     for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
-        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen:
+        info = projects.get(thread) or {}
+        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen or isinstance(info, dict) and info.get("state") in {"completed", "failed"}:
             continue
         seen.add(thread)
-        result = call("t3_thread_read", {"threadId": thread})
-        live = {"running", "starting", "preparing", "queued", "waiting"}
-        if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
-            continue
-        info = projects.get(thread) or {}
+        jobs.append((title, thread, info))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1]})), jobs)
+    live = {"running", "starting", "preparing", "queued", "waiting"}
+    for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
         shown = info.get("title") or title if isinstance(info, dict) else title
+        if isinstance(info, dict) and isinstance(result, dict):
+            remember(thread, project, shown, result["thread"]["status"])
+        if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
+            continue
         row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
         if not project_id and all_projects or project_id and project == project_id:
             rows.append(row)
