@@ -2561,6 +2561,9 @@ def router_chain(route):
 
 def read_builder_thread(thread_id):
     code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1, "runLimit": 5})
+    if code and str(thread_id).startswith("T-"):
+        # An Amp orb need not have a local T3 mirror; use the expected backstop.
+        return {}, []
     if code:
         raise RuntimeError("cannot read builder run")
     result = json.loads(out)

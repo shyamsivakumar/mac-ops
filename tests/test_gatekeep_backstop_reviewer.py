@@ -88,7 +88,7 @@ class GatekeepBase(unittest.TestCase):
         self.saved = {name: getattr(coordq, name)
                       for name in ("gh_json", "load_receipts", "read_builder_thread",
                                    "router_chain", "subprocess", "builder_thread_for_issue",
-                                   "gate_proof")}
+                                   "gate_proof", "call")}
         self.addCleanup(lambda: [setattr(coordq, name, value)
                                  for name, value in self.saved.items()])
         self.pr = {"draft": False, "number": 7, "head": {"sha": HEAD}, "changed_files": 0,
@@ -130,6 +130,28 @@ class GatekeepBackstopTest(GatekeepBase):
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
                          coordq.gate_model([], key=GATE_KEY))
+
+    def test_missing_orb_metadata_uses_backstop_without_aborting(self):
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.load_receipts = lambda: {RECEIPT["requestId"]: "T-orb-unavailable"}
+        coordq.call = lambda *args: (1, "orb transcript unavailable")
+        candidates = [event for event in self.candidates() if event["kind"] == "candidate"]
+        self.assertEqual((len(candidates), candidates[0]["backstop"]), (1, True))
+        self.assertEqual(candidates[0]["args"]["modelSelection"], coordq.backstop_model({}, []))
+
+    def test_missing_local_t3_metadata_remains_fatal(self):
+        coordq.read_builder_thread = self.saved["read_builder_thread"]
+        coordq.call = lambda *args: (1, "local transcript unavailable")
+        with self.assertRaisesRegex(RuntimeError, "cannot read builder run"):
+            self.candidates()
+
+    def test_already_gated_head_does_not_read_builder_metadata(self):
+        queue_file = Path(QUEUE_DIR, "queue.json")
+        self.addCleanup(queue_file.unlink, missing_ok=True)
+        coordq.save({"items": [], "gatedHeads": {GATE_KEY: {"id": 1}}})
+        coordq.builder_thread_for_issue = lambda *args: self.fail("builder lookup repeated")
+        coordq.read_builder_thread = lambda *args: self.fail("transcript reread")
+        self.assertEqual(self.candidates(), [])
 
     def test_no_skip_is_reported(self):
         events = self.candidates()
