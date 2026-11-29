@@ -3172,7 +3172,7 @@ def run_pass(ledger):
     tickets = SNAPSHOT["tickets"]
     recover_dead_runs(ledger)
     for repo in LANE_REPOS:
-        if repo not in busy_by_repo:
+        if repo not in busy_by_repo or repo not in SNAPSHOT["repos"]:
             continue
         with item_boundary(repo, "lane", ledger):
             prs = list(ORDER.get(repo, []))

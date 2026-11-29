@@ -101,5 +101,20 @@ class SnapshotToleranceTests(unittest.TestCase):
         self.assertIn("merge_on_reviewed_base(repo, number, head, base)", src)  # the one caller, inside the merge step
 
 
+
+
+    def test_missing_snapshot_repo_does_not_abort_later_repositories(self):
+        visited = []
+        import contextlib
+        @contextlib.contextmanager
+        def boundary(repo, label, ledger):
+            visited.append((repo, label))
+            yield
+        snapshot = {"tickets": [], "repos": {"good": {"prs": [], "issues": []}}}
+        with patch.object(self.lane, "LANE_REPOS", ["missing", "good"]),              patch.object(self.lane, "CFG", {"good": {"key": "G", "projectId": "fixture"}}),              patch.object(self.lane, "board_snapshot", return_value=snapshot),              patch.object(self.lane, "SNAPSHOT", snapshot),              patch.object(self.lane, "busy", return_value=""),              patch.object(self.lane, "item_boundary", side_effect=boundary),              patch.object(self.lane, "watchdog", return_value=None),              patch.object(self.lane, "drift_ff", return_value=None),              patch.object(self.lane, "stall_receipts", return_value={}),              patch.object(self.lane, "stall_markers", return_value={}),              patch.object(self.lane, "recover_dead_runs", return_value=None),              patch.object(self.lane, "settle_merged_prs", return_value=None),              patch.object(self.lane, "STALL_EVENTS", []),              patch.object(self.lane, "MERGE_REPOS", ["good"]):
+            self.lane.run_pass({})
+        self.assertIn(("good", "after-merge"), visited)  # the missing repo cannot abort the next one
+
+
 if __name__ == "__main__":
     unittest.main()
