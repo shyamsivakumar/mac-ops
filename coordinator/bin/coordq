@@ -611,7 +611,12 @@ def read_rules():
 
 
 def wants_rules(args, task_type=None):
-    if not args.get("message") or task_type == "review" or is_gate_model(args.get("modelSelection")):
+    if not args.get("message"):
+        return False
+    resolved = args.get("taskType") if task_type is None else task_type
+    if resolved == "review":
+        return False
+    if resolved is None and is_gate_model(args.get("modelSelection")):
         return False
     return not RULES_SKIP_TITLE.search(str(args.get("title") or ""))
 
@@ -2546,10 +2551,48 @@ def builder_models(thread, runs):
     return ["claude" if instance == "claudeAgent" else stored]
 
 
-def reviewer_model(models):
+def reviewer_model(models, key=None, exclude_vendors=()):
     """The first unblocked review model of a vendor other than the builder's, or None."""
-    reviewers = model_list.reviewers(models)
+    reviewers = model_list.reviewers(models, key=key, exclude_vendors=exclude_vendors)
+    if not reviewers and exclude_vendors:
+        reviewers = model_list.reviewers(models, key=key)
     return reviewers[0]["selection"] if reviewers else None
+
+
+_DEFAULT_REVIEWER_MODEL = reviewer_model
+
+
+def _pick_reviewer(models, key=None, exclude_vendors=()):
+    """Call `reviewer_model` with rotation kwargs, keeping 1-arg test doubles working."""
+    if reviewer_model is _DEFAULT_REVIEWER_MODEL:
+        return reviewer_model(models, key=key, exclude_vendors=exclude_vendors)
+    try:
+        return reviewer_model(models, key=key, exclude_vendors=exclude_vendors)
+    except TypeError:
+        return reviewer_model(models)
+
+
+def prereview_vendor(queue, pr_ref, head):
+    """The vendor recorded for this head's prereview, as a 0-or-1 tuple."""
+    state = (queue.get("prereviewHeads") or {}).get(f"prereview:{pr_ref}:{head}")
+    vendor = state.get("vendor") if isinstance(state, dict) else None
+    return (vendor,) if isinstance(vendor, str) and vendor else ()
+
+
+def diversify_ballots(ballots, builder_models, key):
+    """Assign multi-voter gate ballots across distinct unblocked non-builder vendors."""
+    if len(ballots) <= 1:
+        return ballots
+    primary = ballots[0]["modelSelection"]
+    primary_vendor = model_list.vendor_of(primary)
+    others = model_list.distinct_vendor_reviewers(
+        builder_models, key=key, exclude_vendors=(primary_vendor,) if primary_vendor else ()
+    )
+    choices = [primary] + [entry["selection"] for entry in others]
+    return [
+        ballot if idx == 0 else {**ballot, "modelSelection": choices[idx % len(choices)]}
+        for idx, ballot in enumerate(ballots)
+    ]
 
 
 def quota_failure(value):
@@ -2655,15 +2698,19 @@ def thread_selection(data):
 
 def fallback_reviewer(queue, key, current, models=()):
     listed = [model_list.identity(e["selection"]) for e in model_list.entries("review")]
-    if model_list.identity(current) not in listed:
+    cur = model_list.identity(current)
+    if cur not in listed:
         return None
-    later = listed[listed.index(model_list.identity(current)) + 1:]
+    idx = listed.index(cur)
+    later = listed[idx + 1:] + listed[:idx]
     tried = queue.setdefault("gateReviewers", {}).setdefault(key, [])
-    for entry in model_list.reviewers(models):
-        identity = model_list.identity(entry["selection"])
-        if identity in later and identity not in tried:
+    if cur not in tried:
+        tried.append(cur)
+    eligible = {model_list.identity(e["selection"]): e["selection"] for e in model_list.reviewers(models)}
+    for identity in later:
+        if identity in eligible and identity not in tried:
             tried.append(identity)
-            return entry["selection"]
+            return eligible[identity]
     return None
 
 
@@ -3301,7 +3348,7 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
         if time.time() - state["at"] >= PREREVIEW_WAIT_SECONDS:
             return prereview_skip(key, "the pre-review stalled for 2 hours", dry_run)
         return False
-    model = reviewer_model(event.get("builderModels", []))
+    model = _pick_reviewer(event.get("builderModels", []), key=key)
     if model is None:
         return prereview_skip(key, "every reviewer of another vendor is blocked", dry_run)
     print(stamped(("would queue " if dry_run else "queued ") + key + " reviewer " + model["instanceId"] + " " + model["model"]), flush=True)
@@ -3317,7 +3364,9 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
             return False
         queue["items"].append({"id": queue["next"], "tool": "t3_thread_launch", "args": args, "title": args["title"],
                                "priority": 5000, "builderModels": event.get("builderModels", [])})
-        queue.setdefault("prereviewHeads", {})[key] = {"id": queue["next"], "at": time.time()}
+        queue.setdefault("prereviewHeads", {})[key] = {
+            "id": queue["next"], "at": time.time(), "vendor": model_list.vendor_of(model)
+        }
         queue["next"] += 1
         save(queue)
     journal.emit("prereview_queued", "gatekeep", reviewer=model["model"], **journal.parse_request_id(key))
@@ -3497,8 +3546,9 @@ def gate_candidates(config, rounds=None):
                     continue
                 thread, runs = read_builder_thread(thread_id)
                 models = builder_models(thread, runs)
+                exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
-                    model = reviewer_model(models)
+                    model = _pick_reviewer(models, key=gated_key, exclude_vendors=exclude)
                     if model is None:
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer of a vendor other than the builder's is blocked"}
@@ -3507,7 +3557,7 @@ def gate_candidates(config, rounds=None):
                     # A build whose executed model is not known is still
                     # gated, on the backstop reviewer. The check below
                     # still decides whether the pull request is gated.
-                    model = backstop_model(thread, runs)
+                    model = backstop_model(thread, runs, key=gated_key, exclude_vendors=exclude)
                     if model is None:
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer is blocked"}
@@ -3710,7 +3760,8 @@ def cmd_gatekeep(a):
                     retry_of = thread_id
                     print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 if model_list.is_blocked(args["modelSelection"]):
-                    chosen = reviewer_model(event.get("builderModels", []))
+                    exclude = prereview_vendor(queue, event["pr"], event["head"])
+                    chosen = _pick_reviewer(event.get("builderModels", []), key=key, exclude_vendors=exclude)
                     if chosen is None:
                         print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
                         continue
@@ -3718,7 +3769,15 @@ def cmd_gatekeep(a):
                 attempted.add(key)
                 ids = journal.parse_request_id(key)
                 gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
-                ballots = gate_vote.voter_args(args, key, event.get("paths") or []) if journal.treatment_names(gate_arm, "gate", "vote3") and not retries else [with_json_ask(args, gate_arm)]
+                ballots = (
+                    diversify_ballots(
+                        gate_vote.voter_args(args, key, event.get("paths") or []),
+                        event.get("builderModels", []),
+                        key,
+                    )
+                    if journal.treatment_names(gate_arm, "gate", "vote3") and not retries
+                    else [with_json_ask(args, gate_arm)]
+                )
                 for ballot in ballots:
                     print(stamped(("would queue " if a.dry_run else "queued ") + (key if ballot is ballots[0] else ballot["clientRequestId"])
                                   + " reviewer " + ballot["modelSelection"]["instanceId"] + " " + ballot["modelSelection"]["model"]),
@@ -3886,8 +3945,8 @@ def cmd_fix(a):
     print(f"queued a finding for {repo}#{number} -> builder {builder}")
 
 
-def backstop_model(thread, runs):
-    return reviewer_model([])
+def backstop_model(thread, runs, key=None, exclude_vendors=()):
+    return _pick_reviewer([], key=key, exclude_vendors=exclude_vendors)
 
 
 def publisher_checks(repo, head, **read):
@@ -3926,15 +3985,15 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
         thread_id = builder_thread_for_issue(repo, issue)
         if not thread_id:
             continue
+        key = f"gate:{repo}#{number}:{head}"
         thread, runs = read_builder_thread(thread_id)
-        model = reviewer_model(builder_models(thread, runs))
+        model = _pick_reviewer(builder_models(thread, runs), key=key)
         if model is None:
             return None
         checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
         publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
         if not check_names_head(body, head, publisher, checks):
             return None
-        key = f"gate:{repo}#{number}:{head}"
         proof_state, proof, proof_path = gate_proof(settings, repo, issue, head)
         prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
         if prompt == prompt_paths.UNKNOWN:

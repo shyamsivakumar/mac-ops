@@ -20,6 +20,7 @@ end. The reader drops an entry whose model is no longer listed in `models.json`.
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -33,7 +34,21 @@ LISTS = ("build", "fix", "review", "panel")
 INSTALLED_PATH = "~/.coordinator/models.json"
 SEED_PATH = Path(__file__).resolve().parent.parent / "models.json"
 BLOCKED_FILE = "providers-blocked.json"
-VENDOR_PREFIXES = (("claude", "anthropic"), ("gpt", "openai"), ("o3", "openai"), ("o4", "openai"))
+VENDOR_PREFIXES = (
+    ("claude", "anthropic"),
+    ("gpt", "openai"),
+    ("o3", "openai"),
+    ("o4", "openai"),
+    ("morph-kimi", "moonshot"),
+    ("kimi", "moonshot"),
+    ("gemini", "google"),
+    ("grok", "xai"),
+    ("morph-ds", "deepseek"),
+    ("deepseek", "deepseek"),
+    ("glm", "zai"),
+    ("qwen", "qwen"),
+    ("minimax", "minimax"),
+)
 # A router entry names the T3 `router` instance and a route, `task/<chain>`.
 # The chain table says which models that route tries, in order, so the order
 # inside Morph is owned by the router and the order after Morph by this file.
@@ -491,18 +506,51 @@ def vendor_of(model):
     return None
 
 
-def reviewers(builder_models=(), preferred=None, blocked=None):
+def _rotate_by_vendor(entries_list, key):
+    """Deterministically rotate vendor groups by `key`, preserving intra-vendor order."""
+    if key is None or len(entries_list) < 2:
+        return entries_list
+    order = []
+    groups = {}
+    for entry in entries_list:
+        vendor = entry["vendor"]
+        if vendor not in groups:
+            order.append(vendor)
+            groups[vendor] = []
+        groups[vendor].append(entry)
+    if len(order) < 2:
+        return entries_list
+    offset = int(hashlib.sha256(str(key).encode()).hexdigest(), 16) % len(order)
+    rotated = order[offset:] + order[:offset]
+    return [entry for vendor in rotated for entry in groups[vendor]]
+
+
+def reviewers(builder_models=(), preferred=None, blocked=None, key=None, exclude_vendors=()):
     """The gate reviewers a build may use, in order.
 
-    A reviewer of the builder's vendor is skipped, and so is a blocked
-    one. A builder model of unknown vendor excludes nothing."""
+    A reviewer of the builder's vendor (or in `exclude_vendors`) is skipped,
+    and so is a blocked one. A builder model of unknown vendor excludes nothing.
+    When `key` is set and `preferred` is None, eligible vendor groups rotate
+    deterministically by `key`."""
     blocked = blocked_identities() if blocked is None else blocked
-    vendors = {vendor_of(m) for m in builder_models} - {None}
-    return [
+    vendors = ({vendor_of(m) for m in builder_models} | set(exclude_vendors)) - {None}
+    eligible = [
         e
         for e in in_order("review", preferred)
         if e["vendor"] not in vendors and identity(e["selection"]) not in blocked
     ]
+    return _rotate_by_vendor(eligible, key) if preferred is None else eligible
+
+
+def distinct_vendor_reviewers(builder_models=(), blocked=None, key=None, exclude_vendors=()):
+    """First unblocked non-builder reviewer per distinct vendor, in rotated order."""
+    seen = set()
+    picked = []
+    for entry in reviewers(builder_models, blocked=blocked, key=key, exclude_vendors=exclude_vendors):
+        if entry["vendor"] not in seen:
+            seen.add(entry["vendor"])
+            picked.append(entry)
+    return picked
 
 
 def pi_routes(task_type=None):
