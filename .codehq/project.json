@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "0.1",
+  "project": {
+    "id": "mac-ops",
+    "name": "mac-ops",
+    "description": "Coordinator gatekeeping for Shyam's personal automation harness."
+  },
+  "settings": {
+    "defaultWorkflowId": "pr-gatekeep-review",
+    "sourceLinkMode": "editor"
+  }
+}

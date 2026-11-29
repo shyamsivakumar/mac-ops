@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "0.1",
+  "workflows": [
+    {
+      "id": "pr-gatekeep-review",
+      "name": "PR gatekeep: size, scope and proof",
+      "purpose": "Routes an oversized PR to re-cut, otherwise checks ticket scope, then head proof.",
+      "entryPoint": {
+        "file": "coordinator/bin/coordq",
+        "symbol": "cmd_gatekeep",
+        "line": 3630,
+        "endLine": 3815,
+        "description": "Gatekeep pass: iterates candidates and routes each one."
+      }
+    }
+  ],
+  "connections": []
+}

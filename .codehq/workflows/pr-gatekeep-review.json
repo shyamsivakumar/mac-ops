@@ -1,0 +1,95 @@
+{
+  "schemaVersion": "0.1",
+  "id": "pr-gatekeep-review",
+  "name": "PR gatekeep: size, scope and proof",
+  "purpose": "Routes an oversized PR to re-cut, otherwise checks ticket scope, then head proof.",
+  "entryPoint": {
+    "file": "coordinator/bin/coordq",
+    "symbol": "cmd_gatekeep",
+    "line": 3630,
+    "endLine": 3815,
+    "description": "Gatekeep pass: iterates candidates and routes each one."
+  },
+  "steps": [
+    {
+      "id": "collect-gate-candidates",
+      "name": "Collect gate candidates",
+      "purpose": "Reads ready PR heads and classifies each by size (ok, over_cap, recut).",
+      "category": "entry",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "gate_candidates",
+          "line": 3412,
+          "endLine": 3618,
+          "description": "Yields candidate events with size, lines and files."
+        }
+      ]
+    },
+    {
+      "id": "route-oversized-recut",
+      "name": "Route an oversized PR to re-cut",
+      "purpose": "A recut-class head gets a decisions card and a re-cut builder brief; it never reaches the scope or proof checks.",
+      "category": "decision",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "cmd_gatekeep",
+          "line": 3630,
+          "endLine": 3815,
+          "description": "The size == 'recut' branch publishes the card and queues the re-cut."
+        }
+      ]
+    },
+    {
+      "id": "verify-ticket-scope",
+      "name": "Check ticket scope",
+      "purpose": "Refuses a head that changes a file outside the ticket's Scope In, or whose head moved during the check; the candidate stops for this pass.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "scope_gate",
+          "line": 3223,
+          "endLine": 3292,
+          "description": "Runs close_check scope against the head and records the refusal."
+        }
+      ]
+    },
+    {
+      "id": "verify-head-proof",
+      "name": "Verify head proof",
+      "purpose": "Runs the ticket's proof command on the head; a failed required proof stops review for that head.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "proof_gate",
+          "line": 3097,
+          "endLine": 3178,
+          "description": "Runs the proof and records pass or refusal."
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "collect-gate-candidates",
+      "to": "route-oversized-recut",
+      "label": "size is recut",
+      "type": "conditional"
+    },
+    {
+      "from": "collect-gate-candidates",
+      "to": "verify-ticket-scope",
+      "label": "within re-cut limit, ticket-linked",
+      "type": "success"
+    },
+    {
+      "from": "verify-ticket-scope",
+      "to": "verify-head-proof",
+      "label": "scope passes",
+      "type": "success"
+    }
+  ]
+}
