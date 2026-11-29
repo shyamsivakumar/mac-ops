@@ -34,7 +34,10 @@ class OrbBridgeTests(unittest.TestCase):
             self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, self.project))
         for name in ("mac-ops", "openscan", "CineJar", "recoup", "tunerise", "catalouge"):
             p = dict(self.project, repositoryIdentity={"displayName": "shyamsivakumar/" + name})
-            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
+            if name == "mac-ops":
+                self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
+            else:
+                self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
         with patch.dict(os.environ, {"ORB_REPOS": "other"}):
             self.assertIsNone(bridge.call("t3_thread_launch", {}, self.project))
 
