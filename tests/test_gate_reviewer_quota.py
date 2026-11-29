@@ -15,23 +15,33 @@ class ReviewerQuotaTests(unittest.TestCase):
     def setUp(self):
         queue = tempfile.TemporaryDirectory()
         self.addCleanup(queue.cleanup)
-        environment = patch.dict(os.environ, {"COORDQ_DIR": queue.name})
+        models_seed = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "coordinator", "models.json")
+        environment = patch.dict(os.environ, {"COORDQ_DIR": queue.name, "COORDINATOR_MODELS": models_seed})
         environment.start()
         self.addCleanup(environment.stop)
 
     def test_vendor_routing(self):
-        for builder, expected in [('claude', 'astra-api'), ('gpt-6.1-sol', 'opus-api'), ('minimax/m3', 'astra-api'), ('deepseek/flash', 'astra-api'), ('glm/5', 'astra-api')]:
+        for builder, expected in [
+            ('claude', 'kimi'),
+            ('gpt-6.1-sol', 'kimi'),
+            ('morph/morph-kimik31', 'neon'),
+            ('gemini-4-neon', 'kimi'),
+            ('grok-4.7', 'kimi'),
+            ('minimax/m3', 'kimi'),
+            ('deepseek/flash', 'kimi'),
+            ('glm/5', 'kimi'),
+        ]:
             self.assertEqual(C['reviewer_model']([builder]), review_selection(expected))
-        self.assertEqual(C['reviewer_model']([]), review_selection('astra-api'))
+        self.assertEqual(C['reviewer_model']([]), review_selection('kimi'))
 
     def test_quota_exhaustion_excludes_builder(self):
         queue = {}
         current = review_selection('astra-api')
-        next_model = C['fallback_reviewer'](queue, 'head', current, ['gpt-6.1-sol'])
-        self.assertEqual(next_model, review_selection('opus-api'))
-        last_model = C['fallback_reviewer'](queue, 'head', next_model, ['gpt-6.1-sol'])
-        self.assertEqual(last_model, review_selection('opus-sub'))
-        self.assertIsNone(C['fallback_reviewer'](queue, 'head', last_model, ['gpt-6.1-sol']))
+        expected_chain = ['opus-api', 'opus-sub', 'kimi', 'neon', 'grok']
+        for entry_id in expected_chain:
+            current = C['fallback_reviewer'](queue, 'head', current, ['gpt-6.1-sol'])
+            self.assertEqual(current, review_selection(entry_id))
+        self.assertIsNone(C['fallback_reviewer'](queue, 'head', current, ['gpt-6.1-sol']))
 
     def test_quota_markers(self):
         for error in ['Spend limit', 'usage limit', 'quota exhausted', 'insufficient_quota']:

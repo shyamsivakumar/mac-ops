@@ -179,11 +179,30 @@ class RiskyRoutingOrderTest(unittest.TestCase):
             ordered = models.in_order("fix", task_type=task_type)
             self.assertEqual([e["id"] for e in ordered], ["sol-max", "router", "cursor"])
             self.assertEqual(ordered[0]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
-        self.assertEqual([e["id"] for e in models.entries("review")], ["astra-api", "astra-sub", "opus-api", "opus-sub"])
-        self.assertEqual([e["id"] for e in models.reviewers(["gpt-6.2-sol"], blocked=set())], ["opus-api", "opus-sub"])
-        self.assertEqual(models.reviewers(["gemini-4-neon"], blocked=set())[0]["id"], "astra-api")
-        raw = SEED.read_text()
-        self.assertNotIn("kimik31", raw.lower())
+        self.assertEqual(
+            [e["id"] for e in models.entries("review")],
+            ["kimi", "neon", "grok", "astra-api", "astra-sub", "opus-api", "opus-sub"],
+        )
+        self.assertEqual(
+            [e["id"] for e in models.reviewers(["gpt-6.2-sol"], blocked=set())],
+            ["kimi", "neon", "grok", "opus-api", "opus-sub"],
+        )
+        self.assertEqual(models.reviewers(["gemini-4-neon"], blocked=set())[0]["id"], "kimi")
+        self.assertEqual(models.reviewers(["morph/morph-kimik31"], blocked=set())[0]["id"], "neon")
+        self.assertEqual(models.reviewers(["grok-4.7"], blocked=set())[0]["id"], "kimi")
+        self.assertNotIn("neon", [e["id"] for e in models.reviewers(["gemini-4-neon"], blocked=set())])
+        self.assertNotIn("grok", [e["id"] for e in models.reviewers(["grok-4.7"], blocked=set())])
+        self.assertNotIn("kimi", [e["id"] for e in models.reviewers(["morph/morph-kimik31"], blocked=set())])
+        # Kimi K3.1 stays out of build and fix chains while serving independent reviews.
+        for list_name in ("build", "fix"):
+            for entry in models.entries(list_name):
+                self.assertNotIn("kimik31", str(entry).lower())
+        # Deterministic per-key vendor rotation distributes across all 5 review vendors.
+        seen_vendors = {
+            models.reviewers([], blocked=set(), key=f"gate:o/r#{i}:head{i}")[0]["vendor"]
+            for i in range(60)
+        }
+        self.assertEqual(seen_vendors, {"moonshot", "google", "xai", "openai", "anthropic"})
         for list_name in ("build", "fix"):
             for entry in models.entries(list_name):
                 self.assertNotEqual(entry["selection"]["instanceId"], "openai-api")

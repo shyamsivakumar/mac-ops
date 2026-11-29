@@ -33,7 +33,7 @@ BUILDER_RUNS = [{"executedModel": "minimax/MiniMax-M3.1-Flash"}]
 # The gate died for a reviewer-side reason: no message, so no verdict. The
 # thread records the gate model coordq launches, which gatekeep requires before
 # it treats a dead gate as retryable; setUpModule checks it against coordq.
-ASTRA_GATE = {"providerInstanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+ASTRA_GATE = {"providerInstanceId": "pi", "model": "morph/morph-kimik31"}
 LAST_GATE = {"providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5"}
 DEAD_GATE = {"thread": {"status": "failed", **ASTRA_GATE},
              "items": [{"type": "user_message", "text": "review"}],
@@ -45,6 +45,7 @@ DEAD_LAST_GATE = {"thread": {"status": "failed", **LAST_GATE},
 coordq = None
 QUEUE_DIR = None
 SAVED_COORDQ_DIR = None
+SAVED_MODELS = None
 
 
 def load_coordq():
@@ -57,10 +58,12 @@ def load_coordq():
 
 
 def setUpModule():
-    global coordq, QUEUE_DIR, SAVED_COORDQ_DIR
+    global coordq, QUEUE_DIR, SAVED_COORDQ_DIR, SAVED_MODELS
     SAVED_COORDQ_DIR = os.environ.get("COORDQ_DIR")
+    SAVED_MODELS = os.environ.get("COORDINATOR_MODELS")
     QUEUE_DIR = tempfile.mkdtemp(prefix="coordq-retry-limit-")
     os.environ["COORDQ_DIR"] = QUEUE_DIR
+    os.environ["COORDINATOR_MODELS"] = str(ROOT / "coordinator" / "models.json")
     coordq = load_coordq()
     launched = {"instanceId": ASTRA_GATE["providerInstanceId"], "model": ASTRA_GATE["model"]}
     first_review = coordq.model_list.entries("review")[0]["selection"]
@@ -73,6 +76,10 @@ def tearDownModule():
         os.environ.pop("COORDQ_DIR", None)
     else:
         os.environ["COORDQ_DIR"] = SAVED_COORDQ_DIR
+    if SAVED_MODELS is None:
+        os.environ.pop("COORDINATOR_MODELS", None)
+    else:
+        os.environ["COORDINATOR_MODELS"] = SAVED_MODELS
 
 
 class FakeRun:
@@ -313,19 +320,22 @@ class GateRetryOnceTest(RetryLimitBase):
 
     def test_a_block_after_the_selection_is_not_queued_on_a_fresh_head(self):
         self.write_queue()
-        first = coordq.model_list.entries("review")[0]["selection"]
+        blocked_sel = []
         real = coordq.gate_candidates
 
         def blocking(config, rounds=None):
             for event in real(config, rounds):
-                coordq.model_list.block_provider(first, time.time() + 600)
+                sel = event["args"]["modelSelection"]
+                blocked_sel.append(sel)
+                coordq.model_list.block_provider(sel, time.time() + 600)
                 yield event
         coordq.gate_candidates = blocking
         self.addCleanup(setattr, coordq, "gate_candidates", real)
         self.addCleanup(os.unlink, coordq.model_list.blocked_path())
         self.run_gatekeep()
         chosen = self.gate_items()[0]["args"]["modelSelection"]
-        self.assertFalse(coordq.model_list.same_selection(chosen, first))
+        self.assertTrue(blocked_sel)
+        self.assertFalse(coordq.model_list.same_selection(chosen, blocked_sel[0]))
 
     def test_a_second_dead_gate_is_given_up(self):
         self.write_queue(heads={self.key: {"id": 5, "retries": 1, "at": 0,
