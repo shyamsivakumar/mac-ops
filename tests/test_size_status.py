@@ -51,6 +51,8 @@ class SizeStatusTests(unittest.TestCase):
         result, run = self.post()
         self.assertEqual(result, "success")
         self.assertEqual((self.fields(run)["state"], self.fields(run)["context"]), ("success", "mac-ops/size"))
+        # gatekeep never posts on a dry run
+        self.assertIn("if not a.dry_run:\n                post_size_status(", (ROOT / "coordinator/bin/coordq").read_text())
 
     def test_over_cap_posts_failure(self):
         result, run = self.post({"size": "over_cap", "lines": 183, "files": 3, "whole": False})
@@ -84,17 +86,13 @@ class SizeStatusTests(unittest.TestCase):
         for event in refused:
             with self.subTest(event=event):
                 result, run = self.post(event)
-                self.assertEqual((result, run.call_count), (None, 0))
+                self.assertEqual((result, run.call_count), (None, 0))  # no GitHub call
         for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
             self.assertEqual(self.post(repo=repo, head=head)[0], None)
 
     def test_mismatched_reply_is_not_confirmed(self):
         for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
             self.assertIsNone(self.post(reply=reply)[0], reply)
-
-    def test_dry_run_guard_in_gatekeep(self):
-        src = (ROOT / "coordinator/bin/coordq").read_text()
-        self.assertIn("if not a.dry_run:\n                post_size_status(", src)
 
 
 if __name__ == "__main__":
