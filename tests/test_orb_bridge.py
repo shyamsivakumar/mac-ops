@@ -112,5 +112,5 @@ class OrbBridgeTests(unittest.TestCase):
                     self.assertEqual((code, json.loads(payload)), (0, route.return_value))
                 else:
                     route = lambda tool, args, project=None, cwd=None: ({"thread": {"threadId": "T-x"}} if tool == "t3_thread_launch" else None)
-                    with patch.object(module.orb_bridge, "call", side_effect=route), patch.object(module, "run", return_value=json.dumps(dict(self.project, repositoryIdentity=None))):
+                    with patch.object(module.orb_bridge, "call", side_effect=route), patch.object(module, "run", return_value="null"):
                         self.assertEqual(function("t3_thread_launch", {"projectId": "p1"}), {"thread": {"threadId": "T-x"}})

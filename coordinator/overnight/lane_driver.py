@@ -221,7 +221,7 @@ def item_boundary(repo, item, ledger):
 def t3(tool, args):
     if orb_bridge.on():
         if tool == "t3_thread_launch":
-            project = t3("t3_project_read", {"projectId": args.get("projectId")})
+            project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
             routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
         else:
             routed = orb_bridge.call(tool, args)
