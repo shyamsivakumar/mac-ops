@@ -39,7 +39,7 @@ class OrbDispatch(unittest.TestCase):
             self.assertEqual(read(*msgs)["state"], "running", msgs)
         self.assertEqual(read(("assistant", text("error: build broke")))["state"], "failed")
         for msg in ("429 rate limit exceeded", '{"detail":"Rate limit exceeded. Limit: 24290 uncached input tokens/minute."}',
-                    "HTTP 429", "Error: 429 Too Many Requests"):
+                    "HTTP 429", "HTTP 429 Too Many Requests", "status code 429: Too Many Requests", "Error: 429 Too Many Requests"):
             with self.assertRaises(od.RateLimited): read(("assistant", text(msg)))
         for msg in ("VERDICT: PASS at a429bcd", "VERDICT: FAIL for PR #429", "line 429 of foo.js",
                     "## Findings\nnone", "See code line 429", "No rate limit was observed."):
