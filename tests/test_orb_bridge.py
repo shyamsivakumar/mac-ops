@@ -75,8 +75,9 @@ class OrbBridgeTests(unittest.TestCase):
                     with patch.object(driver.orb_bridge, "call", side_effect=status):
                         self.assertEqual(driver.idle_completed_threads(), [])
                         self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3" if state == "running" else "")
-                        filtered = driver.t3("t3_thread_list", {"projectId": "p1", "statuses": driver.LIVE_THREAD_STATUSES, "titleContains": "other"})
-                        self.assertEqual((filtered["total"], filtered["threads"]), (0, []))
+                        for more in ({"titleContains": "other"}, {"cursor": "next-page"}):
+                            filtered = driver.t3("t3_thread_list", {"projectId": "p1", "statuses": driver.LIVE_THREAD_STATUSES, **more})
+                            self.assertEqual((filtered["total"], filtered["threads"]), (0, []), more)
 
     def test_simultaneous_launches_keep_every_project(self):
         original = bridge.registry

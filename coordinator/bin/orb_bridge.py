@@ -76,11 +76,11 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
 def with_orbs(text, receipts, args):
     """Merge real T3 thread pages with the live orb records from this queue."""
     data = json.loads(text)
-    rows = thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
+    rows = [] if args.get("cursor") else thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
     needle = args.get("titleContains", "").lower()
     rows = [row for row in rows if needle in row["title"].lower()]
+    data["total"] = data.get("total", len(data.get("threads", []))) + len(rows)
     data["threads"] = rows + data.get("threads", [])
-    data["total"] = data.get("total", len(data["threads"])) + len(rows)
     return json.dumps(data)
 
 
