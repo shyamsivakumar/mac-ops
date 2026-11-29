@@ -17,8 +17,7 @@ import orb_bridge as bridge
 
 def load(name, path):
     spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(path)))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     return module
 
 
@@ -28,8 +27,7 @@ class OrbBridgeTests(unittest.TestCase):
         self.addCleanup(self.queue.cleanup)
         self.env = patch.dict(os.environ, {"ORB_DISPATCH": "1", "COORDQ_DIR": self.queue.name}, clear=False)
         self.env.start()
-        self.addCleanup(self.env.stop)
-        self.project = {"id": "p1", "title": "repo", "workspaceRoot": str(Path.home())}
+        self.addCleanup(self.env.stop); self.project = {"id": "p1", "title": "repo", "workspaceRoot": str(Path.home())}
 
     def test_off_and_local_repos_never_start_orbs(self):
         with patch.dict(os.environ, {"ORB_DISPATCH": "0"}): self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, self.project))
@@ -56,8 +54,7 @@ class OrbBridgeTests(unittest.TestCase):
     def test_live_orbs_merge_into_thread_count_and_project(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"COORDQ_DIR": root}):
             Path(root, "orb-projects.json").write_text(json.dumps({"T-live": "p1", "T-other": "p2"}))
-            def status(tool, args):
-                return {"thread": {"threadId": args["threadId"], "status": "running"}}
+            status = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
             with patch.object(bridge, "call", side_effect=status):
                 result = json.loads(bridge.with_orbs('{"total":1,"threads":[{"threadId":"local"}]}', {"ticket:owner/r#1:full-request-id": "T-live", "ticket:r#1": "T-live", "ticket:o/r#2": "mcp:x"}, {"projectId": "p1"}))
             other = bridge.thread_rows({"gate:o/r#1": "T-other"}, "p2", True)
@@ -87,16 +84,13 @@ class OrbBridgeTests(unittest.TestCase):
         with patch.object(bridge, "registry", side_effect=lambda: time.sleep(0.002) or original()):
             with patch.object(bridge.orb, "launch", side_effect=lambda brief, model, root: {"threadId": brief}):
                 with ThreadPoolExecutor(max_workers=8) as pool: launched = list(pool.map(lambda n: bridge.call("t3_thread_launch", {"message": f"T-{n}", "projectId": "p1"}, self.project), range(12)))
-        self.assertEqual(len(launched), 12)
-        self.assertEqual(len(bridge.registry()[1]), 12)
-        self.assertTrue(all(row["projectId"] == "p1" for row in bridge.registry()[1].values()))
+        self.assertEqual((len(launched), len(bridge.registry()[1]), [r["projectId"] for r in bridge.registry()[1].values()]), (12, 12, ["p1"] * 12))
 
     def test_both_dispatch_entry_points_route_to_orbs(self):
         coordq = load("orb_coordq_test", Path(BIN, "coordq"))
         driver = load("orb_driver_test", Path(BIN).parent / "overnight" / "lane_driver.py")
         with patch.object(coordq.orb_bridge, "call", return_value=None), patch.object(coordq.subprocess, "run") as run:
-            run.return_value.returncode = 0
-            run.return_value.stdout = '{"total": 0}'
+            run.return_value.returncode, run.return_value.stdout = 0, '{"total": 0}'
             self.assertEqual(coordq.t3_call("t3_thread_list", {}), (0, '{"total": 0, "threads": []}'))
         for module, function in ((coordq, coordq.t3_call), (driver, driver.t3)):
             with patch.object(module.orb_bridge, "call", return_value={"thread": {"threadId": "T-x"}}) as route:

@@ -1,45 +1,36 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl
-import json
-import os
+import fcntl, json, os, threading
 from pathlib import Path
-import threading
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
 
 WRITE_LOCK = threading.Lock()
-
 LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
 
-def receipts():
+def read_rows(filename):
+    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
     try:
-        rows = json.loads(Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), "dispatch-receipts.json").read_text())
-        return rows if isinstance(rows, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def registry():
-    path = os.path.join(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), "orb-projects.json")
-    try:
-        rows = json.loads(Path(path).read_text())
-        return (path, rows) if isinstance(rows, dict) else (path, {})
+        rows = json.loads(path.read_text())
+        return path, rows if isinstance(rows, dict) else {}
     except (OSError, ValueError):
         return path, {}
+
+
+def receipts(): return read_rows("dispatch-receipts.json")[1]
+def registry(): return read_rows("orb-projects.json")
 
 
 def remember(thread, project_id, title=None, state=None):
     """Keep another launcher's project rows, and publish this one atomically."""
     with WRITE_LOCK:
         path, _ = registry()
-        with open(path + ".lock", "a") as lock:
+        with open(str(path) + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path, rows = registry()
             rows[thread] = {"projectId": project_id, "title": title}
-            if state:
-                rows[thread]["state"] = state
-            temp = Path(path + f".{os.getpid()}.tmp")
+            if state: rows[thread]["state"] = state
+            temp = Path(f"{path}.{os.getpid()}.tmp")
             temp.write_text(json.dumps(rows))
             os.replace(temp, path)
 
@@ -93,7 +84,6 @@ def with_orbs(text, receipts, args):
 
 
 def call(tool, args, project=None, cwd=None):
-    """None means the normal T3 transport owns this call."""
     if not on():
         return None
     if tool == "t3_thread_read" and str(args.get("threadId", "")).startswith("T-"):
