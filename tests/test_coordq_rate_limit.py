@@ -27,19 +27,24 @@ class RateLimitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        with patch.dict(os.environ, {"COORDQ_DIR": cls.tmp.name,
-                                     "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
-            cls.q = load_coordq()
+        cls.env = patch.dict(os.environ, {"COORDQ_DIR": cls.tmp.name,
+                                         "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")})
+        cls.env.start()
+        cls.q = load_coordq()
         cls.logged = patch.object(cls.q, "log").start()
 
     @classmethod
     def tearDownClass(cls):
         cls.logged.stop()
+        cls.env.stop()
         cls.tmp.cleanup()
 
     def setUp(self):
-        # block_provider never shortens a block, so the scratch file is reset directly.
-        self.q.model_list.write_blocked(self.q.model_list.blocked_path(), {"blocked": {}})
+        # block_provider never shortens a block, so only the scratch file is reset.
+        path = Path(self.q.model_list.blocked_path()).resolve()
+        self.assertEqual(path.parent.resolve(), Path(self.tmp.name).resolve())
+        self.q.model_list.write_blocked(str(path), {"blocked": {}})
+        self.q.pending_blocks.clear()
 
     def block(self, failure, selection=SEL):
         """Block, then return (seconds until it expires, last log line)."""
