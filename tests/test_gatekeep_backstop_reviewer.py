@@ -129,7 +129,7 @@ class GatekeepBackstopTest(GatekeepBase):
         candidates = [e for e in events if e["kind"] == "candidate"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
-                         coordq.reviewer_model([], key=GATE_KEY))
+                         coordq.gate_model([], key=GATE_KEY))
 
     def test_no_skip_is_reported(self):
         events = self.candidates()
@@ -138,7 +138,7 @@ class GatekeepBackstopTest(GatekeepBase):
 
     def test_the_backstop_line_is_logged_once(self):
         self.candidates()
-        expected = coordq.reviewer_model([], key=GATE_KEY)
+        expected = coordq.gate_model([], key=GATE_KEY)
         lines = [line for line in self.errors.splitlines() if "backstop " in line]
         self.assertEqual(len(lines), 1)
         self.assertIn(f"backstop {REPO}#7: executed model unavailable", lines[0])
@@ -202,7 +202,7 @@ class GatekeepQueueTest(GatekeepBase):
         gates = [item for item in queue["items"] if item["tool"] == "t3_thread_launch"]
         self.assertEqual(len(gates), 1)
         self.assertEqual(gates[0]["args"]["modelSelection"],
-                         coordq.reviewer_model([], key=GATE_KEY))
+                         coordq.gate_model([], key=GATE_KEY))
 
     def test_a_gated_head_is_not_stuck(self):
         for _ in range(coordq.STUCK_COUNT):
