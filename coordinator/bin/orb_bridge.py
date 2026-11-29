@@ -42,9 +42,8 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         if not isinstance(thread, str) or not thread.startswith("T-"):
             continue
         result = call("t3_thread_read", {"threadId": thread})
-        if isinstance(result, dict) and result["thread"]["status"] == "failed":
-            continue
-        if not isinstance(result, dict) or result["thread"]["status"] not in (statuses or {"running", "starting", "preparing", "queued", "waiting"}):
+        live = {"running", "starting", "preparing", "queued", "waiting"}
+        if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
         row = {"threadId": thread, "title": title, "clientRequestId": title, "projectId": projects.get(thread)}
         if not project_id and all_projects or project_id and projects.get(thread) == project_id:
