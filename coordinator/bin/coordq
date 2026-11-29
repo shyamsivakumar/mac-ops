@@ -1758,7 +1758,7 @@ def active_lanes(rows, occupied, pr_refs, prs):
     return active, find
 
 
-def lane_candidates(rows, occupied, pr_refs=None, build_here=(), prs=None, limits=None):
+def lane_candidates(rows, occupied, pr_refs=None, build_here=(), prs=None, limits=None, ceilings=None):
     """The stage:todo tickets the refill may start, in board order.
 
     A lane is busy when a live lane thread works it, or when an open,
@@ -1784,22 +1784,31 @@ def lane_candidates(rows, occupied, pr_refs=None, build_here=(), prs=None, limit
         repo = row["repository"]["nameWithOwner"]
         if repo in build_here:
             skipped[repo] = skipped.get(repo, 0) + stage_todo(row)
-        elif (stage_todo(row) and len(active.get(repo, ())) < (limits or {}).get(repo, 1)
+        elif (stage_todo(row) and len(active.get(repo, ())) < effective_ceilings(limits, ceilings).get(repo, 1)
                 and find(f"{repo}#{row['number']}") not in active.get(repo, ())):
             selected.append((sum(1 for _, _, other in selected if other["repository"] == row["repository"]), len(selected), row))
     for repo, count in skipped.items():
         if count:
             log(f"refill: skipped {count} build-here tickets in {repo}")
-    return Candidates([row for _, _, row in sorted(selected, key=lambda item: item[:2])], rows, build_here, active, limits)
+    return Candidates([row for _, _, row in sorted(selected, key=lambda item: item[:2])], rows, build_here, active, limits, ceilings)
+
+
+def effective_ceilings(limits, ceilings):
+    merged = dict(limits or {})
+    for repo, value in (ceilings or {}).items():
+        if type(value) is int:
+            merged[repo] = max(merged.get(repo, 1), value)
+    return merged
 
 
 class Candidates(list):
-    def __init__(self, selected, rows, build_here, active, limits):
+    def __init__(self, selected, rows, build_here, active, limits, ceilings=None):
         super().__init__(selected)
         self.rows = rows
         self.build_here = build_here
         self.active = active
         self.limits = limits
+        self.ceilings = effective_ceilings(limits, ceilings)
 
 
 def empty_board_reason(rows, build_here):
@@ -1834,7 +1843,8 @@ def board_candidates():
         log(f"refill: #{row['number']} is stage:started with no live thread or open PR")
     build_here = {repo for repo, entry in cfg["repos"].items() if entry.get("build") == "here"}
     limits = {repo: max(1, n) if type(n := entry.get("lanes")) is int else 1 for repo, entry in cfg["repos"].items()}
-    return lane_candidates(rows, occupied, pr_refs, build_here, prs, limits)
+    ceilings = {repo: max(limits[repo], n) for repo, entry in cfg["repos"].items() if type(n := entry.get("lanesMax")) is int}
+    return lane_candidates(rows, occupied, pr_refs, build_here, prs, limits, ceilings)
 
 
 def ticket_start(repo, number, dry_run, alongside=False):
@@ -2036,7 +2046,8 @@ def refill(a):
         examined = 0
         seen = {candidate_key(candidate) for candidate in candidates}
         pass_refusals = []
-        for candidate in candidates:
+        tried = set()
+        for candidate, high in [(c, False) for c in candidates] + [(c, True) for c in candidates]:
             if attempted >= REFILL_MAX:
                 log(f"refill stopped: the pass attempt budget of {REFILL_MAX} is spent")
                 break
@@ -2045,12 +2056,14 @@ def refill(a):
                 break
             repo = candidate["repository"]["nameWithOwner"]
             active = candidates.active.get(repo, ())
-            if started.get(repo, 0) >= candidates.limits.get(repo, 1) - len(active) or tries.get(repo, 0) >= 5:
-                continue
+            lanes = (candidates.ceilings if high else candidates.limits).get(repo, 1)
             key = candidate_key(candidate)
+            if started.get(repo, 0) >= lanes - len(active) or tries.get(repo, 0) >= 5 or key in tried:
+                continue
             board_state = candidate_state(candidate, active)
             prior = unchanged_refusal(refusals, key, board_state, time.time())
             if prior:
+                tried.add(key)
                 skipped += 1
                 examined += 1
                 continue
@@ -2072,6 +2085,7 @@ def refill(a):
             number = candidate["number"]
             code, out = ticket_start(repo, number, a.dry_run, bool(active) or started.get(repo, 0) > 0)
             attempted += 1
+            tried.add(key)
             examined += 1
             if code != 0:
                 if is_refusal(code, out):
