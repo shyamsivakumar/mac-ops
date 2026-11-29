@@ -34,6 +34,9 @@ class SizeStatusTests(unittest.TestCase):
 
     EVENT = {"size": "ok", "lines": 40, "files": 2, "whole": False, "number": 20}
 
+    def setUp(self):
+        self.q.save({"next": 1, "items": []})
+
     def post(self, event=None, repo="shyamsivakumar/mac-ops", head=HEAD, rc=0, reply=None):
         event = dict(self.EVENT, **(event or {}))
         state = "success" if event.get("size") == "ok" or event.get("whole") is True else "failure"
@@ -59,10 +62,17 @@ class SizeStatusTests(unittest.TestCase):
         self.assertEqual(result, "failure")
         self.assertIn("183 code lines", self.fields(run)["description"])
 
-    def test_gate_whole_overrides(self):
-        result, run = self.post({"size": "over_cap", "lines": 183, "files": 3, "whole": True})
-        self.assertEqual(result, "success")
-        self.assertIn("gate:whole override", self.fields(run)["description"])
+    def test_gate_whole_overrides_including_recut_sized_prs(self):
+        for n, event in enumerate(({"size": "over_cap", "lines": 183, "files": 3, "whole": True},
+                                   {"size": "over_cap", "lines": 400, "files": 5, "whole": True})):
+            event = {**event, "number": 20 + n}
+            result, run = self.post(event)
+            self.assertEqual((result, "gate:whole override" in self.fields(run)["description"]), ("success", True), event)
+
+    def test_unchanged_verdict_is_not_reposted(self):
+        self.assertEqual(self.post()[1].call_count, 1)
+        self.assertEqual(self.post()[1].call_count, 0)  # same head and state
+        self.assertEqual(self.post({"lines": 183, "size": "over_cap"})[1].call_count, 1)  # state changed
 
     def test_other_repo_or_bad_head_posts_nothing(self):
         for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
