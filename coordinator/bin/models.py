@@ -241,8 +241,8 @@ def load():
         raise ModelsError(f"{path()} does not exist") from e
 
 
-def entries(list_name):
-    return load()[list_name]
+def entries(list_name, table=None):
+    return (load() if table is None else table)[list_name]
 
 
 def identity(selection):
@@ -321,7 +321,7 @@ def expiry(entry):
     return math.inf if until is None else until
 
 
-def known_identities():
+def known_identities(table=None):
     """Every blocked-store identity a list can produce.
 
     An entry whose key is not one of these names a model no list carries any
@@ -329,7 +329,7 @@ def known_identities():
     router entry is known by its own route (`router:<chain>`) as well as by
     each Morph model in its chains."""
     known = set()
-    catalog = load()
+    catalog = load() if table is None else table
     for name in LISTS:
         for entry in catalog[name]:
             known |= entry_identities(entry)
@@ -345,10 +345,15 @@ def ended_cooldown(entry, now):
     return isinstance(entry, dict) and bool(entry.get("cooldown")) and expiry(entry) <= now
 
 
-def blocked_identities():
+def blocked_identities(table=False):
+    """The identities that block now. `table` False (the default) reads the
+    model list to drop stale rows. A caller that already found the list
+    unreadable passes `None`, and every unexpired row then blocks, because an
+    unreadable list must never free a provider that was blocked on purpose."""
     now = time.time()
     blocked = read_blocked_file(blocked_path())["blocked"]
-    return {key for key in set(blocked) & known_identities() if not ended_cooldown(blocked[key], now)}
+    keys = set(blocked) if table is None else set(blocked) & known_identities(table or None)
+    return {key for key in keys if not ended_cooldown(blocked[key], now)}
 
 
 def blocked_at(entry):
@@ -455,7 +460,7 @@ def is_blocked(selection, blocked=None):
     return identity(selection) in blocked
 
 
-def in_order(list_name, preferred=None, task_type=None):
+def in_order(list_name, preferred=None, task_type=None, table=None):
     """The entries of a list: the preferred id first, then the entries whose
     `leads` names the task type, then the rest, each group in list order.
 
@@ -467,7 +472,7 @@ def in_order(list_name, preferred=None, task_type=None):
         return 1 if task_type in entry.get("leads", ()) else 2
 
     listed = [
-        e for e in entries(list_name)
+        e for e in entries(list_name, table)
         if e["id"] == preferred or task_type is None or "only" not in e or task_type in e["only"]
     ]
     return sorted(listed, key=rank)

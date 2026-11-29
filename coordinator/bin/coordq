@@ -2640,12 +2640,21 @@ def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
     global LAST_REVIEW_MODELS, LAST_MODEL_TABLE
     blocked = set(blocked) | {model_list.identity(pending[0]) for pending in pending_blocks}
     try:
-        blocked.update(model_list.blocked_identities())
         table = model_list.load()
-        LAST_REVIEW_MODELS = model_list.in_order("review")
-        LAST_MODEL_TABLE = table
     except (OSError, ValueError, model_list.ModelsError):
-        pass
+        # The table is unreadable: keep every persisted block, since a block
+        # that cannot be checked against the table must still hold.
+        try:
+            blocked.update(model_list.blocked_identities(None))
+        except (OSError, ValueError, model_list.ModelsError):
+            return None
+    else:
+        try:
+            blocked.update(model_list.blocked_identities(table))
+        except (OSError, ValueError, model_list.ModelsError):
+            return None
+        LAST_REVIEW_MODELS = model_list.in_order("review", table=table)
+        LAST_MODEL_TABLE = table
     review = LAST_REVIEW_MODELS or ()
     if not review:
         return None

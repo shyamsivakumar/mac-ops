@@ -71,13 +71,24 @@ class GateReviewerTests(unittest.TestCase):
         self.assertNotIn(self.m.vendor_of(self.q.gate_model(["gpt-6.2-sol"])), ("openai", "anthropic"))
 
     def test_unreadable_table_uses_only_last_good_reviewers(self):
+        # The production failure surface is the table read itself.
         self.q.gate_model([])
-        with patch.object(self.m, "in_order", side_effect=OSError("unreadable")):
+        self.m.block_provider(KIMI, time.time() + 600)
+        with patch.object(self.m, "load", side_effect=OSError("unreadable")) as unreadable:
             self.assertEqual(self.q.gate_model([]), ASTRA)
+            # Morph is the builder's vendor and would win the rotation if its
+            # exclusion were lost; it must be excluded from the cached pick.
+            picked = self.q.gate_model([KIMI["model"]], key="gate:o/r#7:" + "a" * 40)
+            self.assertIsNotNone(picked)
             for selection in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
                 self.m.block_provider(selection, time.time() + 600)
-            self.assertNotIn(self.m.vendor_of(self.q.gate_model(["gpt-6.2-sol"])), ("openai", "anthropic"))
-        with patch.object(self.q, "LAST_REVIEW_MODELS", None), patch.object(self.m, "in_order", side_effect=OSError("unreadable")):
+            fallback = self.q.gate_model(["gpt-6.2-sol"])
+            unreadable.assert_called()
+        # Vendor lookups need a readable table; the choices were made without one.
+        self.assertNotEqual(self.m.vendor_of(picked), "moonshot")
+        self.assertIsNotNone(fallback)
+        self.assertNotIn(self.m.vendor_of(fallback), ("openai", "anthropic"))
+        with patch.object(self.q, "LAST_REVIEW_MODELS", None), patch.object(self.m, "load", side_effect=OSError("unreadable")):
             self.assertIsNone(self.q.gate_model([]))
 
     def test_cached_fallback_keeps_builder_vendor_without_table_reads(self):
@@ -91,6 +102,15 @@ class GateReviewerTests(unittest.TestCase):
             selection = self.q.gate_model(["gpt-6.2-sol"], key="gate:o/r#7:" + "a" * 40)
         self.assertIsNotNone(selection)
         self.assertNotIn(self.m.vendor_of(selection), ("openai", "anthropic"))
+
+    def test_table_failure_does_not_hide_a_persisted_block(self):
+        self.q.gate_model([])
+        self.m.block_provider(ASTRA, time.time() + 600)
+        self.m.block_provider(ASTRA_SUB, time.time() + 600)
+        with patch.object(self.m, "load", side_effect=OSError("unreadable")):
+            self.assertEqual(self.q.gate_model([]), OPUS)
+            self.m.block_provider(OPUS, time.time() + 600)
+            self.assertNotIn(self.q.gate_model([]), (ASTRA, ASTRA_SUB, OPUS))
 
     def test_dry_run_does_not_flush_pending_cooldowns(self):
         with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"COORDQ_DIR": scratch}), patch.object(self.q, "DIR", scratch):
