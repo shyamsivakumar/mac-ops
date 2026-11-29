@@ -1,0 +1,79 @@
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BIN = str(Path(__file__).resolve().parents[1] / "coordinator" / "bin")
+sys.path.insert(0, BIN)
+import orb_bridge as bridge
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(path)))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class OrbBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {"ORB_DISPATCH": "1"}, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.project = {"id": "p1", "title": "repo", "workspaceRoot": str(Path.home())}
+
+    def test_off_and_local_repos_never_start_orbs(self):
+        with patch.dict(os.environ, {"ORB_DISPATCH": "0"}):
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, self.project))
+        for name in ("mac-ops", "openscan", "CineJar", "recoup", "tunerise", "catalouge"):
+            p = dict(self.project, repositoryIdentity={"displayName": "shyamsivakumar/" + name})
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
+        with patch.dict(os.environ, {"ORB_REPOS": "other"}):
+            self.assertIsNone(bridge.call("t3_thread_launch", {}, self.project))
+
+    def test_launch_and_read_keep_the_existing_thread_shape(self):
+        with tempfile.TemporaryDirectory() as root:
+            amp = Path(root, "amp")
+            amp.write_text("#!/bin/sh\nif [ \"$2\" = export ]; then printf '%s' \"$FAKE_EXPORT\"; else echo https://ampcode.com/threads/T-abc; fi\n")
+            amp.chmod(0o755)
+            with patch.dict(os.environ, {"AMP_BIN": str(amp), "FAKE_EXPORT": json.dumps({"messages": [{"role": "assistant", "content": [{"type": "text", "text": "final report"}]}]})}):
+                out = bridge.call("t3_thread_launch", {"projectId": "p1", "title": "gate: o/r#1", "message": "review"}, self.project)
+                self.assertEqual(out["thread"]["threadId"], "T-abc")
+                self.assertEqual(out["thread"]["status"], "running")
+                read = bridge.call("t3_thread_read", {"threadId": "T-abc"})
+                self.assertEqual(read["thread"]["status"], "completed")
+                self.assertEqual(read["items"][0]["text"], "final report")
+
+    def test_live_orbs_merge_into_thread_count_and_project(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"COORDQ_DIR": root}):
+            Path(root, "orb-projects.json").write_text(json.dumps({"T-live": "p1", "T-other": "p2"}))
+            def status(tool, args):
+                return {"thread": {"threadId": args["threadId"], "status": "running"}}
+            with patch.object(bridge, "call", side_effect=status):
+                result = json.loads(bridge.with_orbs('{"total":1,"threads":[{"threadId":"local"}]}', {"ticket:r#1": "T-live", "ticket:o/r#2": "mcp:x"}, {"projectId": "p1"}))
+            self.assertEqual(result["total"], 2)
+            self.assertEqual([x["threadId"] for x in result["threads"]], ["T-live", "local"])
+            self.assertEqual(bridge.thread_rows({"gate:o/r#1": "T-other"}, "p2", True)[0]["projectId"], "p2")
+
+    def test_both_dispatch_entry_points_route_to_orbs(self):
+        coordq = load("orb_coordq_test", Path(BIN, "coordq"))
+        driver = load("orb_driver_test", Path(BIN).parent / "overnight" / "lane_driver.py")
+        with patch.object(coordq.orb_bridge, "call", return_value=None), patch.object(coordq.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '{"total": 0}'
+            self.assertEqual(coordq.t3_call("t3_thread_list", {}), (0, '{"total": 0, "threads": []}'))
+        for module, function in ((coordq, coordq.t3_call), (driver, driver.t3)):
+            with patch.object(module.orb_bridge, "call", return_value={"thread": {"threadId": "T-x"}}) as route:
+                if module is coordq:
+                    with patch.object(module, "orb_project", return_value=self.project):
+                        code, payload = function("t3_thread_launch", {"projectId": "p1"})
+                    self.assertEqual((code, json.loads(payload)), (0, route.return_value))
+                else:
+                    route = lambda tool, args, project=None, cwd=None: ({"thread": {"threadId": "T-x"}} if tool == "t3_thread_launch" else None)
+                    with patch.object(module.orb_bridge, "call", side_effect=route), patch.object(module, "run", return_value=json.dumps(self.project)):
+                        self.assertEqual(function("t3_thread_launch", {"projectId": "p1"}), {"thread": {"threadId": "T-x"}})
