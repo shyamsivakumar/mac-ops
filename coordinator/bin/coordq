@@ -2948,22 +2948,31 @@ SIZE_STATUS_CONTEXT = "mac-ops/size"
 
 
 def post_size_status(repo, head, event):
-    """Post the size verdict as a commit status that branch protection can require."""
+    """Post the size verdict as a commit status that branch protection can require.
+
+    Success needs a known size class, whole-number counts and a boolean override;
+    anything else posts nothing, so a required check keeps the merge held."""
     if repo not in SIZE_STATUS_REPOS or not re.fullmatch(r"[0-9a-f]{40}", str(head or "")):
         return None
-    ok = event.get("size") == "ok" or bool(event.get("whole"))
-    note = f"{event.get('lines')} code lines in {event.get('files')} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
-    note += "; gate:whole override" if event.get("whole") and event.get("size") != "ok" else ""
+    size, lines, files, whole = event.get("size"), event.get("lines"), event.get("files"), event.get("whole")
+    counts = all(type(n) is int and n >= 0 for n in (lines, files))
+    if size not in ("ok", "over_cap", "recut") or not counts or type(whole) is not bool:
+        print(stamped(f"size status for {repo}@{head[:8]} not posted: unreadable size verdict"), file=sys.stderr)
+        return None
+    state = "success" if size == "ok" or whole else "failure"
+    note = f"{lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
+    note += "; gate:whole override" if whole and size != "ok" else ""
     try:
         run = gh_gateway.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
-                              "-f", f"state={'success' if ok else 'failure'}", "-f", f"context={SIZE_STATUS_CONTEXT}",
-                              "-f", f"description={note[:140]}"], timeout=40, fresh=True)
+                              "-f", f"state={state}", "-f", f"context={SIZE_STATUS_CONTEXT}",
+                              "-f", f"description={note[:140]}"], timeout=15, fresh=True)
+        reply = json.loads(run.stdout or "null") if not run.returncode else None
     except Exception as exc:  # best effort: a missing status holds the merge, it never stops the gate
-        run = subprocess.CompletedProcess([], 1, "", f"{type(exc).__name__}: {exc}")
-    if run.returncode:
-        print(stamped(f"size status for {repo}@{head[:8]} not posted: {(run.stderr or '').strip()[:200]}"), file=sys.stderr)
+        run, reply = subprocess.CompletedProcess([], 1, "", f"{type(exc).__name__}: {exc}"), None
+    if not isinstance(reply, dict) or reply.get("state") != state or reply.get("context") != SIZE_STATUS_CONTEXT:
+        print(stamped(f"size status for {repo}@{head[:8]} not confirmed: {(run.stderr or 'reply did not match').strip()[:200]}"), file=sys.stderr)
         return None
-    return "success" if ok else "failure"
+    return state
 
 
 def pr_size(repo, number, pr):

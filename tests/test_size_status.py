@@ -1,4 +1,5 @@
 import importlib.machinery
+import json
 import importlib.util
 import os
 import subprocess
@@ -31,8 +32,10 @@ class SizeStatusTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def post(self, event, repo="shyamsivakumar/mac-ops", head=HEAD, rc=0):
-        done = subprocess.CompletedProcess([], rc, "{}", "boom" if rc else "")
+    def post(self, event, repo="shyamsivakumar/mac-ops", head=HEAD, rc=0, reply=None):
+        state = "success" if event.get("size") == "ok" or event.get("whole") is True else "failure"
+        body = json.dumps(reply if reply is not None else {"state": state, "context": "mac-ops/size"})
+        done = subprocess.CompletedProcess([], rc, body, "boom" if rc else "")
         with patch.object(self.q.gh_gateway, "run", return_value=done) as run:
             result = self.q.post_size_status(repo, head, event)
         return result, run
@@ -72,11 +75,26 @@ class SizeStatusTests(unittest.TestCase):
         with patch("sys.stderr") as err:
             result, _ = self.post({"size": "ok", "lines": 1, "files": 1, "whole": False}, rc=1)
         self.assertIsNone(result)
-        self.assertTrue(any("not posted" in str(c) for c in err.write.call_args_list))
+        self.assertTrue(any("not confirmed" in str(c) for c in err.write.call_args_list))
 
     def test_timeout_returns_none(self):
         with patch.object(self.q.gh_gateway, "run", side_effect=subprocess.TimeoutExpired("gh", 40)):
-            self.assertIsNone(self.q.post_size_status("shyamsivakumar/mac-ops", HEAD, {"size": "ok"}))
+            self.assertIsNone(self.q.post_size_status("shyamsivakumar/mac-ops", HEAD, {"size": "ok", "lines": 1, "files": 1, "whole": False}))
+
+    def test_unreadable_verdicts_post_nothing(self):
+        bad = ({"size": "ok"}, {"size": "ok", "lines": -1, "files": 1, "whole": False},
+               {"size": "ok", "lines": True, "files": 1, "whole": False},
+               {"size": "huge", "lines": 1, "files": 1, "whole": False},
+               {"size": "over_cap", "lines": 183, "files": 3, "whole": "false"})
+        for event in bad:
+            result, run = self.post(event)
+            self.assertIsNone(result, event)
+            run.assert_not_called()
+
+    def test_mismatched_reply_is_not_confirmed(self):
+        for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
+            result, _ = self.post({"size": "ok", "lines": 1, "files": 1, "whole": False}, reply=reply)
+            self.assertIsNone(result, reply)
 
     def test_dry_run_guard_in_gatekeep(self):
         src = (ROOT / "coordinator/bin/coordq").read_text()
