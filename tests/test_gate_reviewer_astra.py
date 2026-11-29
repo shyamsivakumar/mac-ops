@@ -1,3 +1,4 @@
+import argparse
 import importlib.machinery
 import importlib.util
 import os
@@ -67,6 +68,25 @@ class GateReviewerTests(unittest.TestCase):
             self.m.block_provider(sel, time.time() + 600)
         self.assertIsNotNone(self.q.gate_model(["gpt-6.2-sol"]))
         self.assertNotIn(self.m.vendor_of(self.q.gate_model(["gpt-6.2-sol"])), ("openai", "anthropic"))
+
+    def test_unreadable_table_uses_only_last_good_reviewers(self):
+        self.q.gate_model([])
+        with patch.object(self.m, "in_order", side_effect=OSError("unreadable")):
+            self.assertEqual(self.q.gate_model([]), ASTRA)
+            for selection in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
+                self.m.block_provider(selection, time.time() + 600)
+            self.assertNotIn(self.m.vendor_of(self.q.gate_model(["gpt-6.2-sol"])), ("openai", "anthropic"))
+        with patch.object(self.q, "LAST_REVIEW_MODELS", None), patch.object(self.m, "in_order", side_effect=OSError("unreadable")):
+            self.assertIsNone(self.q.gate_model([]))
+
+    def test_dry_run_does_not_flush_pending_cooldowns(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"COORDQ_DIR": scratch}), patch.object(self.q, "DIR", scratch):
+            self.q.pending_blocks.append((KIMI, LIVE, "gate:r#1:" + "a" * 40))
+            Path(scratch, "gatekeep-config.json").write_text('{"repos": {}}')
+            with patch.object(self.q, "gate_candidates", return_value=[]):
+                self.q.cmd_gatekeep(argparse.Namespace(config=str(Path(scratch, "gatekeep-config.json")), dry_run=True))
+            self.assertNotIn(self.m.identity(KIMI), self.blocked())
+            self.assertEqual(len(self.q.pending_blocks), 1)
 
     def test_rate_limited_gate_cools_the_provider_and_moves_to_the_gate_reviewer(self):
         self.q.block_quota_provider(KIMI, LIVE, "gate:r#1:" + "a" * 40)
