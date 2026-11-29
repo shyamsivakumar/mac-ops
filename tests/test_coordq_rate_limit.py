@@ -55,6 +55,10 @@ class RateLimitTests(unittest.TestCase):
         self.assertTrue(110 <= left <= 120, left)
         self.assertIn("cooled provider pi:morph-kimik31 for 120s: rate limit exceeded", logged[0])
 
+    def test_provider_429_required_not_plain_failure_text(self):
+        self.assertEqual(self.q.rate_limited({"error": {"message": "Too many requests"}}), False)
+        self.assertEqual(self.q.rate_limited({"error": {"code": 429, "message": "Too many requests"}}), "too many requests")
+
     def test_quota_failure_still_blocks_one_hour(self):
         left, logged = self.block(QUOTA)
         self.assertTrue(3500 <= left <= 3600, left)
