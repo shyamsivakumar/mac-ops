@@ -1,0 +1,78 @@
+import importlib.machinery
+import importlib.util
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+KIMI = {"instanceId": "pi", "model": "morph/morph-kimik31"}
+ASTRA = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+ASTRA_SUB = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+OPUS = {"instanceId": "anthropic-api", "model": "anthropic/claude-opus-5-5"}
+LIVE = {"thread": {"latestRunId": "r1", "status": "failed"},
+        "recentRuns": [{"runId": "r1", "status": "failed", "error": {"code": 429, "message": "Rate limit exceeded. Limit: 24290 uncached input tokens/minute."}}]}
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(ROOT / path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class GateReviewerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        env = {"COORDQ_DIR": self.tmp.name, "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}
+        self.patches = [patch.dict(os.environ, env), patch("sys.stderr")]
+        for p in self.patches:
+            p.start()
+        self.q = load("coordq_gate", "coordinator/bin/coordq")
+        self.m = self.q.model_list
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def blocked(self):
+        return self.m.read_blocked_file(self.m.blocked_path())["blocked"]
+
+    def test_gate_is_astra_whatever_the_builder_vendor(self):
+        sol = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
+        self.assertEqual(self.q.gate_model(sol), ASTRA)
+        self.assertEqual(self.q.gate_model([{"providerInstanceId": "pi", "model": "morph/morph-dsv41flash"}]), ASTRA)
+
+    def test_opus_only_when_astra_is_blocked(self):
+        self.m.block_provider(ASTRA, time.time() + 600)
+        self.assertEqual(self.q.gate_model([]), ASTRA_SUB)
+        self.m.block_provider(ASTRA_SUB, time.time() + 600)
+        self.assertEqual(self.q.gate_model([]), OPUS)
+
+    def test_prereview_vendor_does_not_keep_astra_from_gating(self):
+        self.assertEqual(self.q.gate_model([], exclude_vendors=("openai",)), ASTRA)
+
+    def test_prereview_still_rotates_and_skips_the_builder_vendor(self):
+        kimi = self.q._pick_reviewer(["gpt-6.2-sol"])
+        self.assertEqual(self.m.vendor_of(kimi), "moonshot")
+        self.m.block_provider(KIMI, time.time() + 600)
+        self.assertEqual(self.m.vendor_of(self.q._pick_reviewer(["gpt-6.2-sol"])), "google")
+
+    def test_every_gate_vendor_blocked_falls_back_to_the_rotated_rule(self):
+        for sel in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
+            self.m.block_provider(sel, time.time() + 600)
+        self.assertIsNotNone(self.q.gate_model(["gpt-6.2-sol"]))
+        self.assertNotIn(self.m.vendor_of(self.q.gate_model(["gpt-6.2-sol"])), ("openai", "anthropic"))
+
+    def test_rate_limited_gate_cools_the_provider_and_moves_to_the_gate_reviewer(self):
+        self.q.block_quota_provider(KIMI, LIVE, "gate:r#1:" + "a" * 40)
+        self.assertIn(self.m.identity(KIMI), self.blocked())
+        self.assertEqual(self.q.gate_model([]), ASTRA)
+
+
+if __name__ == "__main__":
+    unittest.main()

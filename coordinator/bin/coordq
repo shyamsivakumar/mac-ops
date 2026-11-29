@@ -2579,8 +2579,23 @@ def reviewer_model(models, key=None, exclude_vendors=()):
 _DEFAULT_REVIEWER_MODEL = reviewer_model
 
 
+GATE_ORDER = ("openai", "anthropic")
+
+
+def gate_model(models=None, key=None, exclude_vendors=()):
+    """The merge gate reviewer: Astra for every PR whatever the builder's vendor,
+    Opus only when Astra is blocked, then the rotated rule. `exclude_vendors` is
+    honoured only on that last fallback, so a prereview vendor never keeps Astra
+    from gating."""
+    blocked = model_list.blocked_identities()
+    for entry in model_list.in_order("review"):
+        if entry["vendor"] in GATE_ORDER and not model_list.entry_blocked(entry, blocked):
+            return entry["selection"]
+    return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
+
+
 def _pick_reviewer(models, key=None, exclude_vendors=()):
-    """Call `reviewer_model` with rotation kwargs, keeping 1-arg test doubles working."""
+    """The pre-read reviewer: a vendor other than the builder's, rotated by `key`."""
     if reviewer_model is _DEFAULT_REVIEWER_MODEL:
         return reviewer_model(models, key=key, exclude_vendors=exclude_vendors)
     try:
@@ -2651,9 +2666,42 @@ def rate_limit_failure(value):
     return failure_word(value, RATE_LIMIT_WORDS)
 
 
+RATE_LIMIT_MARKERS = ("rate limit exceeded", "rate limit reached", "too many requests")
+RATE_LIMIT_BLOCK_SECONDS = 120
+
+
+def rate_limited(failure):
+    """The marker of a per-minute 429, or False. A quota failure is not a rate limit."""
+    if quota_failure(failure):
+        return False
+    if isinstance(failure, str):
+        try:
+            failure = json.loads(failure)
+        except ValueError:
+            return False
+    if not isinstance(failure, dict):
+        return False
+    if "thread" in failure:
+        thread = failure.get("thread") or {}
+        runs = failure.get("recentRuns") or []
+        failure = next((run for run in runs if run.get("runId") == thread.get("latestRunId")), thread)
+    error = failure.get("error")
+    text = " ".join(str(error.get(f) or "") for f in ("code", "message")) if isinstance(error, dict) else str(error or "")
+    if failure.get("status") == "failed" and not text:
+        text = json.dumps(failure)
+    return next((w for w in RATE_LIMIT_MARKERS if w in text.lower()), False)
+
+
 def block_quota_provider(selection, failure, key):
     word = quota_failure(failure)
     if not word:
+        marker = rate_limited(failure)
+        if not marker:
+            return
+        # A per-minute cap clears on its own, so the block is short. A longer
+        # block already on the provider (a quota) is kept by block_provider.
+        model_list.block_provider(selection, time.time() + RATE_LIMIT_BLOCK_SECONDS)
+        log(f"cooled provider {model_list.identity(selection)} for {RATE_LIMIT_BLOCK_SECONDS}s: {marker}")
         return
     model_list.block_provider(selection, time.time() + PROVIDER_BLOCK_SECONDS)
     provider = model_list.identity(selection)
@@ -3629,7 +3677,7 @@ def gate_candidates(config, rounds=None):
                 models = builder_models(thread, runs)
                 exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
-                    model = _pick_reviewer(models, key=gated_key, exclude_vendors=exclude)
+                    model = gate_model(models, key=gated_key)
                     if model is None:
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "every gate reviewer of a vendor other than the builder's is blocked"}
@@ -3828,7 +3876,13 @@ def cmd_gatekeep(a):
                             heads[key] = {**state, "givenUp": True}
                             save(queue)
                         continue
-                    model = failed_gate_reviewer(queue, key, thread_selection(data), data, event.get("builderModels", []))
+                    if rate_limited(data):
+                        # A per-minute cap is already cooling that provider; the next
+                        # gate reviewer is tried, never a park on the rate-limited one.
+                        block_quota_provider(thread_selection(data), data, key)
+                        model = gate_model(event.get("builderModels", []), key=key)
+                    else:
+                        model = failed_gate_reviewer(queue, key, thread_selection(data), data, event.get("builderModels", []))
                     if model is None:
                         if not a.dry_run:
                             heads[key] = {**state, "givenUp": True}
@@ -3840,7 +3894,7 @@ def cmd_gatekeep(a):
                     print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 if model_list.is_blocked(args["modelSelection"]):
                     exclude = prereview_vendor(queue, event["pr"], event["head"])
-                    chosen = _pick_reviewer(event.get("builderModels", []), key=key, exclude_vendors=exclude)
+                    chosen = gate_model(event.get("builderModels", []), key=key)
                     if chosen is None:
                         print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
                         continue
@@ -4031,7 +4085,7 @@ def cmd_fix(a):
 
 
 def backstop_model(thread, runs, key=None, exclude_vendors=()):
-    return _pick_reviewer([], key=key, exclude_vendors=exclude_vendors)
+    return gate_model(builder_models(thread, runs), key=key, exclude_vendors=exclude_vendors)
 
 
 def publisher_checks(repo, head, **read):
@@ -4072,7 +4126,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
             continue
         key = f"gate:{repo}#{number}:{head}"
         thread, runs = read_builder_thread(thread_id)
-        model = _pick_reviewer(builder_models(thread, runs), key=key)
+        model = gate_model(builder_models(thread, runs), key=key)
         if model is None:
             return None
         checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
