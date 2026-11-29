@@ -68,6 +68,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 # whatever its reply said, so the slot it holds goes back to the queue.
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
+import orb_bridge
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
 TASK_TYPES = BUILD_TASK_TYPES + ("fix", "review", "panel")
@@ -661,14 +662,28 @@ def call(tool, args, rules=None):
 
 def t3_call(tool, args, timeout=None):
     timeout = T3MCP_TIMEOUT if timeout is None else timeout
-    # The call is bounded: a t3mcp that hangs must not hold the tick that
-    # asked for it, and the answer says which call was skipped.
+    if orb_bridge.on():
+        routed = orb_bridge.call(tool, args, orb_project(args.get("projectId")) if tool == "t3_thread_launch" else None)
+        if routed is not None:
+            return routed if isinstance(routed, tuple) else (0, json.dumps(routed))
     try:
         run = subprocess.run([T3MCP, "call", tool, "-"], input=json.dumps(args),
                              capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 1, f"t3 call {tool} timed out after {timeout:g}s"
-    return run.returncode, (run.stdout if run.returncode == 0 else run.stderr).strip()
+    out = run.stdout if run.returncode == 0 else run.stderr
+    if not run.returncode and tool == "t3_thread_list" and orb_bridge.on():
+        out = orb_bridge.with_orbs(out.strip(), load_receipts(), args)
+    return run.returncode, out.strip()
+
+
+def orb_project(project_id):
+    try:
+        code, out = t3_call("t3_project_read", {"projectId": project_id})
+        project = json.loads(out)
+        return project if code == 0 and isinstance(project, dict) else {}
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return {}
 
 
 def live():
