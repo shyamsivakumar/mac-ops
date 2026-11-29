@@ -53,6 +53,11 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertEqual((out["thread"]["threadId"], out["thread"]["status"]), ("T-abc", "running"))
                 read = bridge.call("t3_thread_read", {"threadId": "T-abc"})
                 self.assertEqual((read["thread"]["status"], read["items"][0]["text"]), ("completed", "final report"))
+        for selected, expected in (("gpt-6.2-astra", "openai/gpt-6.2-astra"), ("openai/gpt-6.2-sol", "openai/gpt-6.2-sol"), ("anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"), ("morph/morph-dsv41flash-1017", "morph/morph-dsv41flash-1017"), ("grok-4.7", "xai/grok-4.7")):
+            with patch.object(bridge.orb, "launch", return_value={"threadId": "T-model"}) as picked:
+                bridge.call("t3_thread_launch", {"modelSelection": {"model": selected}, "projectId": "p1"}, self.project)
+                self.assertEqual(picked.call_args.args[1], expected)
+        self.assertEqual(bridge.call("t3_thread_launch", {"modelSelection": {"model": "default"}, "projectId": "p1"}, self.project)[0], 1)
         with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")):
             self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
 

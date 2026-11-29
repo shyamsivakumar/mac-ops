@@ -109,8 +109,12 @@ def call(tool, args, project=None, cwd=None):
     if not root:
         return 1, "the orb project has no workspace root"
     gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
-    model = os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL",
-                           "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    model = str((args.get("modelSelection") or {}).get("model") or "").strip()
+    for prefix, bare in (("openai/", "gpt-"), ("anthropic/", "claude-"), ("morph/", "morph-"), ("xai/", "grok-")):
+        model = prefix + model if model.startswith(bare) else model
+    if not model: model = os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
+    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
+        return 1, f"caller model {model!r} is not available on Amp"
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
