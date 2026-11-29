@@ -1,0 +1,65 @@
+{
+  "schemaVersion": "0.1",
+  "workflows": [
+    {
+      "id": "lane-shift-dispatch",
+      "name": "Lane Shift & Ticket Dispatch",
+      "purpose": "Runs one serialized coordinator shift pass to inspect open PRs, recover stalled runs, merge passing changes, and start the next ready ticket per repo.",
+      "entryPoint": {
+        "file": "coordinator/overnight/overnight",
+        "symbol": "cmd_shift",
+        "line": 1465,
+        "endLine": 1492,
+        "description": "CLI entry point that acquires the shift lock and invokes one shift cycle."
+      }
+    },
+    {
+      "id": "pr-gatekeep-review",
+      "name": "PR Gatekeep & Multi-Vendor Review",
+      "purpose": "Validates ready pull requests for size, scope, and head proof, then queues rotated non-same-vendor review or three-ballot vote threads.",
+      "entryPoint": {
+        "file": "coordinator/bin/coordq",
+        "symbol": "cmd_gatekeep",
+        "line": 3630,
+        "endLine": 3815,
+        "description": "Evaluates gate candidates across configured repositories and enqueues review threads."
+      }
+    },
+    {
+      "id": "coordinator-install-sync",
+      "name": "Coordinator Install & Drift Sync",
+      "purpose": "Installs coordinator binaries, configs, and LaunchAgents atomically from a clean main checkout matching origin/main, rolling back on smoke-check failure.",
+      "entryPoint": {
+        "file": "install_coordinator.py",
+        "symbol": "main",
+        "line": 1179,
+        "endLine": 1206,
+        "description": "CLI entry point dispatching install or status checks."
+      }
+    }
+  ],
+  "connections": [
+    {
+      "from": "lane-shift-dispatch",
+      "to": "pr-gatekeep-review",
+      "label": "Ready PR awaits independent gate verdict",
+      "type": "async",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "act_on_pr",
+          "line": 1948,
+          "endLine": 2066,
+          "description": "Checks prereview findings and gate verdict, or yields waiting for gatekeep to queue the head."
+        },
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "cmd_gatekeep",
+          "line": 3630,
+          "endLine": 3815,
+          "description": "Reads lane ledger and open PRs to queue independent gate reviews for ready heads."
+        }
+      ]
+    }
+  ]
+}

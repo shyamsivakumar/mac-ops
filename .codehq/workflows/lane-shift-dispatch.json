@@ -1,0 +1,355 @@
+{
+  "schemaVersion": "0.1",
+  "id": "lane-shift-dispatch",
+  "name": "Lane Shift & Ticket Dispatch",
+  "purpose": "Runs one serialized shift pass across configured repositories to advance open pull requests, merge passing work, and dispatch the next ready ticket.",
+  "entryPoint": {
+    "file": "coordinator/overnight/overnight",
+    "symbol": "cmd_shift",
+    "line": 1465,
+    "endLine": 1492,
+    "description": "Scheduled launchd command that acquires the shift lock and drives one pass."
+  },
+  "steps": [
+    {
+      "id": "acquire-shift-lock",
+      "name": "Acquire exclusive shift lock",
+      "purpose": "Prevents overlapping shift runs from double-dispatching or mutating the lane ledger concurrently.",
+      "category": "entry",
+      "sources": [
+        {
+          "file": "coordinator/overnight/overnight",
+          "symbol": "cmd_shift",
+          "line": 1465,
+          "endLine": 1492,
+          "description": "Takes the shift lock and executes shift_cycle before releasing."
+        },
+        {
+          "file": "coordinator/overnight/overnight",
+          "symbol": "take_shift_lock",
+          "line": 1433,
+          "endLine": 1452,
+          "description": "Atomically acquires the shared lock file and exits early if held."
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_overnight_shift_lock.py",
+          "symbol": "TestShiftLock.test_a_cycle_does_no_work_when_another_one_holds_the_lock",
+          "description": "Verifies a second shift invocation exits without acting when the lock is held."
+        }
+      ],
+      "edgeCases": [
+        {
+          "name": "Lock already held",
+          "description": "A previous shift cycle is still executing when launchd fires again.",
+          "handling": "Skips work immediately and returns without touching the board or ledger.",
+          "sources": [
+            {
+              "file": "coordinator/overnight/overnight",
+              "symbol": "take_shift_lock",
+              "line": 1433,
+              "endLine": 1452
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "refresh-board-and-health",
+      "name": "Run watchdog and refresh board snapshot",
+      "purpose": "Checks launchd/inbox health, fast-forwards clean mirrors, and loads cached or fresh GitHub ticket and PR state.",
+      "category": "data",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "run_pass",
+          "line": 3076,
+          "endLine": 3182,
+          "description": "Orchestrates watchdog, mirror fast-forward, snapshot refresh, and stall observation."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "board_snapshot",
+          "line": 140,
+          "endLine": 174,
+          "description": "Reuses a fresh cached snapshot or fetches open tickets and PRs under the API budget floor."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "watchdog",
+          "line": 2442,
+          "endLine": 2524,
+          "description": "Monitors launchd job state and inbox liveness."
+        }
+      ],
+      "inputs": [
+        {
+          "name": "ledger",
+          "type": "dict",
+          "description": "Persisted lane state from lanes-ledger.json."
+        }
+      ],
+      "outputs": [
+        {
+          "name": "snapshot",
+          "type": "dict",
+          "description": "Current tickets, open PRs, and issues per lane repository."
+        }
+      ],
+      "externalServices": [
+        {
+          "name": "GitHub CLI (gh)",
+          "purpose": "Fetch open PRs, issues, and rate-limit headroom.",
+          "operation": "gh pr list / gh issue list"
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_lane_decisions_board.py",
+          "symbol": "LedgerTests.test_a_corrupt_ledger_stops_the_pass_and_is_left_as_is",
+          "description": "Ensures a corrupt ledger aborts safely without overwriting disk state."
+        }
+      ],
+      "edgeCases": [
+        {
+          "name": "GitHub API budget below floor",
+          "description": "Remaining GitHub API quota drops below the shared reserve floor.",
+          "handling": "require_api_budget raises ApiBudgetExhausted so optional reads stop cleanly.",
+          "sources": [
+            {
+              "file": "coordinator/overnight/lane_driver.py",
+              "symbol": "require_api_budget",
+              "line": 103,
+              "endLine": 112
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "recover-dead-runs",
+      "name": "Recover dead or stalled runs",
+      "purpose": "Detects crashed or interrupted builder threads and either re-queues recovery or marks superseded work.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "recover_dead_runs",
+          "line": 2785,
+          "endLine": 2951,
+          "description": "Inspects failed runs and settles or recovers orphaned work."
+        }
+      ],
+      "externalServices": [
+        {
+          "name": "T3 Code MCP (t3mcp)",
+          "purpose": "Read thread status and recent run outcomes.",
+          "operation": "t3_thread_list / t3_thread_read"
+        }
+      ]
+    },
+    {
+      "id": "process-open-prs",
+      "name": "Advance open pull requests",
+      "purpose": "Verifies builder checks, forwards prereview or FAIL gate findings to builders, enforces the three-round cap, or hands passing PRs to merge.",
+      "category": "decision",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "act_on_pr",
+          "line": 1948,
+          "endLine": 2066,
+          "description": "Evaluates one open PR against check status, prereview findings, and gate verdict."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "gate_verdict",
+          "line": 714,
+          "endLine": 761,
+          "description": "Reads independent gate or vote3 verdict for the exact PR head."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "merge_passed_pr",
+          "line": 1651,
+          "endLine": 1690,
+          "description": "Merges passing PRs or raises a prompt-merge decision card when held."
+        }
+      ],
+      "inputs": [
+        {
+          "name": "pr",
+          "type": "dict",
+          "description": "Open PR metadata including headRefOid, mergeable state, and body."
+        }
+      ],
+      "outputs": [
+        {
+          "name": "action_result",
+          "type": "str | None",
+          "description": "Status line describing fix dispatch, merge, hold card, or skip."
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_reviewer_vendor_split.py",
+          "symbol": "GateVerdictBuilderModelTest.test_coordq_receipt_and_journal_verdict_builder_model",
+          "description": "Verifies gate verdict journaling records builder models from coordq receipts."
+        }
+      ],
+      "edgeCases": [
+        {
+          "name": "Three failed gate rounds reached",
+          "description": "A PR fails three independent review rounds without passing.",
+          "handling": "Stops sending fix rounds and raises a decisions card via gate_round_decision.",
+          "sources": [
+            {
+              "file": "coordinator/overnight/lane_driver.py",
+              "symbol": "gate_round_decision",
+              "line": 1143,
+              "endLine": 1172
+            }
+          ]
+        },
+        {
+          "name": "Prompt or skill file change held",
+          "description": "A passing PR touches prompt, skill, or playbook paths.",
+          "handling": "Does not auto-merge; publishes a manual merge decision card for Shyam.",
+          "sources": [
+            {
+              "file": "coordinator/overnight/lane_driver.py",
+              "symbol": "prompt_pass",
+              "line": 1518,
+              "endLine": 1539
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dispatch-next-ticket",
+      "name": "Unstick orphans or start next ticket",
+      "purpose": "When a repository lane has capacity and no blocking PR action, unsticks orphaned tickets or launches the next ready ticket.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "unstick",
+          "line": 2182,
+          "endLine": 2268,
+          "description": "Routes orphaned started tickets with no PR or live thread to Sol."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "start_next",
+          "line": 2127,
+          "endLine": 2155,
+          "description": "Selects the next unblocked ticket in lane order and calls ticket start."
+        }
+      ],
+      "externalServices": [
+        {
+          "name": "coordq / ticket CLI",
+          "purpose": "Queue a builder thread within the global slot cap.",
+          "operation": "ticket start"
+        }
+      ]
+    },
+    {
+      "id": "settle-merges-and-experiments",
+      "name": "Settle merges and check experiments",
+      "purpose": "Runs deferred merge passes, closes completed tickets, settles threads, and checks experiment promotions.",
+      "category": "output",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "merge_passes",
+          "line": 1884,
+          "endLine": 1888,
+          "description": "Executes merge_pass across eligible repositories."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "settle_merged_prs",
+          "line": 1788,
+          "endLine": 1826,
+          "description": "Fast-forwards local mirrors and settles threads after merges."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "check_experiments",
+          "line": 3054,
+          "endLine": 3073,
+          "description": "Checks active harness experiment promotion criteria."
+        }
+      ]
+    },
+    {
+      "id": "report-item-failures",
+      "name": "Surface pass item failures",
+      "purpose": "Raises a summary error at the end of the pass if any isolated repository or PR item boundary failed.",
+      "category": "output",
+      "sources": [
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "item_boundary",
+          "line": 203,
+          "endLine": 217,
+          "description": "Catches per-item subprocess or timeout failures without aborting sibling lanes."
+        },
+        {
+          "file": "coordinator/overnight/lane_driver.py",
+          "symbol": "item_failure_summary",
+          "line": 2582,
+          "endLine": 2585,
+          "description": "Checks whether any item failed during the pass."
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "acquire-shift-lock",
+      "to": "refresh-board-and-health",
+      "label": "Lock acquired",
+      "type": "success"
+    },
+    {
+      "from": "refresh-board-and-health",
+      "to": "recover-dead-runs",
+      "label": "Snapshot ready",
+      "type": "success"
+    },
+    {
+      "from": "recover-dead-runs",
+      "to": "process-open-prs",
+      "label": "Per repo in LANE_REPOS",
+      "type": "success"
+    },
+    {
+      "from": "process-open-prs",
+      "to": "dispatch-next-ticket",
+      "label": "Lane idle or needs unstick",
+      "type": "conditional"
+    },
+    {
+      "from": "process-open-prs",
+      "to": "settle-merges-and-experiments",
+      "label": "PRs processed",
+      "type": "success"
+    },
+    {
+      "from": "dispatch-next-ticket",
+      "to": "settle-merges-and-experiments",
+      "label": "Work dispatched",
+      "type": "success"
+    },
+    {
+      "from": "settle-merges-and-experiments",
+      "to": "report-item-failures",
+      "label": "Item boundary errors recorded",
+      "type": "failure"
+    }
+  ]
+}

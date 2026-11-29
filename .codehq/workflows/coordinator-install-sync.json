@@ -1,0 +1,274 @@
+{
+  "schemaVersion": "0.1",
+  "id": "coordinator-install-sync",
+  "name": "Coordinator Install & Drift Sync",
+  "purpose": "Installs coordinator tools, configs, and LaunchAgents atomically from a clean canonical main checkout, verifies runtime health, and reports any drift or unsourced code.",
+  "entryPoint": {
+    "file": "install_coordinator.py",
+    "symbol": "main",
+    "line": 1179,
+    "endLine": 1206,
+    "description": "Dispatches install (--dry-run) or status checks."
+  },
+  "steps": [
+    {
+      "id": "verify-clean-main-source",
+      "name": "Verify clean canonical main checkout",
+      "purpose": "Refuses to install from a linked worktree, non-main branch, dirty working tree, or commit behind fetched origin/main.",
+      "category": "entry",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "require_main_source",
+          "line": 957,
+          "endLine": 979,
+          "description": "Checks git toplevel, branch name, clean status, and exact match with refs/remotes/origin/main."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "require_real_home",
+          "line": 433,
+          "endLine": 441,
+          "description": "Prevents unintended installs against redirected test home directories."
+        }
+      ],
+      "outputs": [
+        {
+          "name": "source_sha",
+          "type": "str",
+          "description": "Verified main commit SHA matching origin/main."
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_install_coordinator.py",
+          "symbol": "TestMainSourcePin.test_a_dirty_checkout_is_refused",
+          "description": "Ensures dirty checkouts cannot install coordinator binaries."
+        },
+        {
+          "file": "tests/test_install_coordinator.py",
+          "symbol": "TestMainSourcePin.test_a_linked_worktree_is_refused",
+          "description": "Ensures linked worktrees are rejected by require_main_source."
+        }
+      ]
+    },
+    {
+      "id": "compute-pending-changes",
+      "name": "Compute pending file diff and protect local edits",
+      "purpose": "Diffs repo sources against live targets, renders LaunchAgent plists, and preserves locally edited mod files unless overwrite is requested.",
+      "category": "data",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "changes",
+          "line": 804,
+          "endLine": 848,
+          "description": "Compares desired files and modes against installed targets."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "split_local_mods",
+          "line": 860,
+          "endLine": 873,
+          "description": "Separates user-modified mod files from pending overwrites."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "plan",
+          "line": 163,
+          "endLine": 192,
+          "description": "Declares the mapping from repository coordinator files to home install paths."
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_install_coordinator.py",
+          "symbol": "TestLocalBoardConfig.test_an_installed_board_config_is_never_written_over",
+          "description": "Proves locally owned board config is preserved across installs."
+        }
+      ]
+    },
+    {
+      "id": "prepare-runtime-dirs",
+      "name": "Retire legacy jobs and prepare runtime directories",
+      "purpose": "Unloads retired LaunchAgents, archives obsolete model lists, and creates log and overnight directories safely.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "retire_jobs",
+          "line": 539,
+          "endLine": 578,
+          "description": "Unloads and removes retired LaunchAgent plists."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "ensure_log_dirs",
+          "line": 388,
+          "endLine": 409,
+          "description": "Creates log directories referenced by rendered LaunchAgent plists."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "ensure_overnight_dirs",
+          "line": 876,
+          "endLine": 892,
+          "description": "Ensures overnight state folders exist inside the coordinator directory."
+        }
+      ]
+    },
+    {
+      "id": "atomic-write-and-receipt",
+      "name": "Write files and receipt under backup transaction",
+      "purpose": "Backs up every replaced file into a unique transaction directory, writes new contents atomically, and records the install receipt.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "install",
+          "line": 991,
+          "endLine": 1092,
+          "description": "Executes transactional writes, receipt creation, health check, and rollback on failure."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "write",
+          "line": 784,
+          "endLine": 801,
+          "description": "Copies existing target to the backup transaction before atomic replacement."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "atomic_write",
+          "line": 763,
+          "endLine": 781,
+          "description": "Writes temporary file with mode bits and atomically replaces the target."
+        }
+      ]
+    },
+    {
+      "id": "verify-smoke-health",
+      "name": "Run post-install smoke checks",
+      "purpose": "Executes live CLI smoke checks against the newly installed binaries before accepting the transaction.",
+      "category": "decision",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "require_healthy",
+          "line": 922,
+          "endLine": 925,
+          "description": "Fails the transaction if any installed binary fails its smoke check."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "smoke_checks",
+          "line": 895,
+          "endLine": 919,
+          "description": "Runs smoke invocations for installed coordinator entrypoints."
+        }
+      ]
+    },
+    {
+      "id": "rollback-on-failure",
+      "name": "Restore backups on write or smoke failure",
+      "purpose": "Restores every replaced file from the backup transaction directory so a broken install never leaves half-updated tools.",
+      "category": "output",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "restore_files",
+          "line": 928,
+          "endLine": 954,
+          "description": "Rolls back files from the backup manifest when install raises."
+        }
+      ]
+    },
+    {
+      "id": "reload-launchd-and-status",
+      "name": "Reload changed LaunchAgents and audit sync status",
+      "purpose": "Bootouts and bootstraps only LaunchAgents whose plists changed, and exposes JSON sync and unsourced-code status.",
+      "category": "output",
+      "sources": [
+        {
+          "file": "install_coordinator.py",
+          "symbol": "reload_jobs",
+          "line": 668,
+          "endLine": 686,
+          "description": "Reloads changed LaunchAgent plists via launchctl."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "status",
+          "line": 1139,
+          "endLine": 1176,
+          "description": "Reports in_sync, healthy, differs, config_key_drift, and unsourced_code."
+        },
+        {
+          "file": "install_coordinator.py",
+          "symbol": "unsourced_code",
+          "line": 1124,
+          "endLine": 1136,
+          "description": "Flags live coordinator code files that do not exist in the repository."
+        }
+      ],
+      "externalServices": [
+        {
+          "name": "macOS launchctl",
+          "purpose": "Bootout and bootstrap updated LaunchAgent plists.",
+          "operation": "launchctl bootout / bootstrap"
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_install_coordinator.py",
+          "symbol": "TestLaunchdReload.test_a_changed_job_is_reloaded_with_bootout_then_bootstrap",
+          "description": "Proves changed plists reload cleanly with bootout then bootstrap."
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "verify-clean-main-source",
+      "to": "compute-pending-changes",
+      "label": "Clean main verified",
+      "type": "success"
+    },
+    {
+      "from": "compute-pending-changes",
+      "to": "prepare-runtime-dirs",
+      "label": "Pending writes computed",
+      "type": "success"
+    },
+    {
+      "from": "prepare-runtime-dirs",
+      "to": "atomic-write-and-receipt",
+      "label": "Dirs ready",
+      "type": "success"
+    },
+    {
+      "from": "atomic-write-and-receipt",
+      "to": "verify-smoke-health",
+      "label": "Files and receipt written",
+      "type": "success"
+    },
+    {
+      "from": "atomic-write-and-receipt",
+      "to": "rollback-on-failure",
+      "label": "Write error",
+      "type": "failure"
+    },
+    {
+      "from": "verify-smoke-health",
+      "to": "rollback-on-failure",
+      "label": "Smoke check failed",
+      "type": "failure"
+    },
+    {
+      "from": "verify-smoke-health",
+      "to": "reload-launchd-and-status",
+      "label": "All smoke checks healthy",
+      "type": "success"
+    }
+  ]
+}

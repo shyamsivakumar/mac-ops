@@ -1,0 +1,298 @@
+{
+  "schemaVersion": "0.1",
+  "id": "pr-gatekeep-review",
+  "name": "PR Gatekeep & Multi-Vendor Review",
+  "purpose": "Screens ready pull requests for size, scope, and proof, then queues rotated independent reviewers from other vendors for single or three-ballot merge gating.",
+  "entryPoint": {
+    "file": "coordinator/bin/coordq",
+    "symbol": "cmd_gatekeep",
+    "line": 3630,
+    "endLine": 3815,
+    "description": "CLI command run on a schedule or immediately after opening/updating a PR."
+  },
+  "steps": [
+    {
+      "id": "collect-gate-candidates",
+      "name": "Check API budget and collect ready PRs",
+      "purpose": "Skips if GitHub quota is below the shared floor; otherwise discovers ready PR heads eligible for gating or re-cut.",
+      "category": "entry",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "cmd_gatekeep",
+          "line": 3630,
+          "endLine": 3815,
+          "description": "Checks remaining GitHub API quota and iterates gate candidates."
+        },
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "gate_candidates",
+          "line": 3412,
+          "endLine": 3618,
+          "description": "Prefetches PR data, classifies size, checks readiness, and yields candidate events."
+        }
+      ],
+      "inputs": [
+        {
+          "name": "config",
+          "type": "dict",
+          "description": "Board configuration from tickets.json and optional --pr filter."
+        }
+      ],
+      "outputs": [
+        {
+          "name": "events",
+          "type": "list[dict]",
+          "description": "Skip records, recut requests, or gateable PR head events."
+        }
+      ],
+      "externalServices": [
+        {
+          "name": "GitHub CLI (gh)",
+          "purpose": "Read open PRs, changed files, checks, and comments.",
+          "operation": "gh pr list / gh api"
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_gatekeep_backstop_reviewer.py",
+          "symbol": "GatekeepQueueTest.test_two_runs_queue_one_gate",
+          "description": "Confirms repeated gatekeep passes do not queue duplicate gates for the same head."
+        }
+      ]
+    },
+    {
+      "id": "route-oversized-recut",
+      "name": "Route oversized PR to re-cut",
+      "purpose": "When a PR exceeds the runtime line or file cap without a valid partial claim, raises a card and queues a design thread to split it.",
+      "category": "output",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "cmd_gatekeep",
+          "line": 3665,
+          "endLine": 3697,
+          "description": "Raises recut decision card and enqueues RECUT_BRIEF via cmd_start."
+        },
+        {
+          "file": "coordinator/bin/gate_policy.py",
+          "symbol": "size_numbers",
+          "line": 94,
+          "endLine": 98,
+          "description": "Computes runtime code lines, proof lines, and code file counts."
+        }
+      ]
+    },
+    {
+      "id": "verify-scope-and-proof",
+      "name": "Verify ticket scope and head proof",
+      "purpose": "Confirms changed files stay within the ticket scope and runs the ticket's green proof command on the PR head when required.",
+      "category": "decision",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "scope_gate",
+          "line": 3223,
+          "endLine": 3292,
+          "description": "Validates PR diff paths against the issue's declared scope."
+        },
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "proof_gate",
+          "line": 3097,
+          "endLine": 3178,
+          "description": "Runs proofOnOpen verification on the PR head and appends proof text to the gate brief."
+        }
+      ],
+      "edgeCases": [
+        {
+          "name": "Out-of-scope file changed",
+          "description": "A PR edits files outside the ticket's In: scope.",
+          "handling": "scope_gate blocks gating and posts or raises a scope refusal until fixed.",
+          "sources": [
+            {
+              "file": "coordinator/bin/coordq",
+              "symbol": "scope_gate",
+              "line": 3223,
+              "endLine": 3292
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "run-independent-prereview",
+      "name": "Run independent pre-review pass",
+      "purpose": "Optionally queues an early review pass from a rotated non-builder vendor before committing the merge gate.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "prereview_gate",
+          "line": 3318,
+          "endLine": 3373,
+          "description": "Checks prereview eligibility and launches or checks an independent prereview thread."
+        }
+      ]
+    },
+    {
+      "id": "handle-dead-gate-retry",
+      "name": "Handle dead-gate retries and quota blocks",
+      "purpose": "Blocks quota-exhausted providers when a prior gate died without a verdict and selects a fallback reviewer up to the retry limit.",
+      "category": "decision",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "failed_gate_reviewer",
+          "line": 2717,
+          "endLine": 2723,
+          "description": "Selects the next unblocked reviewer after an infrastructure or quota failure."
+        },
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "fallback_reviewer",
+          "line": 2699,
+          "endLine": 2714,
+          "description": "Rotates cyclically to the next available reviewer from another vendor."
+        },
+        {
+          "file": "coordinator/bin/models.py",
+          "symbol": "block_provider",
+          "line": 380,
+          "endLine": 401,
+          "description": "Records temporary provider blocks in blocked-providers.json."
+        }
+      ],
+      "edgeCases": [
+        {
+          "name": "Retry limit exceeded",
+          "description": "Gate threads terminate without a verdict past GATE_RETRY_LIMIT.",
+          "handling": "Marks the head givenUp in queue state so it stops retrying until a new head is pushed.",
+          "sources": [
+            {
+              "file": "coordinator/bin/coordq",
+              "symbol": "cmd_gatekeep",
+              "line": 3745,
+              "endLine": 3757
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "select-rotated-reviewers",
+      "name": "Select rotated multi-vendor reviewer or vote3 ballots",
+      "purpose": "Deterministically rotates across non-builder vendors, excludes the prereview vendor on single-gate runs, and diversifies three-ballot vote3 panels across distinct vendors.",
+      "category": "logic",
+      "sources": [
+        {
+          "file": "coordinator/bin/models.py",
+          "symbol": "reviewers",
+          "line": 528,
+          "endLine": 542,
+          "description": "Returns unblocked reviewers filtered by vendor exclusion and deterministically rotated per key."
+        },
+        {
+          "file": "coordinator/bin/models.py",
+          "symbol": "distinct_vendor_reviewers",
+          "line": 545,
+          "endLine": 553,
+          "description": "Returns at most one reviewer per vendor in rotated order."
+        },
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "diversify_ballots",
+          "line": 2582,
+          "endLine": 2595,
+          "description": "Assigns distinct-vendor models across vote3 ballots when available."
+        },
+        {
+          "file": "coordinator/bin/gate_vote.py",
+          "symbol": "voter_args",
+          "line": 15,
+          "endLine": 25,
+          "description": "Builds the three voter launch payloads for a vote3 gate."
+        }
+      ],
+      "tests": [
+        {
+          "file": "tests/test_reviewer_vendor_split.py",
+          "symbol": "ReviewerVendorSplitTest.test_prereview_exclusion_and_vote3_diversity_and_wants_rules",
+          "description": "Proves prereview vendor exclusion, vote3 distinct-vendor diversification, and shared-model rules."
+        },
+        {
+          "file": "tests/test_gatekeep_backstop_reviewer.py",
+          "symbol": "GatekeepBackstopTest.test_the_candidate_uses_the_backstop_reviewer",
+          "description": "Verifies backstop reviewer selection when no normal other-vendor reviewer is unblocked."
+        }
+      ]
+    },
+    {
+      "id": "enqueue-gate-threads",
+      "name": "Enqueue gate threads and record journal event",
+      "purpose": "Appends the gate launch item(s) to queue.json under lock, records gatedHeads state, and emits a gate_queued journal event.",
+      "category": "output",
+      "sources": [
+        {
+          "file": "coordinator/bin/coordq",
+          "symbol": "cmd_gatekeep",
+          "line": 3781,
+          "endLine": 3806,
+          "description": "Saves queued gate items and emits gate_queued journal row."
+        },
+        {
+          "file": "coordinator/bin/gate_policy.py",
+          "symbol": "build_gate_brief",
+          "line": 244,
+          "endLine": 302,
+          "description": "Constructs the reviewer brief including prompt-hold and verdict format rules."
+        }
+      ],
+      "outputs": [
+        {
+          "name": "queue_items",
+          "type": "list[dict]",
+          "description": "Queued T3 thread launch items at priority 5000."
+        }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "collect-gate-candidates",
+      "to": "route-oversized-recut",
+      "label": "Over code-line/file cap",
+      "type": "conditional"
+    },
+    {
+      "from": "collect-gate-candidates",
+      "to": "verify-scope-and-proof",
+      "label": "Within size cap",
+      "type": "success"
+    },
+    {
+      "from": "verify-scope-and-proof",
+      "to": "run-independent-prereview",
+      "label": "Scope and proof pass",
+      "type": "success"
+    },
+    {
+      "from": "run-independent-prereview",
+      "to": "handle-dead-gate-retry",
+      "label": "Prereview clear or skipped",
+      "type": "success"
+    },
+    {
+      "from": "handle-dead-gate-retry",
+      "to": "select-rotated-reviewers",
+      "label": "Ready to assign reviewer",
+      "type": "success"
+    },
+    {
+      "from": "select-rotated-reviewers",
+      "to": "enqueue-gate-threads",
+      "label": "Ballot(s) selected",
+      "type": "success"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "0.1",
+  "project": {
+    "id": "mac-ops",
+    "name": "mac-ops",
+    "description": "Coordinator lane driver, multi-vendor PR gatekeeping, and host installer for Shyam's personal automation harness."
+  },
+  "settings": {
+    "defaultWorkflowId": "lane-shift-dispatch",
+    "sourceLinkMode": "editor"
+  }
+}
