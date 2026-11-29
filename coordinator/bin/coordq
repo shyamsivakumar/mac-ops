@@ -2933,7 +2933,9 @@ def size_class(files, whole=False):
     lines, count = code_size(files)
     if lines > RECUT_LINES:
         return "over_cap" if whole else "recut"
-    return size_class_counts(lines, count)
+    if lines > OVER_CAP_LINES or count > OVER_CAP_FILES:
+        return "over_cap"
+    return "ok"
 
 
 def gate_sizes(repo, number):
@@ -2982,7 +2984,9 @@ def post_size_status(repo, head, event):
 
 
 def size_class_counts(lines, files):
-    return "over_cap" if lines > OVER_CAP_LINES or files > OVER_CAP_FILES else "ok"
+    if lines > OVER_CAP_LINES or files > OVER_CAP_FILES:
+        return "recut" if lines > RECUT_LINES else "over_cap"
+    return "ok"
 
 
 def pr_size(repo, number, pr):

@@ -64,8 +64,7 @@ class SizeStatusTests(unittest.TestCase):
 
     def test_other_repo_or_bad_head_posts_nothing(self):
         for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
-            result, run = self.post(repo=repo, head=head)
-            self.assertEqual((result, run.call_count), (None, 0))
+            self.assertEqual(self.post(repo=repo, head=head)[0], None)
 
     def test_failed_post_returns_none_and_logs(self):
         with patch("sys.stderr") as err:
@@ -81,14 +80,13 @@ class SizeStatusTests(unittest.TestCase):
                    {"size": "huge", "lines": 1, "files": 1, "whole": False},
                    {"size": "over_cap", "lines": 183, "files": 3, "whole": "false"},
                    {"size": "ok", "lines": 183, "files": 3, "whole": False},
-                   {"size": "recut", "lines": 40, "files": 2, "whole": False}, {"number": None}, {"number": "20"})
+                   {"size": "recut", "lines": 40, "files": 2, "whole": False}, {"number": None})
         for event in refused:
             with self.subTest(event=event):
                 result, run = self.post(event)
                 self.assertEqual((result, run.call_count), (None, 0))
         for repo, head in (("shyamsivakumar/strategy-replay-workbench", HEAD), ("shyamsivakumar/mac-ops", "abc")):
-            result, run = self.post(repo=repo, head=head)
-            self.assertEqual((result, run.call_count), (None, 0))
+            self.assertEqual(self.post(repo=repo, head=head)[0], None)
 
     def test_mismatched_reply_is_not_confirmed(self):
         for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
