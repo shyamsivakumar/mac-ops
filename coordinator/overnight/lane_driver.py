@@ -161,17 +161,47 @@ def board_snapshot(ledger, force=False):
         force = True
     if not force and isinstance(cached, dict) and 0 <= current_pass - refreshed_pass < BOARD_REFRESH_PASSES:
         return cached
+    read_backoff(ledger)
     snapshot = {"tickets": read_json(["ticket", "list", "--json", "--fresh"]).get("issues", []), "repos": {}}
     PASS_PRS.clear()
+    failed = []
+    previous = cached_repos if isinstance(cached_repos, dict) else {}
     for repo in LANE_REPOS:
-        snapshot["repos"][repo] = {
-            "prs": list(open_prs(repo).values()),
-            "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"]),
-        }
+        try:
+            snapshot["repos"][repo] = {
+                "prs": list(open_prs(repo).values()),
+                "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"]),
+            }
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            # One unreadable repository never stops the pass. Its last good
+            # entry is kept and marked stale, so nothing reads it as "nothing
+            # open"; a stale PR is still re-read before any merge.
+            failed.append(repo)
+            kept = previous.get(repo)
+            if isinstance(kept, dict) and isinstance(kept.get("prs"), list) and isinstance(kept.get("issues"), list):
+                snapshot["repos"][repo] = {**kept, "stale": True}
+    if failed:
+        ledger["_read_failures"] = ledger.get("_read_failures", 0) + 1
+        print(f"BOARD READ FAILED for {', '.join(failed)}: kept the last good snapshot; "
+              f"{len(LANE_REPOS) - len(failed)} repositories read fresh", flush=True)
+    else:
+        ledger.pop("_read_failures", None)
     snapshot["refreshed_at"] = time.time()
     snapshot["refreshed_pass"] = current_pass
     ledger["_board_snapshot"] = snapshot
     return snapshot
+
+
+READ_BACKOFF_SECONDS = 60
+
+
+def read_backoff(ledger):
+    """Sleep before a refresh that follows a failed one, so a failing GitHub is
+    not asked again at once. Two or more failures in a row back off; the first
+    failure does not, so a single blip costs no delay."""
+    if ledger.get("_read_failures", 0) >= 2:
+        print(f"BOARD READ backing off {READ_BACKOFF_SECONDS}s after {ledger['_read_failures']} failed refreshes", flush=True)
+        time.sleep(READ_BACKOFF_SECONDS)
 
 ORDER = {
     "shyamsivakumar/mac-ops": [],
