@@ -478,7 +478,7 @@ def find(selection, list_names=LISTS, table=None):
     wanted = identity(selection)
     chain = router_route(selection) if isinstance(selection, dict) else None
     for name in list_names:
-        for entry in entries(name, table):
+        for entry in (entries(name) if table is None else entries(name, table)):
             if identity(entry["selection"]) == wanted:
                 return entry
             if chain is not None and is_router(entry) and chain in (entry.get("chains") or {}):
@@ -492,11 +492,11 @@ def vendor_of(model, table=None):
     A router entry carries a thinking level after a colon, which is not part
     of the model name."""
     if isinstance(model, dict):
-        entry = find(model, table=table)
+        entry = find(model) if table is None else find(model, table=table)
         return entry["vendor"] if entry else None
     name = str(model or "").split("/")[-1].split(":")[0]
     for list_name in LISTS:
-        for entry in entries(list_name, table):
+        for entry in (entries(list_name) if table is None else entries(list_name, table)):
             if entry["selection"]["model"].split("/")[-1] == name:
                 return entry["vendor"]
     lowered = name.lower()
