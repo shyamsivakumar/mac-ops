@@ -109,6 +109,10 @@ def call(tool, args, project=None, cwd=None):
     gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
     model = str((args.get("modelSelection") or {}).get("model") or "").strip()
     if "modelSelection" in args and not model: return 1, "an explicit modelSelection must contain a usable Amp model"
+    # Router aliases (task/standard etc.) are not Amp models; map to Morph/Astra.
+    if model.startswith("task/"):
+        model = os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL",
+                               "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
     model = model or os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
     model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
     if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:

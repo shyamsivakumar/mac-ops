@@ -114,3 +114,12 @@ class OrbBridgeTests(unittest.TestCase):
                     route = lambda tool, args, project=None, cwd=None: ({"thread": {"threadId": "T-x"}} if tool == "t3_thread_launch" else None)
                     with patch.object(module.orb_bridge, "call", side_effect=route), patch.object(module, "run", return_value="null"):
                         self.assertEqual(function("t3_thread_launch", {"projectId": "p1"}), {"thread": {"threadId": "T-x"}})
+
+
+    def test_router_task_aliases_reach_role_models(self):
+        for title, expected in (("ticket:SRW#1907", "morph/morph-dsv41flash"), ("gate:SRW#1", "openai/gpt-6.2-astra")):
+            with patch.object(bridge.orb, "launch", return_value={"threadId": "T-router"}) as picked:
+                bridge.call("t3_thread_launch", {"title": title, "message": "probe", "projectId": "p1",
+                                                 "modelSelection": {"instanceId": "router", "model": "task/standard"}}, self.project)
+                actual = picked.call_args.args[1] if picked.call_args else "NO_ORB_LAUNCH"
+                self.assertEqual(actual, expected)
