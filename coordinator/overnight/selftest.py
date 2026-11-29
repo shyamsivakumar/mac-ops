@@ -4948,8 +4948,8 @@ def credit_block():
 
     The dispatch launch failure and gatekeep's dead-gate retry both read the
     failure. Explicit exhaustion text blocks the provider for an hour and the
-    retry goes to the next reviewer. A rate limit or a transport error blocks
-    nothing.
+    retry goes to the next reviewer. A per-minute rate limit cools the provider
+    for the short cooldown; a transport error blocks nothing.
     """
     import lane_driver as lane
     coordq = load_coordq()
@@ -4992,9 +4992,11 @@ def credit_block():
     exact(0 < stored[identity]["expires_at"] - time.time() <= 3600, True)
     exact(f"blocked provider {identity} for 1h: no credits remaining" in log, True)
     exact([item["args"]["modelSelection"] for item in items], [second])
-    for message in ("429 rate_limit_exceeded", "connect ECONNRESET", "Too many requests"):
+    for message in ("429 rate_limit_exceeded", "Too many requests"):
         items, stored, _ = gatekeep(message)
-        exact(stored, {})
+        exact(0 < stored[identity]["expires_at"] - time.time() <= coordq.RATE_LIMIT_COOLDOWN_SECONDS, True)
+    items, stored, _ = gatekeep("connect ECONNRESET")
+    exact(stored, {})
 
     def dispatch(message):
         item = {"id": 1, "tool": "t3_thread_launch", "title": "gate", "priority": 5000, "attempts": 0,
@@ -5037,7 +5039,9 @@ def credit_block():
             return blocked(scratch)
 
     exact(list(dispatch(outage)), [identity])
-    exact(dispatch("429 rate_limit_exceeded"), {})
+    cooled = dispatch("429 rate_limit_exceeded")
+    exact(list(cooled), [identity])
+    exact(0 < cooled[identity]["expires_at"] - time.time() <= coordq.RATE_LIMIT_COOLDOWN_SECONDS, True)
 
 
 def key_mint():
