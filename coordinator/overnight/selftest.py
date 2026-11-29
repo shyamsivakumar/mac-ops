@@ -1081,7 +1081,7 @@ def hourly_selftest_fixture():
 
         def runner(command, **options):
             exact(command, ["fixture-only"])
-            exact(options, {"capture_output": True, "text": True, "timeout": 120, "check": False})
+            exact(options, {"capture_output": True, "text": True, "timeout": 240, "check": False})
             calls.append(command)
             if isinstance(outcome[0], Exception):
                 raise outcome[0]
@@ -1129,11 +1129,11 @@ def hourly_selftest_fixture():
 
         exact(adapter.hourly(state, decisions, ["x"], clock=lambda: 1, runner=raising_runner), "FAIL")
         exact([item["id"] for item in json.loads(decisions.read_text())["items"]], ["old", "new", adapter.ALARM])
-        exact(json.loads(state.read_text()), {"last_run": 1, "passed": False})
+        exact(json.loads(state.read_text()), {"last_run": 1, "passed": False, "reason": "fixture suite failed (exit 1)"})
         decisions.write_text("{broken")
         exact(adapter.hourly(state, decisions, ["x"], clock=lambda: 9999, runner=lambda *a, **k: SimpleNamespace(returncode=1, stdout="")), "FAIL")
         exact(decisions.read_text(), "{broken")
-        exact(json.loads(state.read_text()), {"last_run": 9999, "passed": False, "board": "failed"})
+        exact(json.loads(state.read_text()), {"last_run": 9999, "passed": False, "reason": "fixture suite failed (exit 1)", "board": "failed"})
         missing = Path(directory) / "missing.json"
         exact(adapter.hourly(state, missing, ["x"], clock=lambda: 99999, runner=lambda *a, **k: SimpleNamespace(returncode=1, stdout="")), "FAIL")
         exact([item["id"] for item in json.loads(missing.read_text())["items"]], [adapter.ALARM])
