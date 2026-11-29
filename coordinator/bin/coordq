@@ -2579,6 +2579,7 @@ _DEFAULT_REVIEWER_MODEL = reviewer_model
 
 GATE_ORDER = ("openai", "anthropic")
 LAST_REVIEW_MODELS = None
+LAST_MODEL_TABLE = None
 
 
 def cached_gate_reviewer(models, blocked, key, exclude_vendors):
@@ -2586,7 +2587,7 @@ def cached_gate_reviewer(models, blocked, key, exclude_vendors):
     excluded = set(exclude_vendors)
     for selection in models:
         try:
-            vendor = model_list.vendor_of(selection)
+            vendor = model_list.vendor_of(selection, table=LAST_MODEL_TABLE)
         except (OSError, ValueError, model_list.ModelsError):
             continue
         if vendor:
@@ -2604,11 +2605,13 @@ def gate_model(models=None, key=None, exclude_vendors=()):
     from gating."""
     if reviewer_model is not _DEFAULT_REVIEWER_MODEL:  # the seam a test pins decides the whole choice
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
-    global LAST_REVIEW_MODELS
+    global LAST_REVIEW_MODELS, LAST_MODEL_TABLE
     blocked = {model_list.identity(pending[0]) for pending in pending_blocks}
     try:
         blocked.update(model_list.blocked_identities())
+        table = model_list.load()
         LAST_REVIEW_MODELS = model_list.in_order("review")
+        LAST_MODEL_TABLE = table
     except (OSError, ValueError, model_list.ModelsError):
         pass
     review = LAST_REVIEW_MODELS or ()

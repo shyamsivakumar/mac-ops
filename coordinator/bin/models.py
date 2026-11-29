@@ -241,8 +241,8 @@ def load():
         raise ModelsError(f"{path()} does not exist") from e
 
 
-def entries(list_name):
-    return load()[list_name]
+def entries(list_name, table=None):
+    return (load() if table is None else table)[list_name]
 
 
 def identity(selection):
@@ -470,7 +470,7 @@ def first_available(list_name, preferred=None, blocked=None, task_type=None):
     return None
 
 
-def find(selection, list_names=LISTS):
+def find(selection, list_names=LISTS, table=None):
     """The entry a selection names.
 
     A router selection names the router entry of the list when it carries a
@@ -478,7 +478,7 @@ def find(selection, list_names=LISTS):
     wanted = identity(selection)
     chain = router_route(selection) if isinstance(selection, dict) else None
     for name in list_names:
-        for entry in entries(name):
+        for entry in entries(name, table):
             if identity(entry["selection"]) == wanted:
                 return entry
             if chain is not None and is_router(entry) and chain in (entry.get("chains") or {}):
@@ -486,17 +486,17 @@ def find(selection, list_names=LISTS):
     return None
 
 
-def vendor_of(model):
+def vendor_of(model, table=None):
     """The vendor of an executed model, given as a selection or a model name.
 
     A router entry carries a thinking level after a colon, which is not part
     of the model name."""
     if isinstance(model, dict):
-        entry = find(model)
+        entry = find(model, table=table)
         return entry["vendor"] if entry else None
     name = str(model or "").split("/")[-1].split(":")[0]
     for list_name in LISTS:
-        for entry in entries(list_name):
+        for entry in entries(list_name, table):
             if entry["selection"]["model"].split("/")[-1] == name:
                 return entry["vendor"]
     lowered = name.lower()
