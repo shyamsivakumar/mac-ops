@@ -31,11 +31,12 @@ THREAD = {"providerInstanceId": "router", "model": "task/ui"}
 RUNS = [{"executedModel": None}]
 # The task/ui route can run a Claude model, so the route is a Claude build.
 ROUTE = ["anthropic/claude-sonnet-5-5", "codex/gpt-6.1-terra"]
-ASTRA = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+GATE_KEY = f"gate:{REPO}#7:{HEAD}"
 
 coordq = None
 QUEUE_DIR = None
 SAVED_COORDQ_DIR = None
+SAVED_MODELS = None
 
 
 def load_coordq():
@@ -53,10 +54,12 @@ def setUpModule():
     `coordq` reads `COORDQ_DIR` when it is loaded, so the variable is set
     before the module is loaded and put back when the tests are done.
     """
-    global coordq, QUEUE_DIR, SAVED_COORDQ_DIR
+    global coordq, QUEUE_DIR, SAVED_COORDQ_DIR, SAVED_MODELS
     SAVED_COORDQ_DIR = os.environ.get("COORDQ_DIR")
+    SAVED_MODELS = os.environ.get("COORDINATOR_MODELS")
     QUEUE_DIR = tempfile.mkdtemp(prefix="coordq-gatekeep-")
     os.environ["COORDQ_DIR"] = QUEUE_DIR
+    os.environ["COORDINATOR_MODELS"] = str(ROOT / "coordinator" / "models.json")
     coordq = load_coordq()
 
 
@@ -65,6 +68,10 @@ def tearDownModule():
         os.environ.pop("COORDQ_DIR", None)
     else:
         os.environ["COORDQ_DIR"] = SAVED_COORDQ_DIR
+    if SAVED_MODELS is None:
+        os.environ.pop("COORDINATOR_MODELS", None)
+    else:
+        os.environ["COORDINATOR_MODELS"] = SAVED_MODELS
 
 
 class FakeRun:
@@ -122,7 +129,7 @@ class GatekeepBackstopTest(GatekeepBase):
         candidates = [e for e in events if e["kind"] == "candidate"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
-                         ASTRA)
+                         coordq.reviewer_model([], key=GATE_KEY))
 
     def test_no_skip_is_reported(self):
         events = self.candidates()
@@ -131,10 +138,11 @@ class GatekeepBackstopTest(GatekeepBase):
 
     def test_the_backstop_line_is_logged_once(self):
         self.candidates()
+        expected = coordq.reviewer_model([], key=GATE_KEY)
         lines = [line for line in self.errors.splitlines() if "backstop " in line]
         self.assertEqual(len(lines), 1)
         self.assertIn(f"backstop {REPO}#7: executed model unavailable", lines[0])
-        self.assertIn("reviewer openai-api openai/gpt-6.2-astra", lines[0])
+        self.assertIn(f"reviewer {expected['instanceId']} {expected['model']}", lines[0])
 
     def test_the_backstop_line_is_logged_once_for_two_issues(self):
         self.pr["body"] = "Refs #9\nRefs #10\n"
@@ -154,7 +162,7 @@ class GatekeepBackstopTest(GatekeepBase):
         candidates = [e for e in events if e["kind"] == "candidate"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
-                         ASTRA)
+                         coordq.reviewer_model(["claude-sonnet-5"], key=GATE_KEY))
         self.assertEqual([l for l in self.errors.splitlines() if l.startswith("backstop ")], [])
 
     def test_a_minimax_builder_gets_astra(self):
@@ -164,7 +172,7 @@ class GatekeepBackstopTest(GatekeepBase):
         candidates = [e for e in events if e["kind"] == "candidate"]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["args"]["modelSelection"],
-                         ASTRA)
+                         coordq.reviewer_model(["minimax/MiniMax-M3.1-Flash"], key=GATE_KEY))
 
 
 class GatekeepQueueTest(GatekeepBase):
@@ -194,7 +202,7 @@ class GatekeepQueueTest(GatekeepBase):
         gates = [item for item in queue["items"] if item["tool"] == "t3_thread_launch"]
         self.assertEqual(len(gates), 1)
         self.assertEqual(gates[0]["args"]["modelSelection"],
-                         ASTRA)
+                         coordq.reviewer_model([], key=GATE_KEY))
 
     def test_a_gated_head_is_not_stuck(self):
         for _ in range(coordq.STUCK_COUNT):
