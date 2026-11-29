@@ -11,14 +11,12 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 HEAD = "a" * 40
 
-
 def load_coordq():
     loader = importlib.machinery.SourceFileLoader("coordq_size_status", str(ROOT / "coordinator/bin/coordq"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
-
 
 class SizeStatusTests(unittest.TestCase):
     @classmethod
@@ -89,7 +87,6 @@ class SizeStatusTests(unittest.TestCase):
     def test_mismatched_reply_is_not_confirmed(self):
         for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
             self.assertIsNone(self.post(reply=reply)[0], reply)
-
 
 if __name__ == "__main__":
     unittest.main()
