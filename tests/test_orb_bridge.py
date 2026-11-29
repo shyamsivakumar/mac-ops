@@ -84,11 +84,12 @@ class OrbBridgeTests(unittest.TestCase):
                         return {"thread": {"threadId": args["threadId"], "status": state}} if tool == "t3_thread_read" else None
                     with patch.object(driver.orb_bridge, "call", side_effect=status):
                         self.assertEqual(driver.idle_completed_threads(), [])
-                        self.assertEqual(driver.busy("repo"), "live: ticket:owner/repo#3" if state == "running" else "")
+                        # Orb-eligible projects run in parallel; busy() does not serialize them.
+                        self.assertEqual(driver.busy("repo"), "")
                         for more in ({"titleContains": "other"}, {"cursor": "next-page"}):
                             filtered = driver.t3("t3_thread_list", {"projectId": "p1", "statuses": driver.LIVE_THREAD_STATUSES, **more})
                             self.assertEqual((filtered["total"], filtered["threads"]), (0, []), more)
-                        self.assertEqual(len(transcripts), 3 if state == "running" else 1)
+                        self.assertEqual(len(transcripts), 2 if state == "running" else 1)
         bridge.remember("T-live", "p1", "ticket:owner/repo#3", "running")
         self.assertEqual(bridge.registry()[1]["T-live"]["state"], "completed")
 
