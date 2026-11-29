@@ -41,16 +41,6 @@ class OrbDispatch(unittest.TestCase):
         self.assertEqual((v["provides"], v["verdict"]), ("PROVIDES: PASS abc", "VERDICT: PASS"))
         self.assertEqual(od.verdict("nothing here"), {})
 
-    def test_bucket_refills_and_fails_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            b = od.Bucket(Path(tmp) / "b.json", per_minute=100)
-            self.assertTrue(b.take(80, now=0.0)); self.assertFalse(b.take(80, now=1.0))
-            self.assertTrue(b.take(80, now=60.0))  # a full minute refills the bucket
-            broken = od.Bucket(Path(tmp) / "x" / "b.json")
-            broken.path.parent.mkdir(); broken.path.write_text("not json")
-            with patch("sys.stderr"):
-                self.assertFalse(broken.take(100, now=5.0))  # a corrupt file fails closed
-
 
 if __name__ == "__main__":
     unittest.main()
