@@ -335,10 +335,11 @@ def reply_updated_at(thread_id):
 
 def busy(repo):
     pid = CFG[repo]["projectId"]
+    if orb_bridge.on() and orb_bridge.eligible({"id": pid, "repositoryIdentity": {"displayName": repo}}):
+        return ""
     live = t3("t3_thread_list", {"projectId": pid, "statuses": LIVE_THREAD_STATUSES, "limit": 20}).get("threads") or []
     if live:
         return f"live: {live[0].get('title', '')[:60]}"
-    queue = json.loads(run([COORDQ, "list", "--json"]) or "[]") if False else []
     return ""
 
 

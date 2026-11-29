@@ -205,13 +205,15 @@ def log(message):
 
 def cap():
     with open(path("config.json")) as f:
-        return json.load(f)["cap"]
+        return json.load(f).get("cap", 999)
 
 
 def review_max():
     with open(path("config.json")) as f:
-        value = json.load(f).get("reviewMax", 3)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 3
+        value = json.load(f).get("reviewMax")
+    orb_default = os.environ.get("ORB_DISPATCH", "").lower() in {"1", "true", "yes"}
+    fallback = 999 if orb_default else 3
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else fallback
 
 
 def slot_limit(kind):
