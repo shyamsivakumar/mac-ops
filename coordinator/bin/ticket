@@ -882,9 +882,9 @@ def _clean_path_tokens(tokens, wide=False):
 
 def scope_files(body, wide=False):
     files = []
-    for line in _scope_in_lines(body):
-        if wide and line.startswith("- `"):
-            found = re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0])
+    for line in _scope_in_lines(body, include_inline=wide):
+        if wide:
+            found = re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0] if line.startswith("- `") else line)
         else:
             found = re.findall(r"^- `([^`\s]+)`", line)
         for token in _clean_path_tokens(found, wide=wide):
