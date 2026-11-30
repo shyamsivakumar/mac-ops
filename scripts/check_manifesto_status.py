@@ -73,20 +73,25 @@ def parse_manifesto(text):
     return rows, errors
 
 
-NUM = r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
-LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*([+-]?{NUM})(?![A-Za-z0-9_.])", re.I)
-SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM})(?![A-Za-z0-9_.])|({NUM})(?![A-Za-z0-9_.])\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
-BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM})(?![A-Za-z0-9_.])|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM})(?![A-Za-z0-9_.])|({NUM})(?![A-Za-z0-9_.])\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
+NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
+END = r"(?![A-Za-z0-9_.]|,\d)"
+LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*([+-]?{NUM}){END}", re.I)
+SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
+BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
+
+
+def _num(s):
+    return float(s.replace(",", ""))
 
 
 def lift_beats_noise(cleaned):
     if NOISE_NEG_RE.search(cleaned):
         return False
-    lifts = [float(m.group(1)) for m in LIFT_VAL_RE.finditer(cleaned)]
+    lifts = [_num(m.group(1)) for m in LIFT_VAL_RE.finditer(cleaned)]
     if not lifts:
         return False
-    thresholds = [float(next(g for g in m.groups() if g is not None)) for m in BAND_VAL_RE.finditer(cleaned)]
-    thresholds += [2.0 * float(next(g for g in m.groups() if g is not None)) for m in SE_VAL_RE.finditer(cleaned)]
+    thresholds = [_num(next(g for g in m.groups() if g is not None)) for m in BAND_VAL_RE.finditer(cleaned)]
+    thresholds += [2.0 * _num(next(g for g in m.groups() if g is not None)) for m in SE_VAL_RE.finditer(cleaned)]
     if not thresholds:
         return False
     return max(lifts) > 0 and max(lifts) > max(thresholds)
