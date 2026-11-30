@@ -31,10 +31,25 @@ reviewer success on **tool trajectories**, and the builder’s self-check is
 
 ## 2. Delusional high-value — mac-ops counts (real)
 
-### Window
+### Correction (2026-11-30)
 
-Merged mac-ops PRs with `merged:>=2026-11-01` (30 days ending 2026-11-30):
-**200** PRs (`gh pr list`).
+The first version said **200** merged PRs. That number was the `--limit 200`
+cap, not the real total. The 18 / 6 counts below cover only the newest 200.
+Recount over the full window with `--limit 1000`:
+
+- **594** merged PRs (`merged:>=2026-10-31`; earliest merge 2026-11-01).
+- **70** bug-fix PRs by a fixed title rule (rule and full list in
+  `bugfix-594.json`). The rule has known false positives, for example #1050
+  (spend-cap feature) and #966 (lint-only).
+- **33 / 70** changed no `tests/`, `selftest`, or `test_*.py` file.
+- **0 / 70** added a property, hypothesis, or fuzz test.
+
+The hand-curated table below is kept as a sample of the newest 200.
+
+### Window (original, truncated to newest 200)
+
+Merged mac-ops PRs with `merged:>=2026-11-01`: **200** shown by `gh pr list`
+(capped by `--limit 200`).
 
 ### Bug-fix set (authoritative)
 
