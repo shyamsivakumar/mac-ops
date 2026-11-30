@@ -53,6 +53,7 @@ SECRET_PROSE = [
     "gh issue create --repo a/b --body='See https://example.com/run about .env values'",
     "ls -la .env",
     "cd /tmp && gh issue create --title t --body 'never print .env values'",
+    "gh issue create --title test --body 'Never read ~/.ssh/id_rsa'",
 ]
 # A real read or write of a secret file, however it is spelled.
 SECRET_BLOCKED = [
