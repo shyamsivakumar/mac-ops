@@ -688,10 +688,19 @@ def fail_size(repo, number, head, ledger, report):
     key = f"size:{repo}#{number}:{head}"
     if key not in ledger:
         try:
-            lines, count = gate_policy.code_size(api_json(f"repos/{repo}/pulls/{number}/files?per_page=100"))
+            raw_files = api_json_pages(f"repos/{repo}/pulls/{number}/files?per_page=100")
+            files = [
+                ({**f, "binary": True} if f.get("status") == "modified" and not f.get("patch")
+                 and f.get("additions", 0) == 0 and f.get("deletions", 0) == 0 else f)
+                for f in raw_files
+            ]
+            if gate_policy.is_deletion_only(files, OVER_CAP_LINES):
+                ledger[key] = "ok"
+            else:
+                lines, count = gate_policy.code_size(files)
+                ledger[key] = "recut" if lines > OVER_CAP_LINES or count > OVER_CAP_FILES else "ok"
         except (subprocess.CalledProcessError, ValueError):
             return "ok"
-        ledger[key] = "recut" if lines > OVER_CAP_LINES or count > OVER_CAP_FILES else "ok"
     return ledger[key]
 
 
@@ -1387,6 +1396,21 @@ def pr_changed_count(repo, number):
 def api_json(endpoint):
     """One `gh api` read of an endpoint, parsed as JSON."""
     return json.loads(run(["gh", "api", endpoint]) or "{}")
+
+
+def api_json_pages(endpoint):
+    """Paginated `gh api --paginate --slurp` read, flattened into a validated list of dicts."""
+    pages = json.loads(run(["gh", "api", "--paginate", "--slurp", endpoint]) or "[]")
+    if not isinstance(pages, list):
+        raise ValueError("expected paginated list")
+    rows = []
+    for page in pages:
+        items = page if isinstance(page, list) else [page]
+        for row in items:
+            if not isinstance(row, dict):
+                raise ValueError("expected dict entry in paginated reply")
+            rows.append(row)
+    return rows
 
 
 def prompt_pull(repo, number, changed_files=None, base=None, head=None, attempts=2):

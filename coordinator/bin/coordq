@@ -16,7 +16,7 @@ if _OVERNIGHT_DIR not in sys.path:
 
 from gate_bar import GATE_BAR
 from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, code_size,
-                         has_shyam_review_label, merge_mode, parse_verdict, partial_state, verdict)
+                         has_shyam_review_label, is_deletion_only, merge_mode, parse_verdict, partial_state, verdict)
 import close_check
 import lane_briefs
 from pr_refs import pr_ticket_refs
@@ -3184,14 +3184,28 @@ def gate_whole(pr):
     return any(label["name"] == GATE_WHOLE_LABEL for label in pr.get("labels") or [])
 
 
+def _gh_files_checked(files):
+    if not isinstance(files, list) or not all(isinstance(f, dict) and isinstance(f.get("filename"), str) for f in files):
+        raise ValueError("unreadable PR files list")
+    out = []
+    for f in files:
+        if f.get("status") == "modified" and not f.get("patch") and f.get("additions", 0) == 0 and f.get("deletions", 0) == 0:
+            out.append({**f, "binary": True})
+        else:
+            out.append(f)
+    return out
+
+
 def size_class(files, whole=False):
+    if is_deletion_only(_gh_files_checked(files), OVER_CAP_LINES):
+        return "ok"
     lines, count = code_size(files)
     return size_class_counts(lines, count, whole)
 
 
 def gate_sizes(repo, number):
     from gate_policy import size_text
-    return size_text(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"), OVER_CAP_LINES, OVER_CAP_FILES)
+    return size_text(_gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")), OVER_CAP_LINES, OVER_CAP_FILES)
 
 
 SIZE_STATUS_REPOS = {"shyamsivakumar/mac-ops"}
@@ -3209,18 +3223,22 @@ def post_size_status(repo, head, event):
     if repo not in SIZE_STATUS_REPOS or not re.fullmatch(r"[0-9a-f]{40}", str(head or "")) or type(number) is not int:
         return None
     size, lines, files, whole = event.get("size"), event.get("lines"), event.get("files"), event.get("whole")
+    deletion_only = event.get("deletionOnly", False)
     counts = all(type(n) is int and n >= 0 for n in (lines, files))
-    if size not in ("ok", "over_cap", "recut") or not counts or type(whole) is not bool:
+    if size not in ("ok", "over_cap", "recut") or not counts or type(whole) is not bool or type(deletion_only) is not bool:
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: unreadable size verdict"), file=sys.stderr)
         return None
     # The class is recomputed from the counts, so a class that disagrees with
     # its own counts (for example "ok" with 183 lines) can never post success.
-    if size_class_counts(lines, files, whole) != size:
+    if size_class_counts(lines, files, whole, deletion_only) != size:
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: size class disagrees with counts"), file=sys.stderr)
         return None
     state = "success" if size == "ok" or whole else "failure"
     note = f"PR #{number}: {lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
-    note += "; gate:whole override" if whole and size != "ok" else ""
+    if deletion_only and (lines > OVER_CAP_LINES or files > OVER_CAP_FILES):
+        note += "; deletion-only exception"
+    elif whole and size != "ok":
+        note += "; gate:whole override"
     if (load().get("sizeStatuses") or {}).get(str(number)) == [head, state]:
         return state
     try:
@@ -3240,17 +3258,21 @@ def post_size_status(repo, head, event):
     return state
 
 
-def size_class_counts(lines, files, whole=False):
+def size_class_counts(lines, files, whole=False, deletion_only=False):
+    if deletion_only:
+        return "ok"
     if lines > RECUT_LINES:
         return "over_cap" if whole else "recut"
     return "over_cap" if lines > OVER_CAP_LINES or files > OVER_CAP_FILES else "ok"
 
 
 def pr_size(repo, number, pr):
-    files = gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")
+    files = _gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"))
     lines, count = code_size(files)
     whole = gate_whole(pr)
-    return {"size": size_class(files, whole), "lines": lines, "files": count, "whole": whole, "number": number,
+    del_only = is_deletion_only(files, OVER_CAP_LINES)
+    return {"size": size_class_counts(lines, count, whole, del_only), "lines": lines, "files": count,
+            "whole": whole, "deletionOnly": del_only, "number": number,
             "paths": [f["filename"] for f in files]}
 
 
