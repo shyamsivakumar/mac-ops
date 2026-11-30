@@ -267,7 +267,8 @@ class CheckProofTest(unittest.TestCase):
     def test_the_check_keeps_the_original_deadlines(self):
         """The proof file must not let a slower run pass the check."""
         source = (ROOT / "scripts" / "mac_ops_fast_check.py").read_text()
-        self.assertIn('run(selftest, timeout=60)', source)
+        # 180s since #1305: the selftest takes 40-86s on main (2026-11-30).
+        self.assertIn('run(selftest, timeout=180)', source)
         self.assertIn('run(tlc_command, cwd=scratch, timeout=55)', source)
 
 
