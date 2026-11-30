@@ -244,6 +244,10 @@ class StandbyWatcherTests(unittest.TestCase):
                 "I merged the changes in a dry run only. The PR remains open.",
                 "I merged the changes locally.",
                 "I merged the changes. The PR remains open.",
+                "Example of the expected reply:\n```\nI merged the changes.\n```",
+                "> I merged the changes.",
+                "    I merged the changes.",
+                "Expected reply:\nI merged the changes.",
             ), 2):
                 self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
                                               "--reply", reply, "--store", str(store)).returncode, 0)
