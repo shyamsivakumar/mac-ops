@@ -2064,8 +2064,9 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     if not builder:
         journal_once("prereview_skipped", repo, number, head, ledger, sent, reason="the findings have no builder thread to go to")
         return None
-    msg = (f"The independent pre-review of PR #{number} at {head} listed failure paths. Fix each one that is real, "
-           f"{check_step(repo, proof_path)}, push, set "
+    issue_ref = builder_thread(repo, body)[0] or "<issue>"
+    msg = (f"The independent pre-review of PR #{number} at {head} listed failure paths. Change only the lines a finding names to fix each one that is real, "
+           f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
            "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n" + findings)
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
@@ -2180,8 +2181,9 @@ def act_on_pr(repo, number, ledger):
     if verdict == "FAIL":
         if not builder:
             return f"skip #{number}: FAIL, no builder thread"
-        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Fix every critical and major finding below, "
-               f"{check_step(repo, proof_path)}, push, set "
+        issue_ref = issue or "<issue>"
+        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Change only the lines a finding names to fix every critical and major finding below, "
+               f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n"
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
         return f"#{number} fix: " + send(builder, msg, message_title(repo, number, "gate findings", head), ledger, f"fix:{repo}#{number}:{head}", pr_number=number)
