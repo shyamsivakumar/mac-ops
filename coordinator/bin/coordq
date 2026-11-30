@@ -1473,6 +1473,25 @@ def ticket_keys():
     return {s["key"]: repo for repo, s in config["repos"].items() if s.get("key")}
 
 
+def harness_only_refusal(args):
+    """A build launch into a repo only the Harness tab builds, refused (Shyam, 2026-11-30).
+
+    Covers ticket start, the lane's dead-run Continue and any hand launch, since
+    all go through `coordq start`. Reviews and gates still run; the Harness tab
+    sets COORD_HARNESS=1 for its own builds."""
+    if args.get("taskType") not in BUILD_TASK_TYPES + ("fix",) or os.environ.get("COORD_HARNESS") == "1":
+        return None
+    if not os.path.exists(TICKETS_CONFIG):
+        return None
+    with open(TICKETS_CONFIG) as f:
+        repos = json.load(f).get("repos", {})
+    for repo, settings in repos.items():
+        if settings.get("builtBy") == "harness" and settings.get("projectId") == args.get("projectId"):
+            return (f"refused: {repo} is built only by the Harness tab (Shyam, 2026-11-30); "
+                    "send the ticket or bug to the Harness tab instead of launching a builder")
+    return None
+
+
 def older_head_items(queue, title, below=None):
     """The queued messages that name an older head of the title's pull request.
 
@@ -1579,6 +1598,7 @@ def cmd_start(a):
         task_type = args.get("taskType")
         requested = args
         args, refusal = with_model(args)
+        refusal = refusal or harness_only_refusal(args)
         if refusal:
             refuse_start(refusal, requested, tool, label)
         judged = args
