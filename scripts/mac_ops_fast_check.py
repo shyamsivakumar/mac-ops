@@ -730,7 +730,9 @@ def main():
     lane = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"]
     proof.check("lane selection", shlex.join(lane), lambda: run(lane, timeout=120))
     selftest = ["python3", "coordinator/overnight/overnight", "selftest"]
-    proof.check("overnight selftest", shlex.join(selftest), lambda: run(selftest, timeout=60))
+    # 180s: the selftest takes 40-86s on this Mac under normal load (2026-11-30),
+    # one inbox case alone is ~34s of SQLite work, so 60s failed every PR.
+    proof.check("overnight selftest", shlex.join(selftest), lambda: run(selftest, timeout=180))
 
     def installed():
         ok, detail = installed_selftest(ROOT)
