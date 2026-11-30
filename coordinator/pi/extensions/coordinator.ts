@@ -200,7 +200,7 @@ function maskSeg(seg: string): string {
     const tok = seg.slice(i, j), unq = tok.replace(/\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, b, s, d) => b ?? s ?? d.replace(/\\(["$`\\])/g, "$1")), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&|\{[A-Za-z_]\w*\})$/.test(tok), isEnd = !endFlags && !redir && unq === "--", inFileArg = !endFlags && !redir && !isFd && FILE_FLAG.test(prev), flag = !inFileArg && eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
     const optFlag = !endFlags && (inFileArg || eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
     const mask = !isEnd && !inFileArg && clean && !redir && !isFd && qStart >= 0 && qEnd === j - 1 && ((prose && !endFlags && PROSE_FLAG.test(flag)) || (payload && (!optFlag || PROSE_FLAG.test(flag)) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/")));
-    endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : tok; if (!redir && !isFd) prev = mask || isEnd || inFileArg ? "" : unq; redir = false; i = j;
+    endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : (unq === tok ? tok : `${tok} ${unq}`); if (!redir && !isFd) prev = mask || isEnd || inFileArg ? "" : unq; redir = false; i = j;
   }
   return out;
 }

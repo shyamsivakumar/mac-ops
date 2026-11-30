@@ -59,6 +59,10 @@ SECRET_PROSE = [
 # A real read or write of a secret file, however it is spelled.
 SECRET_BLOCKED = [
     "cat .env",
+    "cat '.'env",
+    'cat ".e"nv',
+    "cat .e\\nv",
+    "cat ~/'.ssh'/id_rsa",
     "mkdir -p ~/.ssh/tmp\ngh issue create --repo a/b --title t --body 'hi'",
     "cd /tmp && cat .env",
     "cp ~/.t3/settings.json /tmp",
