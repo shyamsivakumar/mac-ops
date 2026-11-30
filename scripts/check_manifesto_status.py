@@ -27,16 +27,10 @@ MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 def has_valid_result_link(evidence):
     if any(RESULT_DEST_RE.fullmatch(dest.strip("<>")) for dest in MD_LINK_RE.findall(evidence)):
         return True
-    return any(RESULT_DEST_RE.fullmatch(tok.strip("`'\"(),;<>")) for tok in MD_LINK_RE.sub(" ", evidence).split())
+    return any(RESULT_DEST_RE.fullmatch(tok.strip("`'\"(),;<>:")) for tok in MD_LINK_RE.sub(" ", evidence).split())
 
 
 NOISE_NEG_RE = re.compile(r"\b(?:no|without|missing|unmeasured)\s+(?:noise(?:\s+band)?|paired_se|\bse\b|\bci\b)", re.I)
-NOISE_VAL_RE = re.compile(
-    r"(?:(?:±|\+/-)\s*\d+(?:\.\d+)?|"
-    r"(?:paired_se|2\s*\*\s*se|noise(?:\s+band)?|\bse\b|\bci\b)\s*(?:=|:|of)?\s*[+-]?\d+(?:\.\d+)?|"
-    r"\d+(?:\.\d+)?\s*(?:pts?|pp|%)?\s*(?:paired_se|noise\s+band|\bse\b))",
-    re.I,
-)
 JUDGE_NEG_RE = re.compile(
     r"\b(?:judge[^|;,.]{0,20}(?:not|un|never)\s*[- ]?(?:validated|verified|checked)|"
     r"(?:not|un|never)\s*[- ]?(?:validated|verified|checked)[^|;,.]{0,20}judge|"
@@ -79,6 +73,24 @@ def parse_manifesto(text):
     return rows, errors
 
 
+LIFT_VAL_RE = re.compile(r"\blift\s*(?:=|:|of)?\s*([+-]?\d+(?:\.\d+)?)\b", re.I)
+SE_VAL_RE = re.compile(r"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
+BAND_VAL_RE = re.compile(r"(?:(?:±|\+/-)\s*(\d+(?:\.\d+)?)|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
+
+
+def lift_beats_noise(cleaned):
+    if NOISE_NEG_RE.search(cleaned):
+        return False
+    lifts = [float(m.group(1)) for m in LIFT_VAL_RE.finditer(cleaned)]
+    if not lifts:
+        return False
+    thresholds = [float(next(g for g in m.groups() if g is not None)) for m in BAND_VAL_RE.finditer(cleaned)]
+    thresholds += [2.0 * float(next(g for g in m.groups() if g is not None)) for m in SE_VAL_RE.finditer(cleaned)]
+    if not thresholds:
+        return False
+    return max(lifts) > 0 and max(lifts) > max(thresholds)
+
+
 def check_manifesto(path):
     target = Path(path)
     if not target.is_file():
@@ -94,8 +106,8 @@ def check_manifesto(path):
         if not re.search(r"#844\b", evidence) or not has_valid_result_link(evidence):
             missing.append("#844 evidence link")
         cleaned = re.sub(r"#\d+\b", "", evidence)
-        if NOISE_NEG_RE.search(cleaned) or not NOISE_VAL_RE.search(cleaned):
-            missing.append("numeric noise band")
+        if not lift_beats_noise(cleaned):
+            missing.append("lift above numeric noise band")
         if JUDGE_NEG_RE.search(evidence) or not JUDGE_AFFIRM_RE.search(evidence):
             missing.append("affirmative judge validation note")
         if missing:
