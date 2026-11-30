@@ -94,26 +94,57 @@ function dispatchText(cmd: string): string {
 }
 
 // The sensitive-file rule looks at what a command would open, not at prose. A
-// quoted heredoc body handed to a command that reads its input as data, and a
-// single-quoted word with a space in it (so it cannot be one path) inside such
-// a command, are text: a ticket body, a message. The opening line, redirect
-// targets, unquoted words, double-quoted words (they expand) and every body
-// handed to a shell or an interpreter stay in the scan.
+// heredoc body is text when its delimiter is quoted and the command it feeds
+// reads its input as data. A body handed to a shell or an interpreter is code,
+// and so are the opening line, redirect targets and double-quoted words.
 const DATA_CMD = /^(?:cat|echo|printf|tee|wc|head|tail|sort|uniq|grep|egrep|fgrep|jq|diff|column|base64|shasum|md5|gh|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>]+))/;
-const HEREDOC = /<<(-?)[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2/;
-const PROSE_QUOTE = /(\d?[<>]{1,2}[ \t]*)?'([^']*)'/g;
-// One command in a chain: `cd x && cat > f <<'EOF'` is the cat's heredoc, and
-// every quoted word is read against the command it belongs to.
+const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")/;
+// A quoted word is text when a flag or a dispatch call carries it and it holds
+// a space and no "/": a path with a space in it stays in the scan.
+const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
+const PROSE_QUOTE = /(\S*[ \t]*)'([^']*)'/g;
+const CHAIN = ["&&", "||", ";", "|"];
 const SEGMENTS = /[ \t]*(?:&&|\|\||[;|])[ \t]*/;
-function dataCmd(seg: string): boolean {
+function firstWord(seg: string): string {
   const m = seg.match(CMD_WORD);
-  return DATA_CMD.test(((m && (m[1] ?? m[2] ?? m[3])) || "").replace(/^.*\//, ""));
+  return ((m && (m[1] ?? m[2] ?? m[3])) || "").replace(/^.*\//, "");
+}
+const dataCmd = (seg: string) => DATA_CMD.test(firstWord(seg));
+// The command the operator belongs to: the one after the last chain separator
+// before it, so `bash <<'EOF' | cat` is bash's body and never cat's.
+function holder(line: string, at: number): string {
+  let start = 0;
+  for (const sep of CHAIN) {
+    const i = line.lastIndexOf(sep, at - 1);
+    if (i >= 0) start = Math.max(start, i + sep.length);
+  }
+  return line.slice(start);
+}
+// The operator and its quoted delimiter, found only outside a quoted word:
+// `echo "<<'EOF'"` prints that text and opens nothing.
+function heredocOf(line: string): { dash: string; delim: string; at: number } | undefined {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "'" || line[i] === '"') {
+      const end = line.indexOf(line[i], i + 1);
+      if (end < 0) return undefined;
+      i = end;
+      continue;
+    }
+    const m = line.slice(i).match(OPERATOR);
+    if (m) return { dash: m[1], delim: m[2] ?? m[3], at: i };
+  }
+  return undefined;
 }
 function maskProse(line: string): string {
   return line.split(SEGMENTS).map((seg) => {
     if (!dataCmd(seg)) return seg;
-    return seg.replace(PROSE_QUOTE, (m, redirect, body) => (redirect || !/\s/.test(body) ? m : "''"));
+    const payload = /^(?:coordq|t3mcp|echo|printf)$/.test(firstWord(seg));
+    return seg.replace(PROSE_QUOTE, (m, before, body) => {
+      const word = (before || "").trim().replace(/=$/, "");
+      const text = (payload || PROSE_FLAG.test(word)) && /\s/.test(body) && !body.includes("/");
+      return text ? (before || "") + "''" : m;
+    });
   }).join(" ");
 }
 function scanText(cmd: string): string {
@@ -121,9 +152,9 @@ function scanText(cmd: string): string {
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     kept.push(maskProse(lines[i]));
-    const open = lines[i].match(HEREDOC);
-    if (!open || !dataCmd(lines[i].split(SEGMENTS).pop() || "")) continue;
-    const close = lines.findIndex((l, j) => j > i && (l === open[3] || (open[1] === "-" && l.replace(/^\t+/, "") === open[3])));
+    const open = heredocOf(lines[i]);
+    if (!open || !dataCmd(holder(lines[i], open.at))) continue;
+    const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));
     if (close < 0) continue; // no closing line: keep every line in the scan
     kept.push(...lines.slice(i + 1, close).map(() => ""));
     i = close;

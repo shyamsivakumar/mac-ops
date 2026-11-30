@@ -17,6 +17,8 @@ PROSE = [
     "cat > /tmp/x.md <<'EOF'\nnever print .env values\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/x.md",
     "cat > /tmp/x.md <<'EOF'\nnever print .env values\nEOF\ncat > /tmp/y.md <<'EOF'\nnever print auth.json either\nEOF",
     "gh issue create --repo a/b --title t --body 'the builder must never print .env values'",
+    "gh issue create --repo a/b --body='never print .env values'",
+    "printf '%s\\n' 'never print .env values'",
     "coordq start --message-file - <<'EOF'\nthe ticket body may name .env and auth.json\nEOF",
 ]
 # A real read or write of a secret file, however it is spelled.
@@ -27,6 +29,11 @@ BLOCKED = [
     "cat '.env'",
     "bash -c 'cat .env'",
     "bash <<'EOF'\ncat .env\nEOF",
+    "bash <<'EOF' | cat\ncat .env\nEOF",
+    "python3 <<'PY' | cat\nprint(open('.env').read())\nPY",
+    'echo "<<\'EOF\'"\ncat .env\nEOF',
+    "cat '/tmp/review 1294/.env'",
+    "head '/tmp/review 1294/.ssh/id_rsa'",
     "cat > .env <<'EOF'\nprose that names auth.json\nEOF",
     "cat .env && cat > /tmp/x.md <<'EOF'\nnever print auth.json\nEOF",
     "cat > /tmp/x.md <<'EOF'\nnever print .env values\n",
