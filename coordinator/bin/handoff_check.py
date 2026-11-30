@@ -46,10 +46,8 @@ def sentences(text: str) -> list[str]:
 
 
 def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]]:
-    approved_sents = sentences(approved)
-    cand_sents = sentences(strip_prefix(candidate))
-    approved_norm = [normalize(s) for s in approved_sents]
-    cand_norm = [normalize(s) for s in cand_sents]
+    approved_sents, cand_sents = sentences(approved), sentences(strip_prefix(candidate))
+    approved_norm, cand_norm = [normalize(s) for s in approved_sents], [normalize(s) for s in cand_sents]
     allow_empirical = any(is_empirical_line(s) for s in approved_norm)
     added: list[str] = []
     missing: list[str] = []
