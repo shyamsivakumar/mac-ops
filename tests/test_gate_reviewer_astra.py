@@ -95,14 +95,15 @@ class GateReviewerTests(unittest.TestCase):
 
     def test_cached_fallback_keeps_builder_vendor_without_table_reads(self):
         self.q.gate_model([])
-        selections = (ASTRA, ASTRA_SUB, OPUS,
-                      {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
-        blocked = {self.m.identity(selection) for selection in selections}
+        # Only the other vendor (Anthropic) is blocked; Astra stays available but is
+        # the builder's vendor, so the cached fallback must refuse it.
+        blocked = {self.m.identity(OPUS), self.m.identity({"instanceId": "claudeAgent", "model": "claude-opus-5-5"})}
         with (patch.object(self.m, "in_order", side_effect=OSError("unreadable")),
-              patch.object(self.m, "blocked_identities", return_value=blocked),
               patch.object(self.m, "load", side_effect=OSError("unreadable"))):
-            selection = self.q.gate_model(["gpt-6.2-sol"], key="gate:o/r#7:" + "a" * 40)
+            selection = self.q.cached_gate_reviewer(["gpt-6.2-sol"], blocked, "gate:o/r#7:" + "a" * 40, ())
+            open_pick = self.q.cached_gate_reviewer(["gpt-6.2-sol"], set(), "gate:o/r#7:" + "a" * 40, ())
         self.assertIsNone(selection)
+        self.assertEqual(open_pick, OPUS)
 
     def test_table_failure_does_not_hide_a_persisted_block(self):
         self.q.gate_model([])
