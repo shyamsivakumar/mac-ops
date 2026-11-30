@@ -565,7 +565,7 @@ class CoordqGateTest(unittest.TestCase):
                                      "a" * 40, False, model)
         self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture", code["message"])
 
-    def gatekeep(self, changed):
+    def gatekeep(self, changed, issue_labels=()):
         """The gate the queue's own gatekeeper would queue, for one file list."""
         import types
         from contextlib import redirect_stderr
@@ -587,6 +587,8 @@ class CoordqGateTest(unittest.TestCase):
                 return [dict(pull)]
             if endpoint.endswith("/comments?per_page=100"):
                 return [comment]
+            if endpoint.startswith(f"repos/{repo}/issues/"):
+                return {"labels": [{"name": name} for name in issue_labels]}
             if endpoint.startswith(f"repos/{repo}/commits/"):
                 return []
             raise AssertionError(f"unexpected endpoint {endpoint}")
@@ -624,6 +626,9 @@ class CoordqGateTest(unittest.TestCase):
         message = self.gatekeep(["tools/ticket"])
         self.assertIn("gh pr merge 7 -R shyamsivakumar/fixture --squash", message)
         self.assertNotIn("never auto-merges", message)
+        held = self.gatekeep(["tools/ticket"], issue_labels=("merge:shyam-review",))
+        self.assertIn("Shyam merges passed PRs himself", held)
+        self.assertNotIn("gh pr merge", held)
 
     def test_an_unreadable_file_list_defers_the_gate(self):
         """No queue entry means no brief, so no merge order can be written."""
