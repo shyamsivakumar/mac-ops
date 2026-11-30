@@ -3989,7 +3989,7 @@ def gate_candidates(config, rounds=None):
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                            "reason": "changed-file list unreadable, gate deferred"}
                     break
-                shyam_hold = shyam_review_hold(repo, pr, issue, settings)
+                shyam_hold = shyam_review_hold_any(repo, pr, issue, settings)
                 if shyam_hold is None:
                     print(stamped(f"skip {repo}#{number}: issue labels unreadable, gate deferred"), file=sys.stderr)
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,

@@ -1743,25 +1743,30 @@ def superseded_by(repo, number, issue):
 
 
 def shyam_review_hold(repo, pr, issue):
-    """True when merge:shyam-review holds PR or issue, False when clear, None when unreadable."""
+    """True when merge:shyam-review holds PR or any referenced issue, False when clear, None when unreadable."""
     if gate_policy.has_shyam_review_label(pr.get("labels")):
         return True
-    target = issue
-    if not target:
-        found = re.search(r"\bRefs #(\d+)", pr.get("body") or "")
-        target = found[1] if found else None
-    if not target:
+    targets = list(dict.fromkeys(([str(issue)] if issue else []) + re.findall(r"\bRefs #(\d+)", pr.get("body") or "")))
+    if not targets:
         return False
-    record = issue_record(SNAPSHOT, repo, target)
-    if record is not None and isinstance(record.get("labels"), list):
-        return gate_policy.has_shyam_review_label(record["labels"])
-    try:
-        row = read_json(["gh", "issue", "view", str(target), "-R", repo, "--json", "labels"])
-    except (RuntimeError, ValueError):
-        return None
-    if not isinstance(row, dict) or not isinstance(row.get("labels"), list):
-        return None
-    return gate_policy.has_shyam_review_label(row["labels"])
+    unknown = False
+    for target in targets:
+        record = issue_record(SNAPSHOT, repo, target)
+        if record is not None and isinstance(record.get("labels"), list):
+            if gate_policy.has_shyam_review_label(record["labels"]):
+                return True
+            continue
+        try:
+            row = read_json(["gh", "issue", "view", str(target), "-R", repo, "--json", "labels"])
+        except (RuntimeError, ValueError):
+            unknown = True
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("labels"), list):
+            unknown = True
+            continue
+        if gate_policy.has_shyam_review_label(row["labels"]):
+            return True
+    return None if unknown else False
 
 
 def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
