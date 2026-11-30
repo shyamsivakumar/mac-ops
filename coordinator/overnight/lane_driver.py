@@ -2932,7 +2932,7 @@ def passing_local_commit(path, reply):
         verdict, sha = checks[-1][0].lower(), (checks[-1][1] or "").lower()
         if verdict != "pass":
             return False
-        if not sha or head.startswith(sha):
+        if sha and head.startswith(sha):
             return True
     elif FAILING_REPLY_RE.search(text):
         return False

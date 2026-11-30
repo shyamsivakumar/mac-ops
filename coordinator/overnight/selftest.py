@@ -307,18 +307,21 @@ def completed_no_pr_recovery():
     rows = [{"threadId": tid, "title": ttl, "settled": False, "updatedAt": ts, "pullRequests": []} for tid, ttl in (
         ("fixture-done-ok", "MO-439 · build"), ("fixture-done-dup", "MO-440 · build"),
         ("fixture-done-empty", "MO-443 · build"), ("fixture-done-esc", "MO-444 · build"),
+        ("fixture-done-bare", "MO-445 · build"),
         ("fixture-done-fail", "MO-441 · build"), ("fixture-done-err", "MO-442 · build"), ("fixture-nonbuilder", "misc"))]
     paths = {"fixture-done-ok": "/tmp/fixture-pass-wt", "fixture-done-dup": "/tmp/fixture-pass-wt",
              "fixture-done-empty": "/tmp/fixture-empty-wt", "fixture-done-esc": "/tmp/fixture-esc-wt",
+             "fixture-done-bare": "/tmp/fixture-bare-wt",
              "fixture-done-fail": "/tmp/fixture-fail-wt", "fixture-done-err": "/tmp/fixture-err-wt"}
     replies = {"fixture-done-ok": "Builder check: PASS deadbeef. Self-review timed out.",
                "fixture-done-dup": "Builder check: PASS deadbeef.",
                "fixture-done-empty": "",
                "fixture-done-esc": "Blocked on decision; returned to the Coordinator.",
+               "fixture-done-bare": "Builder check: PASS.",
                "fixture-done-fail": "Builder check: FAIL badc0de. Repo check failed.", "fixture-done-err": "Builder check: PASS cafef00d."}
     receipts = {f"ticket:{repo}#{n}:a1": tid for n, tid in (
         (439, "fixture-done-ok"), (440, "fixture-done-dup"), (441, "fixture-done-fail"),
-        (442, "fixture-done-err"), (443, "fixture-done-empty"), (444, "fixture-done-esc"))}
+        (442, "fixture-done-err"), (443, "fixture-done-empty"), (444, "fixture-done-esc"), (445, "fixture-done-bare"))}
     launches, settled = [], []
     def t3(tool, args):
         if tool == "t3_thread_list":
@@ -351,6 +354,7 @@ def completed_no_pr_recovery():
         text = out.getvalue()
         for needle in ("NO-PR fixture-done-ok: relaunch", "/tmp/fixture-pass-wt", "NO-PR fixture-done-dup: coordinator needed, worktree busy",
                        "NO-PR fixture-done-empty: relaunch", "NO-PR fixture-done-esc: skip, no passing local commit",
+                       "NO-PR fixture-done-bare: skip, no passing local commit",
                        "NO-PR fixture-done-fail: skip, no passing local commit", "NO-PR fixture-done-err: skip, PR lookup failed",
                        "IDLE-SETTLE fixture-done-ok: skip, builder ended without PR"):
             exact(needle in text, True)
@@ -361,6 +365,7 @@ def completed_no_pr_recovery():
             exact(launches[1]["workspaceStrategy"], {"type": "existing_worktree", "worktreePath": "/tmp/fixture-empty-wt"})
             exact("Finish and open the PR" in launches[0]["message"] and "Self-review: UNVERIFIED" in launches[0]["message"], True)
             exact("fixture-nonbuilder" in settled and "fixture-done-ok" in settled and "fixture-done-empty" in settled
+                  and "fixture-done-bare" not in settled
                   and "fixture-done-esc" not in settled and "fixture-done-fail" not in settled and "fixture-done-err" not in settled, True)
 
 
