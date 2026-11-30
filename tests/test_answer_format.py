@@ -121,3 +121,10 @@ class StandbyWatcherTests(unittest.TestCase):
             bad_tab = self.run_cli("status", "--tabs", "../evil", "--store", str(store))
             self.assertNotEqual(bad_tab.returncode, 0)
             self.assertNotIn("Traceback", bad_tab.stderr)
+            bad_utf8 = Path(tmp) / "bad.bin"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            ures = self.run_cli("ingest", "--tab", "A", "--turn", "9", "--user", "go",
+                                "--reply-file", str(bad_utf8), "--store", str(store))
+            self.assertNotEqual(ures.returncode, 0)
+            self.assertEqual(len(ures.stderr.strip().splitlines()), 1)
+            self.assertNotIn("Traceback", ures.stderr)

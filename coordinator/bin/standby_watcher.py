@@ -64,7 +64,7 @@ def read_arg_text(text: str | None, file_path: str | None, label: str) -> str:
     if file_path:
         try:
             return Path(file_path).read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             sys.stderr.write(f"standby_watcher: cannot read {file_path}: {exc}\n")
             sys.exit(1)
     if text is None:
