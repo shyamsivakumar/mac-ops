@@ -160,3 +160,37 @@ The gate reads scope from the issue's Scope In section. The implementation
 changes `coordinator/bin/orb_bridge.py`, `coordinator/bin/coordq`, and
 `coordinator/overnight/overnight`. The issue needs to name the authorized
 paths before preflight can pass.
+
+## Re-read on 2026-11-30 10:11 UTC (attempt 2)
+
+The three gates launched for the original "After" run (`alpha-agent` #311,
+#310, #309) have since been pruned from the live receipts. I re-ran the same
+replay against three live Amp gate receipts that survived, so the proof does
+not depend on the earlier artifacts:
+
+```text
+gate:shyamsivakumar/alpha-agent#450:a7b9ae000b44a025c4847cd8e0f542b07fe16f9b -> T-01a22be4-5f1d-7283-88f6-5e1177f13420
+gate:shyamsivakumar/alpha-agent#451:0a8d1c8c26655e81c1ef1c91ec725d28d2c5dc57 -> T-01a22be5-8841-7063-b927-1b010b286e63
+gate:shyamsivakumar/alpha-agent#452:4a328097ae342b2ed11b0dc6e5fb8dc48b47c427 -> T-01a22be6-308b-742e-bcb0-5b8f5d7d7957
+```
+
+The scratch queue held those three receipts and their registry rows, with no
+`gateReport` on any row. `amp threads export` reads all three today, each
+ending `VERDICT: FAIL` for its own head. The raw T3 read of the same ids
+still exits non-zero with `thread_not_found`, so the red signature is live.
+
+```sh
+python3 evidence/MO-1298/proof_orb_gate.py <scratch-queue>
+```
+Exit code: `0`. Output:
+```text
+tool-pending export: running, no receipt
+malformed exports: preparing, no receipt
+Amp read timeout: preparing, no receipt
+shyamsivakumar/alpha-agent#450 a7b9ae000b44a025c4847cd8e0f542b07fe16f9b T3=thread_not_found Amp=VERDICT: FAIL persisted=yes
+shyamsivakumar/alpha-agent#451 0a8d1c8c26655e81c1ef1c91ec725d28d2c5dc57 T3=thread_not_found Amp=VERDICT: FAIL persisted=yes
+shyamsivakumar/alpha-agent#452 4a328097ae342b2ed11b0dc6e5fb8dc48b47c427 T3=thread_not_found Amp=VERDICT: FAIL persisted=yes
+shyamsivakumar/alpha-agent#450 Amp unavailable: lane=FAIL board=FAIL parking=readable wrong-head=refused
+shyamsivakumar/alpha-agent#451 Amp unavailable: lane=FAIL board=FAIL parking=readable wrong-head=refused
+shyamsivakumar/alpha-agent#452 Amp unavailable: lane=FAIL board=FAIL parking=readable wrong-head=refused
+```
