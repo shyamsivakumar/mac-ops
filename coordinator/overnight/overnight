@@ -3536,6 +3536,7 @@ def read_queue_state() -> dict:
         "gatedHeads": set(),
         "queuedTickets": set(),
         "fixedHeads": {},
+        "scopeHeads": {},
         "error": "",
     }
     try:
@@ -3560,6 +3561,11 @@ def read_queue_state() -> dict:
     if isinstance(fixed, dict):
         state["fixedHeads"] = {
             str(key): str(value) for key, value in fixed.items()
+        }
+    scopes = data.get("scopeHeads")
+    if isinstance(scopes, dict):
+        state["scopeHeads"] = {
+            str(key): value for key, value in scopes.items() if isinstance(value, dict)
         }
     return state
 
@@ -4307,7 +4313,9 @@ def collect_items(
             pull["body"] = re.sub(r"(?m)^Builder check: PASS .*?$", "", pull.get("body") or "")
             pull["statusCheckRollup"] = []
         state, action = lane_driver.pr_action(pull, builder, verdict,
-            gate_live=gate.get("threadId") in live["ids"], builder_live=builder in live["ids"], repo=None if unread else repo)
+            gate_live=gate.get("threadId") in live["ids"], builder_live=builder in live["ids"],
+            repo=None if unread else repo,
+            scope_failed=lane_driver.scope_refused(repo, number, item["head"], queue_state))
         if verdict == "FAIL" and action == "fix":
             item.update(state=state, updatedAt=pull.get("updatedAt") or "",
                         builderLive=builder in live["ids"], gateThreadLive=gate.get("threadId") in live["ids"])
