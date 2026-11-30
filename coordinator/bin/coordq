@@ -395,25 +395,18 @@ GATE_THREAD_MISSING = "missing"
 
 
 def gate_thread_missing(diagnostic):
-    """True when a gate thread read failed with structured `thread_not_found`.
-
-    Only a decoded object (or nested text payload) whose `code` is exactly
-    `thread_not_found` counts. A plain timeout string or a truncated error
-    that merely contains those words does not.
-    """
+    """True only for a decoded payload whose `code` is `thread_not_found`."""
     def coded(value):
         if isinstance(value, dict):
             return value.get("code") == "thread_not_found"
         if isinstance(value, list):
-            return any(coded(item.get("text") if isinstance(item, dict) else item)
-                       for item in value)
+            return any(coded(i.get("text") if isinstance(i, dict) else i) for i in value)
         if isinstance(value, str):
             try:
                 return coded(json.loads(value))
             except (ValueError, TypeError):
                 return False
         return False
-
     return coded(diagnostic)
 
 
@@ -421,9 +414,7 @@ def read_dead_gate(queue, key):
     """The recorded gate of a head and its thread read, or None when the head
     has no gate thread to judge. Read before any lock is taken.
 
-    A confirmed T3 `thread_not_found` returns `(GATE_THREAD_MISSING, thread_id)`
-    so the caller can queue one replacement. Any other read failure returns
-    None and leaves the row alone.
+    `(GATE_THREAD_MISSING, thread_id)` means T3 confirmed the thread is gone.
     """
     thread_id = gate_thread_to_judge(queue, key, load_receipts())
     if thread_id is None:
@@ -4048,8 +4039,7 @@ def cmd_gatekeep(a):
                     if dead is None or state != gate_state(observed.get("gatedHeads", {}).get(key)):
                         continue
                     if dead[0] is GATE_THREAD_MISSING:
-                        # Lane-only receipts without a local row are out of
-                        # scope for missing-thread recovery.
+                        # Lane-only receipts without a local row are out of scope.
                         if key not in heads:
                             continue
                         thread_id = dead[1]
@@ -4057,70 +4047,54 @@ def cmd_gatekeep(a):
                         if receipts.get(key) != thread_id:
                             continue
                         if (state["givenUp"] or state.get("retryOf")
-                                or type(state["id"]) is not int or state["id"] <= 0):
-                            continue
-                        if state["id"] in queue_live_ids(queue):
+                                or type(state["id"]) is not int or state["id"] <= 0
+                                or state["id"] in queue_live_ids(queue)):
                             continue
                         until = state.get("cooldownUntil")
                         if (isinstance(until, (int, float)) and not isinstance(until, bool)
                                 and time.time() < until):
                             continue
-                        recorded = receipts.get("builder_models:" + thread_id)
-                        if isinstance(recorded, list):
-                            builders = [m.strip() for m in recorded
-                                        if isinstance(m, str) and m.strip()] or builders
-                        retries = state["retries"] + 1
-                        model = (gate_model(builders, key=key, exclude_vendors=exclude)
+                        # Reuse the dead-gate path with a synthetic failed read.
+                        dead = (thread_id, {"thread": {"status": "failed"}, "items": []})
+                    thread_id, data = dead
+                    receipts = load_receipts()
+                    if receipts.get(key) != thread_id:
+                        continue
+                    recorded = receipts.get("builder_models:" + thread_id)
+                    if isinstance(recorded, list):
+                        builders = [m.strip() for m in recorded if isinstance(m, str) and m.strip()] or builders
+                    thread = data.get("thread") or {}
+                    texts = [i.get("text") or "" for i in (data.get("items") or [])
+                             if i.get("type") == "assistant_message"]
+                    report = texts[-1].rstrip() if texts else ""
+                    if thread.get("status") not in {"failed", "interrupted", "completed"}:
+                        continue
+                    if has_verdict(report):
+                        continue
+                    current = thread_selection(data)
+                    if rate_limit_failure(data) and not quota_failure(data):
+                        new_cooldown = state.get("cooldownOf") != thread_id
+                        blocked = (model_list.identity(current),) if new_cooldown else ()
+                        if new_cooldown and not a.dry_run and not reviewer_cooling(current):
+                            if not any(model_list.same_selection(current, p[0]) for p in pending_blocks):
+                                pending_blocks.append((current, data, key))
+                        model = gate_model(builders, key=key, exclude_vendors=exclude, blocked=blocked)
+                        if model is None:
+                            attempted.add(key)
+                            if new_cooldown and not a.dry_run:
+                                heads[key] = {**state, "cooldownOf": thread_id,
+                                              "cooldownUntil": time.time() + RATE_LIMIT_COOLDOWN_SECONDS}
+                                save(queue)
+                            print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
+                            continue
+                    else:
+                        retries += 1
+                        model = (failed_gate_reviewer(queue, key, current, data, builders)
                                  if retries <= GATE_RETRY_LIMIT else None)
                         if model is None:
-                            if retries > GATE_RETRY_LIMIT:
-                                print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
-                                      flush=True)
-                                if not a.dry_run:
-                                    heads[key] = {**state, "givenUp": True}
-                                    save(queue)
-                            continue
-                        args["modelSelection"] = model
-                        args["clientRequestId"] = f"{key}:{thread_id}:retry"
-                        retry_of = thread_id
-                        print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate thread missing)"),
-                              flush=True)
-                    else:
-                        thread_id, data = dead
-                        receipts = load_receipts()
-                        if receipts.get(key) != thread_id:
-                            continue
-                        recorded = receipts.get("builder_models:" + thread_id)
-                        if isinstance(recorded, list):
-                            builders = [m.strip() for m in recorded if isinstance(m, str) and m.strip()] or builders
-                        thread = data.get("thread") or {}
-                        texts = [i.get("text") or "" for i in (data.get("items") or [])
-                                 if i.get("type") == "assistant_message"]
-                        report = texts[-1].rstrip() if texts else ""
-                        if thread.get("status") not in {"failed", "interrupted", "completed"}:
-                            continue
-                        if has_verdict(report):
-                            continue
-                        current = thread_selection(data)
-                        if rate_limit_failure(data) and not quota_failure(data):
-                            new_cooldown = state.get("cooldownOf") != thread_id
-                            blocked = (model_list.identity(current),) if new_cooldown else ()
-                            if new_cooldown and not a.dry_run and not reviewer_cooling(current):
-                                if not any(model_list.same_selection(current, p[0]) for p in pending_blocks):
-                                    pending_blocks.append((current, data, key))
-                            model = gate_model(builders, key=key, exclude_vendors=exclude, blocked=blocked)
-                            if model is None:
-                                attempted.add(key)
-                                if new_cooldown and not a.dry_run:
-                                    heads[key] = {**state, "cooldownOf": thread_id,
-                                                  "cooldownUntil": time.time() + RATE_LIMIT_COOLDOWN_SECONDS}
-                                    save(queue)
-                                print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
-                                continue
-                        else:
-                            retries += 1
-                            model = (failed_gate_reviewer(queue, key, current, data, builders)
-                                     if retries <= GATE_RETRY_LIMIT else None)
+                            # Missing-thread with no chain: try any eligible gate model once.
+                            if data.get("items") == [] and retries <= GATE_RETRY_LIMIT:
+                                model = gate_model(builders, key=key, exclude_vendors=exclude)
                             if model is None:
                                 print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
                                       flush=True)
@@ -4128,10 +4102,10 @@ def cmd_gatekeep(a):
                                     heads[key] = {**state, "givenUp": True}
                                     save(queue)
                                 continue
-                        args["modelSelection"] = model
-                        args["clientRequestId"] = f"{key}:{thread_id}:retry"
-                        retry_of = thread_id
-                        print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
+                    args["modelSelection"] = model
+                    args["clientRequestId"] = f"{key}:{thread_id}:retry"
+                    retry_of = thread_id
+                    print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 selection = args["modelSelection"]
                 if (selection is None or model_list.is_blocked(selection)
                         or any(model_list.same_selection(selection, p[0]) for p in pending_blocks)):
