@@ -3642,9 +3642,9 @@ def receiptless_stranded_head(queue, key, receipts):
 def prune_receiptless_gated_heads(queue, receipts, only=None):
     """Drop receiptless first-attempt gatedHeads rows whose queue item is gone.
 
-    `receipts` must be a readable snapshot; callers skip this when the file is
-    missing or unreadable. `only` is one `(repo, number)` that limits pruning
-    to that pull request's keys.
+    `receipts` must be a readable snapshot taken under the same queue lock as
+    `queue`; callers skip this when the file is missing or unreadable. `only`
+    is one `(repo, number)` that limits pruning to that pull request's keys.
     """
     heads = queue.setdefault("gatedHeads", {})
     removed = []
@@ -3899,11 +3899,14 @@ def cmd_gatekeep(a):
         if only and only[0] not in config["repos"]:
             die(f"refused: {only[0]} is not on the board")
         if not a.dry_run:
-            receipts = read_receipts()
-            if receipts is None:
-                print(stamped("receiptless prune skipped: dispatch-receipts unreadable"), flush=True)
-            else:
-                with Lock(True):
+            # Receipts and queue must be observed under the same lock so a
+            # concurrent dispatch that writes a launch receipt and retires its
+            # item cannot be mistaken for a receiptless stranded head.
+            with Lock(True):
+                receipts = read_receipts()
+                if receipts is None:
+                    print(stamped("receiptless prune skipped: dispatch-receipts unreadable"), flush=True)
+                else:
                     queue = load()
                     if prune_receiptless_gated_heads(queue, receipts, only):
                         save(queue)
