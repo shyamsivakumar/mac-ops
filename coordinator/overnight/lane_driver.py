@@ -1636,7 +1636,11 @@ def merge_on_reviewed_base(repo, number, head, base):
     pull request introduces against the base this review read still holds.
     """
     current = json.loads(run(["gh", "pr", "view", str(number), "-R", repo,
-                              "--json", "baseRefName,headRefOid"])) or {}
+                              "--json", "baseRefName,headRefOid,mergeable"])) or {}
+    held = (f"#{number}: gate PASS, but it conflicts with {base}; the rebase lane "
+            f"owns it, no merge until it is")
+    if current.get("mergeable") == "CONFLICTING":
+        return False, held
     if current.get("baseRefName") != base or current.get("headRefOid") != head:
         journal_event("merge_held", repo, number, head,
                       reason="base moved" if current.get("baseRefName") != base else "head moved")
@@ -1646,7 +1650,10 @@ def merge_on_reviewed_base(repo, number, head, base):
     try:
         run(["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", head])
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        after = json.loads(run(["gh", "pr", "view", str(number), "-R", repo, "--json", "state"])) or {}
+        after = json.loads(run(["gh", "pr", "view", str(number), "-R", repo,
+                                "--json", "state,mergeable"])) or {}
+        if after.get("mergeable") == "CONFLICTING" and after.get("state") != "MERGED":
+            return False, held
         if after.get("state") != "MERGED":
             raise
     landed = json.loads(run(["gh", "pr", "view", str(number), "-R", repo,
