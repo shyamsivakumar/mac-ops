@@ -7114,23 +7114,58 @@ def pending_request_from(data: dict) -> dict:
     return {"pending": pending, "text": text, "kind": kind}
 
 
-def read_thread_record(thread_id: str, deadline: float) -> tuple[dict, str]:
-    """Return a thread's own record, read from T3, and why it could not be
-    read.
+THREAD_MISSING = "thread_not_found: confirmed absent after retry"
 
-    The read is the only call the shift makes on a thread that holds a
-    pending request. It never sends, approves or answers anything. A
-    read that fails says so, because a thread the shift could not read
-    may hold a request the shift does not know about."""
-    if not thread_id:
-        return {}, ""
+
+def thread_record_missing(diagnostic: str) -> bool:
+    """True only when a payload's `code` is `thread_not_found` (Refs #1266)."""
+
+    def coded(value):
+        if isinstance(value, dict):
+            return value.get("code") == "thread_not_found"
+        if isinstance(value, list):
+            return any(coded(i.get("text") if isinstance(i, dict) else i) for i in value)
+        if isinstance(value, str):
+            try:
+                return coded(json.loads(value))
+            except (ValueError, TypeError):
+                for match in re.finditer(r"\{[^{}]*\}", value):
+                    try:
+                        if coded(json.loads(match.group(0))):
+                            return True
+                    except (ValueError, TypeError):
+                        continue
+        return False
+
+    return coded(diagnostic)
+
+
+def missing_thread_snag(stamp: str, label: str, thread: str) -> tuple[str, list[tuple[str, str]]]:
+    """One snag section for a parking thread confirmed gone after retry."""
+    return (
+        f"{stamp} · {label} · missing thread",
+        [
+            ("Problem", "a recorded thread is gone (thread_not_found)"),
+            (
+                "What the shift did",
+                f"retried the read of {thread}; still absent, so that thread was skipped",
+            ),
+            ("Next", "the shift parks from the remaining work"),
+        ],
+    )
+
+
+def _read_thread_once(thread_id: str, deadline: float) -> tuple[dict, str]:
     payload = json.dumps(
         {"threadId": thread_id, "maxCharsPerItem": 20000, "runLimit": 50}
     )
     try:
         raw = run([T3MCP, "call", "t3_thread_read", payload], T3_TIMEOUT, deadline)
     except RepoError as exc:
-        return {}, str(exc)
+        parts = [str(exc)]
+        if getattr(exc, "stdout", ""):
+            parts.append(exc.stdout)
+        return {}, "\n".join(parts)
     try:
         data = json.loads(raw)
     except ValueError as exc:
@@ -7146,6 +7181,32 @@ def read_thread_record(thread_id: str, deadline: float) -> tuple[dict, str]:
     ):
         return {}, f"the thread {thread_id} returned an empty or malformed thread record"
     return data, ""
+
+
+def read_thread_record(thread_id: str, deadline: float) -> tuple[dict, str]:
+    """Return a thread's own record, read from T3, and why it could not be
+    read.
+
+    The read is the only call the shift makes on a thread that holds a
+    pending request. It never sends, approves or answers anything. A
+    read that fails says so, because a thread the shift could not read
+    may hold a request the shift does not know about.
+
+    Structured `thread_not_found` is retried once; confirmed absence returns
+    THREAD_MISSING so parking can skip that thread (Refs #1275 / #1266)."""
+    if not thread_id:
+        return {}, ""
+    data, error = _read_thread_once(thread_id, deadline)
+    if not error:
+        return data, ""
+    if not thread_record_missing(error):
+        return {}, error
+    data, error = _read_thread_once(thread_id, deadline)
+    if not error:
+        return data, ""
+    if thread_record_missing(error):
+        return {}, THREAD_MISSING
+    return {}, error
 
 
 def item_threads(item: dict, receipts: dict[str, str]) -> list[str]:
@@ -7575,6 +7636,11 @@ def park_decisions(
         minutes = 0
         for thread in item_threads(item, receipts):
             record, error = read_thread_record(thread, deadline)
+            if error == THREAD_MISSING:
+                snags.append(
+                    missing_thread_snag(stamp, f"{key or repo}#{number}", thread)
+                )
+                continue
             if error:
                 incomplete = incomplete or error
                 continue
@@ -7861,6 +7927,24 @@ def cmd_fixture_park(args: argparse.Namespace, root: Path, deadline: float) -> i
     if not thread:
         die(f"the fixture {file} names no thread")
     record, error = read_thread_record(thread, deadline)
+    if error == THREAD_MISSING:
+        snags = [missing_thread_snag(stamp_line(), str(args.fixture), thread)]
+        if args.dry_run:
+            emit("--- parking lot (dry run, nothing written) ---")
+            emit(parking_lot_text([]))
+            emit("--- snag log (dry run, nothing written) ---")
+            emit(snag_log_text([snag_section(title, fields) for title, fields in snags]))
+            return 0
+        outcome = write_parking_lot(root, [])
+        snag_outcome = write_snag_log(root, snags)
+        emit(
+            f"overnight: parking lot {outcome}; snag log {snag_outcome}; "
+            f"0 parked, {len(snags)} problems (thread missing after retry)"
+        )
+        write_shift_line(
+            root, f"park | 0 parked | {len(snags)} problems | thread missing"
+        )
+        return 0
     if error:
         snags = [
             (
