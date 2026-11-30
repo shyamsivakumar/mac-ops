@@ -4038,7 +4038,8 @@ def cmd_gatekeep(a):
                     # relaunched on every run.
                     if dead is None or state != gate_state(observed.get("gatedHeads", {}).get(key)):
                         continue
-                    if dead[0] is GATE_THREAD_MISSING:
+                    missing_thread = dead[0] is GATE_THREAD_MISSING
+                    if missing_thread:
                         # Lane-only receipts without a local row are out of scope.
                         if key not in heads:
                             continue
@@ -4089,12 +4090,16 @@ def cmd_gatekeep(a):
                             continue
                     else:
                         retries += 1
-                        model = (failed_gate_reviewer(queue, key, current, data, builders)
-                                 if retries <= GATE_RETRY_LIMIT else None)
-                        if model is None:
-                            # Missing-thread with no chain: try any eligible gate model once.
-                            if data.get("items") == [] and retries <= GATE_RETRY_LIMIT:
-                                model = gate_model(builders, key=key, exclude_vendors=exclude)
+                        if missing_thread:
+                            model = (gate_model(builders, key=key, exclude_vendors=exclude)
+                                     if retries <= GATE_RETRY_LIMIT else None)
+                            # Keep the old row when a missing-thread replacement
+                            # cannot be queued (blocked reviewers or over limit).
+                            if model is None:
+                                continue
+                        else:
+                            model = (failed_gate_reviewer(queue, key, current, data, builders)
+                                     if retries <= GATE_RETRY_LIMIT else None)
                             if model is None:
                                 print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
                                       flush=True)

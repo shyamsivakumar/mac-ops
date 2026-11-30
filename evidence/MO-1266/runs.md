@@ -16,3 +16,10 @@ dead-gate path.
 
 ## Green after structured-code + builder_models fix
 `PROOF OK` including truncated-error rejection.
+
+## Astra round 2 (head `3a1badec`)
+FAIL: missing-thread with no eligible reviewer set givenUp; empty-items
+gate_model fallback also applied to real failed threads. Fixed: missing
+path uses gate_model only and continues without givenUp when blocked;
+real dead path unchanged.
+
