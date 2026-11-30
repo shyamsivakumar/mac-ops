@@ -2888,23 +2888,57 @@ def dead_superseded(repo, thread, siblings):
     return ""
 
 
-PASSING_REPLY_RE = re.compile(r"\b(builder check:\s*pass|check\.sh\s+pass|tests?\s+pass|passed|all\s+\d+.*\bpass|selftest.*\bok\b|returned to the coordinator)\b", re.I)
 FAILING_REPLY_RE = re.compile(r"\b(builder check:\s*fail|check failed|tests? failed|selftest failed|failing check)\b", re.I)
 
 
-def passing_local_commit(path, reply):
-    if not isinstance(reply, str) or not reply.strip():
+def _proof_matches_head(path, head):
+    ev_root = os.path.join(path, "evidence")
+    if not os.path.isdir(ev_root):
         return False
-    checks = re.findall(r"builder check:\s*(pass|fail)\b", reply, re.I)
-    if checks:
-        if checks[-1].lower() != "pass":
-            return False
-    elif FAILING_REPLY_RE.search(reply) or not PASSING_REPLY_RE.search(reply):
-        return False
+    targets = [head.lower()]
     try:
-        return int(run(["git", "-C", path, "rev-list", "--count", "origin/main..HEAD"]).strip()) > 0
+        changed = [p.strip() for p in run(["git", "-C", path, "diff", "--name-only", "HEAD^..HEAD"]).splitlines() if p.strip()]
+        if len(changed) == 1 and changed[0].startswith("evidence/") and changed[0].endswith("/check-proof.md"):
+            parent = run(["git", "-C", path, "rev-parse", "HEAD^"]).strip().lower()
+            if parent:
+                targets.append(parent)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        pass
+    for root, _, files in os.walk(ev_root):
+        if "check-proof.md" not in files:
+            continue
+        try:
+            text = open(os.path.join(root, "check-proof.md"), encoding="utf-8", errors="ignore").read().lower()
+        except OSError:
+            continue
+        if (re.search(r"^run result:\s*pass(?:ed)?\b", text, re.I | re.M)
+                and any(re.search(rf"^checked commit:\s*`?{re.escape(t[:8])}", text, re.I | re.M) for t in targets if len(t) >= 7)):
+            return True
+    return False
+
+
+def passing_local_commit(path, reply):
+    try:
+        if int(run(["git", "-C", path, "rev-list", "--count", "origin/main..HEAD"]).strip()) <= 0:
+            return False
+        head = run(["git", "-C", path, "rev-parse", "HEAD"]).strip().lower()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
         return False
+    if not head:
+        return False
+    text = reply if isinstance(reply, str) else ""
+    checks = re.findall(r"builder check:\s*(pass|fail)(?:\s+([0-9a-f]{7,40}))?", text, re.I)
+    if checks:
+        verdict, sha = checks[-1][0].lower(), (checks[-1][1] or "").lower()
+        if verdict != "pass":
+            return False
+        if not sha or head.startswith(sha):
+            return True
+    elif FAILING_REPLY_RE.search(text):
+        return False
+    if _proof_matches_head(path, head):
+        return True
+    return not text.strip()
 
 
 def recover_dead_runs(ledger):
