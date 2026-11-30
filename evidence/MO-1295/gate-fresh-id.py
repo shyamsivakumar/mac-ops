@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Proof for the fresh gate request id (mac-ops#1295, ticket MO-1432).
+
+Runs the real `ticket gate --dry-run` path (cmd_gate) over a fixture of the
+2026-11-30 incident: sams-llm-wiki PR 336 at 3c8c19ee, whose gate thread
+c9e04b68 finished FAIL and was relaunched six times onto that same thread.
+The pull request is merged now, so the live command refuses before it prints
+the launch id; every read here is a fixture and the id comes from the code
+under test.
+
+On main the re-gate derives the plain head key, the id T3 already returned.
+On this branch it derives the next attempt.
+"""
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import re
+import sys
+import tempfile
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "coordinator" / "bin"))
+
+import proof_file  # noqa: E402
+
+loader = SourceFileLoader("ticket_proof", str(ROOT / "coordinator" / "bin" / "ticket"))
+spec = importlib.util.spec_from_loader("ticket_proof", loader)
+ticket = importlib.util.module_from_spec(spec)
+loader.exec_module(ticket)
+
+REPO = "shyamsivakumar/sams-llm-wiki"
+HEAD = "3c8c19ee546bf66dd921f46dc722b6cdf56ddd25"
+KEY = f"gate:{REPO}#336:{HEAD}"
+TITLE = f"LMW-337 review #336 {HEAD[:8]}"
+OLD = "c9e04b688feeeb5f2689aa0795b400fd79b76425f165212e9bd56af77f7416a1"
+NEW = "b" * 64
+
+PULL = {"headRefOid": HEAD, "state": "OPEN", "isDraft": False,
+        "body": f"Refs #337\nBuilder check: PASS {HEAD}\n", "changedFiles": 2}
+ISSUE = {"number": 337, "title": "LMW-337 · Fresh gate request id on a re-gate",
+         "body": "## Acceptance and proof\nProof command: ticket gate --dry-run\n"}
+REVIEWER = {"id": "kimi", "selection": {"instanceId": "codex", "model": "kimi-k2"}}
+
+
+def run(threads, receipts):
+    """One dry run of cmd_gate over the fixture, and everything it printed."""
+    scratch = tempfile.mkdtemp(prefix="gate-fresh-id-")
+    Path(scratch, "queue.json").write_text(json.dumps({"next": 1, "items": [], "gatedHeads": {}}))
+    Path(scratch, "dispatch-receipts.json").write_text(json.dumps(receipts))
+    patches = {
+        "fetch_pull": lambda repo, number: PULL,
+        "fetch_issue": lambda repo, number: ISSUE,
+        "refs_issue": lambda *a, **k: 337,
+        "authed_login": lambda: "shyamsivakumar",
+        "builder_models": lambda issue, login: (["claude-sonnet-5"], False),
+        "gate_reviewer": lambda models: REVIEWER,
+        "check_publisher": lambda repo, head, rcfg: True,
+        "ascend_repo": lambda repo, rcfg: False,
+        "gh_json": lambda *a, **k: [],
+        "prompt_hold": lambda *a, **k: False,
+        "partial_state": lambda *a, **k: None,
+        "size_text": lambda *a, **k: "2 files, 40 code lines",
+        "gate_brief": lambda *a, **k: "fixture brief",
+        "QUEUE_DIR": scratch,
+        "CACHE_DIR": tempfile.mkdtemp(prefix="gate-fresh-lock-"),
+        "t3_call": lambda tool, args: {"threads": [row for row in threads
+                                                  if args.get("statuses") is None
+                                                  or row.get("status") in args["statuses"]]},
+    }
+    saved = {name: getattr(ticket, name) for name in patches}
+    for name, value in patches.items():
+        setattr(ticket, name, value)
+    saved_fetch = proof_file.fetch
+    proof_file.fetch = lambda repo, path, head: ("found", "checks")
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                ticket.cmd_gate(argparse.Namespace(ref=f"{REPO}#336", dry_run=True,
+                                                   print_brief=False, print_model=False))
+            except SystemExit as exc:
+                print(f"exit {exc.code}: {err.getvalue().strip()}")
+    finally:
+        for name, value in saved.items():
+            setattr(ticket, name, value)
+        proof_file.fetch = saved_fetch
+    return out.getvalue() + err.getvalue()
+
+
+def line(text, prefix):
+    return next((row for row in text.splitlines() if row.startswith(prefix)), "")
+
+
+def launch_id(text):
+    clean = line(text, "client request:")
+    if clean:
+        return clean.split(": ", 1)[1]
+    listed = re.search(r'"clientRequestId": "([^"]+)"', text)
+    return listed[1] if listed else ""
+
+
+finished = [{"threadId": OLD, "status": "completed", "title": TITLE, "clientRequestId": KEY}]
+print("plain head key:", KEY)
+print()
+print("1. re-gate after the finished FAIL thread c9e04b68")
+print("   (dispatch-receipts pruned by hand, as the incident notes describe)")
+out = run(finished, {})
+ident = launch_id(out)
+print("  launch client request:", ident)
+print("  differs from the plain key:", ident != KEY)
+if ident == KEY:
+    print("  RED: the re-gate asks T3 for the id it already answered with thread c9e04b68")
+    raise SystemExit(1)
+assert ident == f"{KEY}:a2", ident
+print("  the queued command carries it:", f'"clientRequestId": "{KEY}:a2"' in out)
+print()
+
+if not hasattr(ticket, "gate_request_id"):
+    print("gate_request_id is absent: every re-gate reuses the plain key: red signature")
+    raise SystemExit(1)
+
+print("2. a second dry run while that gate runs")
+running = [{"threadId": NEW, "status": "running", "title": TITLE, "clientRequestId": f"{KEY}:a2"}]
+kept = ticket.gate_request_id(TITLE, KEY, running, {KEY: NEW})
+out = run(running, {KEY: NEW, f"{KEY}:a2": NEW})
+print("  id kept:", kept)
+print("  the duplicate is refused:", line(out, "exit ")[:120])
+assert kept == f"{KEY}:a2"
+assert "already on its way" in out
+print()
+
+print("3. the same id twice is never derived")
+two = [{"threadId": OLD, "status": "completed", "title": TITLE, "clientRequestId": KEY},
+       {"threadId": NEW, "status": "completed", "title": TITLE, "clientRequestId": f"{KEY}:a2"}]
+print("  next id:", ticket.gate_request_id(TITLE, KEY, two, {KEY: OLD}))
+assert ticket.gate_request_id(TITLE, KEY, two, {KEY: OLD}) == f"{KEY}:a3"
+print()
+print("all assertions held")

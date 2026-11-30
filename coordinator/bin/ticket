@@ -1928,7 +1928,43 @@ def gate_reviewer(builder_models):
     return reviewers[0]
 
 
-def gate_live(title, gate_id):
+def gate_request_id(title, key, threads=None, receipts=None):
+    """The client request id of this gate launch.
+
+    A T3 launch is idempotent on its client request id, so launching the
+    plain head key again after the first gate finished returns that
+    finished thread and reviews nothing. A head that already has a
+    finished gate thread therefore takes the next attempt number, and a
+    head whose gate is still live keeps the id that gate was launched
+    with, so a second launch for it stays the same request.
+    """
+    if threads is None:
+        threads = t3_call("t3_thread_list", {"allProjects": True, "titleContains": title,
+                                             "limit": 100}).get("threads") or []
+    if receipts is None:
+        try:
+            with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
+                receipts = json.load(f)
+        except (FileNotFoundError, ValueError):
+            receipts = {}
+    attempts = set()
+    for thread in threads:
+        if thread.get("title") != title:
+            continue
+        names = {str(thread.get("clientRequestId") or "")}
+        names.update(name for name, value in receipts.items() if value == thread.get("threadId"))
+        names = {name for name in names if name == key or name.startswith(key + ":")}
+        if thread.get("status") in LIVE_STATUSES:
+            # A gate still running keeps the id it was launched with, so a
+            # second launch for the head is the same request.
+            return next((name for name in sorted(names) if name != key), key)
+        for name in names:
+            match = re.fullmatch(r":a(\d+)", name[len(key):])
+            attempts.add(int(match[1]) if match else 1)
+    return key if not attempts else f"{key}:a{max(attempts) + 1}"
+
+
+def gate_live(title, gate_id, threads=None):
     """Why a gate thread for this pull request head is already on its way, or None.
 
     A head is taken three ways: a queue item carries it, the queue's
@@ -1960,10 +1996,12 @@ def gate_live(title, gate_id):
         return f"a gate thread already ran for this head (thread {receipts[gate_id]})"
     # The tool schema caps `limit` at 100, and a larger value is refused by the
     # server, so the page size is the schema maximum.
-    result = t3_call("t3_thread_list", {"allProjects": True, "limit": 100,
-                                        "statuses": LIVE_STATUSES, "includeSubagents": False})
-    for thread in result.get("threads") or []:
-        if thread.get("title") == title:
+    if threads is None:
+        threads = t3_call("t3_thread_list", {"allProjects": True, "limit": 100,
+                                             "statuses": LIVE_STATUSES,
+                                             "includeSubagents": False}).get("threads")
+    for thread in threads or []:
+        if thread.get("title") == title and thread.get("status") in LIVE_STATUSES:
             return f"thread {thread['threadId']} is {thread.get('status')}"
     return None
 
@@ -2093,7 +2131,6 @@ def cmd_gate(a):
         payload = {"projectId": rcfg["projectId"], "title": title, "taskType": "review", "modelSelection": model,
                    "runtimeMode": "full-access", "workspaceStrategy": {"type": "root"},
                    "clientRequestId": gate_id, "message": brief}
-        command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(GATE_PRIORITY)]
     except Refuse as e:
         die(f"refused: {e}", 2)
     except GhError as e:
@@ -2103,7 +2140,12 @@ def cmd_gate(a):
         return
     try:
         lock = with_gate_lock(repo, number)
-        live = gate_live(title, gate_id)
+        threads = t3_call("t3_thread_list", {"allProjects": True, "titleContains": title,
+                                             "limit": 100}).get("threads") or []
+        gate_id = gate_request_id(title, gate_id, threads)
+        payload["clientRequestId"] = gate_id
+        command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(GATE_PRIORITY)]
+        live = gate_live(title, gate_id, threads)
         if live:
             raise Refuse(f"a gate thread for this head is already on its way: {live}")
     except Refuse as e:
@@ -2111,6 +2153,7 @@ def cmd_gate(a):
     if a.dry_run:
         print("checks passed")
         print(f"title: {title}")
+        print(f"client request: {gate_id}")
         print(f"reviewer: {reviewer['id']} ({model['instanceId']} {model['model']})")
         print(f"builder model: {models[0] if models else ('unknown, builder is live' if live else 'unknown')}")
         print("command:\n" + shlex.join(command) + "\n")
