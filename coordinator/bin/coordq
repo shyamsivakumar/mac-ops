@@ -395,9 +395,26 @@ GATE_THREAD_MISSING = "missing"
 
 
 def gate_thread_missing(diagnostic):
-    """True when a gate thread read failed because the thread is gone."""
-    text = str(diagnostic or "").strip().lower().replace(" ", "_")
-    return "thread_not_found" in text
+    """True when a gate thread read failed with structured `thread_not_found`.
+
+    Only a decoded object (or nested text payload) whose `code` is exactly
+    `thread_not_found` counts. A plain timeout string or a truncated error
+    that merely contains those words does not.
+    """
+    def coded(value):
+        if isinstance(value, dict):
+            return value.get("code") == "thread_not_found"
+        if isinstance(value, list):
+            return any(coded(item.get("text") if isinstance(item, dict) else item)
+                       for item in value)
+        if isinstance(value, str):
+            try:
+                return coded(json.loads(value))
+            except (ValueError, TypeError):
+                return False
+        return False
+
+    return coded(diagnostic)
 
 
 def read_dead_gate(queue, key):
@@ -4048,6 +4065,10 @@ def cmd_gatekeep(a):
                         if (isinstance(until, (int, float)) and not isinstance(until, bool)
                                 and time.time() < until):
                             continue
+                        recorded = receipts.get("builder_models:" + thread_id)
+                        if isinstance(recorded, list):
+                            builders = [m.strip() for m in recorded
+                                        if isinstance(m, str) and m.strip()] or builders
                         retries = state["retries"] + 1
                         model = (gate_model(builders, key=key, exclude_vendors=exclude)
                                  if retries <= GATE_RETRY_LIMIT else None)
