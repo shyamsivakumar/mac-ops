@@ -73,11 +73,12 @@ def parse_manifesto(text):
     return rows, errors
 
 
+START = r"(?<![A-Za-z0-9_.,+-])"
 NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
 END = r"(?![A-Za-z0-9_.]|,\d)"
 LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*([+-]?{NUM}){END}", re.I)
-SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
-BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
+SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
+BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
 
 
 def _num(s):
