@@ -274,3 +274,12 @@ class StandbyWatcherTests(unittest.TestCase):
             self.assertNotEqual(ures.returncode, 0)
             self.assertEqual(len(ures.stderr.strip().splitlines()), 1)
             self.assertNotIn("Traceback", ures.stderr)
+            self.assertEqual(self.run_cli("ingest", "--tab", "C", "--turn", "1", "--user", "keep",
+                                          "--reply", "Waiting cleanly.", "--store", str(store)).returncode, 0)
+            col_c = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B",
+                                 "--store", str(store), "--proof-out", str(store / "C.json"))
+            self.assertNotEqual(col_c.returncode, 0)
+            self.assertNotIn("Traceback", col_c.stderr)
+            st_c = json.loads(self.run_cli("status", "--tabs", "C", "--store", str(store)).stdout)
+            self.assertEqual(st_c["tabs"]["C"]["turn"], "1")
+
