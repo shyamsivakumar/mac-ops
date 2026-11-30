@@ -12,6 +12,10 @@
     "p10_playbook_close_check_ablation": [
       "bin/close_check.py",
       "config/AGENT-RULES.md"
+    ],
+    "p12_vendor_gate_cap_ablation": [
+      "bin/models.py",
+      "overnight/lane_driver.py"
     ]
   },
   "experiments": []
