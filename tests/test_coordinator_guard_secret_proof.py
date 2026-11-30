@@ -149,6 +149,7 @@ SECRET_BLOCKED = [
     "printf \\-v x 'cat .env' && sh -c \"$x\"",
     "cat > /tmp/x.sh <<'EOF' && sh /tmp/x.sh\ncat .env\nEOF",
     "sh -c 'sleep 1; sh /tmp/x.sh' &\ncat > /tmp/x.sh <<'EOF'\ncat .env\nEOF",
+    "trap 'sh /tmp/x.sh' EXIT\ncat > /tmp/x.sh <<'EOF'\ncat .env\nEOF",
 ]
 
 

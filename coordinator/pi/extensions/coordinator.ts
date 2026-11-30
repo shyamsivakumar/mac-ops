@@ -185,7 +185,7 @@ function maskProse(line: string): string {
   const pipes = listPipelines(line);
   return !pipes ? rawScan(line) : pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map((s) => maskSeg(s, !writesFile(p.stages)))).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
 }
-const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!|alias|shopt|eval|source|\.)$/;
+const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|trap|!|alias|shopt|eval|source|\.)$/;
 const isOpenScope = (pipes: Pipe[] | undefined) => !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
 function scanText(cmd: string): string {
   const lines = cmd.split("\n"), kept: string[] = [];
