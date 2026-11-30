@@ -4,6 +4,10 @@
       "models.json",
       "bin/gate_bar.py",
       "config/AGENT-RULES.md"
+    ],
+    "p10_playbook_close_check_ablation": [
+      "coordinator/bin/close_check.py",
+      "coordinator/config/AGENT-RULES.md"
     ]
   },
   "experiments": []
