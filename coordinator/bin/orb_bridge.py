@@ -20,15 +20,62 @@ def receipts(): return read_rows("dispatch-receipts.json")[1]
 def registry(): return read_rows("orb-projects.json")
 
 
-def remember(thread, project_id, title=None, state=None):
+class BuilderReadDeferred(RuntimeError):
+    pass
+
+
+_ABSENT_TRANSCRIPT = {
+    "amp threads exited 1",
+    "orb transcript unavailable",
+    "no mirror",
+    "no transcript",
+    "no such transcript",
+    "unknown thread",
+    "thread not found",
+    "mirror not found",
+    "transcript not found",
+}
+
+
+def require_transcript_absence(diagnostic):
+    if (diagnostic or "").strip() not in _ABSENT_TRANSCRIPT:
+        raise BuilderReadDeferred("orb builder read deferred") from None
+
+
+def recorded_model(thread):
+    row = registry()[1].get(thread)
+    model = row.get("model") if isinstance(row, dict) else None
+    return model.strip() or None if isinstance(model, str) else None
+
+
+def read_builder_model(thread):
+    try:
+        orb.transcript(thread)
+    except orb.RateLimited:
+        raise BuilderReadDeferred("orb builder read deferred (rate limited)") from None
+    except orb.OrbError as error:
+        require_transcript_absence(str(error))
+    except (AttributeError, TypeError):
+        raise BuilderReadDeferred("orb builder read deferred (invalid transcript)") from None
+    return recorded_model(thread)
+
+
+def remember(thread, project_id, title=None, state=None, model=None):
     with WRITE_LOCK:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path, rows = registry()
-            if isinstance(rows.get(thread), dict) and rows[thread].get("state") in {"completed", "failed"}:
+            prior = rows.get(thread)
+            prior = prior if isinstance(prior, dict) else {}
+            if prior.get("state") in {"completed", "failed"}:
                 return
-            rows[thread] = {"projectId": project_id, "title": title, "state": state or "running"}
+            row = {"projectId": project_id, "title": title, "state": state or "running"}
+            kept_model = model.strip() if isinstance(model, str) else ""
+            kept_model = kept_model or prior.get("model")
+            if isinstance(kept_model, str) and kept_model.strip():
+                row["model"] = kept_model.strip()
+            rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
             temp.write_text(json.dumps(rows))
             os.replace(temp, path)
@@ -120,7 +167,7 @@ def call(tool, args, project=None, cwd=None):
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
-        remember(thread, args.get("projectId"), args.get("title"))
+        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model)
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

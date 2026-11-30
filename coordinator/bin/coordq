@@ -2560,11 +2560,25 @@ def router_chain(route):
 
 
 def read_builder_thread(thread_id):
-    code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1, "runLimit": 5})
-    if code:
-        raise RuntimeError("cannot read builder run")
-    result = json.loads(out)
-    return result.get("thread", {}), result.get("recentRuns", [])
+    is_orb = str(thread_id).startswith("T-")
+    thread, runs = {}, []
+    if is_orb and orb_bridge.on():
+        model = orb_bridge.read_builder_model(thread_id)
+    else:
+        code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1, "runLimit": 5})
+        if code:
+            if not is_orb:
+                raise RuntimeError("cannot read builder run")
+            orb_bridge.require_transcript_absence(out)
+        else:
+            result = json.loads(out)
+            thread, runs = result.get("thread", {}), result.get("recentRuns", [])
+        if not is_orb:
+            return thread, runs
+        model = orb_bridge.recorded_model(thread_id)
+    if model and not thread.get("model"):
+        thread = {**thread, "threadId": thread_id, "providerInstanceId": "amp", "model": model}
+    return thread, runs
 
 
 def is_anthropic(model):
@@ -3713,7 +3727,12 @@ def gate_candidates(config, rounds=None):
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                                "reason": "builder run not found"}
                     continue
-                thread, runs = read_builder_thread(thread_id)
+                try:
+                    thread, runs = read_builder_thread(thread_id)
+                except orb_bridge.BuilderReadDeferred as error:
+                    print(stamped(f"skip {repo}#{number}: {error}"), file=sys.stderr)
+                    yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head, "reason": str(error)}
+                    break
                 models = builder_models(thread, runs)
                 exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
@@ -3765,7 +3784,12 @@ def gate_candidates(config, rounds=None):
                 break
             else:
                 with timed("pr_reads"):
-                    found = gate_request(repo, pr, settings, config, receipts, login, prefetched=prefetched)
+                    try:
+                        found = gate_request(repo, pr, settings, config, receipts, login, prefetched=prefetched)
+                    except orb_bridge.BuilderReadDeferred as error:
+                        print(stamped(f"skip {repo}#{number}: {error}"), file=sys.stderr)
+                        yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head, "reason": str(error)}
+                        continue
                 if found is DEFER:
                     print(stamped(f"skip {repo}#{number}: changed files unreadable, gate deferred"),
                           file=sys.stderr)
@@ -3776,8 +3800,8 @@ def gate_candidates(config, rounds=None):
                     key, args, models = found
                     if key != gated_key:
                         key, args = gated_key, {**args, "clientRequestId": gated_key}
-                    yield {"kind": "candidate", "pr": f"{repo}#{number}", "head": head,
-                           "key": key, "builderModels": models, "args": args,
+                    yield {"kind": "candidate", "backstop": not models, "pr": f"{repo}#{number}",
+                           "head": head, "key": key, "builderModels": models, "args": args,
                            "scopeIssue": scope_issue(None, pr.get("body")), "login": login,
                            "prAuthor": (pr.get("user") or {}).get("login"),
                            **pr_size(repo, number, pr)}
@@ -3900,8 +3924,12 @@ def cmd_gatekeep(a):
                     if dead is None or state != gate_state(observed.get("gatedHeads", {}).get(key)):
                         continue
                     thread_id, data = dead
-                    if load_receipts().get(key) != thread_id:
+                    receipts = load_receipts()
+                    if receipts.get(key) != thread_id:
                         continue
+                    recorded = receipts.get("builder_models:" + thread_id)
+                    if isinstance(recorded, list):
+                        builders = [m.strip() for m in recorded if isinstance(m, str) and m.strip()] or builders
                     thread = data.get("thread") or {}
                     texts = [i.get("text") or "" for i in (data.get("items") or [])
                              if i.get("type") == "assistant_message"]
@@ -3970,7 +3998,7 @@ def cmd_gatekeep(a):
                 items = []
                 for ballot in ballots:
                     items.append({"id": queue["next"], "tool": "t3_thread_launch", "args": ballot,
-                                  "title": ballot["title"], "priority": 5000, "builderModels": event.get("builderModels", []),
+                                  "title": ballot["title"], "priority": 5000, "builderModels": builders,
                                   **({"arm": gate_arm} if gate_arm else {})})
                     queue["next"] += 1
                 item = items[0]
@@ -3986,7 +4014,7 @@ def cmd_gatekeep(a):
                              reviewer=args["modelSelection"]["model"],
                              model=args["modelSelection"]["model"], model_source="requested",
                              size=size, **ids, arm=gate_arm)
-                if event.get("backstop") and key not in backstop_emitted:
+                if event.get("backstop") and not retry_of and key not in backstop_emitted:
                     # This is not Astra quota exhaustion: subscription Astra is the backstop reviewer.
                     print(stamped(f"backstop {repo_name}#{pr_number}: builder executedModel unreadable "
                                   f"(orb/common); using gate reviewer {args['modelSelection']['instanceId']} "
@@ -4178,7 +4206,8 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
             continue
         key = f"gate:{repo}#{number}:{head}"
         thread, runs = read_builder_thread(thread_id)
-        model = gate_model(builder_models(thread, runs), key=key)
+        models = builder_models(thread, runs)
+        model = gate_model(models, key=key)
         if model is None:
             return None
         checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
@@ -4193,7 +4222,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
                                prompt=prompt == prompt_paths.HOLD,
                                base=(pr.get("base") or {}).get("ref") or "main",
-                               partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number)), builder_models(thread, runs)
+                               partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number)), models
     checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
     publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
     if not check_names_head(body, head, publisher, checks):
@@ -4263,8 +4292,11 @@ def cmd_gate(a):
 
     login = gh_gateway.cached_login(DIR, read_login)
     # An explicit gate is a required read: the floor applies to polling.
-    found = gate_request(repo, pr, settings, config, load_receipts(), login,
-                         optional=False, fresh=True)
+    try:
+        found = gate_request(repo, pr, settings, config, load_receipts(), login,
+                             optional=False, fresh=True)
+    except orb_bridge.BuilderReadDeferred as error:
+        die(f"refused: {repo}#{number}: {error}. Retry the gate.")
     if found is DEFER:
         die(f"refused: the changed files of {repo}#{number} could not be read, and a gate "
             "that cannot read them might order a merge of prompt text. Retry the gate.")
