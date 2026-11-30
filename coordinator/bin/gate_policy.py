@@ -155,6 +155,47 @@ def complete_pass(reply, head, provides=True):
             and (not provides or f"PROVIDES: PASS {head}" in lines))
 
 
+
+def thread_is_gone(report):
+    """True when a thread read says the thread no longer exists."""
+    text = report if isinstance(report, str) else json.dumps(report)
+    return "thread_not_found" in text or "thread not found" in text
+
+
+def pass_lines(reply):
+    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
+    plain = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines()]
+    return "\n".join(line for line in plain if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line))
+
+
+def recorded_pass(repo, number, head, base=None):
+    """The gate reply a journal record holds for this exact head, or None."""
+    import journal
+    for path in sorted(Path(journal.journal_dir()).glob("events-*.jsonl"), reverse=True):
+        try:
+            rows = path.read_text(errors="replace").splitlines()
+        except OSError:
+            return None
+        for line in reversed(rows):
+            if head not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if (not isinstance(row, dict) or row.get("event") != "gate_verdict"
+                    or row.get("repo") != repo or row.get("pr") != number or row.get("head") != head):
+                continue
+            data = row.get("data") if isinstance(row.get("data"), dict) else {}
+            if data.get("verdict") != "PASS" or (base and data.get("base") and data["base"] != base):
+                return None
+            lines = data.get("lines") if isinstance(data.get("lines"), str) else ""
+            if not complete_pass(lines, head):
+                return None
+            return {"reply": lines, "thread": row.get("thread") or ""}
+    return None
+
+
 JSON_VERDICT_ASK = """Machine-readable verdict. Before the final CHECK and VERDICT lines, post exactly one fenced json block, and only one:
 
 ```json
