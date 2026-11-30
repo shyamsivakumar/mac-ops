@@ -3621,18 +3621,29 @@ def queue_live_ids(queue):
 
 
 def receiptless_stranded_head(queue, key, receipts):
-    """True when a first-attempt gatedHeads row has a gone item and no launch receipt."""
+    """True when a first-attempt gatedHeads row has a gone item and no launch receipt.
+
+    Only an ordinary, unambiguous first attempt is eligible. Any retry,
+    cooldown, or given-up marker on the raw row — including an expired
+    cooldown or a malformed retries value that gate_state would normalize
+    away — leaves the row in place.
+    """
     heads = queue.get("gatedHeads") or {}
     if key not in heads or not isinstance(receipts, dict):
         return False
-    state = gate_state(heads[key])
-    if (state["givenUp"] or state.get("retryOf") or state["retries"]
-            or type(state["id"]) is not int or state["id"] <= 0):
+    raw = heads[key]
+    if isinstance(raw, dict):
+        if raw.get("givenUp") or raw.get("retryOf") or "cooldownUntil" in raw or "cooldownOf" in raw:
+            return False
+        retries = raw.get("retries", 0)
+        if not (isinstance(retries, int) and not isinstance(retries, bool) and retries == 0):
+            return False
+        item_id = raw.get("id")
+    else:
+        item_id = raw
+    if type(item_id) is not int or item_id <= 0:
         return False
-    if state["id"] in queue_live_ids(queue):
-        return False
-    until = state.get("cooldownUntil")
-    if isinstance(until, (int, float)) and not isinstance(until, bool) and time.time() < until:
+    if item_id in queue_live_ids(queue):
         return False
     if key in receipts or lane_gated(receipts, key):
         return False

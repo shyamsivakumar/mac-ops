@@ -19,3 +19,11 @@ as receiptless. Fix: read receipts under the same lock as the queue load.
 ## Green after lock-order fix
 
 `PROOF OK` + `LOCK ORDER OK` (receipts = read_receipts() under Lock).
+
+## Astra round 1 on re-cut #1271 (head `a7b8a4a3`)
+FAIL: expired cooldown marker and malformed `retries` (e.g. `"1"`) were
+eligible for prune after gate_state normalized them. Fix: inspect the raw
+row for any cooldown/retry/given-up marker before pruning.
+
+## Green after raw-marker fix
+`PROOF OK` including expired cooldown and malformed retries preservation.
