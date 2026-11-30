@@ -150,6 +150,9 @@ with tempfile.TemporaryDirectory() as qdir:
     try:
         print("  pruned receipt, settled gatedHeads:", ticket.gate_request_id(TITLE, KEY, [], {}))
         assert ticket.gate_request_id(TITLE, KEY, [], {}) == f"{KEY}:a2"
+        Path(qdir, "queue.json").write_text(json.dumps({"items": [], "gatedHeads": {KEY: {"id": 10, "attempt": 2}}}))
+        print("  pruned receipt after :a2, settled gatedHeads:", ticket.gate_request_id(TITLE, KEY, [], {}))
+        assert ticket.gate_request_id(TITLE, KEY, [], {}) == f"{KEY}:a3"
     finally:
         ticket.QUEUE_DIR = old_qdir
 print()

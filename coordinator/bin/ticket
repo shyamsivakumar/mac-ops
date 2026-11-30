@@ -1985,6 +1985,8 @@ def gate_request_id(title, key, threads=None, receipts=None):
         if rec_id in live_ids:
             return name
         attempts.add(attempt_of(name))
+        if isinstance(rec, dict) and isinstance(rec.get("attempt"), int):
+            attempts.add(rec["attempt"])
     return key if not attempts else f"{key}:a{max(attempts) + 1}"
 
 
