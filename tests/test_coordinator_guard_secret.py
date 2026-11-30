@@ -24,10 +24,12 @@ PROSE = [
     "gh issue create --repo a/b --title t --body 'See https://example.com/run about .env values'",
     "gh issue create --repo a/b --body='See https://example.com/run about .env values'",
     "ls -la .env",
+    "cd /tmp && gh issue create --title t --body 'never print .env values'",
 ]
 # A real read or write of a secret file, however it is spelled.
 BLOCKED = [
     "cat .env",
+    "cd /tmp && cat .env",
     "cp ~/.t3/settings.json /tmp",
     'echo "$(cat auth.json)"',
     "cat '.env'",
