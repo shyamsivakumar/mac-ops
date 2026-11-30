@@ -1593,6 +1593,11 @@ RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/r
 RESEARCH_SKILL_LINE = (
     f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
 )
+BEST_OF_25_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/best-of-25/SKILL.md"
+BEST_OF_25_SKILL_LINE = (
+    f"Planning skill: for this non-trivial ticket, read and follow `{BEST_OF_25_SKILL_PATH}` before building."
+)
+BEST_OF_25_TYPES = frozenset(("design", "large"))
 
 
 def brief_prefix():
@@ -1614,6 +1619,8 @@ def assemble_brief(cfg, t, request_id, issue):
         head.append(f"Run id: `{request_id}`")
     if t.get("type") == "research":
         head.append(RESEARCH_SKILL_LINE)
+    if t.get("type") in BEST_OF_25_TYPES:
+        head.append(BEST_OF_25_SKILL_LINE)
     parts = [brief_prefix()]
     if bar_visible(t):
         parts.append(builder_bar_section())
