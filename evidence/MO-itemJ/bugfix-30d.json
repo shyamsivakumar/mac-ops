@@ -1,0 +1,316 @@
+{
+  "window": "merged:>=2026-11-01 (30d ending 2026-11-30)",
+  "merged_total": 200,
+  "bug_fix_count": 18,
+  "without_test_count": 6,
+  "methodology": "Authoritative set: PRs whose primary purpose is correcting incorrect/broken coordinator or check behavior (fix/retry/missing/prune/flush/flake/cooldown/stall/harden/selftest-correctness). Excludes greenfield features (spend cap), lint-only (ruff), design docs, holdout growth, HQFlow pilots.",
+  "bugs": [
+    {
+      "n": 1276,
+      "t": "Retry the parking step when T3 confirms its recorded thread is missing (Refs #1275)",
+      "m": "2026-11-30T06:44:49Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1276",
+      "has_test": true,
+      "paths": [
+        "coordinator/overnight/overnight",
+        "evidence/MO-1428/check-proof.md",
+        "evidence/MO-1428/parking_thread_missing_retry.py",
+        "evidence/MO-1428/runs.md",
+        "tests/test_parking_thread_missing_retry.py"
+      ]
+    },
+    {
+      "n": 1274,
+      "t": "Retry a gate when T3 confirms its recorded thread is missing (Refs #1266)",
+      "m": "2026-11-30T05:45:12Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1274",
+      "has_test": false,
+      "paths": [
+        "coordinator/bin/coordq",
+        "evidence/MO-1266/check-proof.md",
+        "evidence/MO-1266/runs.md"
+      ]
+    },
+    {
+      "n": 1273,
+      "t": "Drop flush=True from lane_driver board-read prints (Refs #1272)",
+      "m": "2026-11-30T05:14:45Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1273",
+      "has_test": false,
+      "paths": [
+        "coordinator/overnight/lane_driver.py",
+        "evidence/MO-1272/check-proof.md",
+        "evidence/MO-1272/runs.md"
+      ]
+    },
+    {
+      "n": 1271,
+      "t": "Prune receiptless stranded gatedHeads before gatekeep (Refs #1265)",
+      "m": "2026-11-30T05:14:51Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1271",
+      "has_test": false,
+      "paths": [
+        "coordinator/bin/coordq",
+        "evidence/MO-1265/check-proof.md",
+        "evidence/MO-1265/runs.md"
+      ]
+    },
+    {
+      "n": 1268,
+      "t": "Harden inbox selftest against load flakes (Refs #1267)",
+      "m": "2026-11-30T04:12:17Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1268",
+      "has_test": true,
+      "paths": [
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-1267/check-proof.md",
+        "evidence/MO-1267/runs.md"
+      ]
+    },
+    {
+      "n": 1252,
+      "t": "coordq treats a per-minute 429 as a short cooldown, not as no block at all",
+      "m": "2026-11-29T21:30:09Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1252",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/coordq",
+        "coordinator/bin/models.py",
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-1235/check-proof.md",
+        "tests/test_coordq_rate_limit.py"
+      ]
+    },
+    {
+      "n": 1251,
+      "t": "Astra-first merge gates and non-deadlocking 429 cooldown",
+      "m": "2026-11-29T22:46:31Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1251",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/coordq",
+        "coordinator/bin/models.py",
+        "coordinator/config/AGENT-RULES.md",
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-1236/check-proof.md",
+        "evidence/MO-1236/proof_gate_cooldown.py",
+        "evidence/MO-1236/runs.md",
+        "tests/test_gate_reviewer_astra.py",
+        "tests/test_gatekeep_backstop_reviewer.py",
+        "tests/test_reviewer_vendor_split.py"
+      ]
+    },
+    {
+      "n": 1250,
+      "t": "Keep the last good lane snapshot on repository read failure",
+      "m": "2026-11-29T21:14:55Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1250",
+      "has_test": true,
+      "paths": [
+        "coordinator/overnight/lane_driver.py",
+        "evidence/MO-1238/check-proof.md",
+        "tests/test_lane_snapshot_tolerance.py"
+      ]
+    },
+    {
+      "n": 1225,
+      "t": "MO-1405 \u00b7 Make gatekeep_parallel_reads selftest measure concurrency, not wall-clock",
+      "m": "2026-11-29T11:16:42Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1225",
+      "has_test": true,
+      "paths": [
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-1224/check-proof.md",
+        "evidence/MO-1224/runs.md"
+      ]
+    },
+    {
+      "n": 1217,
+      "t": "MO-1401 \u00b7 Record concrete failure detail and allow 240s timeout in hourly_selftest",
+      "m": "2026-11-29T09:01:44Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1217",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/hourly_selftest.py",
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-1215/check-proof.md",
+        "evidence/MO-1215/runs.md",
+        "tests/test_hourly_selftest_reason.py"
+      ]
+    },
+    {
+      "n": 1141,
+      "t": "kpane fails with one clear message when the mod is missing (Refs #1132)",
+      "m": "2026-11-28T02:27:18Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1141",
+      "has_test": false,
+      "paths": [
+        "coordinator/pi/bin/kpane",
+        "evidence/MO-1132/check-proof.md",
+        "evidence/MO-1132/runs.md"
+      ]
+    },
+    {
+      "n": 973,
+      "t": "Refill says repos are busy instead of no open ticket (Refs #969)",
+      "m": "2026-11-25T12:44:02Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/973",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/coordq",
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-969/check-proof.md",
+        "evidence/MO-969/runs.md"
+      ]
+    },
+    {
+      "n": 956,
+      "t": "A without-changing clause no longer withdraws a granted file (Refs #954)",
+      "m": "2026-11-24T20:08:43Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/956",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/close_check.py",
+        "evidence/MO-954/check-proof.md",
+        "evidence/MO-954/runs.md",
+        "tests/test_close_check.py"
+      ]
+    },
+    {
+      "n": 949,
+      "t": "The fast check runs the selftest as installed (Refs #945)",
+      "m": "2026-11-24T18:42:39Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/949",
+      "has_test": false,
+      "paths": [
+        "evidence/MO-945/check-proof.md",
+        "evidence/MO-945/runs.md",
+        "scripts/mac_ops_fast_check.py"
+      ]
+    },
+    {
+      "n": 929,
+      "t": "The installed selftest does not need repository files (Refs #926)",
+      "m": "2026-11-24T03:49:40Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/929",
+      "has_test": true,
+      "paths": [
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-926/check-proof.md",
+        "evidence/MO-926/runs.md",
+        "tests/test_coordq_message_dedupe.py"
+      ]
+    },
+    {
+      "n": 913,
+      "t": "The hourly selftest stops overwriting the decisions board (Refs #911)",
+      "m": "2026-11-24T01:12:59Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/913",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/hourly_selftest.py",
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-911/check-proof.md",
+        "evidence/MO-911/runs.md"
+      ]
+    },
+    {
+      "n": 857,
+      "t": "Read a reference verb only in reference position (Refs #855)",
+      "m": "2026-11-22T16:19:53Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/857",
+      "has_test": false,
+      "paths": [
+        "coordinator/bin/ticket",
+        "evidence/MO-855/check-proof.md"
+      ]
+    },
+    {
+      "n": 846,
+      "t": "coordq fix finds a shift-launched builder and records its receipt (Refs #830)",
+      "m": "2026-11-21T21:50:48Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/846",
+      "has_test": true,
+      "paths": [
+        "coordinator/bin/coordq",
+        "coordinator/bin/hourly_selftest.py",
+        "coordinator/overnight/selftest.py",
+        "evidence/MO-830/check-proof.md",
+        "evidence/MO-830/runs.md"
+      ]
+    }
+  ],
+  "missing": [
+    {
+      "n": 1274,
+      "t": "Retry a gate when T3 confirms its recorded thread is missing (Refs #1266)",
+      "m": "2026-11-30T05:45:12Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1274",
+      "has_test": false,
+      "paths": [
+        "coordinator/bin/coordq",
+        "evidence/MO-1266/check-proof.md",
+        "evidence/MO-1266/runs.md"
+      ]
+    },
+    {
+      "n": 1273,
+      "t": "Drop flush=True from lane_driver board-read prints (Refs #1272)",
+      "m": "2026-11-30T05:14:45Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1273",
+      "has_test": false,
+      "paths": [
+        "coordinator/overnight/lane_driver.py",
+        "evidence/MO-1272/check-proof.md",
+        "evidence/MO-1272/runs.md"
+      ]
+    },
+    {
+      "n": 1271,
+      "t": "Prune receiptless stranded gatedHeads before gatekeep (Refs #1265)",
+      "m": "2026-11-30T05:14:51Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1271",
+      "has_test": false,
+      "paths": [
+        "coordinator/bin/coordq",
+        "evidence/MO-1265/check-proof.md",
+        "evidence/MO-1265/runs.md"
+      ]
+    },
+    {
+      "n": 1141,
+      "t": "kpane fails with one clear message when the mod is missing (Refs #1132)",
+      "m": "2026-11-28T02:27:18Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/1141",
+      "has_test": false,
+      "paths": [
+        "coordinator/pi/bin/kpane",
+        "evidence/MO-1132/check-proof.md",
+        "evidence/MO-1132/runs.md"
+      ]
+    },
+    {
+      "n": 949,
+      "t": "The fast check runs the selftest as installed (Refs #945)",
+      "m": "2026-11-24T18:42:39Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/949",
+      "has_test": false,
+      "paths": [
+        "evidence/MO-945/check-proof.md",
+        "evidence/MO-945/runs.md",
+        "scripts/mac_ops_fast_check.py"
+      ]
+    },
+    {
+      "n": 857,
+      "t": "Read a reference verb only in reference position (Refs #855)",
+      "m": "2026-11-22T16:19:53Z",
+      "url": "https://github.com/shyamsivakumar/mac-ops/pull/857",
+      "has_test": false,
+      "paths": [
+        "coordinator/bin/ticket",
+        "evidence/MO-855/check-proof.md"
+      ]
+    }
+  ]
+}
