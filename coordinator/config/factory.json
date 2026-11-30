@@ -4,6 +4,10 @@
       "models.json",
       "bin/gate_bar.py",
       "config/AGENT-RULES.md"
+    ],
+    "p2_sandbox_ablation": [
+      "runtime/agents/deny-merge-guard.py",
+      "coordinator/pi/extensions/coordinator.ts"
     ]
   },
   "experiments": []
