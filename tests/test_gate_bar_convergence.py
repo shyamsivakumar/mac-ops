@@ -86,6 +86,13 @@ class GateBarTests(unittest.TestCase):
     def test_the_bar_carries_the_question_rule_for_shyam(self):
         self.assertIn(SHYAM, gate_bar.GATE_BAR)
 
+    def test_the_builder_rules_say_push_early(self):
+        rules = flat((ROOT / "coordinator" / "config" / "AGENT-RULES.md").read_text())
+        for phrase in ("Push early. The turn cap can stop your turn at 20 minutes",
+                       "open a normal pull request (not a draft)",
+                       "run `coordq gatekeep` only after the fast-check passes"):
+            self.assertIn(phrase, rules)
+
     def test_the_builder_rules_carry_the_question_rule_for_shyam(self):
         rules = (ROOT / "coordinator" / "config" / "AGENT-RULES.md").read_text()
         self.assertIn(SHYAM, rules)
