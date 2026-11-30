@@ -11,6 +11,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "coordinator" / "bin"
+# proof_file imports gh_gateway from coordinator/bin, so the file runs on its own too.
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
 
 
 def load(path, name):
