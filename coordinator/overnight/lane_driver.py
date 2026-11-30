@@ -320,15 +320,40 @@ def settle_idle_completed(ledger):
                 print(f"IDLE-SETTLE {thread_id}: refused ({str(reply)[:160]}); left for the next pass")
 
 
+def thread_gone(exc):
+    """True when a thread read failed because the thread no longer exists."""
+    parts = [getattr(exc, "output", "") or "", getattr(exc, "stderr", "") or ""]
+    return any("thread_not_found" in part for part in parts if isinstance(part, str))
+
+
+def thread_missing(thread_id):
+    """True when the thread no longer exists, so no reply can be read from it."""
+    try:
+        t3("t3_thread_read", {"threadId": thread_id, "limit": 1})
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        return thread_gone(exc)
+    return False
+
+
 def last_reply(thread_id):
-    items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}).get("items") or []
+    try:
+        items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}).get("items") or []
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if not thread_gone(exc):
+            raise
+        return ""
     msgs = [i.get("text") or i.get("message") or "" for i in items
             if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}]
     return (msgs[-1] if msgs else "").rstrip()
 
 
 def reply_updated_at(thread_id):
-    items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 1}).get("items") or []
+    try:
+        items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 1}).get("items") or []
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if not thread_gone(exc):
+            raise
+        return None
     stamps = [i.get("updatedAt") for i in items if i.get("type") == "assistant_message"]
     return stamps[-1] if stamps else None
 
@@ -566,7 +591,12 @@ def gatekeep_gave_up(repo, number, head):
 
 
 def gate_in_flight(thread_id):
-    status = (t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {}).get("status")
+    try:
+        status = (t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {}).get("status")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if not thread_gone(exc):
+            raise
+        return False
     return status in ("running", "queued", "starting", "preparing")
 
 
@@ -691,9 +721,14 @@ def verdict_builder_models(thread_id):
     return primary, cleaned or None
 
 
-def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="ok", prev_lines=None):
+def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="ok", prev_lines=None, base=None):
     if verdict in ("PASS", "FAIL", "SPLIT"):
         extra = {"class": failure_class(report, size, prev_lines or {})} if verdict == "FAIL" else {}
+        if verdict == "PASS":
+            # The gate thread can be gone before the merge and the close land,
+            # so the close step reads these lines back instead of the thread.
+            extra["lines"] = gate_policy.pass_lines(report)
+            extra["base"] = base
         model, models = verdict_builder_models(gate["threadId"])
         if model:
             extra["builder_model"] = model
@@ -788,6 +823,13 @@ def gate_verdict(repo, number, head, base, ledger):
     if not passes(reply):
         finished = next((t for t in others if not gate_in_flight(t) and passes(last_reply(t))), None)
         if finished is None:
+            # The thread died after it passed: the journal record for this
+            # exact head is the verdict the lane itself read and merged on.
+            # A thread that answered without a PASS keeps its answer.
+            if thread_missing(current):
+                recorded = gate_policy.recorded_pass(repo, number, head, base)
+                if recorded and (passes(recorded["reply"]) or recorded["legacy"]):
+                    return "PASS", {"threadId": recorded["thread"] or current}, recorded["reply"]
             return "none", gate, reply
         others.append(current)
         others.remove(finished)
@@ -1898,7 +1940,7 @@ def merge_pass(repo, ledger):
         if verdict in ("running", "none", "absent"):
             continue
         size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
-        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size)
+        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
         if verdict == "SPLIT":
             journal_once("merge_held", repo, number, head, ledger,
                          f"journal-held:{repo}#{number}:{head}:split", reason="split")
@@ -2063,7 +2105,7 @@ def act_on_pr(repo, number, ledger):
         return f"#{number}: gate running"
     size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
     if gate:
-        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size)
+        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
     if verdict == "SPLIT":
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:split", reason="split")

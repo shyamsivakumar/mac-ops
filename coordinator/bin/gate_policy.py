@@ -161,6 +161,57 @@ def complete_pass(reply, head, provides=True):
             and (not provides or f"PROVIDES: PASS {head}" in lines))
 
 
+RECORDED_EVENTS = ("merged", "merged_outside_lane")
+
+
+def pass_lines(reply):
+    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
+    return "\n".join(line.rstrip() for line in (reply or "").splitlines()
+                     if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line))
+
+
+def recorded_pass(repo, number, head, base=None):
+    """The gate reply a durable journal record holds for this exact head, or None.
+
+    A gate thread can be gone before the merge lands, so the lane writes the
+    lines it read to the journal. A row written before that carries only the
+    verdict, and counts when the same head also merged: the lane merges on
+    nothing but its own complete PASS.
+    """
+    import journal
+    found = {}
+    for path in sorted(Path(journal.journal_dir()).glob("events-*.jsonl"), reverse=True):
+        try:
+            rows = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(rows):
+            if head not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if (not isinstance(row, dict) or row.get("repo") != repo or row.get("pr") != number
+                    or row.get("head") != head):
+                continue
+            data = row.get("data") if isinstance(row.get("data"), dict) else {}
+            if row.get("event") == "gate_verdict":
+                found.setdefault("verdict", (row, data))
+            elif row.get("event") in RECORDED_EVENTS:
+                found.setdefault("merged", (row, data))
+        if len(found) == 2:
+            break
+    row, data = found.get("verdict", (None, {}))
+    if row is None or data.get("verdict") != "PASS" or (base and data.get("base") and data["base"] != base):
+        return None
+    lines = data.get("lines") if isinstance(data.get("lines"), str) else ""
+    legacy = not lines and "merged" in found
+    if not legacy and not (complete_pass(lines, head) or complete_pass(lines, head, provides=False)):
+        return None
+    return {"reply": lines, "thread": row.get("thread") or "", "legacy": legacy}
+
+
 JSON_VERDICT_ASK = """Machine-readable verdict. Before the final CHECK and VERDICT lines, post exactly one fenced json block, and only one:
 
 ```json

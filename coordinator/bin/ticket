@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, size_numbers, size_text
+from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, recorded_pass, size_numbers, size_text
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
@@ -2203,9 +2203,26 @@ def cmd_close(a):
     replies = [item.get("text", "").rstrip() for item in report.get("items", [])
                if item.get("type") == "assistant_message"]
     reply = replies[-1] if replies else ""
-    if not complete_pass(reply, a.head) and not (
-            complete_pass(reply, a.head, provides=False)
-            and prompt_pull(repo, a.pr) == prompt_paths.HOLD):
+
+    def accepted(text):
+        if complete_pass(text, a.head):
+            return True
+        return prompt_pull(repo, a.pr) == prompt_paths.HOLD and complete_pass(text, a.head, provides=False)
+
+    # The gate thread can be gone by the time the merge lands, so the lane
+    # writes the lines it read to the journal. A recorded PASS on this exact
+    # head is the same verdict the thread would have given. A thread that did
+    # answer is believed as it stands, FAIL included.
+    record = None
+    if not accepted(reply) and not replies:
+        record = recorded_pass(repo, a.pr, a.head)
+        if record:
+            reply = record["reply"]
+            a.gate_thread = record["thread"] or a.gate_thread
+            print(f"gate thread unreadable: verdict for {a.head} read from the journal record {a.gate_thread}")
+            if record["legacy"]:
+                print(f"no gate lines were recorded for {a.head}; the journal holds its PASS and its merge")
+    if not (accepted(reply) or (record and record["legacy"])):
         raise Refuse("completion requires exact-head gate verification of Provides, CHECK and VERDICT")
     merge = pull["mergeCommit"]["oid"]
     close_check = close_check_module()
