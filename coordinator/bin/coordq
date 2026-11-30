@@ -3054,13 +3054,16 @@ def shyam_review_hold(repo, pr, issue, settings):
 def shyam_review_hold_any(repo, pr, issues, settings):
     if has_shyam_review_label(pr.get("labels")):
         return True
-    for issue in issues:
+    if isinstance(issues, (str, int)):
+        issues = [issues]
+    unknown = False
+    for issue in dict.fromkeys(issues):
         hold = shyam_review_hold(repo, pr, issue, settings)
-        if hold is None:
-            return None
-        if hold:
+        if hold is True:
             return True
-    return False
+        if hold is None:
+            unknown = True
+    return None if unknown else False
 
 
 def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False):
@@ -3989,7 +3992,7 @@ def gate_candidates(config, rounds=None):
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                            "reason": "changed-file list unreadable, gate deferred"}
                     break
-                shyam_hold = shyam_review_hold_any(repo, pr, issue, settings)
+                shyam_hold = shyam_review_hold_any(repo, pr, dict.fromkeys(refs), settings)
                 if shyam_hold is None:
                     print(stamped(f"skip {repo}#{number}: issue labels unreadable, gate deferred"), file=sys.stderr)
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
