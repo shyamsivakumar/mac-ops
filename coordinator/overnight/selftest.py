@@ -693,7 +693,7 @@ def merge_pass():
     full = f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"
 
     def replay(repo, reply=full, brief="lane-merges", passes=1, merge_fails=False, checkout=True,
-               earlier=None, finished=True, ledger=None, live_base="main"):
+               earlier=None, finished=True, ledger=None, live_base="main", pr_labels=(), issue_labels=()):
         key = f"gate:{repo}#20:{head}"
         receipts = {key: "gate", "base:gate": "main", "brief:gate": brief} if brief else {}
         replies = {"gate": reply}
@@ -730,8 +730,12 @@ def merge_pass():
 
         def read(cmd, **_):
             gh_calls.append(cmd)
+            if cmd[:3] == ["gh", "issue", "view"]:
+                if issue_labels is None:
+                    raise RuntimeError("issue labels unreadable")
+                return {"labels": [{"name": name} for name in issue_labels]}
             row = dict(number=20, state="OPEN", headRefName="builder/x", baseRefName=live_base, headRefOid=head,
-                       body="Refs #10", changedFiles=1)
+                       body="Refs #10", changedFiles=1, labels=[{"name": name} for name in pr_labels])
             return [row] if cmd[:3] == ["gh", "pr", "list"] else row
 
         def threads(tool, args):
@@ -792,6 +796,20 @@ def merge_pass():
     for passes, expected in ((lane.MERGE_WAIT_PASSES - 1, []), (lane.MERGE_WAIT_PASSES, ["merge-pass-stuck-TNR-20"])):
         actions, _, items, _, _ = replay(repo, merge_fails=True, passes=passes)
         exact((actions, items), (["merge"] * passes, expected))
+    # Per-ticket merge:shyam-review hold on issue or PR stops auto-merge, raises manual-merge card, and fails closed if unread.
+    gp = lane.gate_policy
+    for kw in ({"issue_labels": (gp.SHYAM_REVIEW_LABEL,)}, {"pr_labels": (gp.SHYAM_REVIEW_LABEL,)}):
+        actions, _, items, shown, held_ledger = replay(repo, **kw)
+        exact((actions, items), ([], ["manual-merge-TNR-20"]))
+        exact("held by merge:shyam-review" in shown, True)
+        exact(f"merge-pass:{repo}#20:{head}:gate" in held_ledger, True)
+    actions, _, items, shown, unread_ledger = replay(repo, issue_labels=None)
+    exact((actions, items), ([], []))
+    exact("no merge until it is" in shown, True)
+    exact(f"merge-pass:{repo}#20:{head}:gate" in unread_ledger, False)
+    manual_brief = gp.build_gate_brief({"key": "AT"}, "shyamsivakumar/fixture", 10, 20, head, False, manual=True)
+    exact("Shyam merges passed PRs himself" in manual_brief and "gh pr merge" not in manual_brief, True)
+    exact(gp.SHYAM_REVIEW_HOLD in load_coordq().HOLD_REASONS, True)
 
 
 def main_update_boundary():
