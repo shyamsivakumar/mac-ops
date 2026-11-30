@@ -126,17 +126,20 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Post-turn summary store and checker (SUM-1).")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_sum = sub.add_parser("summarize")
-    p_sum.add_argument("--tab", required=True); p_sum.add_argument("--full", required=True)
-    p_sum.add_argument("--turn", default="latest"); p_sum.add_argument("--store", default=str(DEFAULT_STORE))
-    p_sum.add_argument("--summary-out"); p_sum.add_argument("--dry-run", action="store_true")
-    p_chk = sub.add_parser("check")
-    p_chk.add_argument("--full", required=True); p_chk.add_argument("--summary", required=True)
-    p_rep = sub.add_parser("report")
-    p_rep.add_argument("--tab", required=True); p_rep.add_argument("--store", default=str(DEFAULT_STORE))
-    args = parser.parse_args(argv)
+    p = argparse.ArgumentParser(description="Post-turn summary store and checker (SUM-1).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name, flags in (
+        ("summarize", (("--tab", True), ("--full", True), ("--turn", "latest"),
+                       ("--store", str(DEFAULT_STORE)), ("--summary-out", None))),
+        ("check", (("--full", True), ("--summary", True))),
+        ("report", (("--tab", True), ("--store", str(DEFAULT_STORE)))),
+    ):
+        sp = sub.add_parser(name)
+        for flag, spec in flags:
+            sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
+        if name == "summarize":
+            sp.add_argument("--dry-run", action="store_true")
+    args = p.parse_args(argv)
     return {"summarize": cmd_summarize, "check": cmd_check, "report": cmd_report}[args.cmd](args)
 
 
