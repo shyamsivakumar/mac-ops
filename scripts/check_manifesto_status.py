@@ -73,9 +73,10 @@ def parse_manifesto(text):
     return rows, errors
 
 
-LIFT_VAL_RE = re.compile(r"\blift\s*(?:=|:|of)?\s*([+-]?\d+(?:\.\d+)?)\b", re.I)
-SE_VAL_RE = re.compile(r"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
-BAND_VAL_RE = re.compile(r"(?:(?:±|\+/-)\s*(\d+(?:\.\d+)?)|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
+NUM = r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*([+-]?{NUM})(?![A-Za-z0-9_.])", re.I)
+SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM})(?![A-Za-z0-9_.])|({NUM})(?![A-Za-z0-9_.])\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
+BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM})(?![A-Za-z0-9_.])|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM})(?![A-Za-z0-9_.])|({NUM})(?![A-Za-z0-9_.])\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
 
 
 def lift_beats_noise(cleaned):
