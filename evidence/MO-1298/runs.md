@@ -207,8 +207,12 @@ four cases on every proof run.
    thread without a head at all. Now any report whose last lines carry a
    `VERDICT` must have a `CHECK` naming the requested head, whatever the
    state, and the lane passes the head (`lane_driver.last_reply(thread, head)`).
-   `orb_bridge.call` also reads an Amp thread when `ORB_DISPATCH` is off, so a
-   stored report is readable without the launch flag.
+   `orb_bridge.call` reads an Amp thread even when `ORB_DISPATCH` is off, so a
+   stored report is readable without the launch flag. The lane still reaches
+   `t3mcp` directly in that mode because its own `t3()` only routes through the
+   bridge when dispatch is on: with dispatch off the lane reads no verdict,
+   exactly as it does on origin/main, and no Amp gate is launched in that mode
+   either. Fixing that needs `lane_driver.py`, a fourth code file.
 2. **A `failed` run bypassed the head check.** A report for head `b` with
    `Error: command failed` appended was classified `failed` and exposed. It is
    now refused like any other report for another head.
@@ -226,8 +230,11 @@ four cases on every proof run.
    selection (`model`, `providerInstanceId`) on `thread`, which `remember`
    keeps, so the cooldown names the reviewer it came from.
 
-One minor is left for later: an Amp `settle` returns `{}`, so the lane's
-`settle_dead_run` reports success although Amp has no settle operation.
+Left for later, both because they need a fourth code file the ticket's cap
+(Cap: three files) refuses: the lane's `t3()` does not route an Amp read when
+`ORB_DISPATCH` is off (unchanged from origin/main), and an Amp `settle` returns
+`{}`, so the lane's `settle_dead_run` reports success although Amp has no
+settle operation.
 
 ```
 $ python3 evidence/MO-1298/proof_orb_gate.py <scratch queue>

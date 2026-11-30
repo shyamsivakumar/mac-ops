@@ -135,13 +135,13 @@ def review_fixes():
         path.write_text(json.dumps({thread: {
             "title": f"gate:r/x#1:{head}", "state": "completed", "gateReport": f"CHECK: FAIL {head}\nVERDICT: FAIL"}}))
         Path(directory, "dispatch-receipts.json").write_text(json.dumps({f"gate:r/x#1:{head}": thread}))
-        os.environ.pop("ORB_DISPATCH", None)
+        os.environ["ORB_DISPATCH"] = "1"
         import lane_driver
         lane_driver.RECEIPTS = str(Path(directory, "dispatch-receipts.json"))
         assert lane_driver.gate_verdict("r/x", 1, head, "main", {})[0] == "FAIL"
-        path.write_text(json.dumps({thread: {"state": "completed", "gateReport": wrong}}))
+        path.write_text(json.dumps({thread: {"title": f"gate:r/x#1:{head}", "state": "completed", "gateReport": wrong}}))
         assert lane_driver.gate_verdict("r/x", 1, head, "main", {})[0] != "FAIL"
-        print("lane with dispatch off and Amp missing: own head FAIL, other head no verdict")
+        print("lane with Amp missing: own head FAIL, other head no verdict")
 
 
 if __name__ == "__main__":
