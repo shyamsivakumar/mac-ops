@@ -83,6 +83,7 @@
     "Design fit",
     "Blocked by",
     "Acceptance and proof",
+    "Empirical proof",
     "CI",
     "Must not cause",
     "Data/secrets and stop conditions",
@@ -91,7 +92,7 @@
     "Gate",
     "Finish"
   ],
-  "openOnlySections": ["Failure behavior"],
+  "openOnlySections": ["Failure behavior", "Empirical proof"],
   "limits": {
     "maxCodeFiles": 3,
     "maxCodeLines": 150

@@ -783,23 +783,28 @@ def template_markers(cfg, lines):
     return markers
 
 
-def template_status(cfg, body):
+def section_texts(cfg, body):
+    """Each template section's text, or None when the section is missing."""
     lines = body.splitlines()
     markers = template_markers(cfg, lines)
-    status = {}
+    texts = {}
     for section in cfg["template"]:
         found = next((m for m in markers if m[1] == section), None)
         if found is None:
-            status[section] = "missing"
+            texts[section] = None
             continue
         start, _, level, rest = found
         stops = [m[0] for m in markers if m[0] > start]
         if level:
             stops += [j for j in range(start + 1, len(lines)) if (h := HEADING.match(lines[j])) and len(h.group(1)) <= level]
         end = min(stops, default=len(lines))
-        content = re.sub(r"<!--.*?-->", "", "\n".join([rest] + lines[start + 1:end]), flags=re.S).strip()
-        status[section] = "ok" if content else "empty"
-    return status
+        texts[section] = re.sub(r"<!--.*?-->", "", "\n".join([rest] + lines[start + 1:end]), flags=re.S).strip()
+    return texts
+
+
+def template_status(cfg, body):
+    return {section: "missing" if text is None else "ok" if text else "empty"
+            for section, text in section_texts(cfg, body).items()}
 
 
 def blocker_repo(node):
@@ -869,10 +874,32 @@ def scope_files(body, wide=False):
     return files
 
 
+EMPIRICAL_LINE = "Be empirical. Prove it empirically."
+
+
+def empirical_gap(cfg, body):
+    """Why an Empirical proof section is prose only, or None when it holds.
+
+    The section must carry the line Shyam set (2026-11-30) and name at least
+    one command in backticks, with the output or number it should show.
+    """
+    text = section_texts(cfg, body).get("Empirical proof") or ""
+    if EMPIRICAL_LINE not in " ".join(text.split()):
+        return f"the Empirical proof section must say `{EMPIRICAL_LINE}`"
+    if not re.search(r"`[^`\n]+`", text):
+        return ("the Empirical proof section names no command in backticks; give the command per "
+                "acceptance check and the output or before/after number it must show")
+    return None
+
+
 def check_body(cfg, body, labels):
     for name, status in template_status(cfg, body).items():
         if status != "ok":
             return f"template section '{name}' is {status}"
+    if "Empirical proof" in cfg.get("template", ()):
+        gap = empirical_gap(cfg, body)
+        if gap:
+            return gap
     lines = body.splitlines()
     files = scope_files(body)
     cap = cfg.get("limits", {}).get("maxCodeFiles", MAX_CODE_FILES)
