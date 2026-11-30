@@ -95,6 +95,9 @@ BLOCKED = [
     "ls -la | cat .env",
     "ls -la\ncat .env",
     "ls $(cat .env)",
+    "ls <.env",
+    "ls -la <.env",
+    "ls >>.env",
     "source auth.json",
 ]
 
