@@ -81,7 +81,7 @@ function checkClobber(cmd: string): string | undefined {
 // treated as payload: plain words plus single-quoted strings (bash expands
 // nothing inside '...'), optionally ending in a quoted-delimiter heredoc whose
 // first closing line is the last line. Anything else is checked in full.
-const PLAIN = "(?:[A-Za-z0-9_./:#=@,+%-]+|'[^']*')";
+const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*')";
 const CALL = new RegExp("^\\s*(?:coordq|t3mcp)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
 function dispatchText(cmd: string): string {
   const lines = cmd.split("\n");
