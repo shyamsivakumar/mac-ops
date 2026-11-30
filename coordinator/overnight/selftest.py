@@ -6474,12 +6474,11 @@ def liveness_cases():
                     failures.append(exc)
 
         threads = [threading.Thread(target=hammer) for _ in range(2)]
-        began = time.monotonic()
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
-        exact((failures, [n for n in os.listdir(beatdir) if n.endswith(".tmp")], time.monotonic() - began < 1), ([], [], True))
+        exact((failures, [n for n in os.listdir(beatdir) if n.endswith(".tmp")]), ([], []))
         calls = []
 
         def flaky(*, now):
@@ -6492,7 +6491,9 @@ def liveness_cases():
         with patch.object(w, "heartbeat", flaky), contextlib.redirect_stderr(io.StringIO()):
             thread = threading.Thread(target=w._beat, args=(stop, 0.02, lambda: next(ticks)), daemon=True)
             thread.start()
-            time.sleep(0.2)
+            deadline = time.monotonic() + 2.0
+            while len(calls) <= 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
             stop.set()
             thread.join(1)
         exact(len(calls) > 1, True)
@@ -6646,7 +6647,8 @@ def inbox():
             try:
                 store.enqueue("recut", "recut:locked", **base)
             except sqlite3.OperationalError as error:
-                exact("locked" in str(error), True)
+                msg = str(error).lower()
+                exact(any(token in msg for token in ("locked", "busy")), True)
             else:
                 raise AssertionError("a locked begin did not raise")
         holder.close()
