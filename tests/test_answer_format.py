@@ -178,3 +178,118 @@ class TurnSummaryTests(unittest.TestCase):
             extra_ok = self.run_cli("check", "--full", str(f1), "--summary", str(s1))
             self.assertEqual(extra_ok.returncode, 0, extra_ok.stdout + extra_ok.stderr)
             self.assertIn("status=PASS", extra_ok.stdout)
+
+
+class StandbyWatcherTests(unittest.TestCase):
+    def run_cli(self, *args):
+        import subprocess
+        return subprocess.run(
+            [sys.executable, str(BIN / "standby_watcher.py"), *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_status_reads_zero_hc_and_merge_proposal_is_strict(self):
+        import json
+        import tempfile
+        fdir = ROOT / "tests/fixtures/sum3"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            proof = Path(tmp) / "proof.json"
+            self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", "1", "--user", "land it",
+                                          "--reply-file", str(fdir / "a-merged.txt"), "--store", str(store)).returncode, 0)
+            self.assertEqual(self.run_cli("ingest", "--tab", "B", "--turn", "1", "--user", "wait",
+                                          "--reply-file", str(fdir / "b-waiting.txt"), "--store", str(store)).returncode, 0)
+            st = self.run_cli("status", "--tabs", "A,B", "--store", str(store))
+            self.assertEqual(st.returncode, 0)
+            sdata = json.loads(st.stdout)
+            self.assertEqual(sdata["hc_reads"], 0)
+            self.assertTrue(sdata["tabs"]["A"]["merged"])
+            dry = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B",
+                               "--store", str(store), "--proof-out", str(proof), "--dry-run")
+            self.assertEqual(dry.returncode, 0)
+            self.assertFalse(proof.exists())
+            live = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B",
+                                "--store", str(store), "--proof-out", str(proof))
+            self.assertEqual(live.returncode, 0)
+            pdata = json.loads(proof.read_text())
+            self.assertEqual(pdata["proposed_send_to"], "B")
+            self.assertEqual(pdata["trigger"], "A_merge_sentence")
+            self.assertEqual(pdata["merge_polls"], 0)
+            self.assertEqual(pdata["live_sends"], 0)
+            self.assertIn("start waiting tab B", pdata["proposed_text"])
+
+    def test_opened_pr_and_negated_merge_propose_nothing(self):
+        import json
+        import tempfile
+        fdir = ROOT / "tests/fixtures/sum3"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", "1", "--user", "go",
+                                          "--reply-file", str(fdir / "a-opened-pr.txt"), "--store", str(store)).returncode, 0)
+            res = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B", "--store", str(store))
+            self.assertEqual(res.returncode, 0)
+            pdata = json.loads(res.stdout)
+            self.assertIsNone(pdata["proposed_send_to"])
+            self.assertEqual(pdata["merge_polls"], 0)
+            self.assertEqual(pdata["live_sends"], 0)
+            for idx, reply in enumerate((
+                "I have not yet merged the changes.",
+                "If I merged PR #42, tell B.",
+                "Have the changes been merged?",
+                "Nobody merged PR #42.",
+                "No one merged the changes.",
+                "He claimed I merged PR #42.",
+                "I merged no changes.",
+                "I merged zero PRs.",
+                "I merged the changes in a dry run only. The PR remains open.",
+                "I merged the changes locally.",
+                "I merged the changes. The PR remains open.",
+                "Example of the expected reply:\n```\nI merged the changes.\n```",
+                "> I merged the changes.",
+                "    I merged the changes.",
+                "Expected reply:\nI merged the changes.",
+                "> The other worker wrote:\nI merged the changes.",
+                "> Previous turn status\nI merged the changes.",
+                "Format:\n\nI merged the changes.",
+                "Neither of us\nmerged the changes.",
+                "Do not assume\nI merged the changes.",
+                "I merged the changes\nin a dry run.",
+                "I merged the changes\n    only in a simulation.",
+                "I merged the changes\n    only in this simulation:\n    git merge feature",
+            ), 2):
+                self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
+                                              "--reply", reply, "--store", str(store)).returncode, 0)
+                neg = json.loads(self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B", "--store", str(store)).stdout)
+                self.assertIsNone(neg["proposed_send_to"], reply)
+            miss = self.run_cli("check-merge", "--after-tab", "NOPE", "--waiting-tab", "B", "--store", str(store))
+            self.assertNotEqual(miss.returncode, 0)
+            self.assertNotIn("Traceback", miss.stderr)
+            bad_tab = self.run_cli("status", "--tabs", "../evil", "--store", str(store))
+            self.assertNotEqual(bad_tab.returncode, 0)
+            self.assertNotIn("Traceback", bad_tab.stderr)
+            bad_utf8 = Path(tmp) / "bad.bin"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            ures = self.run_cli("ingest", "--tab", "A", "--turn", "9", "--user", "go",
+                                "--reply-file", str(bad_utf8), "--store", str(store))
+            self.assertNotEqual(ures.returncode, 0)
+            self.assertEqual(len(ures.stderr.strip().splitlines()), 1)
+            self.assertNotIn("Traceback", ures.stderr)
+            self.assertEqual(self.run_cli("ingest", "--tab", "C", "--turn", "1", "--user", "keep",
+                                          "--reply", "Waiting cleanly.", "--store", str(store)).returncode, 0)
+            col_c = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B",
+                                 "--store", str(store), "--proof-out", str(store / "C.json"))
+            self.assertNotEqual(col_c.returncode, 0)
+            self.assertNotIn("Traceback", col_c.stderr)
+            st_c = json.loads(self.run_cli("status", "--tabs", "C", "--store", str(store)).stdout)
+            self.assertEqual(st_c["tabs"]["C"]["turn"], "1")
+            ext = Path(tmp) / "ext-d.json"
+            ext.write_text(json.dumps({"tab": "D", "turn": "2", "user": "keep", "reply": "Waiting.", "merged": False}))
+            (store / "D.json").symlink_to(ext)
+            col_d = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B",
+                                 "--store", str(store), "--proof-out", str(store / "D.json"))
+            self.assertNotEqual(col_d.returncode, 0)
+            self.assertTrue((store / "D.json").is_symlink())
+            st_d = json.loads(self.run_cli("status", "--tabs", "D", "--store", str(store)).stdout)
+            self.assertEqual(st_d["tabs"]["D"]["turn"], "2")
+
+
