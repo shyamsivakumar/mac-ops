@@ -190,6 +190,13 @@ class HandoffCheckTests(unittest.TestCase):
             mres = self.run_cli("--audit", str(missing_cand))
             self.assertNotEqual(mres.returncode, 0)
             self.assertIn("record 2", mres.stderr)
+            case_app = Path(tmp) / "case_app.md"
+            case_cand = Path(tmp) / "case_cand.md"
+            case_app.write_text("Run cp -i src dst.\n")
+            case_cand.write_text("Run cp -I src dst.\n")
+            cres = self.run_cli("--approved", str(case_app), "--candidate", str(case_cand))
+            self.assertNotEqual(cres.returncode, 0)
+            self.assertIn("status=FAIL", cres.stdout)
 
     def test_agent_rules_document_fail_closed_handoff(self):
         rules = (ROOT / "coordinator/config/AGENT-RULES.md").read_text()
