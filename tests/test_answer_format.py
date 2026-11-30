@@ -251,6 +251,9 @@ class StandbyWatcherTests(unittest.TestCase):
                 "> The other worker wrote:\nI merged the changes.",
                 "> Previous turn status\nI merged the changes.",
                 "Format:\n\nI merged the changes.",
+                "Neither of us\nmerged the changes.",
+                "Do not assume\nI merged the changes.",
+                "I merged the changes\nin a dry run.",
             ), 2):
                 self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
                                               "--reply", reply, "--store", str(store)).returncode, 0)

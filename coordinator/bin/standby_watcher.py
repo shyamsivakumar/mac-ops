@@ -23,8 +23,7 @@ SENT_SPLIT, TAB_RE = re.compile(r"(?<=[.!?])\s+|\n+"), re.compile(r"^[A-Za-z0-9]
 
 
 def die(msg: str) -> None:
-    sys.stderr.write(f"standby_watcher: {msg}\n")
-    sys.exit(1)
+    raise SystemExit(f"standby_watcher: {msg}")
 
 
 def valid_tab(tab: str) -> str:
@@ -36,29 +35,38 @@ def valid_tab(tab: str) -> str:
 def has_merge_statement(reply: str) -> str | None:
     if REPLY_NEG.search(reply):
         return None
-    fence, in_quote, prev_colon = None, False, False
+    fence, in_quote, skip_para, para, paras = None, False, False, [], []
+
+    def flush() -> None:
+        nonlocal skip_para
+        if para:
+            if not skip_para:
+                paras.append(" ".join(para))
+            skip_para, para[:] = False, []
+
     for line in reply.splitlines():
         if fence:
-            if re.match(rf"^\s*{re.escape(fence[0])}{{{fence[1]},}}\s*$", line):
-                fence = None
-            continue
-        if m := re.match(r"^\s*(`{3,}|~{3,})", line):
+            fence = None if re.match(rf"^\s*{re.escape(fence[0])}{{{fence[1]},}}\s*$", line) else fence
+        elif m := re.match(r"^\s*(`{3,}|~{3,})", line):
+            flush()
             fence, in_quote = (m.group(1)[0], len(m.group(1))), False
-            continue
-        if not line.strip():
+        elif not line.strip():
+            flush()
             in_quote = False
-            continue
-        if in_quote or re.match(r"^\s*>", line):
-            in_quote, prev_colon = True, line.rstrip().endswith(":")
-            continue
-        if re.match(r"^(?: {4}|\t)", line):
-            continue
-        if not prev_colon:
-            for sent in (re.sub(r"^\s*[-*]\s*", "", raw.strip()) for raw in SENT_SPLIT.split(line)):
-                if sent and MERGE_POS.match(sent):
-                    return sent
-        prev_colon = line.rstrip().endswith(":")
-    return None
+        elif in_quote or re.match(r"^\s*>", line):
+            flush()
+            in_quote, skip_para = True, line.rstrip().endswith(":")
+        elif re.match(r"^(?: {4}|\t)", line):
+            flush()
+        elif line.rstrip().endswith(":"):
+            flush()
+            skip_para = True
+        else:
+            if re.match(r"^\s*[-*]\s+", line):
+                flush()
+            para.append(re.sub(r"^\s*[-*]\s+", "", line.strip()))
+    flush()
+    return next((s for text in paras for raw in SENT_SPLIT.split(text) if (s := raw.strip()) and MERGE_POS.match(s)), None)
 
 
 def write_atomic(path: Path, content: str) -> None:
