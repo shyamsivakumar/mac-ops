@@ -1940,7 +1940,7 @@ def gate_request_id(title, key, threads=None, receipts=None):
     """
     if threads is None:
         threads = t3_call("t3_thread_list", {"allProjects": True, "titleContains": title,
-                                             "limit": 100}).get("threads") or []
+                                             "limit": 100, "includeSubagents": False}).get("threads") or []
     if receipts is None:
         try:
             with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
@@ -2141,7 +2141,7 @@ def cmd_gate(a):
     try:
         lock = with_gate_lock(repo, number)
         threads = t3_call("t3_thread_list", {"allProjects": True, "titleContains": title,
-                                             "limit": 100}).get("threads") or []
+                                             "limit": 100, "includeSubagents": False}).get("threads") or []
         gate_id = gate_request_id(title, gate_id, threads)
         payload["clientRequestId"] = gate_id
         command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(GATE_PRIORITY)]

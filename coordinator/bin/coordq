@@ -1644,7 +1644,9 @@ def cmd_start(a):
             heads = queue.setdefault("gatedHeads", {})
             head_key = ":".join(request_id.split(":")[:3])
             recorded = gate_state(heads.get(head_key))
-            held = any(i.get("id") == recorded["id"] for i in queue.get("items") or [])
+            # A recorded gate still in the queue's own hands, whether queued,
+            # started or reserved, is the gate this launch would duplicate.
+            held = recorded["id"] in queue_live_ids(queue)
             if request_id in heads or (head_key in heads and (request_id == head_key or held)):
                 refuse_start(f"refused: a gate for this head is already recorded as "
                              f"{gate_label(recorded)}", args, tool, label)
