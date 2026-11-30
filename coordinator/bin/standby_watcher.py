@@ -13,12 +13,12 @@ from pathlib import Path
 DEFAULT_STORE = Path.home() / ".local/state/coordinator/turn-summaries/standby"
 MERGE_POS = re.compile(
     r"^(?:(?:(?:i|we)\s+(?:have\s+)?|(?:i've|we've)\s+)?(?:squash[- ]?)?merged\s+"
-    r"(?:the\s+(?:changes|pr|branch|fix|patch)|pr\s*#?\d+|#\d+|it|this|that|to\s+main|into\s+main)|"
-    r"(?:the\s+)?(?:changes|pr(?:\s*#?\d+)?|branch)\s+(?:has\s+been|have\s+been|is|are|was|were)\s+(?:squash[- ]?)?merged)\b", re.IGNORECASE)
-MERGE_NEG = re.compile(
-    r"\b(?:no|not|never|nobody|nothing|none|neither|nor|zero|0|unmerged|but|except|instead|fail\w*|refus\w*|block\w*|"
-    r"haven't|hasn't|didn't|don't|isn't|aren't|wasn't|weren't|cannot|can't|won't|wouldn't|shouldn't|couldn't|"
-    r"if|unless|before|until|once|when|whether|would|should|could|might|may|will|ready\s+to|wait\w*|pending)\b", re.IGNORECASE)
+    r"(?:the\s+(?:changes|pr|branch|fix|patch)|pr\s*#?\d+|#\d+)(?:\s+(?:to|into)\s+main)?|"
+    r"(?:the\s+)?(?:changes|pr(?:\s*#?\d+)?|branch)\s+(?:has\s+been|have\s+been|is|are|was|were)\s+"
+    r"(?:squash[- ]?)?merged(?:\s+(?:to|into)\s+main)?)[.!]*$", re.IGNORECASE)
+REPLY_NEG = re.compile(
+    r"\b(?:remains?\s+open|still\s+open|not\s+(?:yet\s+)?merged|never\s+merged|unmerged|"
+    r"reverted|rolled\s+back|dry[- ]run|locally\s+only|test\s+only)\b", re.IGNORECASE)
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 TAB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -31,8 +31,10 @@ def valid_tab(tab: str) -> str:
 
 
 def has_merge_statement(reply: str) -> str | None:
+    if REPLY_NEG.search(reply):
+        return None
     for sent in (re.sub(r"^\s*[-*]\s*", "", raw.strip()) for raw in SENT_SPLIT.split(reply)):
-        if sent and "?" not in sent and '"' not in sent and not MERGE_NEG.search(sent) and MERGE_POS.search(sent):
+        if sent and MERGE_POS.match(sent):
             return sent
     return None
 

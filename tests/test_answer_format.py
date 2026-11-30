@@ -241,6 +241,9 @@ class StandbyWatcherTests(unittest.TestCase):
                 "He claimed I merged PR #42.",
                 "I merged no changes.",
                 "I merged zero PRs.",
+                "I merged the changes in a dry run only. The PR remains open.",
+                "I merged the changes locally.",
+                "I merged the changes. The PR remains open.",
             ), 2):
                 self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
                                               "--reply", reply, "--store", str(store)).returncode, 0)
