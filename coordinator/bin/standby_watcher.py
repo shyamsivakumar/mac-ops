@@ -59,6 +59,7 @@ def has_merge_statement(reply: str) -> str | None:
         elif not para and re.match(r"^(?: {4}|\t)", line):
             flush()
         elif line.rstrip().endswith(":"):
+            para.extend([re.sub(r"^\s*[-*]\s+", "", line.strip())] if para else [])
             flush()
             skip_para = True
         else:
@@ -142,8 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         sp = sub.add_parser(name)
         for flag, spec in flags:
             sp.add_argument(flag, action="store_true") if spec is False else sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
-    ns = p.parse_args(argv)
-    return {"ingest": cmd_ingest, "status": cmd_status, "check-merge": cmd_check_merge}[ns.cmd](ns)
+    return {"ingest": cmd_ingest, "status": cmd_status, "check-merge": cmd_check_merge}[(ns := p.parse_args(argv)).cmd](ns)
 
 
 if __name__ == "__main__":

@@ -255,6 +255,7 @@ class StandbyWatcherTests(unittest.TestCase):
                 "Do not assume\nI merged the changes.",
                 "I merged the changes\nin a dry run.",
                 "I merged the changes\n    only in a simulation.",
+                "I merged the changes\n    only in this simulation:\n    git merge feature",
             ), 2):
                 self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
                                               "--reply", reply, "--store", str(store)).returncode, 0)
