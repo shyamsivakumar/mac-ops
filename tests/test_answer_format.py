@@ -134,3 +134,12 @@ class TurnSummaryTests(unittest.TestCase):
             self.assertIn("questions_in_full=2", fail.stdout)
             self.assertIn("missing_questions=2", fail.stdout)
             self.assertIn("status=FAIL", fail.stdout)
+            link_q = Path(tmp) / "link_q.txt"
+            empty_sum = Path(tmp) / "empty_sum.md"
+            link_q.write_text("Should we use [the runbook](https://example.com/run)?\n")
+            empty_sum.write_text("Done.\n")
+            lfail = self.run_cli("check", "--full", str(link_q), "--summary", str(empty_sum))
+            self.assertNotEqual(lfail.returncode, 0)
+            self.assertIn("questions_in_full=1", lfail.stdout)
+            self.assertIn("missing_questions=1", lfail.stdout)
+            self.assertIn("status=FAIL", lfail.stdout)

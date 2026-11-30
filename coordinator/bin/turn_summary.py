@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 DEFAULT_STORE = Path.home() / ".local/state/coordinator/turn-summaries"
-URL_RE = re.compile(r"https?://\S+")
+URL_RE = re.compile(r"https?://[^\s)\]>\"']+?(?=[?.!,:;)\]>\"']*(?:\s|$))")
 Q_SENT_SPLIT = re.compile(r"(?<=[.!])\s+|(?<=\?)\s+(?![(\[\"'—–-])")
 BULLET_RE = re.compile(r"^\s*(?:[-*]|\d+\.|#+)\s*")
 
