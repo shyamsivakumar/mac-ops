@@ -176,8 +176,8 @@ function heredocOf(line: string): Heredoc | "unsafe" | undefined {
   return found;
 }
 function maskSeg(seg: string): string {
-  const payload = /^(?:coordq|t3mcp|echo|printf)$/.test(firstWord(seg));
-  let out = "", prev = "", redir = false, i = 0;
+  const cmd = firstWord(seg), payload = /^(?:coordq|t3mcp|echo|printf)$/.test(cmd), prose = /^(?:gh|ticket|coordq|t3mcp)$/.test(cmd);
+  let out = "", prev = "", redir = false, endFlags = false, i = 0;
   while (i < seg.length) {
     if (seg[i] === " " || seg[i] === "\t") { out += seg[i++]; continue; }
     if (seg[i] === "<" || seg[i] === ">") {
@@ -196,9 +196,9 @@ function maskSeg(seg: string): string {
         j = e + 1;
       } else { if (seg[j] === "=" && eqPos < 0 && qStart < 0) eqPos = j; j++; }
     }
-    const tok = seg.slice(i, j), flag = eqPos >= 0 ? seg.slice(i, eqPos) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
-    const mask = clean && !redir && qStart >= 0 && qEnd === j - 1 && (payload || PROSE_FLAG.test(flag)) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/");
-    out += mask ? seg.slice(i, qStart) + "''" : tok; prev = mask || redir ? "" : tok; redir = false; i = j;
+    const tok = seg.slice(i, j), isEnd = !endFlags && !redir && tok === "--", flag = eqPos >= 0 ? seg.slice(i, eqPos) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
+    const mask = !isEnd && clean && !redir && qStart >= 0 && qEnd === j - 1 && (payload || (prose && !endFlags && PROSE_FLAG.test(flag))) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/");
+    endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : tok; prev = mask || redir || isEnd ? "" : tok; redir = false; i = j;
   }
   return out;
 }

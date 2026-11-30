@@ -131,6 +131,9 @@ SECRET_BLOCKED = [
     "gh my-ext <<'EOF'\ncat .env\nEOF",
     "cat <<'EOF' | gh my-alias\ncat .env\nEOF",
     "gh api /repos/a/b <<'EOF'\ncat .env\nEOF",
+    "cat -- --body 'a .pem'",
+    "cat --body 'a .pem'",
+    "gh issue comment 1 -- --body 'a .pem'",
     "source auth.json",
 ]
 
