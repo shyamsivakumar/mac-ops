@@ -56,7 +56,7 @@ def has_merge_statement(reply: str) -> str | None:
         elif in_quote or re.match(r"^\s*>", line):
             flush()
             in_quote, skip_para = True, line.rstrip().endswith(":")
-        elif re.match(r"^(?: {4}|\t)", line):
+        elif not para and re.match(r"^(?: {4}|\t)", line):
             flush()
         elif line.rstrip().endswith(":"):
             flush()
