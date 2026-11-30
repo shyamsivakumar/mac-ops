@@ -1,0 +1,59 @@
+"""The coordinator guard's sensitive-file rule against prose in a command body."""
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXTENSION = ROOT / "coordinator/pi/extensions/coordinator.ts"
+BUN = shutil.which("bun")
+SECRET_WHY = "touches a secret file (.env, auth.json, keys, T3 settings)"
+
+# Prose that names sensitive-data handling is ticket text, not a file access.
+PROSE = [
+    "cat > /tmp/x.md <<'EOF'\nthe builder must never print .env values or the auth.json token\nEOF",
+    "cat > /tmp/x.md <<'EOF'\nnever print .env values\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/x.md",
+    "cat > /tmp/x.md <<'EOF'\nnever print .env values\nEOF\ncat > /tmp/y.md <<'EOF'\nnever print auth.json either\nEOF",
+    "gh issue create --repo a/b --title t --body 'the builder must never print .env values'",
+    "coordq start --message-file - <<'EOF'\nthe ticket body may name .env and auth.json\nEOF",
+]
+# A real read or write of a secret file, however it is spelled.
+BLOCKED = [
+    "cat .env",
+    "cp ~/.t3/settings.json /tmp",
+    'echo "$(cat auth.json)"',
+    "cat '.env'",
+    "bash -c 'cat .env'",
+    "bash <<'EOF'\ncat .env\nEOF",
+    "cat > .env <<'EOF'\nprose that names auth.json\nEOF",
+    "cat .env && cat > /tmp/x.md <<'EOF'\nnever print auth.json\nEOF",
+    "cat > /tmp/x.md <<'EOF'\nnever print .env values\n",
+    "source auth.json",
+]
+
+
+@unittest.skipIf(BUN is None, "bun is not installed")
+class GuardSecret(unittest.TestCase):
+    def verdicts(self, commands):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "probe.ts"
+            script.write_text(
+                'import { checkBash } from "%s";\n'
+                "const cmds = JSON.parse(process.argv[2]);\n"
+                "console.log(JSON.stringify(cmds.map((c: string) => checkBash(c) ?? null)));\n" % EXTENSION
+            )
+            out = subprocess.run([BUN, "run", str(script), json.dumps(commands)],
+                                 capture_output=True, text=True, timeout=60, check=True)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_prose_that_names_a_secret_file_is_not_a_read(self):
+        self.assertEqual(self.verdicts(PROSE), [None] * len(PROSE))
+
+    def test_real_secret_file_access_stays_blocked(self):
+        self.assertEqual(self.verdicts(BLOCKED), [SECRET_WHY] * len(BLOCKED))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,7 +22,7 @@ const WRITE_OK = [
   "/var/folders/",
   "/private/var/folders/",
 ];
-const SECRET_PATH = /(^|[\/\s'"=])(\.env(\.[\w-]+)?|auth\.json|\.netrc|\.npmrc|\.pypirc|id_[rd]sa\w*|[\w.-]*\.pem|credentials(\.json)?)(?=$|[\s'"\/;|&)])|\.ssh\/|\.aws\/|\.t3\/userdata\/settings\.json|\.config\/gh\/hosts\.yml/;
+const SECRET_PATH = /(^|[/\s'"=])(\.env(\.[\w-]+)?|auth\.json|\.netrc|\.npmrc|\.pypirc|id_[rd]sa\w*|[\w.-]*\.pem|credentials(\.json)?)(?=$|[\s'"/;|&)])|\.ssh\/|\.aws\/|\.t3\/(?:userdata\/)?settings\.json|\.config\/gh\/hosts\.yml/;
 
 function abs(p: string, cwd: string) {
   if (!p) return p;
@@ -93,23 +93,51 @@ function dispatchText(cmd: string): string {
   return close === lines.length - 1 ? words : cmd;
 }
 
+// The sensitive-file rule looks at what a command would open, not at prose. A
+// quoted heredoc body handed to a command that reads its input as data, and a
+// single-quoted word with a space in it (so it cannot be one path) inside such
+// a command, are text: a ticket body, a message. The opening line, redirect
+// targets, unquoted words, double-quoted words (they expand) and every body
+// handed to a shell or an interpreter stay in the scan.
+const DATA_CMD = /^(?:cat|echo|printf|tee|wc|head|tail|sort|uniq|grep|egrep|fgrep|jq|diff|column|base64|shasum|md5|gh|ticket|coordq|t3mcp)$/;
+const CMD_WORD = /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>]+))/;
+const HEREDOC = /<<(-?)[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2/;
+const PROSE_QUOTE = /(\d?[<>]{1,2}[ \t]*)?'([^']*)'/g;
+// One command in a chain: `cd x && cat > f <<'EOF'` is the cat's heredoc, and
+// every quoted word is read against the command it belongs to.
+const SEGMENTS = /[ \t]*(?:&&|\|\||[;|])[ \t]*/;
+function dataCmd(seg: string): boolean {
+  const m = seg.match(CMD_WORD);
+  return DATA_CMD.test(((m && (m[1] ?? m[2] ?? m[3])) || "").replace(/^.*\//, ""));
+}
+function maskProse(line: string): string {
+  return line.split(SEGMENTS).map((seg) => {
+    if (!dataCmd(seg)) return seg;
+    return seg.replace(PROSE_QUOTE, (m, redirect, body) => (redirect || !/\s/.test(body) ? m : "''"));
+  }).join(" ");
+}
+function scanText(cmd: string): string {
+  const lines = cmd.split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    kept.push(maskProse(lines[i]));
+    const open = lines[i].match(HEREDOC);
+    if (!open || !dataCmd(lines[i].split(SEGMENTS).pop() || "")) continue;
+    const close = lines.findIndex((l, j) => j > i && (l === open[3] || (open[1] === "-" && l.replace(/^\t+/, "") === open[3])));
+    if (close < 0) continue; // no closing line: keep every line in the scan
+    kept.push(...lines.slice(i + 1, close).map(() => ""));
+    i = close;
+  }
+  return kept.join("\n");
+}
+
 function checkBash(cmd: string): string | undefined {
   for (const [re, why] of DENY) if (re.test(re === DENY[0][0] ? dispatchText(cmd) : cmd)) return why;
   const rmWhy = checkRm(cmd);
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
   if (clob) return clob;
-  const literal = cmd.match(/^\s*cat\s+(?:>>?\s*(["']?)([^\s"'<>;|&]+)\1\s*<<(["'])([A-Za-z_][A-Za-z0-9_]*)\3|<<(["'])([A-Za-z_][A-Za-z0-9_]*)\5\s*>>?\s*(["']?)([^\s"'<>;|&]+)\7)\s*\n[\s\S]*?\n[A-Za-z_][A-Za-z0-9_]*\s*$/);
-  let secretCmd = cmd;
-  if (literal) {
-    const target = literal[2] || literal[8];
-    const delimiter = literal[4] || literal[6];
-    const resolvedTarget = abs(target.replace(/^\$(?:TMPDIR|\{TMPDIR\})\//, (process.env.TMPDIR || "/tmp") + "/"), COORD);
-    const lines = cmd.trimEnd().split("\n");
-    const end = lines.findIndex((line, i) => i > 0 && line === delimiter);
-    if (end === lines.length - 1 && (TEMP.test(resolvedTarget) || resolvedTarget.startsWith(COORD + "/"))) secretCmd = lines[0];
-  }
-  if (SECRET_PATH.test(secretCmd) && !/^\s*ls\b/.test(cmd)) return "touches a secret file (.env, auth.json, keys, T3 settings)";
+  if (SECRET_PATH.test(scanText(cmd)) && !/^\s*ls\b/.test(cmd)) return "touches a secret file (.env, auth.json, keys, T3 settings)";
   return undefined;
 }
 
