@@ -217,6 +217,13 @@ def report_for_builder(report):
 PROMPT_CLOSE_NOTHING = " Do not close the issue either: the merge that would close it is Shyam's."
 
 
+EMPIRICAL_GATE_RULE = (
+    "Be empirical. Prove every claim by running it on the exact head. Each CHECK and PROVIDES line and each finding "
+    "quotes the command you ran and the lines of output that show the result. A claim you did not run is marked "
+    "UNVERIFIED. A finding without run evidence cannot be graded major."
+)
+
+
 def brief_base(message, head):
     found = re.search(rf"git diff origin/(\S+?)\.\.\.{re.escape(head)}", message)
     return found.group(1) if found else None
@@ -293,6 +300,7 @@ Tag findings critical, major, minor with file:line. Runtime changes outside the 
 List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding.
 {GATE_BAR}
 {ANSWER_FORMAT}
+{EMPIRICAL_GATE_RULE}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
 {manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask} Never call emp. Never print secrets."""
     if not fast_forward_main and mode != "manual":
