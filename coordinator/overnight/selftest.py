@@ -3543,12 +3543,14 @@ def refill_busy():
     exact(overlap(scope("- `a.py`, `evidence/MO-1/runs.md`: x"), [(2, scope("- `evidence/MO-1/runs.md`, `q.py`: y"))]), [])
     exact(ticket.scope_files(scope("- `a.py`, `b.py`: x", "- `x_proof.py`: y")), ["a.py"])
     exact(ticket.scope_files(scope("- `./a.py`: x")), ["./a.py"])
+    exact(overlap(scope("- `evidence/MO-1/runs.md`: x")), [])
+    exact(overlap(proof, [(2, scope("- `evidence/MO-1/runs.md`: x"))]), [])
     try:
-        overlap(scope("- `evidence/MO-1/runs.md`: x"))
+        overlap(scope("- fix retry without naming a path"))
     except ticket.Refuse as refused:
         exact(str(refused), "--alongside needs a Scope In that names a readable file")
     else:
-        raise AssertionError("an evidence-only ticket must refuse")
+        raise AssertionError("an unscoped ticket must refuse")
     try:
         overlap(proof, [(2, "no names here")])
     except ticket.Refuse as refused:
