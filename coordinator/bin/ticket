@@ -2130,11 +2130,14 @@ def cmd_gate(a):
             die("refused: --pre-pr requires --print-brief", 2)
         try:
             rcfg = repo_config(cfg, repo)
-            head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip() or ("0" * 40)
+            rev = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+            head = rev.stdout.strip()
+            if rev.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+                die("refused: --pre-pr requires a git checkout with a valid HEAD", 2)
             proof_path = proof_file.path_for(rcfg.get("key"), number)
             publisher = bool(rcfg.get("macPublisher", repo == GATE_PUBLISHER_REPO))
-            print(gate_brief(repo, rcfg, number, 0, head, "main", publisher, ascend_repo(repo, rcfg),
-                             proof_path=proof_path))
+            print(gate_brief(repo, rcfg, number, 0, head, rcfg.get("defaultBranch") or "main", publisher,
+                             ascend_repo(repo, rcfg), proof_path=proof_path))
             return
         except Refuse as e:
             die(f"refused: {e}", 2)

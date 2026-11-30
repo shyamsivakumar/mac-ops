@@ -69,6 +69,12 @@ class AnswerFormatTests(unittest.TestCase):
         bad = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
                               "--pre-pr"], capture_output=True, text=True, check=False)
         self.assertNotEqual(bad.returncode, 0)
+        import tempfile
+        with tempfile.TemporaryDirectory() as nogit:
+            bad2 = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
+                                   "--pre-pr", "--print-brief"], cwd=nogit, capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad2.returncode, 0)
+            self.assertNotIn("Traceback", bad2.stderr)
 
 
 class TurnSummaryTests(unittest.TestCase):
