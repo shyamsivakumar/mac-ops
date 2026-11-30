@@ -22,7 +22,7 @@ const WRITE_OK = [
   "/var/folders/",
   "/private/var/folders/",
 ];
-const SECRET_PATH = /(^|[/\s'"=<>])(\.env(\.[\w-]+)?|auth\.json|\.netrc|\.npmrc|\.pypirc|id_[rd]sa\w*|[\w.-]*\.pem|credentials(\.json)?)(?=$|[\s'"/;|&)<>])|\.ssh\/|\.aws\/|\.t3\/(?:userdata\/)?settings\.json|\.config\/gh\/hosts\.yml/;
+const SECRET_PATH = /(^|[/\s'"=<>])(\.env(\.[\w-]+)?|auth\.json|\.netrc|\.npmrc|\.pypirc|id_[rd]sa\w*|[\w.-]*\.pem|credentials(\.json)?)(?=$|[\s'"/;|&)<>\\])|\.ssh\/|\.aws\/|\.t3\/(?:userdata\/)?settings\.json|\.config\/gh\/hosts\.yml/;
 
 function abs(p: string, cwd: string) {
   if (!p) return p;
@@ -178,8 +178,9 @@ function heredocOf(line: string): Heredoc | "unsafe" | undefined {
 }
 const unquote = (s: string) => s.replace(/\\([\s\S])|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g, (_, b, q, d) => (b === "\n" ? "" : b) ?? q ?? d.replace(/\\\n/g, "").replace(/\\(["$`\\])/g, "$1"));
 const rawScan = (s: string) => { const u = unquote(s); return `${s}\n${u}\n${unquote(u)}`; };
-function maskSeg(seg: string): string {
-  const cmd = firstWord(seg), payload = /^(?:coordq|t3mcp|echo|printf)$/.test(cmd), prose = /^(?:gh|ticket|coordq|t3mcp)$/.test(cmd);
+function maskSeg(seg: string, allowPrint = true): string {
+  const cmd = firstWord(seg), noQ = seg.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, "");
+  const payload = (allowPrint && !(cmd === "printf" && /(?:^|[ \t])-v(?=$|[ \t])/.test(noQ)) ? /^(?:coordq|t3mcp|echo|printf)$/ : /^(?:coordq|t3mcp)$/).test(cmd), prose = /^(?:gh|ticket|coordq|t3mcp)$/.test(cmd);
   let out = "", prev = "", redir = false, endFlags = false, i = 0;
   while (i < seg.length) {
     if (seg[i] === " " || seg[i] === "\t") { out += seg[i++]; continue; }
@@ -206,10 +207,11 @@ function maskSeg(seg: string): string {
   }
   return out;
 }
+const writesFile = (stages: string[]) => stages.some((s) => firstWord(s) === "tee" || />/.test(s.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, "")));
 function maskProse(line: string): string {
   const pipes = listPipelines(line);
   if (!pipes) return rawScan(line);
-  return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map(maskSeg)).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
+  return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map((s) => maskSeg(s, !writesFile(p.stages)))).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
 }
 const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!|alias|shopt|eval|source|\.)$/;
 const isOpenScope = (pipes: Pipe[] | undefined) => !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));

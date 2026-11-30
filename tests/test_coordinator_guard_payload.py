@@ -166,6 +166,9 @@ SECRET_BLOCKED = [
     "coordq start --message-file &>/dev/null 'a .pem'",
     "coordq start --message-file {fd}>/dev/null 'a .pem'",
     "source auth.json",
+    "printf 'cat .env\\n' > /tmp/x.sh && sh /tmp/x.sh",
+    "printf 'cat .env\\n' | tee /tmp/x.sh && sh /tmp/x.sh",
+    "printf -v x 'cat .env' && sh -c \"$x\"",
 ]
 
 
