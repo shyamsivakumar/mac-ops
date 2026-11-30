@@ -981,7 +981,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
     if min_wins < 2:
         raise ValueError("min_wins must be >= 2")
     entries, by_type, wins = models_cfg.get("build") or [], collections.defaultdict(lambda: collections.defaultdict(list)), collections.defaultdict(collections.Counter)
-    distinct = list({json.dumps(r, sort_keys=True): r for r in runs}.values())
+    distinct = list({json.dumps({**r, "results": sorted((r.get("results") or []), key=lambda x: json.dumps(x, sort_keys=True))}, sort_keys=True): r for r in runs}.values())
     for run in distinct:
         per = collections.defaultdict(dict)
         for item in run.get("results") or []:

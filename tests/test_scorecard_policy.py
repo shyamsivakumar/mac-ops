@@ -62,7 +62,7 @@ class TestScorecardQuota(unittest.TestCase):
             mp.write_text(json.dumps(cfg))
             args_r = [str((d / f"r{i}.json")) for i, r in enumerate(runs) if not (d / f"r{i}.json").write_text(json.dumps(r)) or True]
             if dup:
-                (d / "cp.json").write_text(json.dumps(runs[0]))
+                (d / "cp.json").write_text(json.dumps({**runs[0], "results": list(reversed(runs[0]["results"]))}))
                 args_r += [args_r[0], str(d / "cp.json")]
             op = Path(out) if out else (d / "prop.json")
             res = subprocess.run([sys.executable, str(sc), "quota", "--models", str(mp), "--propose-out", str(op), "--runs", *args_r, *extra], capture_output=True, text=True)
