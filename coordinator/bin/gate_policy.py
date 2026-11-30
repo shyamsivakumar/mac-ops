@@ -161,43 +161,30 @@ def complete_pass(reply, head, provides=True):
             and (not provides or f"PROVIDES: PASS {head}" in lines))
 
 
-RECORDED_EVENTS = ("merged", "merged_outside_lane")
+RECORDED_EVENTS = ("merged",)
 
 
-EMPHASIS = re.compile(r"[*`_]")
+def thread_is_gone(report):
+    """True when a thread read says the thread no longer exists."""
+    text = report if isinstance(report, str) else json.dumps(report)
+    return "thread_not_found" in text or "thread not found" in text
 
 
 def pass_lines(reply):
-    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record.
-
-    `verdict` reads a verdict through markdown emphasis, so a bold verdict
-    line is a PASS the live check accepts. The record drops the same
-    characters, so the lines it holds are accepted exactly as the thread's
-    reply was.
-    """
-    kept = []
-    for line in (reply or "").splitlines():
-        plain = EMPHASIS.sub("", line.rstrip())
-        if re.match(r"(?:PROVIDES|CHECK|VERDICT):", plain):
-            kept.append(plain)
-    return "\n".join(kept)
+    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
+    plain = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines()]
+    return "\n".join(line for line in plain if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line))
 
 
 def recorded_pass(repo, number, head, base=None):
-    """The gate reply a durable journal record holds for this exact head, or None.
-
-    A gate thread can be gone before the merge lands, so the lane writes the
-    lines it read to the journal. A row written before that carries only the
-    verdict, and counts when the same head also merged: the lane merges on
-    nothing but its own complete PASS.
-    """
+    """The gate reply a journal record holds for this exact head, or None."""
     import journal
     found = {}
     for path in sorted(Path(journal.journal_dir()).glob("events-*.jsonl"), reverse=True):
         try:
             rows = path.read_text(errors="replace").splitlines()
         except OSError:
-            continue
+            return None
         for line in reversed(rows):
             if head not in line:
                 continue

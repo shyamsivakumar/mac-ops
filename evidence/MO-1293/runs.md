@@ -128,3 +128,22 @@ scope: PASS - every changed file is inside the ticket's stated scope
 proof: PASS - exit 0
 merge: PASS - clean merge with origin/main (dd8f2336)
 ```
+
+## Self-review (gpt-6.2-astra, read-only, at 291c6143)
+
+Eight findings. All critical and major ones are fixed on the head this PR
+carries; none are left for later.
+
+| Sev | Where | Finding | Fix on this head |
+| --- | --- | --- | --- |
+| critical | `gate_policy.py` `recorded_pass` | A verdict-only PASS plus a `merged_outside_lane` row authorized a close with no CHECK or PROVIDES. | Only the lane's own `merged` row now supports a verdict-only record; `merged_outside_lane` is out of `RECORDED_EVENTS`. New selftest case expects no close. |
+| critical | `lane_driver.py` `gate_verdict` | The journal fallback returned PASS before reading sibling gates, so a sibling FAIL was overridden. | The fallback now returns SPLIT when a recorded row exists and any sibling answered FAIL or CONFLICT. |
+| major | `ticket` `cmd_close` | The close never read the base, so a PASS recorded for another base could close. | The PR view now asks for `baseRefName` and `recorded_pass` is called with it. |
+| major | `lane_driver.py` `gate_verdict` | A replacement gate that disappeared accepted an older attempt's PASS on the same head. | The recorded row must name the current gate thread; new selftest case `T-other` expects `none`. |
+| major | `ticket` `cmd_close` | Any read without assistant messages enabled the fallback, even a thread reporting `running`. | The fallback needs `gate_policy.thread_is_gone(report)`; new selftest case with `status="running"` expects no close. |
+| major | `gate_policy.py` `recorded_pass` | An unreadable newer journal file was skipped, so an older PASS won. | `OSError` now returns None: the newest word is unknown, so nothing closes. New selftest case with an unreadable newer file expects no close. |
+| major | `lane_driver.py` `gate_verdict` | Voters that went away merged to a synthetic FAIL before the recorded aggregate was read. | When every voter reply is empty and the primary thread is gone, the recorded row decides. |
+| minor | `lane_driver.py` `thread_missing` | A timeout or unrelated failure became `False`. | It now re-raises anything that is not `thread_not_found`. |
+
+Re-run after the fixes: isolated selftest `38 PASS`, no FAIL; the durable proof
+above prints the same green lines; `ticket preflight` passes.

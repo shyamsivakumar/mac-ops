@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, recorded_pass, size_numbers, size_text
+from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, recorded_pass, size_numbers, size_text, thread_is_gone
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
@@ -2216,7 +2216,7 @@ def cmd_close(a):
     if repo.split("/")[0] != "shyamsivakumar":
         raise Refuse("issue completion is personal repositories only")
     pull = gh_json(["pr", "view", str(a.pr), "-R", repo, "--json",
-                    "state,headRefOid,body,mergeCommit"])
+                    "state,headRefOid,body,mergeCommit,baseRefName"])
     if (pull.get("state") != "MERGED" or pull.get("headRefOid") != a.head
             or refs_issue(repo, pull.get("body")) != number
             or not (pull.get("mergeCommit") or {}).get("oid")):
@@ -2236,13 +2236,11 @@ def cmd_close(a):
             return True
         return prompt_pull(repo, a.pr) == prompt_paths.HOLD and complete_pass(text, a.head, provides=False)
 
-    # The gate thread can be gone by the time the merge lands, so the lane
-    # writes the lines it read to the journal. A recorded PASS on this exact
-    # head is the same verdict the thread would have given. A thread that did
-    # answer is believed as it stands, FAIL included.
+    # The lane writes the lines it read to the journal, so a gone thread's
+    # exact-head PASS is still the verdict. A thread that answered stands.
     record = None
-    if not accepted(reply) and not replies:
-        record = recorded_pass(repo, a.pr, a.head)
+    if not accepted(reply) and not replies and thread_is_gone(report):
+        record = recorded_pass(repo, a.pr, a.head, pull["baseRefName"])
         if record:
             reply = record["reply"]
             a.gate_thread = record["thread"] or a.gate_thread

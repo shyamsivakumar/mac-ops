@@ -39,7 +39,8 @@ def args_for(head, thread=THREAD):
 
 def close(ticket, head, record_calls):
     """Run cmd_close with every write stubbed; return the outcome line."""
-    pull = {"state": "MERGED", "headRefOid": head, "body": f"Refs #{ISSUE}", "mergeCommit": {"oid": MERGE}}
+    pull = {"state": "MERGED", "headRefOid": head, "body": f"Refs #{ISSUE}", "mergeCommit": {"oid": MERGE},
+            "baseRefName": "main"}
 
     class Checklist:
         def run_check(self, *a, **k):

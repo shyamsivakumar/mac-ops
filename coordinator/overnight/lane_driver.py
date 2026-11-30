@@ -321,39 +321,33 @@ def settle_idle_completed(ledger):
 
 
 def thread_gone(exc):
-    """True when a thread read failed because the thread no longer exists."""
     parts = [getattr(exc, "output", "") or "", getattr(exc, "stderr", "") or ""]
     return any("thread_not_found" in part for part in parts if isinstance(part, str))
 
 
-def thread_missing(thread_id):
-    """True when the thread no longer exists, so no reply can be read from it."""
+def read_thread(params, fallback):
+    """A thread read, or `fallback` when the thread no longer exists."""
     try:
-        t3("t3_thread_read", {"threadId": thread_id, "limit": 1})
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        return thread_gone(exc)
-    return False
-
-
-def last_reply(thread_id):
-    try:
-        items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}).get("items") or []
+        return t3("t3_thread_read", params)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         if not thread_gone(exc):
             raise
-        return ""
+        return fallback
+
+
+def thread_missing(thread_id):
+    return read_thread({"threadId": thread_id, "limit": 1}, None) is None
+
+
+def last_reply(thread_id):
+    items = read_thread({"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}, {}).get("items") or []
     msgs = [i.get("text") or i.get("message") or "" for i in items
             if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}]
     return (msgs[-1] if msgs else "").rstrip()
 
 
 def reply_updated_at(thread_id):
-    try:
-        items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 1}).get("items") or []
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        if not thread_gone(exc):
-            raise
-        return None
+    items = read_thread({"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 1}, {}).get("items") or []
     stamps = [i.get("updatedAt") for i in items if i.get("type") == "assistant_message"]
     return stamps[-1] if stamps else None
 
@@ -591,12 +585,7 @@ def gatekeep_gave_up(repo, number, head):
 
 
 def gate_in_flight(thread_id):
-    try:
-        status = (t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {}).get("status")
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        if not thread_gone(exc):
-            raise
-        return False
+    status = (read_thread({"threadId": thread_id, "limit": 1}, {}).get("thread") or {}).get("status")
     return status in ("running", "queued", "starting", "preparing")
 
 
@@ -803,33 +792,44 @@ def gate_verdict(repo, number, head, base, ledger):
     voted = len(ballots) > 1 or waiting
     if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger))):
         return "running", gate, ""
-    reply = gate_vote.merge_reports(list(map(last_reply, finished)), head) if voted else last_reply(current)
-    primary = read_verdict(reply)[0]
-    if primary == "FAIL" and gate_score_on(repo, number):
-        reply = second_pass(reply, repo, number, head, current, ledger)
-        primary = read_verdict(reply)[0]
-    if primary == "FAIL":
-        return "FAIL", gate, reply
-    if primary == "CONFLICT":
-        return "SPLIT", gate, reply
-    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
-                     and receipts.get(f"base:{v}") == base})
 
     def passes(text):
         return complete_pass(text, head) or (
             complete_pass(text, head, provides=False)
             and prompt_pull(repo, number, None, base, head) == prompt_paths.HOLD)
 
+    def recorded(gate):
+        row = gate_policy.recorded_pass(repo, number, head, base)
+        return row if row and (row["thread"] or gate) == gate and (passes(row["reply"]) or row["legacy"]) else None
+
+    reports = list(map(last_reply, finished)) if voted else [last_reply(current)]
+    reply = gate_vote.merge_reports(reports, head) if voted else reports[0]
+    primary = read_verdict(reply)[0]
+    if primary == "FAIL" and gate_score_on(repo, number):
+        reply = second_pass(reply, repo, number, head, current, ledger)
+        primary = read_verdict(reply)[0]
+    if primary == "FAIL":
+        # Voters that went away are not a FAIL: the record this lane wrote
+        # for this exact head and base is what it merged on.
+        row = recorded(current) if voted and not any(reports) and thread_missing(current) else None
+        if row:
+            return "PASS", {"threadId": row["thread"] or current}, row["reply"]
+        return "FAIL", gate, reply
+    if primary == "CONFLICT":
+        return "SPLIT", gate, reply
+    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
+                     and receipts.get(f"base:{v}") == base})
+
     if not passes(reply):
         finished = next((t for t in others if not gate_in_flight(t) and passes(last_reply(t))), None)
         if finished is None:
-            # The thread died after it passed: the journal record for this
-            # exact head is the verdict the lane itself read and merged on.
-            # A thread that answered without a PASS keeps its answer.
-            if thread_missing(current):
-                recorded = gate_policy.recorded_pass(repo, number, head, base)
-                if recorded and (passes(recorded["reply"]) or recorded["legacy"]):
-                    return "PASS", {"threadId": recorded["thread"] or current}, recorded["reply"]
+            # The thread died after it passed: the journal row for this head
+            # is the verdict the lane itself read and merged on.
+            row = recorded(current) if thread_missing(current) else None
+            if row and any(read_verdict(last_reply(t))[0] in ("FAIL", "CONFLICT") for t in others):
+                return "SPLIT", gate, reply
+            if row:
+                return "PASS", {"threadId": row["thread"] or current}, row["reply"]
             return "none", gate, reply
         others.append(current)
         others.remove(finished)

@@ -851,7 +851,7 @@ def completion_boundary():
         exact(f"`PROVIDES: PASS {head}`" in brief, True)
         exact("no Provides section has no claims, so it passes this check trivially" in brief, True)
         exact("A PASS reply without the PROVIDES line is read as no verdict." in brief, True)
-    merged = dict(state="MERGED", headRefOid=head, body="Refs #10", mergeCommit={"oid": "b" * 40})
+    merged = dict(state="MERGED", headRefOid=head, body="Refs #10", mergeCommit={"oid": "b" * 40}, baseRefName="main")
     # The bare reply is refused on a code pull request: `prompt_cases` below
     # covers it with prompt "clear", so a reply missing PROVIDES on a ticket
     # that does have claims is still no verdict.
@@ -862,7 +862,7 @@ def completion_boundary():
              (merged, proof.replace("PROVIDES: PASS", "PROVIDES: FAIL"), False),
              (merged, proof.replace("CHECK: PASS", "CHECK: FAIL"), False),
              (merged, proof.replace("VERDICT: PASS", "VERDICT: FAIL"), False)]
-    def run_close(pull, reply, prompt="clear", gate_thread="gate"):
+    def run_close(pull, reply, prompt="clear", gate_thread="gate", status="not running (thread not found)"):
         """Try one close with a stubbed thread, checklist and gh; return its actions."""
         actions = []
 
@@ -885,7 +885,7 @@ def completion_boundary():
         # An empty reply is the thread that is gone: the read returns its
         # status and no messages at all.
         read = ({"items": [dict(type="assistant_message", text=reply)]} if reply
-                else {"thread": {"threadId": gate_thread, "status": "not running (thread not found)"}})
+                else {"thread": {"threadId": gate_thread, "status": status}})
         args = Namespace(ref="shyamsivakumar/mac-ops#10", pr=20, head=head, gate_thread=gate_thread)
         with patch.object(ticket, "gh_json", return_value=pull), \
              patch.object(ticket, "t3_call", return_value=read), \
@@ -908,9 +908,9 @@ def completion_boundary():
     # for that exact head. The same record carries the lane to its close step.
     import lane_driver as lane
 
-    def row(event, row_head, data, pr=20):
+    def row(event, row_head, data, pr=20, thread="T-gone"):
         return json.dumps({"v": 1, "ts": 1, "event": event, "actor": "lane", "repo": "shyamsivakumar/mac-ops",
-                           "ticket": None, "pr": pr, "head": row_head, "thread": "T-gate", "item": None,
+                           "ticket": None, "pr": pr, "head": row_head, "thread": thread, "item": None,
                            "attempt": None, "kind": "gate", "model": None, "arm": None, "data": data})
 
     lines = {"verdict": "PASS", "lines": proof, "base": "main"}
@@ -918,22 +918,31 @@ def completion_boundary():
          patch.dict(os.environ, {"COORD_JOURNAL_DIR": scratch}):
         path = Path(scratch, "events-2026-11.jsonl")
 
-        def durable(rows, reply=""):
+        def durable(rows, reply="", status="not running (thread not found)"):
             path.write_text("".join(line + "\n" for line in rows))
-            return run_close(merged, reply, gate_thread="T-gone")
+            return run_close(merged, reply, gate_thread="T-gone", status=status)
 
         exact(durable([row("gate_verdict", head, lines)]), ["close"])
         exact(durable([row("gate_verdict", "c" * 40, lines)]), [])
         exact(durable([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), ["close"])
+        # A merge the lane did not make is no basis for the verdict-only row.
+        exact(durable([row("gate_verdict", head, {"verdict": "PASS"}),
+                       row("merged_outside_lane", head, {})]), [])
+        # A thread that still exists is believed, never the journal.
+        exact(durable([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})], status="running"), [])
         exact(durable([row("gate_verdict", head, {"verdict": "PASS"})]), [])
         exact(durable([row("merged", head, {})]), [])
-        exact(durable([row("gate_verdict", head, {"verdict": "FAIL", "lines": ""})]), [])
-        # The newest record on the head decides: a later FAIL closes nothing,
+        exact(durable([row("gate_verdict", head, {"verdict": "FAIL", "lines": ""})]), [])        # The newest record on the head decides: a later FAIL closes nothing,
         # even when an earlier record on that same head passed.
         exact(durable([row("gate_verdict", head, lines), row("gate_verdict", head, {"verdict": "FAIL"}),
                        row("merged", head, {})]), [])
         exact(durable([row("gate_verdict", head, lines, pr=21)]), [])
         exact(durable([]), [])
+        # An unreadable newer journal file hides the newest word, so no close.
+        hidden = Path(scratch, "events-9999-12.jsonl")
+        hidden.mkdir()
+        exact(durable([row("gate_verdict", head, lines)]), [])
+        hidden.rmdir()
         # The live check reads a bold verdict as a PASS, so the record does too.
         bold = dict(lines, lines=lane.gate_policy.pass_lines(proof.replace("VERDICT: PASS", "**VERDICT: PASS**")))
         exact(bold["lines"].endswith("VERDICT: PASS"), True)
@@ -962,6 +971,8 @@ def completion_boundary():
 
         exact(lane_verdict([row("gate_verdict", head, lines)]), "PASS")
         exact(lane_verdict([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), "PASS")
+        # A PASS another gate attempt wrote is not this thread's verdict.
+        exact(lane_verdict([row("gate_verdict", head, lines, thread="T-other")]), "none")
         exact(lane_verdict([row("gate_verdict", "c" * 40, lines)]), "none")
         exact(lane_verdict([row("merged", head, {})]), "none")
 
