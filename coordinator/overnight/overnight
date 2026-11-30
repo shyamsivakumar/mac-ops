@@ -4131,11 +4131,7 @@ def collect_items(
                     if status == "fail":
                         tries = fix_tries(queue_state, repo, pull["number"])
                         item["fixTries"] = tries
-                        if not builder:
-                            item["actionReason"] = (
-                                "no builder thread is known for this ticket"
-                            )
-                        elif tries >= budget["retry_cap"]:
+                        if tries >= budget["retry_cap"]:
                             # The item used its fix tries, so it is parked
                             # (part T8a). The shift never sends a third fix.
                             item["actionReason"] = (
@@ -4143,36 +4139,11 @@ def collect_items(
                                 "tries, so it is parked"
                             )
                         else:
-                            (
-                                builder_updated,
-                                builder_texts,
-                                builder_minutes,
-                            ) = read_thread_messages(builder, deadline)
-                            item["builder"]["updatedAt"] = builder_updated
-                            item["builder"]["minutes"] = builder_minutes
-                            if builder_minutes >= budget["hard"]:
-                                item["actionReason"] = (
-                                    f"the builder used {builder_minutes} min of "
-                                    f"its {budget['hard']} min hard budget, so "
-                                    "the item is parked"
-                                )
-                            else:
-                                mark = (report or "")[:200]
-                                if mark and any(
-                                    mark in text for text in builder_texts
-                                ):
-                                    item["actionReason"] = (
-                                        "the builder already has these findings"
-                                    )
-                                else:
-                                    item["action"] = "fix"
-                                    item["actionCommand"] = fix_command(
-                                        repo,
-                                        pull["number"],
-                                        head,
-                                        builder,
-                                        report,
-                                    )
+                            if builder:
+                                bu, _, bm = read_thread_messages(builder, deadline)
+                                item["builder"].update(updatedAt=bu, minutes=bm)
+                            item["action"] = "fix"
+                            item["actionCommand"] = fix_command(repo, pull["number"], head, builder, report)
                     elif status == "none":
                         if item["isDraft"]:
                             item["actionReason"] = "draft pull request"
@@ -4346,7 +4317,7 @@ def collect_items(
         item["actionCommand"] = ""
         if action == "gate":
             item["actionCommand"] = f"coordq gate {repo}#{number}"
-        elif action == "merge":
+        elif action in {"merge", "check", "rebase"}:
             item["actionCommand"] = f"overnight act {repo}#{number}"
         elif action not in {"none", "needs-you"}:
             target = gate.get("threadId") if action == "regate" else builder
