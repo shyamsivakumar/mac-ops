@@ -3543,12 +3543,14 @@ def refill_busy():
     exact(overlap(scope("- `a.py`, `evidence/MO-1/runs.md`: x"), [(2, scope("- `evidence/MO-1/runs.md`, `q.py`: y"))]), [])
     exact(ticket.scope_files(scope("- `a.py`, `b.py`: x", "- `x_proof.py`: y")), ["a.py"])
     exact(ticket.scope_files(scope("- `./a.py`: x")), ["./a.py"])
+    exact(overlap(scope("- `evidence/MO-1/runs.md`: x")), [])
+    exact(overlap(proof, [(2, scope("- `evidence/MO-1/runs.md`: x"))]), [])
     try:
-        overlap(scope("- `evidence/MO-1/runs.md`: x"))
+        overlap(scope("- fix retry without naming a path"))
     except ticket.Refuse as refused:
         exact(str(refused), "--alongside needs a Scope In that names a readable file")
     else:
-        raise AssertionError("an evidence-only ticket must refuse")
+        raise AssertionError("an unscoped ticket must refuse")
     try:
         overlap(proof, [(2, "no names here")])
     except ticket.Refuse as refused:
@@ -3631,6 +3633,12 @@ def root_workspace():
     result, actions = send_to({"status": "running", "worktreePath": worktree})
     exact(result, "receipt")
     exact(actions, ["send"])
+    # A settled thread cannot accept sends (thread_not_sendable), so it
+    # reroutes to a fresh worktree even when its status is completed.
+    result, actions = send_to({"status": "completed", "settled": True, "worktreePath": worktree})
+    exact(result, "fresh (old settled): receipt")
+    exact(actions, ["fresh"])
+    assert "timeout 900" in lane.check_step("shyamsivakumar/alpha-agent", "evidence/check-proof.md")
     # The other lane paths keep their own routing: a thread in a shared
     # checkout still takes their work.
     result, actions = send_to({"status": "running", "worktreePath": root}, git=root_git,
