@@ -215,16 +215,15 @@ function isOpenScope(pipes: Pipe[] | undefined): boolean {
 function scanText(cmd: string): string {
   const lines = cmd.split("\n");
   const kept: string[] = [];
-  let nested = false;
   for (let i = 0; i < lines.length; i++) {
-    if (!nested && isOpenScope(listPipelines(lines[i]))) nested = true;
-    kept.push(nested ? lines[i] : maskProse(lines[i]));
-    if (nested) continue;
+    const pipes = listPipelines(lines[i]);
+    if (isOpenScope(pipes) || !pipes!.every((p) => p.stages.every((s) => !s.trim() || dataCmd(s)))) return cmd;
+    kept.push(maskProse(lines[i]));
     const open = heredocOf(lines[i]);
     if (!open) continue;
-    if (open === "unsafe" || !dataPipeline(lines[i], open.at)) { nested = true; continue; }
+    if (open === "unsafe" || !dataPipeline(lines[i], open.at)) return cmd;
     const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));
-    if (close < 0) { nested = true; continue; }
+    if (close < 0) return cmd;
     kept.push(...lines.slice(i + 1, close).map(() => ""));
     i = close;
   }

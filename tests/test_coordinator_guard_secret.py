@@ -71,6 +71,10 @@ BLOCKED = [
     "cat <<'A' && bash <<'B'\nhi\nA\ncat <<'C'\ncat ~/.ssh/id_rsa\nC\nB",
     "shasum -c <<'EOF'\n0000  .env\nEOF",
     "wc --files0-from=- <<'EOF'\n.env\nEOF",
+    "cat > /tmp/x.sh <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\nbash /tmp/x.sh",
+    "cat > /tmp/x.py <<'EOF'\nprint(open('.env').read())\nEOF\npython3 /tmp/x.py",
+    "cat > /tmp/x.sh <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\nchmod +x /tmp/x.sh && /tmp/x.sh",
+    "cat > /tmp/x.sh <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\nsource /tmp/x.sh",
     "source auth.json",
 ]
 
