@@ -845,26 +845,45 @@ def body_section(body, name):
     return None
 
 
-def scope_files(body, wide=False):
+NON_OVERLAPPING_PREFIXES = ("evidence/", "docs/")
+
+
+def _scope_in_lines(body):
     lines = body.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip() == "In:"), None)
-    files = []
+    start = next((i for i, line in enumerate(lines)
+                  if line.strip() == "In:" or line.strip().startswith("In: ")), None)
     if start is None:
-        return files
+        return []
+    out = []
     for line in lines[start + 1:]:
         if line.startswith(("Out:", "Size:", "#")):
             break
+        out.append(line)
+    return out
+
+
+def _clean_path_tokens(tokens, wide=False):
+    out = []
+    for token in tokens:
+        if wide:
+            token = token.removeprefix("./")
+            if token.startswith("-"):
+                continue
+        if not ("/" in token or re.search(r"\.\w+$", token)):
+            continue
+        if token not in out:
+            out.append(token)
+    return out
+
+
+def scope_files(body, wide=False):
+    files = []
+    for line in _scope_in_lines(body):
         if wide and line.startswith("- `"):
             found = re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0])
         else:
             found = re.findall(r"^- `([^`\s]+)`", line)
-        for token in found:
-            if wide:
-                token = token.removeprefix("./")
-                if token.startswith("-"):
-                    continue
-            if not ("/" in token or re.search(r"\.\w+$", token)):
-                continue
+        for token in _clean_path_tokens(found, wide=wide):
             if token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md"):
                 continue
             if not wide and ("fixtures" in token.split("/") or "proof" in token.rsplit("/", 1)[-1]):
@@ -872,6 +891,23 @@ def scope_files(body, wide=False):
             if token not in files:
                 files.append(token)
     return files
+
+
+def is_evidence_or_docs_only(body):
+    """True when Scope In names only evidence/ or docs/ paths (and no code files)."""
+    if scope_files(body, wide=True):
+        return False
+    lead_tokens, prose_tokens = [], []
+    for line in _scope_in_lines(body):
+        if line.startswith("- `"):
+            lead_tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0]), wide=True))
+        elif line.startswith("- "):
+            prose_tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line), wide=True))
+    chosen = lead_tokens if lead_tokens else prose_tokens
+    return bool(chosen) and all(
+        t.startswith(NON_OVERLAPPING_PREFIXES) and ".." not in t.split("/")
+        for t in chosen
+    )
 
 
 EMPIRICAL_LINE = "Be empirical. Prove it empirically."
@@ -1354,7 +1390,7 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
 
     own = scope_files(issue["body"], alongside)
     if not own:
-        if alongside:
+        if alongside and not is_evidence_or_docs_only(issue["body"]):
             raise Refuse("--alongside needs a Scope In that names a readable file")
         return []
     hot = {p.removeprefix("./") for p in (hot_files or ())}
@@ -1389,8 +1425,11 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     hits = set()
     for other in started:
         if other["number"] != issue["number"]:
-            files = scope_files(other.get("body") or "", alongside)
-            if alongside and not files and not any(references_issue(p.get("body"), other["number"], repo) for p in prs):
+            other_body = other.get("body") or ""
+            files = scope_files(other_body, alongside)
+            if (alongside and not files
+                    and not is_evidence_or_docs_only(other_body)
+                    and not any(references_issue(p.get("body"), other["number"], repo) for p in prs)):
                 raise Refuse(f"#{other['number']} is started and names no files and has no open pull request")
             hits.update((other["number"], p) for p in files if any(matches(p, o) for o in own))
     for pull in prs:
