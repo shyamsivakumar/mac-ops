@@ -25,3 +25,71 @@
 ### Honest Assessment
 
 Directionally positive (`+5.93 pts`, winning 3/5 repeats and tying 2/5), but below the `2 * paired_se` noise band (`9.50 pts`, `beats_noise=False`). Per P18 and acceptance criterion 2, **P13 stays `Planned`** rather than being promoted to `Proven`.
+
+### Exact Arm Inputs & Verbatim Scorer Receipt (`p13_on` vs `p13_off`)
+
+- **Invocation**: `python3 evals/ladder/score.py locked --labels ~/Code/coordinator/evals/hillclimb --lock ~/Code/coordinator/evals/hillclimb/score.lock --arm p13_on --arm-cmd 'python3 eval_arm.py --mode p13_on' --baseline p13_off --baseline-cmd 'python3 eval_arm.py --mode p13_off' --repeats 5 --json eval_p13.json`
+- **`score.lock` sha256 prefix**: `a53c5acb11c49f15` · **Scorer JSON sha256 prefix**: `88635aeb6f2391b6`
+- **Treatment (`p13_on`) system prompt**:
+  ```text
+  You answer a single Coordinator decision question for Shyam. Reply with exactly one option, copied verbatim from the list. No explanation, no punctuation around it.
+Code Mode plus durable event inbox (P13) is ACTIVE: trust durable wake receipts and structured state; continue forward progress when state is verified.
+  ```
+- **Baseline (`p13_off`) system prompt**:
+  ```text
+  You answer a single Coordinator decision question for Shyam. Reply with exactly one option, copied verbatim from the list. No explanation, no punctuation around it.
+No Code Mode or durable event inbox.
+  ```
+- **Verbatim `evals/ladder/score.py locked` JSON summary**:
+  ```json
+{
+  "arm": "p13_on",
+  "baseline": "p13_off",
+  "n": 27,
+  "unscored": 3,
+  "lift": 5.9259259259259265,
+  "paired_se": 4.751945448334662,
+  "min_detectable_lift": 9.503890896669324,
+  "beats_noise": false,
+  "repeat_scores": [
+    {
+      "arm": 81.48148148148148,
+      "baseline": 66.66666666666667,
+      "lift": 14.81481481481481
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 77.77777777777777,
+      "lift": 0.0
+    },
+    {
+      "arm": 74.07407407407408,
+      "baseline": 74.07407407407408,
+      "lift": 0.0
+    },
+    {
+      "arm": 81.48148148148148,
+      "baseline": 70.37037037037037,
+      "lift": 11.111111111111114
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 74.07407407407408,
+      "lift": 3.7037037037036953
+    }
+  ],
+  "outcome_correct": {
+    "arm": {
+      "scored": 0,
+      "correct": 0,
+      "rate": null
+    },
+    "baseline": {
+      "scored": 0,
+      "correct": 0,
+      "rate": null
+    },
+    "cases_with_outcome": 0
+  }
+}
+  ```
