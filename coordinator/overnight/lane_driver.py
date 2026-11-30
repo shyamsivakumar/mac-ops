@@ -77,7 +77,7 @@ PATHS = {"shyamsivakumar/mac-ops": "mac-ops", "shyamsivakumar/strategy-replay-wo
          "shyamsivakumar/tunerise": "tunerise", "shyamsivakumar/openscan": "openscan", "shyamsivakumar/CineJar": "CineJar",
          "digitized/Concerning": "concerning", "shyamsivakumar/sams-llm-wiki": "llmwiki",
          "shyamsivakumar/scripture-scroll": "scripture-scroll", "shyamsivakumar/scrapers": "scrapers",
-         "shyamsivakumar/recoup": "recoup"}
+         "shyamsivakumar/recoup": "recoup", "shyamsivakumar/alpha-agent": "alpha-trader"}
 MERGE_WAIT_PASSES = 5
 # The calls left in reserve before an optional read is skipped. The lane
 # driver, gatekeep and the overnight shift share this one floor.
@@ -2066,6 +2066,7 @@ def merge_pass(repo, ledger):
         print(f"{CFG[repo]['key']:5} {note}")
         if not note.endswith("no merge until it is"):
             ledger[settled] = note
+            PASS_PRS.pop(repo, None)
             if ledger.pop(wait) >= MERGE_WAIT_PASSES:
                 withdraw_decision(merge_wait_item(repo, number, head, 0)["id"])
 
@@ -2080,6 +2081,55 @@ def merge_passes(ledger):
         if repo not in gate_policy.LANE_REPOS:
             with item_boundary(repo, "merge-pass", ledger):
                 merge_pass(repo, ledger)
+
+
+def pr_pass(repo, ledger):
+    if repo not in CFG or not isinstance(CFG.get(repo), dict) or not CFG[repo].get("key"):
+        return
+    try:
+        prs = open_prs(repo)
+    except (RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"{CFG[repo]['key']:5} pr-pass skipped: open PR list unreadable ({exc})")
+        return
+    if not isinstance(prs, dict):
+        return
+    numbers = sorted(
+        n for n, p in prs.items()
+        if isinstance(n, int) and isinstance(p, dict)
+        and p.get("isDraft") is False
+        and isinstance(p.get("body"), str)
+        and isinstance(p.get("headRefOid"), str) and p["headRefOid"]
+    )
+    if not numbers:
+        return
+    try:
+        issues = read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
+                            "--json", "number,title,labels,state"])
+    except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"{CFG[repo]['key']:5} pr-pass skipped: open issue list unreadable ({exc})")
+        return
+    if not isinstance(issues, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("number"), int)
+        or not isinstance(item.get("labels", []), list)
+        or any(not isinstance(lbl, dict) or not isinstance(lbl.get("name"), str)
+               for lbl in item.get("labels", []))
+        for item in issues
+    ):
+        print(f"{CFG[repo]['key']:5} pr-pass skipped: open issue list malformed")
+        return
+    SNAPSHOT.setdefault("repos", {})[repo] = {"prs": list(prs.values()), "issues": issues}
+    for number in numbers:
+        with item_boundary(repo, number, ledger):
+            result = act_on_pr(repo, number, ledger, allow_merge_repo=True)
+            if result is not None:
+                print(f"{CFG[repo]['key']:5} {result}")
+
+
+def pr_passes(ledger):
+    for repo in MERGE_REPOS:
+        if repo not in LANE_REPOS and repo not in gate_policy.LANE_REPOS:
+            with item_boundary(repo, "pr-pass", ledger):
+                pr_pass(repo, ledger)
 
 
 def closed_ticket_reason(repo, issue):
@@ -2140,10 +2190,10 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
 
-def act_on_pr(repo, number, ledger):
-    if repo not in LANE_REPOS:
+def act_on_pr(repo, number, ledger, allow_merge_repo=False):
+    if repo not in LANE_REPOS and not (allow_merge_repo and repo in MERGE_REPOS):
         return None
-    pr = next((p for p in SNAPSHOT["repos"][repo]["prs"] if p["number"] == number), {})
+    pr = next((p for p in SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", []) if p["number"] == number), {})
     if pr.get("state") != "OPEN":
         return None
     current_pr, skip = pr_action_skip(repo, number)
@@ -3524,6 +3574,7 @@ def run_pass(ledger):
                 print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger))
 
     merge_passes(ledger)
+    pr_passes(ledger)
     check_experiments(ledger)
 
     if item_failure_summary(ledger):
