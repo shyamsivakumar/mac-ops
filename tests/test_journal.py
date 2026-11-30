@@ -1,9 +1,13 @@
 import importlib.util
+import json
+import os
+import tempfile
+import unittest
 from contextlib import redirect_stderr
 from importlib.machinery import SourceFileLoader
 from io import StringIO
 from pathlib import Path
-import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,11 +74,36 @@ class ValidExperimentsTest(unittest.TestCase):
         self.assertEqual(kept, [plain_b])
         self.assertIn("x and g turn on 2 factors (x, g)", err)
 
-    def test_factory_json_is_not_rewritten(self):
-        path = ROOT / "coordinator/config/factory.json"
-        before = path.read_bytes()
-        self.assertEqual(self.journal.factory_experiments(), [])
-        self.assertEqual(path.read_bytes(), before)
+    def test_a_refused_entry_is_not_written_back(self):
+        here = os.path.dirname(os.path.realpath(self.journal.__file__))
+        repo_cfg = os.path.abspath(os.path.join(here, "..", "config", "factory.json"))
+        repo_path = Path(repo_cfg)
+        real_before = repo_path.read_bytes()
+        with tempfile.TemporaryDirectory() as home:
+            cfg = Path(home) / ".coordinator" / "factory.json"
+            cfg.parent.mkdir()
+            body = json.dumps({"experiments": [
+                {"name": "x", "side": "builder", "split": 0.5, "names": ["a", "b"]},
+                {"name": "g", "side": "gate", "split": 0.5, "names": ["a"]},
+            ]})
+            cfg.write_text(body)
+            real_exists = os.path.exists
+
+            def exists(path):
+                if os.path.abspath(path) == repo_cfg:
+                    return False
+                return real_exists(path)
+
+            self.journal._NOTED.clear()
+            err = StringIO()
+            with mock.patch.object(self.journal.os.path, "exists", exists), \
+                    mock.patch.dict(os.environ, {"HOME": home}), redirect_stderr(err):
+                kept = self.journal.factory_experiments()
+            self.assertEqual([row["name"] for row in kept], ["g"])
+            self.assertIn("experiment x refused, it turns on 2 factors (a, b)", err.getvalue())
+            self.assertEqual(cfg.read_text(), body)
+        self.assertEqual(repo_path.read_bytes(), real_before)
+
 
 
 if __name__ == "__main__":
