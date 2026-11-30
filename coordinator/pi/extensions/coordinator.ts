@@ -164,30 +164,36 @@ function dataPipeline(line: string, at: number): boolean {
   const pipe = listPipelines(line)?.find((p) => p.start <= at && at < p.end);
   return Boolean(pipe && pipe.stages.length > 0 && pipe.stages.every(dataCmd));
 }
-// The operator and its quoted delimiter, found only outside quotes, escapes,
-// and shell comments: `echo hi # <<'EOF'` opens nothing.
-function heredocOf(line: string): { dash: string; delim: string; at: number } | undefined {
-  let wordStart = true;
+type Heredoc = { dash: string; delim: string; at: number };
+// Scan the full line outside quotes/escapes/comments for `<<` (not `<<<`).
+// Returns "unsafe" on unquoted/exotic delimiters or multiple heredocs on one line.
+function heredocOf(line: string): Heredoc | "unsafe" | undefined {
+  let found: Heredoc | undefined, wordStart = true;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (c === "\\") { i++; wordStart = false; continue; }
-    if (c === "#" && wordStart) return undefined;
+    if (c === "#" && wordStart) return found;
     if (c === "'") {
       const end = line.indexOf("'", i + 1);
-      if (end < 0) return undefined;
+      if (end < 0) return "unsafe";
       i = end; wordStart = false; continue;
     }
     if (c === '"') {
       let j = i + 1;
       while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
-      if (j >= line.length) return undefined;
+      if (j >= line.length) return "unsafe";
       i = j; wordStart = false; continue;
     }
-    const m = line[i - 1] !== "<" ? line.slice(i).match(OPERATOR) : null;
-    if (m) return { dash: m[1], delim: m[2] ?? m[3], at: i };
+    if (c === "<" && line[i + 1] === "<" && line[i - 1] !== "<" && line[i + 2] !== "<") {
+      if (found) return "unsafe";
+      const m = line.slice(i).match(OPERATOR);
+      if (!m) return "unsafe";
+      found = { dash: m[1], delim: m[2] ?? m[3], at: i };
+      i += m[0].length - 1; wordStart = false; continue;
+    }
     wordStart = /[\s;|&()]/.test(c);
   }
-  return undefined;
+  return found;
 }
 function maskProse(line: string): string {
   const pipes = listPipelines(line);
@@ -215,9 +221,10 @@ function scanText(cmd: string): string {
     kept.push(nested ? lines[i] : maskProse(lines[i]));
     if (nested) continue;
     const open = heredocOf(lines[i]);
-    if (!open || !dataPipeline(lines[i], open.at)) continue;
+    if (!open) continue;
+    if (open === "unsafe" || !dataPipeline(lines[i], open.at)) { nested = true; continue; }
     const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));
-    if (close < 0) continue; // no closing line: keep every line in the scan
+    if (close < 0) { nested = true; continue; }
     kept.push(...lines.slice(i + 1, close).map(() => ""));
     i = close;
   }
