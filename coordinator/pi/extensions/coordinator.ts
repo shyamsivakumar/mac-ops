@@ -104,36 +104,40 @@ const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0
 // a space and no "/": a path with a space in it stays in the scan.
 const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
 const PROSE_QUOTE = /(\S*[ \t]*)'([^']*)'/g;
-const CHAIN = ["&&", "||", ";", "|"];
-const SEGMENTS = /[ \t]*(?:&&|\|\||[;|])[ \t]*/;
 function firstWord(seg: string): string {
   const m = seg.match(CMD_WORD);
   return ((m && (m[1] ?? m[2] ?? m[3])) || "").replace(/^.*\//, "");
 }
 const dataCmd = (seg: string) => DATA_CMD.test(firstWord(seg));
-// The pipeline the operator belongs to: from the last chain separator before
-// it to the next list separator (`&&`, `||`, `;`). Every stage in that
-// pipeline must read data, so `cat <<'EOF' | bash` stays in the scan.
-function pipelineStages(line: string, at: number): string[] {
-  let start = 0;
-  for (const sep of CHAIN) {
-    const i = line.lastIndexOf(sep, at - 1);
-    if (i >= 0) start = Math.max(start, i + sep.length);
-  }
-  if (/(?:\\|\|&?)[ \t]*$/.test(line.slice(start))) return [];
-  const stages: string[] = [];
-  let segStart = start;
+type Pipe = { start: number; end: number; stages: string[] };
+// Split one shell line into pipelines without crossing quotes or escapes.
+// Returns undefined (fail closed) on unclosed quotes, trailing line
+// continuation, subshells, command/process substitutions, or command groups.
+function listPipelines(line: string): Pipe[] | undefined {
+  const pipes: Pipe[] = [];
+  let stages: string[] = [];
+  let pipeStart = 0;
+  let segStart = 0;
   let wordStart = true;
-  for (let i = start; i < line.length; i++) {
+  const finishPipe = (end: number, next: number) => {
+    stages.push(line.slice(segStart, end));
+    pipes.push({ start: pipeStart, end, stages });
+    stages = [];
+    pipeStart = segStart = next;
+    wordStart = true;
+  };
+  for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (c === "\\") { i++; wordStart = false; continue; }
-    if (c === "#" && wordStart) {
-      stages.push(line.slice(segStart, i));
-      return stages;
+    if (c === "\\") {
+      if (i + 1 >= line.length || /^[ \t]*$/.test(line.slice(i + 1))) return undefined;
+      i++;
+      wordStart = false;
+      continue;
     }
+    if (c === "#" && wordStart) { finishPipe(i, i); return pipes; }
     if (c === "'") {
       const end = line.indexOf("'", i + 1);
-      if (end < 0) return [];
+      if (end < 0) return undefined;
       i = end;
       wordStart = false;
       continue;
@@ -141,20 +145,24 @@ function pipelineStages(line: string, at: number): string[] {
     if (c === '"') {
       let j = i + 1;
       while (j < line.length && line[j] !== '"') {
-        if ((line[j] === "$" && line[j + 1] === "(") || line[j] === "`") return [];
+        if ((line[j] === "$" && line[j + 1] === "(") || line[j] === "`") return undefined;
         j += line[j] === "\\" ? 2 : 1;
       }
-      if (j >= line.length) return [];
+      if (j >= line.length) return undefined;
       i = j;
       wordStart = false;
       continue;
     }
-    if (((c === ">" || c === "<" || c === "$") && line[i + 1] === "(") || c === "`") return [];
-    if (c === ";" || (c === "&" && line[i + 1] === "&") || (c === "|" && line[i + 1] === "|")) {
-      stages.push(line.slice(segStart, i));
-      return stages;
+    if (c === "(" || c === ")" || c === "`" || (wordStart && (c === "{" || c === "}"))) return undefined;
+    if (c === ";") { finishPipe(i, i + 1); continue; }
+    if (c === "&") {
+      if (line[i + 1] === "&") { finishPipe(i, i + 2); i++; continue; }
+      if (line[i - 1] !== ">" && line[i - 1] !== "<" && line[i + 1] !== ">") { finishPipe(i, i + 1); continue; }
+      wordStart = false;
+      continue;
     }
     if (c === "|") {
+      if (line[i + 1] === "|") { finishPipe(i, i + 2); i++; continue; }
       stages.push(line.slice(segStart, i));
       if (line[i + 1] === "&") i++;
       segStart = i + 1;
@@ -163,12 +171,12 @@ function pipelineStages(line: string, at: number): string[] {
     }
     wordStart = /[\s;|&()]/.test(c);
   }
-  stages.push(line.slice(segStart));
-  return stages;
+  finishPipe(line.length, line.length);
+  return pipes;
 }
 function dataPipeline(line: string, at: number): boolean {
-  const stages = pipelineStages(line, at);
-  return stages.length > 0 && stages.every(dataCmd);
+  const pipe = listPipelines(line)?.find((p) => p.start <= at && at < p.end);
+  return Boolean(pipe && pipe.stages.length > 0 && pipe.stages.every(dataCmd));
 }
 // The operator and its quoted delimiter, found only outside quotes, escapes,
 // and shell comments: `echo hi # <<'EOF'` opens nothing.
@@ -200,15 +208,17 @@ function heredocOf(line: string): { dash: string; delim: string; at: number } | 
   return undefined;
 }
 function maskProse(line: string): string {
-  return line.split(SEGMENTS).map((seg) => {
-    if (!dataCmd(seg)) return seg;
+  const pipes = listPipelines(line);
+  if (!pipes) return line;
+  const tail = line.slice(pipes[pipes.length - 1].end);
+  return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages : p.stages.map((seg) => {
     const payload = /^(?:coordq|t3mcp|echo|printf)$/.test(firstWord(seg));
     return seg.replace(PROSE_QUOTE, (m, before, body) => {
       const word = (before || "").trim().replace(/=$/, "");
       const text = (payload || PROSE_FLAG.test(word)) && /\s/.test(body) && !body.includes("/");
       return text ? (before || "") + "''" : m;
     });
-  }).join(" ");
+  })).join(" | ")).join(" ; ") + tail;
 }
 function scanText(cmd: string): string {
   const lines = cmd.split("\n");
