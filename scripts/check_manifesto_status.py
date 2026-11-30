@@ -76,7 +76,9 @@ def parse_manifesto(text):
 START = r"(?<![A-Za-z0-9_.,+-=:])"
 NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
 END = r"(?![A-Za-z0-9_.]|,\d)"
-LIFT_VAL_RE = re.compile(rf"(?:(?P<qual>\b(?:held[\s-]?out|train(?:ing)?|dev))\s+)?\blift\s*(?:=|:|of)?\s*(?P<val>[+-]?{NUM}){END}", re.I)
+LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*(?P<val>[+-]?{NUM}){END}", re.I)
+HELDOUT_RE = re.compile(r"\bheld[\s-]?out\b", re.I)
+NON_HELDOUT_RE = re.compile(r"\b(?:train(?:ing)?|dev)\b", re.I)
 SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)(?!\s*(?:=|:|of\b))", re.I)
 BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band(?!\s*(?:=|:|of\b)))", re.I)
 
@@ -88,23 +90,25 @@ def _num(s):
 def lift_beats_noise(cleaned):
     if NOISE_NEG_RE.search(cleaned):
         return False
-    heldout, plain = [], []
-    for m in LIFT_VAL_RE.finditer(cleaned):
-        qual = (m.group("qual") or "").lower()
-        val = _num(m.group("val"))
-        if qual.startswith("held"):
-            heldout.append(val)
-        elif not qual:
-            plain.append(val)
-    lifts = heldout if heldout else plain
-    if not lifts:
+    heldout = []
+    for clause in re.split(r"[;\n|]+", cleaned):
+        for m in LIFT_VAL_RE.finditer(clause):
+            prefix = clause[:m.start()]
+            ho = list(HELDOUT_RE.finditer(prefix))
+            if not ho:
+                continue
+            after_ho = prefix[ho[-1].end():]
+            if NON_HELDOUT_RE.search(after_ho):
+                continue
+            heldout.append(_num(m.group("val")))
+    if not heldout:
         return False
     thresholds = [_num(next(g for g in m.groups() if g is not None)) for m in BAND_VAL_RE.finditer(cleaned)]
     thresholds += [2.0 * _num(next(g for g in m.groups() if g is not None)) for m in SE_VAL_RE.finditer(cleaned)]
     if not thresholds:
         return False
     req = max(thresholds)
-    return all(v > 0 and v > req for v in lifts)
+    return all(v > 0 and v > req for v in heldout)
 
 
 def check_manifesto(path):
