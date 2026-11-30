@@ -17,8 +17,10 @@ EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
 RESULT_LINK_RE = re.compile(
+    r"(?<![A-Za-z0-9._/:=?&#-])"
     r"(?:https://github\.com/shyamsivakumar/(?:mac-ops|sams-llm-wiki)/(?:blob|pull|issues|commit)/[A-Za-z0-9._/#-]+"
-    r"|(?:evidence|coordinator/evals)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)",
+    r"|(?:evidence|coordinator/evals)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
+    r"(?=$|[\s)\]`\"',;])",
     re.I,
 )
 NOISE_NEG_RE = re.compile(r"\b(?:no|without|missing|unmeasured)\s+(?:noise(?:\s+band)?|paired_se|\bse\b|\bci\b)", re.I)
