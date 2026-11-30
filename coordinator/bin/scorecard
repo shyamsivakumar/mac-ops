@@ -980,8 +980,7 @@ def _mean_or_none(vals):
 def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
     if min_wins < 2:
         raise ValueError("min_wins must be >= 2")
-    entries = models_cfg.get("build") or []
-    by_type, wins = collections.defaultdict(lambda: collections.defaultdict(list)), collections.defaultdict(collections.Counter)
+    entries, by_type, wins = models_cfg.get("build") or [], collections.defaultdict(lambda: collections.defaultdict(list)), collections.defaultdict(collections.Counter)
     distinct = list({json.dumps(r, sort_keys=True): r for r in runs}.values())
     for run in distinct:
         per = collections.defaultdict(dict)
@@ -990,8 +989,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
             if not mid:
                 continue
             pr, cost, q = _num(item.get("pass_rate")), _num(item.get("cost_per_correct")), _num(item.get("quota_used"))
-            rec = {"pass_rate": pr, "cost_per_correct": cost, "quota_used": q,
-                   "pass_rate_per_quota": (pr / q) if (pr is not None and q and q > 0) else None}
+            rec = {"pass_rate": pr, "cost_per_correct": cost, "quota_used": q, "pass_rate_per_quota": (pr / q) if (pr is not None and q and q > 0) else None}
             by_type[ctype][mid].append(rec)
             per[ctype][mid] = rec
         for ctype, m_map in per.items():
@@ -1001,8 +999,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
             if lr.get("pass_rate_per_quota") is None or lr.get("pass_rate") is None:
                 continue
             for mid, r in m_map.items():
-                if (mid != leader and mid in ordered and r["pass_rate_per_quota"] is not None and r["pass_rate"] is not None
-                        and r["pass_rate_per_quota"] > lr["pass_rate_per_quota"] * (1.0 + noise) and r["pass_rate"] >= lr["pass_rate"] - noise):
+                if mid != leader and mid in ordered and r["pass_rate_per_quota"] is not None and r["pass_rate"] is not None and r["pass_rate_per_quota"] > lr["pass_rate_per_quota"] * (1.0 + noise) and r["pass_rate"] >= lr["pass_rate"] - noise:
                     wins[ctype][mid] += 1
     rows, proposals = [], []
     for ctype in sorted(by_type):
@@ -1015,8 +1012,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
         for mid in sorted(by_type[ctype]):
             rs, w = by_type[ctype][mid], wins[ctype][mid]
             st = "PROPOSE_REORDER" if best[0] == mid and w >= min_wins else ("LEADER" if mid == leader else "1_WIN_HOLD" if w == 1 else "HOLD")
-            rows.append({"card_type": ctype, "model": mid, "runs": len(rs), "clear_wins": w, "status": st,
-                         **{k: _mean_or_none([r[k] for r in rs]) for k in ("pass_rate", "cost_per_correct", "pass_rate_per_quota")}})
+            rows.append({"card_type": ctype, "model": mid, "runs": len(rs), "clear_wins": w, "status": st, **{k: _mean_or_none([r[k] for r in rs]) for k in ("pass_rate", "cost_per_correct", "pass_rate_per_quota")}})
     return {"rows": rows, "proposals": proposals, "noise": noise, "min_wins": min_wins, "distinct_runs": len(distinct)}
 
 
@@ -1035,8 +1031,9 @@ def cmd_quota(args):
         for p in res["proposals"]:
             for e in prop.get("build", []):
                 leads = [t for t in e.get("leads", []) if t != p["card_type"]] + ([p["card_type"]] if e["id"] == p["proposed_leader"] else [])
-                e["leads"] = leads if leads else e.pop("leads", None)
-                if e.get("leads") is None:
+                if leads:
+                    e["leads"] = leads
+                else:
                     e.pop("leads", None)
         prop.update({"_proposed_for_shyam_review": True, "_proposals": res["proposals"]})
         open(args.propose_out, "w").write(json.dumps(prop, indent=2))
@@ -1076,12 +1073,8 @@ def main():
     pareto.add_argument("--experiment", required=True)
     pareto.add_argument("--journal-dir")
     quota = commands.add_parser("quota")
-    quota.add_argument("--runs", nargs="+", required=True)
-    quota.add_argument("--models")
-    quota.add_argument("--propose-out")
-    quota.add_argument("--noise", type=float, default=0.10)
-    quota.add_argument("--min-wins", type=int, default=2)
-    quota.add_argument("--json", action="store_true")
+    for flag, kw in (("--runs", {"nargs": "+", "required": True}), ("--models", {}), ("--propose-out", {}), ("--noise", {"type": float, "default": 0.10}), ("--min-wins", {"type": int, "default": 2}), ("--json", {"action": "store_true"})):
+        quota.add_argument(flag, **kw)
     args = parser.parse_args()
     ({"quota": cmd_quota, "pareto": cmd_pareto, "compare": cmd_compare, "backfill": cmd_backfill}.get(args.command) or cmd_report)(args)
 

@@ -57,40 +57,34 @@ class TestScorecardQuota(unittest.TestCase):
         import sys
         sc = Path(__file__).resolve().parents[1] / "coordinator" / "bin" / "scorecard"
         with tempfile.TemporaryDirectory() as td:
-            td = Path(td)
-            mp = td / "models.json"
+            d = Path(td)
+            mp = d / "models.json"
             mp.write_text(json.dumps(cfg))
-            args_r = []
-            for i, d in enumerate(runs):
-                p = td / f"r{i}.json"
-                p.write_text(json.dumps(d))
-                args_r.append(str(p))
+            args_r = [str((d / f"r{i}.json")) for i, r in enumerate(runs) if not (d / f"r{i}.json").write_text(json.dumps(r)) or True]
             if dup:
-                (td / "cp.json").write_text(json.dumps(runs[0]))
-                args_r += [args_r[0], str(td / "cp.json")]
-            op = Path(out) if out else (td / "prop.json")
+                (d / "cp.json").write_text(json.dumps(runs[0]))
+                args_r += [args_r[0], str(d / "cp.json")]
+            op = Path(out) if out else (d / "prop.json")
             res = subprocess.run([sys.executable, str(sc), "quota", "--models", str(mp), "--propose-out", str(op), "--runs", *args_r, *extra], capture_output=True, text=True)
             return res, (json.loads(op.read_text()) if not out and op.exists() else None), mp.read_text()
 
     def test_one_win_holds_two_wins_proposes_reorder(self):
-        cfg = {"build": [{"id": "router", "vendor": "m"}, {"id": "cursor", "vendor": "c"}, {"id": "terra", "vendor": "o", "only": ["quick"]}]}
+        cfg = {"build": [{"id": "router", "vendor": "m", "leads": ["standard"]}, {"id": "cursor", "vendor": "c"}, {"id": "terra", "vendor": "o", "only": ["quick"]}]}
         r1 = {"results": [{"card_type": "standard", "model": "router", "pass_rate": 0.60, "cost_per_correct": 0.40, "quota_used": 2.0}, {"card_type": "standard", "model": "cursor", "pass_rate": 0.70, "cost_per_correct": 0.25, "quota_used": 1.0}]}
         r2 = {"results": [{"card_type": "standard", "model": "router", "pass_rate": 0.62, "cost_per_correct": 0.38, "quota_used": 2.0}, {"card_type": "standard", "model": "cursor", "pass_rate": 0.72, "cost_per_correct": 0.24, "quota_used": 1.0}]}
         res1, p1, _ = self._run(cfg, [r1])
-        self.assertEqual((res1.returncode, p1), (0, None))
-        self.assertTrue("HOLD_ORDER" in res1.stdout and "1_WIN_HOLD" in res1.stdout)
+        self.assertEqual((res1.returncode, p1, "HOLD_ORDER" in res1.stdout and "1_WIN_HOLD" in res1.stdout), (0, None, True))
         res2, p2, live = self._run(cfg, [r1, r2])
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertTrue(p2["_proposed_for_shyam_review"] and "PROPOSE_REORDER standard: router -> cursor (2/2 clear wins)" in res2.stdout)
-        self.assertIn("standard", next(e for e in p2["build"] if e["id"] == "cursor").get("leads", []))
-        self.assertNotIn("_proposed_for_shyam_review", live)
+        by_id = {e["id"]: e for e in p2["build"]}
+        self.assertEqual((by_id["cursor"].get("leads"), "leads" in by_id["router"], "_proposed_for_shyam_review" in live), (["standard"], False, False))
 
     def test_unmeasured_fields_marked_unverified(self):
         cfg = {"build": [{"id": "router", "vendor": "m"}, {"id": "cursor", "vendor": "c"}]}
         r1 = {"results": [{"card_type": "rca", "model": "router", "pass_rate": 0.50, "cost_per_correct": None, "quota_used": None}, {"card_type": "rca", "model": "cursor", "pass_rate": 0.65, "quota_used": 1.0}]}
         res, prop, _ = self._run(cfg, [r1])
-        self.assertEqual((res.returncode, prop), (0, None))
-        self.assertTrue("UNVERIFIED" in res.stdout and "HOLD_ORDER" in res.stdout)
+        self.assertEqual((res.returncode, prop, "UNVERIFIED" in res.stdout and "HOLD_ORDER" in res.stdout), (0, None, True))
 
     def test_absent_leader_duplicate_runs_min_wins_and_canonical_guard(self):
         cfg = {"build": [{"id": "A", "vendor": "v1"}, {"id": "B", "vendor": "v2"}, {"id": "C", "vendor": "v3"}]}
