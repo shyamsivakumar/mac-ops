@@ -391,14 +391,79 @@ def retarget_key(key, pr, receipts):
     return f"{key}:{base}" if base and recorded and recorded != base else key
 
 
+GATE_THREAD_MISSING = "missing"
+
+
+def queue_gate_ids(queue):
+    """The queue item ids still held in items or started."""
+    ids = set()
+    for bucket in ("items", "started"):
+        for row in queue.get(bucket) or []:
+            if isinstance(row, dict) and row.get("id") is not None:
+                ids.add(row["id"])
+    return ids
+
+
+def gate_thread_missing(diagnostic):
+    """True when a gate thread read failed because the thread is gone."""
+    text = str(diagnostic or "").strip().lower().replace(" ", "_")
+    return "thread_not_found" in text
+
+
+def under_gate_cooldown(state, receipts, key):
+    """True while a per-minute 429 cooldown still covers this head's gate thread."""
+    thread_id = receipts.get(key) if isinstance(receipts, dict) else None
+    until = state.get("cooldownUntil")
+    return (isinstance(thread_id, str) and thread_id
+            and state.get("cooldownOf") == thread_id
+            and isinstance(until, (int, float)) and not isinstance(until, bool)
+            and time.time() < until)
+
+
+def release_stranded_gated_head(queue, key, receipts=None, *, missing_thread=False):
+    """Drop a gatedHeads row whose queue item is gone and whose gate cannot be judged.
+
+    A live items/started id, a givenUp marker, or an active 429 cooldown is left
+    alone. A permanent thread_not_found is released when missing_thread is set so
+    the caller does not re-read. Returns True when the head was removed.
+    """
+    heads = queue.setdefault("gatedHeads", {})
+    if key not in heads:
+        return False
+    state = gate_state(heads[key])
+    if state["givenUp"] or state["id"] in queue_gate_ids(queue) or state.get("retryOf"):
+        return False
+    receipts = load_receipts() if receipts is None else receipts
+    if under_gate_cooldown(state, receipts, key):
+        return False
+    if not missing_thread and gate_thread_to_judge(queue, key, receipts) is not None:
+        return False
+    del heads[key]
+    print(stamped(f"pruned {key}: gate queue item gone"), flush=True)
+    return True
+
+
+def prune_stranded_gated_heads(queue, receipts=None):
+    """Drop every stranded gatedHeads row that needs no thread read to prove."""
+    receipts = load_receipts() if receipts is None else receipts
+    return [key for key in list(queue.get("gatedHeads") or {})
+            if release_stranded_gated_head(queue, key, receipts)]
+
+
 def read_dead_gate(queue, key):
     """The recorded gate of a head and its thread read, or None when the head
-    has no gate thread to judge. Read before any lock is taken."""
+    has no gate thread to judge. Read before any lock is taken.
+
+    GATE_THREAD_MISSING means the recorded thread is permanently gone, so a
+    stranded head may be pruned instead of skipped forever.
+    """
     thread_id = gate_thread_to_judge(queue, key, load_receipts())
     if thread_id is None:
         return None
     code, out = call("t3_thread_read", {"threadId": thread_id, "maxCharsPerItem": 20000})
-    return None if code else (thread_id, json.loads(out))
+    if not code:
+        return (thread_id, json.loads(out))
+    return GATE_THREAD_MISSING if gate_thread_missing(out) else None
 
 
 def gate_label(state):
@@ -3830,6 +3895,11 @@ def cmd_gatekeep(a):
         only = parse_ref(a.pr) if getattr(a, "pr", None) else None
         if only and only[0] not in config["repos"]:
             die(f"refused: {only[0]} is not on the board")
+        if not a.dry_run:
+            with Lock(True):
+                queue = load()
+                if prune_stranded_gated_heads(queue):
+                    save(queue)
         counts = load_counts()
         seen = set()
         stuck = []
@@ -3905,7 +3975,7 @@ def cmd_gatekeep(a):
             observed = load()
             adopted = lane_gated(load_receipts(), key)
             dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
-            if dead is not None and not a.dry_run:
+            if isinstance(dead, tuple) and not a.dry_run:
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
                 queue = load()
@@ -3920,55 +3990,67 @@ def cmd_gatekeep(a):
                 if key in heads or adopted:
                     # A head whose retries ran out is left alone until its
                     # head changes, so a reviewer that cannot run is not
-                    # relaunched on every run.
-                    if dead is None or state != gate_state(observed.get("gatedHeads", {}).get(key)):
-                        continue
-                    thread_id, data = dead
-                    receipts = load_receipts()
-                    if receipts.get(key) != thread_id:
-                        continue
-                    recorded = receipts.get("builder_models:" + thread_id)
-                    if isinstance(recorded, list):
-                        builders = [m.strip() for m in recorded if isinstance(m, str) and m.strip()] or builders
-                    thread = data.get("thread") or {}
-                    texts = [i.get("text") or "" for i in (data.get("items") or [])
-                             if i.get("type") == "assistant_message"]
-                    report = texts[-1].rstrip() if texts else ""
-                    if thread.get("status") not in {"failed", "interrupted", "completed"}:
-                        continue
-                    if has_verdict(report):
-                        continue
-                    current = thread_selection(data)
-                    if rate_limit_failure(data) and not quota_failure(data):
-                        new_cooldown = state.get("cooldownOf") != thread_id
-                        blocked = (model_list.identity(current),) if new_cooldown else ()
-                        if new_cooldown and not a.dry_run and not reviewer_cooling(current):
-                            if not any(model_list.same_selection(current, p[0]) for p in pending_blocks):
-                                pending_blocks.append((current, data, key))
-                        model = gate_model(builders, key=key, exclude_vendors=exclude, blocked=blocked)
-                        if model is None:
-                            attempted.add(key)
-                            if new_cooldown and not a.dry_run:
-                                heads[key] = {**state, "cooldownOf": thread_id,
-                                              "cooldownUntil": time.time() + RATE_LIMIT_COOLDOWN_SECONDS}
-                                save(queue)
-                            print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
+                    # relaunched on every run. A vanished gate whose queue
+                    # item is already gone is pruned so the head can gate again.
+                    missing = dead is GATE_THREAD_MISSING
+                    stranded = (dead is None or missing
+                                or state != gate_state(observed.get("gatedHeads", {}).get(key)))
+                    if stranded:
+                        if (key in heads and not a.dry_run
+                                and release_stranded_gated_head(queue, key, missing_thread=missing)
+                                and key not in heads):
+                            save(queue)
+                            state = gate_state(None)
+                            retries = 0
+                        else:
                             continue
                     else:
-                        retries += 1
-                        model = (failed_gate_reviewer(queue, key, current, data, builders)
-                                 if retries <= GATE_RETRY_LIMIT else None)
-                        if model is None:
-                            print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
-                                  flush=True)
-                            if not a.dry_run:
-                                heads[key] = {**state, "givenUp": True}
-                                save(queue)
+                        thread_id, data = dead
+                        receipts = load_receipts()
+                        if receipts.get(key) != thread_id:
                             continue
-                    args["modelSelection"] = model
-                    args["clientRequestId"] = f"{key}:{thread_id}:retry"
-                    retry_of = thread_id
-                    print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
+                        recorded = receipts.get("builder_models:" + thread_id)
+                        if isinstance(recorded, list):
+                            builders = [m.strip() for m in recorded if isinstance(m, str) and m.strip()] or builders
+                        thread = data.get("thread") or {}
+                        texts = [i.get("text") or "" for i in (data.get("items") or [])
+                                 if i.get("type") == "assistant_message"]
+                        report = texts[-1].rstrip() if texts else ""
+                        if thread.get("status") not in {"failed", "interrupted", "completed"}:
+                            continue
+                        if has_verdict(report):
+                            continue
+                        current = thread_selection(data)
+                        if rate_limit_failure(data) and not quota_failure(data):
+                            new_cooldown = state.get("cooldownOf") != thread_id
+                            blocked = (model_list.identity(current),) if new_cooldown else ()
+                            if new_cooldown and not a.dry_run and not reviewer_cooling(current):
+                                if not any(model_list.same_selection(current, p[0]) for p in pending_blocks):
+                                    pending_blocks.append((current, data, key))
+                            model = gate_model(builders, key=key, exclude_vendors=exclude, blocked=blocked)
+                            if model is None:
+                                attempted.add(key)
+                                if new_cooldown and not a.dry_run:
+                                    heads[key] = {**state, "cooldownOf": thread_id,
+                                                  "cooldownUntil": time.time() + RATE_LIMIT_COOLDOWN_SECONDS}
+                                    save(queue)
+                                print(stamped(f"defer {event['pr']}: every gate reviewer is blocked"), flush=True)
+                                continue
+                        else:
+                            retries += 1
+                            model = (failed_gate_reviewer(queue, key, current, data, builders)
+                                     if retries <= GATE_RETRY_LIMIT else None)
+                            if model is None:
+                                print(stamped(f"gave up {key} after {state['retries']} retries without a verdict"),
+                                      flush=True)
+                                if not a.dry_run:
+                                    heads[key] = {**state, "givenUp": True}
+                                    save(queue)
+                                continue
+                        args["modelSelection"] = model
+                        args["clientRequestId"] = f"{key}:{thread_id}:retry"
+                        retry_of = thread_id
+                        print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 selection = args["modelSelection"]
                 if (selection is None or model_list.is_blocked(selection)
                         or any(model_list.same_selection(selection, p[0]) for p in pending_blocks)):
@@ -4277,13 +4359,24 @@ def cmd_gate(a):
     head = pr["head"]["sha"]
     key = f"gate:{repo}#{number}:{head}"
     with Lock(True):
-        heads = load().setdefault("gatedHeads", {})
+        queue = load()
+        heads = queue.setdefault("gatedHeads", {})
         state = gate_state(heads.get(key))
         # An operator asking for a gate explicitly still gets it, so a head
         # the automatic retry gave up on is queued again. The retry count is
         # kept, because the reviewer that could not run has not changed.
+        # A stranded row (queue item gone, thread gone) is pruned first.
         if key in heads and not state["givenUp"]:
-            die(f"refused: a gate for this head is already recorded as {gate_label(state)}")
+            receipts = load_receipts()
+            missing = False
+            if (state["id"] not in queue_gate_ids(queue)
+                    and not under_gate_cooldown(state, receipts, key)
+                    and gate_thread_to_judge(queue, key, receipts) is not None):
+                missing = read_dead_gate(queue, key) is GATE_THREAD_MISSING
+            if release_stranded_gated_head(queue, key, receipts, missing_thread=missing):
+                save(queue)
+            else:
+                die(f"refused: a gate for this head is already recorded as {gate_label(state)}")
     def read_login():
         login_run = gh_gateway.run(["gh", "api", "user", "--jq", ".login"], timeout=40)
         if login_run.returncode:
@@ -4317,7 +4410,17 @@ def cmd_gate(a):
         heads = queue.setdefault("gatedHeads", {})
         state = gate_state(heads.get(key))
         if key in heads and not state["givenUp"]:
-            die(f"refused: a gate for this head is already recorded as {gate_label(state)}")
+            receipts = load_receipts()
+            missing = False
+            if (state["id"] not in queue_gate_ids(queue)
+                    and not under_gate_cooldown(state, receipts, key)
+                    and gate_thread_to_judge(queue, key, receipts) is not None):
+                missing = read_dead_gate(queue, key) is GATE_THREAD_MISSING
+            if release_stranded_gated_head(queue, key, receipts, missing_thread=missing):
+                save(queue)
+                state = gate_state(heads.get(key))
+            else:
+                die(f"refused: a gate for this head is already recorded as {gate_label(state)}")
         item = {"id": queue["next"], "tool": "t3_thread_launch", "args": args,
                 "title": args["title"], "priority": 5000, "builderModels": models}
         queue["next"] += 1
