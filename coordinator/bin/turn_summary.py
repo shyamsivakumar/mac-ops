@@ -73,9 +73,9 @@ def write_atomic(path: Path, content: str) -> None:
     os.replace(tmp, path)
 
 
-def collides(target: Path, full_path: Path) -> bool:
+def collides(a: Path, b: Path) -> bool:
     try:
-        return target == full_path or target.samefile(full_path)
+        return a == b or (sys.platform == "darwin" and str(a).lower() == str(b).lower()) or a.samefile(b)
     except OSError:
         return False
 
@@ -85,8 +85,9 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     full_path, tab_dir = Path(args.full).resolve(), (Path(args.store) / tab).resolve()
     turn_path, latest_path = (tab_dir / f"{turn}.json").resolve(), (tab_dir / "latest.json").resolve()
     out_path = Path(args.summary_out).resolve() if args.summary_out else None
-    if any(p is not None and collides(p, full_path) for p in (turn_path, latest_path, out_path)):
-        sys.stderr.write("turn_summary: output path would overwrite --full input\n")
+    pairs = [(p, full_path) for p in (turn_path, latest_path, out_path) if p] + ([(out_path, turn_path), (out_path, latest_path)] if out_path else [])
+    if any(collides(a, b) for a, b in pairs):
+        sys.stderr.write("turn_summary: output path collides with --full or store record\n")
         return 1
     full_text = read_text(args.full)
     summary_text, points, questions = build_summary(full_text)
@@ -97,9 +98,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         "open_questions": questions, "summary_text": summary_text, "ts": int(time.time()),
     }
     if not args.dry_run:
-        payload = json.dumps(record, indent=2) + "\n"
-        write_atomic(turn_path, payload)
-        write_atomic(latest_path, payload)
+        write_atomic(turn_path, json.dumps(record, indent=2) + "\n")
+        write_atomic(latest_path, json.dumps(record, indent=2) + "\n")
         if out_path:
             write_atomic(out_path, summary_text)
     print(json.dumps({k: record[k] for k in ("tab", "turn", "full_words", "summary_words", "questions_in_full", "questions_in_summary")}))

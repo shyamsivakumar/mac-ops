@@ -167,3 +167,8 @@ class TurnSummaryTests(unittest.TestCase):
             self.assertNotEqual(clob3.returncode, 0)
             self.assertEqual(full.read_bytes(), orig)
             self.assertFalse(alias_store.exists())
+            for bad_out in (alias_store / "t56" / "latest.json", alias_store / "t56" / "11.json"):
+                clob4 = self.run_cli("summarize", "--tab", "t56", "--turn", "11", "--full", str(full),
+                                     "--store", str(alias_store), "--summary-out", str(bad_out))
+                self.assertNotEqual(clob4.returncode, 0)
+                self.assertFalse(alias_store.exists())
