@@ -976,6 +976,24 @@ def completion_boundary():
         exact(lane_verdict([row("gate_verdict", head, lines, thread="T-other")]), "none")
         exact(lane_verdict([row("gate_verdict", "c" * 40, lines)]), "none")
         exact(lane_verdict([row("merged", head, {})]), "none")
+        # Voted gone-voter journal PASS must still return SPLIT if a sibling gate on the same head failed.
+        receipts.write_text(json.dumps({
+            f"gate:shyamsivakumar/mac-ops#20:{head}": "T-gone",
+            f"vote:shyamsivakumar/mac-ops#20:{head}:v2": "T-gone2",
+            f"gate:shyamsivakumar/mac-ops#20:{head}:sib": "T-fail",
+            "base:T-gone": "main",
+            "base:T-gone2": "main",
+            "base:T-fail": "main",
+            "voters:T-gone": 2,
+        }))
+        def gone_or_fail(tool, args):
+            if args.get("threadId") == "T-fail":
+                return {"thread": {"status": "completed"}, "items": [{"type": "assistant_message", "text": f"PROVIDES: FAIL {head}\nCHECK: PASS {head}\nVERDICT: FAIL"}]}
+            return gone(tool, args)
+        path.write_text(row("gate_verdict", head, lines) + "\n")
+        with patch.object(lane, "RECEIPTS", str(receipts)), patch.object(lane, "t3", gone_or_fail), \
+             patch.object(lane, "DRY", True):
+            exact(lane.gate_verdict("shyamsivakumar/mac-ops", 20, head, "main", {})[0], "SPLIT")
 
 
 def no_parking(status="interrupted"):

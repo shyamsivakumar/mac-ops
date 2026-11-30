@@ -809,17 +809,17 @@ def gate_verdict(repo, number, head, base, ledger):
     if primary == "FAIL" and gate_score_on(repo, number):
         reply = second_pass(reply, repo, number, head, current, ledger)
         primary = read_verdict(reply)[0]
+    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
+                     and receipts.get(f"base:{v}") == base})
     if primary == "FAIL":
         # Voters that went away are not a FAIL: the record this lane wrote
         # for this exact head and base is what it merged on.
         row = recorded(current) if voted and not any(reports) and thread_missing(current) else None
-        if row:
-            return "PASS", {"threadId": row["thread"] or current}, row["reply"]
-        return "FAIL", gate, reply
-    if primary == "CONFLICT":
+        if not row:
+            return "FAIL", gate, reply
+        gate, reply = {"threadId": row["thread"] or current}, row["reply"]
+    elif primary == "CONFLICT":
         return "SPLIT", gate, reply
-    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
-                     and receipts.get(f"base:{v}") == base})
 
     if not passes(reply):
         finished = next((t for t in others if not gate_in_flight(t) and passes(last_reply(t))), None)
@@ -827,14 +827,13 @@ def gate_verdict(repo, number, head, base, ledger):
             # The thread died after it passed: the journal row for this head
             # is the verdict the lane itself read and merged on.
             row = recorded(current) if thread_missing(current) else None
-            if row and any(read_verdict(last_reply(t))[0] in ("FAIL", "CONFLICT") for t in others):
-                return "SPLIT", gate, reply
-            if row:
-                return "PASS", {"threadId": row["thread"] or current}, row["reply"]
-            return "none", gate, reply
-        others.append(current)
-        others.remove(finished)
-        current, gate, reply = finished, {"threadId": finished}, last_reply(finished)
+            if not row:
+                return "none", gate, reply
+            gate, reply = {"threadId": row["thread"] or current}, row["reply"]
+        else:
+            others.append(current)
+            others.remove(finished)
+            current, gate, reply = finished, {"threadId": finished}, last_reply(finished)
     if receipts.get(f"base:{current}") != base:
         return "absent", None, ""
     for thread in others:
