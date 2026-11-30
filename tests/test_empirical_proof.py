@@ -46,12 +46,31 @@ class EmpiricalProofTicket(unittest.TestCase):
 class EmpiricalProofGate(unittest.TestCase):
     def test_the_gate_bar_makes_prose_only_proof_major(self):
         bar = " ".join(gate_bar.GATE_BAR.split())
-        self.assertIn("be empirical, prove it empirically", bar)
-        self.assertIn("with no command and output is a major finding", bar)
-        self.assertIn("Beyond that, missing proof does not block.", bar)
+        for phrase in ("be empirical, prove it empirically",
+                       "Each acceptance check and each behavior claim (what the code now does)",
+                       "One command whose output covers several claims proves all of them.",
+                       "Background, attribution and plan sentences are not claims.",
+                       "backed only by prose (\"done\", \"tests pass\", \"verified\") is a major finding",
+                       "for a ticket without one, list the gaps as minor",
+                       "Beyond that, missing proof does not block."):
+            self.assertIn(phrase, bar)
+
+    def test_the_gate_brief_carries_the_empirical_rule(self):
+        import gate_policy
+        brief = " ".join(gate_policy.build_gate_brief({"key": "MO", "projectId": "fixture"},
+                                                       "shyamsivakumar/mac-ops", 554, 554,
+                                                       "a" * 40, publisher=False, base="main").split())
+        self.assertIn("One command whose output covers several claims proves all of them.", brief)
+
+    def test_the_recut_brief_names_the_section_ticket_open_requires(self):
+        import lane_briefs
+        self.assertIn("Empirical proof, CI", lane_briefs.RECUT_BRIEF)
+        self.assertIn(LINE, lane_briefs.RECUT_BRIEF)
 
     def test_the_builder_rules_carry_the_line(self):
-        self.assertIn(LINE, (ROOT / "coordinator" / "config" / "AGENT-RULES.md").read_text())
+        rules = (ROOT / "coordinator" / "config" / "AGENT-RULES.md").read_text()
+        self.assertIn(LINE, rules)
+        self.assertIn("commit `evidence/check-proof.md`", rules)
 
 
 if __name__ == "__main__":
