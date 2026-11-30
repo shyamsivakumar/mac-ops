@@ -1,10 +1,6 @@
 # MO-1285 / #1011 · Ablation P12 (Separate-Vendor Gate and 3-Round Cap)
 
-- **Config registration**: `coordinator/config/factory.json` registers `p12_vendor_gate_cap_ablation` (`bin/models.py`, `overnight/lane_driver.py`) while keeping `experiments: []` so live production traffic is unaffected.
-- **Activation stanza (when running live cluster A/B)**:
-  ```json
-  {"name": "p12_vendor_gate_cap_ablation", "side": "gate", "split": 50, "names": ["p12_vendor_gate_cap_ablation"]}
-  ```
+- **Config registration**: `coordinator/config/factory.json` registers the `p12_vendor_gate_cap_ablation` manifest paths (`bin/models.py`, `overnight/lane_driver.py`) with `experiments: []` so live production traffic is unaffected; disabling those paths alone does not switch off only the vendor split and 3-round cap, and gate-side live experiments remain out of scope per `#1011`.
 
 ## `#844` Locked-Scorer Paired Ablation (`p12_on` vs `p12_off`)
 
@@ -25,8 +21,8 @@
 
 ### Scope & Measurement Limitation (Why Live Rule Toggling Is Not Yet Measured)
 
-- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `separate-vendor gate routing and 3-round lane cap in lane_driver.py`. Activating live cluster A/B in `coordinator/config/factory.json` (`experiments: []`) is out of scope for this PR so production traffic stays unchanged; the arm is registered and ready for live activation.
-- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P12 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED** pending live cluster A/B, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P12 stays `Planned`**.
+- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `separate-vendor gate routing and 3-round lane cap in lane_driver.py`. Activating any live experiment (and in particular any gate-side arm, which `#1011` explicitly excludes) is out of scope for this PR; this PR registers the arm manifest only and does not claim live-ready toggling of vendor split or round cap.
+- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P12 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED**, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P12 stays `Planned`**.
 
 ### Honest Assessment
 
