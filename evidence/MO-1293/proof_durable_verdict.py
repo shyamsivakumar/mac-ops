@@ -81,6 +81,11 @@ class counts:
 
 
 def main():
+    import journal
+
+    # The close writes a `ticket_closed` row; a proof run must not touch the
+    # live journal, so only that write is stubbed.
+    journal.emit = lambda *a, **k: None
     ticket = load_ticket()
     print(f"ticket close on {REPO}#{ISSUE} --pr {PR} --head {HEAD} --gate-thread {THREAD}")
 

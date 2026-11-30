@@ -147,3 +147,11 @@ carries; none are left for later.
 
 Re-run after the fixes: isolated selftest `38 PASS`, no FAIL; the durable proof
 above prints the same green lines; `ticket preflight` passes.
+
+The proof run used to append a `ticket_closed` row to the live journal, because
+the close path it exercises emits one. It now stubs `journal.emit`, and the row
+count is unchanged across a run:
+
+```
+$ wc -l ~/.local/state/coordinator/journal/events-2026-11.jsonl   # 34187 -> 34187
+```
