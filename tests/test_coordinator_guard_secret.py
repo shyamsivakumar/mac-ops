@@ -20,6 +20,7 @@ PROSE = [
     "gh issue create --repo a/b --body='never print .env values'",
     "printf '%s\\n' 'never print .env values'",
     "coordq start --message-file - <<'EOF'\nthe ticket body may name .env and auth.json\nEOF",
+    "cat <<'EOF' | gh issue create --repo a/b --title t --body-file -\nnever print .env values\nEOF",
 ]
 # A real read or write of a secret file, however it is spelled.
 BLOCKED = [
@@ -31,6 +32,10 @@ BLOCKED = [
     "bash <<'EOF'\ncat .env\nEOF",
     "bash <<'EOF' | cat\ncat .env\nEOF",
     "python3 <<'PY' | cat\nprint(open('.env').read())\nPY",
+    "cat <<'EOF' | bash\ncat .env\nEOF",
+    "cat <<'EOF' | tee /tmp/x | sh\ncat .env\nEOF",
+    "cat <<'EOF' | python3\nprint(open('.env').read())\nEOF",
+    "cat <<'EOF' |& sh\ncat .env\nEOF",
     'echo "<<\'EOF\'"\ncat .env\nEOF',
     "cat '/tmp/review 1294/.env'",
     "head '/tmp/review 1294/.ssh/id_rsa'",

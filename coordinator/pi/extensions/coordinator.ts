@@ -111,15 +111,42 @@ function firstWord(seg: string): string {
   return ((m && (m[1] ?? m[2] ?? m[3])) || "").replace(/^.*\//, "");
 }
 const dataCmd = (seg: string) => DATA_CMD.test(firstWord(seg));
-// The command the operator belongs to: the one after the last chain separator
-// before it, so `bash <<'EOF' | cat` is bash's body and never cat's.
-function holder(line: string, at: number): string {
+// The pipeline the operator belongs to: from the last chain separator before
+// it to the next list separator (`&&`, `||`, `;`). Every stage in that
+// pipeline must read data, so `cat <<'EOF' | bash` stays in the scan.
+function pipelineStages(line: string, at: number): string[] {
   let start = 0;
   for (const sep of CHAIN) {
     const i = line.lastIndexOf(sep, at - 1);
     if (i >= 0) start = Math.max(start, i + sep.length);
   }
-  return line.slice(start);
+  const stages: string[] = [];
+  let segStart = start;
+  for (let i = start; i < line.length; i++) {
+    const c = line[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "'" || c === '"') {
+      const end = line.indexOf(c, i + 1);
+      if (end < 0) return [];
+      i = end;
+      continue;
+    }
+    if (c === ";" || (c === "&" && line[i + 1] === "&") || (c === "|" && line[i + 1] === "|")) {
+      stages.push(line.slice(segStart, i));
+      return stages;
+    }
+    if (c === "|") {
+      stages.push(line.slice(segStart, i));
+      if (line[i + 1] === "&") i++;
+      segStart = i + 1;
+    }
+  }
+  stages.push(line.slice(segStart));
+  return stages;
+}
+function dataPipeline(line: string, at: number): boolean {
+  const stages = pipelineStages(line, at);
+  return stages.length > 0 && stages.every(dataCmd);
 }
 // The operator and its quoted delimiter, found only outside a quoted word:
 // `echo "<<'EOF'"` prints that text and opens nothing.
@@ -153,7 +180,7 @@ function scanText(cmd: string): string {
   for (let i = 0; i < lines.length; i++) {
     kept.push(maskProse(lines[i]));
     const open = heredocOf(lines[i]);
-    if (!open || !dataCmd(holder(lines[i], open.at))) continue;
+    if (!open || !dataPipeline(lines[i], open.at)) continue;
     const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));
     if (close < 0) continue; // no closing line: keep every line in the scan
     kept.push(...lines.slice(i + 1, close).map(() => ""));
