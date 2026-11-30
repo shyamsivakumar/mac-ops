@@ -12,15 +12,13 @@ from pathlib import Path
 
 DEFAULT_STORE = Path.home() / ".local/state/coordinator/turn-summaries/standby"
 MERGE_POS = re.compile(
-    r"\b(?:i\s+(?:have\s+)?merged|squash[- ]merged|has\s+been\s+merged|have\s+been\s+merged|"
-    r"changes\s+(?:are|were)\s+merged|merged\s+(?:the\s+changes|pr\s*#?\d+|#\d+|to\s+main))\b",
-    re.IGNORECASE,
-)
+    r"^(?:(?:i|we)\s+(?:have\s+)?(?:squash[- ]?)?merged|(?:i've|we've)\s+(?:squash[- ]?)?merged|"
+    r"(?:squash[- ]?)?merged\s+(?:the\s+changes|pr\s*#?\d+|#\d+|to\s+main)|"
+    r"(?:the\s+)?(?:changes|pr(?:\s*#?\d+)?|branch)\s+(?:has\s+been|have\s+been|is|are|was|were)\s+(?:squash[- ]?)?merged)\b", re.IGNORECASE)
 MERGE_NEG = re.compile(
-    r"\b(?:not|never|haven't|hasn't|didn't|don't|cannot|can't|won't|if|unless|before|"
-    r"until|once|when|whether|ready\s+to|waiting\s+for|pending|failed\s+to)\b",
-    re.IGNORECASE,
-)
+    r"\b(?:not|never|nobody|no\s+one|nothing|none|neither|nor|unmerged|haven't|hasn't|didn't|don't|"
+    r"isn't|aren't|wasn't|weren't|cannot|can't|won't|wouldn't|shouldn't|couldn't|if|unless|before|"
+    r"until|once|when|whether|would|should|could|might|may|will|ready\s+to|waiting\s+for|pending|failed\s+to)\b", re.IGNORECASE)
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 TAB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -33,8 +31,8 @@ def valid_tab(tab: str) -> str:
 
 
 def has_merge_statement(reply: str) -> str | None:
-    for sent in (raw.strip() for raw in SENT_SPLIT.split(reply)):
-        if sent and "?" not in sent and not MERGE_NEG.search(sent) and MERGE_POS.search(sent):
+    for sent in (re.sub(r"^\s*[-*]\s*", "", raw.strip()) for raw in SENT_SPLIT.split(reply)):
+        if sent and "?" not in sent and '"' not in sent and not MERGE_NEG.search(sent) and MERGE_POS.search(sent):
             return sent
     return None
 

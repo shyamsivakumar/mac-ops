@@ -236,6 +236,9 @@ class StandbyWatcherTests(unittest.TestCase):
                 "I have not yet merged the changes.",
                 "If I merged PR #42, tell B.",
                 "Have the changes been merged?",
+                "Nobody merged PR #42.",
+                "No one merged the changes.",
+                "He claimed I merged PR #42.",
             ), 2):
                 self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
                                               "--reply", reply, "--store", str(store)).returncode, 0)
