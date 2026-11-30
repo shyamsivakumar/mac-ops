@@ -47,6 +47,7 @@ BLOCKED = [
     "echo hi # <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
     "echo \\<<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
     'echo "a\\" <<\'EOF\'"\ncat ~/.ssh/id_rsa\nEOF',
+    "cat <<'EOF' foo\\ # | bash\ncat ~/.ssh/id_rsa\nEOF",
     "source auth.json",
 ]
 

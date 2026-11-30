@@ -123,10 +123,11 @@ function pipelineStages(line: string, at: number): string[] {
   if (/(?:\\|\|&?)[ \t]*$/.test(line.slice(start))) return [];
   const stages: string[] = [];
   let segStart = start;
+  let wordStart = true;
   for (let i = start; i < line.length; i++) {
     const c = line[i];
-    if (c === "\\") { i++; continue; }
-    if (c === "#" && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) {
+    if (c === "\\") { i++; wordStart = false; continue; }
+    if (c === "#" && wordStart) {
       stages.push(line.slice(segStart, i));
       return stages;
     }
@@ -134,6 +135,7 @@ function pipelineStages(line: string, at: number): string[] {
       const end = line.indexOf("'", i + 1);
       if (end < 0) return [];
       i = end;
+      wordStart = false;
       continue;
     }
     if (c === '"') {
@@ -141,6 +143,7 @@ function pipelineStages(line: string, at: number): string[] {
       while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
       if (j >= line.length) return [];
       i = j;
+      wordStart = false;
       continue;
     }
     if (c === ";" || (c === "&" && line[i + 1] === "&") || (c === "|" && line[i + 1] === "|")) {
@@ -151,7 +154,10 @@ function pipelineStages(line: string, at: number): string[] {
       stages.push(line.slice(segStart, i));
       if (line[i + 1] === "&") i++;
       segStart = i + 1;
+      wordStart = true;
+      continue;
     }
+    wordStart = /[\s;|&()]/.test(c);
   }
   stages.push(line.slice(segStart));
   return stages;
@@ -163,14 +169,16 @@ function dataPipeline(line: string, at: number): boolean {
 // The operator and its quoted delimiter, found only outside quotes, escapes,
 // and shell comments: `echo hi # <<'EOF'` opens nothing.
 function heredocOf(line: string): { dash: string; delim: string; at: number } | undefined {
+  let wordStart = true;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
-    if (c === "\\") { i++; continue; }
-    if (c === "#" && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) return undefined;
+    if (c === "\\") { i++; wordStart = false; continue; }
+    if (c === "#" && wordStart) return undefined;
     if (c === "'") {
       const end = line.indexOf("'", i + 1);
       if (end < 0) return undefined;
       i = end;
+      wordStart = false;
       continue;
     }
     if (c === '"') {
@@ -178,10 +186,12 @@ function heredocOf(line: string): { dash: string; delim: string; at: number } | 
       while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
       if (j >= line.length) return undefined;
       i = j;
+      wordStart = false;
       continue;
     }
     const m = line.slice(i).match(OPERATOR);
     if (m) return { dash: m[1], delim: m[2] ?? m[3], at: i };
+    wordStart = /[\s;|&()]/.test(c);
   }
   return undefined;
 }
