@@ -431,7 +431,7 @@ def gate_pipeline():
         ("pass", repo, "PASS", full, {}, ["merge", "provides", "ff"], "src/ticket"),
         ("prompt-pass", repo, "PASS", full, {}, ["merge", "provides", "ff"],
          "coordinator/config/AGENT-RULES.md"),
-        ("fail", repo, "FAIL", "finding\nVERDICT: FAIL", {}, ["builder"], "src/ticket"),
+        ("fail", repo, "FAIL", "finding\nVERDICT: FAIL", {}, [fixer_identity()["providerInstanceId"]], "src/ticket"),
         ("no-verdict", repo, "none", "interrupted", {}, [], None),
         ("second-no-verdict", repo, "none", "interrupted", {}, [], None),
         ("pass-then-no-verdict-attempt", repo, "none", "interrupted", {}, ["merge", "provides", "ff"], None),
@@ -1015,17 +1015,26 @@ def no_parking(status="interrupted"):
         if cmd == [lane.COORDQ, "list"]:
             return ""
         exact(cmd[0:2], [lane.COORDQ, "start"])
-        exact(cmd[3:5], ["--tool", "t3_thread_send"])
         payload = json.loads(cmd[2])
-        exact(payload["threadId"], "builder")
-        actions.append("continue" if payload["message"].startswith("Continue") else "fix")
+        if payload["message"].startswith("Continue"):
+            exact(cmd[3:5], ["--tool", "t3_thread_send"])
+            exact(payload["threadId"], "fixer-thread")
+            actions.append("continue")
+        else:
+            exact("--tool" in cmd, False)
+            exact(payload["taskType"], "fix")
+            exact(payload["workspaceStrategy"]["type"], "worktree")
+            actions.append("fix")
         return "sent"
 
+    receipts = {f"fix:{repo}#20:{head}": "fixer-thread", f"fix:{repo}#20:{'b' * 40}": "fixer-thread"}
     with tempfile.TemporaryDirectory() as scratch, \
          scratch_board(scratch), \
          patch.object(lane, "SNAPSHOT", snapshot), patch.object(lane, "DRY", False), \
-         patch.object(lane, "CFG", {repo: {"key": "MO"}}), \
+         patch.object(lane, "CFG", {repo: {"key": "MO", "projectId": "fixture"}}), \
          patch.object(lane, "builder_thread", return_value=("10", "builder")), \
+         patch.object(lane, "stall_receipts", return_value=receipts), \
+         patch.object(lane, "RECEIPTS", os.path.join(scratch, "r.json")), \
          patch.object(lane, "gate_verdict", return_value=("FAIL", None, "findings")), \
          patch.object(lane, "read_json", side_effect=pr_reads(lane, dict(number=20, state="OPEN", headRefName="builder/fixture", baseRefName="main"))), \
          patch.object(lane, "run", command), \

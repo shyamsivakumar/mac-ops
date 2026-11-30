@@ -4349,8 +4349,10 @@ def cmd_fix(a):
     # ask for the same fix, and a builder that already fixed them must not
     # be asked again.
     with Lock(True):
-        heads = load().setdefault("fixedHeads", {})
-        if key in heads:
+        queue = load()
+        dropped = {i.get("id") for i in queue.get("failed", []) if isinstance(i, dict)}
+        heads = queue.setdefault("fixedHeads", {})
+        if key in heads and heads[key] not in dropped:
             die(f"refused: findings for this head were already sent as coordq #{heads[key]}")
     gate_thread = receipts.get(f"gate:{repo}#{number}:{head}")
     if not gate_thread:
@@ -4373,30 +4375,52 @@ def cmd_fix(a):
         if match:
             issue = int(match.group(1))
             break
-    if not issue:
-        die(f"refused: {repo}#{number} names no ticket, so it has no builder")
-    builder = record_builder(repo, issue)
-    if not builder:
-        die(f"refused: no builder thread is known for {repo}#{issue}")
+    builder = record_builder(repo, issue) if issue else None
     message = (
         f"The Opus gate on PR #{number} at {head} returned VERDICT: FAIL. "
         "Fix every critical and major finding below (minors if small), run "
         "the check, push, update the PR body's Builder check line to the new "
         "head, and report.\n\n" + report[-6000:]
     )
-    args = {"threadId": builder, "message": message}
+    args, title = _fresh_fix_args(repo, number, head, pr, builder, message, key)
     with Lock(True):
         queue = load()
+        dropped = {i.get("id") for i in queue.get("failed", []) if isinstance(i, dict)}
         heads = queue.setdefault("fixedHeads", {})
-        if key in heads:
+        if key in heads and heads[key] not in dropped:
             die(f"refused: findings for this head were already sent as coordq #{heads[key]}")
-        item = {"id": queue["next"], "tool": "t3_thread_send", "args": args,
-                "title": f"{repo}#{number} gate findings", "priority": 300}
+        if key in heads:
+            args["clientRequestId"] = f"{key}:retry{heads[key]}"
+        item = {"id": queue["next"], "tool": "t3_thread_launch", "args": args,
+                "title": title, "priority": 300}
         queue["next"] += 1
         queue["items"].append(item)
         heads[key] = item["id"]
         save(queue)
-    print(f"queued a finding for {repo}#{number} -> builder {builder}")
+    print(f"queued fresh fixer #{item['id']} for {repo}#{number} ({args['workspaceStrategy']['type']})")
+
+
+def _fresh_fix_args(repo, number, head, pr, builder, message, key):
+    branch = (pr.get("head") or {}).get("ref") or ""
+    settings = ((json.loads(Path(TICKETS_CONFIG).read_text()) or {}).get("repos") or {}).get(repo) or {} if os.path.exists(TICKETS_CONFIG) else {}
+    fixer = model_list.first_available("fix")
+    if not branch or branch.startswith("herdr/") or not settings.get("projectId") or fixer is None:
+        die(f"refused: cannot launch fresh fixer for {repo}#{number}")
+    ws = {"type": "worktree", "baseRef": f"origin/{branch}", "startFromOrigin": True}
+    if builder:
+        code, out = call("t3_thread_read", {"threadId": builder, "limit": 1})
+        th = (json.loads(out) or {}).get("thread") or {} if code == 0 and out.lstrip().startswith("{") else {}
+        wp = th.get("worktreePath")
+        if wp and th.get("status") in {"completed", "interrupted", "failed"}:
+            try:
+                g = subprocess.check_output(["git", "-C", wp, "rev-parse", "--git-dir", "--git-common-dir", "--abbrev-ref", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=30).splitlines()
+                if len(g) == 3 and os.path.realpath(os.path.join(wp, g[0])) != os.path.realpath(os.path.join(wp, g[1])) and g[2] == branch:
+                    ws = {"type": "existing_worktree", "worktreePath": wp}
+            except (subprocess.SubprocessError, OSError):
+                pass
+    title = f"{settings.get('key', repo)}#{number} gate findings {head}"
+    return ({"projectId": settings["projectId"], "title": title, "taskType": "fix", "modelSelection": fixer["selection"],
+             "runtimeMode": "full-access", "workspaceStrategy": ws, "message": message, "clientRequestId": key}, title)
 
 
 def backstop_model(thread, runs, key=None, exclude_vendors=()):
