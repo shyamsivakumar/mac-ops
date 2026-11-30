@@ -553,7 +553,7 @@ def publisher_status(repo, pr):
     return "error" if state in {"ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} else "pending"
 
 
-def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None):
+def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False):
     head = pr.get("headRefOid") or ""
     body = pr.get("body") or ""
     checks = pr.get("statusCheckRollup") or []
@@ -580,11 +580,30 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
         return "gate-pass-unmerged", "merge"
     elif verdict == "FAIL":
         state, action = "gate-fail", "fix"
+    elif scope_failed:
+        state, action = "scope-fail", "fix"
     else:
         return "ready-for-gate", "gate"
     if builder_live:
         return state, "none"
     return (state, action) if builder else ("needs-you", "needs-you")
+
+
+def scope_refused(repo, number, head, queue=None):
+    if not repo or not head:
+        return False
+    if queue is None:
+        try:
+            with open(QUEUE) as handle:
+                queue = json.load(handle)
+        except (OSError, ValueError):
+            return False
+    if not isinstance(queue, dict):
+        return False
+    heads = queue.get("scopeHeads")
+    state = heads.get(f"gate:{repo}#{number}:{head}") if isinstance(heads, dict) else None
+    refused = state.get("refused") if isinstance(state, dict) else None
+    return isinstance(refused, list) and len(refused) > 0
 
 
 def gatekeep_gave_up(repo, number, head):
@@ -2223,6 +2242,8 @@ def act_on_pr(repo, number, ledger):
     if verdict == "none" and gatekeep_gave_up(repo, number, head):
         ledger[f"needs-you:{repo}#{number}:{head}"] = "gate ended without verdict after gatekeep retries"
         return f"#{number}: needs-you, gate ended without verdict after gatekeep retries"
+    if scope_refused(repo, number, head):
+        return f"#{number}: scope-fail on head {head[:8]} (gatekeep refused scope)"
     return f"#{number}: waiting for gatekeep to gate head {head[:8]}"
 
 
