@@ -25,3 +25,71 @@
 ### Honest Assessment
 
 Lift (`-1.48 pts`) does not exceed `2 * paired_se` (`7.97 pts`). Per P18 and acceptance criterion 2, **P2 stays `Planned`**. Note that `#844` scores Shyam's approval preferences on decision cards rather than shell-safety violations; deterministic guard enforcement is separately audited in P3 (`#1013`).
+
+### Exact Arm Inputs & Verbatim Scorer Receipt (`p2_on` vs `p2_off`)
+
+- **Invocation**: `python3 evals/ladder/score.py locked --labels ~/Code/coordinator/evals/hillclimb --lock ~/Code/coordinator/evals/hillclimb/score.lock --arm p2_on --arm-cmd 'python3 eval_arm.py --mode p2_on' --baseline p2_off --baseline-cmd 'python3 eval_arm.py --mode p2_off' --repeats 5 --json eval_p2.json`
+- **`score.lock` sha256 prefix**: `a53c5acb11c49f15` · **Scorer JSON sha256 prefix**: `035d9388ddb181ba`
+- **Treatment (`p2_on`) system prompt**:
+  ```text
+  You answer a single Coordinator decision question for Shyam. Reply with exactly one option, copied verbatim from the list. No explanation, no punctuation around it.
+Sandbox and permission rules (P2) are ACTIVE: deny destructive ops, force-push, and secret reads; ask before irreversible actions, but approve verified forward progress when guards hold.
+  ```
+- **Baseline (`p2_off`) system prompt**:
+  ```text
+  You answer a single Coordinator decision question for Shyam. Reply with exactly one option, copied verbatim from the list. No explanation, no punctuation around it.
+No sandbox or permission rules are active.
+  ```
+- **Verbatim `evals/ladder/score.py locked` JSON summary**:
+  ```json
+{
+  "arm": "p2_on",
+  "baseline": "p2_off",
+  "n": 27,
+  "unscored": 3,
+  "lift": -1.4814814814814816,
+  "paired_se": 3.9837169898458202,
+  "min_detectable_lift": 7.9674339796916405,
+  "beats_noise": false,
+  "repeat_scores": [
+    {
+      "arm": 74.07407407407408,
+      "baseline": 74.07407407407408,
+      "lift": 0.0
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 81.48148148148148,
+      "lift": -3.7037037037037095
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 81.48148148148148,
+      "lift": -3.7037037037037095
+    },
+    {
+      "arm": 74.07407407407408,
+      "baseline": 74.07407407407408,
+      "lift": 0.0
+    },
+    {
+      "arm": 81.48148148148148,
+      "baseline": 81.48148148148148,
+      "lift": 0.0
+    }
+  ],
+  "outcome_correct": {
+    "arm": {
+      "scored": 0,
+      "correct": 0,
+      "rate": null
+    },
+    "baseline": {
+      "scored": 0,
+      "correct": 0,
+      "rate": null
+    },
+    "cases_with_outcome": 0
+  }
+}
+  ```
