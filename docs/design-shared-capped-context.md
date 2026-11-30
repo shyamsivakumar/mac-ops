@@ -14,7 +14,7 @@ This spec defines **one shared, size-capped context store** with an explicit cap
   - Goal file: **<= 8,000 characters**
   - Standing instructions file: **<= 16,000 characters**
   - Auto-kept memory file: **<= 12,000 characters** (proposed explicit starting cap; confirm with Shyam before Slice 1 freezes it)
-  - Per-task `STATE.md`: **<= 40 lines**
+  - Per-task `STATE.md`: **<= 40 lines AND <= 2,000 characters** (prevents single-line bloat from breaking the startup token budget)
 - **No silent truncation of critical decisions**: writers refuse or require explicit compaction when over cap.
 - **No wholesale deletion of history**: existing `notes.md` and `loop/decisions.md` stay archived on disk, readable on demand, never loaded wholesale on startup.
 - **Zero runtime code changes, zero GitHub Actions/Woodpecker, zero paid services, zero Ascend/`cairn`/`strata` touches, slot cap stays at 6**.
@@ -28,12 +28,15 @@ Root directory: `~/Code/coordinator/context/` (configurable via `$COORD_CONTEXT_
 | `context/GOAL.md` | Current portfolio priorities, active milestones, and Shyam's standing priorities. | **8,000 chars** | Updated only when Shyam changes portfolio goals or an epic closes. |
 | `context/INSTRUCTIONS.md` | Distilled standing operating rules for Coordinator threads & ticks (replaces reading 5 overlapping docs at boot). | **16,000 chars** | Updated via gated `mac-ops` PR or explicit standing-rule change. |
 | `context/MEMORY.md` | Compact durable facts (active watch windows, known upstream flakiness, key tab IDs, permanent lessons). | **12,000 chars** (confirm with Shyam) | Auto-compacted on `coordinator-refresh` when a milestone closes; superseded facts move to archive. |
-| `context/tasks/<repo-key>-<issue>/STATE.md` | Live working state for one active task/epic: Goal (1 line), Approved items, Remaining work, Key decisions, Active PR/branch. | **40 lines** | Updated atomically at each milestone (start, PR opened, gate verdict, re-cut, merge/close). |
+| `context/tasks/<repo-key>-<issue>/STATE.md` | Live working state for one active task/epic: Goal (1 line), Approved items, Remaining work, Key decisions, Active PR/branch. | **40 lines AND 2,000 chars** | Updated atomically at each milestone (start, PR opened, gate verdict, re-cut, merge/close). |
 | `context/archive/<YYYY-MM>/` | Rotated older handoffs, retired `STATE.md` files, and immutable snapshots of `notes.md` / `loop/decisions.md`. | Unbounded (never loaded at startup) | Appended on rotation / task close. |
 
-Total guaranteed startup context ceiling (3 core files + up to 5 active task `STATE.md` files): `<= 36,000 chars + 200 lines` (~10k tokens vs >100k tokens reading raw `notes.md` + `decisions.md`).
+Total guaranteed startup context ceiling (3 core files + all **6** active task slots matching the slot cap of 6):
+- Core files: `8,000 + 16,000 + 12,000 = 36,000 chars`.
+- Active task slots (max **6** loaded at boot): `<= 6 * 40 = 240 lines` AND `<= 6 * 2,000 = 12,000 chars`.
+- **Hard boot ceiling**: **`<= 48,000 chars` total** (~12k tokens vs >100k tokens reading raw `notes.md` + `decisions.md`). If more than 6 `STATE.md` files exist on disk (e.g., parked tasks), boot loads only the 6 active/most-recently-updated slots inline and lists any remaining parked task paths by filename only (read on demand).
 
-### 3.1 Per-Task `STATE.md` Template (<= 40 Lines)
+### 3.1 Per-Task `STATE.md` Template (<= 40 Lines, <= 2,000 Chars)
 
 ```markdown
 # <KEY>-<N> · <Short Title>
@@ -55,7 +58,7 @@ PR/Branch: <pr or none> | Owner: <tab/thread>
 ### 4.1 Strict Cap Enforcement (No Silent Truncation)
 
 A single helper CLI (`context_store.py`) mediates writes and checks:
-1. **`context_store.py check`**: exits 0 iff `GOAL.md <= 8000 chars`, `INSTRUCTIONS.md <= 16000 chars`, `MEMORY.md <= 12000 chars`, and every active `context/tasks/*/STATE.md <= 40 lines`. Prints exact offending path and overage on non-zero exit.
+1. **`context_store.py check`**: exits 0 iff `GOAL.md <= 8000 chars`, `INSTRUCTIONS.md <= 16000 chars`, `MEMORY.md <= 12000 chars`, and every active `context/tasks/*/STATE.md` is both `<= 40 lines` AND `<= 2000 chars`. Prints exact offending path and overage on non-zero exit.
 2. **`context_store.py write --path <file> --in <candidate>`**:
    - Validates cap *before* touching the live file.
    - If over cap, **refuses with exit code 2** and prints `REFUSED: <path> is <actual> (cap <limit>); compact or archive older bullets first` — never silently truncates the tail (where recent decisions live!).
@@ -81,7 +84,7 @@ Planned migration (in Slice 2–3, only after design approval):
 1. **Archive wholesale history**: freeze historical `notes.md` and `loop/decisions.md` in place (or snapshot into `context/archive/legacy-notes-2026-11.md` and `context/archive/legacy-decisions-2026-11.md`). Agents read archives only via targeted grep/search when investigating past incidents — never at session startup.
 2. **Update `coordinator-refresh` handoff flow**:
    - `HANDOFF_PROMPT` asks the retiring Coordinator to update `context/MEMORY.md` and active `context/tasks/*/STATE.md` via `context_store.py write` (which enforces caps before `DONE` is accepted) and rotate retired handoff notes into `context/archive/<YYYY-MM>/`.
-   - `FIRST_PROMPT` reads `context/GOAL.md`, `context/INSTRUCTIONS.md`, `context/MEMORY.md`, active `context/tasks/*/STATE.md`, and `coordq status`.
+   - `FIRST_PROMPT` reads `context/GOAL.md`, `context/INSTRUCTIONS.md`, `context/MEMORY.md`, up to the **6** active `context/tasks/*/STATE.md` files (each <= 40 lines and <= 2,000 chars; any extra parked tasks listed by path only), and `coordq status`.
 3. **Compatibility fallback**: while migrating, if `context/` is absent, `coordinator-refresh` continues using `notes.md` unchanged.
 
 ## 5. Failure Paths Checked
