@@ -226,6 +226,23 @@ class ReplayTests(unittest.TestCase):
         self.assertIn("Major: fix bar", item["args"]["message"])
         self.assertEqual(item["args"]["workspaceStrategy"],
                          {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True})
+        # Verify rev-parse HEAD before --abbrev-ref HEAD reuses matching existing_worktree and rejects stale HEAD
+        pr_obj = json.loads(pr_json)
+        th_done = json.dumps({"thread": {"status": "completed", "worktreePath": "/tmp/wt"}})
+        with patch.object(self.q, "TICKETS_CONFIG", str(tickets)), \
+                patch.object(self.q.model_list, "first_available", return_value=fixer), \
+                patch.object(self.q, "call", return_value=(0, th_done)), \
+                patch.object(self.q.subprocess, "check_output", return_value=f".git/worktrees/w\n/repo/.git\n{head}\nbuilder/fixture\n") as co:
+            args_ok, _ = self.q._fresh_fix_args(REPO, 20, head, pr_obj, "b-1", "msg", key)
+            self.assertEqual(co.call_args[0][0][3:], ["rev-parse", "--git-dir", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD"])
+            self.assertEqual(args_ok["workspaceStrategy"], {"type": "existing_worktree", "worktreePath": "/tmp/wt"})
+        with patch.object(self.q, "TICKETS_CONFIG", str(tickets)), \
+                patch.object(self.q.model_list, "first_available", return_value=fixer), \
+                patch.object(self.q, "call", return_value=(0, th_done)), \
+                patch.object(self.q.subprocess, "check_output", return_value=".git/worktrees/w\n/repo/.git\n" + "0" * 40 + "\nbuilder/fixture\n"):
+            args_stale, _ = self.q._fresh_fix_args(REPO, 20, head, pr_obj, "b-1", "msg", key)
+            self.assertEqual(args_stale["workspaceStrategy"],
+                             {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True})
 
     def test_a_closed_pull_request_gets_no_message(self):
         pr = self.pr(body="Refs #10")
