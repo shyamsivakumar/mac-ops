@@ -143,6 +143,11 @@ SECRET_BLOCKED = [
     'coordq start "--message-file" \'a .pem\'',
     "coordq start \\--message-file 'a .pem'",
     "coordq start '--message-file'='a .pem'",
+    "coordq start --message-file >/dev/null 'a .pem'",
+    "coordq start --message-file > /dev/null 'a .pem'",
+    "coordq start --message-file 2>/dev/null 'a .pem'",
+    "coordq start --message-file 2>&1 'a .pem'",
+    "coordq start --message-file &>/dev/null 'a .pem'",
     "source auth.json",
 ]
 
