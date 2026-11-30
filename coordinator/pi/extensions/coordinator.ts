@@ -126,10 +126,21 @@ function pipelineStages(line: string, at: number): string[] {
   for (let i = start; i < line.length; i++) {
     const c = line[i];
     if (c === "\\") { i++; continue; }
-    if (c === "'" || c === '"') {
-      const end = line.indexOf(c, i + 1);
+    if (c === "#" && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) {
+      stages.push(line.slice(segStart, i));
+      return stages;
+    }
+    if (c === "'") {
+      const end = line.indexOf("'", i + 1);
       if (end < 0) return [];
       i = end;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
+      if (j >= line.length) return [];
+      i = j;
       continue;
     }
     if (c === ";" || (c === "&" && line[i + 1] === "&") || (c === "|" && line[i + 1] === "|")) {
@@ -149,14 +160,24 @@ function dataPipeline(line: string, at: number): boolean {
   const stages = pipelineStages(line, at);
   return stages.length > 0 && stages.every(dataCmd);
 }
-// The operator and its quoted delimiter, found only outside a quoted word:
-// `echo "<<'EOF'"` prints that text and opens nothing.
+// The operator and its quoted delimiter, found only outside quotes, escapes,
+// and shell comments: `echo hi # <<'EOF'` opens nothing.
 function heredocOf(line: string): { dash: string; delim: string; at: number } | undefined {
   for (let i = 0; i < line.length; i++) {
-    if (line[i] === "'" || line[i] === '"') {
-      const end = line.indexOf(line[i], i + 1);
+    const c = line[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "#" && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) return undefined;
+    if (c === "'") {
+      const end = line.indexOf("'", i + 1);
       if (end < 0) return undefined;
       i = end;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
+      if (j >= line.length) return undefined;
+      i = j;
       continue;
     }
     const m = line.slice(i).match(OPERATOR);

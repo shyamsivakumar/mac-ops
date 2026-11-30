@@ -44,6 +44,9 @@ BLOCKED = [
     "cat > .env <<'EOF'\nprose that names auth.json\nEOF",
     "cat .env && cat > /tmp/x.md <<'EOF'\nnever print auth.json\nEOF",
     "cat > /tmp/x.md <<'EOF'\nnever print .env values\n",
+    "echo hi # <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    "echo \\<<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    'echo "a\\" <<\'EOF\'"\ncat ~/.ssh/id_rsa\nEOF',
     "source auth.json",
 ]
 
