@@ -2467,12 +2467,18 @@ def gh_json(endpoint, optional=True, fresh=False):
     return rows
 
 
-def load_receipts():
+def read_receipts():
+    """The launch receipts, or None when the file is missing or unreadable."""
     try:
         with open(path("dispatch-receipts.json")) as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
-        return {}
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def load_receipts():
+    return read_receipts() or {}
 
 
 def issue_key(repo, number):
@@ -3599,6 +3605,73 @@ def prefetch_gate_reads(targets):
         return {key: fut.result() for key, fut in futures.items()}
 
 
+def queue_live_ids(queue):
+    """The queue item ids still held in items, started, or reserved."""
+    ids = set()
+    for bucket in ("items", "started"):
+        for row in queue.get(bucket) or []:
+            if isinstance(row, dict) and row.get("id") is not None:
+                ids.add(row["id"])
+    for key in queue.get("reserved") or {}:
+        try:
+            ids.add(int(key))
+        except (TypeError, ValueError):
+            ids.add(key)
+    return ids
+
+
+def receiptless_stranded_head(queue, key, receipts):
+    """True when a first-attempt gatedHeads row has a gone item and no launch receipt.
+
+    Only an ordinary, unambiguous first attempt is eligible. Any retry,
+    cooldown, or given-up marker on the raw row — including an expired
+    cooldown or a malformed retries value that gate_state would normalize
+    away — leaves the row in place.
+    """
+    heads = queue.get("gatedHeads") or {}
+    if key not in heads or not isinstance(receipts, dict):
+        return False
+    raw = heads[key]
+    if isinstance(raw, dict):
+        if raw.get("givenUp") or raw.get("retryOf") or "cooldownUntil" in raw or "cooldownOf" in raw:
+            return False
+        retries = raw.get("retries", 0)
+        if not (isinstance(retries, int) and not isinstance(retries, bool) and retries == 0):
+            return False
+        item_id = raw.get("id")
+    else:
+        item_id = raw
+    if type(item_id) is not int or item_id <= 0:
+        return False
+    if item_id in queue_live_ids(queue):
+        return False
+    if key in receipts or lane_gated(receipts, key):
+        return False
+    return True
+
+
+def prune_receiptless_gated_heads(queue, receipts, only=None):
+    """Drop receiptless first-attempt gatedHeads rows whose queue item is gone.
+
+    `receipts` must be a readable snapshot taken under the same queue lock as
+    `queue`; callers skip this when the file is missing or unreadable. `only`
+    is one `(repo, number)` that limits pruning to that pull request's keys.
+    """
+    heads = queue.setdefault("gatedHeads", {})
+    removed = []
+    for key in list(heads):
+        if only is not None:
+            repo, number = only
+            if not key.startswith(f"gate:{repo}#{number}:"):
+                continue
+        if not receiptless_stranded_head(queue, key, receipts):
+            continue
+        del heads[key]
+        print(stamped(f"pruned {key}: gate queue item gone, no launch receipt"), flush=True)
+        removed.append(key)
+    return removed
+
+
 def gate_candidates(config, rounds=None):
     """The gate candidates and the skips of one gatekeep run.
 
@@ -3836,6 +3909,18 @@ def cmd_gatekeep(a):
         only = parse_ref(a.pr) if getattr(a, "pr", None) else None
         if only and only[0] not in config["repos"]:
             die(f"refused: {only[0]} is not on the board")
+        if not a.dry_run:
+            # Receipts and queue must be observed under the same lock so a
+            # concurrent dispatch that writes a launch receipt and retires its
+            # item cannot be mistaken for a receiptless stranded head.
+            with Lock(True):
+                receipts = read_receipts()
+                if receipts is None:
+                    print(stamped("receiptless prune skipped: dispatch-receipts unreadable"), flush=True)
+                else:
+                    queue = load()
+                    if prune_receiptless_gated_heads(queue, receipts, only):
+                        save(queue)
         counts = load_counts()
         seen = set()
         stuck = []
