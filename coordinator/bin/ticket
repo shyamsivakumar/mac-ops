@@ -1947,20 +1947,44 @@ def gate_request_id(title, key, threads=None, receipts=None):
                 receipts = json.load(f)
         except (FileNotFoundError, ValueError):
             receipts = {}
+    def attempt_of(name):
+        match = re.fullmatch(r":a(\d+)", name[len(key):])
+        return int(match[1]) if match else 1
+
+    def for_head(name):
+        return name == key or name.startswith(key + ":")
+
     attempts = set()
     for thread in threads:
-        if thread.get("title") != title:
-            continue
         names = {str(thread.get("clientRequestId") or "")}
         names.update(name for name, value in receipts.items() if value == thread.get("threadId"))
-        names = {name for name in names if name == key or name.startswith(key + ":")}
+        names = {name for name in names if for_head(name)}
+        if thread.get("title") != title and not names:
+            continue
         if thread.get("status") in LIVE_STATUSES:
             # A gate still running keeps the id it was launched with, so a
             # second launch for the head is the same request.
             return next((name for name in sorted(names) if name != key), key)
-        for name in names:
-            match = re.fullmatch(r":a(\d+)", name[len(key):])
-            attempts.add(int(match[1]) if match else 1)
+        for name in names or {key}:
+            attempts.add(attempt_of(name))
+    # Count matching receipts and settled gatedHeads even if a finished
+    # thread was renamed or aged past the 100-row T3 list.
+    for name in receipts:
+        if for_head(name):
+            attempts.add(attempt_of(name))
+    try:
+        with open(os.path.join(QUEUE_DIR, "queue.json")) as f:
+            queue = json.load(f)
+    except (FileNotFoundError, ValueError):
+        queue = {}
+    live_ids = {i.get("id") for i in queue.get("items") or []}
+    for name, rec in (queue.get("gatedHeads") or {}).items():
+        if not for_head(name):
+            continue
+        rec_id = rec.get("id") if isinstance(rec, dict) else rec
+        if rec_id in live_ids:
+            return name
+        attempts.add(attempt_of(name))
     return key if not attempts else f"{key}:a{max(attempts) + 1}"
 
 

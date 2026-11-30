@@ -139,6 +139,20 @@ two = [{"threadId": OLD, "status": "completed", "title": TITLE, "clientRequestId
 print("  next id:", ticket.gate_request_id(TITLE, KEY, two, {KEY: OLD}))
 assert ticket.gate_request_id(TITLE, KEY, two, {KEY: OLD}) == f"{KEY}:a3"
 print()
+# Renamed finished thread with a matching receipt still advances to :a2.
+renamed = [{"threadId": OLD, "status": "completed", "title": "Renamed gate thread"}]
+print("  renamed with receipt:", ticket.gate_request_id(TITLE, KEY, renamed, {KEY: OLD}))
+assert ticket.gate_request_id(TITLE, KEY, renamed, {KEY: OLD}) == f"{KEY}:a2"
+# Pruned receipts with a settled gatedHeads record still advances to :a2.
+with tempfile.TemporaryDirectory() as qdir:
+    Path(qdir, "queue.json").write_text(json.dumps({"items": [], "gatedHeads": {KEY: {"id": 9}}}))
+    old_qdir, ticket.QUEUE_DIR = ticket.QUEUE_DIR, qdir
+    try:
+        print("  pruned receipt, settled gatedHeads:", ticket.gate_request_id(TITLE, KEY, [], {}))
+        assert ticket.gate_request_id(TITLE, KEY, [], {}) == f"{KEY}:a2"
+    finally:
+        ticket.QUEUE_DIR = old_qdir
+print()
 print("4. the automatic gatekeep retry")
 import unittest  # noqa: E402
 
