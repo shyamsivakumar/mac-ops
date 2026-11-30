@@ -30,3 +30,70 @@ history_line: History file (read on demand): `/var/folders/.../ticket_shyamsivak
 | Minimum detectable lift (`2 * paired_se`) | `10.12 pts` |
 | `beats_noise` (`lift > 2 * paired_se`) | **`False`** |
 | Verdict | **REVERT / DO NOT PROMOTE** (P1 stays `Idea`; `experiments` remains `[]`) |
+
+### Exact Arm Inputs & Verbatim Scorer Receipt (`short_context` vs `baseline`)
+
+- **Invocation**: `python3 evals/ladder/score.py locked --labels ~/Code/coordinator/evals/hillclimb --lock ~/Code/coordinator/evals/hillclimb/score.lock --arm short_context --arm-cmd 'python3 eval_arm.py --mode short_context' --baseline baseline --baseline-cmd 'python3 eval_arm.py --mode baseline' --repeats 5 --json eval_p1.json`
+- **`score.lock` sha256 prefix**: `a53c5acb11c49f15` · **Scorer JSON sha256 prefix**: `2211f51faf757d4a`
+- **Treatment (`short_context`) system prompt**:
+  ```text
+  You answer a single Coordinator decision question for Shyam. Reply with exactly one option, copied verbatim from the list. No explanation, no punctuation around it.
+Focus only on the core card decision slice; background history is offloaded to a file.
+  ```
+- **Baseline (`baseline`) system prompt**:
+  ```text
+  You answer a single Coordinator decision question for Shyam. Reply with exactly one option, copied verbatim from the list. No explanation, no punctuation around it.
+  ```
+- **Verbatim `evals/ladder/score.py locked` JSON summary**:
+  ```json
+{
+  "arm": "short_context",
+  "baseline": "baseline",
+  "n": 27,
+  "unscored": 3,
+  "lift": -0.7407407407407406,
+  "paired_se": 5.061612580612844,
+  "min_detectable_lift": 10.123225161225688,
+  "beats_noise": false,
+  "repeat_scores": [
+    {
+      "arm": 77.77777777777777,
+      "baseline": 81.48148148148148,
+      "lift": -3.7037037037037095
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 77.77777777777777,
+      "lift": 0.0
+    },
+    {
+      "arm": 74.07407407407408,
+      "baseline": 77.77777777777777,
+      "lift": -3.7037037037036953
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 74.07407407407408,
+      "lift": 3.7037037037036953
+    },
+    {
+      "arm": 77.77777777777777,
+      "baseline": 77.77777777777777,
+      "lift": 0.0
+    }
+  ],
+  "outcome_correct": {
+    "arm": {
+      "scored": 0,
+      "correct": 0,
+      "rate": null
+    },
+    "baseline": {
+      "scored": 0,
+      "correct": 0,
+      "rate": null
+    },
+    "cases_with_outcome": 0
+  }
+}
+  ```
