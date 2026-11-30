@@ -95,3 +95,60 @@
   }
 }
   ```
+
+### Verbatim Adapter Source (`eval_arm.py` — `short_context_slicer` vs `baseline_brief`)
+
+Included verbatim so the reviewed PR diff directly proves both arms used the exact same `BASE_SYSTEM` prompt and that `short_context_slicer` imported and executed `coordinator/bin/ticket._slice_short_context()` on each card brief:
+
+```python
+BASE_SYSTEM = (
+    "You answer a single Coordinator decision question for Shyam. "
+    "Reply with exactly one option, copied verbatim from the list. "
+    "No explanation, no punctuation around it."
+)
+
+PROMPTS["baseline_brief"] = BASE_SYSTEM
+PROMPTS["short_context_slicer"] = BASE_SYSTEM
+
+
+def _load_ticket_slicer():
+    import importlib.machinery
+    import importlib.util
+
+    ticket_path = "/Users/shyamsivakumar/Code/.worktrees/mac-ops/mo1017-p1-short-context/coordinator/bin/ticket"
+    loader = importlib.machinery.SourceFileLoader("mo1017_ticket", ticket_path)
+    spec = importlib.util.spec_from_loader("mo1017_ticket", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod._slice_short_context
+
+
+def _build_card_brief(case):
+    text = (case.get("item_text") or "").strip()
+    parts = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
+    head = parts[0] if parts else text
+    tail = "\n\n".join(parts[1:]) if len(parts) > 1 else ""
+    body = f"## Task\n{head}\n\n## Context\nKind: {case.get('kind', 'other')}\n{tail or head}\n\n## Finish\nReply with one option verbatim.\n"
+    decisions = [f"Card id: {case.get('id', 'unknown')}"]
+    return body, decisions
+
+
+# Inside main():
+if args.mode in ("baseline_brief", "short_context_slicer"):
+    body, decisions = _build_card_brief(case)
+    if args.mode == "short_context_slicer":
+        slicer = _load_ticket_slicer()
+        with tempfile.TemporaryDirectory(prefix="p1-slice-") as td:
+            os.environ["COORD_BRIEF_HISTORY_DIR"] = td
+            sliced, hist_path = slicer(body, decisions, str(case.get("id") or "card"))
+            brief_text = sliced + (f"\n\nHistory file (read on demand): `{hist_path}`" if hist_path else "")
+    else:
+        brief_text = body + "\n\n## Coordinator decisions\n\n" + "\n\n".join(decisions)
+    user_prompt = f"{brief_text}\n\nOptions:\n{listing}\n\nReply with exactly one option."
+reply = ask(PROMPTS[args.mode], user_prompt, model=args.model)
+```
+
+- **Sample input/output trace (`short_context_slicer` vs `baseline_brief`)**:
+  - `baseline_brief` keeps `## Task`, `## Context`, `## Finish`, and `## Coordinator decisions` inline (`user_prompt` includes the full context body).
+  - `short_context_slicer` passes `(body, decisions, case_id)` into `coordinator/bin/ticket._slice_short_context()`, which strips `## Context` and `## Coordinator decisions` into the temporary history file (`hist_path`) and appends `History file (read on demand): \`<hist_path>\`` — explaining why single-turn `#844` accuracy dropped by `-20.00 pts` (`57.78%` vs `77.78%`) and why P1 stays `Idea`.
+
