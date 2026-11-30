@@ -115,32 +115,23 @@ type Pipe = { start: number; end: number; stages: string[] };
 // continuation, subshells, command/process substitutions, or command groups.
 function listPipelines(line: string): Pipe[] | undefined {
   const pipes: Pipe[] = [];
-  let stages: string[] = [];
-  let pipeStart = 0;
-  let segStart = 0;
-  let wordStart = true;
+  let stages: string[] = [], pipeStart = 0, segStart = 0, wordStart = true;
   const finishPipe = (end: number, next: number) => {
     stages.push(line.slice(segStart, end));
     pipes.push({ start: pipeStart, end, stages });
-    stages = [];
-    pipeStart = segStart = next;
-    wordStart = true;
+    stages = []; pipeStart = segStart = next; wordStart = true;
   };
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (c === "\\") {
       if (i + 1 >= line.length || /^[ \t]*$/.test(line.slice(i + 1))) return undefined;
-      i++;
-      wordStart = false;
-      continue;
+      i++; wordStart = false; continue;
     }
     if (c === "#" && wordStart) { finishPipe(i, i); return pipes; }
     if (c === "'") {
       const end = line.indexOf("'", i + 1);
       if (end < 0) return undefined;
-      i = end;
-      wordStart = false;
-      continue;
+      i = end; wordStart = false; continue;
     }
     if (c === '"') {
       let j = i + 1;
@@ -149,25 +140,20 @@ function listPipelines(line: string): Pipe[] | undefined {
         j += line[j] === "\\" ? 2 : 1;
       }
       if (j >= line.length) return undefined;
-      i = j;
-      wordStart = false;
-      continue;
+      i = j; wordStart = false; continue;
     }
     if (c === "(" || c === ")" || c === "`" || (wordStart && (c === "{" || c === "}"))) return undefined;
     if (c === ";") { finishPipe(i, i + 1); continue; }
     if (c === "&") {
       if (line[i + 1] === "&") { finishPipe(i, i + 2); i++; continue; }
       if (line[i - 1] !== ">" && line[i - 1] !== "<" && line[i + 1] !== ">") { finishPipe(i, i + 1); continue; }
-      wordStart = false;
-      continue;
+      wordStart = false; continue;
     }
     if (c === "|") {
       if (line[i + 1] === "|") { finishPipe(i, i + 2); i++; continue; }
       stages.push(line.slice(segStart, i));
       if (line[i + 1] === "&") i++;
-      segStart = i + 1;
-      wordStart = true;
-      continue;
+      segStart = i + 1; wordStart = true; continue;
     }
     wordStart = /[\s;|&()]/.test(c);
   }
@@ -189,17 +175,13 @@ function heredocOf(line: string): { dash: string; delim: string; at: number } | 
     if (c === "'") {
       const end = line.indexOf("'", i + 1);
       if (end < 0) return undefined;
-      i = end;
-      wordStart = false;
-      continue;
+      i = end; wordStart = false; continue;
     }
     if (c === '"') {
       let j = i + 1;
       while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
       if (j >= line.length) return undefined;
-      i = j;
-      wordStart = false;
-      continue;
+      i = j; wordStart = false; continue;
     }
     const m = line[i - 1] !== "<" ? line.slice(i).match(OPERATOR) : null;
     if (m) return { dash: m[1], delim: m[2] ?? m[3], at: i };
@@ -220,11 +202,18 @@ function maskProse(line: string): string {
     });
   })).join(" | ")).join(" ; ") + tail;
 }
+const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!)$/;
+function isOpenScope(pipes: Pipe[] | undefined): boolean {
+  return !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some((s) => !s.trim())) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
+}
 function scanText(cmd: string): string {
   const lines = cmd.split("\n");
   const kept: string[] = [];
+  let nested = false;
   for (let i = 0; i < lines.length; i++) {
-    kept.push(maskProse(lines[i]));
+    if (!nested && isOpenScope(listPipelines(lines[i]))) nested = true;
+    kept.push(nested ? lines[i] : maskProse(lines[i]));
+    if (nested) continue;
     const open = heredocOf(lines[i]);
     if (!open || !dataPipeline(lines[i], open.at)) continue;
     const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));

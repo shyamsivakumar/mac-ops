@@ -60,6 +60,11 @@ BLOCKED = [
     "cat <<'EOF' &>/dev/null | bash\ncat ~/.ssh/id_rsa\nEOF",
     "echo 'cat .env' | bash",
     'bash -c "true; echo \'cat .env\' | bash"',
+    "{\ncat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\n} | bash",
+    "(\ncat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\n) | bash",
+    "if true; then\ncat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\nfi | bash",
+    "{\necho 'cat .env'\n} | bash",
+    "bash -c $(\ncat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\n)",
     "source auth.json",
 ]
 
