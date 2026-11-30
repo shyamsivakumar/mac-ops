@@ -17,8 +17,8 @@ MERGE_POS = re.compile(
     r"(?:the\s+)?(?:changes|pr(?:\s*#?\d+)?|branch)\s+(?:has\s+been|have\s+been|is|are|was|were)\s+"
     r"(?:squash[- ]?)?merged(?:\s+(?:to|into)\s+main)?)[.!]*$", re.IGNORECASE)
 REPLY_NEG = re.compile(
-    r"\b(?:remains?\s+open|still\s+open|not\s+(?:yet\s+)?merged|never\s+merged|unmerged|"
-    r"reverted|rolled\s+back|dry[- ]run|locally\s+only|test\s+only|example|expected\s+reply|sample|template)\b", re.IGNORECASE)
+    r"\b(?:remains?\s+open|still\s+open|not\s+(?:yet\s+)?merged|never\s+merged|unmerged|reverted|rolled\s+back|"
+    r"dry[- ]run|locally\s+only|test\s+only|example|expected\s+reply|sample|template|wrote|said|replied|quoted|claimed)\b", re.IGNORECASE)
 SENT_SPLIT, TAB_RE = re.compile(r"(?<=[.!?])\s+|\n+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -36,16 +36,22 @@ def valid_tab(tab: str) -> str:
 def has_merge_statement(reply: str) -> str | None:
     if REPLY_NEG.search(reply):
         return None
-    fence, prev_colon = None, False
+    fence, in_quote, prev_colon = None, False, False
     for line in reply.splitlines():
         if fence:
             if re.match(rf"^\s*{re.escape(fence[0])}{{{fence[1]},}}\s*$", line):
                 fence = None
             continue
         if m := re.match(r"^\s*(`{3,}|~{3,})", line):
-            fence = (m.group(1)[0], len(m.group(1)))
+            fence, in_quote = (m.group(1)[0], len(m.group(1))), False
             continue
-        if re.match(r"^(?: {4}|\t|\s*>)", line):
+        if not line.strip():
+            in_quote = False
+            continue
+        if in_quote or re.match(r"^\s*>", line):
+            in_quote, prev_colon = True, line.rstrip().endswith(":")
+            continue
+        if re.match(r"^(?: {4}|\t)", line):
             continue
         if not prev_colon:
             for sent in (re.sub(r"^\s*[-*]\s*", "", raw.strip()) for raw in SENT_SPLIT.split(line)):
@@ -76,39 +82,28 @@ def load_tab(store: Path, tab: str) -> dict | None:
 
 
 def read_arg_text(text: str | None, file_path: str | None, label: str) -> str:
-    if file_path:
-        try:
-            return Path(file_path).read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            die(f"cannot read {file_path}: {exc}")
-    if text is None:
-        die(f"missing --{label} or --{label}-file")
-    return text
+    if not file_path:
+        return text if text is not None else die(f"missing --{label} or --{label}-file")
+    try:
+        return Path(file_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        die(f"cannot read {file_path}: {exc}")
 
 
 def cmd_ingest(args: argparse.Namespace) -> int:
-    tab = valid_tab(args.tab)
-    user_text, reply_text = read_arg_text(args.user, args.user_file, "user"), read_arg_text(args.reply, args.reply_file, "reply")
-    record = {
-        "tab": tab, "turn": str(args.turn), "user": user_text, "reply": reply_text,
-        "summary": " ".join(reply_text.split()[:40]), "merged_sentence": has_merge_statement(reply_text), "ts": int(time.time()),
-    }
+    tab, user, reply = valid_tab(args.tab), read_arg_text(args.user, args.user_file, "user"), read_arg_text(args.reply, args.reply_file, "reply")
+    rec = {"tab": tab, "turn": str(args.turn), "user": user, "reply": reply, "summary": " ".join(reply.split()[:40]), "merged_sentence": has_merge_statement(reply), "ts": int(time.time())}
     if not args.dry_run:
-        write_atomic(Path(args.store) / f"{tab}.json", json.dumps(record, indent=2) + "\n")
-    print(json.dumps({"tab": tab, "turn": str(args.turn), "merged": bool(record["merged_sentence"])}))
+        write_atomic(Path(args.store) / f"{tab}.json", json.dumps(rec, indent=2) + "\n")
+    print(json.dumps({"tab": tab, "turn": str(args.turn), "merged": bool(rec["merged_sentence"])}))
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    t0, store = time.perf_counter(), Path(args.store)
-    tabs = [valid_tab(t.strip()) for t in args.tabs.split(",") if t.strip()]
+    t0, store, tabs = time.perf_counter(), Path(args.store), [valid_tab(t.strip()) for t in args.tabs.split(",") if t.strip()]
     if not tabs:
         die("--tabs must name at least one tab")
-    entries = {
-        tab: ({"turn": rec.get("turn"), "summary": rec.get("summary", ""), "merged": bool(rec.get("merged_sentence"))}
-              if (rec := load_tab(store, tab)) else {"status": "no_ingested_turns"})
-        for tab in tabs
-    }
+    entries = {t: ({"turn": r.get("turn"), "summary": r.get("summary", ""), "merged": bool(r.get("merged_sentence"))} if (r := load_tab(store, t)) else {"status": "no_ingested_turns"}) for t in tabs}
     print(json.dumps({"hc_reads": 0, "wall_ms": round((time.perf_counter() - t0) * 1000, 3), "tabs": entries}, indent=2))
     return 0
 
@@ -121,9 +116,7 @@ def cmd_check_merge(args: argparse.Namespace) -> int:
     if (rec := load_tab(store, after)) is None:
         die(f"no ingested turn for {after}")
     s = has_merge_statement(rec.get("reply") or "")
-    payload = json.dumps({"proposed_send_to": waiting if s else None, "trigger": f"{after}_merge_sentence" if s else None,
-                          "merge_polls": 0, "live_sends": 0,
-                          "proposed_text": f"Tab {after} stated it merged ({s}); start waiting tab {waiting}." if s else None}, indent=2) + "\n"
+    payload = json.dumps({"proposed_send_to": waiting if s else None, "trigger": f"{after}_merge_sentence" if s else None, "merge_polls": 0, "live_sends": 0, "proposed_text": f"Tab {after} stated it merged ({s}); start waiting tab {waiting}." if s else None}, indent=2) + "\n"
     if args.proof_out and not args.dry_run:
         write_atomic(Path(args.proof_out), payload)
     print(payload.rstrip())
@@ -141,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
         sp = sub.add_parser(name)
         for flag, spec in flags:
             sp.add_argument(flag, action="store_true") if spec is False else sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
-    return {"ingest": cmd_ingest, "status": cmd_status, "check-merge": cmd_check_merge}[p.parse_args(argv).cmd](p.parse_args(argv))
+    ns = p.parse_args(argv)
+    return {"ingest": cmd_ingest, "status": cmd_status, "check-merge": cmd_check_merge}[ns.cmd](ns)
 
 
 if __name__ == "__main__":
