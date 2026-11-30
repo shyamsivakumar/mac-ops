@@ -24,11 +24,14 @@ def is_empirical_line(sentence: str) -> bool:
     return re.sub(r"\s+", " ", sentence.strip()).rstrip(".!?").lower() in EMPIRICAL_ALLOWED
 
 
-def strip_prefix(text: str) -> str:
+def strip_prefix(text: str, approved: str) -> str:
     stripped = text.lstrip()
+    if stripped == approved:
+        return stripped
     for prefix in ALLOWED_PREFIXES:
         if stripped.startswith(prefix):
-            return stripped[len(prefix):].lstrip()
+            rest = stripped[len(prefix):].lstrip()
+            return stripped if approved.startswith(prefix) and not rest.startswith(prefix) else rest
     return stripped
 
 
@@ -42,7 +45,8 @@ def sentences(text: str) -> list[str]:
 
 
 def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]]:
-    approved_body, cand_body = approved.strip(), strip_prefix(candidate).strip()
+    approved_body = approved.strip()
+    cand_body = strip_prefix(candidate.strip(), approved_body).strip()
     approved_sents, cand_sents = sentences(approved_body), sentences(cand_body)
     allow_empirical = any(is_empirical_line(s) for s in approved_sents)
     added: list[str] = []
@@ -108,22 +112,18 @@ def run_audit(audit_path: str) -> int:
         candidate = audit_field(item, "candidate", "candidate_file", idx)
         if approved is None or candidate is None:
             return 1
-        label = str(item.get("id") or f"send-{idx}")
         added, missing = compare_handoff(approved, candidate)
-        total_added += len(added)
-        total_missing += len(missing)
-        print(f"{label}: added_instruction_sentences={len(added)} missing_approved_sentences={len(missing)}")
+        total_added, total_missing = total_added + len(added), total_missing + len(missing)
+        print(f"{item.get('id') or f'send-{idx}'}: added_instruction_sentences={len(added)} missing_approved_sentences={len(missing)}")
     print(f"total_added_instruction_sentences={total_added} total_missing_approved_sentences={total_missing}")
     return 0 if total_added == 0 and total_missing == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fail-closed handoff check against approved ticket text.")
-    parser.add_argument("--approved", help="Path to approved ticket or message file")
-    parser.add_argument("--candidate", help="Path to candidate handoff text file")
-    parser.add_argument("--audit", help="Path to JSON list of {id, approved, candidate} sends to audit")
-    parser.add_argument("--record-log", help="Optional JSONL file to append send check records")
-    parser.add_argument("--dry-run", action="store_true", help="Check only; write no files")
+    for flag in ("--approved", "--candidate", "--audit", "--record-log"):
+        parser.add_argument(flag)
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.audit:
         return run_audit(args.audit)
@@ -136,11 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         record_send(args.record_log, args.approved, candidate, added, missing)
     print(f"added_instruction_sentences={len(added)}\nmissing_approved_sentences={len(missing)}")
     if added or missing:
-        print("status=FAIL")
-        for sent in added:
-            print(f"added: {sent}")
-        for sent in missing:
-            print(f"missing: {sent}")
+        print("\n".join(["status=FAIL", *(f"added: {s}" for s in added), *(f"missing: {s}" for s in missing)]))
         return 1
     print("status=PASS")
     return 0
