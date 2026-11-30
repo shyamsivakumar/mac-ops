@@ -6,8 +6,8 @@
       "config/AGENT-RULES.md"
     ],
     "p10_playbook_close_check_ablation": [
-      "coordinator/bin/close_check.py",
-      "coordinator/config/AGENT-RULES.md"
+      "bin/close_check.py",
+      "config/AGENT-RULES.md"
     ]
   },
   "experiments": []

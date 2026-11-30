@@ -1,6 +1,6 @@
 # MO-1284 / #1010 · Ablation P10 (Playbook and Close-Check Rule)
 
-- **Config registration**: `coordinator/config/factory.json` registers `p10_playbook_close_check_ablation` (`coordinator/bin/close_check.py`, `coordinator/config/AGENT-RULES.md`) while keeping `experiments: []` so live production traffic is unaffected.
+- **Config registration**: `coordinator/config/factory.json` registers `p10_playbook_close_check_ablation` (`bin/close_check.py`, `config/AGENT-RULES.md`) while keeping `experiments: []` so live production traffic is unaffected.
 - **Activation stanza (when running live cluster A/B)**:
   ```json
   {"name": "p10_playbook_close_check_ablation", "side": "builder", "split": 50, "names": ["p10_playbook_close_check_ablation"]}
