@@ -1,8 +1,9 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl, json, os, threading
+import fcntl, json, os, re, threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
+from coord_logs import redact
 
 WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
@@ -60,7 +61,7 @@ def read_builder_model(thread):
     return recorded_model(thread)
 
 
-def remember(thread, project_id, title=None, state=None, model=None):
+def remember(thread, project_id, title=None, state=None, model=None, gate_report=None):
     with WRITE_LOCK:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
@@ -68,16 +69,22 @@ def remember(thread, project_id, title=None, state=None, model=None):
             path, rows = registry()
             prior = rows.get(thread)
             prior = prior if isinstance(prior, dict) else {}
-            if prior.get("state") in {"completed", "failed"}:
+            if prior.get("gateReport") or (gate_report is None and prior.get("state") in {"completed", "failed"}):
                 return
             row = {"projectId": project_id, "title": title, "state": state or "running"}
+            if gate_report is not None:
+                row["gateReport"] = redact(gate_report)
             kept_model = model.strip() if isinstance(model, str) else ""
             kept_model = kept_model or prior.get("model")
             if isinstance(kept_model, str) and kept_model.strip():
                 row["model"] = kept_model.strip()
             rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
-            temp.write_text(json.dumps(rows))
+            with temp.open("w") as handle:
+                json.dump(rows, handle)
+                if gate_report is not None:
+                    handle.flush()
+                    os.fsync(handle.fileno())
             os.replace(temp, path)
 
 
@@ -89,6 +96,66 @@ def eligible(project):
     repos = {x.strip() for x in os.environ.get("ORB_REPOS", "").split(",") if x.strip()}
     name = ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
     return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
+
+
+def is_amp_thread(thread):
+    return re.fullmatch(r"T-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread, re.I) is not None
+
+def gate_head(key):
+    match = re.match(r"gate:[^:]+:([a-f0-9]{40})(?::|$)", key)
+    return match[1] if match else None
+
+
+def verdict_checks_head(report, head):
+    lines = [line.strip() for line in report.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    check, verdict = lines[-2:]
+    return (check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"}
+            or check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL")
+
+
+def thread_result(thread, status, text=""):
+    return {"thread": {"threadId": thread, "status": status},
+            "items": [{"type": "assistant_message", "text": text}] if text else []}
+
+
+def read_thread(thread, *, timeout=120):
+    info = registry()[1].get(thread)
+    saved = info.get("gateReport") if isinstance(info, dict) else None
+    if isinstance(saved, str) and saved:
+        return thread_result(thread, "completed", saved)
+    try:
+        result = orb.transcript(thread, timeout=timeout)
+        status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
+        return thread_result(thread, status, result["text"])
+    except orb.RateLimited as error:
+        return thread_result(thread, "failed", str(error))
+    except orb.OrbError as error:
+        return thread_result(thread, "preparing", str(error))
+    except (AttributeError, KeyError, TypeError):
+        return thread_result(thread, "preparing", "invalid Amp transcript")
+
+
+def record_gate(thread, head, result, info):
+    items = result.get("items") or []
+    text = items[-1].get("text") if items else None
+    if head and isinstance(text, str) and verdict_checks_head(text, head):
+        remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text)
+        return True
+    return False
+
+
+def read_gate(thread, head, *, persist=False, timeout=120):
+    result = read_thread(thread, timeout=timeout)
+    if result["thread"]["status"] == "completed":
+        text = result["items"][-1]["text"]
+        if text.splitlines()[-1].strip() in {"VERDICT: PASS", "VERDICT: FAIL"} and not verdict_checks_head(text, head):
+            return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
+        if persist:
+            info = registry()[1].get(thread)
+            record_gate(thread, head, result, info if isinstance(info, dict) else {})
+    return result
 
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
@@ -108,7 +175,9 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         project = info.get("projectId") if isinstance(info, dict) else info
         shown = info.get("title") or title if isinstance(info, dict) else title
         if isinstance(result, dict) and result["thread"]["status"] in {"completed", "failed"}:
-            remember(thread, project, shown, result["thread"]["status"])
+            if not (result["thread"]["status"] == "completed"
+                    and record_gate(thread, gate_head(title), result, {"projectId": project, "title": shown})):
+                remember(thread, project, shown, result["thread"]["status"])
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
         row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
@@ -131,15 +200,9 @@ def call(tool, args, project=None, cwd=None):
     if not on():
         return None
     if tool == "t3_thread_read" and str(args.get("threadId", "")).startswith("T-"):
-        try:
-            result = orb.transcript(args["threadId"])
-        except orb.OrbError as error:
-            status, text = ("failed" if isinstance(error, orb.RateLimited) else "preparing"), str(error)
-        else:
-            status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
-            text = result["text"]
-        return {"thread": {"threadId": args["threadId"], "status": status},
-                "items": [{"type": "assistant_message", "text": text}] if text else []}
+        return read_thread(args["threadId"])
+    if tool == "t3_thread_organize" and args.get("action") == "settle" and is_amp_thread(str(args.get("threadId", ""))):
+        return {}
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
     project = project or {}

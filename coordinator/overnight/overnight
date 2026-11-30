@@ -167,6 +167,7 @@ from tick_health import tick_alarm
 
 import alarms
 import gh_gateway
+import orb_bridge
 import stall
 
 from typing import NoReturn
@@ -3623,6 +3624,22 @@ def check_line_passes(lines: list[str], head: str) -> bool:
     return f"CHECK: PASS {head}" in lines
 
 
+def read_thread_data(thread_id: str, deadline: float, *, head=None, run_limit=None) -> dict:
+    if orb_bridge.is_amp_thread(thread_id):
+        timeout = min(T3_TIMEOUT, deadline - time.monotonic())
+        if timeout <= 0:
+            raise RepoError("the thread read deadline passed")
+        data = (orb_bridge.read_gate(thread_id, head, timeout=timeout) if head
+                else orb_bridge.read_thread(thread_id, timeout=timeout))
+        if data["thread"]["status"] == "preparing" and data["items"]:
+            raise RepoError("the Amp thread could not be read")
+        return data
+    args = {"threadId": thread_id, "maxCharsPerItem": 20000}
+    if run_limit is not None:
+        args["runLimit"] = run_limit
+    return json.loads(run([T3MCP, "call", "t3_thread_read", json.dumps(args)], T3_TIMEOUT, deadline))
+
+
 def read_gate_report(
     thread_id: str, deadline: float, head: str = ""
 ) -> tuple[str, str, str]:
@@ -3634,14 +3651,9 @@ def read_gate_report(
     verdict. When the head is known, the gate must also have checked that
     head: the line `CHECK: PASS <head>` has to be there. The report is
     that same message: it holds the findings the builder has to fix."""
-    payload = json.dumps({"threadId": thread_id, "maxCharsPerItem": 20000})
     try:
-        raw = run([T3MCP, "call", "t3_thread_read", payload], T3_TIMEOUT, deadline)
-    except RepoError:
-        return "", "", ""
-    try:
-        data = json.loads(raw)
-    except ValueError:
+        data = read_thread_data(thread_id, deadline, head=head)
+    except (RepoError, ValueError):
         return "", "", ""
     thread = data.get("thread") or {}
     updated = str(thread.get("updatedAt") or "")
@@ -3717,12 +3729,8 @@ def read_thread_messages(
     a message it wants to send was already sent. The minutes are the
     thread's own run time, from its created and updated times, so the
     budget reads a number the coordinator measured and not a claim."""
-    payload = json.dumps(
-        {"threadId": thread_id, "maxCharsPerItem": 20000, "runLimit": 50}
-    )
     try:
-        raw = run([T3MCP, "call", "t3_thread_read", payload], T3_TIMEOUT, deadline)
-        data = json.loads(raw)
+        data = read_thread_data(thread_id, deadline, run_limit=50)
     except (RepoError, ValueError):
         return "", [], 0
     thread = data.get("thread") or {}
@@ -4998,16 +5006,9 @@ def read_thread_facts(thread_id: str, deadline: float) -> dict:
     }
     if not thread_id:
         return facts
-    payload = json.dumps(
-        {"threadId": thread_id, "maxCharsPerItem": 20000, "runLimit": 50}
-    )
     try:
-        raw = run([T3MCP, "call", "t3_thread_read", payload], T3_TIMEOUT, deadline)
-    except RepoError:
-        return facts
-    try:
-        data = json.loads(raw)
-    except ValueError:
+        data = read_thread_data(thread_id, deadline, run_limit=50)
+    except (RepoError, ValueError):
         return facts
     thread = data.get("thread") or {}
     facts["createdAt"] = str(thread.get("createdAt") or "")
@@ -7161,18 +7162,13 @@ def missing_thread_snag(stamp: str, label: str, thread: str) -> tuple[str, list[
 
 
 def _read_thread_once(thread_id: str, deadline: float) -> tuple[dict, str]:
-    payload = json.dumps(
-        {"threadId": thread_id, "maxCharsPerItem": 20000, "runLimit": 50}
-    )
     try:
-        raw = run([T3MCP, "call", "t3_thread_read", payload], T3_TIMEOUT, deadline)
+        data = read_thread_data(thread_id, deadline, run_limit=50)
     except RepoError as exc:
         parts = [str(exc)]
         if getattr(exc, "stdout", ""):
             parts.append(exc.stdout)
         return {}, "\n".join(parts)
-    try:
-        data = json.loads(raw)
     except ValueError as exc:
         return {}, f"the thread {thread_id} did not return JSON: {exc}"
     if not isinstance(data, dict):
