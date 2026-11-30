@@ -98,11 +98,9 @@ DELETION_ONLY_UNWIRE_MAX = 150
 
 def deletion_only_summary(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
     """Summary dict when a diff meets preliminary deletion-only counts, else None."""
-    if not files:
-        return None
     non_ev = [f for f in files if not f["filename"].startswith("evidence/")]
     removed = [f for f in non_ev if f.get("status") == "removed"]
-    if not any(counted_code_file(f) for f in removed):
+    if not non_ev or not any(counted_code_file(f) for f in removed):
         return None
     if any(f.get("status") not in ("removed", "modified") or f.get("binary") for f in non_ev):
         return None
@@ -143,12 +141,10 @@ def edited_proof_or_test(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
 
 
 def diff_files(base="origin/main", cwd=None, timeout=30):
-    def git_bytes(*args):
+    def git_b(*args):
         return subprocess.run(["git", *args], capture_output=True, check=True, cwd=cwd, timeout=timeout).stdout
-    base_sha = git_bytes("rev-parse", "--verify", base).decode("ascii").strip()
-    head_sha = git_bytes("rev-parse", "--verify", "HEAD").decode("ascii").strip()
-    rev_range = f"{base_sha}...{head_sha}"
-    ns = [x for x in git_bytes("diff", "--name-status", "-z", rev_range).split(b"\0") if x]
+    rev = f"{git_b('rev-parse', '--verify', base).decode('ascii').strip()}...{git_b('rev-parse', '--verify', 'HEAD').decode('ascii').strip()}"
+    ns = [x for x in git_b("diff", "--name-status", "-z", rev).split(b"\0") if x]
     statuses, i = {}, 0
     while i < len(ns):
         code = ns[i].decode("ascii", "replace")
@@ -160,10 +156,9 @@ def diff_files(base="origin/main", cwd=None, timeout=30):
         else:
             if i + 1 >= len(ns):
                 raise ValueError(f"truncated status: {code}")
-            st = {"A": "added", "D": "removed", "M": "modified", "T": "modified"}.get(code, "unknown")
-            statuses[os.fsdecode(ns[i + 1])] = st
+            statuses[os.fsdecode(ns[i + 1])] = {"A": "added", "D": "removed", "M": "modified", "T": "modified"}.get(code, "unknown")
             i += 2
-    raw = git_bytes("diff", "--numstat", "-z", rev_range).split(b"\0")
+    raw = [x for x in git_b("diff", "--numstat", "-z", rev).split(b"\0")]
     if raw and raw[-1] == b"":
         raw.pop()
     files, seen, j = [], set(), 0
@@ -172,24 +167,20 @@ def diff_files(base="origin/main", cwd=None, timeout=30):
         if name_b == b"":
             if j + 2 >= len(raw):
                 raise ValueError(f"truncated rename numstat: {raw[j]!r}")
-            name = os.fsdecode(raw[j + 2])
-            j += 3
+            name, j = os.fsdecode(raw[j + 2]), j + 3
         else:
-            name = os.fsdecode(name_b)
-            j += 1
+            name, j = os.fsdecode(name_b), j + 1
         plus, minus = plus_b.decode("ascii"), minus_b.decode("ascii")
         binary = plus == "-" or minus == "-"
         if name not in statuses:
             raise ValueError(f"git diff status/numstat mismatch for {name!r}")
         seen.add(name)
-        entry = {"filename": name, "status": statuses[name],
-                 "additions": 0 if binary else int(plus), "deletions": 0 if binary else int(minus)}
+        entry = {"filename": name, "status": statuses[name], "additions": 0 if binary else int(plus), "deletions": 0 if binary else int(minus)}
         if binary:
             entry["binary"] = True
         files.append(entry)
-    missing = sorted(set(statuses) - seen)
-    if missing:
-        raise ValueError(f"git diff status/numstat mismatch: missing {missing[0]!r}")
+    if set(statuses) != seen:
+        raise ValueError(f"git diff status/numstat mismatch: missing {sorted(set(statuses) - seen)[0]!r}")
     return files
 
 
