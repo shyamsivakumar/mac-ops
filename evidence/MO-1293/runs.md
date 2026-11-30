@@ -81,3 +81,29 @@ nothing, the lane answers `PASS` from the record, and a thread that answered
 
 `python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1293/check-proof.md`
 is recorded in `evidence/MO-1293/check-proof.md`.
+
+The first run of the check on this branch failed on three ruff findings in the
+proof script (`F401` for `os`, `tempfile` and `builtins`). They were dropped,
+and the check passed: 23 checks passed, none failed, none not run.
+
+```
+$ python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1293/check-proof.md
+fast-check: passed; selected checks are not the full suite
+```
+
+## Ticket text
+
+`ticket preflight` refused the ticket before it read the change: the
+`## Scope and non-goals` section named no file, and close_check reads the scope
+only from that section, so the scope could not be judged. The ticket named
+`coordinator/bin/ticket`, `coordinator/bin/gate_policy.py` and
+`coordinator/overnight/` only in its Context section, which is background. The
+two `In:` bullets now name those paths. Nothing about what the change does was
+altered. The preflight after that edit:
+
+```
+$ python3 coordinator/bin/ticket preflight shyamsivakumar/mac-ops#1293
+scope: PASS - every changed file is inside the ticket's stated scope
+proof: PASS - exit 0
+merge: PASS - clean merge with origin/main (dd8f2336)
+```
