@@ -17,7 +17,7 @@ EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
 RESULT_DEST_RE = re.compile(
-    r"(?:https://github\.com/shyamsivakumar/(?:mac-ops|sams-llm-wiki)/(?:blob|pull|issues|commit)/[A-Za-z0-9._/#-]+"
+    r"(?:https://github\.com/shyamsivakumar/(?:mac-ops|sams-llm-wiki)/(?:(?:blob|pull|commit)/[A-Za-z0-9._/#-]+|issues/\d+#issuecomment-\d+)"
     r"|(?:\./)?(?:evidence|coordinator/evals)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)",
     re.I,
 )
