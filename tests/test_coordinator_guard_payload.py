@@ -139,6 +139,10 @@ SECRET_BLOCKED = [
     "gh issue comment 1 \\-- --body 'a .pem'",
     "coordq start --message-file 'a .pem'",
     "coordq start --message-file='a .pem'",
+    "coordq start '--message-file' 'a .pem'",
+    'coordq start "--message-file" \'a .pem\'',
+    "coordq start \\--message-file 'a .pem'",
+    "coordq start '--message-file'='a .pem'",
     "source auth.json",
 ]
 
