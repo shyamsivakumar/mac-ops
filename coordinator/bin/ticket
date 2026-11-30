@@ -897,16 +897,15 @@ def is_evidence_or_docs_only(body):
     """True when Scope In names only evidence/ or docs/ paths (and no code files)."""
     if scope_files(body, wide=True):
         return False
-    lead_tokens, prose_tokens = [], []
+    tokens = []
     for line in _scope_in_lines(body):
         if line.startswith("- `"):
-            lead_tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0]), wide=True))
+            tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0]), wide=True))
         elif line.startswith("- "):
-            prose_tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line), wide=True))
-    chosen = lead_tokens if lead_tokens else prose_tokens
-    return bool(chosen) and all(
+            tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line), wide=True))
+    return bool(tokens) and all(
         t.startswith(NON_OVERLAPPING_PREFIXES) and ".." not in t.split("/")
-        for t in chosen
+        for t in tokens
     )
 
 
@@ -1390,9 +1389,10 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
 
     own = scope_files(issue["body"], alongside)
     if not own:
-        if alongside and not is_evidence_or_docs_only(issue["body"]):
+        if not alongside:
+            return []
+        if not is_evidence_or_docs_only(issue["body"]):
             raise Refuse("--alongside needs a Scope In that names a readable file")
-        return []
     hot = {p.removeprefix("./") for p in (hot_files or ())}
     own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
     try:

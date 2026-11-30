@@ -114,10 +114,14 @@ class AlongsideEvidenceTest(unittest.TestCase):
         "- Publish the design and evidence on this issue, with a versioned copy at "
         "`evidence/AT-345/wheel-paper-contract.md`.\n\nOut: live trading.\n"
     )
-    DOCS_356 = (
+    DOCS_PURE = (
         "## Scope and non-goals\nIn:\n\n"
-        "- `docs/runbooks/at8-learner-history-backfill.md`: Record the supported source read.\n"
-        "- Stage the eligible Bot 1 `history/` ledger files.\n\nOut: runtime.\n"
+        "- `docs/runbooks/at8-learner-history-backfill.md`: Record the supported source read.\n\nOut: runtime.\n"
+    )
+    DOCS_PLUS_CODE_PROSE = (
+        "## Scope and non-goals\nIn:\n"
+        "- `docs/run.md`: update notes.\n"
+        "- Edit `bot1/executor.js` to change retry.\n\nOut: none.\n"
     )
     INLINE_IN_382 = (
         "## Scope and non-goals\nIn: unfinished AT-23 acceptance.\n"
@@ -138,18 +142,23 @@ class AlongsideEvidenceTest(unittest.TestCase):
     def test_started_evidence_and_docs_tickets_do_not_block_alongside_code_start(self):
         started = [
             {"number": 345, "body": self.EVIDENCE_345},
-            {"number": 356, "body": self.DOCS_356},
+            {"number": 356, "body": self.DOCS_PURE},
             {"number": 382, "body": self.INLINE_IN_382},
         ]
         self.assertEqual(self.run_overlap(463, self.CODE_463, started), [])
 
     def test_evidence_and_docs_target_tickets_can_start_alongside(self):
         started = [{"number": 463, "body": self.CODE_463}]
-        for num, body in ((345, self.EVIDENCE_345), (356, self.DOCS_356), (382, self.INLINE_IN_382)):
+        for num, body in ((345, self.EVIDENCE_345), (356, self.DOCS_PURE), (382, self.INLINE_IN_382)):
             with self.subTest(num=num):
                 self.assertEqual(self.run_overlap(num, body, started), [])
 
-    def test_truly_unscoped_or_non_doc_md_tickets_still_refuse_alongside(self):
+    def test_evidence_target_still_refuses_when_started_ticket_is_unscoped(self):
+        with self.assertRaises(ticket.Refuse) as ctx:
+            self.run_overlap(345, self.EVIDENCE_345, [{"number": 500, "body": self.UNSCOPED}])
+        self.assertIn("#500 is started and names no files", str(ctx.exception))
+
+    def test_truly_unscoped_or_mixed_docs_code_tickets_still_refuse_alongside(self):
         with self.assertRaises(ticket.Refuse) as ctx:
             self.run_overlap(500, self.UNSCOPED, [])
         self.assertIn("Scope In that names a readable file", str(ctx.exception))
@@ -160,6 +169,8 @@ class AlongsideEvidenceTest(unittest.TestCase):
             self.run_overlap(501, self.CONFIG_MD, [])
         with self.assertRaises(ticket.Refuse):
             self.run_overlap(502, "## Scope\nIn:\n- `evidence/../bot1/a.js`: bad.\n", [])
+        with self.assertRaises(ticket.Refuse):
+            self.run_overlap(503, self.DOCS_PLUS_CODE_PROSE, [{"number": 463, "body": self.CODE_463}])
 
     def test_overlapping_code_tickets_still_detected(self):
         hits = self.run_overlap(464, self.CODE_463, [{"number": 463, "body": self.CODE_463}])
