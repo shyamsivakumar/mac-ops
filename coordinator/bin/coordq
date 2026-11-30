@@ -1661,14 +1661,26 @@ def cmd_start(a):
         if key:
             queue.setdefault(ACTION_KEYS, {})[key] = {"id": item["id"], "state": "queued"}
         # A gate request takes its head with it, so gatekeep does not queue
-        # a second gate for the same head.
+        # a second gate for the same head. The record is keyed by the head,
+        # never by the attempt suffix a re-gate carries, and a second launch
+        # is refused only while the recorded gate is still waiting here: a
+        # gate that finished leaves the head free for a fresh attempt.
         request_id = str(args.get("clientRequestId") or "")
         if request_id.startswith("gate:"):
             heads = queue.setdefault("gatedHeads", {})
-            if request_id in heads:
+            head_key = ":".join(request_id.split(":")[:3])
+            recorded = gate_state(heads.get(head_key))
+            # A recorded gate still in the queue's own hands, whether queued,
+            # started or reserved, is the gate this launch would duplicate.
+            held = recorded["id"] in queue_live_ids(queue)
+            if request_id in heads or (head_key in heads and (request_id == head_key or held)):
                 refuse_start(f"refused: a gate for this head is already recorded as "
-                             f"{gate_label(gate_state(heads[request_id]))}", args, tool, label)
-            heads[request_id] = {"id": item["id"], "retries": 0, "at": None, "givenUp": False}
+                             f"{gate_label(recorded)}", args, tool, label)
+            m_att = re.fullmatch(r":a(\d+)", request_id[len(head_key):])
+            prev_raw = heads.get(head_key)
+            prev_att = prev_raw.get("attempt") if isinstance(prev_raw, dict) and isinstance(prev_raw.get("attempt"), int) else 0
+            attempt = max(prev_att, int(m_att[1]) if m_att else 1)
+            heads[head_key] = {"id": item["id"], "retries": 0, "at": None, "givenUp": False, "attempt": attempt}
         parsed = head_title(explicit)
         if parsed:
             dropped = (drop_older_heads(queue, explicit, item["id"])
@@ -3737,6 +3749,41 @@ def prune_receiptless_gated_heads(queue, receipts, only=None):
     return removed
 
 
+def settle_reused_retries(queue, receipts, only=None):
+    """Record the heads whose retry launch returned the thread it replaced.
+
+    A T3 launch is idempotent on its client request id, so a retry whose
+    receipt is the thread it meant to replace did not review anything.
+    Such a head has no verdict to judge and would be relaunched by every
+    scan, so it is recorded as given up instead of looping.
+
+    The receipt read is the retry's own, `:retry:<n>`, never the head's:
+    the head's receipt is the dead gate until the retry launches, so
+    reading it would settle a retry that is still waiting in the queue.
+    """
+    heads = queue.setdefault("gatedHeads", {})
+    settled = []
+    for key, value in list(heads.items()):
+        if only is not None:
+            repo, number = only
+            if not key.startswith(f"gate:{repo}#{number}:"):
+                continue
+        state = gate_state(value)
+        if not state.get("retryOf") or state["givenUp"]:
+            continue
+        retry_id = f"{key}:{state['retryOf']}:retry:{state['retries']}"
+        # A retry queued before the attempt number was part of the id carries
+        # the plain `:retry` id, so its launch receipt is under that one. Both
+        # are read: neither exists until the retry has actually launched.
+        ids = (retry_id, f"{key}:{state['retryOf']}:retry")
+        if not any(receipts.get(name) == state["retryOf"] for name in ids):
+            continue
+        heads[key] = {**state, "givenUp": True}
+        print(stamped(f"gave up {key}: the retry returned the thread it replaced"), flush=True)
+        settled.append(key)
+    return settled
+
+
 def gate_candidates(config, rounds=None):
     """The gate candidates and the skips of one gatekeep run.
 
@@ -3984,7 +4031,9 @@ def cmd_gatekeep(a):
                     print(stamped("receiptless prune skipped: dispatch-receipts unreadable"), flush=True)
                 else:
                     queue = load()
-                    if prune_receiptless_gated_heads(queue, receipts, only):
+                    settled = settle_reused_retries(queue, receipts, only)
+                    pruned = prune_receiptless_gated_heads(queue, receipts, only)
+                    if settled or pruned:
                         save(queue)
         counts = load_counts()
         seen = set()
@@ -4149,7 +4198,10 @@ def cmd_gatekeep(a):
                                     save(queue)
                                 continue
                     args["modelSelection"] = model
-                    args["clientRequestId"] = f"{key}:{thread_id}:retry"
+                    # The attempt is part of the id: T3 returns the thread a
+                    # client request id already made, so a retry that reused
+                    # the dead thread's id launched no new review.
+                    args["clientRequestId"] = f"{key}:{thread_id}:retry:{retries}"
                     retry_of = thread_id
                     print(stamped(f"regating {event['pr']}: {event['head'][:8]} (gate died without a verdict)"), flush=True)
                 selection = args["modelSelection"]
