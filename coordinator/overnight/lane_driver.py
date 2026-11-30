@@ -2998,7 +2998,7 @@ def passing_local_commit(path, reply):
 def strip_continue_prefix(title):
     cleaned = (title or "").strip()
     while True:
-        updated = re.sub(r"^Continue\s+\S+#\d+\s*:\s*", "", cleaned, count=1, flags=re.I)
+        updated = re.sub(r"^Continue\s+\S+#\d+(?:\s*:\s*|\s*$)", "", cleaned, count=1, flags=re.I)
         if updated == cleaned:
             return cleaned
         cleaned = updated.strip()
@@ -3090,8 +3090,6 @@ def recover_dead_runs(ledger):
             if not work_match:
                 print(f"DEAD {thread_id}: coordinator needed, invalid ticket receipt")
                 continue
-            if ledger.get(f"dead-relaunch-refused:{thread_id}"):
-                continue
             ticket = int(work_match.group(1))
             work_key = receipt_key.rsplit(":a", 1)[0]
             full_thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or thread
@@ -3163,6 +3161,8 @@ def recover_dead_runs(ledger):
                 if not DRY:
                     settle_dead_run(thread_id)
                 continue
+            if ledger.get(f"dead-relaunch-refused:{thread_id}"):
+                continue
             if CFG.get(repo, {}).get("builtBy") == "harness":
                 print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: skip, {repo} is built only by the Harness tab")
                 if not DRY:
@@ -3225,17 +3225,25 @@ def recover_dead_runs(ledger):
             print(f"NO-PR {thread_id}: relaunch {model['model']} on {path}" if is_completed else f"DEAD {thread_id}: relaunch {model['model']}")
             relaunched_paths.add(norm_path)
             if not DRY:
+                tag = "NO-PR" if is_completed else "DEAD"
                 try:
                     result = run([COORDQ, "start", json.dumps(args), "--priority", "800"]).strip()
                 except subprocess.CalledProcessError as exc:
-                    relaunched_paths.discard(norm_path)
                     detail = ((exc.stderr or "") + "\n" + (exc.stdout or "")).strip()
                     reason = next((ln.strip() for ln in reversed(detail.splitlines()) if ln.strip()), str(exc))
-                    print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: relaunch refused ({reason}); marked so it is not retried")
-                    ledger[f"dead-relaunch-refused:{thread_id}"] = reason
+                    if "refused:" in detail.lower():
+                        relaunched_paths.discard(norm_path)
+                        print(f"{tag} {thread_id}: relaunch refused ({reason}); marked so it is not retried")
+                        ledger[f"dead-relaunch-refused:{thread_id}"] = reason
+                    else:
+                        print(f"{tag} {thread_id}: relaunch failed ({reason}); left for next pass")
+                    continue
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    print(f"{tag} {thread_id}: relaunch error ({exc}); left for next pass")
                     continue
                 if not result:
-                    raise RuntimeError(f"Empty dead-run dispatch receipt for {thread_id}")
+                    print(f"{tag} {thread_id}: empty dead-run dispatch receipt; left for next pass")
+                    continue
                 ledger[count_key] = count + 1
                 ledger[f"dead-relaunch-thread:{thread_id}"] = result.splitlines()[-1]
                 settle_dead_run(thread_id)
