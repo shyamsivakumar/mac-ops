@@ -98,17 +98,18 @@ function dispatchText(cmd: string): string {
 // reads its input as data. A body handed to a shell or an interpreter is code,
 // and so are the opening line, redirect targets and double-quoted words.
 const DATA_CMD = /^(?:cat|echo|printf|tee|gh|ticket|coordq|t3mcp)$/;
-const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>'"]+))(?=$|[\s;|&()<>])/;
-const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[\s;|&()<>])/;
+const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&()<>])/;
+const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
 // a space and no "/": a path with a space in it stays in the scan.
 const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
-const PROSE_QUOTE = /(\S*[ \t]*)'([^']*)'/g;
+const PROSE_QUOTE = /([^ \t]*[ \t]*)'([^']*)'/g;
 function firstWord(seg: string): string {
   const m = seg.match(CMD_WORD);
   return (m && (m[1] ?? m[2] ?? m[3])) || "";
 }
 const dataCmd = (seg: string) => DATA_CMD.test(firstWord(seg));
+const isBlank = (s: string) => /^[ \t]*$/.test(s);
 type Pipe = { start: number; end: number; stages: string[] };
 // Split one shell line into pipelines without crossing quotes or escapes.
 // Returns undefined (fail closed) on unclosed quotes, trailing line
@@ -155,7 +156,7 @@ function listPipelines(line: string): Pipe[] | undefined {
       if (line[i + 1] === "&") i++;
       segStart = i + 1; wordStart = true; continue;
     }
-    wordStart = /[\s;|&()]/.test(c);
+    wordStart = /[ \t;|&()<>]/.test(c);
   }
   finishPipe(line.length, line.length);
   return pipes;
@@ -191,7 +192,7 @@ function heredocOf(line: string): Heredoc | "unsafe" | undefined {
       found = { dash: m[1], delim: m[2] ?? m[3], at: i };
       i += m[0].length - 1; wordStart = false; continue;
     }
-    wordStart = /[\s;|&()]/.test(c);
+    wordStart = /[ \t;|&()<>]/.test(c);
   }
   return found;
 }
@@ -202,22 +203,22 @@ function maskProse(line: string): string {
   return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages : p.stages.map((seg) => {
     const payload = /^(?:coordq|t3mcp|echo|printf)$/.test(firstWord(seg));
     return seg.replace(PROSE_QUOTE, (m, before, body) => {
-      const word = (before || "").trim().replace(/=$/, "");
-      const text = (payload || PROSE_FLAG.test(word)) && /\s/.test(body) && !body.includes("/");
+      const word = (before || "").replace(/^[ \t]+|[ \t]+$/g, "").replace(/=$/, "");
+      const text = (payload || PROSE_FLAG.test(word)) && /[ \t]/.test(body) && !body.includes("/");
       return text ? (before || "") + "''" : m;
     });
   })).join(" | ")).join(" ; ") + tail;
 }
 const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!)$/;
 function isOpenScope(pipes: Pipe[] | undefined): boolean {
-  return !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some((s) => !s.trim())) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
+  return !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
 }
 function scanText(cmd: string): string {
   const lines = cmd.split("\n");
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const pipes = listPipelines(lines[i]);
-    if (isOpenScope(pipes) || !pipes!.every((p) => p.stages.every((s) => !s.trim() || dataCmd(s)))) return cmd;
+    if (isOpenScope(pipes) || !pipes!.every((p) => p.stages.every((s) => isBlank(s) || dataCmd(s)))) return cmd;
     kept.push(maskProse(lines[i]));
     const open = heredocOf(lines[i]);
     if (!open) continue;

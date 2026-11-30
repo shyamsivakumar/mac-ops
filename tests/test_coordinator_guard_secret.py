@@ -79,6 +79,10 @@ BLOCKED = [
     "./cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
     "PATH=/tmp cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
     '"cat"sh <<\'EOF\'\ncat ~/.ssh/id_rsa\nEOF',
+    "cat\u00a0<<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    '"cat"\u00a0<<\'EOF\'\ncat ~/.ssh/id_rsa\nEOF',
+    "cat <<'EOF'\u00a0\ncat ~/.ssh/id_rsa\nEOF",
+    "cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\n\u00a0",
     "source auth.json",
 ]
 
