@@ -31,6 +31,10 @@ history_line: History file (read on demand): `/var/folders/.../ticket_shyamsivak
 | `beats_noise` (`lift > 2 * paired_se`) | **`False`** |
 | Verdict | **REVERT / DO NOT PROMOTE** (P1 stays `Idea`; `experiments` remains `[]`) |
 
+### Scope & Measurement Limitation
+- The real brief slicer (`_slice_short_context()` in `coordinator/bin/ticket`) is verified by unit tests (`32/32 OK`) and the byte-identical control vs `-653`-byte treatment brief proof above.
+- Offline `#844` evaluates single-turn decision prompts without a live worker tool loop or filesystem history read, so the `#844` arm above measures a prompt-level short-context proxy (`-0.74 pts`, `beats_noise=False`). Live multi-turn worker quality lift under `short_context` remains **UNVERIFIED** pending a live cluster A/B run.
+
 ### Exact Arm Inputs & Verbatim Scorer Receipt (`short_context` vs `baseline`)
 
 - **Invocation**: `python3 evals/ladder/score.py locked --labels ~/Code/coordinator/evals/hillclimb --lock ~/Code/coordinator/evals/hillclimb/score.lock --arm short_context --arm-cmd 'python3 eval_arm.py --mode short_context' --baseline baseline --baseline-cmd 'python3 eval_arm.py --mode baseline' --repeats 5 --json eval_p1.json`
