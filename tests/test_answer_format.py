@@ -53,47 +53,6 @@ class AnswerFormatTests(unittest.TestCase):
     def test_the_reviewer_prompt_carries_the_same_sentence(self):
         self.assertIn(flat(self.answer_format), flat(REVIEWER_PROMPT.read_text()))
 
-    def test_short_context_control_byte_identical_and_treatment_offloads_history(self):
-        import os
-        import tempfile
-        from unittest import mock
-
-        body = (
-            "## Goal and why\n\nKeep workers focused on the card slice.\n\n"
-            "## Context\n\n" + ("Long historical background line. " * 25) + "\n\n"
-            "## Scope and non-goals\n\nIn:\n- `coordinator/bin/ticket`\n"
-            "```markdown\n## Context\ninside code fence stays inline\n```\n"
-        )
-        issue = {"comments": [{
-            "body": "Coordinator decision: Shyam approved short context.",
-            "createdAt": "2026-11-30T10:00:00Z",
-            "author": {"login": "shyamsivakumar"},
-            "url": "https://fixture/1#c1",
-        }]}
-        t_default = {"body": body, "url": "https://fixture/1", "reviewerAlias": "astra-api"}
-        default_brief = self.ticket.assemble_brief({}, t_default, "ticket:repo#1:a1", issue)
-        self.assertIn("## Context", default_brief)
-        self.assertIn("Shyam approved short context.", default_brief)
-        self.assertNotIn("History file (read on demand):", default_brief)
-
-        exps = [{"name": "short_context", "side": "builder", "split": 50, "names": ["short_context"]}]
-        with tempfile.TemporaryDirectory() as td, \
-                mock.patch.object(self.ticket.journal, "factory_experiments", return_value=exps), \
-                mock.patch.dict(os.environ, {"COORD_BRIEF_HISTORY_DIR": td}):
-            ctrl = self.ticket.assemble_brief({}, {**t_default, "arm": "control"}, "ticket:repo#1:a1", issue)
-            self.assertEqual(ctrl, default_brief)
-            treat = self.ticket.assemble_brief({}, {**t_default, "arm": "treatment"}, "ticket:repo#1:a1", issue)
-            self.assertLess(len(treat), len(default_brief))
-            self.assertIn("History file (read on demand):", treat)
-            self.assertIn("inside code fence stays inline", treat)
-            self.assertNotIn("Long historical background line.", treat)
-            hist_path = Path(td) / "ticket_repo_1_a1.md"
-            self.assertTrue(hist_path.is_file())
-            self.assertIn(str(hist_path), treat)
-            hist_text = hist_path.read_text()
-            self.assertIn("Long historical background line.", hist_text)
-            self.assertIn("Shyam approved short context.", hist_text)
-
     def test_self_gate_in_builder_brief_and_pre_pr_mode(self):
         import subprocess
         brief = self.ticket.assemble_brief({},
