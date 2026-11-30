@@ -5,6 +5,18 @@
       "bin/gate_bar.py",
       "config/AGENT-RULES.md"
     ],
+    "p2_sandbox_ablation": [
+      "pi/extensions/coordinator.ts",
+      "config/AGENT-RULES.md"
+    ],
+    "p10_playbook_close_check_ablation": [
+      "bin/close_check.py",
+      "config/AGENT-RULES.md"
+    ],
+    "p12_vendor_gate_cap_ablation": [
+      "bin/models.py",
+      "overnight/lane_driver.py"
+    ],
     "short_context": [
       "bin/ticket",
       "config/AGENT-RULES.md"

@@ -106,3 +106,89 @@ class PreflightTest(unittest.TestCase):
         scope = self.preflight({31: record(31, "pull", "Builder check: PASS abc\n")})[0]
         self.assertIn("pull request #31 names no ticket", scope[2])
         self.assertNotIn("names no file", scope[2])
+
+
+class AlongsideEvidenceTest(unittest.TestCase):
+    EVIDENCE_345 = (
+        "## Scope and non-goals\nIn:\n"
+        "- Publish the design and evidence on this issue, with a versioned copy at "
+        "`evidence/AT-345/wheel-paper-contract.md`.\n\nOut: live trading.\n"
+    )
+    DOCS_PURE = (
+        "## Scope and non-goals\nIn:\n\n"
+        "- `docs/runbooks/at8-learner-history-backfill.md`: Record the supported source read.\n\nOut: runtime.\n"
+    )
+    DOCS_PLUS_CODE_PROSE = (
+        "## Scope and non-goals\nIn:\n"
+        "- `docs/run.md`: update notes.\n"
+        "- Edit `bot1/executor.js` to change retry.\n\nOut: none.\n"
+    )
+    INLINE_IN_382 = (
+        "## Scope and non-goals\nIn: unfinished AT-23 acceptance.\n"
+        "- `evidence/AT-382/` holds the offline proof and capture evidence.\n"
+        "Out: live trading.\n"
+    )
+    CODE_463 = "## Scope and non-goals\nIn:\n- `bot1/executor.js`: update retry.\nOut: none.\n"
+    UNSCOPED = "## Scope and non-goals\nIn:\n- Fix the retry behavior.\nOut: none.\n"
+    README_MD = "## Scope and non-goals\nIn:\n- `README.md`: update notes.\nOut: none.\n"
+    HARBOR_TASK = "## Scope and non-goals\nIn:\n- `evals/harbor/tasks/example/task.toml`: add task.\nOut: none.\n"
+
+    def run_overlap(self, issue_num, body, started, prs=()):
+        def fake_gh(args, fresh=False):
+            return list(prs) if args[0] == "pr" else list(started)
+
+        with patch.object(ticket, "gh_json", side_effect=fake_gh):
+            return ticket.scope_overlap("o/r", {"number": issue_num, "body": body}, alongside=True)
+
+    def test_started_evidence_and_docs_tickets_do_not_block_alongside_code_start(self):
+        started = [
+            {"number": 345, "body": self.EVIDENCE_345},
+            {"number": 356, "body": self.DOCS_PURE},
+            {"number": 382, "body": self.INLINE_IN_382},
+            {"number": 390, "body": self.README_MD},
+            {"number": 391, "body": self.HARBOR_TASK},
+        ]
+        self.assertEqual(self.run_overlap(463, self.CODE_463, started), [])
+
+    def test_evidence_and_docs_target_tickets_can_start_alongside(self):
+        started = [{"number": 463, "body": self.CODE_463}]
+        for num, body in (
+            (345, self.EVIDENCE_345),
+            (356, self.DOCS_PURE),
+            (382, self.INLINE_IN_382),
+            (390, self.README_MD),
+            (391, self.HARBOR_TASK),
+        ):
+            with self.subTest(num=num):
+                self.assertEqual(self.run_overlap(num, body, started), [])
+
+    def test_evidence_target_still_refuses_when_started_ticket_is_unscoped(self):
+        with self.assertRaises(ticket.Refuse) as ctx:
+            self.run_overlap(345, self.EVIDENCE_345, [{"number": 500, "body": self.UNSCOPED}])
+        self.assertIn("#500 is started and names no files", str(ctx.exception))
+
+    def test_truly_unscoped_or_mixed_docs_code_tickets_still_refuse_alongside(self):
+        with self.assertRaises(ticket.Refuse) as ctx:
+            self.run_overlap(500, self.UNSCOPED, [])
+        self.assertIn("Scope In that names a readable file", str(ctx.exception))
+        with self.assertRaises(ticket.Refuse) as ctx2:
+            self.run_overlap(463, self.CODE_463, [{"number": 500, "body": self.UNSCOPED}])
+        self.assertIn("#500 is started and names no files", str(ctx2.exception))
+        with self.assertRaises(ticket.Refuse):
+            self.run_overlap(502, "## Scope\nIn:\n- `evidence/../bot1/a.js`: bad.\n", [])
+        with self.assertRaises(ticket.Refuse):
+            self.run_overlap(
+                505,
+                "## Scope and non-goals\nIn:\n- `docs/run.md`: also edit `bot1/executor.js`.\nOut: none.\n",
+                [{"number": 463, "body": self.CODE_463}],
+            )
+
+    def test_overlapping_code_tickets_still_detected(self):
+        started = [{"number": 463, "body": self.CODE_463}]
+        self.assertEqual(self.run_overlap(464, self.CODE_463, started), [(463, "bot1/executor.js")])
+        self.assertEqual(self.run_overlap(503, self.DOCS_PLUS_CODE_PROSE, started), [(463, "bot1/executor.js")])
+        inline_docs = "## Scope and non-goals\nIn: Edit `bot1/executor.js`\n- `docs/run.md`: notes.\nOut: none.\n"
+        self.assertEqual(self.run_overlap(504, inline_docs, started), [(463, "bot1/executor.js")])
+        inline_code = "## Scope and non-goals\nIn: Edit `bot1/executor.js`\n- `bot1/parser.js`: notes.\nOut: none.\n"
+        self.assertEqual(self.run_overlap(506, inline_code, started), [(463, "bot1/executor.js")])
+
