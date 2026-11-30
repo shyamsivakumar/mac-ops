@@ -1676,7 +1676,11 @@ def cmd_start(a):
             if request_id in heads or (head_key in heads and (request_id == head_key or held)):
                 refuse_start(f"refused: a gate for this head is already recorded as "
                              f"{gate_label(recorded)}", args, tool, label)
-            heads[head_key] = {"id": item["id"], "retries": 0, "at": None, "givenUp": False}
+            m_att = re.fullmatch(r":a(\d+)", request_id[len(head_key):])
+            prev_raw = heads.get(head_key)
+            prev_att = prev_raw.get("attempt") if isinstance(prev_raw, dict) and isinstance(prev_raw.get("attempt"), int) else 0
+            attempt = max(prev_att, int(m_att[1]) if m_att else 1)
+            heads[head_key] = {"id": item["id"], "retries": 0, "at": None, "givenUp": False, "attempt": attempt}
         parsed = head_title(explicit)
         if parsed:
             dropped = (drop_older_heads(queue, explicit, item["id"])
