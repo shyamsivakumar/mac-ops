@@ -143,3 +143,17 @@ class TurnSummaryTests(unittest.TestCase):
             self.assertIn("questions_in_full=1", lfail.stdout)
             self.assertIn("missing_questions=1", lfail.stdout)
             self.assertIn("status=FAIL", lfail.stdout)
+            orig = full.read_bytes()
+            fresh_store = Path(tmp) / "fresh_store"
+            clob = self.run_cli("summarize", "--tab", "t56", "--turn", "8", "--full", str(full),
+                                "--store", str(fresh_store), "--summary-out", str(full))
+            self.assertNotEqual(clob.returncode, 0)
+            self.assertEqual(full.read_bytes(), orig)
+            self.assertFalse(fresh_store.exists())
+            latest_full = fresh_store / "t56" / "latest.json"
+            latest_full.parent.mkdir(parents=True)
+            latest_full.write_text("Full transcript stored here.\n")
+            clob2 = self.run_cli("summarize", "--tab", "t56", "--turn", "9", "--full", str(latest_full),
+                                 "--store", str(fresh_store))
+            self.assertNotEqual(clob2.returncode, 0)
+            self.assertEqual(latest_full.read_text(), "Full transcript stored here.\n")

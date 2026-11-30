@@ -36,42 +36,40 @@ def extract_questions(text: str) -> list[str]:
     seen, out = set(), []
     for raw in text.splitlines():
         line = BULLET_RE.sub("", raw).strip()
-        if not has_question(line):
-            continue
-        for part in (p.strip() for p in Q_SENT_SPLIT.split(line)):
-            if has_question(part) and norm(part) not in seen:
-                seen.add(norm(part))
-                out.append(part)
+        if has_question(line):
+            for part in (p.strip() for p in Q_SENT_SPLIT.split(line)):
+                if has_question(part) and norm(part) not in seen:
+                    seen.add(norm(part))
+                    out.append(part)
     return out
 
 
-def word_cap(full_words: int) -> int:
-    return max(120, full_words // 4)
-
-
 def build_summary(full_text: str) -> tuple[str, list[str], list[str]]:
-    cap = word_cap(len(full_text.split()))
-    questions = extract_questions(full_text)
+    cap, questions = max(120, len(full_text.split()) // 4), extract_questions(full_text)
     q_block = (["Open questions:"] + [f"- {q}" for q in questions]) if questions else []
-    budget = max(0, cap - sum(len(x.split()) for x in q_block) - 2)
-    points, used, seen = [], 0, set()
+    budget, points, used, seen = max(0, cap - sum(len(x.split()) for x in q_block) - 2), [], 0, set()
     for raw in full_text.splitlines():
         line = BULLET_RE.sub("", raw).strip()
-        if not line or has_question(line) or len(line.split()) < 3 or norm(line) in seen:
+        words = line.split()
+        if not line or has_question(line) or len(words) < 3 or norm(line) in seen:
             continue
         seen.add(norm(line))
-        words = line.split()
         if used + len(words) + 1 > budget:
-            rem = budget - used - 1
-            if rem >= 6 and not points:
-                points.append(" ".join(words[:rem]) + "...")
+            if budget - used - 1 >= 6 and not points:
+                points.append(" ".join(words[:budget - used - 1]) + "...")
             break
         points.append(line)
         used += len(words) + 1
     lines = (["Key points:"] + [f"- {p}" for p in points] if points else []) + q_block
-    if not lines:
-        lines = [" ".join(full_text.split()[:min(cap, 40)]) or "(empty turn)"]
+    lines = lines or [" ".join(full_text.split()[:min(cap, 40)]) or "(empty turn)"]
     return "\n".join(lines) + "\n", points, questions
+
+
+def safe_id(val: str, label: str) -> str:
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", val):
+        sys.stderr.write(f"turn_summary: invalid {label} {val!r}\n")
+        sys.exit(1)
+    return val
 
 
 def write_atomic(path: Path, content: str) -> None:
@@ -82,20 +80,27 @@ def write_atomic(path: Path, content: str) -> None:
 
 
 def cmd_summarize(args: argparse.Namespace) -> int:
+    tab, turn = safe_id(args.tab, "tab"), safe_id(str(args.turn), "turn")
+    full_path, tab_dir = Path(args.full).resolve(), (Path(args.store) / tab).resolve()
+    turn_path, latest_path = (tab_dir / f"{turn}.json").resolve(), (tab_dir / "latest.json").resolve()
+    out_path = Path(args.summary_out).resolve() if args.summary_out else None
+    if full_path in {turn_path, latest_path, out_path}:
+        sys.stderr.write("turn_summary: output path would overwrite --full input\n")
+        return 1
     full_text = read_text(args.full)
     summary_text, points, questions = build_summary(full_text)
     record = {
-        "tab": args.tab, "turn": str(args.turn), "full_path": str(Path(args.full).resolve()),
-        "full_words": len(full_text.split()), "summary_words": len(summary_text.split()),
-        "questions_in_full": len(questions), "questions_in_summary": len(extract_questions(summary_text)),
+        "tab": tab, "turn": turn, "full_path": str(full_path), "full_words": len(full_text.split()),
+        "summary_words": len(summary_text.split()), "questions_in_full": len(questions),
+        "questions_in_summary": len(extract_questions(summary_text)),
         "key_points": points, "open_questions": questions, "summary_text": summary_text, "ts": int(time.time()),
     }
     if not args.dry_run:
-        tab_dir, payload = Path(args.store) / args.tab, json.dumps(record, indent=2) + "\n"
-        write_atomic(tab_dir / f"{args.turn}.json", payload)
-        write_atomic(tab_dir / "latest.json", payload)
-        if args.summary_out:
-            write_atomic(Path(args.summary_out), summary_text)
+        payload = json.dumps(record, indent=2) + "\n"
+        write_atomic(turn_path, payload)
+        write_atomic(latest_path, payload)
+        if out_path:
+            write_atomic(out_path, summary_text)
     keys = ("tab", "turn", "full_words", "summary_words", "questions_in_full", "questions_in_summary")
     print(json.dumps({k: record[k] for k in keys}))
     return 0
@@ -104,27 +109,24 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     full_text, summary_text = read_text(args.full), read_text(args.summary)
     fw, sw = len(full_text.split()), len(summary_text.split())
-    cap, q_full, q_sum = word_cap(fw), extract_questions(full_text), extract_questions(summary_text)
-    sum_norm = {norm(q) for q in q_sum}
-    missing = [q for q in q_full if norm(q) not in sum_norm]
+    cap, q_full, q_sum = max(120, fw // 4), extract_questions(full_text), extract_questions(summary_text)
+    missing = [q for q in q_full if norm(q) not in {norm(x) for x in q_sum}]
     ok = sw <= cap and not missing and len(q_sum) == len(q_full)
-    print(
-        f"full_words={fw}\nsummary_words={sw}\ncap_words={cap}\n"
-        f"questions_in_full={len(q_full)}\nquestions_in_summary={len(q_sum)}\n"
-        f"missing_questions={len(missing)}\nstatus={'PASS' if ok else 'FAIL'}"
-    )
+    print(f"full_words={fw}\nsummary_words={sw}\ncap_words={cap}\nquestions_in_full={len(q_full)}\n"
+          f"questions_in_summary={len(q_sum)}\nmissing_questions={len(missing)}\nstatus={'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    latest = Path(args.store) / args.tab / "latest.json"
+    tab = safe_id(args.tab, "tab")
     try:
-        record = json.loads(latest.read_text(encoding="utf-8"))
+        record = json.loads((Path(args.store) / tab / "latest.json").read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("expected JSON object")
     except (OSError, ValueError) as exc:
-        sys.stderr.write(f"turn_summary: cannot load summary for {args.tab}: {exc}\n")
+        sys.stderr.write(f"turn_summary: cannot load summary for {tab}: {exc}\n")
         return 1
-    print(record["summary_text"].rstrip())
-    print(f"Full transcript: hc read --lines 200 {args.tab} ({record['full_words']} words; ref: {record['full_path']})")
+    print(f"{record['summary_text'].rstrip()}\nFull transcript: hc read --lines 200 {tab} ({record['full_words']} words; ref: {record['full_path']})")
     return 0
 
 
@@ -133,15 +135,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     for name, flags in (
         ("summarize", (("--tab", True), ("--full", True), ("--turn", "latest"),
-                       ("--store", str(DEFAULT_STORE)), ("--summary-out", None))),
+                       ("--store", str(DEFAULT_STORE)), ("--summary-out", None), ("--dry-run", False))),
         ("check", (("--full", True), ("--summary", True))),
         ("report", (("--tab", True), ("--store", str(DEFAULT_STORE)))),
     ):
         sp = sub.add_parser(name)
         for flag, spec in flags:
-            sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
-        if name == "summarize":
-            sp.add_argument("--dry-run", action="store_true")
+            sp.add_argument(flag, action="store_true") if spec is False else sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
     args = p.parse_args(argv)
     return {"summarize": cmd_summarize, "check": cmd_check, "report": cmd_report}[args.cmd](args)
 
