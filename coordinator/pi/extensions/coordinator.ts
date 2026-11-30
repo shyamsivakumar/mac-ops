@@ -208,17 +208,18 @@ function maskSeg(seg: string): string {
 }
 function maskProse(line: string): string {
   const pipes = listPipelines(line);
-  if (!pipes) return line;
-  return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages : p.stages.map(maskSeg)).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
+  if (!pipes) return rawScan(line);
+  return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map(maskSeg)).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
 }
 const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!|alias|shopt|eval|source|\.)$/;
 const isOpenScope = (pipes: Pipe[] | undefined) => !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
 function scanText(cmd: string): string {
   const lines = cmd.split("\n");
+  const hasHeredoc = lines.some((l) => heredocOf(l));
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const pipes = listPipelines(lines[i]);
-    if (isOpenScope(pipes) || !pipes!.every((p) => p.stages.every((s) => isBlank(s) || dataCmd(s)))) return rawScan(cmd);
+    if (isOpenScope(pipes) || (hasHeredoc && !pipes!.every((p) => p.stages.every((s) => isBlank(s) || dataCmd(s))))) return rawScan(cmd);
     kept.push(maskProse(lines[i]));
     const open = heredocOf(lines[i]);
     if (!open) continue;

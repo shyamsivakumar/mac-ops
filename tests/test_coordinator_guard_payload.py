@@ -53,6 +53,7 @@ SECRET_PROSE = [
     "gh issue create --repo a/b --body='See https://example.com/run about .env values'",
     "ls -la .env",
     "cd /tmp && gh issue create --title t --body 'never print .env values'",
+    "pwd && gh issue create --title test --body 'never print .env values'",
     "gh issue create --title test --body 'Never read ~/.ssh/id_rsa'",
     "mkdir -p /tmp/review\ncat > /tmp/review/body.md <<'EOF'\nnever print .env values\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/review/body.md",
 ]
@@ -64,6 +65,7 @@ SECRET_BLOCKED = [
     "cat .e\\nv",
     "cat ~/'.ssh'/id_rsa",
     "cp '.'env /tmp",
+    "cp '.'env /tmp && gh issue create --title test --body 'hi'",
     "source '.'env",
     'head ".e"nv',
     "python3 .e\\nv",
