@@ -169,6 +169,9 @@ SECRET_BLOCKED = [
     "printf 'cat .env\\n' > /tmp/x.sh && sh /tmp/x.sh",
     "printf 'cat .env\\n' | tee /tmp/x.sh && sh /tmp/x.sh",
     "printf -v x 'cat .env' && sh -c \"$x\"",
+    "printf '-v' x 'cat .env' && sh -c \"$x\"",
+    'printf "-v" x \'cat .env\' && sh -c "$x"',
+    "printf \\-v x 'cat .env' && sh -c \"$x\"",
 ]
 
 

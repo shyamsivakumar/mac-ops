@@ -179,8 +179,7 @@ function heredocOf(line: string): Heredoc | "unsafe" | undefined {
 const unquote = (s: string) => s.replace(/\\([\s\S])|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g, (_, b, q, d) => (b === "\n" ? "" : b) ?? q ?? d.replace(/\\\n/g, "").replace(/\\(["$`\\])/g, "$1"));
 const rawScan = (s: string) => { const u = unquote(s); return `${s}\n${u}\n${unquote(u)}`; };
 function maskSeg(seg: string, allowPrint = true): string {
-  const cmd = firstWord(seg), noQ = seg.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, "");
-  const payload = (allowPrint && !(cmd === "printf" && /(?:^|[ \t])-v(?=$|[ \t])/.test(noQ)) ? /^(?:coordq|t3mcp|echo|printf)$/ : /^(?:coordq|t3mcp)$/).test(cmd), prose = /^(?:gh|ticket|coordq|t3mcp)$/.test(cmd);
+  const cmd = firstWord(seg), payload = (allowPrint ? /^(?:coordq|t3mcp|echo|printf)$/ : /^(?:coordq|t3mcp)$/).test(cmd), prose = /^(?:gh|ticket|coordq|t3mcp)$/.test(cmd);
   let out = "", prev = "", redir = false, endFlags = false, i = 0;
   while (i < seg.length) {
     if (seg[i] === " " || seg[i] === "\t") { out += seg[i++]; continue; }
@@ -201,6 +200,7 @@ function maskSeg(seg: string, allowPrint = true): string {
       } else { if (seg[j] === "=" && eqPos < 0 && qStart < 0) eqPos = j; j++; }
     }
     const tok = seg.slice(i, j), unq = unquote(tok), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&|\{[A-Za-z_]\w*\})$/.test(tok), isEnd = !endFlags && !redir && unq === "--", inFileArg = !endFlags && !redir && !isFd && FILE_FLAG.test(prev), flag = !inFileArg && eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
+    if (cmd === "printf" && !endFlags && !redir && !isFd && (unq === "-v" || unq.startsWith("-v"))) return rawScan(seg);
     const optFlag = !endFlags && (inFileArg || eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
     const mask = !isEnd && !inFileArg && clean && !redir && !isFd && qStart >= 0 && qEnd === j - 1 && ((prose && !endFlags && PROSE_FLAG.test(flag)) || (payload && (!optFlag || PROSE_FLAG.test(flag)) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/")));
     endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : (unq === tok ? tok : `${tok} ${unq}`); if (!redir && !isFd) prev = mask || isEnd || inFileArg ? "" : unq; redir = false; i = j;
