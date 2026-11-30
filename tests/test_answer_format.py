@@ -157,3 +157,13 @@ class TurnSummaryTests(unittest.TestCase):
                                  "--store", str(fresh_store))
             self.assertNotEqual(clob2.returncode, 0)
             self.assertEqual(latest_full.read_text(), "Full transcript stored here.\n")
+            alias = full.with_name("FULL.TXT")
+            if not alias.exists():
+                import os
+                os.link(full, alias)
+            alias_store = Path(tmp) / "alias_store"
+            clob3 = self.run_cli("summarize", "--tab", "t56", "--turn", "10", "--full", str(full),
+                                 "--store", str(alias_store), "--summary-out", str(alias))
+            self.assertNotEqual(clob3.returncode, 0)
+            self.assertEqual(full.read_bytes(), orig)
+            self.assertFalse(alias_store.exists())

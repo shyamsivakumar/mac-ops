@@ -28,17 +28,13 @@ def norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip()).lower()
 
 
-def has_question(text: str) -> bool:
-    return "?" in URL_RE.sub("", text)
-
-
 def extract_questions(text: str) -> list[str]:
     seen, out = set(), []
     for raw in text.splitlines():
         line = BULLET_RE.sub("", raw).strip()
-        if has_question(line):
+        if "?" in URL_RE.sub("", line):
             for part in (p.strip() for p in Q_SENT_SPLIT.split(line)):
-                if has_question(part) and norm(part) not in seen:
+                if "?" in URL_RE.sub("", part) and norm(part) not in seen:
                     seen.add(norm(part))
                     out.append(part)
     return out
@@ -49,9 +45,8 @@ def build_summary(full_text: str) -> tuple[str, list[str], list[str]]:
     q_block = (["Open questions:"] + [f"- {q}" for q in questions]) if questions else []
     budget, points, used, seen = max(0, cap - sum(len(x.split()) for x in q_block) - 2), [], 0, set()
     for raw in full_text.splitlines():
-        line = BULLET_RE.sub("", raw).strip()
-        words = line.split()
-        if not line or has_question(line) or len(words) < 3 or norm(line) in seen:
+        words = (line := BULLET_RE.sub("", raw).strip()).split()
+        if not line or "?" in URL_RE.sub("", line) or len(words) < 3 or norm(line) in seen:
             continue
         seen.add(norm(line))
         if used + len(words) + 1 > budget:
@@ -60,8 +55,7 @@ def build_summary(full_text: str) -> tuple[str, list[str], list[str]]:
             break
         points.append(line)
         used += len(words) + 1
-    lines = (["Key points:"] + [f"- {p}" for p in points] if points else []) + q_block
-    lines = lines or [" ".join(full_text.split()[:min(cap, 40)]) or "(empty turn)"]
+    lines = ((["Key points:"] + [f"- {p}" for p in points] if points else []) + q_block) or [" ".join(full_text.split()[:min(cap, 40)]) or "(empty turn)"]
     return "\n".join(lines) + "\n", points, questions
 
 
@@ -79,12 +73,19 @@ def write_atomic(path: Path, content: str) -> None:
     os.replace(tmp, path)
 
 
+def collides(target: Path, full_path: Path) -> bool:
+    try:
+        return target == full_path or target.samefile(full_path)
+    except OSError:
+        return False
+
+
 def cmd_summarize(args: argparse.Namespace) -> int:
     tab, turn = safe_id(args.tab, "tab"), safe_id(str(args.turn), "turn")
     full_path, tab_dir = Path(args.full).resolve(), (Path(args.store) / tab).resolve()
     turn_path, latest_path = (tab_dir / f"{turn}.json").resolve(), (tab_dir / "latest.json").resolve()
     out_path = Path(args.summary_out).resolve() if args.summary_out else None
-    if full_path in {turn_path, latest_path, out_path}:
+    if any(p is not None and collides(p, full_path) for p in (turn_path, latest_path, out_path)):
         sys.stderr.write("turn_summary: output path would overwrite --full input\n")
         return 1
     full_text = read_text(args.full)
@@ -92,8 +93,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     record = {
         "tab": tab, "turn": turn, "full_path": str(full_path), "full_words": len(full_text.split()),
         "summary_words": len(summary_text.split()), "questions_in_full": len(questions),
-        "questions_in_summary": len(extract_questions(summary_text)),
-        "key_points": points, "open_questions": questions, "summary_text": summary_text, "ts": int(time.time()),
+        "questions_in_summary": len(extract_questions(summary_text)), "key_points": points,
+        "open_questions": questions, "summary_text": summary_text, "ts": int(time.time()),
     }
     if not args.dry_run:
         payload = json.dumps(record, indent=2) + "\n"
@@ -101,8 +102,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         write_atomic(latest_path, payload)
         if out_path:
             write_atomic(out_path, summary_text)
-    keys = ("tab", "turn", "full_words", "summary_words", "questions_in_full", "questions_in_summary")
-    print(json.dumps({k: record[k] for k in keys}))
+    print(json.dumps({k: record[k] for k in ("tab", "turn", "full_words", "summary_words", "questions_in_full", "questions_in_summary")}))
     return 0
 
 
