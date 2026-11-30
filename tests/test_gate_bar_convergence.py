@@ -91,7 +91,8 @@ class GateBarTests(unittest.TestCase):
         for phrase in ("Push early. The turn cap can stop your turn at 20 minutes",
                        "open a normal pull request (not a draft)",
                        "run `coordq gatekeep` only after the fast-check passes",
-                       "As the last step once the fast-check has passed on the head you report"):
+                       "Add the `Builder check: PASS <full head sha>` line and run `coordq gatekeep` only after the fast-check passes",
+                       "As the last step once the fast-check has passed on the head you report and its `Builder check: PASS` line is in the PR body"):
             self.assertIn(phrase, rules)
         # No line may still say to gate right after opening or pushing.
         self.assertNotIn("As the last step after opening a pull request or pushing a new head", rules)
