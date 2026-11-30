@@ -989,11 +989,11 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
             if skip:
                 return skip
     sendable = (thread.get("status") in {"completed", "interrupted", "failed", "running", "waiting", "queued", "starting", "preparing"}
-                and not thread.get("archived") and thread.get("sendable") is not False
-                and thread.get("canSend") is not False)
-    reroute = "unreachable"
+                and not thread.get("archived") and not thread.get("settled")
+                and thread.get("sendable") is not False and thread.get("canSend") is not False)
+    reroute = "settled" if thread.get("settled") else "unreachable"
     thread_model = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
-    if not model_list.same_selection(thread_model, fixer["selection"]):
+    if sendable and not model_list.same_selection(thread_model, fixer["selection"]):
         if thread.get("status") in {"running", "waiting", "queued", "starting", "preparing"}:
             return (f"skip {lkey}: thread is {thread.get('status')} on "
                     f"{model_list.identity(thread_model) or 'an unknown model'}, "
@@ -1321,7 +1321,9 @@ def check_step(repo, proof_path):
                 f"commit the proof file `{proof_path}` it writes")
     if repo == SRW_REPO:
         return "rely on srw/agent-check (do not run scripts/check.sh)"
-    return "run the repo's full local check"
+    if repo == "shyamsivakumar/alpha-agent":
+        return "run the repo's full local check (`timeout 900 bash scripts/check.sh`)"
+    return "run the repo's full local check (up to `timeout 900`)"
 
 
 def pr_paths(repo, number, changed_files=None):
@@ -2094,7 +2096,7 @@ def act_on_pr(repo, number, ledger):
             return f"skip #{number}: {why}, no builder thread"
         msg = (f"Coordinator: PR #{number} cannot be gated because {why}. Update the branch from origin/main if needed, "
                f"{check_step(repo, proof_path)}, push, set "
-               "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the head. 20 minutes at most; every command under `timeout 300`.")
+               "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the head. 20 minutes at most; every command under `timeout 300` (full repo check up to `timeout 900`).")
         return f"#{number} fix-check: " + send(builder, msg, message_title(repo, number, "check", head), ledger, f"check:{repo}#{number}:{head}", pr_number=number, worktree_only=True)
     findings = prereview_findings(repo, number, head, body, builder, proof_path, ledger)
     if findings:
