@@ -52,3 +52,57 @@ class AnswerFormatTests(unittest.TestCase):
 
     def test_the_reviewer_prompt_carries_the_same_sentence(self):
         self.assertIn(flat(self.answer_format), flat(REVIEWER_PROMPT.read_text()))
+
+
+class TurnSummaryTests(unittest.TestCase):
+    def run_cli(self, *args):
+        import subprocess
+        return subprocess.run(
+            [sys.executable, str(BIN / "turn_summary.py"), *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_summarize_check_and_report_preserve_questions_and_full_reply(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "full.txt"
+            summary = Path(tmp) / "summary.txt"
+            store = Path(tmp) / "store"
+            body = "\n".join([f"Step {i}: completed verification check number {i} on the worker branch cleanly." for i in range(60)])
+            body += "\nShould we merge PR 1311 now?\nDo you want to keep the fallback enabled?\n"
+            full.write_text(body, encoding="utf-8")
+            before_bytes = full.read_bytes()
+            dry = self.run_cli("summarize", "--tab", "t56", "--turn", "42", "--full", str(full),
+                               "--store", str(store), "--summary-out", str(summary), "--dry-run")
+            self.assertEqual(dry.returncode, 0)
+            self.assertFalse(store.exists())
+            self.assertFalse(summary.exists())
+            live = self.run_cli("summarize", "--tab", "t56", "--turn", "42", "--full", str(full),
+                                "--store", str(store), "--summary-out", str(summary))
+            self.assertEqual(live.returncode, 0)
+            self.assertEqual(full.read_bytes(), before_bytes)
+            chk = self.run_cli("check", "--full", str(full), "--summary", str(summary))
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            self.assertIn("questions_in_full=2", chk.stdout)
+            self.assertIn("questions_in_summary=2", chk.stdout)
+            self.assertIn("missing_questions=0", chk.stdout)
+            self.assertIn("status=PASS", chk.stdout)
+            rep = self.run_cli("report", "--tab", "t56", "--store", str(store))
+            self.assertEqual(rep.returncode, 0)
+            self.assertTrue(rep.stdout.startswith(summary.read_text().strip()))
+            self.assertIn("Full transcript: hc read --lines 200 t56", rep.stdout)
+
+    def test_check_fails_when_question_dropped_or_missing_input(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "full.txt"
+            bad = Path(tmp) / "bad.txt"
+            full.write_text("Done with build.\nShould we ship this today?\n")
+            bad.write_text("Done with build.\n")
+            res = self.run_cli("check", "--full", str(full), "--summary", str(bad))
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("missing_questions=1", res.stdout)
+            self.assertIn("status=FAIL", res.stdout)
+            miss = self.run_cli("report", "--tab", "missing", "--store", str(Path(tmp) / "empty"))
+            self.assertNotEqual(miss.returncode, 0)
+            self.assertNotIn("Traceback", miss.stderr)
