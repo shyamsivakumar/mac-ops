@@ -16,6 +16,10 @@
     "p12_vendor_gate_cap_ablation": [
       "bin/models.py",
       "overnight/lane_driver.py"
+    ],
+    "p13_codemode_inbox_ablation": [
+      "bin/journal.py",
+      "pi/extensions/coordinator.ts"
     ]
   },
   "experiments": []
