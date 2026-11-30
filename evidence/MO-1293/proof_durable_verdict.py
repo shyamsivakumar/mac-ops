@@ -82,6 +82,8 @@ class counts:
 
 def main():
     import journal
+    import tempfile
+    import os
 
     # The close writes a `ticket_closed` row; a proof run must not touch the
     # live journal, so only that write is stubbed.
@@ -94,37 +96,60 @@ def main():
 
     reader = getattr(ticket, "recorded_pass", None)
     record = reader(REPO, PR, HEAD) if reader else None
-    print(f"durable record for {HEAD[:8]}: "
-          f"{json.dumps(record) if reader else 'this build has no durable reader'}")
+    print(f"live legacy record for {HEAD[:8]} (no recorded CHECK/PROVIDES lines): {json.dumps(record)}")
 
     calls = []
     outcome, out = close(ticket, HEAD, calls)
-    for line in out.strip().splitlines():
-        print(f"  print| {line}")
-    print(f"outcome: {outcome}")
-    print(f"issue close calls: {[cmd for cmd in calls if cmd[:2] == ['issue', 'close']]}")
+    print(f"legacy row without CHECK/PROVIDES outcome: {outcome}")
+    print(f"legacy issue close calls: {[cmd for cmd in calls if cmd[:2] == ['issue', 'close']]}")
 
-    other = "b" * 40
-    outcome, out = close(ticket, other, [])
-    print(f"head with no recorded PASS ({other[:8]}): {outcome}")
-    print(f"record for that head: {json.dumps(reader(REPO, PR, other)) if reader else 'none'}")
+    # Now test a durable journal row containing the recorded PROVIDES/CHECK/VERDICT lines.
+    proof_lines = f"PROVIDES: PASS {HEAD}\nCHECK: PASS {HEAD}\nVERDICT: PASS"
+    with tempfile.TemporaryDirectory() as scratch:
+        Path(scratch, "events-2026-11.jsonl").write_text(
+            json.dumps({
+                "v": 1, "ts": 1, "event": "gate_verdict", "actor": "lane", "repo": REPO,
+                "ticket": ISSUE, "pr": PR, "head": HEAD, "thread": THREAD, "kind": "gate",
+                "data": {"verdict": "PASS", "lines": proof_lines, "base": "main"},
+            }) + "\n"
+        )
+        old_dir = os.environ.get("COORD_JOURNAL_DIR")
+        os.environ["COORD_JOURNAL_DIR"] = scratch
+        try:
+            dur_calls = []
+            dur_outcome, dur_out = close(ticket, HEAD, dur_calls)
+            for line in dur_out.strip().splitlines():
+                print(f"  print| {line}")
+            print(f"durable row with CHECK/PROVIDES outcome: {dur_outcome}")
+            print(f"durable issue close calls: {[cmd for cmd in dur_calls if cmd[:2] == ['issue', 'close']]}")
 
-    # The lane reads the same record, so its close step is reached at all.
-    import lane_driver as lane
+            other = "b" * 40
+            o_outcome, _ = close(ticket, other, [])
+            print(f"head with no recorded PASS ({other[:8]}): {o_outcome}")
+            print(f"record for that head: {json.dumps(reader(REPO, PR, other)) if reader else 'none'}")
 
-    def gone(tool, args):
-        raise __import__("subprocess").CalledProcessError(
-            1, ["t3mcp"], output=json.dumps([{"type": "text", "text": '{"code": "thread_not_found"}'}]))
+            import lane_driver as lane
 
-    lane.t3 = gone
-    lane.DRY = True
-    if not hasattr(lane.gate_policy, "recorded_pass"):
-        print("this build has no lane reader either: the lane never reaches its close step")
-        return
-    ledger = {}
-    print(f"lane gate_verdict on {HEAD[:8]}: {lane.gate_verdict(REPO, PR, HEAD, 'main', ledger)[0]}")
-    print(f"lane gate_verdict on {other[:8]} (no record, no gate attempt): "
-          f"{lane.gate_verdict(REPO, PR, other, 'main', ledger)[0]}")
+            def gone(tool, args):
+                raise __import__("subprocess").CalledProcessError(
+                    1, ["t3mcp"], output=json.dumps([{"type": "text", "text": '{"code": "thread_not_found"}'}]))
+
+            lane.t3 = gone
+            lane.DRY = True
+            receipts = Path(scratch, "receipts.json")
+            receipts.write_text(json.dumps({f"gate:{REPO}#{PR}:{HEAD}": THREAD, f"base:{THREAD}": "main"}))
+            saved_receipts = lane.RECEIPTS
+            lane.RECEIPTS = str(receipts)
+            try:
+                print(f"lane gate_verdict on {HEAD[:8]} (durable lines): {lane.gate_verdict(REPO, PR, HEAD, 'main', {})[0]}")
+                print(f"lane gate_verdict on {other[:8]} (no record): {lane.gate_verdict(REPO, PR, other, 'main', {})[0]}")
+            finally:
+                lane.RECEIPTS = saved_receipts
+        finally:
+            if old_dir is None:
+                os.environ.pop("COORD_JOURNAL_DIR", None)
+            else:
+                os.environ["COORD_JOURNAL_DIR"] = old_dir
 
     # The live check reads a bold verdict as a PASS, so the record it writes
     # has to read back the same way.

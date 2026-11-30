@@ -924,12 +924,12 @@ def completion_boundary():
 
         exact(durable([row("gate_verdict", head, lines)]), ["close"])
         exact(durable([row("gate_verdict", "c" * 40, lines)]), [])
-        exact(durable([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), ["close"])
-        # A merge the lane did not make is no basis for the verdict-only row.
+        # A verdict-only PASS + merged row without recorded CHECK/PROVIDES lines must stay open.
+        exact(durable([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), [])
         exact(durable([row("gate_verdict", head, {"verdict": "PASS"}),
                        row("merged_outside_lane", head, {})]), [])
         # A thread that still exists is believed, never the journal.
-        exact(durable([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})], status="running"), [])
+        exact(durable([row("gate_verdict", head, lines)], status="running"), [])
         exact(durable([row("gate_verdict", head, {"verdict": "PASS"})]), [])
         exact(durable([row("merged", head, {})]), [])
         exact(durable([row("gate_verdict", head, {"verdict": "FAIL", "lines": ""})]), [])        # The newest record on the head decides: a later FAIL closes nothing,
@@ -970,7 +970,7 @@ def completion_boundary():
                 return lane.gate_verdict("shyamsivakumar/mac-ops", 20, head, "main", {})[0]
 
         exact(lane_verdict([row("gate_verdict", head, lines)]), "PASS")
-        exact(lane_verdict([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), "PASS")
+        exact(lane_verdict([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), "none")
         # A PASS another gate attempt wrote is not this thread's verdict.
         exact(lane_verdict([row("gate_verdict", head, lines, thread="T-other")]), "none")
         exact(lane_verdict([row("gate_verdict", "c" * 40, lines)]), "none")

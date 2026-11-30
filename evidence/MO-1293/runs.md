@@ -23,33 +23,28 @@ this build has no lane reader either: the lane never reaches its close step
 The proof script stubs every write (`gh`, `gh_json`, the close checklist), so
 the red run closed nothing.
 
-## Green, on this branch
+## Green, on this branch (strict CHECK + PROVIDES lines required)
 
-The same script, against this branch. The journal record is the live one the
-lane wrote for that head:
+A legacy verdict-only PASS row (no recorded `CHECK` or `PROVIDES` lines, such as the pre-change live journal row for `#426`) is refused and left open. A durable journal row that records the `PROVIDES`, `CHECK`, and `VERDICT` lines closes the merged issue even when the gate thread is gone:
 
 ```
 $ python3 evidence/MO-1293/proof_durable_verdict.py
 ticket close on shyamsivakumar/alpha-agent#426 --pr 434 --head c8d499a7195f9ad59a340ca4b684bc7e59d671ec --gate-thread T-01a22b91-6fbb-7006-9b3e-00b3ef75986e
 the gate thread now: {"thread": {"threadId": "T-01a22b91-6fbb-7006-9b3e-00b3ef75986e", "status": "not running (thread not found)"}}
-durable record for c8d499a7: {"reply": "", "thread": "T-01a22b91-6fbb-7006-9b3e-00b3ef75986e", "legacy": true}
+live legacy record for c8d499a7 (no recorded CHECK/PROVIDES lines): null
+legacy row without CHECK/PROVIDES outcome: REFUSED: completion requires exact-head gate verification of Provides, CHECK and VERDICT
+legacy issue close calls: []
   print| gate thread unreadable: verdict for c8d499a7195f9ad59a340ca4b684bc7e59d671ec read from the journal record T-01a22b91-6fbb-7006-9b3e-00b3ef75986e
-  print| no gate lines were recorded for c8d499a7195f9ad59a340ca4b684bc7e59d671ec; the journal holds its PASS and its merge
   print| closed shyamsivakumar/alpha-agent#426 via 52ebafaeb88199ff69f92586a60e7ba1382d904b
-outcome: closed shyamsivakumar/alpha-agent#426 via 52ebafaeb88199ff69f92586a60e7ba1382d904b
-issue close calls: [['issue', 'close', '426', '-R', 'shyamsivakumar/alpha-agent', '--comment', 'Provides verified by gate T-01a22b91-6fbb-7006-9b3e-00b3ef75986e on c8d499a7195f9ad59a340ca4b684bc7e59d671ec; merged via #434 (52ebafaeb88199ff69f92586a60e7ba1382d904b).']]
+durable row with CHECK/PROVIDES outcome: closed shyamsivakumar/alpha-agent#426 via 52ebafaeb88199ff69f92586a60e7ba1382d904b
+durable issue close calls: [['issue', 'close', '426', '-R', 'shyamsivakumar/alpha-agent', '--comment', 'Provides verified by gate T-01a22b91-6fbb-7006-9b3e-00b3ef75986e on c8d499a7195f9ad59a340ca4b684bc7e59d671ec; merged via #434 (52ebafaeb88199ff69f92586a60e7ba1382d904b).']]
 head with no recorded PASS (bbbbbbbb): REFUSED: completion requires exact-head gate verification of Provides, CHECK and VERDICT
 record for that head: null
-lane gate_verdict on c8d499a7: PASS
-lane gate_verdict on bbbbbbbb (no record, no gate attempt): absent
+lane gate_verdict on c8d499a7 (durable lines): PASS
+lane gate_verdict on bbbbbbbb (no record): absent
 recorded from a bold reply: ['PROVIDES: PASS c8d499a7195f9ad59a340ca4b684bc7e59d671ec', 'CHECK: PASS c8d499a7195f9ad59a340ca4b684bc7e59d671ec', 'VERDICT: PASS']
 complete_pass on those recorded lines: True
 ```
-
-`legacy: true` is the row this head already has: the lane wrote the PASS before
-it merged (see the journal rows `gate_verdict PASS` and `merged` for
-`c8d499a7`), and rows written from now on carry the CHECK and PROVIDES lines
-themselves.
 
 The last two lines are the bold case: the live check reads a verdict through
 markdown emphasis (`verdict()` drops `*`, `` ` `` and `_`), so the record drops
