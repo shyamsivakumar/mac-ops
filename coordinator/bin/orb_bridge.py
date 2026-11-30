@@ -114,8 +114,7 @@ def verdict_checks_head(report, head):
     lines = [line.strip() for line in report.splitlines() if line.strip()][-3:]
     check = next((line for line in lines if line.startswith("CHECK: ")), "")
     verdict = lines[-1] if lines else ""
-    return (check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL"
-            or check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"})
+    return check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL" or check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"}
 
 
 def thread_result(thread, status, text="", **fields):
