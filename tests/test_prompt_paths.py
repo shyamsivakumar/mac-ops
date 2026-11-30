@@ -565,7 +565,7 @@ class CoordqGateTest(unittest.TestCase):
                                      "a" * 40, False, model)
         self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture", code["message"])
 
-    def gatekeep(self, changed):
+    def gatekeep(self, changed, issue_labels=()):
         """The gate the queue's own gatekeeper would queue, for one file list."""
         import types
         from contextlib import redirect_stderr
@@ -587,6 +587,8 @@ class CoordqGateTest(unittest.TestCase):
                 return [dict(pull)]
             if endpoint.endswith("/comments?per_page=100"):
                 return [comment]
+            if endpoint.startswith(f"repos/{repo}/issues/"):
+                return {"labels": [{"name": name} for name in issue_labels]}
             if endpoint.startswith(f"repos/{repo}/commits/"):
                 return []
             raise AssertionError(f"unexpected endpoint {endpoint}")
@@ -624,6 +626,31 @@ class CoordqGateTest(unittest.TestCase):
         message = self.gatekeep(["tools/ticket"])
         self.assertIn("gh pr merge 7 -R shyamsivakumar/fixture --squash", message)
         self.assertNotIn("never auto-merges", message)
+        held = self.gatekeep(["tools/ticket"], issue_labels=("merge:shyam-review",))
+        self.assertIn("Shyam merges passed PRs himself", held)
+        self.assertNotIn("gh pr merge", held)
+
+    def test_backstop_gate_request_honors_ref_issue_shyam_review_and_defers(self):
+        coordq = self.coordq
+        head, repo = self.HEAD, self.REPO
+        pr = {"number": 7, "head": {"sha": head}, "base": {"ref": "main"},
+              "changed_files": 1, "labels": [],
+              "body": f"Refs #9\nBuilder check: PASS {head}\n"}
+        settings = {"key": "T", "projectId": "P"}
+        model = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+        with patch.object(coordq, "builder_thread_for_issue", return_value=None), \
+                patch.object(coordq, "backstop_model", return_value=model), \
+                patch.object(coordq, "publisher_checks", return_value=[]), \
+                patch.object(coordq, "gate_proof", return_value=("none", "", "")), \
+                patch.object(coordq, "gate_prompt_state", return_value=prompt_paths.CLEAR), \
+                patch.object(coordq, "partial_head", return_value=None), \
+                patch.object(coordq, "gate_sizes", return_value=None):
+            with patch.object(coordq, "gh_json", return_value={"labels": [{"name": "merge:shyam-review"}]}):
+                _key, args, _models = coordq.gate_request(repo, pr, settings, {}, {}, "me")
+                self.assertIn("Shyam merges passed PRs himself", args["message"])
+                self.assertNotIn("gh pr merge", args["message"])
+            with patch.object(coordq, "gh_json", return_value={"labels": None}):
+                self.assertIs(coordq.gate_request(repo, pr, settings, {}, {}, "me"), coordq.DEFER)
 
     def test_an_unreadable_file_list_defers_the_gate(self):
         """No queue entry means no brief, so no merge order can be written."""

@@ -964,6 +964,96 @@ def cmd_backfill(args):
         f"{name} {count}" for name, count in sorted(counts.items())))
 
 
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _eligible_build_ids(entries, ctype):
+    ok = [e for e in entries if "only" not in e or ctype in e["only"]]
+    return [e["id"] for e in ok if ctype in e.get("leads", ())] + [e["id"] for e in ok if ctype not in e.get("leads", ())]
+
+
+def _mean_or_none(vals):
+    return statistics.mean(vals) if vals and all(v is not None for v in vals) else None
+
+
+def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
+    if min_wins < 2:
+        raise ValueError("min_wins must be >= 2")
+    entries, by_type, wins = models_cfg.get("build") or [], collections.defaultdict(lambda: collections.defaultdict(list)), collections.defaultdict(collections.Counter)
+    distinct = list({json.dumps({**r, "results": sorted((r.get("results") or []), key=lambda x: json.dumps(x, sort_keys=True))}, sort_keys=True): r for r in runs}.values())
+    for run in distinct:
+        per = collections.defaultdict(dict)
+        for item in run.get("results") or []:
+            ctype, mid = item.get("card_type") or "standard", item.get("model")
+            if not mid:
+                continue
+            pr, cost, q = _num(item.get("pass_rate")), _num(item.get("cost_per_correct")), _num(item.get("quota_used"))
+            rec = {"pass_rate": pr, "cost_per_correct": cost, "quota_used": q, "pass_rate_per_quota": (pr / q) if (pr is not None and q and q > 0) else None}
+            by_type[ctype][mid].append(rec)
+            per[ctype][mid] = rec
+        for ctype, m_map in per.items():
+            ordered = _eligible_build_ids(entries, ctype)
+            leader = ordered[0] if ordered else None
+            lr = m_map.get(leader) or {}
+            if lr.get("pass_rate_per_quota") is None or lr.get("pass_rate") is None:
+                continue
+            for mid, r in m_map.items():
+                if mid != leader and mid in ordered and r["pass_rate_per_quota"] is not None and r["pass_rate"] is not None and r["pass_rate_per_quota"] > lr["pass_rate_per_quota"] * (1.0 + noise) and r["pass_rate"] >= lr["pass_rate"] - noise:
+                    wins[ctype][mid] += 1
+    rows, proposals = [], []
+    for ctype in sorted(by_type):
+        ordered = _eligible_build_ids(entries, ctype)
+        leader = ordered[0] if ordered else None
+        means = {m: (_mean_or_none([r["pass_rate_per_quota"] for r in rs]) or -1.0) for m, rs in by_type[ctype].items()}
+        best = max(wins[ctype].items(), key=lambda kv: (kv[1], means.get(kv[0], -1.0), kv[0]), default=(None, 0))
+        if best[0] and best[1] >= min_wins:
+            proposals.append({"card_type": ctype, "current_leader": leader, "proposed_leader": best[0], "clear_wins": best[1], "runs": len(distinct)})
+        for mid in sorted(by_type[ctype]):
+            rs, w = by_type[ctype][mid], wins[ctype][mid]
+            st = "PROPOSE_REORDER" if best[0] == mid and w >= min_wins else ("LEADER" if mid == leader else "1_WIN_HOLD" if w == 1 else "HOLD")
+            rows.append({"card_type": ctype, "model": mid, "runs": len(rs), "clear_wins": w, "status": st, **{k: _mean_or_none([r[k] for r in rs]) for k in ("pass_rate", "cost_per_correct", "pass_rate_per_quota")}})
+    return {"rows": rows, "proposals": proposals, "noise": noise, "min_wins": min_wins, "distinct_runs": len(distinct)}
+
+
+def cmd_quota(args):
+    if args.min_wins < 2:
+        sys.exit("quota: --min-wins must be at least 2")
+    canon = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "models.json"))
+    mpath = args.models or canon
+    models_cfg = json.loads(open(mpath).read())
+    runs = [json.loads(open(p).read()) for p in dict.fromkeys(os.path.realpath(p) for p in args.runs)]
+    res = quota_report(runs, models_cfg, noise=args.noise, min_wins=args.min_wins)
+    if args.propose_out:
+        if os.path.realpath(args.propose_out) in {os.path.realpath(mpath), canon}:
+            sys.exit("quota: refusing to overwrite live models.json; pass a separate --propose-out path")
+        if os.path.exists(args.propose_out):
+            sys.exit(f"quota: refusing to overwrite existing --propose-out path: {args.propose_out}")
+        if res["proposals"]:
+            prop = json.loads(json.dumps(models_cfg))
+            for p in res["proposals"]:
+                for e in prop.get("build", []):
+                    leads = [t for t in e.get("leads", []) if t != p["card_type"]] + ([p["card_type"]] if e["id"] == p["proposed_leader"] else [])
+                    if leads:
+                        e["leads"] = leads
+                    else:
+                        e.pop("leads", None)
+            prop.update({"_proposed_for_shyam_review": True, "_proposals": res["proposals"]})
+            try:
+                with open(args.propose_out, "x") as f:
+                    f.write(json.dumps(prop, indent=2))
+            except FileExistsError:
+                sys.exit(f"quota: refusing to overwrite existing --propose-out path: {args.propose_out}")
+    if args.json:
+        return print(json.dumps(res, indent=2))
+    fmt = lambda v, pat: "UNVERIFIED" if v is None else pat.format(v)  # noqa: E731
+    print(f"{'card_type':<12}{'model':<16}{'runs':>5}{'pass_rate':>12}{'$/correct':>13}{'pass/quota':>13}  status")
+    for r in res["rows"]:
+        print(f"{r['card_type']:<12}{r['model']:<16}{r['runs']:>5}{fmt(r['pass_rate'], '{:.1%}'):>12}{fmt(r['cost_per_correct'], '${:.4f}'):>13}{fmt(r['pass_rate_per_quota'], '{:.4f}'):>13}  {r['status']} (wins={r['clear_wins']})")
+    print(f"decision: HOLD_ORDER (no challenger beat leader on >= {res['min_wins']} runs)" if not res["proposals"] else
+          "\n".join(f"decision: PROPOSE_REORDER {p['card_type']}: {p['current_leader']} -> {p['proposed_leader']} ({p['clear_wins']}/{p['runs']} clear wins)" for p in res["proposals"]))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--date")
@@ -989,15 +1079,11 @@ def main():
     pareto = commands.add_parser("pareto")
     pareto.add_argument("--experiment", required=True)
     pareto.add_argument("--journal-dir")
+    quota = commands.add_parser("quota")
+    for flag, kw in (("--runs", {"nargs": "+", "required": True}), ("--models", {}), ("--propose-out", {}), ("--noise", {"type": float, "default": 0.10}), ("--min-wins", {"type": int, "default": 2}), ("--json", {"action": "store_true"})):
+        quota.add_argument(flag, **kw)
     args = parser.parse_args()
-    if args.command == "pareto":
-        cmd_pareto(args)
-    elif args.command == "compare":
-        cmd_compare(args)
-    elif args.command == "backfill":
-        cmd_backfill(args)
-    else:
-        cmd_report(args)
+    ({"quota": cmd_quota, "pareto": cmd_pareto, "compare": cmd_compare, "backfill": cmd_backfill}.get(args.command) or cmd_report)(args)
 
 
 if __name__ == "__main__":

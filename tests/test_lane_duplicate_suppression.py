@@ -124,55 +124,47 @@ class ReplayTests(unittest.TestCase):
         prs = [self.pr()]
         first, _ = self.pass_once({}, prs)
         self.assertTrue(first.startswith("#20 fix: "), first)
-        self.assertEqual(self.items(), [(self.title(), "t3_thread_send")])
+        self.assertEqual(self.items(), [(self.title(), "t3_thread_launch")])
         # The second pass has no ledger record: the queue is what holds.
         second, _ = self.pass_once({}, prs)
         self.assertIn("already holds this message", second)
-        self.assertEqual(self.items(), [(self.title(), "t3_thread_send")])
+        self.assertEqual(self.items(), [(self.title(), "t3_thread_launch")])
 
     def test_a_second_head_is_not_refused_while_the_first_is_queued(self):
-        # The gate finding: the message carries its head, so head B's findings
-        # are not read as a copy of head A's queued ones.
         first, _ = self.pass_once({}, [self.pr(head=HEAD)])
         second, _ = self.pass_once({}, [self.pr(head="b" * 40)])
         self.assertTrue(first.startswith("#20 fix: "), first)
         self.assertTrue(second.startswith("#20 fix: "), second)
-        self.assertEqual(self.items(), [(self.title(HEAD), "t3_thread_send"),
-                                        (self.title("b" * 40), "t3_thread_send")])
+        self.assertEqual(self.items(), [(self.title(HEAD), "t3_thread_launch"),
+                                        (self.title("b" * 40), "t3_thread_launch")])
 
     def test_two_heads_with_one_prefix_are_two_messages(self):
-        # The gate finding: a short head prefix can be shared, so the whole
-        # head is in the title. These two heads differ only in its last byte.
         first, second = "a" * 8 + "1" * 32, "a" * 8 + "2" * 32
         self.assertTrue(self.pass_once({}, [self.pr(head=first)])[0].startswith("#20 fix: "))
         after, _ = self.pass_once({}, [self.pr(head=second)])
         self.assertTrue(after.startswith("#20 fix: "), after)
-        self.assertEqual(self.items(), [(self.title(first), "t3_thread_send"),
-                                        (self.title(second), "t3_thread_send")])
+        self.assertEqual(self.items(), [(self.title(first), "t3_thread_launch"),
+                                        (self.title(second), "t3_thread_launch")])
 
     def test_a_message_whose_thread_finished_goes_out_again(self):
-        # The builder work is done and its thread is not live, so the record
-        # of the message is spent and the same message is allowed again.
         self.q.save({"next": 2, "items": [], "started": [{
-            "id": 1, "title": self.title(), "target": "live-builder",
-            "thread": "live-builder", "actionKey": "", "at": self.q.time.time()}]})
+            "id": 1, "title": self.title(), "target": f"fix:{REPO}#20:{HEAD}",
+            "thread": "fixer-1", "actionKey": "", "at": self.q.time.time()}]})
         with patch.object(self.q, "active_thread_ids", return_value=set()):
             again, _ = self.pass_once({}, [self.pr()])
         self.assertTrue(again.startswith("#20 fix: "), again)
-        self.assertEqual(self.items(), [(self.title(), "t3_thread_send")])
+        self.assertEqual(self.items(), [(self.title(), "t3_thread_launch")])
 
     def test_a_new_head_goes_out_once_the_builder_stopped(self):
-        # A head the builder is still working does not take a second copy of
-        # its own message, and another head is another message either way.
         self.q.save({"next": 2, "items": [], "started": [{
-            "id": 1, "title": self.title(), "target": "live-builder",
-            "thread": "live-builder", "actionKey": "", "at": self.q.time.time()}]})
-        with patch.object(self.q, "active_thread_ids", return_value={"live-builder"}):
+            "id": 1, "title": self.title(), "target": f"fix:{REPO}#20:{HEAD}",
+            "thread": "fixer-1", "actionKey": "", "at": self.q.time.time()}]})
+        with patch.object(self.q, "active_thread_ids", return_value={"fixer-1"}):
             same_head, _ = self.pass_once({}, [self.pr()])
             other_head, _ = self.pass_once({}, [self.pr(head="b" * 40)])
         self.assertIn("already holds this message", same_head)
         self.assertTrue(other_head.startswith("#20 fix: "), other_head)
-        self.assertEqual(self.items(), [(self.title("b" * 40), "t3_thread_send")])
+        self.assertEqual(self.items(), [(self.title("b" * 40), "t3_thread_launch")])
 
     def test_findings_already_with_a_running_builder_are_not_sent_again(self):
         head = self.pr()["headRefOid"]
@@ -180,6 +172,77 @@ class ReplayTests(unittest.TestCase):
         result, commands = self.pass_once(ledger, [self.pr()], status="running")
         self.assertTrue(result.startswith("skip "), result)
         self.assertEqual([c for c in commands if c[0] == self.lane.COORDQ], [])
+
+    def test_dropped_fix_and_check_actions_repick_with_fresh_thread(self):
+        head = self.pr()["headRefOid"]
+        self.q.save({"next": 9, "items": [], "failed": [
+            {"id": 7, "tool": "t3_thread_send", "title": "MO#20 gate findings"},
+            {"id": 8, "tool": "t3_thread_send", "title": "MO#20 check"},
+        ]})
+        ledger = {f"fix:{REPO}#20:{head}": "queued #7"}
+        with patch.object(self.lane, "QUEUE", self.q.path("queue.json")):
+            res, _ = self.pass_once(ledger, [self.pr()], builder="", reply="Major: fix foo\nVERDICT: FAIL")
+        self.assertIn("dropped retry", res)
+        queued = self.q.load()["items"][-1]
+        self.assertEqual(queued["tool"], "t3_thread_launch")
+        self.assertIn("Major: fix foo", queued["args"]["message"])
+        self.assertEqual(queued["args"]["clientRequestId"], f"fix:{REPO}#20:{head}:retry7")
+        self.assertEqual(queued["args"]["workspaceStrategy"],
+                         {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True})
+        check_ledger = {f"check:{REPO}#20:{head}": "queued #8"}
+        pr_no_check = self.pr(body="Refs #10\n")
+        with patch.object(self.lane, "QUEUE", self.q.path("queue.json")), \
+                patch.object(self.lane, "branch_on_origin", return_value=True):
+            res2, _ = self.pass_once(check_ledger, [pr_no_check], builder="")
+        self.assertIn("dropped retry", res2)
+        queued2 = self.q.load()["items"][-1]
+        self.assertEqual(queued2["tool"], "t3_thread_launch")
+        self.assertEqual(queued2["args"]["clientRequestId"], f"check:{REPO}#20:{head}:retry8")
+
+    def test_coordq_cmd_fix_launches_fresh_fixer_and_repicks_dropped_head(self):
+        head = self.HEAD if hasattr(self, "HEAD") else HEAD
+        key = f"fix:{REPO}#20:{head}"
+        self.q.save({"next": 5, "items": [], "failed": [{"id": 4, "tool": "t3_thread_send"}],
+                     "fixedHeads": {key: 4}})
+        receipts = Path(self.tmp.name) / "dispatch-receipts.json"
+        receipts.write_text(json.dumps({f"gate:{REPO}#20:{head}": "gate-1"}))
+        tickets = Path(self.tmp.name) / "tickets.json"
+        tickets.write_text(json.dumps({"repos": {REPO: {"key": "MO", "projectId": "proj-1"}}}))
+        pr_json = json.dumps({"state": "open", "head": {"sha": head, "ref": "builder/fixture"}, "body": ""})
+        gate_json = json.dumps({"items": [{"type": "assistant_message", "text": "Major: fix bar\nVERDICT: FAIL"}]})
+        fake_gh = type("R", (), {"returncode": 0, "stdout": pr_json, "stderr": ""})()
+        fixer = {"selection": {"instanceId": "codex", "model": "gpt-5.4"}}
+        with patch.object(self.q, "TICKETS_CONFIG", str(tickets)), \
+                patch.object(self.q.gh_gateway, "run", return_value=fake_gh), \
+                patch.object(self.q, "call", return_value=(0, gate_json)), \
+                patch.object(self.q.model_list, "first_available", return_value=fixer), \
+                redirect_stdout(io.StringIO()):
+            self.q.cmd_fix(argparse.Namespace(ref=f"{REPO}#20"))
+        loaded = self.q.load()
+        self.assertEqual(loaded["fixedHeads"][key], 5)
+        item = loaded["items"][-1]
+        self.assertEqual(item["tool"], "t3_thread_launch")
+        self.assertEqual(item["args"]["clientRequestId"], f"{key}:retry4")
+        self.assertIn("Major: fix bar", item["args"]["message"])
+        self.assertEqual(item["args"]["workspaceStrategy"],
+                         {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True})
+        # Verify rev-parse HEAD before --abbrev-ref HEAD reuses matching existing_worktree and rejects stale HEAD
+        pr_obj = json.loads(pr_json)
+        th_done = json.dumps({"thread": {"status": "completed", "worktreePath": "/tmp/wt"}})
+        with patch.object(self.q, "TICKETS_CONFIG", str(tickets)), \
+                patch.object(self.q.model_list, "first_available", return_value=fixer), \
+                patch.object(self.q, "call", return_value=(0, th_done)), \
+                patch.object(self.q.subprocess, "check_output", return_value=f".git/worktrees/w\n/repo/.git\n{head}\nbuilder/fixture\n") as co:
+            args_ok, _ = self.q._fresh_fix_args(REPO, 20, head, pr_obj, "b-1", "msg", key)
+            self.assertEqual(co.call_args[0][0][3:], ["rev-parse", "--git-dir", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD"])
+            self.assertEqual(args_ok["workspaceStrategy"], {"type": "existing_worktree", "worktreePath": "/tmp/wt"})
+        with patch.object(self.q, "TICKETS_CONFIG", str(tickets)), \
+                patch.object(self.q.model_list, "first_available", return_value=fixer), \
+                patch.object(self.q, "call", return_value=(0, th_done)), \
+                patch.object(self.q.subprocess, "check_output", return_value=".git/worktrees/w\n/repo/.git\n" + "0" * 40 + "\nbuilder/fixture\n"):
+            args_stale, _ = self.q._fresh_fix_args(REPO, 20, head, pr_obj, "b-1", "msg", key)
+            self.assertEqual(args_stale["workspaceStrategy"],
+                             {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True})
 
     def test_a_closed_pull_request_gets_no_message(self):
         pr = self.pr(body="Refs #10")
