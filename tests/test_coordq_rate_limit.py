@@ -53,7 +53,7 @@ class RateLimitCooldownTests(unittest.TestCase):
         self.block(PER_MINUTE)
         self.age_the_block(125)
         self.assertFalse(MODELS.is_blocked(self.selection))
-        self.assertIn(self.selection, [e["selection"] for e in MODELS.reviewers(["gpt-6.1-sol"])])
+        self.assertIn(self.selection, [e["selection"] for e in MODELS.reviewers(["minimax/MiniMax-M3"])])
         self.block({"error": {"message": "insufficient_quota"}})
         self.age_the_block(125)
         self.assertTrue(MODELS.is_blocked(self.selection))
