@@ -77,8 +77,24 @@ function checkClobber(cmd: string): string | undefined {
   return undefined;
 }
 
+// A lone coordq or t3mcp call carries a T3 message. Only two exact shapes are
+// treated as payload: plain words plus single-quoted strings (bash expands
+// nothing inside '...'), optionally ending in a quoted-delimiter heredoc whose
+// first closing line is the last line. Anything else is checked in full.
+const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*')";
+const CALL = new RegExp("^\\s*(?:coordq|t3mcp)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
+function dispatchText(cmd: string): string {
+  const lines = cmd.split("\n");
+  const head = lines[0].match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?$"));
+  if (!head) return cmd;
+  const words = lines[0].replace(/'[^']*'/g, "''");
+  if (!head[1]) return lines.length === 1 ? words : cmd;
+  const close = lines.findIndex((line, i) => i > 0 && line === head[1]);
+  return close === lines.length - 1 ? words : cmd;
+}
+
 function checkBash(cmd: string): string | undefined {
-  for (const [re, why] of DENY) if (re.test(cmd)) return why;
+  for (const [re, why] of DENY) if (re.test(re === DENY[0][0] ? dispatchText(cmd) : cmd)) return why;
   const rmWhy = checkRm(cmd);
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
