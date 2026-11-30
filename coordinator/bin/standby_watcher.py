@@ -118,16 +118,12 @@ def cmd_check_merge(args: argparse.Namespace) -> int:
     pout = Path(args.proof_out).resolve() if args.proof_out else None
     if pout and any(pout == (s := (store / f"{t}.json").resolve()) or (sys.platform == "darwin" and str(pout).lower() == str(s).lower()) or (s.exists() and pout.exists() and pout.samefile(s)) for t in (after, waiting)):
         die("--proof-out collides with tab store record")
-    rec = load_tab(store, after)
-    if rec is None:
+    if (rec := load_tab(store, after)) is None:
         die(f"no ingested turn for {after}")
-    sentence = has_merge_statement(rec.get("reply") or "")
-    proof = {
-        "proposed_send_to": waiting if sentence else None, "trigger": f"{after}_merge_sentence" if sentence else None,
-        "merge_polls": 0, "live_sends": 0,
-        "proposed_text": f"Tab {after} stated it merged ({sentence}); start waiting tab {waiting}." if sentence else None,
-    }
-    payload = json.dumps(proof, indent=2) + "\n"
+    s = has_merge_statement(rec.get("reply") or "")
+    payload = json.dumps({"proposed_send_to": waiting if s else None, "trigger": f"{after}_merge_sentence" if s else None,
+                          "merge_polls": 0, "live_sends": 0,
+                          "proposed_text": f"Tab {after} stated it merged ({s}); start waiting tab {waiting}." if s else None}, indent=2) + "\n"
     if args.proof_out and not args.dry_run:
         write_atomic(Path(args.proof_out), payload)
     print(payload.rstrip())
@@ -138,11 +134,9 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Standby watcher for cross-tab status and stated merges (SUM-3).")
     sub = p.add_subparsers(dest="cmd", required=True)
     for name, flags in (
-        ("ingest", (("--tab", True), ("--turn", "1"), ("--user", None), ("--user-file", None),
-                    ("--reply", None), ("--reply-file", None), ("--store", str(DEFAULT_STORE)), ("--dry-run", False))),
+        ("ingest", (("--tab", True), ("--turn", "1"), ("--user", None), ("--user-file", None), ("--reply", None), ("--reply-file", None), ("--store", str(DEFAULT_STORE)), ("--dry-run", False))),
         ("status", (("--tabs", True), ("--store", str(DEFAULT_STORE)))),
-        ("check-merge", (("--after-tab", True), ("--waiting-tab", True),
-                         ("--store", str(DEFAULT_STORE)), ("--proof-out", None), ("--dry-run", False))),
+        ("check-merge", (("--after-tab", True), ("--waiting-tab", True), ("--store", str(DEFAULT_STORE)), ("--proof-out", None), ("--dry-run", False))),
     ):
         sp = sub.add_parser(name)
         for flag, spec in flags:
