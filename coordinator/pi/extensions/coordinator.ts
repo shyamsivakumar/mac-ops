@@ -87,9 +87,10 @@ function dispatchText(cmd: string): string {
   const lines = cmd.split("\n");
   const head = lines[0].match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?$"));
   if (!head) return cmd;
-  if (!head[1]) return lines.length === 1 ? "coordq" : cmd;
+  const words = lines[0].replace(/'[^']*'/g, "''");
+  if (!head[1]) return lines.length === 1 ? words : cmd;
   const close = lines.findIndex((line, i) => i > 0 && line === head[1]);
-  return close === lines.length - 1 ? "coordq" : cmd;
+  return close === lines.length - 1 ? words : cmd;
 }
 
 function checkBash(cmd: string): string | undefined {
