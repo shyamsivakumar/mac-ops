@@ -38,22 +38,39 @@ PASS ticket cutter
 exit=0
 ```
 
-## Real ticket and real pull request data
+## Live issue and live pull request
 
-Build brief for this ticket, built by `ticket.assemble_brief` after `ticket.parse_ticket` and
-`ticket.resolve_models` on the live issue (same functions `ticket start` calls):
+`brief_proof.py` above is the isolated red/green check: it passes a fixed ticket dict and a fixed
+head, so it gives the same answer in any checkout. The print below is the live run, using the
+functions the two printers call: `ticket.fetch_issue` then `ticket.parse_ticket` then
+`ticket.resolve_models` then `ticket.assemble_brief` for the build brief, and `ticket.gate_brief`
+for the gate brief, on the real issue #1291 and the real open pull request alpha-agent#436.
 
 ```
+$ python3 - <<'PY'
+import importlib.machinery, sys
+sys.path.insert(0,'coordinator/bin')
+ticket = importlib.machinery.SourceFileLoader('ticket','coordinator/bin/ticket').load_module()
+cfg = ticket.load_config()
+repo = 'shyamsivakumar/mac-ops'
+issue = ticket.fetch_issue(repo, 1291)
+t = ticket.parse_ticket(cfg, repo, issue)
+b, r = ticket.resolve_models(cfg, t)
+t['builderAlias'], t['reviewerAlias'], t['builderSelection'] = b['id'], r['id'], b['selection']
+brief = ticket.assemble_brief(cfg, t, 'ticket:shyamsivakumar/mac-ops#1291:a1', issue)
+print("BUILD BRIEF rule line:", next(l for l in brief.splitlines() if l.startswith("Be empirical")))
+gate = ticket.gate_brief('shyamsivakumar/alpha-agent', {"key": "AA"}, 438, 436, "d245d78193686dab60a6ef6e5bc32e93c1cb2934", "main", False, False)
+lines = gate.splitlines()
+print("GATE BRIEF rule line:", next(l for l in lines if l.startswith("Be empirical")))
+print("GATE BRIEF last line:", lines[-1][:80])
+PY
 BUILD BRIEF rule line: Be empirical. Prove every claim by running it. The PR body quotes each proof command and its output lines for the exact head. Anything you did not run is marked UNVERIFIED, never stated as done.
-```
-
-Gate brief for alpha-agent#436 (open, head `d245d78193686dab60a6ef6e5bc32e93c1cb2934`), built by
-`ticket.gate_brief`, the function `ticket gate` calls:
-
-```
 GATE BRIEF rule line: Be empirical. Prove every claim by running it on the exact head. Each CHECK and PROVIDES line and each finding quotes the command you ran and the lines of output that show the result. A claim you did not run is marked UNVERIFIED. A finding without run evidence cannot be graded major.
 GATE BRIEF last line: Never call emp. Never print secrets.
 ```
+
+The head `d245d78193686dab60a6ef6e5bc32e93c1cb2934` is alpha-agent#436's head as read with
+`gh pr view 436 -R shyamsivakumar/alpha-agent --json state,isDraft,headRefOid` (OPEN, not a draft).
 
 The gate brief still ends on the same CHECK and VERDICT contract; no key, route or merge text moved.
 
@@ -74,5 +91,5 @@ does not set `reviewerAlias`, so the print exits with a traceback. `ticket start
 --print-brief` refuses because alpha-agent is not in the repo's `coordinator/config/tickets.json`.
 No ticket in any configured repo is startable right now (`stage:todo` lists are empty), and no
 mac-ops pull request is open, so the CLI gate printer has nothing to build either. The nearest
-equivalent is the pair of real-data prints above: the same functions the two printers call, with
-the real issue and the real pull request head.
+equivalent is the pair of live prints above: the same functions the two printers call, with the
+real issue and the real pull request head.
