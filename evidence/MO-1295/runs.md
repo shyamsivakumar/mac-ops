@@ -48,7 +48,7 @@ plain head key: gate:shyamsivakumar/sams-llm-wiki#336:3c8c19ee546bf66dd921f46dc7
 
 4. the automatic gatekeep retry
   first retry id: gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:gate-1:retry:1
-  retry that returned its own thread: 2026-11-30 12:28:18 gave up gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the retry returned the thread it replaced
+  retry that returned its own thread: 2026-11-30 12:36:43 gave up gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the retry returned the thread it replaced
 
 all assertions held
 ```
@@ -59,11 +59,22 @@ The isolated entry point the check runs stays green, and the two test modules
 over the touched code still pass unchanged:
 
 ```
-$ python3 coordinator/overnight/overnight selftest   # 38 PASS, exit 0
+$ COORDQ_DIR=$(mktemp -d) COORD_JOURNAL_DIR=$(mktemp -d) \
+    python3 coordinator/overnight/overnight selftest
+... 38 PASS
+$ echo $?
+0
+
 $ python3 -m unittest tests.test_ticket_gate_live tests.test_gatekeep_retry_limit
-Ran 33 tests in 0.714s
+Ran 33 tests in 0.401s
 OK
 ```
+
+## Check proof
+
+`python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1295/check-proof.md`
+passed on this head; the proof file is committed next to this note and records
+31 checks passed, none failed, none skipped.
 
 `python3 coordinator/overnight/selftest.py` run directly exits 1 on
 `FAIL no-parking: live filesystem forbidden` on `origin/main` as well: that
