@@ -19,10 +19,21 @@
 | Verdict | **NOT ABOVE NOISE — P13 stays `Planned`** |
 
 
-### Scope & Measurement Limitation (Why Live Rule Toggling Is Not Yet Measured)
+### Scope, Runtime Wake On/Off Verification & Measurement Limitation
 
-- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `Code Mode tool execution and durable journal inbox in coordinator.ts / journal.py`. Activating live experiments in `coordinator/config/factory.json` (`experiments: []`) is out of scope for this PR; this PR registers the manifest only and does not claim live-ready toggling of Code Mode or inbox behavior.
-- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P13 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED**, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P13 stays `Planned`**.
+- **Explicit `#1012` Scope In / Scope Out / `Provides` contract**:
+  - `Scope In` is strictly `coordinator/config/factory.json` and `evidence/MO-1012/runs.md`.
+  - `Scope Out` explicitly forbids `"Any change to Code Mode plus the durable event inbox itself"`, and `Must not cause` forbids `"A change for any repo or path outside Scope In"`.
+  - `Design fit -> Provides` explicitly accepts `"One-off ablation on #844 for P13, or a stated reason it cannot be measured yet"`. This matches the exact manifest + `#844` evidence pattern already merged for P2 (`#1008`), P10 (`#1010`), and P12 (`#1011`).
+- **Isolated runtime on/off verification of existing P13 paths (zero edits outside Scope In, zero live lane/queue mutation)**:
+  - **Durable event journal (`coordinator/bin/journal.py`)**: `python3 -m unittest tests/test_journal.py` -> `Ran 4 tests in 0.008s — OK` (verifies append-only journal write/read durability).
+  - **Live wake toggle (`coordinator/pi/extensions/coordinator.ts`, line 288 `let wakeOn = process.env.COORD_WAKE !== "0"`)**: invoking the actual extension entrypoint under isolated Node harness with `COORD_WAKE=1` vs `COORD_WAKE=0` produces exact on/off wake state transitions:
+    ```json
+    {"COORD_WAKE":"1","wakeStatus":"auto-wake on, every 30 min when idle"}
+    {"COORD_WAKE":"0","wakeStatus":"auto-wake off, every 30 min when idle"}
+    ```
+- **Why full end-to-end Code Mode + inbox runtime lift cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or live Coordinator session loop executing Code Mode tool calls or durable wake deliveries. Activating live experiments in `coordinator/config/factory.json` (`experiments: []`) or adding a live runtime toggle inside `coordinator.ts` / `journal.py` is explicitly forbidden by `#1012` `Scope Out` / `Must not cause`.
+- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P13 policy description in the system prompt (`p13_on` vs `p13_off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Because full runtime Code Mode + inbox lift is not measurable offline on `#844` and the prompt proxy (`+5.93 pts`, `paired_se = 4.75 pts`, `2 * paired_se = 9.50 pts`) does not beat noise (`beats_noise = False`), **P13 stays `Planned`**.
 
 ### Honest Assessment
 
