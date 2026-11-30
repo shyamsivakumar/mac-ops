@@ -22,6 +22,12 @@
 | `beats_noise` | **`False`** |
 | Verdict | **NOT ABOVE NOISE — P13 stays `Planned`** |
 
+
+### Scope & Measurement Limitation (Why Live Rule Toggling Is Not Yet Measured)
+
+- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `Code Mode tool execution and durable journal inbox in coordinator.ts / journal.py`. Activating live cluster A/B in `coordinator/config/factory.json` (`experiments: []`) is out of scope for this PR so production traffic stays unchanged; the arm is registered and ready for live activation.
+- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P13 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED** pending live cluster A/B, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P13 stays `Planned`**.
+
 ### Honest Assessment
 
 Directionally positive (`+5.93 pts`, winning 3/5 repeats and tying 2/5), but below the `2 * paired_se` noise band (`9.50 pts`, `beats_noise=False`). Per P18 and acceptance criterion 2, **P13 stays `Planned`** rather than being promoted to `Proven`.
