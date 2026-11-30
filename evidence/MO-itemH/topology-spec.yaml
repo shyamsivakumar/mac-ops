@@ -1,0 +1,85 @@
+# Coordinator topology sketch (data, not code) — Item H UPSTREAM
+# Report-only. Does not load in production.
+
+---
+version: 0.1
+primitives:
+  nested_spawn: t3_thread_launch | orb_dispatch
+  agent_messages: t3_thread_send | board cards | hc
+  shared_board: BOARD | decisions.json | coordq.queue | journal
+
+roles:
+  tick:
+    runtime: local
+    entry: coordinator/pi/bin/coord-tick
+    spawns: []
+    posts: [alerts, mark]
+  lane:
+    runtime: local
+    entry: coordinator/overnight/lane_driver.py
+    spawns: [builder]
+    reads: [board, gatedHeads, receipts]
+    on_gate_pass: merge_personal_or_stop
+  dispatcher:
+    runtime: local
+    entry: coordinator/bin/coordq
+    spawns: [builder, reviewer, fixer]
+    pool: slot_cap
+    enforces: [spend_cap, stall, cooldown]
+  builder:
+    model_from: models.build / taskType routes
+    workspace: worktree | orb
+  reviewer:
+    model_from: models.review  # Astra-first for mac-ops gates
+    spawns: []  # today; finding_crs would spawn confirmer/refuter
+    posts: [VERDICT, PROVIDES, CHECK]
+  gatekeep:
+    entry: coordq gatekeep
+    reads: [open PRs, receipts, dead gates]
+    spawns: [reviewer]
+    posts: [size status, gatedHeads]
+
+edges:
+  spawn:
+    - {from: tick, to: lane, when: schedule}
+    - {from: lane, to: dispatcher, when: start_or_continue}
+    - {from: dispatcher, to: builder, when: ticket_ready}
+    - {from: dispatcher, to: reviewer, when: gate_needed}
+    - {from: reviewer, to: confirmer, when: topology=finding_crs}  # proposed
+    - {from: reviewer, to: refuter, when: topology=finding_crs}    # proposed
+  message:
+    - {via: board, about: [Needs you, round caps, approvals]}
+    - {via: thread, about: [fix briefs, Continue fixing]}
+
+board_schema:
+  - pr_head
+  - finding_id
+  - topology_id
+  - role_brief
+  - synthesizer_verdict
+
+policies:
+  size: {max_runtime_lines: 150, max_code_files: 3}
+  round_cap: {max_gate_rounds: 3, waive_label: optional}
+  spend: {token_cap: from_config, stall_minutes: from_config}
+
+topologies:
+  default:
+    description: lane builder then single Astra gate
+    path: [lane, builder, gatekeep, reviewer]
+  finding_crs:
+    description: dswarm-style confirmer vs refuter + synthesizer per finding
+    path: [lane, builder, gatekeep, reviewer, confirmer, refuter, synthesizer]
+  drafter_critic:
+    description: builder draft then critic pass before gate
+    path: [lane, builder, critic, gatekeep, reviewer]
+  map_reduce_docs:
+    description: parallel section writers then synthesizer (docs/config cards)
+    path: [lane, writers*, synthesizer, gatekeep, reviewer]
+
+must_stay_hard:
+  - deny_rules_permissions
+  - spend_caps
+  - model_allowlist_per_role
+  - git_push_main_denial
+  - gh_pr_merge_denial_outside_personal
