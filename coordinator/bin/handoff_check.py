@@ -17,12 +17,15 @@ ALLOWED_PREFIXES = (
     "From Coordinator:",
 )
 EMPIRICAL_ALLOWED = {"be empirical", "prove it empirically", "be empirical: prove it empirically"}
-LINE_LEAD = re.compile(r"^\s*(?:#+\s+|[-*]\s+|\d+\.\s+)")
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 
 def normalize(sentence: str) -> str:
-    return re.sub(r"\s+", " ", sentence.strip()).rstrip(".!?")
+    return re.sub(r"\s+", " ", sentence.strip())
+
+
+def is_empirical_line(sentence: str) -> bool:
+    return normalize(sentence).rstrip(".!?").lower() in EMPIRICAL_ALLOWED
 
 
 def strip_prefix(text: str) -> str:
@@ -36,7 +39,7 @@ def strip_prefix(text: str) -> str:
 def sentences(text: str) -> list[str]:
     found: list[str] = []
     for raw_line in text.splitlines():
-        line = LINE_LEAD.sub("", raw_line).strip()
+        line = raw_line.strip()
         if line:
             found.extend(p.strip() for p in SENT_SPLIT.split(line) if p.strip())
     return found
@@ -47,7 +50,7 @@ def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]
     cand_sents = sentences(strip_prefix(candidate))
     approved_norm = [normalize(s) for s in approved_sents]
     cand_norm = [normalize(s) for s in cand_sents]
-    allow_empirical = any(n.lower() in EMPIRICAL_ALLOWED for n in approved_norm)
+    allow_empirical = any(is_empirical_line(s) for s in approved_norm)
     added: list[str] = []
     missing: list[str] = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, approved_norm, cand_norm).get_opcodes():
@@ -55,8 +58,7 @@ def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]
             missing.extend(approved_sents[i1:i2])
         if tag in ("insert", "replace"):
             for sent in cand_sents[j1:j2]:
-                norm = normalize(sent)
-                if norm and not (allow_empirical and norm.lower() in EMPIRICAL_ALLOWED):
+                if normalize(sent) and not (allow_empirical and is_empirical_line(sent)):
                     added.append(sent)
     return added, missing
 
