@@ -410,7 +410,7 @@ def gate_thread_missing(diagnostic):
     return coded(diagnostic)
 
 
-def read_dead_gate(queue, key):
+def read_dead_gate(queue, key, *, persist=False):
     """The recorded gate of a head and its thread read, or None when the head
     has no gate thread to judge. Read before any lock is taken.
 
@@ -419,6 +419,8 @@ def read_dead_gate(queue, key):
     thread_id = gate_thread_to_judge(queue, key, load_receipts())
     if thread_id is None:
         return None
+    if orb_bridge.is_amp_thread(thread_id):
+        return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "", timeout=T3MCP_TIMEOUT, persist=persist)
     code, out = call("t3_thread_read", {"threadId": thread_id, "maxCharsPerItem": 20000})
     if not code:
         return (thread_id, json.loads(out))
@@ -4058,7 +4060,7 @@ def cmd_gatekeep(a):
                 continue
             observed = load()
             adopted = lane_gated(load_receipts(), key)
-            dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
+            dead = read_dead_gate(observed, key, persist=not a.dry_run) if key in observed.get("gatedHeads", {}) or adopted else None
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
