@@ -22,6 +22,12 @@
 | `beats_noise` | **`False`** |
 | Verdict | **NOT ABOVE NOISE (negative `-2.37 * SE`) — P10 stays `Planned`** |
 
+
+### Scope & Measurement Limitation (Why Live Rule Toggling Is Not Yet Measured)
+
+- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `close_check.py / AGENT-RULES.md runtime close checklist`. Activating live cluster A/B in `coordinator/config/factory.json` (`experiments: []`) is out of scope for this PR so production traffic stays unchanged; the arm is registered and ready for live activation.
+- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P10 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED** pending live cluster A/B, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P10 stays `Planned`**.
+
 ### Honest Assessment
 
 Adding playbook and close-check prompt rules **regressed** `#844` decision-card accuracy by **`-17.78 pts`** (`paired_se=7.50 pts`, `min_detectable_lift=15.00 pts`, `beats_noise=False`, statistically negative at `-2.37 * SE`). Per P18 and acceptance criterion 2, **P10 stays `Planned`** and is NOT promoted to `Proven`; verbose playbook checklists hurt concise option-selection on the `#844` card distribution.
