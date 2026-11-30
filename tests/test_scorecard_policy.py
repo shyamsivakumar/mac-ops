@@ -60,10 +60,11 @@ class TestScorecardQuota(unittest.TestCase):
             td = Path(td)
             mp = td / "models.json"
             mp.write_text(json.dumps(cfg))
-            paths = [(td / f"r{i}.json") for i in range(len(runs))]
-            for p, d in zip(paths, runs):
+            args_r = []
+            for i, d in enumerate(runs):
+                p = td / f"r{i}.json"
                 p.write_text(json.dumps(d))
-            args_r = [str(p) for p in paths]
+                args_r.append(str(p))
             if dup:
                 (td / "cp.json").write_text(json.dumps(runs[0]))
                 args_r += [args_r[0], str(td / "cp.json")]
