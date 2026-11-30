@@ -59,16 +59,19 @@ class GateReviewerTests(unittest.TestCase):
         self.assertEqual(self.q.gate_model([], exclude_vendors=("openai",)), ASTRA)
 
     def test_prereview_still_rotates_and_skips_the_builder_vendor(self):
-        kimi = self.q._pick_reviewer(["gpt-6.2-sol"])
-        self.assertEqual(self.m.vendor_of(kimi), "moonshot")
-        self.m.block_provider(KIMI, time.time() + 600)
-        self.assertEqual(self.m.vendor_of(self.q._pick_reviewer(["gpt-6.2-sol"])), "google")
+        # Astra-only reviews (2026-11-30): an OpenAI builder's prereview is Opus,
+        # API first, then the subscription; any other builder gets Astra.
+        self.assertEqual(self.q._pick_reviewer(["gpt-6.2-sol"]), OPUS)
+        self.m.block_provider(OPUS, time.time() + 600)
+        self.assertEqual(self.q._pick_reviewer(["gpt-6.2-sol"]), {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+        self.assertEqual(self.m.vendor_of(self.q._pick_reviewer(["claude-sonnet-5"])), "openai")
 
     def test_every_gate_vendor_blocked_falls_back_to_the_rotated_rule(self):
         for sel in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
             self.m.block_provider(sel, time.time() + 600)
-        self.assertIsNotNone(self.q.gate_model(["gpt-6.2-sol"]))
-        self.assertNotIn(self.m.vendor_of(self.q.gate_model(["gpt-6.2-sol"])), ("openai", "anthropic"))
+        # No other vendor reviews any more, so the gate defers instead of
+        # falling back to the builder's vendor.
+        self.assertIsNone(self.q.gate_model(["gpt-6.2-sol"]))
 
     def test_unreadable_table_uses_only_last_good_reviewers(self):
         # The production failure surface is the table read itself.
@@ -86,22 +89,21 @@ class GateReviewerTests(unittest.TestCase):
             unreadable.assert_called()
         # Vendor lookups need a readable table; the choices were made without one.
         self.assertNotEqual(self.m.vendor_of(picked), "moonshot")
-        self.assertIsNotNone(fallback)
-        self.assertNotIn(self.m.vendor_of(fallback), ("openai", "anthropic"))
+        self.assertIsNone(fallback)
         with patch.object(self.q, "LAST_REVIEW_MODELS", None), patch.object(self.m, "load", side_effect=OSError("unreadable")):
             self.assertIsNone(self.q.gate_model([]))
 
     def test_cached_fallback_keeps_builder_vendor_without_table_reads(self):
         self.q.gate_model([])
-        selections = (ASTRA, ASTRA_SUB, OPUS,
-                      {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
-        blocked = {self.m.identity(selection) for selection in selections}
+        # Only the other vendor (Anthropic) is blocked; Astra stays available but is
+        # the builder's vendor, so the cached fallback must refuse it.
+        blocked = {self.m.identity(OPUS), self.m.identity({"instanceId": "claudeAgent", "model": "claude-opus-5-5"})}
         with (patch.object(self.m, "in_order", side_effect=OSError("unreadable")),
-              patch.object(self.m, "blocked_identities", return_value=blocked),
               patch.object(self.m, "load", side_effect=OSError("unreadable"))):
-            selection = self.q.gate_model(["gpt-6.2-sol"], key="gate:o/r#7:" + "a" * 40)
-        self.assertIsNotNone(selection)
-        self.assertNotIn(self.m.vendor_of(selection), ("openai", "anthropic"))
+            selection = self.q.cached_gate_reviewer(["gpt-6.2-sol"], blocked, "gate:o/r#7:" + "a" * 40, ())
+            open_pick = self.q.cached_gate_reviewer(["gpt-6.2-sol"], set(), "gate:o/r#7:" + "a" * 40, ())
+        self.assertIsNone(selection)
+        self.assertEqual(open_pick, OPUS)
 
     def test_table_failure_does_not_hide_a_persisted_block(self):
         self.q.gate_model([])

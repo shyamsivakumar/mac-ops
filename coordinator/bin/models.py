@@ -20,7 +20,6 @@ end. The reader drops an entry whose model is no longer listed in `models.json`.
 import contextlib
 import datetime
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -523,32 +522,13 @@ def vendor_of(model):
     return None
 
 
-def _rotate_by_vendor(entries_list, key):
-    """Deterministically rotate vendor groups by `key`, preserving intra-vendor order."""
-    if key is None or len(entries_list) < 2:
-        return entries_list
-    order = []
-    groups = {}
-    for entry in entries_list:
-        vendor = entry["vendor"]
-        if vendor not in groups:
-            order.append(vendor)
-            groups[vendor] = []
-        groups[vendor].append(entry)
-    if len(order) < 2:
-        return entries_list
-    offset = int(hashlib.sha256(str(key).encode()).hexdigest(), 16) % len(order)
-    rotated = order[offset:] + order[:offset]
-    return [entry for vendor in rotated for entry in groups[vendor]]
-
-
 def reviewers(builder_models=(), preferred=None, blocked=None, key=None, exclude_vendors=()):
     """The gate reviewers a build may use, in order.
 
     A reviewer of the builder's vendor (or in `exclude_vendors`) is skipped,
     and so is a blocked one. A builder model of unknown vendor excludes nothing.
-    When `key` is set and `preferred` is None, eligible vendor groups rotate
-    deterministically by `key`."""
+    The list order holds: Astra first, Opus only after it (2026-11-30). `key`
+    no longer rotates vendors; it stays in the signature for callers."""
     blocked = blocked_identities() if blocked is None else blocked
     vendors = ({vendor_of(m) for m in builder_models} | set(exclude_vendors)) - {None}
     eligible = [
@@ -556,11 +536,11 @@ def reviewers(builder_models=(), preferred=None, blocked=None, key=None, exclude
         for e in in_order("review", preferred)
         if e["vendor"] not in vendors and identity(e["selection"]) not in blocked
     ]
-    return _rotate_by_vendor(eligible, key) if preferred is None else eligible
+    return eligible
 
 
 def distinct_vendor_reviewers(builder_models=(), blocked=None, key=None, exclude_vendors=()):
-    """First unblocked non-builder reviewer per distinct vendor, in rotated order."""
+    """First unblocked non-builder reviewer per distinct vendor, in list order."""
     seen = set()
     picked = []
     for entry in reviewers(builder_models, blocked=blocked, key=key, exclude_vendors=exclude_vendors):

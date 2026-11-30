@@ -20,24 +20,26 @@ def review_selection(q, entry_id):
 
 class ReviewerVendorSplitTest(unittest.TestCase):
     def test_vendor_split(self):
+        # Reviews run on Astra only (2026-11-30): every builder gets Astra,
+        # except an OpenAI builder, which gets Opus.
         q = load_coordq()
-        kimi = review_selection(q, "kimi")
-        neon = review_selection(q, "neon")
+        astra = review_selection(q, "astra-api")
+        opus = review_selection(q, "opus-api")
         for model, expected, excluded_vendor in [
-            ('claude-sonnet-5', kimi, 'anthropic'),
-            ('gpt-6.1-sol', kimi, 'openai'),
-            ('o4-mini', kimi, 'openai'),
-            ('openai-codex/o3', kimi, 'openai'),
-            ('gpt-6.1-terra', kimi, 'openai'),
-            ('gpt-5.6-luna', kimi, 'openai'),
-            ('morph/morph-kimik31', neon, 'moonshot'),
-            ('gemini-4-neon', kimi, 'google'),
-            ('grok-4.7', kimi, 'xai'),
-            ('minimax/MiniMax-M3', kimi, None),
-            ('deepseek-v4', kimi, None),
-            ('glm-5', kimi, None),
-            ('cursor', kimi, None),
-            ('unknown', kimi, None),
+            ('claude-sonnet-5', astra, 'anthropic'),
+            ('gpt-6.1-sol', opus, 'openai'),
+            ('o4-mini', opus, 'openai'),
+            ('openai-codex/o3', opus, 'openai'),
+            ('gpt-6.1-terra', opus, 'openai'),
+            ('gpt-5.6-luna', opus, 'openai'),
+            ('morph/morph-kimik31', astra, 'moonshot'),
+            ('gemini-4-neon', astra, 'google'),
+            ('grok-4.7', astra, 'xai'),
+            ('minimax/MiniMax-M3', astra, None),
+            ('deepseek-v4', astra, None),
+            ('glm-5', astra, None),
+            ('cursor', astra, None),
+            ('unknown', astra, None),
         ]:
             with self.subTest(model=model):
                 self.assertEqual(q.reviewer_model([model]), expected)
@@ -48,30 +50,29 @@ class ReviewerVendorSplitTest(unittest.TestCase):
                     )
                 with patch.object(q, "builder_models", return_value=[model]):
                     self.assertEqual(q.backstop_model({}, []), review_selection(q, "astra-api"))
+        self.assertEqual({e["vendor"] for e in q.model_list.entries("review")}, {"openai", "anthropic"})
 
     def test_prereview_exclusion_and_vote3_diversity_and_wants_rules(self):
         q = load_coordq()
         key = "gate:o/r#42:" + "c" * 40
         pre_vendor = q.model_list.vendor_of(q.reviewer_model(["gpt-6.2-sol"], key=key))
         gate_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=(pre_vendor,))
-        self.assertNotEqual(q.model_list.vendor_of(gate_sel), pre_vendor)
-        self.assertNotEqual(q.model_list.vendor_of(gate_sel), "openai")
-        # When exclude_vendors eliminates all non-builder reviewers, fall back to non-builder set.
-        all_others = ("moonshot", "google", "xai", "anthropic")
-        fallback_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=all_others)
+        # With Astra-only reviews an OpenAI builder has one other vendor left
+        # (Anthropic), so the prereview and the fallback share it; neither is OpenAI.
+        self.assertEqual(pre_vendor, "anthropic")
+        self.assertEqual(q.model_list.vendor_of(gate_sel), "anthropic")
+        fallback_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=("anthropic",))
         self.assertIsNotNone(fallback_sel)
         self.assertNotEqual(q.model_list.vendor_of(fallback_sel), "openai")
-        # Multi-voter ballots spread across 3 distinct non-builder vendors.
         base_ballots = [
             {"title": f"gate {i}", "modelSelection": gate_sel}
             for i in range(3)
         ]
         diverse = q.diversify_ballots(base_ballots, ["gpt-6.2-sol"], key)
         vendors = [q.model_list.vendor_of(b["modelSelection"]) for b in diverse]
-        self.assertEqual(len(set(vendors)), 3)
         self.assertNotIn("openai", vendors)
         # Typed build launches on models shared with review (e.g. neon) keep agent rules.
-        neon = review_selection(q, "neon")
+        neon = next(e["selection"] for e in q.model_list.entries("build") if e["id"] == "neon")
         self.assertTrue(q.wants_rules({"message": "build", "taskType": "risky", "modelSelection": neon}))
         self.assertFalse(q.wants_rules({"message": "review", "taskType": "review", "modelSelection": neon}))
         self.assertFalse(q.wants_rules({"message": "legacy gate", "modelSelection": review_selection(q, "astra-sub")}))

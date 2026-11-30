@@ -176,30 +176,6 @@
   ],
   "review": [
     {
-      "id": "kimi",
-      "selection": {
-        "instanceId": "pi",
-        "model": "morph/morph-kimik31"
-      },
-      "vendor": "moonshot"
-    },
-    {
-      "id": "neon",
-      "selection": {
-        "instanceId": "antigravity",
-        "model": "gemini-4-neon"
-      },
-      "vendor": "google"
-    },
-    {
-      "id": "grok",
-      "selection": {
-        "instanceId": "cursor",
-        "model": "grok-4.7"
-      },
-      "vendor": "xai"
-    },
-    {
       "id": "astra-api",
       "selection": {
         "instanceId": "openai-api",
@@ -274,7 +250,7 @@
   "rules": {
     "every build type (standard, risky, design, large, ui, research, rca, chore)": "use the build list in order, led per type by `leads` and limited by `only`: risky, rca, design and hard run Sol at max reasoning first, then Neon (`antigravity/gemini-4-neon`), then the `router` Morph DeepSeek V4.1 Flash chain, then Cursor auto; quick, chore, standard, ui and research run the `router` Morph DeepSeek chain first (Kimi K3.1 stays out), then Cursor auto, then Terra",
     "fix and finish rounds": "use the fix list in order: Sol at max reasoning first, then the `router` entry on its standard chain, then Cursor auto",
-    "reviewer vendor must differ from the builder's executed vendor": "skip review entries of the same vendor; independent reviews rotate across unblocked non-builder vendors (Kimi K3.1, Neon, Grok 4.7, Astra, Opus) and keep prereview and gate on distinct vendors when available",
+    "reviewer vendor must differ from the builder's executed vendor": "skip review entries of the same vendor. Reviews run on Astra only (Shyam, 2026-11-30); Opus is the fallback only when Astra is blocked or the builder is OpenAI. Kimi K3.1, Neon and Grok were removed after Kimi gates died on Morph's 24,290 uncached input tokens per minute limit (40 of 76 runs in 30 hours, each first request about 45k tokens)",
     "a provider that fails with no credits, usage limit or auth": "is skipped for all callers until its hourly probe answers",
     "builder:<id> label": "tries that entry first, then the list",
     "panel": "runs only when Shyam asks for one (Fable on request); nothing starts a panel on its own",
