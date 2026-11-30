@@ -28,12 +28,6 @@ def merge_repos():
 
 MERGE_REPOS = merge_repos()
 
-# The sentence a prompt pull request ends on: it never merges itself.
-PROMPT_NO_MERGE = (
-    "This pull request changes prompt, skill or playbook files, and a change like that never "
-    "auto-merges (Shyam): do not merge. Stop at the verdict and report it; Shyam merges a passing one himself."
-)
-
 NO_LATER_MERGE = " This thread never merges this pull request later, whoever asks, and reports the request instead."
 
 
@@ -265,7 +259,7 @@ def report_for_builder(report):
     return report + "\n\nFindings from the verdict block:\n" + "\n".join(lines)
 
 
-PROMPT_CLOSE_NOTHING = " Do not close the issue either: the merge that would close it is Shyam's."
+PROMPT_SCOPE = " This pull request's task is prompt, skill or playbook text."
 
 
 def brief_base(message, head):
@@ -295,14 +289,13 @@ def manual_gate_ending():
 def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None):
     import proof_file
     mode = merge_mode(repo, settings, ascend_override)
-    merge = (PROMPT_NO_MERGE + NO_LATER_MERGE if prompt else
-             "Ascend repo: do not merge; stop at the verdict." if mode == "ascend" else
+    merge = ("Ascend repo: do not merge; stop at the verdict." if mode == "ascend" else
              f"If and only if CHECK and VERDICT are PASS on {head}, run `gh pr merge {number} -R {repo} --squash --match-head-commit {head}`; report the merge commit or refusal.")
     provides_ask = (f"Verify every Provides claim from the ticket on head {head}. A ticket with no Provides section has "
                     f"no claims, so it passes this check trivially. Include the exact line `PROVIDES: PASS {head}` before "
                     f"the final CHECK and VERDICT lines whenever every claim holds, and `PROVIDES: FAIL {head}` with "
                     f"`VERDICT: FAIL` when one does not. A PASS reply without the PROVIDES line is read as no verdict.")
-    lane = mode == "lane" and not prompt
+    lane = mode == "lane"
     if lane:
         merge = ("Do not merge or fast-forward main: the lane does both on your verdict. Nothing closes the issue." if partial is not None else
                  "Do not merge, close the issue or fast-forward main: the lane does all three on your verdict.") + NO_LATER_MERGE
@@ -312,14 +305,13 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
                     "`git merge --ff-only origin/main` there; when no worktree has main checked out, run `git fetch origin main:main`. "
                     "Report `git rev-parse main origin/main` (one hash twice) or the exact refusal. Fast-forward no other repository.")
     close = ("" if lane else
-             PROMPT_CLOSE_NOTHING if prompt else
              " Ascend repo: do not close the issue." if mode == "ascend" else
              f" Only when that merge produced a merge commit, verify every Provides claim from the ticket on that merge commit and report the commit SHA, evidence and result for each claim. If any Provides claim is false, missing or unverified, close nothing and report the refusal. "
              f"Before the close, run the close checklist: `python3 coordinator/bin/close_check.py --repo {repo} --pr {number}"
              + (f" --issue {issue}" if issue is not None else "") + "` (the coordinator's mac-ops checkout holds it). "
              "If it ends `RESULT: FAIL`, send the work back to the builder with the failing item it names, close nothing, and report the refusal. "
              f"Only after every Provides claim passes on the merge commit and the checklist passes, close the ticket: run `gh issue close {issue} -R {repo} --comment \"VERDICT: PASS. Merged via #{number} (<merge commit sha>).\"` with <merge commit sha> the merge commit you reported, or read it with `gh pr view {number} -R {repo} --json mergeCommit --jq .mergeCommit.oid` when the merge output did not give it. On VERDICT: FAIL, or when the merge did not happen, close nothing.")
-    if partial is not None and close and not prompt and mode != "ascend":
+    if partial is not None and close and mode != "ascend":
         close = " Close nothing: this pull request is partial, so the issue stays open."
     if issue is None:
         close = " No ticket is associated with this PR; close no issue."
@@ -334,7 +326,7 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
                                     proof, proof_path)
     if sizes:
         proof_text += "\n" + sizes
-    message = f"""{label} {'review only' if prompt else 'review and merge'} · #{number} {head}
+    message = f"""{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}
 Type: review gate · finish in 4 minutes. Task: {task}
 Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`. Check out nothing. Do NOT rerun the suite.
 {check}

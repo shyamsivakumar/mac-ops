@@ -1,14 +1,18 @@
 """The changed paths that decide a pull request waits for Shyam.
 
-Shyam's rule: a prompt, skill or playbook change never auto-merges. On
-2026-11-17 the gate merged such a pull request (mac-ops #542) because nothing
-in the gate path looked at the paths it changed. The list lives here once,
-and both the gate brief builder and the lane driver read it, so the two
-cannot disagree about which pull requests stop at the verdict.
+Shyam's rule, 2026-11-30: a prompt, skill or playbook change merges on its
+gate PASS like any other change, and loop code keeps its release label.
+Before that, prompt text never auto-merged (2026-11-17, Refs #543), because
+nothing in the gate path looked at the paths a pull request changed and the
+gate merged one (mac-ops #542). The list lives here once, and both the gate
+brief builder and the lane driver read it, so the two cannot disagree about
+which pull requests the lane holds.
 
 A path is prompt text when its file name is one of the prompt files or when
 one of its directories is a prompt directory. The match is by path, never by
-the words in the diff or the ticket.
+the words in the diff or the ticket. A list that carries loop code as well as
+prompt text waits for the loop label: loop code cannot ride a prompt edit past
+it.
 """
 
 import subprocess
@@ -147,12 +151,17 @@ def prompt_scan(paths):
 
     An unreadable list (None) is UNKNOWN, never CLEAR: its caller retries or
     defers the gate, because CLEAR lets the pull request merge.
+
+    Loop code that is not prompt text decides the answer before prompt text
+    does, so a prompt edit cannot carry loop code past its release label.
+    Prompt text that lives under `coordinator/` is still prompt text: a
+    playbook, an agent rule or a reviewer prompt merges on its verdict.
     """
     if paths is None:
         return UNKNOWN
-    if prompt_change(paths):
-        return HOLD
-    return LOOP_HOLD if any(is_loop_path(path) for path in paths) else CLEAR
+    if any(is_loop_path(path) and not is_prompt_path(path) for path in paths):
+        return LOOP_HOLD
+    return HOLD if prompt_change(paths) else CLEAR
 
 
 def one_object(value):
