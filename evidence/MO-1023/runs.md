@@ -1,0 +1,35 @@
+# MO-1297 / #1023 · P18 Promotion Gate Runs
+
+- **llmwiki file**: `source/docs/reference/harness-manifesto.md` (branch `feat/p18-harness-manifesto`, `python3 scripts/ci_acceptance.py` -> `ACCEPTANCE_OK all`)
+- **mac-ops script**: `scripts/check_manifesto_status.py` (`92` lines, `ruff check` clean)
+
+## Verbatim Check Output
+
+### 1. Real manifesto (`0 Proven, 13 Planned, 14 Idea`)
+
+```text
+$ python3 scripts/check_manifesto_status.py ~/Code/.worktrees/llmwiki/p18-manifesto/source/docs/reference/harness-manifesto.md
+MANIFESTO_OK: 0 Proven, 13 Planned, 14 Idea
+```
+
+### 2. Scratch-copy rejection (red) & supported Proven acceptance (green)
+
+Run against temporary copies in `/tmp` (repo untouched):
+
+```text
+bad_no_evidence rc=1
+MANIFESTO_FAIL: 1 Proven, 12 Planned, 14 Idea
+  - line 20: P2 marked Proven without #844 evidence link, noise band, judge validation note
+bad_missing_judge rc=1
+MANIFESTO_FAIL: 1 Proven, 12 Planned, 14 Idea
+  - line 20: P2 marked Proven without judge validation note
+good_proven rc=0
+MANIFESTO_OK: 1 Proven, 12 Planned, 14 Idea
+```
+
+### 3. Lint
+
+```text
+$ ruff check scripts/check_manifesto_status.py
+All checks passed!
+```
