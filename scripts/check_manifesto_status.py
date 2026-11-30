@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Check the personal agent harness manifesto status table (P18, MO-1297 / #1023).
 
-Refuses any Proven row lacking a #844 evidence link, a noise band, or a judge
-validation note. Also enforces that all 27 principles (P1..P27) are listed once
-with a valid status in {Proven, Planned, Idea}.
+Refuses any Proven row lacking a specific #844 result link, a numeric noise band
+tied to that result, or an affirmative judge validation note. Also enforces that
+all 27 principles (P1..P27) are listed once with a status in {Proven, Planned, Idea}.
 """
 
 import argparse
@@ -16,9 +16,30 @@ VALID_STATUSES = ("Proven", "Planned", "Idea")
 EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
-LINK_RE = re.compile(r"(?:https?://\S+|evidence/\S+|runs\.md|climb_log\.jsonl|\[[^\]]+\]\([^)]+\))", re.I)
-NOISE_RE = re.compile(r"(?:noise|paired_se|\bse\b|±|\+/-|\bci\b).*\d|\d.*(?:noise|paired_se|\bse\b|±|\+/-|\bci\b)", re.I)
-JUDGE_RE = re.compile(r"(?:judge[^|]{0,40}valid|valid[^|]{0,40}judge|shyam[^|]{0,40}valid|\btpr\b|\btnr\b)", re.I)
+RESULT_LINK_RE = re.compile(
+    r"(?:https?://\S+|\[[^\]]+\]\((?:https?://[^)\s]+|[^)\s]*/[^)\s]+)\)|(?:evidence|coordinator/evals)/[A-Za-z0-9._/-]+)",
+    re.I,
+)
+NOISE_NEG_RE = re.compile(r"\b(?:no|without|missing|unmeasured)\s+(?:noise(?:\s+band)?|paired_se|\bse\b|\bci\b)", re.I)
+NOISE_VAL_RE = re.compile(
+    r"(?:(?:±|\+/-)\s*\d+(?:\.\d+)?|"
+    r"(?:paired_se|2\s*\*\s*se|noise(?:\s+band)?|\bse\b|\bci\b)\s*(?:=|:|of)?\s*[+-]?\d+(?:\.\d+)?|"
+    r"\d+(?:\.\d+)?\s*(?:pts?|pp|%)?\s*(?:paired_se|noise\s+band|\bse\b))",
+    re.I,
+)
+JUDGE_NEG_RE = re.compile(
+    r"\b(?:judge[^|;,.]{0,20}(?:not|un|never)\s*[- ]?(?:validated|verified|checked)|"
+    r"(?:not|un|never)\s*[- ]?(?:validated|verified|checked)[^|;,.]{0,20}judge|"
+    r"no\s+judge\s+validation)\b",
+    re.I,
+)
+JUDGE_AFFIRM_RE = re.compile(
+    r"(?:\bjudge\s+(?:validated|verified|checked)\b|"
+    r"\b(?:shyam|human)[- ]validated\b|"
+    r"\bvalidated\s+(?:against|by|with)\s+(?:shyam|human|judge)\b|"
+    r"\b(?:agreement|tpr|tnr)\s*(?:=|:)?\s*\d+(?:\.\d+)?%?)",
+    re.I,
+)
 
 
 def parse_manifesto(text):
@@ -53,8 +74,7 @@ def check_manifesto(path):
     target = Path(path)
     if not target.is_file():
         return {status: 0 for status in VALID_STATUSES}, [f"manifesto file not found: {target}"]
-    text = target.read_text(encoding="utf-8")
-    rows, errors = parse_manifesto(text)
+    rows, errors = parse_manifesto(target.read_text(encoding="utf-8"))
     counts = {status: 0 for status in VALID_STATUSES}
     for lineno, pid, _, status, _, evidence in rows:
         if status in counts:
@@ -62,12 +82,13 @@ def check_manifesto(path):
         if status != "Proven":
             continue
         missing = []
-        if not re.search(r"#844\b", evidence) or not LINK_RE.search(evidence):
+        if not re.search(r"#844\b", evidence) or not RESULT_LINK_RE.search(evidence):
             missing.append("#844 evidence link")
-        if not NOISE_RE.search(evidence):
-            missing.append("noise band")
-        if not JUDGE_RE.search(evidence):
-            missing.append("judge validation note")
+        cleaned = re.sub(r"#\d+\b", "", evidence)
+        if NOISE_NEG_RE.search(cleaned) or not NOISE_VAL_RE.search(cleaned):
+            missing.append("numeric noise band")
+        if JUDGE_NEG_RE.search(evidence) or not JUDGE_AFFIRM_RE.search(evidence):
+            missing.append("affirmative judge validation note")
         if missing:
             errors.append(f"line {lineno}: {pid} marked Proven without {', '.join(missing)}")
     return counts, errors

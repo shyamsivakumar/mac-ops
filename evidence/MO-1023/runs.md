@@ -33,3 +33,12 @@ MANIFESTO_OK: 1 Proven, 12 Planned, 14 Idea
 $ ruff check scripts/check_manifesto_status.py
 All checks passed!
 ```
+
+## Adversarial Refusal Check
+
+Scratch copy with `P2 | ... | Proven | #1009 | #844 runs.md — no noise band; judge not validated`:
+```text
+exit=1
+MANIFESTO_FAIL: 1 Proven, 12 Planned, 14 Idea
+  - line 20: P2 marked Proven without #844 evidence link, numeric noise band, affirmative judge validation note
+```
