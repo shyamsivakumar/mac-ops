@@ -53,6 +53,18 @@ class AnswerFormatTests(unittest.TestCase):
     def test_the_reviewer_prompt_carries_the_same_sentence(self):
         self.assertIn(flat(self.answer_format), flat(REVIEWER_PROMPT.read_text()))
 
+    def test_best_of_25_only_on_non_trivial_tickets(self):
+        for kind in ("design", "large"):
+            brief = self.ticket.assemble_brief(
+                {}, {"body": "Plan it.", "url": "https://fixture/2", "reviewerAlias": "astra-api", "type": kind},
+                "fixture-run", {"comments": []})
+            self.assertIn(self.ticket.BEST_OF_25_SKILL_PATH, brief)
+        for kind in ("standard", "chore", "quick"):
+            brief = self.ticket.assemble_brief(
+                {}, {"body": "Small fix.", "url": "https://fixture/3", "reviewerAlias": "astra-api", "type": kind},
+                "fixture-run", {"comments": []})
+            self.assertNotIn(self.ticket.BEST_OF_25_SKILL_PATH, brief)
+
 
 class TurnSummaryTests(unittest.TestCase):
     def run_cli(self, *args):
