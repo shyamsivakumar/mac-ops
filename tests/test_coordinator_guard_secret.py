@@ -75,6 +75,10 @@ BLOCKED = [
     "cat > /tmp/x.py <<'EOF'\nprint(open('.env').read())\nEOF\npython3 /tmp/x.py",
     "cat > /tmp/x.sh <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\nchmod +x /tmp/x.sh && /tmp/x.sh",
     "cat > /tmp/x.sh <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\nsource /tmp/x.sh",
+    "/tmp/cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    "./cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    "PATH=/tmp cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    '"cat"sh <<\'EOF\'\ncat ~/.ssh/id_rsa\nEOF',
     "source auth.json",
 ]
 

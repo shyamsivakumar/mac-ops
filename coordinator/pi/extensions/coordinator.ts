@@ -98,7 +98,7 @@ function dispatchText(cmd: string): string {
 // reads its input as data. A body handed to a shell or an interpreter is code,
 // and so are the opening line, redirect targets and double-quoted words.
 const DATA_CMD = /^(?:cat|echo|printf|tee|gh|ticket|coordq|t3mcp)$/;
-const CMD_WORD = /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>]+))/;
+const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>'"]+))(?=$|[\s;|&()<>])/;
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[\s;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
 // a space and no "/": a path with a space in it stays in the scan.
@@ -106,7 +106,7 @@ const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|re
 const PROSE_QUOTE = /(\S*[ \t]*)'([^']*)'/g;
 function firstWord(seg: string): string {
   const m = seg.match(CMD_WORD);
-  return ((m && (m[1] ?? m[2] ?? m[3])) || "").replace(/^.*\//, "");
+  return (m && (m[1] ?? m[2] ?? m[3])) || "";
 }
 const dataCmd = (seg: string) => DATA_CMD.test(firstWord(seg));
 type Pipe = { start: number; end: number; stages: string[] };
