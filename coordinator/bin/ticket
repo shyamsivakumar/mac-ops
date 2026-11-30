@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, size_numbers, size_text
+from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, recorded_pass, size_numbers, size_text, thread_is_gone
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
@@ -1634,6 +1634,11 @@ RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/r
 RESEARCH_SKILL_LINE = (
     f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
 )
+BEST_OF_25_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/best-of-25/SKILL.md"
+BEST_OF_25_SKILL_LINE = (
+    f"Planning skill: for this non-trivial ticket, read and follow `{BEST_OF_25_SKILL_PATH}` before building."
+)
+BEST_OF_25_TYPES = frozenset(("design", "large"))
 
 
 def brief_prefix():
@@ -1655,6 +1660,8 @@ def assemble_brief(cfg, t, request_id, issue):
         head.append(f"Run id: `{request_id}`")
     if t.get("type") == "research":
         head.append(RESEARCH_SKILL_LINE)
+    if t.get("type") in BEST_OF_25_TYPES:
+        head.append(BEST_OF_25_SKILL_LINE)
     parts = [brief_prefix()]
     if bar_visible(t):
         parts.append(builder_bar_section())
@@ -2326,7 +2333,7 @@ def cmd_close(a):
     if repo.split("/")[0] != "shyamsivakumar":
         raise Refuse("issue completion is personal repositories only")
     pull = gh_json(["pr", "view", str(a.pr), "-R", repo, "--json",
-                    "state,headRefOid,body,mergeCommit"])
+                    "state,headRefOid,body,mergeCommit,baseRefName"])
     if (pull.get("state") != "MERGED" or pull.get("headRefOid") != a.head
             or refs_issue(repo, pull.get("body")) != number
             or not (pull.get("mergeCommit") or {}).get("oid")):
@@ -2340,9 +2347,22 @@ def cmd_close(a):
     replies = [item.get("text", "").rstrip() for item in report.get("items", [])
                if item.get("type") == "assistant_message"]
     reply = replies[-1] if replies else ""
-    if not complete_pass(reply, a.head) and not (
-            complete_pass(reply, a.head, provides=False)
-            and prompt_pull(repo, a.pr) == prompt_paths.HOLD):
+
+    def accepted(text):
+        if complete_pass(text, a.head):
+            return True
+        return prompt_pull(repo, a.pr) == prompt_paths.HOLD and complete_pass(text, a.head, provides=False)
+
+    # The lane writes the lines it read to the journal, so a gone thread's
+    # exact-head PASS is still the verdict. A thread that answered stands.
+    from_journal = False
+    if not accepted(reply) and not replies and thread_is_gone(report):
+        record = recorded_pass(repo, a.pr, a.head, pull["baseRefName"])
+        if record and record.get("thread") == a.gate_thread:
+            reply = record["reply"]
+            from_journal = True
+            print(f"gate thread unreadable: verdict for {a.head} read from the journal record {a.gate_thread}")
+    if not (complete_pass(reply, a.head) if from_journal else accepted(reply)):
         raise Refuse("completion requires exact-head gate verification of Provides, CHECK and VERDICT")
     merge = pull["mergeCommit"]["oid"]
     close_check = close_check_module()
