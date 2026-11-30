@@ -3633,6 +3633,12 @@ def root_workspace():
     result, actions = send_to({"status": "running", "worktreePath": worktree})
     exact(result, "receipt")
     exact(actions, ["send"])
+    # A settled thread cannot accept sends (thread_not_sendable), so it
+    # reroutes to a fresh worktree even when its status is completed.
+    result, actions = send_to({"status": "completed", "settled": True, "worktreePath": worktree})
+    exact(result, "fresh (old settled): receipt")
+    exact(actions, ["fresh"])
+    assert "timeout 900" in lane.check_step("shyamsivakumar/alpha-agent", "evidence/check-proof.md")
     # The other lane paths keep their own routing: a thread in a shared
     # checkout still takes their work.
     result, actions = send_to({"status": "running", "worktreePath": root}, git=root_git,
