@@ -40,7 +40,7 @@ Before routing a heavy job to `m1`, run a single bounded probe (`ssh -o BatchMod
 1. **Reachability**: SSH exits 0 without interactive auth.
 2. **Disk headroom**: free space on `/` or `/System/Volumes/Data` >= 15 GiB (aligned with `docs/m1-ci-box.md` alert floor; note `docs/m1-ci-box.md` records `m1` needed cleanup to stay above 15–25% free).
 3. **Load guard**: `m1` 1-minute load average below configurable cap (default `8.0` for M1 8-core).
-4. **Tooling/repo mirror**: target bare mirror or worktree root exists under `~/Code/.ci-mirrors/<repo>` and can `git fetch origin <sha>` cleanly.
+4. **Tooling & repo mirror**: verify target bare mirror/worktree root exists under `~/Code/.ci-mirrors/<repo>`, `git fetch origin <sha>` succeeds, and every runner tool required by the target repo's check profile (`python3`, `git`, `ruff`/`uvx`, `java` + `tla2tools.jar` for `mac-ops`, `amp` where required) is executable on the configured `PATH`.
 
 ### 3.4 Execution Contract on `m1`
 
@@ -51,22 +51,25 @@ Before routing a heavy job to `m1`, run a single bounded probe (`ssh -o BatchMod
 
 ## 4. Failure & Fallback Behavior
 
+Every placement outcome — remote pass/fail, fallback to local `heavy`, or deferral — records **exactly one** structured journal row (`kind: "offmac_check"`, fields: `job_id`, `repo`, `sha`, `target`, `outcome`, `reason`, `elapsed_s`) via `coordinator/bin/journal.py` at final completion (never duplicate rows for probe failure + fallback).
+
 | Failure Mode | Behavior |
 |---|---|
-| `m1` SSH unreachable / timeout (>10s) | Mark `m1` unhealthy in a 5-minute local TTL cache (`~/.coordinator/m1-health.json`), log `OFFMAC fallback: m1 unreachable`, and fall back to local serialized `heavy` execution if primary Mac 1m load < local threshold (else park/defer for next pass — never crash or drop the job). |
-| `m1` disk < 15 GiB or load >= cap | Refuse remote placement, log reason, fall back to local `heavy` (if primary Mac load permits) or defer with an `m1-degraded` info note. |
-| Mid-run SSH disconnect | Exit non-zero (`OFFMAC_TRANSPORT_ERROR`), never report PASS, clean stale remote worktrees older than 2 hours on next probe, retry once locally or next pass. |
+| `m1` SSH unreachable / timeout (>10s) | Mark `m1` unhealthy in a 5-minute local TTL cache (`~/.coordinator/m1-health.json`), fall back to local serialized `heavy` execution if primary Mac 1m load < local threshold (else defer to next pass — never crash or drop the job), and emit **exactly one** journal row recording `target: "local_fallback"` or `target: "deferred"` with `reason: "m1_unreachable"`. |
+| `m1` disk < 15 GiB or load >= cap | Refuse remote placement, fall back to local `heavy` (if primary Mac load permits) or defer with an `m1-degraded` info note, and emit **exactly one** journal row with `reason: "m1_low_disk"` or `"m1_high_load"`. |
+| Missing runner tool / dependency on `m1` (e.g., `python3`, `java`, `tla2tools.jar`, `ruff`/`uvx`, `amp`, or repo mirror absent) | Probe returns `status: "missing_tool"` naming the absent binary/artifact and caches the missing-tool reason for 5 minutes (no partial remote run). Immediately fall back to local serialized `heavy` execution when primary Mac 1m load < local threshold, or defer when local `heavy` is busy/overloaded; emit **exactly one** journal row (`target: "local_fallback"` or `"deferred"`, `reason: "missing_tool:<name>"`). |
+| Mid-run SSH disconnect | Exit non-zero (`OFFMAC_TRANSPORT_ERROR`), never report PASS, clean stale remote worktrees older than 2 hours on next probe, retry once locally or next pass, and emit **exactly one** journal row for the final outcome. |
 | Bad input (unknown repo, non-hex SHA, excluded repo like Ascend/`cairn`/`strata`) | Fail closed with exit code 2 before SSH invocation; never run arbitrary shell strings on `m1`. |
 | Multi-job contention | Remote lock serializes heavy jobs on `m1` (`WAITING: m1 heavy busy`, matching local `heavy` contract) so two heavy runs never collide. |
 
 ## 5. Implementation Slices (`<=150` Runtime Lines / `<=3` Code Files Each)
 
 1. **Slice 1 — Health Probe & Placement Helper** (~90 lines, 2 files: `coordinator/bin/offmac.py`, `tests/test_offmac.py` -> or existing test file per repo rule):
-   - Pure placement decision (`placement_target`), `m1` SSH probe parser, 5-minute TTL cache, fail-closed validation, unit tests for unreachable/low-disk/high-load/excluded-repo cases.
+   - Pure placement decision (`placement_target`), `m1` SSH probe parser (including runner-tool presence checks), 5-minute TTL cache, fail-closed validation, unit tests for unreachable/low-disk/high-load/missing-tool/excluded-repo cases.
    - Zero live schedule changes; feature flag `COORD_OFFMAC_CHECKS=0` by default.
 2. **Slice 2 — Remote Check Runner (`offmac run`)** (~120 lines, 2 files: `coordinator/bin/offmac.py`, `coordinator/bin/heavy` or caller):
-   - Ephemeral detached worktree execution on `m1` with `flock` serialization, `timeout 900`, proof capture, and local `heavy` fallback on `m1` unavailability.
-   - Dry-run proof on `mac-ops` HEAD comparing local vs `m1` check output.
+   - Ephemeral detached worktree execution on `m1` with `flock` serialization, `timeout 900`, proof capture, and local `heavy` fallback on `m1` unavailability or missing runner tools (recording exactly one journal row per run).
+   - **Dry-run isolation contract (`offmac run --dry-run`)**: forces read-only execution by redirecting `COORD_QUEUE_PATH`, `COORD_BOARD_PATH`, and `COORD_JOURNAL_PATH` to an ephemeral `mkdtemp` scratch directory, skipping all `coordq` / board / journal writes on live paths, and printing the placement + proof diff to stdout. Slice 2 proof MUST snapshot `sha256` and `mtime` before and after `--dry-run` for the live queue (`~/.coordinator/queue/queue.json`), live board (`~/Code/coordinator/decisions.json`), and live journal (`~/.coordinator/journal.jsonl`) and assert all three are byte-identical / untouched.
 3. **Slice 3 — Gatekeep / Scheduled Check Opt-In + 24h Watch** (~60 lines, 2 files: `coordinator/bin/coordq`, `coordinator/launchd/...`):
    - Wire `COORD_OFFMAC_CHECKS=1` into one low-risk repo check first (`mac-ops` or `strategy-replay-workbench`), with a 24-hour `loop/watch-*.md` window and stop rules (rollback = flip `COORD_OFFMAC_CHECKS=0`).
 
