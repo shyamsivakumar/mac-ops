@@ -1039,7 +1039,11 @@ def cmd_quota(args):
                     else:
                         e.pop("leads", None)
             prop.update({"_proposed_for_shyam_review": True, "_proposals": res["proposals"]})
-            open(args.propose_out, "w").write(json.dumps(prop, indent=2))
+            try:
+                with open(args.propose_out, "x") as f:
+                    f.write(json.dumps(prop, indent=2))
+            except FileExistsError:
+                sys.exit(f"quota: refusing to overwrite existing --propose-out path: {args.propose_out}")
     if args.json:
         return print(json.dumps(res, indent=2))
     fmt = lambda v, pat: "UNVERIFIED" if v is None else pat.format(v)  # noqa: E731
