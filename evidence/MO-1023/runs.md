@@ -42,3 +42,16 @@ exit=1
 MANIFESTO_FAIL: 1 Proven, 12 Planned, 14 Idea
   - line 20: P2 marked Proven without #844 evidence link, numeric noise band, affirmative judge validation note
 ```
+
+Scratch copy with `P2 | ... | Proven | #1009 | #844 https://example.org/ noise band=2; agreement=0%` (arbitrary external URL + bare `agreement=0%` without judge/Shyam validation):
+```text
+exit=1
+MANIFESTO_FAIL: 1 Proven, 12 Planned, 14 Idea
+  - line 20: P2 marked Proven without #844 evidence link, affirmative judge validation note
+```
+
+Scratch copy with `P2 | ... | Proven | #1009 | #844 evidence/MO-1009/runs.md — lift +12.0 pts, paired_se=4.0; Shyam-validated judge`:
+```text
+exit=0
+MANIFESTO_OK: 1 Proven, 12 Planned, 14 Idea
+```
