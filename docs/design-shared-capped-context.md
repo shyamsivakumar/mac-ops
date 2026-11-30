@@ -94,7 +94,7 @@ Planned migration (in Slice 2–3, only after design approval):
 - **Over-cap write**: `context_store.py write` refuses with exit 2 and leaves the existing file byte-identical (no silent truncation).
 - **Absent `context/` store at boot**: `context_store.py boot-pack` refuses unbounded legacy `notes.md` boot and prints the initialization command, preserving the `<= 48,000`-char ceiling unconditionally.
 - **Missing `STATE.md` on new task**: `init-task` creates the template atomically in one write; readers seeing a missing `STATE.md` report `STATE: uninitialized` rather than crashing.
-- **Invalid task key / path traversal (`../evil`)**: reject any task ID not matching `^[A-Za-z0-9._-]+$` before constructing paths.
+- **Invalid task key / path traversal (`../evil`, `.`, `..`)**: reject `.` and `..` explicitly, require every task ID to match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (disallowing leading dots and path separators), and verify `os.path.realpath(target)` stays strictly inside `os.path.realpath(context/tasks/)` before constructing or writing any path.
 - **Concurrent refresh + tick read**: atomic `os.replace` guarantees readers never observe half-written files.
 
 ## 6. Implementation Slices (`<=150` Runtime Lines / `<=3` Code Files Each)
