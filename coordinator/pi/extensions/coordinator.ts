@@ -93,15 +93,10 @@ function dispatchText(cmd: string): string {
   return close === lines.length - 1 ? words : cmd;
 }
 
-// The sensitive-file rule looks at what a command would open, not at prose. A
-// heredoc body is text when its delimiter is quoted and the command it feeds
-// reads its input as data. A body handed to a shell or an interpreter is code,
-// and so are the opening line, redirect targets and double-quoted words.
-const DATA_CMD = /^(?:cat|cd|echo|mkdir|printf|tee|ticket|coordq|t3mcp)$/;
+// Sensitive-file rule scans paths commands open, not quoted-heredoc/prose payloads.
+const DATA_CMD = /^(?:cat|cd|echo|mkdir|printf|pwd|tee|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&()<>])/;
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
-// A quoted word is text when a flag or a dispatch call carries it and it holds
-// a space and no "/": a path with a space in it stays in the scan.
 const PROSE_FLAG = /^(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
 const FILE_FLAG = /^(?:-[Ffio]|--(?:[a-z0-9-]+-)?(?:file|path|input|output|template))$/i;
 const firstWord = (seg: string) => { const m = seg.match(CMD_WORD); return (m && (m[1] ?? m[2] ?? m[3])) || ""; };
@@ -118,20 +113,12 @@ type Pipe = { start: number; end: number; stages: string[] };
 function listPipelines(line: string): Pipe[] | undefined {
   const pipes: Pipe[] = [];
   let stages: string[] = [], pipeStart = 0, segStart = 0, wordStart = true;
-  const finish = (end: number, next: number) => {
-    stages.push(line.slice(segStart, end));
-    pipes.push({ start: pipeStart, end, stages });
-    stages = []; pipeStart = segStart = next; wordStart = true;
-  };
+  const finish = (end: number, next: number) => { stages.push(line.slice(segStart, end)); pipes.push({ start: pipeStart, end, stages }); stages = []; pipeStart = segStart = next; wordStart = true; };
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
     if (c === "\\") { if (i + 1 >= line.length || isBlank(line.slice(i + 1))) return undefined; i++; wordStart = false; continue; }
     if (c === "#" && wordStart) { finish(i, i); return pipes; }
-    if (c === "'" || c === '"') {
-      const end = c === "'" ? line.indexOf("'", i + 1) : skipDQ(line, i, true);
-      if (end < 0) return undefined;
-      i = end; wordStart = false; continue;
-    }
+    if (c === "'" || c === '"') { const end = c === "'" ? line.indexOf("'", i + 1) : skipDQ(line, i, true); if (end < 0) return undefined; i = end; wordStart = false; continue; }
     if (c === "(" || c === ")" || c === "`" || (wordStart && (c === "{" || c === "}"))) return undefined;
     if (c === ";") { finish(i, i + 1); continue; }
     if (c === "&") {
@@ -141,19 +128,14 @@ function listPipelines(line: string): Pipe[] | undefined {
     }
     if (c === "|") {
       if (line[i + 1] === "|") { finish(i, i + 2); i++; continue; }
-      stages.push(line.slice(segStart, i));
-      if (line[i + 1] === "&") i++;
-      segStart = i + 1; wordStart = true; continue;
+      stages.push(line.slice(segStart, i)); if (line[i + 1] === "&") i++; segStart = i + 1; wordStart = true; continue;
     }
     wordStart = /[ \t;|&()<>]/.test(c);
   }
   finish(line.length, line.length);
   return pipes;
 }
-const dataPipeline = (line: string, at: number) => {
-  const p = listPipelines(line)?.find((x) => x.start <= at && at < x.end);
-  return Boolean(p && p.stages.length > 0 && p.stages.every(dataCmd));
-};
+const dataPipeline = (line: string, at: number) => { const p = listPipelines(line)?.find((x) => x.start <= at && at < x.end); return Boolean(p && p.stages.length > 0 && p.stages.every(dataCmd)); };
 type Heredoc = { dash: string; delim: string; at: number };
 function heredocOf(line: string): Heredoc | "unsafe" | undefined {
   let found: Heredoc | undefined, wordStart = true;
@@ -161,16 +143,11 @@ function heredocOf(line: string): Heredoc | "unsafe" | undefined {
     const c = line[i];
     if (c === "\\") { i++; wordStart = false; continue; }
     if (c === "#" && wordStart) return found;
-    if (c === "'" || c === '"') {
-      const end = c === "'" ? line.indexOf("'", i + 1) : skipDQ(line, i);
-      if (end < 0) return "unsafe";
-      i = end; wordStart = false; continue;
-    }
+    if (c === "'" || c === '"') { const end = c === "'" ? line.indexOf("'", i + 1) : skipDQ(line, i); if (end < 0) return "unsafe"; i = end; wordStart = false; continue; }
     if (c === "<" && line[i + 1] === "<" && line[i - 1] !== "<" && line[i + 2] !== "<") {
       const m = found ? null : line.slice(i).match(OPERATOR);
       if (!m) return "unsafe";
-      found = { dash: m[1], delim: m[2] ?? m[3], at: i };
-      i += m[0].length - 1; wordStart = false; continue;
+      found = { dash: m[1], delim: m[2] ?? m[3], at: i }; i += m[0].length - 1; wordStart = false; continue;
     }
     wordStart = /[ \t;|&()<>]/.test(c);
   }
@@ -183,11 +160,7 @@ function maskSeg(seg: string, allowPrint = true): string {
   let out = "", prev = "", redir = false, endFlags = false, i = 0;
   while (i < seg.length) {
     if (seg[i] === " " || seg[i] === "\t") { out += seg[i++]; continue; }
-    if (seg[i] === "<" || seg[i] === ">") {
-      let j = i;
-      while (j < seg.length && /[<>|&]/.test(seg[j])) j++;
-      out += seg.slice(i, j); redir = true; i = j; continue;
-    }
+    if (seg[i] === "<" || seg[i] === ">") { let j = i; while (j < seg.length && /[<>|&]/.test(seg[j])) j++; out += seg.slice(i, j); redir = true; i = j; continue; }
     let j = i, qStart = -1, qEnd = -1, eqPos = -1, clean = true;
     while (j < seg.length && !/[ \t<>]/.test(seg[j])) {
       if (seg[j] === "\\") { clean = false; j += Math.min(2, seg.length - j); }
@@ -210,22 +183,28 @@ function maskSeg(seg: string, allowPrint = true): string {
 const writesFile = (stages: string[]) => stages.some((s) => firstWord(s) === "tee" || />/.test(s.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, "")));
 function maskProse(line: string): string {
   const pipes = listPipelines(line);
-  if (!pipes) return rawScan(line);
-  return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map((s) => maskSeg(s, !writesFile(p.stages)))).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
+  return !pipes ? rawScan(line) : pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map((s) => maskSeg(s, !writesFile(p.stages)))).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
 }
 const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!|alias|shopt|eval|source|\.)$/;
 const isOpenScope = (pipes: Pipe[] | undefined) => !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
 function scanText(cmd: string): string {
-  const lines = cmd.split("\n");
-  const hasHeredoc = lines.some((l) => heredocOf(l));
-  const kept: string[] = [];
+  const lines = cmd.split("\n"), kept: string[] = [];
+  let wroteHeredoc = false, hasBgExec = false;
   for (let i = 0; i < lines.length; i++) {
     const pipes = listPipelines(lines[i]);
-    if (isOpenScope(pipes) || (hasHeredoc && !pipes!.every((p) => p.stages.every((s) => isBlank(s) || dataCmd(s))))) return rawScan(cmd);
+    if (isOpenScope(pipes) || /\u00a0/.test(lines[i])) return rawScan(cmd);
+    const nonData = !pipes!.every((p) => p.stages.every((s) => isBlank(s) || dataCmd(s)));
+    if (wroteHeredoc && nonData) return rawScan(cmd);
+    if (nonData && /(?:^|[^>&])&(?:$|[^>&])/.test(lines[i].replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, ""))) hasBgExec = true;
     kept.push(maskProse(lines[i]));
     const open = heredocOf(lines[i]);
     if (!open) continue;
     if (open === "unsafe" || !dataPipeline(lines[i], open.at)) return rawScan(cmd);
+    const hp = pipes!.find((p) => p.start <= open.at && open.at < p.end)!;
+    if (writesFile(hp.stages)) {
+      wroteHeredoc = true;
+      if (hasBgExec || pipes!.some((p) => p.start > hp.end && !p.stages.every((s) => isBlank(s) || dataCmd(s)))) return rawScan(cmd);
+    }
     const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));
     if (close < 0) return rawScan(cmd);
     kept.push(...lines.slice(i + 1, close).map(() => ""));
