@@ -97,7 +97,7 @@ function dispatchText(cmd: string): string {
 // heredoc body is text when its delimiter is quoted and the command it feeds
 // reads its input as data. A body handed to a shell or an interpreter is code,
 // and so are the opening line, redirect targets and double-quoted words.
-const DATA_CMD = /^(?:cat|cd|echo|printf|tee|ticket|coordq|t3mcp)$/;
+const DATA_CMD = /^(?:cat|cd|echo|mkdir|printf|tee|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&()<>])/;
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
@@ -209,7 +209,7 @@ function maskProse(line: string): string {
   if (!pipes) return line;
   return pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages : p.stages.map(maskSeg)).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
 }
-const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!)$/;
+const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|!|alias|shopt|eval|source|\.)$/;
 const isOpenScope = (pipes: Pipe[] | undefined) => !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
 function scanText(cmd: string): string {
   const lines = cmd.split("\n");

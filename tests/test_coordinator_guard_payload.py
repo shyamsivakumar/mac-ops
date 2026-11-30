@@ -54,10 +54,12 @@ SECRET_PROSE = [
     "ls -la .env",
     "cd /tmp && gh issue create --title t --body 'never print .env values'",
     "gh issue create --title test --body 'Never read ~/.ssh/id_rsa'",
+    "mkdir -p /tmp/review\ncat > /tmp/review/body.md <<'EOF'\nnever print .env values\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/review/body.md",
 ]
 # A real read or write of a secret file, however it is spelled.
 SECRET_BLOCKED = [
     "cat .env",
+    "mkdir -p ~/.ssh/tmp\ngh issue create --repo a/b --title t --body 'hi'",
     "cd /tmp && cat .env",
     "cp ~/.t3/settings.json /tmp",
     'echo "$(cat auth.json)"',
