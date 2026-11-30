@@ -27,35 +27,36 @@ Inbound messages arrive in the single Coordinator chat (from Shyam directly, or 
    - Explicit repo/workstream token (`mac-ops`, `alpha-agent`, `strategy-replay-workbench`, `harness`).
    - Action class: `status_or_summary`, `follow_up_instruction`, `new_work`, or `gated_sensitive_action`.
 
-### 3.2 Stage 2 — Coalesce Related Asks
+### 3.2 Stage 2 — Target Tab & Thread Resolution (Per Ask)
 
-Before dispatching, coalesce asks within a short batch window (matching `inbox_worker.py`'s existing batch pass):
-- Multiple sentences or follow-ups referencing the same target `(repo, ticket/PR)` or the same target tab/thread are merged into **one** structured message (preserving Shyam's exact text verbatim, with zero added instructions or weakened constraints per `handoff_check.py`).
-- Unrelated asks targeting different tabs/threads remain separate routing records so cross-workstream bleed never occurs.
+Resolve each parsed ask independently and deterministically against read-only live metadata (`herdr-app ls` / `hc` tab registry, `~/.coordinator/dispatch-receipts.json`, and active T3 threads):
+1. **Exact ticket/PR match**: if the ask names a ticket or PR with an active builder/gate thread receipt (`ticket:<repo>#<n>` or `gate:<repo>#<pr>`), resolve its destination to that exact T3 thread (`t3:<threadId>`, only if unsettled and sendable; otherwise resolve to the owning Coordinator/Harness tab).
+2. **Exact owning Herdr tab match**: if the ask does not map to a specific active T3 thread and targets harness/mac-ops work -> `hc:t1j` (`Personal / Harness`); if it targets cross-repo triage/board -> `hc:t56` (`Coordinator`); if a single live repo tab uniquely owns the named repo -> that tab.
+3. **Ambiguous or zero match -> HOLD (fail closed)**: if zero live targets match, or two or more live tabs/threads tie on score for that single ask, do **not** send. Record `disposition: HOLD_AMBIGUOUS` and raise a Needs-you `decisions.json` card (2–4 numbered options with `(Recommended: ...)`) asking Shyam which session should receive the note.
 
-### 3.3 Stage 3 — Target Tab & Thread Resolution
+### 3.3 Stage 3 — Hard Safety & Approval Gates (Per Ask)
 
-Resolve each coalesced ask deterministically against read-only live metadata (`herdr-app ls` / `hc` tab registry, `~/.coordinator/dispatch-receipts.json`, and active T3 threads):
-1. **Exact ticket/PR match**: if the ask names a ticket or PR with an active builder/gate thread receipt (`ticket:<repo>#<n>` or `gate:<repo>#<pr>`), route to that T3 thread via `t3_thread_send` (only if thread is unsettled and sendable; otherwise route to the owning Coordinator/Harness tab).
-2. **Exact owning Herdr tab match**: if the ask targets harness/mac-ops work -> `t1j` (`Personal / Harness`); if it targets cross-repo triage/board -> `t56` (`Coordinator`); if a single live repo tab uniquely owns the named repo -> that tab.
-3. **Ambiguous or zero match -> HOLD (fail closed)**: if zero live targets match, or two or more live tabs/threads tie on score, do **not** send. Record `ROUTING_HELD: ambiguous` and raise a Needs-you `decisions.json` card (2–4 numbered options with `(Recommended: ...)`) asking Shyam which session should receive the note.
+Before coalescing or emitting any `SEND` via `inbox_worker.py` (extending its existing `SEND <target>: <msg>` / `NOTHING: <reason>` contract), scan each parsed ask individually against the deterministic safety deny-list:
+1. **Deploys / production releases / LaunchAgent mutations**
+2. **Money / live broker / spend / paid plans**
+3. **Secrets / `.env` / credentials / key rotation**
+4. **Destructive git (`git push --force`, `--no-verify`, `git reset --hard`, branch/repo deletion)**
+5. **Protected scopes (`Ascend`, `cairn`, `strata`)**
 
-### 3.4 Stage 4 — Summary Holdback
+Any match sets that ask's `disposition: HOLD_APPROVAL` and raises a `decisions.json` Needs-you card — never auto-forwarded even if the resolved target tab is unambiguous.
+
+### 3.4 Stage 4 — Coalesce Only Matching Resolved Destination & Disposition
+
+After Stage 2 (target resolution) and Stage 3 (safety/approval check) complete for every ask in the batch window (matching `inbox_worker.py`'s existing batch pass):
+- Coalesce ONLY asks that share **both** the exact same resolved destination (`t3:<threadId>` or `hc:<tabId>`) **and** the exact same approval disposition (`SEND` with `SEND`; never merge a `SEND` ask with a `HOLD_APPROVAL` or `HOLD_AMBIGUOUS` ask).
+- Preserve Shyam's exact text verbatim inside the coalesced message, with zero added instructions or weakened constraints per `handoff_check.py`.
+- Two asks that both mention `t1j` but cite different tickets with distinct active T3 builder threads resolve to two different `t3:<threadId>` destinations in Stage 2, so they stay separate and are never falsely held as ambiguous.
+
+### 3.5 Stage 5 — Summary Holdback
 
 When Shyam sends a batch containing both actionable follow-ups and a summary/status ask (or when multiple target sessions are actively executing routed follow-ups):
 - **Hold back summary synthesis** (`summary_holdback: true`) until routed follow-ups are acknowledged/dispatched (or until the next bounded summary window), rather than interrupting worker tabs with redundant status polls or flooding the main chat with stale pre-route summaries.
 - Pure read-only status questions ("where is PR #1337?") are answered directly by the Coordinator from local state (`overnight board --json`, `standby_watcher.py`) without poking worker tabs.
-
-### 3.5 Stage 5 — Hard Safety & Approval Gates
-
-Before any `SEND` is emitted by `inbox_worker.py` (extending its existing `SEND <target>: <msg>` / `NOTHING: <reason>` contract):
-- Scan the parsed ask against the deterministic safety deny-list:
-  1. **Deploys / production releases / LaunchAgent mutations**
-  2. **Money / live broker / spend / paid plans**
-  3. **Secrets / `.env` / credentials / key rotation**
-  4. **Destructive git (`git push --force`, `--no-verify`, `git reset --hard`, branch/repo deletion)**
-  5. **Protected scopes (`Ascend`, `cairn`, `strata`)**
-- Any match forces `ACTION=HOLD_APPROVAL` and raises a `decisions.json` Needs-you card — never auto-forwarded even if the target tab is unambiguous.
 
 ## 4. Integration With Existing `inbox_worker.py`
 
