@@ -99,7 +99,7 @@ function dispatchText(cmd: string): string {
 // and so are the opening line, redirect targets and double-quoted words.
 const DATA_CMD = /^(?:cat|echo|printf|tee|wc|head|tail|sort|uniq|grep|egrep|fgrep|jq|diff|column|base64|shasum|md5|gh|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>]+))/;
-const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")/;
+const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[\s;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
 // a space and no "/": a path with a space in it stays in the scan.
 const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
@@ -189,7 +189,7 @@ function heredocOf(line: string): { dash: string; delim: string; at: number } | 
       wordStart = false;
       continue;
     }
-    const m = line.slice(i).match(OPERATOR);
+    const m = line[i - 1] !== "<" ? line.slice(i).match(OPERATOR) : null;
     if (m) return { dash: m[1], delim: m[2] ?? m[3], at: i };
     wordStart = /[\s;|&()]/.test(c);
   }
