@@ -1,7 +1,6 @@
 import importlib.machinery
 import importlib.util
 import io
-import os
 import subprocess
 import sys
 import tempfile
