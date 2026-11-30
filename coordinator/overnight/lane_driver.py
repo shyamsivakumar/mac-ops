@@ -320,15 +320,34 @@ def settle_idle_completed(ledger):
                 print(f"IDLE-SETTLE {thread_id}: refused ({str(reply)[:160]}); left for the next pass")
 
 
+def thread_gone(exc):
+    parts = [getattr(exc, "output", "") or "", getattr(exc, "stderr", "") or ""]
+    return any("thread_not_found" in part for part in parts if isinstance(part, str))
+
+
+def read_thread(params, fallback):
+    """A thread read, or `fallback` when the thread no longer exists."""
+    try:
+        return t3("t3_thread_read", params)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if not thread_gone(exc):
+            raise
+        return fallback
+
+
+def thread_missing(thread_id):
+    return read_thread({"threadId": thread_id, "limit": 1}, None) is None
+
+
 def last_reply(thread_id):
-    items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}).get("items") or []
+    items = read_thread({"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}, {}).get("items") or []
     msgs = [i.get("text") or i.get("message") or "" for i in items
             if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}]
     return (msgs[-1] if msgs else "").rstrip()
 
 
 def reply_updated_at(thread_id):
-    items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 1}).get("items") or []
+    items = read_thread({"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 1}, {}).get("items") or []
     stamps = [i.get("updatedAt") for i in items if i.get("type") == "assistant_message"]
     return stamps[-1] if stamps else None
 
@@ -566,7 +585,7 @@ def gatekeep_gave_up(repo, number, head):
 
 
 def gate_in_flight(thread_id):
-    status = (t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {}).get("status")
+    status = (read_thread({"threadId": thread_id, "limit": 1}, {}).get("thread") or {}).get("status")
     return status in ("running", "queued", "starting", "preparing")
 
 
@@ -691,9 +710,14 @@ def verdict_builder_models(thread_id):
     return primary, cleaned or None
 
 
-def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="ok", prev_lines=None):
+def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="ok", prev_lines=None, base=None):
     if verdict in ("PASS", "FAIL", "SPLIT"):
         extra = {"class": failure_class(report, size, prev_lines or {})} if verdict == "FAIL" else {}
+        if verdict == "PASS":
+            # The gate thread can be gone before the merge and the close land,
+            # so the close step reads these lines back instead of the thread.
+            extra["lines"] = gate_policy.pass_lines(report)
+            extra["base"] = base
         model, models = verdict_builder_models(gate["threadId"])
         if model:
             extra["builder_model"] = model
@@ -768,17 +792,6 @@ def gate_verdict(repo, number, head, base, ledger):
     voted = len(ballots) > 1 or waiting
     if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger))):
         return "running", gate, ""
-    reply = gate_vote.merge_reports(list(map(last_reply, finished)), head) if voted else last_reply(current)
-    primary = read_verdict(reply)[0]
-    if primary == "FAIL" and gate_score_on(repo, number):
-        reply = second_pass(reply, repo, number, head, current, ledger)
-        primary = read_verdict(reply)[0]
-    if primary == "FAIL":
-        return "FAIL", gate, reply
-    if primary == "CONFLICT":
-        return "SPLIT", gate, reply
-    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
-                     and receipts.get(f"base:{v}") == base})
 
     def passes(text):
         # A prompt change merges on its verdict like any other change
@@ -786,13 +799,41 @@ def gate_verdict(repo, number, head, base, ledger):
         # skips the PROVIDES line authorizes no merge here.
         return complete_pass(text, head)
 
+    def recorded(gate):
+        row = gate_policy.recorded_pass(repo, number, head, base)
+        return row if row and (row["thread"] or gate) == gate and passes(row["reply"]) else None
+
+    reports = list(map(last_reply, finished)) if voted else [last_reply(current)]
+    reply = gate_vote.merge_reports(reports, head) if voted else reports[0]
+    primary = read_verdict(reply)[0]
+    if primary == "FAIL" and gate_score_on(repo, number):
+        reply = second_pass(reply, repo, number, head, current, ledger)
+        primary = read_verdict(reply)[0]
+    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
+                     and receipts.get(f"base:{v}") == base})
+    if primary == "FAIL":
+        # Voters that went away are not a FAIL: the record this lane wrote
+        # for this exact head and base is what it merged on.
+        row = recorded(current) if voted and not any(reports) and thread_missing(current) else None
+        if not row:
+            return "FAIL", gate, reply
+        gate, reply = {"threadId": row["thread"] or current}, row["reply"]
+    elif primary == "CONFLICT":
+        return "SPLIT", gate, reply
+
     if not passes(reply):
         finished = next((t for t in others if not gate_in_flight(t) and passes(last_reply(t))), None)
         if finished is None:
-            return "none", gate, reply
-        others.append(current)
-        others.remove(finished)
-        current, gate, reply = finished, {"threadId": finished}, last_reply(finished)
+            # The thread died after it passed: the journal row for this head
+            # is the verdict the lane itself read and merged on.
+            row = recorded(current) if thread_missing(current) else None
+            if not row:
+                return "none", gate, reply
+            gate, reply = {"threadId": row["thread"] or current}, row["reply"]
+        else:
+            others.append(current)
+            others.remove(finished)
+            current, gate, reply = finished, {"threadId": finished}, last_reply(finished)
     if receipts.get(f"base:{current}") != base:
         return "absent", None, ""
     for thread in others:
@@ -1902,7 +1943,7 @@ def merge_pass(repo, ledger):
         if verdict in ("running", "none", "absent"):
             continue
         size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
-        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size)
+        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
         if verdict == "SPLIT":
             journal_once("merge_held", repo, number, head, ledger,
                          f"journal-held:{repo}#{number}:{head}:split", reason="split")
@@ -1992,8 +2033,9 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     if not builder:
         journal_once("prereview_skipped", repo, number, head, ledger, sent, reason="the findings have no builder thread to go to")
         return None
-    msg = (f"The independent pre-review of PR #{number} at {head} listed failure paths. Fix each one that is real, "
-           f"{check_step(repo, proof_path)}, push, set "
+    issue_ref = builder_thread(repo, body)[0] or "<issue>"
+    msg = (f"The independent pre-review of PR #{number} at {head} listed failure paths. Change only the lines a finding names to fix each one that is real, "
+           f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
            "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n" + findings)
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
@@ -2067,7 +2109,7 @@ def act_on_pr(repo, number, ledger):
         return f"#{number}: gate running"
     size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
     if gate:
-        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size)
+        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
     if verdict == "SPLIT":
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:split", reason="split")
@@ -2108,8 +2150,9 @@ def act_on_pr(repo, number, ledger):
     if verdict == "FAIL":
         if not builder:
             return f"skip #{number}: FAIL, no builder thread"
-        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Fix every critical and major finding below, "
-               f"{check_step(repo, proof_path)}, push, set "
+        issue_ref = issue or "<issue>"
+        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Change only the lines a finding names to fix every critical and major finding below, "
+               f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n"
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
         return f"#{number} fix: " + send(builder, msg, message_title(repo, number, "gate findings", head), ledger, f"fix:{repo}#{number}:{head}", pr_number=number)
