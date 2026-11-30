@@ -71,7 +71,7 @@ Every item is evaluated in strict precedence order **Bucket 1 -> Bucket 2 -> Buc
 ## 5. Failure Paths Checked
 
 - **Unreadable `decisions.json` (corrupt JSON / missing file / permission error)**: `sources.decisions = "error: <msg>"`, `waiting_on_shyam.status = "degraded"`, CLI prints `WAITING ON SHYAM [DEGRADED: decisions.json unreadable]` — never renders `0 items` as healthy!
-- **GitHub / `overnight board` partial failure**: `ready_for_review` and `ready_to_merge` mark `status = "degraded"` with the failing repo names; `waiting_on_shyam` still renders from `decisions.json`.
+- **GitHub / `overnight board` partial failure**: `waiting_on_shyam` (because `stage:hold` issues come from GitHub), `ready_for_review`, and `ready_to_merge` **all** mark `status = "degraded"` with the failing repo names — never presenting a healthy zero for `waiting_on_shyam` when a held GitHub issue could be unreadable — while still retaining and rendering any readable `decisions.json` cards under the `[DEGRADED: GitHub/board unreadable for <repos>]` banner.
 - **Bad input**: PR missing `headRefOid` or malformed `decisions.json` entry -> skipped individually with a `degraded_items` warning rather than crashing the overview.
 - **Multi-value input**: a single PR that has both an open `manual-merge-*` decisions card AND `merge:shyam-review` label is deduplicated into exactly one entry in `Ready for Review` (no double counting).
 
