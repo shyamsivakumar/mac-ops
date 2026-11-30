@@ -1630,10 +1630,15 @@ def bar_visible(t):
 
 PREGATE_RULE = ("Before you open the PR, run `ticket size --issue <n>`. It prints runtime lines, proof lines, code files and "
                 "whether the proof file exists, and exits non-zero over the caps or on an edit to an existing proof or test.")
-SELF_GATE_RULE = ("Self-gate: before opening or pushing a PR, print the real gate brief for your unpublished local HEAD "
-                  "(`ticket gate <owner/repo>#<issue> --pre-pr --print-brief`, or `ticket gate <owner/repo>#<pr> --print-brief` "
-                  "after pushing), answer every item as the gate would with quoted proof on your exact head, "
-                  "fix your own Majors, and open or push only on your own PASS. Fixers change only the lines a finding names.")
+SELF_GATE_RULE = (
+    "Self-gate: once the repo check and proof pass on your local HEAD (never on a failing check), "
+    "push the branch and open the READY PR (`Refs #<n>`, `Builder check: PASS <full sha>`) before starting "
+    "or waiting on self-review, so passing work is never only local. Print the real gate brief "
+    "(`ticket gate <owner/repo>#<issue> --pre-pr --print-brief`, or `ticket gate <owner/repo>#<pr> --print-brief` "
+    "after pushing), answer every item as the gate would with quoted proof on your exact head, and fix your own "
+    "Majors (pushing updates and refreshing `Builder check: PASS <full sha>`). If self-review cannot finish before "
+    "the turn limit or quota, record `Self-review: UNVERIFIED` in the PR body; the gate still runs. "
+    "Fixers change only the lines a finding names.")
 RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/research/SKILL.md"
 RESEARCH_SKILL_LINE = (
     f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."

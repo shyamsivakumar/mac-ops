@@ -297,7 +297,60 @@ def dead_run_recovery():
     exact(launches[0]["workspaceStrategy"], {"type": "existing_worktree", "worktreePath": "/tmp/fixture-worktree"})
     exact(ledger[f"dead-relaunch-thread:fixture-dead"], "fixture-relaunch")
     exact(settled, ["fixture-dead", "fixture-dead"])
+    completed_no_pr_recovery()
     dead_run_no_receipt()
+
+
+def completed_no_pr_recovery():
+    import lane_driver as lane
+    repo, ts = "shyamsivakumar/mac-ops", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1200))
+    rows = [{"threadId": tid, "title": ttl, "settled": False, "updatedAt": ts, "pullRequests": []} for tid, ttl in (
+        ("fixture-done-ok", "MO-439 · build"), ("fixture-done-dup", "MO-440 · build"),
+        ("fixture-done-fail", "MO-441 · build"), ("fixture-done-err", "MO-442 · build"), ("fixture-nonbuilder", "misc"))]
+    paths = {"fixture-done-ok": "/tmp/fixture-pass-wt", "fixture-done-dup": "/tmp/fixture-pass-wt",
+             "fixture-done-fail": "/tmp/fixture-fail-wt", "fixture-done-err": "/tmp/fixture-err-wt"}
+    replies = {"fixture-done-ok": "Builder check: PASS deadbeef. Self-review timed out; returned to the Coordinator.",
+               "fixture-done-dup": "Passed repo check and proof; returned to the Coordinator.",
+               "fixture-done-fail": "Builder check: FAIL badc0de. Repo check failed.", "fixture-done-err": "Builder check: PASS cafef00d."}
+    receipts = {f"ticket:{repo}#{n}:a1": tid for n, tid in ((439, "fixture-done-ok"), (440, "fixture-done-dup"), (441, "fixture-done-fail"), (442, "fixture-done-err"))}
+    launches, settled = [], []
+    def t3(tool, args):
+        if tool == "t3_thread_list":
+            return {"threads": rows if args.get("statuses") == ["completed"] else []}
+        if tool == "t3_thread_read":
+            return {"thread": {"threadId": args["threadId"], "worktreePath": paths.get(args["threadId"], ""), "pullRequests": []}}
+        if tool == "t3_thread_organize":
+            settled.append(args["threadId"]); return {"sequence": 1}
+        raise AssertionError(f"unexpected T3 call {tool}")
+    def run_cmd(cmd):
+        if cmd[0] == "git" and "worktree" in cmd:
+            return "\n".join(f"worktree {p}" for p in set(paths.values())) + "\n"
+        if cmd[0] == "git" and "rev-list" in cmd:
+            return "1\n"
+        launches.append(json.loads(cmd[2])); return "fixture-nopr-relaunch"
+    def ticket_prs(_target, number):
+        if number == 442: raise RuntimeError("gh timeout")
+        return ([], False)
+    for dry in (True, False):
+        launches.clear(); settled.clear(); out = io.StringIO()
+        with patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "CFG", {repo: {"projectId": "fixture-project"}}), \
+             patch.object(lane, "DRY", dry), patch.object(lane, "t3", side_effect=t3), \
+             patch.object(lane, "last_reply", side_effect=lambda tid: replies.get(tid, "")), \
+             patch.object(lane, "stall_receipts", return_value=receipts), patch.object(lane, "dead_ticket_prs", side_effect=ticket_prs), \
+             patch.object(lane, "read_json", return_value={"state": "OPEN"}), patch.object(lane, "run", side_effect=run_cmd), \
+             contextlib.redirect_stdout(out):
+            lane.recover_dead_runs({})
+        text = out.getvalue()
+        for needle in ("NO-PR fixture-done-ok: relaunch", "/tmp/fixture-pass-wt", "NO-PR fixture-done-dup: coordinator needed, worktree busy",
+                       "NO-PR fixture-done-fail: skip, no passing local commit", "NO-PR fixture-done-err: skip, PR lookup failed",
+                       "IDLE-SETTLE fixture-done-ok: skip, builder ended without PR"):
+            exact(needle in text, True)
+        if dry:
+            exact((launches, settled), ([], []))
+        else:
+            exact((len(launches), launches[0]["workspaceStrategy"]), (1, {"type": "existing_worktree", "worktreePath": "/tmp/fixture-pass-wt"}))
+            exact("Finish and open the PR" in launches[0]["message"] and "Self-review: UNVERIFIED" in launches[0]["message"], True)
+            exact("fixture-nonbuilder" in settled and "fixture-done-ok" in settled and "fixture-done-fail" not in settled and "fixture-done-err" not in settled, True)
 
 
 def dead_run_no_receipt():

@@ -60,6 +60,11 @@ class AnswerFormatTests(unittest.TestCase):
                                            "fixture-run", {"comments": []})
         self.assertIn("ticket gate <owner/repo>#<issue> --pre-pr --print-brief", brief)
         self.assertIn("Fixers change only the lines a finding names.", brief)
+        self.assertIn("never on a failing check", brief)
+        self.assertIn("push the branch and open the READY PR", brief)
+        self.assertIn("before starting or waiting on self-review", brief)
+        self.assertIn("Self-review: UNVERIFIED", brief)
+        self.assertLess(brief.index("push the branch and open the READY PR"), brief.index("before starting or waiting on self-review"))
         local_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ROOT), text=True).strip()
         res = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
                               "--pre-pr", "--print-brief"], cwd=str(ROOT), capture_output=True, text=True, check=False)
