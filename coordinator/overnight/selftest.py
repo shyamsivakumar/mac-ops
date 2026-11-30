@@ -5572,7 +5572,9 @@ def close_evidence():
             queue = coordq.load()
             queue["gatedHeads"] = {f"gate:{mac_ops}#7:{head_a}": {}}
             coordq.save(queue)
-        exact((w["gatekeep"](), w["ran"]), ((0, 0), []))
+        # Empty stranded gatedHeads (no queue item, no thread) are pruned so the
+        # head can gate again instead of being skipped forever (#1260).
+        exact((w["gatekeep"](), w["ran"]), ((1, 1), [(head_a, "true")]))
 
     with arena((7, head_a)) as w:
         w["opened"](951, "true")
