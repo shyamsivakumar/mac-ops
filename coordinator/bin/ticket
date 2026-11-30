@@ -1720,6 +1720,9 @@ SELF_GATE_RULE = (
     "Majors (pushing updates and refreshing `Builder check: PASS <full sha>`). If self-review cannot finish before "
     "the turn limit or quota, record `Self-review: UNVERIFIED` in the PR body; the gate still runs. "
     "Fixers change only the lines a finding names.")
+EMPIRICAL_BRIEF_RULE = (
+    "Be empirical. Prove every claim by running it. The PR body quotes each proof command and its output lines "
+    "for the exact head. Anything you did not run is marked UNVERIFIED, never stated as done.")
 RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/research/SKILL.md"
 RESEARCH_SKILL_LINE = (
     f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
@@ -1732,7 +1735,7 @@ BEST_OF_25_TYPES = frozenset(("design", "large"))
 
 
 def brief_prefix():
-    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE])
+    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE])
 
 
 def brief_prefix_sha():
