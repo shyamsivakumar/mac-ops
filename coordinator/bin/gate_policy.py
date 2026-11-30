@@ -377,6 +377,7 @@ Tag findings critical, major, minor with file:line. Runtime changes outside the 
 List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding. Exception (deletion-only PRs): a PR whose diff only deletes files plus at most 150 changed lines in kept files for import, route, link and config unwiring is exempt from the 150-line and 3-file caps and may delete tests, fixtures and proofs that ONLY exercise deleted modules when it shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` / repo check CHECK: PASS on head (with pinned dashboard case where applicable), and (c) Bot 1 and parity proofs still pass where applicable; deleting any test that covers kept code is still a major finding.
 {GATE_BAR}
 {ANSWER_FORMAT}
+Be empirical. Prove every claim by running it on the exact head. Each CHECK and PROVIDES line and each finding quotes the command you ran and the lines of output that show the result. A claim you did not run is marked UNVERIFIED. A finding without run evidence cannot be graded major.
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
 {manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask} Never call emp. Never print secrets."""
     if not fast_forward_main and mode != "manual":
