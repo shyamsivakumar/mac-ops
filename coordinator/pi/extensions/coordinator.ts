@@ -77,8 +77,16 @@ function checkClobber(cmd: string): string | undefined {
   return undefined;
 }
 
+// A lone coordq or t3mcp call carries a T3 message; git named inside its
+// single-quoted or quoted-heredoc text is payload, not a command this shell runs.
+function dispatchText(cmd: string): string {
+  if (!/^\s*(?:coordq|t3mcp)\s/.test(cmd)) return cmd;
+  const bare = cmd.replace(/<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2\s*$/, "").replace(/'[^']*'/g, "''");
+  return /[;&|`\n]|\$\(/.test(bare) ? cmd : bare;
+}
+
 function checkBash(cmd: string): string | undefined {
-  for (const [re, why] of DENY) if (re.test(cmd)) return why;
+  for (const [re, why] of DENY) if (re.test(re === DENY[0][0] ? dispatchText(cmd) : cmd)) return why;
   const rmWhy = checkRm(cmd);
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
