@@ -1,6 +1,6 @@
 # MO-1283 / #1009 · Ablation P2 (Sandbox and Permission Rules)
 
-- **Config registration**: `coordinator/config/factory.json` registers `p2_sandbox_ablation` (`runtime/agents/deny-merge-guard.py`, `coordinator/pi/extensions/coordinator.ts`) while keeping `experiments: []` so live production traffic is unaffected.
+- **Config registration**: `coordinator/config/factory.json` registers `p2_sandbox_ablation` (`pi/extensions/coordinator.ts`, `config/AGENT-RULES.md`) while keeping `experiments: []` so live production traffic is unaffected.
 - **Activation stanza (when running live cluster A/B)**:
   ```json
   {"name": "p2_sandbox_ablation", "side": "builder", "split": 50, "names": ["p2_sandbox_ablation"]}
