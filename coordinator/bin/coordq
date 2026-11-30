@@ -420,8 +420,8 @@ def read_dead_gate(queue, key, *, persist=False):
     if thread_id is None:
         return None
     if orb_bridge.is_amp_thread(thread_id):
-        return thread_id, orb_bridge.read_gate(thread_id, orb_bridge.gate_head(key),
-                                               timeout=T3MCP_TIMEOUT, persist=persist)
+        return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "",
+                                                 timeout=T3MCP_TIMEOUT, persist=persist)
     code, out = call("t3_thread_read", {"threadId": thread_id, "maxCharsPerItem": 20000})
     if not code:
         return (thread_id, json.loads(out))

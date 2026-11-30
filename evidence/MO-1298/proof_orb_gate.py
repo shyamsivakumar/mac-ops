@@ -87,16 +87,16 @@ def failure_fixtures():
         path = Path(directory, "orb-projects.json")
         path.write_text("{}")
         with patch.object(orb_bridge.orb, "_run", return_value=json.dumps(payload)):
-            result = orb_bridge.read_gate(thread, head, persist=True)
+            result = orb_bridge.read_thread(thread, head, persist=True)
             assert result["thread"]["status"] == "running"
         print("tool-pending export: running, no receipt")
         for export in ("not-json", '{"messages":[null]}'):
             with patch.object(orb_bridge.orb, "_run", return_value=export):
-                result = orb_bridge.read_gate(thread, head, persist=True)
+                result = orb_bridge.read_thread(thread, head, persist=True)
                 assert result["thread"]["status"] == "preparing"
         print("malformed exports: preparing, no receipt")
         with patch.object(orb_bridge.orb, "_run", side_effect=orb_bridge.orb.OrbError("timeout")):
-            assert orb_bridge.read_gate(thread, head, persist=True)["thread"]["status"] == "preparing"
+            assert orb_bridge.read_thread(thread, head, persist=True)["thread"]["status"] == "preparing"
         print("Amp read timeout: preparing, no receipt")
         assert path.read_text() == "{}"
 
@@ -118,7 +118,7 @@ def review_fixes():
                                                  "providerInstanceId": "openai-api"}}))
             export = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": report}]}]}
             with patch.object(orb_bridge.orb, "_run", return_value=json.dumps(export)):
-                result = orb_bridge.read_gate(thread, head, persist=True)
+                result = orb_bridge.read_thread(thread, head, persist=True)
             return result["thread"]["status"], bool(orb_bridge.registry()[1][thread].get("gateReport"))
 
         assert read(wrong) == ("preparing", False)

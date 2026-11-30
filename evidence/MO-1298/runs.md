@@ -140,8 +140,9 @@ alpha-agent #436 d245d78193686dab60a6ef6e5bc32e93c1cb2934 overnight VERDICT: FAI
 
 I also called `lane_driver.settle_dead_run` with the #339 thread ID while
 blocking raw T3 subprocesses. It returned `True` through the Amp bridge.
-The Amp route checks for a full provider thread ID so abbreviated local IDs
-retain the parking reader's existing missing-thread handling.
+The Amp route is taken for any thread ID that starts with `T-`, which is the
+test `orb_bridge.call` already used and the one `tests/test_coordq_t3_board`
+pins; T3 ids are `mcp:launch:…`, so no local id can reach it.
 `python3 evidence/MO-1428/parking_thread_missing_retry.py` ran six checks
 and exited 0.
 

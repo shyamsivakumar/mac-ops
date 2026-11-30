@@ -101,7 +101,9 @@ def eligible(project):
 
 
 def is_amp_thread(thread):
-    return re.fullmatch(r"T-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", thread, re.I) is not None
+    """A provider thread id: a T3 id is `mcp:launch:…`."""
+    return str(thread).startswith("T-")
+
 
 def gate_head(key):
     match = re.match(r"gate:[^:]+:([a-f0-9]{40})(?::|$)", key)
@@ -109,9 +111,8 @@ def gate_head(key):
 
 
 def verdict_checks_head(report, head):
-    """The report's CHECK names this head and its last line is a verdict that
-    CHECK supports. A last-round report puts its open-findings count between
-    the two, so the CHECK is looked for above the verdict."""
+    """The CHECK names this head and the last line is a verdict it supports.
+    A last-round report puts its open-findings count between the two."""
     lines = [line.strip() for line in report.splitlines() if line.strip()][-3:]
     check = next((line for line in lines if line.startswith("CHECK: ")), "")
     verdict = lines[-1] if lines else ""
@@ -124,9 +125,15 @@ def thread_result(thread, status, text="", **fields):
             "items": [{"type": "assistant_message", "text": text}] if text else []}
 
 
-def read_thread(thread, *, timeout=120):
+def read_thread(thread, head="", *, persist=True, timeout=120):
+    """An Amp thread's read. The head comes from the caller or from the gate key
+    the registry row remembers. A report that ends in a verdict is exposed only
+    when its CHECK names that head, and a validated report is stored so it
+    outlives the thread: a run that later says `Error` still carries the gate's
+    own verdict."""
     info = registry()[1].get(thread)
     info = info if isinstance(info, dict) else {}
+    head = head or gate_head(str(info.get("title") or ""))
     saved = info.get("gateReport")
     if isinstance(saved, str) and saved:
         return thread_result(thread, "completed", saved)
@@ -134,35 +141,22 @@ def read_thread(thread, *, timeout=120):
     try:
         result = orb.transcript(thread, timeout=timeout)
         status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
-        return thread_result(thread, status, result["text"], **known)
+        text = result["text"]
     except orb.RateLimited as error:
         # coordq reads a provider failure from `thread.error`, so a rate limit
         # names this reviewer for the cooldown instead of exhausting the chain.
-        failure = {"code": "rate_limited", "message": str(error)}
-        return thread_result(thread, "failed", "", error=failure, **known)
+        return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
     except orb.OrbError as error:
         return thread_result(thread, "preparing", str(error), **known)
     except (AttributeError, KeyError, TypeError):
         return thread_result(thread, "preparing", "invalid Amp transcript", **known)
-
-
-def read_gate(thread, head, *, persist=False, timeout=120):
-    """A gate thread's read. A report that ends in a verdict is exposed only
-    when its CHECK names `head`, whatever the transcript state: a run that
-    mentions the word `Error` still carries the gate's own verdict, and a
-    report for another head is never exposed as this head's."""
-    result = read_thread(thread, timeout=timeout)
-    items = result.get("items") or []
-    text = (items[-1].get("text") or "") if items else ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if head and any(line.startswith("VERDICT: ") for line in lines[-3:]):
         if not verdict_checks_head(text, head):
             return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
         if persist:
-            info = registry()[1].get(thread)
-            info = info if isinstance(info, dict) else {}
             remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text)
-    return result
+    return thread_result(thread, status, text, **known)
 
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
@@ -176,7 +170,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
             continue
         jobs.append((title, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        responses = pool.map(lambda job: (job, read_gate(job[1], gate_head(job[0]), persist=True)), jobs)
+        responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1], "head": gate_head(job[0])})), jobs)
     live = {"running", "starting", "preparing", "queued", "waiting"}
     for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
@@ -203,9 +197,7 @@ def with_orbs(text, receipts, args):
 
 def call(tool, args, project=None, cwd=None):
     if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
-        head = str(args.get("head") or "")
-        return (read_gate(args["threadId"], head, persist=not args.get("dryRun")) if head
-                else read_thread(args["threadId"]))
+        return read_thread(args["threadId"], str(args.get("head") or ""))
     if not on():
         return None
     if tool == "t3_thread_organize" and args.get("action") == "settle" and is_amp_thread(str(args.get("threadId", ""))):

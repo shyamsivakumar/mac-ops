@@ -249,8 +249,7 @@ def item_boundary(repo, item, ledger):
 
 
 def t3(tool, args):
-    amp = tool == "t3_thread_read" and orb_bridge.is_amp_thread(str(args.get("threadId", "")))
-    if amp or orb_bridge.on():
+    if orb_bridge.on():
         if tool == "t3_thread_launch":
             project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
             routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
@@ -321,11 +320,8 @@ def settle_idle_completed(ledger):
                 print(f"IDLE-SETTLE {thread_id}: refused ({str(reply)[:160]}); left for the next pass")
 
 
-def last_reply(thread_id, head=""):
-    read = {"view": "messages", "limit": 80, "maxCharsPerItem": 12000}
-    if orb_bridge.is_amp_thread(thread_id):
-        read.update(head=head, dryRun=DRY)
-    items = t3("t3_thread_read", {"threadId": thread_id, **read}).get("items") or []
+def last_reply(thread_id):
+    items = t3("t3_thread_read", {"threadId": thread_id, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}).get("items") or []
     msgs = [i.get("text") or i.get("message") or "" for i in items
             if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}]
     return (msgs[-1] if msgs else "").rstrip()
@@ -772,7 +768,7 @@ def gate_verdict(repo, number, head, base, ledger):
     voted = len(ballots) > 1 or waiting
     if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger))):
         return "running", gate, ""
-    reply = gate_vote.merge_reports(list(map(lambda thread: last_reply(thread, head), finished)), head) if voted else last_reply(current, head)
+    reply = gate_vote.merge_reports(list(map(last_reply, finished)), head) if voted else last_reply(current)
     primary = read_verdict(reply)[0]
     if primary == "FAIL" and gate_score_on(repo, number):
         reply = second_pass(reply, repo, number, head, current, ledger)
