@@ -2338,6 +2338,13 @@ def gate_round_cap():
             result, _ = at_cap(35, none_line)
         exact(round_item(35), True)
         exact(merged[-1], (30, heads[2]))
+        # Defer on UNKNOWN before entering merge_passed_pr so a second lookup
+        # returning HOLD cannot merge a prompt PR on FAIL.
+        with patch.object(lane, "prompt_pull",
+                          side_effect=[lane.prompt_paths.UNKNOWN, lane.prompt_paths.HOLD]):
+            result, _ = at_cap(34, none_line)
+        exact("changed-file list could not be read" in result, True)
+        exact(merged[-1], (30, heads[2]))
         # Loop code keeps its hold: without the release label it merges
         # nothing and one item asks Shyam to merge it.
         with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.LOOP_HOLD):

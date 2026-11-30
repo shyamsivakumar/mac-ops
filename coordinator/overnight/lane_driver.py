@@ -2080,9 +2080,13 @@ def act_on_pr(repo, number, ledger):
         # at the cap is never sent "Continue fixing".
         reviews = record_failed_review(repo, number, head, ledger)
         if reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger):
-            if (no_open_findings(reply, head)
-                    and prompt_pull(repo, number, pr.get("changedFiles"), base, head) != prompt_paths.HOLD):
-                return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
+            if no_open_findings(reply, head):
+                prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
+                if prompt == prompt_paths.UNKNOWN:
+                    return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
+                            f"head {head[:8]}, next run retries")
+                if prompt != prompt_paths.HOLD:
+                    return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
             return gate_round_decision(repo, number, head, ledger, gate)
         if (issue and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
                 and gate_policy.partial_claim(body) is None):
