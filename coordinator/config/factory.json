@@ -4,6 +4,10 @@
       "models.json",
       "bin/gate_bar.py",
       "config/AGENT-RULES.md"
+    ],
+    "p12_vendor_gate_cap_ablation": [
+      "coordinator/bin/models.py",
+      "coordinator/overnight/lane_driver.py"
     ]
   },
   "experiments": []
