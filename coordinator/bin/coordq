@@ -4037,8 +4037,7 @@ def cmd_gatekeep(a):
                 continue
             observed = load()
             adopted = lane_gated(load_receipts(), key)
-            dead = (read_dead_gate(observed, key, persist=not a.dry_run)
-                    if key in observed.get("gatedHeads", {}) or adopted else None)
+            dead = read_dead_gate(observed, key, persist=not a.dry_run) if key in observed.get("gatedHeads", {}) or adopted else None
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
             with timed("queue"), model_list.blocked_lock(), Lock(True):

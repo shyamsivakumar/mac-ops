@@ -128,8 +128,11 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
     info = registry()[1].get(thread)
     info = info if isinstance(info, dict) else {}
     head = head or gate_head(str(info.get("title") or ""))
-    if isinstance(info.get("gateReport"), str) and info["gateReport"]:
-        return thread_result(thread, "completed", info["gateReport"])
+    saved = info.get("gateReport")
+    if isinstance(saved, str) and saved:
+        if not head or verdict_checks_head(saved, head):
+            return thread_result(thread, "completed", saved)
+        return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
     known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
     try:
         result = orb.transcript(thread, timeout=timeout)
