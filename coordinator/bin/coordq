@@ -2690,8 +2690,7 @@ def cached_gate_reviewer(models, blocked, key, exclude_vendors):
             excluded.add(vendor)
     eligible = [entry for entry in LAST_REVIEW_MODELS or ()
                 if entry["vendor"] not in excluded and model_list.identity(entry["selection"]) not in blocked]
-    choices = model_list._rotate_by_vendor(eligible, key)
-    return choices[0]["selection"] if choices else None
+    return eligible[0]["selection"] if eligible else None
 
 
 def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
