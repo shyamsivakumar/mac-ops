@@ -1589,6 +1589,10 @@ def bar_visible(t):
 
 PREGATE_RULE = ("Before you open the PR, run `ticket size --issue <n>`. It prints runtime lines, proof lines, code files and "
                 "whether the proof file exists, and exits non-zero over the caps or on an edit to an existing proof or test.")
+SELF_GATE_RULE = ("Self-gate: before opening or pushing a PR, print the real gate brief "
+                  "(`ticket gate <owner/repo>#<pr> --print-brief`, or `ticket gate <owner/repo>#<issue> --pre-pr --print-brief` "
+                  "before the PR exists), answer every item as the gate would with quoted proof on your exact head, "
+                  "fix your own Majors, and open or push only on your own PASS. Fixers change only the lines a finding names.")
 RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/research/SKILL.md"
 RESEARCH_SKILL_LINE = (
     f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
@@ -1596,7 +1600,7 @@ RESEARCH_SKILL_LINE = (
 
 
 def brief_prefix():
-    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE])
+    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE])
 
 
 def brief_prefix_sha():
@@ -2121,6 +2125,19 @@ def cmd_gate(a):
     import proof_file
     cfg = load_config()
     repo, number = parse_pr_ref(a.ref)
+    if getattr(a, "pre_pr", False):
+        if not a.print_brief:
+            die("refused: --pre-pr requires --print-brief", 2)
+        try:
+            rcfg = repo_config(cfg, repo)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip() or ("0" * 40)
+            proof_path = proof_file.path_for(rcfg.get("key"), number)
+            publisher = bool(rcfg.get("macPublisher", repo == GATE_PUBLISHER_REPO))
+            print(gate_brief(repo, rcfg, number, 0, head, "main", publisher, ascend_repo(repo, rcfg),
+                             proof_path=proof_path))
+            return
+        except Refuse as e:
+            die(f"refused: {e}", 2)
     try:
         rcfg = repo_config(cfg, repo)
         pull = fetch_pull(repo, number)
@@ -2684,6 +2701,8 @@ def main():
                    help="print the gate this would queue, then stop without queueing")
     s.add_argument("--print-brief", action="store_true",
                    help="print the gate brief this pull request would get, then stop without queueing")
+    s.add_argument("--pre-pr", action="store_true",
+                   help="print the gate brief for an issue ref before a PR exists (requires --print-brief)")
     s.add_argument("--print-model", action="store_true",
                    help="print the reviewers this pull request may use, in order, as JSON, then stop")
     s.set_defaults(fn=cmd_gate)

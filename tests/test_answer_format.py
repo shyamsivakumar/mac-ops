@@ -53,6 +53,23 @@ class AnswerFormatTests(unittest.TestCase):
     def test_the_reviewer_prompt_carries_the_same_sentence(self):
         self.assertIn(flat(self.answer_format), flat(REVIEWER_PROMPT.read_text()))
 
+    def test_self_gate_in_builder_brief_and_pre_pr_mode(self):
+        import subprocess
+        brief = self.ticket.assemble_brief({},
+                                           {"body": "Do the work.", "url": "https://fixture/1", "reviewerAlias": "astra-api"},
+                                           "fixture-run", {"comments": []})
+        self.assertIn("ticket gate <owner/repo>#<pr> --print-brief", brief)
+        self.assertIn("Fixers change only the lines a finding names.", brief)
+        res = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
+                              "--pre-pr", "--print-brief"], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("VERDICT: PASS", res.stdout)
+        self.assertIn("Task: https://github.com/shyamsivakumar/mac-ops/issues/1", res.stdout)
+        self.assertNotIn("0000000000000000000000000000000000000000", res.stdout)
+        bad = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
+                              "--pre-pr"], capture_output=True, text=True, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
 
 class TurnSummaryTests(unittest.TestCase):
     def run_cli(self, *args):
