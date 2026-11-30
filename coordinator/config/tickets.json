@@ -6,6 +6,7 @@
     },
     "shyamsivakumar/mac-ops": {
       "key": "MO",
+    "builtBy": "harness",
       "build": "here",
       "proofOnOpen": true,
       "proofRequired": true,
