@@ -119,8 +119,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_check_merge(args: argparse.Namespace) -> int:
     after, waiting, store = valid_tab(args.after_tab), valid_tab(args.waiting_tab), Path(args.store)
-    pout, sroot = Path(args.proof_out).resolve() if args.proof_out else None, store.resolve()
-    if pout and any(p == sroot or (sys.platform == "darwin" and str(p).lower() == str(sroot).lower()) or (sroot.exists() and p.exists() and p.samefile(sroot)) for p in (pout, *pout.parents)):
+    pout, sroot = Path(args.proof_out) if args.proof_out else None, store.resolve()
+    if pout and any(p == sroot or (sys.platform == "darwin" and str(p).lower() == str(sroot).lower()) or (sroot.exists() and p.exists() and p.samefile(sroot)) for base in (pout.resolve(), pout.parent.resolve()) for p in (base, *base.parents)):
         die("--proof-out collides with tab store directory")
     if (rec := load_tab(store, after)) is None:
         die(f"no ingested turn for {after}")

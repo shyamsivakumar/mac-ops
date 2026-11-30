@@ -282,4 +282,14 @@ class StandbyWatcherTests(unittest.TestCase):
             self.assertNotIn("Traceback", col_c.stderr)
             st_c = json.loads(self.run_cli("status", "--tabs", "C", "--store", str(store)).stdout)
             self.assertEqual(st_c["tabs"]["C"]["turn"], "1")
+            ext = Path(tmp) / "ext-d.json"
+            ext.write_text(json.dumps({"tab": "D", "turn": "2", "user": "keep", "reply": "Waiting.", "merged": False}))
+            (store / "D.json").symlink_to(ext)
+            col_d = self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B",
+                                 "--store", str(store), "--proof-out", str(store / "D.json"))
+            self.assertNotEqual(col_d.returncode, 0)
+            self.assertTrue((store / "D.json").is_symlink())
+            st_d = json.loads(self.run_cli("status", "--tabs", "D", "--store", str(store)).stdout)
+            self.assertEqual(st_d["tabs"]["D"]["turn"], "2")
+
 
