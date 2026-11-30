@@ -181,8 +181,30 @@ class RetryProof(hook.RetryLimitBase):
         self.assertEqual(self.gate_items(), [])
 
 
+class LegacyRetryProof(RetryProof):
+    """A retry queued before the attempt number was part of the id."""
+
+    def runTest(self):
+        legacy_id = f"{self.key}:gate-1:retry"
+        for name, receipts, expect in (
+                ("queued, not launched", {self.key: "gate-1"}, False),
+                ("launched, returned the dead gate",
+                 {self.key: "gate-1", legacy_id: "gate-1"}, True),
+                ("launched, returned a fresh thread",
+                 {self.key: "gate-1", legacy_id: "c" * 64}, False)):
+            self.write_queue(heads={self.key: {"id": 4, "retries": 1, "at": 1,
+                                               "givenUp": False, "retryOf": "gate-1"}}, items=[])
+            Path(hook.QUEUE_DIR, "dispatch-receipts.json").write_text(json.dumps(receipts))
+            out, _ = self.run_gatekeep()
+            gave_up = self.read_queue()["gatedHeads"][self.key]["givenUp"]
+            print(f"  legacy {name}: gave up={gave_up}")
+            self.assertEqual(gave_up, expect)
+            self.assertEqual("gave up" in out, expect)
+
+
 hook.setUpModule()
-result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(unittest.TestSuite([RetryProof()]))
+result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
+    unittest.TestSuite([RetryProof(), LegacyRetryProof()]))
 hook.tearDownModule()
 assert result.wasSuccessful()
 print()

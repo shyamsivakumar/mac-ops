@@ -49,7 +49,10 @@ plain head key: gate:shyamsivakumar/sams-llm-wiki#336:3c8c19ee546bf66dd921f46dc7
 4. the automatic gatekeep retry
   first retry id: gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:gate-1:retry:1
   retry queued, not launched: gave up lines: none
-  retry that returned its own thread: 2026-11-30 13:09:15 gave up gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the retry returned the thread it replaced
+  retry that returned its own thread: 2026-11-30 13:16:38 gave up gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the retry returned the thread it replaced
+  legacy queued, not launched: gave up=False
+  legacy launched, returned the dead gate: gave up=True
+  legacy launched, returned a fresh thread: gave up=False
 
 all assertions held
 ```
@@ -61,6 +64,11 @@ recorded `givenUp` with the retry item still pending, and the retry that
 followed could never be retried again. The first line of section 4 is
 that case, and it prints no `gave up`; the second line is a retry whose
 launch really did come back as the dead thread, and it is recorded once.
+
+The last three lines are a retry queued before the attempt number was
+part of the id, so its launch receipt is under `:retry`: it is settled
+when that receipt is the dead gate, and left alone while it has not
+launched or when it came back as a fresh thread.
 
 ## Existing selftests
 

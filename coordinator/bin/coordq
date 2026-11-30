@@ -3741,7 +3741,11 @@ def settle_reused_retries(queue, receipts, only=None):
         if not state.get("retryOf") or state["givenUp"]:
             continue
         retry_id = f"{key}:{state['retryOf']}:retry:{state['retries']}"
-        if receipts.get(retry_id) != state["retryOf"]:
+        # A retry queued before the attempt number was part of the id carries
+        # the plain `:retry` id, so its launch receipt is under that one. Both
+        # are read: neither exists until the retry has actually launched.
+        ids = (retry_id, f"{key}:{state['retryOf']}:retry")
+        if not any(receipts.get(name) == state["retryOf"] for name in ids):
             continue
         heads[key] = {**state, "givenUp": True}
         print(stamped(f"gave up {key}: the retry returned the thread it replaced"), flush=True)
