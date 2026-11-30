@@ -52,8 +52,8 @@ def load_tab(store: Path, tab: str) -> dict | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("expected JSON object")
+        if not isinstance(data, dict) or not isinstance(data.get("reply"), str):
+            raise ValueError("expected JSON object with string reply")
         return data
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"standby_watcher: cannot read {path}: {exc}\n")
@@ -108,7 +108,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_check_merge(args: argparse.Namespace) -> int:
     after, waiting, store = valid_tab(args.after_tab), valid_tab(args.waiting_tab), Path(args.store)
     pout = Path(args.proof_out).resolve() if args.proof_out else None
-    if pout and any(pout == (s := (store / f"{t}.json").resolve()) or (s.exists() and pout.exists() and pout.samefile(s)) for t in (after, waiting)):
+    if pout and any(pout == (s := (store / f"{t}.json").resolve()) or (sys.platform == "darwin" and str(pout).lower() == str(s).lower()) or (s.exists() and pout.exists() and pout.samefile(s)) for t in (after, waiting)):
         sys.stderr.write("standby_watcher: --proof-out collides with tab store record\n")
         return 1
     rec = load_tab(store, after)
