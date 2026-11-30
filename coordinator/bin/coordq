@@ -4413,8 +4413,8 @@ def _fresh_fix_args(repo, number, head, pr, builder, message, key):
         wp = th.get("worktreePath")
         if wp and th.get("status") in {"completed", "interrupted", "failed"}:
             try:
-                g = subprocess.check_output(["git", "-C", wp, "rev-parse", "--git-dir", "--git-common-dir", "--abbrev-ref", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=30).splitlines()
-                if len(g) == 3 and os.path.realpath(os.path.join(wp, g[0])) != os.path.realpath(os.path.join(wp, g[1])) and g[2] == branch:
+                g = subprocess.check_output(["git", "-C", wp, "rev-parse", "--git-dir", "--git-common-dir", "--abbrev-ref", "HEAD", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=30).splitlines()
+                if len(g) == 4 and os.path.realpath(os.path.join(wp, g[0])) != os.path.realpath(os.path.join(wp, g[1])) and g[2] == branch and g[3] == head:
                     ws = {"type": "existing_worktree", "worktreePath": wp}
             except (subprocess.SubprocessError, OSError):
                 pass
