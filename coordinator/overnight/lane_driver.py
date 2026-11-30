@@ -309,8 +309,17 @@ def settle_idle_completed(ledger):
     Codex unloads a thread only when no client is subscribed, and T3 stays subscribed to a completed
     thread until it is settled. Codex idle-evicts a thread after about 30 minutes, so threads idle
     over an hour are already unloaded and are left as they are."""
-    for thread in idle_completed_threads()[:IDLE_SETTLE_PER_PASS]:
+    builder_ids = {v for k, v in stall_receipts().items()
+                   if isinstance(k, str) and k.startswith("ticket:")}
+    settled_count = 0
+    for thread in idle_completed_threads():
+        if settled_count >= IDLE_SETTLE_PER_PASS:
+            break
         thread_id = thread["threadId"]
+        if thread_id in builder_ids and not (thread.get("pullRequests") or []):
+            print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
+            continue
+        settled_count += 1
         print(f"IDLE-SETTLE {thread_id}: completed and idle, settle")
         if DRY:
             continue
@@ -2933,9 +2942,63 @@ def dead_superseded(repo, thread, siblings):
     return ""
 
 
+FAILING_REPLY_RE = re.compile(r"\b(builder check:\s*fail|check failed|tests? failed|selftest failed|failing check)\b", re.I)
+
+
+def _proof_matches_head(path, head):
+    ev_root = os.path.join(path, "evidence")
+    if not os.path.isdir(ev_root):
+        return False
+    targets = [head.lower()]
+    try:
+        changed = [p.strip() for p in run(["git", "-C", path, "diff", "--name-only", "HEAD^..HEAD"]).splitlines() if p.strip()]
+        if len(changed) == 1 and changed[0].startswith("evidence/") and changed[0].endswith("/check-proof.md"):
+            parent = run(["git", "-C", path, "rev-parse", "HEAD^"]).strip().lower()
+            if parent:
+                targets.append(parent)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        pass
+    for root, _, files in os.walk(ev_root):
+        if "check-proof.md" not in files:
+            continue
+        try:
+            text = open(os.path.join(root, "check-proof.md"), encoding="utf-8", errors="ignore").read().lower()
+        except OSError:
+            continue
+        if (re.search(r"^run result:\s*pass(?:ed)?\b", text, re.I | re.M)
+                and any(re.search(rf"^checked commit:\s*`?{re.escape(t[:8])}", text, re.I | re.M) for t in targets if len(t) >= 7)):
+            return True
+    return False
+
+
+def passing_local_commit(path, reply):
+    try:
+        if int(run(["git", "-C", path, "rev-list", "--count", "origin/main..HEAD"]).strip()) <= 0:
+            return False
+        head = run(["git", "-C", path, "rev-parse", "HEAD"]).strip().lower()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+        return False
+    if not head:
+        return False
+    text = reply if isinstance(reply, str) else ""
+    checks = re.findall(r"builder check:\s*(pass|fail)(?:\s+([0-9a-f]{7,40}))?", text, re.I)
+    if checks:
+        verdict, sha = checks[-1][0].lower(), (checks[-1][1] or "").lower()
+        if verdict != "pass":
+            return False
+        if sha and head.startswith(sha):
+            return True
+    elif FAILING_REPLY_RE.search(text):
+        return False
+    if _proof_matches_head(path, head):
+        return True
+    return not text.strip()
+
+
 def recover_dead_runs(ledger):
     settle_idle_completed(ledger)
     receipts = stall_receipts()
+    relaunched_paths = set()
     for repo in LANE_REPOS:
         project_id = CFG[repo]["projectId"]
         threads = []
@@ -2955,6 +3018,26 @@ def recover_dead_runs(ledger):
                 break
         if threads is None:
             continue
+        completed_ids = set()
+        repo_receipts = {v: k for k, v in receipts.items() if isinstance(k, str) and k.startswith(f"ticket:{repo}#")}
+        if repo_receipts:
+            seen_ids = {t.get("threadId") for t in threads if isinstance(t, dict)}
+            cursor = None
+            while True:
+                args = {"projectId": project_id, "statuses": ["completed"], "settled": False, "limit": 100}
+                if cursor is not None:
+                    args["cursor"] = cursor
+                page = t3("t3_thread_list", args)
+                if not isinstance(page, dict) or not isinstance(page.get("threads"), list):
+                    print(f"NO-PR {repo}: refused, invalid completed thread list")
+                    break
+                for item in page["threads"]:
+                    tid = item.get("threadId") if isinstance(item, dict) else None
+                    if tid and tid in repo_receipts and tid not in seen_ids and not (item.get("pullRequests") or []):
+                        threads.append(item); completed_ids.add(tid); seen_ids.add(tid)
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
         siblings = project_threads(project_id) if threads else []
         for thread in threads:
             if not isinstance(thread, dict):
@@ -2963,6 +3046,7 @@ def recover_dead_runs(ledger):
             thread_id = thread.get("threadId")
             if not thread_id or thread.get("settled"):
                 continue
+            is_completed = thread_id in completed_ids
             title = thread.get("title") or ""
             if "ascend" in title.lower():
                 print(f"DEAD {thread_id}: coordinator needed, Ascend excluded")
@@ -3004,7 +3088,20 @@ def recover_dead_runs(ledger):
             moved = False
             if ticket:
                 issue = read_json(["gh", "issue", "view", str(ticket), "-R", repo, "--json", "state"])
+                if is_completed and (not isinstance(issue, dict) or not issue.get("state")):
+                    print(f"NO-PR {thread_id}: skip, issue state unreadable"); continue
                 moved = issue.get("state") == "CLOSED"
+            if is_completed:
+                try:
+                    linked, truncated = dead_ticket_prs(repo, ticket)
+                except ApiBudgetExhausted:
+                    raise
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    print(f"NO-PR {thread_id}: skip, PR lookup failed ({exc})"); continue
+                if truncated or any(str(p.get("state") or "").upper() == "OPEN" for p in linked):
+                    continue
+                if any(str(p.get("state") or "").upper() == "MERGED" or p.get("mergedAt") for p in linked):
+                    moved = True
             unknown_open_pr = False
             protected_pr = False
             for pr in thread.get("pullRequests") or []:
@@ -3028,6 +3125,7 @@ def recover_dead_runs(ledger):
             if protected_pr:
                 continue
             attempt = re.search(r":a(\d+)$", receipt_key)
+            attempt_num = int(attempt.group(1)) if attempt else 0
             live = []
             cursor = None
             while True:
@@ -3045,14 +3143,17 @@ def recover_dead_runs(ledger):
             if live is None:
                 print(f"DEAD {thread_id}: coordinator needed, invalid live-thread list")
                 continue
-            newer_threads = {value for key, value in receipts.items() if attempt and key.startswith(receipt_key.rsplit(":a", 1)[0] + ":a") and re.search(r":a(\d+)$", key) and int(re.search(r":a(\d+)$", key).group(1)) > int(attempt.group(1))}
-            if any(t.get("threadId") in newer_threads for t in live if isinstance(t, dict)):
+            newer_threads = {value for key, value in receipts.items() if key.startswith(work_key + ":a") and (m := re.search(r":a(\d+)$", key)) and int(m.group(1)) > attempt_num}
+            same_ticket_threads = {v for k, v in receipts.items() if k == work_key or k.startswith(work_key + ":a")}
+            if any(t.get("threadId") in newer_threads for t in live if isinstance(t, dict)) or (is_completed and newer_threads):
                 moved = True
             if moved:
                 print(f"DEAD {thread_id}: settle, work moved on")
                 if not DRY:
                     settle_dead_run(thread_id)
                 continue
+            if is_completed and any(t.get("threadId") in same_ticket_threads for t in live if isinstance(t, dict)):
+                print(f"NO-PR {thread_id}: skip, builder already live for {work_key}"); continue
             failure = reply.lower()
             limit_failure = any(term in failure for term in ("rate limit", "spend limit", "quota", "individual spend"))
             day = time.strftime("%Y-%m-%d")
@@ -3082,17 +3183,29 @@ def recover_dead_runs(ledger):
             if not any(line == f"worktree {path}" for line in worktrees.splitlines()):
                 print(f"DEAD {thread_id}: coordinator needed, worktree is unavailable")
                 continue
+            norm_path = os.path.realpath(path)
+            live_paths = {os.path.realpath(t["worktreePath"]) for t in live if isinstance(t, dict) and t.get("worktreePath")}
+            if norm_path in live_paths or norm_path in relaunched_paths:
+                print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: coordinator needed, worktree busy ({path})"); continue
+            if is_completed and not passing_local_commit(path, reply):
+                print(f"NO-PR {thread_id}: skip, no passing local commit"); continue
             ticket_url = f"https://github.com/{repo}/issues/{ticket}"
-            message = (f"Continue {repo}#{ticket} ({ticket_url}) in this existing worktree. The prior thread {thread_id} stopped. "
-                       "Read the ticket and current diff, preserve completed work, finish the acceptance checks, and report the exact remaining blocker. "
-                       "Do not create a new ticket or move the work to another checkout.")
+            message = (
+                f"Finish and open the PR for {repo}#{ticket} ({ticket_url}) in this existing worktree. The prior builder thread {thread_id} ended with a passing local commit and no PR. "
+                "Verify `git status`, `git log -n 3`, and that the repo check and proof pass on HEAD (never open a PR whose repo check failed), then push the branch and open the READY PR "
+                f"(`Refs #{ticket}`, `Builder check: PASS <full sha>`). If self-review cannot finish, record `Self-review: UNVERIFIED` in the PR body. Do not create a new ticket or move the work to another checkout."
+                if is_completed else
+                f"Continue {repo}#{ticket} ({ticket_url}) in this existing worktree. The prior thread {thread_id} stopped. "
+                "Read the ticket and current diff, preserve completed work, finish the acceptance checks, and report the exact remaining blocker. "
+                "Do not create a new ticket or move the work to another checkout.")
             next_attempt = max((int(match.group(1)) for key in receipts
                                 if key.startswith(work_key + ":a")
                                 and (match := re.search(r":a(\d+)$", key))), default=0) + 1
             args = {"projectId": project_id, "clientRequestId": f"{work_key}:a{next_attempt}",
                     "title": f"Continue {repo}#{ticket}: {title}", "taskType": "worker", "modelSelection": model,
                     "runtimeMode": "full-access", "workspaceStrategy": {"type": "existing_worktree", "worktreePath": path}, "message": message}
-            print(f"DEAD {thread_id}: relaunch {model['model']}")
+            print(f"NO-PR {thread_id}: relaunch {model['model']} on {path}" if is_completed else f"DEAD {thread_id}: relaunch {model['model']}")
+            relaunched_paths.add(norm_path)
             if not DRY:
                 result = run([COORDQ, "start", json.dumps(args), "--priority", "800"]).strip()
                 if not result:
