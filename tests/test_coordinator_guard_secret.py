@@ -100,6 +100,9 @@ BLOCKED = [
     "ls <.env",
     "ls -la <.env",
     "ls >>.env",
+    "gh my-ext <<'EOF'\ncat .env\nEOF",
+    "cat <<'EOF' | gh my-alias\ncat .env\nEOF",
+    "gh api /repos/a/b <<'EOF'\ncat .env\nEOF",
     "source auth.json",
 ]
 

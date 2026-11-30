@@ -97,14 +97,14 @@ function dispatchText(cmd: string): string {
 // heredoc body is text when its delimiter is quoted and the command it feeds
 // reads its input as data. A body handed to a shell or an interpreter is code,
 // and so are the opening line, redirect targets and double-quoted words.
-const DATA_CMD = /^(?:cat|cd|echo|printf|tee|gh|ticket|coordq|t3mcp)$/;
+const DATA_CMD = /^(?:cat|cd|echo|printf|tee|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&()<>])/;
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
 // a space and no "/": a path with a space in it stays in the scan.
 const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
 const firstWord = (seg: string) => { const m = seg.match(CMD_WORD); return (m && (m[1] ?? m[2] ?? m[3])) || ""; };
-const dataCmd = (seg: string) => DATA_CMD.test(firstWord(seg));
+const dataCmd = (seg: string) => { const w = firstWord(seg); return w === "gh" ? /^[ \t]*(?:"gh"|'gh'|gh)[ \t]+(?:issue|pr)[ \t]+(?:create|edit|comment|close)(?=$|[ \t])/.test(seg) : DATA_CMD.test(w); };
 const isBlank = (s: string) => /^[ \t]*$/.test(s);
 function skipDQ(s: string, i: number, rejectSub = false): number {
   for (let j = i + 1; j < s.length; j += s[j] === "\\" ? 2 : 1) {
