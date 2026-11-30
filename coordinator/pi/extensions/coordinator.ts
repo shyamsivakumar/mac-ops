@@ -81,7 +81,7 @@ function checkClobber(cmd: string): string | undefined {
 // single-quoted or quoted-heredoc text is payload, not a command this shell runs.
 function dispatchText(cmd: string): string {
   if (!/^\s*(?:coordq|t3mcp)\s/.test(cmd)) return cmd;
-  const bare = cmd.replace(/<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2\s*$/, "").replace(/'[^']*'/g, "''");
+  const bare = cmd.replace(/<<-?\s*(['"])(\w+)\1[ \t]*\n[\s\S]*?\n\2\s*$/, "").replace(/'[^']*'/g, "''");
   return /[;&|`\n]|\$\(/.test(bare) ? cmd : bare;
 }
 

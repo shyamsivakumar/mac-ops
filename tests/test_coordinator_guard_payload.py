@@ -23,6 +23,8 @@ BLOCKED = [
     "coordq start '{}' && git commit -m x",
     "bash -c 'git push'",
     "coordq start \"git push\"",
+    "coordq start --message-file - <<'EOF' && git push\nbody\nEOF",
+    "coordq start --message-file - <<'EOF'; git commit -m x\nbody\nEOF",
 ]
 
 
