@@ -1630,9 +1630,9 @@ def bar_visible(t):
 
 PREGATE_RULE = ("Before you open the PR, run `ticket size --issue <n>`. It prints runtime lines, proof lines, code files and "
                 "whether the proof file exists, and exits non-zero over the caps or on an edit to an existing proof or test.")
-SELF_GATE_RULE = ("Self-gate: before opening or pushing a PR, print the real gate brief "
-                  "(`ticket gate <owner/repo>#<pr> --print-brief`, or `ticket gate <owner/repo>#<issue> --pre-pr --print-brief` "
-                  "before the PR exists), answer every item as the gate would with quoted proof on your exact head, "
+SELF_GATE_RULE = ("Self-gate: before opening or pushing a PR, print the real gate brief for your unpublished local HEAD "
+                  "(`ticket gate <owner/repo>#<issue> --pre-pr --print-brief`, or `ticket gate <owner/repo>#<pr> --print-brief` "
+                  "after pushing), answer every item as the gate would with quoted proof on your exact head, "
                   "fix your own Majors, and open or push only on your own PASS. Fixers change only the lines a finding names.")
 RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/research/SKILL.md"
 RESEARCH_SKILL_LINE = (

@@ -58,14 +58,18 @@ class AnswerFormatTests(unittest.TestCase):
         brief = self.ticket.assemble_brief({},
                                            {"body": "Do the work.", "url": "https://fixture/1", "reviewerAlias": "astra-api"},
                                            "fixture-run", {"comments": []})
-        self.assertIn("ticket gate <owner/repo>#<pr> --print-brief", brief)
+        self.assertIn("ticket gate <owner/repo>#<issue> --pre-pr --print-brief", brief)
         self.assertIn("Fixers change only the lines a finding names.", brief)
+        local_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ROOT), text=True).strip()
         res = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
                               "--pre-pr", "--print-brief"], cwd=str(ROOT), capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("VERDICT: PASS", res.stdout)
+        self.assertIn(local_head, res.stdout)
         self.assertIn("Task: https://github.com/shyamsivakumar/mac-ops/issues/1", res.stdout)
         self.assertNotIn("0000000000000000000000000000000000000000", res.stdout)
+        lane_txt = (ROOT / "coordinator/overnight/lane_driver.py").read_text()
+        self.assertEqual(lane_txt.count("--pre-pr --print-brief"), 2)
         bad = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
                               "--pre-pr"], capture_output=True, text=True, check=False)
         self.assertNotEqual(bad.returncode, 0)
