@@ -63,7 +63,8 @@ class StandbyWatcherTests(unittest.TestCase):
         )
 
     def test_status_reads_zero_hc_and_merge_proposal_is_strict(self):
-        import json, tempfile
+        import json
+        import tempfile
         fdir = ROOT / "tests/fixtures/sum3"
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "store"
@@ -92,7 +93,8 @@ class StandbyWatcherTests(unittest.TestCase):
             self.assertIn("start waiting tab B", pdata["proposed_text"])
 
     def test_opened_pr_and_negated_merge_propose_nothing(self):
-        import json, tempfile
+        import json
+        import tempfile
         fdir = ROOT / "tests/fixtures/sum3"
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "store"
@@ -104,10 +106,18 @@ class StandbyWatcherTests(unittest.TestCase):
             self.assertIsNone(pdata["proposed_send_to"])
             self.assertEqual(pdata["merge_polls"], 0)
             self.assertEqual(pdata["live_sends"], 0)
-            self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", "2", "--user", "go",
-                                          "--reply", "I have not merged the changes yet.", "--store", str(store)).returncode, 0)
-            neg = json.loads(self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B", "--store", str(store)).stdout)
-            self.assertIsNone(neg["proposed_send_to"])
+            for idx, reply in enumerate((
+                "I have not yet merged the changes.",
+                "If I merged PR #42, tell B.",
+                "Have the changes been merged?",
+            ), 2):
+                self.assertEqual(self.run_cli("ingest", "--tab", "A", "--turn", str(idx), "--user", "go",
+                                              "--reply", reply, "--store", str(store)).returncode, 0)
+                neg = json.loads(self.run_cli("check-merge", "--after-tab", "A", "--waiting-tab", "B", "--store", str(store)).stdout)
+                self.assertIsNone(neg["proposed_send_to"], reply)
             miss = self.run_cli("check-merge", "--after-tab", "NOPE", "--waiting-tab", "B", "--store", str(store))
             self.assertNotEqual(miss.returncode, 0)
             self.assertNotIn("Traceback", miss.stderr)
+            bad_tab = self.run_cli("status", "--tabs", "../evil", "--store", str(store))
+            self.assertNotEqual(bad_tab.returncode, 0)
+            self.assertNotIn("Traceback", bad_tab.stderr)

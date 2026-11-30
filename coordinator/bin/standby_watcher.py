@@ -17,19 +17,24 @@ MERGE_POS = re.compile(
     re.IGNORECASE,
 )
 MERGE_NEG = re.compile(
-    r"\b(?:not|never|haven't|hasn't|didn't|cannot|can't|won't|will\s+not|if|before|until|ready\s+to)\s+"
-    r"(?:be\s+|been\s+)?merg",
+    r"\b(?:not|never|haven't|hasn't|didn't|don't|cannot|can't|won't|if|unless|before|"
+    r"until|once|when|whether|ready\s+to|waiting\s+for|pending|failed\s+to)\b",
     re.IGNORECASE,
 )
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+TAB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def valid_tab(tab: str) -> str:
+    if not TAB_RE.match(tab):
+        sys.stderr.write(f"standby_watcher: invalid tab name {tab!r}\n")
+        sys.exit(1)
+    return tab
 
 
 def has_merge_statement(reply: str) -> str | None:
-    for raw in SENT_SPLIT.split(reply):
-        sent = raw.strip()
-        if not sent or MERGE_NEG.search(sent):
-            continue
-        if MERGE_POS.search(sent):
+    for sent in (raw.strip() for raw in SENT_SPLIT.split(reply)):
+        if sent and "?" not in sent and not MERGE_NEG.search(sent) and MERGE_POS.search(sent):
             return sent
     return None
 
@@ -42,11 +47,14 @@ def write_atomic(path: Path, content: str) -> None:
 
 
 def load_tab(store: Path, tab: str) -> dict | None:
-    path = store / f"{tab}.json"
+    path = store / f"{valid_tab(tab)}.json"
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected JSON object")
+        return data
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"standby_watcher: cannot read {path}: {exc}\n")
         sys.exit(1)
@@ -66,56 +74,49 @@ def read_arg_text(text: str | None, file_path: str | None, label: str) -> str:
 
 
 def cmd_ingest(args: argparse.Namespace) -> int:
+    tab = valid_tab(args.tab)
     user_text = read_arg_text(args.user, args.user_file, "user")
     reply_text = read_arg_text(args.reply, args.reply_file, "reply")
     record = {
-        "tab": args.tab,
-        "turn": str(args.turn),
-        "user": user_text,
-        "reply": reply_text,
+        "tab": tab, "turn": str(args.turn), "user": user_text, "reply": reply_text,
         "summary": " ".join(reply_text.split()[:40]),
-        "merged_sentence": has_merge_statement(reply_text),
-        "ts": int(time.time()),
+        "merged_sentence": has_merge_statement(reply_text), "ts": int(time.time()),
     }
     if not args.dry_run:
-        write_atomic(Path(args.store) / f"{args.tab}.json", json.dumps(record, indent=2) + "\n")
-    print(json.dumps({"tab": args.tab, "turn": str(args.turn), "merged": bool(record["merged_sentence"])}))
+        write_atomic(Path(args.store) / f"{tab}.json", json.dumps(record, indent=2) + "\n")
+    print(json.dumps({"tab": tab, "turn": str(args.turn), "merged": bool(record["merged_sentence"])}))
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    t0 = time.perf_counter()
-    store = Path(args.store)
-    tabs = [t.strip() for t in args.tabs.split(",") if t.strip()]
+    t0, store = time.perf_counter(), Path(args.store)
+    tabs = [valid_tab(t.strip()) for t in args.tabs.split(",") if t.strip()]
+    if not tabs:
+        sys.stderr.write("standby_watcher: --tabs must name at least one tab\n")
+        return 1
     entries = {}
     for tab in tabs:
         rec = load_tab(store, tab)
         entries[tab] = (
-            {"turn": rec["turn"], "summary": rec["summary"], "merged": bool(rec.get("merged_sentence"))}
+            {"turn": rec.get("turn"), "summary": rec.get("summary", ""), "merged": bool(rec.get("merged_sentence"))}
             if rec else {"status": "no_ingested_turns"}
         )
-    out = {"hc_reads": 0, "wall_ms": round((time.perf_counter() - t0) * 1000, 3), "tabs": entries}
-    print(json.dumps(out, indent=2))
+    print(json.dumps({"hc_reads": 0, "wall_ms": round((time.perf_counter() - t0) * 1000, 3), "tabs": entries}, indent=2))
     return 0
 
 
 def cmd_check_merge(args: argparse.Namespace) -> int:
-    rec = load_tab(Path(args.store), args.after_tab)
+    after, waiting = valid_tab(args.after_tab), valid_tab(args.waiting_tab)
+    rec = load_tab(Path(args.store), after)
     if rec is None:
-        sys.stderr.write(f"standby_watcher: no ingested turn for {args.after_tab}\n")
+        sys.stderr.write(f"standby_watcher: no ingested turn for {after}\n")
         return 1
     sentence = has_merge_statement(rec.get("reply") or "")
-    triggered = bool(sentence)
-    proposed_text = (
-        f"Tab {args.after_tab} stated it merged ({sentence}); start waiting tab {args.waiting_tab}."
-        if triggered else None
-    )
     proof = {
-        "proposed_send_to": args.waiting_tab if triggered else None,
-        "trigger": f"{args.after_tab}_merge_sentence" if triggered else None,
-        "merge_polls": 0,
-        "live_sends": 0,
-        "proposed_text": proposed_text,
+        "proposed_send_to": waiting if sentence else None,
+        "trigger": f"{after}_merge_sentence" if sentence else None,
+        "merge_polls": 0, "live_sends": 0,
+        "proposed_text": f"Tab {after} stated it merged ({sentence}); start waiting tab {waiting}." if sentence else None,
     }
     payload = json.dumps(proof, indent=2) + "\n"
     if args.proof_out and not args.dry_run:
