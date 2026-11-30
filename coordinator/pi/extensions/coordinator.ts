@@ -102,7 +102,8 @@ const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&(
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
 // a space and no "/": a path with a space in it stays in the scan.
-const PROSE_FLAG = /(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
+const PROSE_FLAG = /^(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
+const FILE_FLAG = /^(?:-[Ffio]|--(?:[a-z0-9-]+-)?(?:file|path|input|output|template))$/i;
 const firstWord = (seg: string) => { const m = seg.match(CMD_WORD); return (m && (m[1] ?? m[2] ?? m[3])) || ""; };
 const dataCmd = (seg: string) => { const w = firstWord(seg); return w === "gh" ? /^[ \t]*(?:"gh"|'gh'|gh)[ \t]+(?:issue|pr)[ \t]+(?:create|edit|comment|close)(?=$|[ \t])/.test(seg) : DATA_CMD.test(w); };
 const isBlank = (s: string) => /^[ \t]*$/.test(s);
@@ -196,10 +197,10 @@ function maskSeg(seg: string): string {
         j = e + 1;
       } else { if (seg[j] === "=" && eqPos < 0 && qStart < 0) eqPos = j; j++; }
     }
-    const tok = seg.slice(i, j), unq = tok.replace(/\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, b, s, d) => b ?? s ?? d.replace(/\\(["$`\\])/g, "$1")), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&|\{[A-Za-z_]\w*\})$/.test(tok), isEnd = !endFlags && !redir && unq === "--", flag = eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
-    const optFlag = !endFlags && (eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
-    const mask = !isEnd && clean && !redir && !isFd && qStart >= 0 && qEnd === j - 1 && ((prose && !endFlags && PROSE_FLAG.test(flag)) || (payload && (!optFlag || PROSE_FLAG.test(flag)) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/")));
-    endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : tok; if (!redir && !isFd) prev = mask || isEnd ? "" : unq; redir = false; i = j;
+    const tok = seg.slice(i, j), unq = tok.replace(/\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, b, s, d) => b ?? s ?? d.replace(/\\(["$`\\])/g, "$1")), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&|\{[A-Za-z_]\w*\})$/.test(tok), isEnd = !endFlags && !redir && unq === "--", inFileArg = !endFlags && !redir && !isFd && FILE_FLAG.test(prev), flag = !inFileArg && eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
+    const optFlag = !endFlags && (inFileArg || eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
+    const mask = !isEnd && !inFileArg && clean && !redir && !isFd && qStart >= 0 && qEnd === j - 1 && ((prose && !endFlags && PROSE_FLAG.test(flag)) || (payload && (!optFlag || PROSE_FLAG.test(flag)) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/")));
+    endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : tok; if (!redir && !isFd) prev = mask || isEnd || inFileArg ? "" : unq; redir = false; i = j;
   }
   return out;
 }
