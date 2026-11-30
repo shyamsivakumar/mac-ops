@@ -2083,7 +2083,7 @@ def pr_pass(repo, ledger):
     SNAPSHOT.setdefault("repos", {})[repo] = {"prs": list(prs.values()), "issues": issues}
     for number in numbers:
         with item_boundary(repo, number, ledger):
-            result = act_on_pr(repo, number, ledger)
+            result = act_on_pr(repo, number, ledger, allow_merge_repo=True)
             if result is not None:
                 print(f"{CFG[repo]['key']:5} {result}")
 
@@ -2153,8 +2153,8 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
 
-def act_on_pr(repo, number, ledger):
-    if repo not in LANE_REPOS and repo not in MERGE_REPOS:
+def act_on_pr(repo, number, ledger, allow_merge_repo=False):
+    if repo not in LANE_REPOS and not (allow_merge_repo and repo in MERGE_REPOS):
         return None
     pr = next((p for p in SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", []) if p["number"] == number), {})
     if pr.get("state") != "OPEN":
