@@ -630,6 +630,28 @@ class CoordqGateTest(unittest.TestCase):
         self.assertIn("Shyam merges passed PRs himself", held)
         self.assertNotIn("gh pr merge", held)
 
+    def test_backstop_gate_request_honors_ref_issue_shyam_review_and_defers(self):
+        coordq = self.coordq
+        head, repo = self.HEAD, self.REPO
+        pr = {"number": 7, "head": {"sha": head}, "base": {"ref": "main"},
+              "changed_files": 1, "labels": [],
+              "body": f"Refs #9\nBuilder check: PASS {head}\n"}
+        settings = {"key": "T", "projectId": "P"}
+        model = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+        with patch.object(coordq, "builder_thread_for_issue", return_value=None), \
+                patch.object(coordq, "backstop_model", return_value=model), \
+                patch.object(coordq, "publisher_checks", return_value=[]), \
+                patch.object(coordq, "gate_proof", return_value=("none", "", "")), \
+                patch.object(coordq, "gate_prompt_state", return_value=prompt_paths.CLEAR), \
+                patch.object(coordq, "partial_head", return_value=None), \
+                patch.object(coordq, "gate_sizes", return_value=None):
+            with patch.object(coordq, "gh_json", return_value={"labels": [{"name": "merge:shyam-review"}]}):
+                _key, args, _models = coordq.gate_request(repo, pr, settings, {}, {}, "me")
+                self.assertIn("Shyam merges passed PRs himself", args["message"])
+                self.assertNotIn("gh pr merge", args["message"])
+            with patch.object(coordq, "gh_json", return_value={"labels": None}):
+                self.assertIs(coordq.gate_request(repo, pr, settings, {}, {}, "me"), coordq.DEFER)
+
     def test_an_unreadable_file_list_defers_the_gate(self):
         """No queue entry means no brief, so no merge order can be written."""
         import types

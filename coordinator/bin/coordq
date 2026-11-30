@@ -3051,6 +3051,18 @@ def shyam_review_hold(repo, pr, issue, settings):
     return has_shyam_review_label(row["labels"])
 
 
+def shyam_review_hold_any(repo, pr, issues, settings):
+    if has_shyam_review_label(pr.get("labels")):
+        return True
+    for issue in issues:
+        hold = shyam_review_hold(repo, pr, issue, settings)
+        if hold is None:
+            return None
+        if hold:
+            return True
+    return False
+
+
 def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False):
     """The launch arguments of the gate for one pull request.
 
@@ -4457,7 +4469,8 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
     from then on. The gate model follows the builder's own rule."""
     head, number = pr["head"]["sha"], pr["number"]
     body = pr.get("body") or ""
-    for issue in dict.fromkeys(re.findall(r"\bRefs #(\d+)\b", body)):
+    ref_issues = list(dict.fromkeys(re.findall(r"\bRefs #(\d+)\b", body)))
+    for issue in ref_issues:
         thread_id = builder_thread_for_issue(repo, issue)
         if not thread_id:
             continue
@@ -4475,7 +4488,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
         prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
         if prompt == prompt_paths.UNKNOWN:
             return DEFER
-        shyam_hold = shyam_review_hold(repo, pr, issue, settings)
+        shyam_hold = shyam_review_hold_any(repo, pr, ref_issues, settings)
         if shyam_hold is None:
             return DEFER
         return key, gate_args(settings, repo, issue, number, head, publisher, model,
@@ -4496,12 +4509,15 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
     prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
     if prompt == prompt_paths.UNKNOWN:
         return DEFER
+    shyam_hold = shyam_review_hold_any(repo, pr, ref_issues, settings)
+    if shyam_hold is None:
+        return DEFER
     return key, gate_args(settings, repo, None, number, head, publisher, model,
                            proof=proof, proof_path=proof_path, proof_state=proof_state,
                            prompt=prompt == prompt_paths.HOLD,
                            base=(pr.get("base") or {}).get("ref") or "main",
                            partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                           manual=has_shyam_review_label(pr.get("labels"))), []
+                           manual=shyam_hold), []
 
 
 def parse_ref(ref):
