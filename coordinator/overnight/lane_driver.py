@@ -226,7 +226,7 @@ def run(cmd, timeout=150):
                           output) is not None)
     if p.returncode and not (refusal or already_closed):
         raise subprocess.CalledProcessError(p.returncode, cmd, output=p.stdout, stderr=p.stderr)
-    return output
+    return p.stdout.strip() if cmd[:2] == [COORDQ, "start"] and not p.returncode else output
 
 
 
@@ -3161,12 +3161,13 @@ def recover_dead_runs(ledger):
                 if not DRY:
                     settle_dead_run(thread_id)
                 continue
-            if ledger.get(f"dead-relaunch-refused:{thread_id}"):
-                continue
             if CFG.get(repo, {}).get("builtBy") == "harness":
-                print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: skip, {repo} is built only by the Harness tab")
-                if not DRY:
-                    ledger[f"dead-relaunch-refused:{thread_id}"] = "harness-only"
+                if not ledger.get(f"dead-relaunch-harness:{thread_id}"):
+                    print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: skip, {repo} is built only by the Harness tab")
+                    if not DRY:
+                        ledger[f"dead-relaunch-harness:{thread_id}"] = "harness-only"
+                continue
+            if ledger.get(f"dead-relaunch-refused:{thread_id}"):
                 continue
             if is_completed and any(t.get("threadId") in same_ticket_threads for t in live if isinstance(t, dict)):
                 print(f"NO-PR {thread_id}: skip, builder already live for {work_key}"); continue
@@ -3231,7 +3232,11 @@ def recover_dead_runs(ledger):
                 except subprocess.CalledProcessError as exc:
                     detail = ((exc.stderr or "") + "\n" + (exc.stdout or "")).strip()
                     reason = next((ln.strip() for ln in reversed(detail.splitlines()) if ln.strip()), str(exc))
-                    if "refused:" in detail.lower():
+                    low = detail.lower()
+                    permanent = "refused:" in low and any(
+                        p in low for p in ("built only by the harness tab", "is held for shyam", "not on the board")
+                    )
+                    if permanent:
                         relaunched_paths.discard(norm_path)
                         print(f"{tag} {thread_id}: relaunch refused ({reason}); marked so it is not retried")
                         ledger[f"dead-relaunch-refused:{thread_id}"] = reason
