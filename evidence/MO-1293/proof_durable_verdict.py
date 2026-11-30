@@ -9,10 +9,8 @@ with no recorded PASS is still refused.
 import importlib.util
 import io
 import json
-import os
 import sys
 import contextlib
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,7 +70,6 @@ class counts:
         self.name, self.replacement = name, replacement
 
     def __enter__(self):
-        import builtins
         self.module = sys.modules["ticket"]
         self.saved = getattr(self.module, self.name)
         setattr(self.module, self.name, self.replacement)
