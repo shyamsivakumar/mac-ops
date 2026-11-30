@@ -16,13 +16,20 @@ VALID_STATUSES = ("Proven", "Planned", "Idea")
 EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
-RESULT_LINK_RE = re.compile(
-    r"(?<![A-Za-z0-9._/:=?&#-])"
+RESULT_DEST_RE = re.compile(
     r"(?:https://github\.com/shyamsivakumar/(?:mac-ops|sams-llm-wiki)/(?:blob|pull|issues|commit)/[A-Za-z0-9._/#-]+"
-    r"|(?:evidence|coordinator/evals)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
-    r"(?=$|[\s)\]`\"',;])",
+    r"|(?:\./)?(?:evidence|coordinator/evals)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)",
     re.I,
 )
+MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+
+
+def has_valid_result_link(evidence):
+    if any(RESULT_DEST_RE.fullmatch(dest.strip("<>")) for dest in MD_LINK_RE.findall(evidence)):
+        return True
+    return any(RESULT_DEST_RE.fullmatch(tok.strip("`'\"(),;<>")) for tok in MD_LINK_RE.sub(" ", evidence).split())
+
+
 NOISE_NEG_RE = re.compile(r"\b(?:no|without|missing|unmeasured)\s+(?:noise(?:\s+band)?|paired_se|\bse\b|\bci\b)", re.I)
 NOISE_VAL_RE = re.compile(
     r"(?:(?:±|\+/-)\s*\d+(?:\.\d+)?|"
@@ -84,7 +91,7 @@ def check_manifesto(path):
         if status != "Proven":
             continue
         missing = []
-        if not re.search(r"#844\b", evidence) or not RESULT_LINK_RE.search(evidence):
+        if not re.search(r"#844\b", evidence) or not has_valid_result_link(evidence):
             missing.append("#844 evidence link")
         cleaned = re.sub(r"#\d+\b", "", evidence)
         if NOISE_NEG_RE.search(cleaned) or not NOISE_VAL_RE.search(cleaned):
