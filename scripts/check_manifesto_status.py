@@ -78,7 +78,7 @@ NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
 END = r"(?![A-Za-z0-9_.]|,\d)"
 LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*(?P<val>[+-]?{NUM}){END}", re.I)
 HELDOUT_RE = re.compile(r"\bheld[\s-]?out\b", re.I)
-NON_HELDOUT_RE = re.compile(r"\b(?:train(?:ing)?|dev)\b", re.I)
+NON_HELDOUT_RE = re.compile(r"\b(?:train(?:ing)?|dev|overall|total|pending|tbd|todo|unmeasured|missing)\b", re.I)
 SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)(?!\s*(?:=|:|of\b))", re.I)
 BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band(?!\s*(?:=|:|of\b)))", re.I)
 
@@ -91,7 +91,7 @@ def lift_beats_noise(cleaned):
     if NOISE_NEG_RE.search(cleaned):
         return False
     heldout = []
-    for clause in re.split(r"[;\n|]+", cleaned):
+    for clause in re.split(r"(?:[;\n|]+|\.(?=\s|$))", cleaned):
         for m in LIFT_VAL_RE.finditer(clause):
             prefix = clause[:m.start()]
             ho = list(HELDOUT_RE.finditer(prefix))
