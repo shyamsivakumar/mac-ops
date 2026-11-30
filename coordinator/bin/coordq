@@ -410,7 +410,7 @@ def gate_thread_missing(diagnostic):
     return coded(diagnostic)
 
 
-def read_dead_gate(queue, key):
+def read_dead_gate(queue, key, *, persist=False):
     """The recorded gate of a head and its thread read, or None when the head
     has no gate thread to judge. Read before any lock is taken.
 
@@ -419,6 +419,8 @@ def read_dead_gate(queue, key):
     thread_id = gate_thread_to_judge(queue, key, load_receipts())
     if thread_id is None:
         return None
+    if orb_bridge.is_amp_thread(thread_id):
+        return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "", timeout=T3MCP_TIMEOUT, persist=persist)
     code, out = call("t3_thread_read", {"threadId": thread_id, "maxCharsPerItem": 20000})
     if not code:
         return (thread_id, json.loads(out))
@@ -680,6 +682,7 @@ def call(tool, args, rules=None):
     if tool == "t3_thread_launch":
         task_type = args.get("taskType")
         args, refusal = with_model(args)
+        refusal = refusal or harness_only_refusal(args)
         if refusal:
             return 1, refusal
         if wants_rules(args, task_type):
@@ -695,6 +698,9 @@ def call(tool, args, rules=None):
 
 def t3_call(tool, args, timeout=None):
     timeout = T3MCP_TIMEOUT if timeout is None else timeout
+    refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
+    if refusal:
+        return 1, refusal
     if orb_bridge.on():
         routed = orb_bridge.call(tool, args, orb_project(args.get("projectId")) if tool == "t3_thread_launch" else None)
         if routed is not None:
@@ -1473,6 +1479,25 @@ def ticket_keys():
     return {s["key"]: repo for repo, s in config["repos"].items() if s.get("key")}
 
 
+def harness_only_refusal(args):
+    """A build launch into a repo only the Harness tab builds, refused (Shyam, 2026-11-30).
+
+    Covers ticket start, the lane's dead-run Continue and any hand launch, since
+    all go through `coordq start`. Reviews and gates still run; the Harness tab
+    sets COORD_HARNESS=1 for its own builds."""
+    if args.get("taskType") not in BUILD_TASK_TYPES + ("fix",) or os.environ.get("COORD_HARNESS") == "1":
+        return None
+    if not os.path.exists(TICKETS_CONFIG):
+        return None
+    with open(TICKETS_CONFIG) as f:
+        repos = json.load(f).get("repos", {})
+    for repo, settings in repos.items():
+        if settings.get("builtBy") == "harness" and settings.get("projectId") == args.get("projectId"):
+            return (f"refused: {repo} is built only by the Harness tab (Shyam, 2026-11-30); "
+                    "send the ticket or bug to the Harness tab instead of launching a builder")
+    return None
+
+
 def older_head_items(queue, title, below=None):
     """The queued messages that name an older head of the title's pull request.
 
@@ -1579,6 +1604,7 @@ def cmd_start(a):
         task_type = args.get("taskType")
         requested = args
         args, refusal = with_model(args)
+        refusal = refusal or harness_only_refusal(args)
         if refusal:
             refuse_start(refusal, requested, tool, label)
         judged = args
@@ -2688,8 +2714,7 @@ def cached_gate_reviewer(models, blocked, key, exclude_vendors):
             excluded.add(vendor)
     eligible = [entry for entry in LAST_REVIEW_MODELS or ()
                 if entry["vendor"] not in excluded and model_list.identity(entry["selection"]) not in blocked]
-    choices = model_list._rotate_by_vendor(eligible, key)
-    return choices[0]["selection"] if choices else None
+    return eligible[0]["selection"] if eligible else None
 
 
 def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
@@ -4035,7 +4060,7 @@ def cmd_gatekeep(a):
                 continue
             observed = load()
             adopted = lane_gated(load_receipts(), key)
-            dead = read_dead_gate(observed, key) if key in observed.get("gatedHeads", {}) or adopted else None
+            dead = read_dead_gate(observed, key, persist=not a.dry_run) if key in observed.get("gatedHeads", {}) or adopted else None
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
             with timed("queue"), model_list.blocked_lock(), Lock(True):

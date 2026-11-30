@@ -1,8 +1,9 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl, json, os, threading
+import fcntl, json, os, re, threading, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
+from coord_logs import redact
 
 WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
@@ -60,25 +61,44 @@ def read_builder_model(thread):
     return recorded_model(thread)
 
 
-def remember(thread, project_id, title=None, state=None, model=None):
-    with WRITE_LOCK:
+def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None):
+    end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
+    if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
+        raise orb.OrbError("the orb registry lock is busy")
+    try:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | (0 if end is None else fcntl.LOCK_NB))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise orb.OrbError("the orb registry lock is busy") from None
+                    time.sleep(0.05)
             path, rows = registry()
             prior = rows.get(thread)
             prior = prior if isinstance(prior, dict) else {}
-            if prior.get("state") in {"completed", "failed"}:
+            if prior.get("gateReport") or (gate_report is None and prior.get("state") in {"completed", "failed"}):
                 return
             row = {"projectId": project_id, "title": title, "state": state or "running"}
-            kept_model = model.strip() if isinstance(model, str) else ""
-            kept_model = kept_model or prior.get("model")
-            if isinstance(kept_model, str) and kept_model.strip():
-                row["model"] = kept_model.strip()
+            if gate_report is not None:
+                row["gateReport"] = redact(gate_report)
+            # The launch selection is kept so a failure can name its reviewer.
+            for field, value in (("model", model), ("providerInstanceId", instance)):
+                kept = value.strip() if isinstance(value, str) and value.strip() else prior.get(field)
+                if isinstance(kept, str) and kept.strip():
+                    row[field] = kept.strip()
             rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
-            temp.write_text(json.dumps(rows))
+            with temp.open("w") as handle:
+                json.dump(rows, handle)
+                if gate_report is not None:
+                    handle.flush()
+                    os.fsync(handle.fileno())
             os.replace(temp, path)
+    finally:
+        WRITE_LOCK.release()
 
 
 def on():
@@ -89,6 +109,66 @@ def eligible(project):
     repos = {x.strip() for x in os.environ.get("ORB_REPOS", "").split(",") if x.strip()}
     name = ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
     return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
+
+
+def is_amp_thread(thread):
+    return str(thread).startswith("T-")
+
+
+def gate_head(key):
+    match = re.match(r"gate:[^:]+:([a-f0-9]{40})(?::|$)", key)
+    return match[1] if match else None
+
+
+def verdict_checks_head(report, head):
+    """The CHECK names this head; the verdict it supports is the last line, so a
+    last-round report may put its open-findings count between the two."""
+    every = [line.strip() for line in report.splitlines() if line.strip()]
+    lines, checks = every[-3:], [line for line in every if line.startswith("CHECK: ")]
+    check = checks[0] if len(checks) == 1 and checks[0] in lines else ""
+    verdict = lines[-1] if lines else ""
+    return check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL" or check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"}
+
+
+def thread_result(thread, status, text="", **fields):
+    return {"thread": {"threadId": thread, "status": status, **fields},
+            "items": [{"type": "assistant_message", "text": text}] if text else []}
+
+
+def read_thread(thread, head="", *, persist=True, timeout=120):
+    """An Amp thread's read, with the head from the caller or from the gate key
+    the row remembers. A validated report is stored so it outlives the thread."""
+    info = registry()[1].get(thread)
+    info = info if isinstance(info, dict) else {}
+    head = head or gate_head(str(info.get("title") or ""))
+    saved = info.get("gateReport")
+    if isinstance(saved, str) and saved:
+        if not head or verdict_checks_head(saved, head):
+            return thread_result(thread, "completed", saved)
+        return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
+    known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
+    start = time.monotonic()
+    try:
+        result = orb.transcript(thread, timeout=timeout)
+        status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
+        text = result["text"]
+    except orb.RateLimited as error:
+        # coordq reads `thread.error`, so the cooldown can name this reviewer.
+        return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
+    except orb.OrbError as error:
+        return thread_result(thread, "preparing", str(error), **known)
+    except (AttributeError, KeyError, TypeError):
+        return thread_result(thread, "preparing", "invalid Amp transcript", **known)
+    if head and any(line.strip().startswith("VERDICT: ") for line in text.splitlines()[-3:]):
+        if not verdict_checks_head(text, head):
+            return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
+        if persist:
+            try:
+                remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text,
+                         wait=max(0.0, timeout - (time.monotonic() - start)))
+            except orb.OrbError as error:
+                return thread_result(thread, "preparing", str(error), **known)
+    return thread_result(thread, status, text, **known)
 
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
@@ -102,7 +182,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
             continue
         jobs.append((title, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1]})), jobs)
+        responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1], "head": gate_head(job[0])})), jobs)
     live = {"running", "starting", "preparing", "queued", "waiting"}
     for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
@@ -128,18 +208,12 @@ def with_orbs(text, receipts, args):
 
 
 def call(tool, args, project=None, cwd=None):
+    if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
+        return read_thread(args["threadId"], str(args.get("head") or ""))
     if not on():
         return None
-    if tool == "t3_thread_read" and str(args.get("threadId", "")).startswith("T-"):
-        try:
-            result = orb.transcript(args["threadId"])
-        except orb.OrbError as error:
-            status, text = ("failed" if isinstance(error, orb.RateLimited) else "preparing"), str(error)
-        else:
-            status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
-            text = result["text"]
-        return {"thread": {"threadId": args["threadId"], "status": status},
-                "items": [{"type": "assistant_message", "text": text}] if text else []}
+    if tool == "t3_thread_organize" and args.get("action") == "settle" and is_amp_thread(str(args.get("threadId", ""))):
+        return {}
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
     project = project or {}
@@ -167,7 +241,8 @@ def call(tool, args, project=None, cwd=None):
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
-        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model)
+        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
+                 instance=(args.get("modelSelection") or {}).get("instanceId"))
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

@@ -39,6 +39,7 @@ CONFIGURED = [
     "Design fit",
     "Blocked by",
     "Acceptance and proof",
+    "Empirical proof",
     "CI",
     "Must not cause",
     "Data/secrets and stop conditions",

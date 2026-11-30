@@ -118,6 +118,13 @@ def _note(message):
         print(f"journal: {message}", file=sys.stderr)
 
 
+def _factors(entry):
+    names = entry.get("names")
+    if isinstance(names, list):
+        return list(names)
+    return [entry["name"]]
+
+
 def _valid_experiments(entries):
     kept = {}
     for entry in entries if isinstance(entries, list) else []:
@@ -126,10 +133,26 @@ def _valid_experiments(entries):
               and isinstance(entry.get("split"), (int, float)) and not isinstance(entry["split"], bool))
         if not ok:
             _note(f"experiment skipped, needs a name, a side of builder or gate and a numeric split: {entry!r}")
-        elif entry["side"] in kept:
+            continue
+        factors = _factors(entry)
+        if len(factors) > 1:
+            listed = ", ".join(str(factor) for factor in factors)
+            _note(f"experiment {entry['name']} refused, it turns on {len(factors)} factors ({listed}); split it into one run per factor")
+            continue
+        if entry["side"] in kept:
             _note(f"experiment {entry['name']} refused, {kept[entry['side']]['name']} is already active on side {entry['side']}")
-        else:
-            kept[entry["side"]] = entry
+            continue
+        kept[entry["side"]] = entry
+    builder, gate = kept.get("builder"), kept.get("gate")
+    if builder and gate:
+        together = []
+        for factor in _factors(builder) + _factors(gate):
+            if factor not in together:
+                together.append(factor)
+        if len(together) > 1:
+            listed = ", ".join(str(factor) for factor in together)
+            kept.pop("gate")
+            _note(f"experiment {gate['name']} refused, {builder['name']} and {gate['name']} turn on {len(together)} factors ({listed}); one factor per run")
     return list(kept.values())
 
 

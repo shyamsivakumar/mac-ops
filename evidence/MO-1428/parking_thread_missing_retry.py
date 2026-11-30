@@ -135,7 +135,7 @@ class ParkingMissingRetryTests(unittest.TestCase):
         self.fixture.write_text(
             json.dumps(
                 {
-                    "thread": "T-01a22b08",
+                    "thread": "mcp:launch:01a22b08",  # a T3 thread; T- ids are Amp threads read through Amp since #1298
                     "repo": "shyamsivakumar/mac-ops",
                     "key": "MO-1428",
                     "number": 1275,
