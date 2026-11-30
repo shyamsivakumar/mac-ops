@@ -32,6 +32,12 @@ class SizeStatusTests(unittest.TestCase):
 
     EVENT = {"size": "ok", "lines": 40, "files": 2, "whole": False, "number": 20}
 
+    def setUp(self):
+        with self.q.Lock(True):
+            queue = self.q.load()
+            queue.pop("sizeStatuses", None)
+            self.q.save(queue)
+
     def post(self, event=None, repo="shyamsivakumar/mac-ops", head=HEAD, rc=0, reply=None):
         event = dict(self.EVENT, **(event or {}))
         state = "success" if event.get("size") == "ok" or event.get("whole") is True else "failure"
@@ -87,6 +93,32 @@ class SizeStatusTests(unittest.TestCase):
     def test_mismatched_reply_is_not_confirmed(self):
         for reply in ({}, {"state": "failure", "context": "mac-ops/size"}, {"state": "success", "context": "other"}):
             self.assertIsNone(self.post(reply=reply)[0], reply)
+
+
+    def test_repost_skips_unchanged_head_and_state(self):
+        with self.q.Lock(True):
+            queue = self.q.load()
+            queue.setdefault("sizeStatuses", {})["20"] = [HEAD, "success"]
+            self.q.save(queue)
+        result, run = self.post()
+        self.assertEqual((result, run.call_count), ("success", 0))
+
+    def test_repost_when_head_or_state_changes(self):
+        with self.q.Lock(True):
+            queue = self.q.load()
+            queue.setdefault("sizeStatuses", {})["20"] = [HEAD, "failure"]
+            self.q.save(queue)
+        result, run = self.post()
+        self.assertEqual((result, run.call_count), ("success", 1))
+        self.assertEqual(self.q.load()["sizeStatuses"]["20"], [HEAD, "success"])
+        other = "b" * 40
+        result, run = self.post(head=other)
+        self.assertEqual((result, run.call_count), ("success", 1))
+        self.assertEqual(self.q.load()["sizeStatuses"]["20"], [other, "success"])
+
+    def test_failed_post_does_not_record_sizeStatuses(self):
+        self.assertIsNone(self.post(rc=1)[0])
+        self.assertNotIn("20", (self.q.load().get("sizeStatuses") or {}))
 
 if __name__ == "__main__":
     unittest.main()

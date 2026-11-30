@@ -3108,6 +3108,8 @@ def post_size_status(repo, head, event):
     state = "success" if size == "ok" or whole else "failure"
     note = f"PR #{number}: {lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
     note += "; gate:whole override" if whole and size != "ok" else ""
+    if (load().get("sizeStatuses") or {}).get(str(number)) == [head, state]:
+        return state
     try:
         run = gh_gateway.run(["gh", "api", "-X", "POST", f"repos/{repo}/statuses/{head}",
                               "-f", f"state={state}", "-f", f"context={SIZE_STATUS_CONTEXT}",
@@ -3118,6 +3120,10 @@ def post_size_status(repo, head, event):
     if not isinstance(reply, dict) or reply.get("state") != state or reply.get("context") != SIZE_STATUS_CONTEXT:
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not confirmed: {(run.stderr or 'reply did not match').strip()[:200]}"), file=sys.stderr)
         return None
+    with Lock(True):
+        queue = load()
+        queue.setdefault("sizeStatuses", {})[str(number)] = [head, state]
+        save(queue)
     return state
 
 
