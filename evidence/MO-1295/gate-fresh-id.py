@@ -155,12 +155,24 @@ class RetryProof(hook.RetryLimitBase):
         first = self.gate_items()[0]["args"]["clientRequestId"]
         print("  first retry id:", first)
         self.assertEqual(first, f"{self.key}:gate-1:retry:1")
-        self.write_queue(heads={self.key: {"id": 4, "retries": 1, "at": 0,
-                                          "givenUp": False, "retryOf": "gate-1"}})
+        head = self.read_queue()["gatedHeads"][self.key]
+        self.assertEqual((head["retries"], head["retryOf"]), (1, "gate-1"))
+        # The retry is queued and its launch has not run, so the only receipt
+        # for this head is the dead gate the retry replaces. That is not
+        # evidence the retry came back: the head stays open.
         Path(hook.QUEUE_DIR, "dispatch-receipts.json").write_text(
             json.dumps({self.key: "gate-1"}))
-        coordq_retry = self.read_queue()["gatedHeads"][self.key]
-        self.assertEqual(coordq_retry["retryOf"], "gate-1")
+        out, _ = self.run_gatekeep()
+        print("  retry queued, not launched: gave up lines:",
+              [row for row in out.splitlines() if "gave up" in row] or "none")
+        self.assertNotIn("gave up", out)
+        self.assertFalse(self.read_queue()["gatedHeads"][self.key]["givenUp"])
+        # The retry launched and T3 handed back the thread it replaced, so the
+        # retry's own receipt is that dead thread and it reviewed nothing.
+        retry_id = f"{self.key}:gate-1:retry:1"
+        Path(hook.QUEUE_DIR, "dispatch-receipts.json").write_text(
+            json.dumps({self.key: "gate-1", retry_id: "gate-1"}))
+        self.write_queue(heads=self.read_queue()["gatedHeads"], items=[])
         out, _ = self.run_gatekeep()
         print("  retry that returned its own thread:", next(
             row for row in out.splitlines() if "gave up" in row))

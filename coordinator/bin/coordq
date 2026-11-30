@@ -3725,6 +3725,10 @@ def settle_reused_retries(queue, receipts, only=None):
     receipt is the thread it meant to replace did not review anything.
     Such a head has no verdict to judge and would be relaunched by every
     scan, so it is recorded as given up instead of looping.
+
+    The receipt read is the retry's own, `:retry:<n>`, never the head's:
+    the head's receipt is the dead gate until the retry launches, so
+    reading it would settle a retry that is still waiting in the queue.
     """
     heads = queue.setdefault("gatedHeads", {})
     settled = []
@@ -3734,7 +3738,10 @@ def settle_reused_retries(queue, receipts, only=None):
             if not key.startswith(f"gate:{repo}#{number}:"):
                 continue
         state = gate_state(value)
-        if not state.get("retryOf") or state["givenUp"] or receipts.get(key) != state["retryOf"]:
+        if not state.get("retryOf") or state["givenUp"]:
+            continue
+        retry_id = f"{key}:{state['retryOf']}:retry:{state['retries']}"
+        if receipts.get(retry_id) != state["retryOf"]:
             continue
         heads[key] = {**state, "givenUp": True}
         print(stamped(f"gave up {key}: the retry returned the thread it replaced"), flush=True)
