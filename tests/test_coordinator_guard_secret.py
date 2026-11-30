@@ -23,6 +23,7 @@ PROSE = [
     "cat <<'EOF' | gh issue create --repo a/b --title t --body-file -\nnever print .env values\nEOF",
     "gh issue create --repo a/b --title t --body 'See https://example.com/run about .env values'",
     "gh issue create --repo a/b --body='See https://example.com/run about .env values'",
+    "ls -la .env",
 ]
 # A real read or write of a secret file, however it is spelled.
 BLOCKED = [
@@ -89,6 +90,11 @@ BLOCKED = [
     "echo \\' <.env \\'",
     "echo 'hi ' <'.env file'",
     "echo 'hi ' 2>'.env file'",
+    "ls -la && cat .env",
+    "ls -la; cat .env",
+    "ls -la | cat .env",
+    "ls -la\ncat .env",
+    "ls $(cat .env)",
     "source auth.json",
 ]
 

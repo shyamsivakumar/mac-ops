@@ -233,7 +233,8 @@ function checkBash(cmd: string): string | undefined {
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
   if (clob) return clob;
-  if (SECRET_PATH.test(scanText(cmd)) && !/^\s*ls\b/.test(cmd)) return "touches a secret file (.env, auth.json, keys, T3 settings)";
+  const lsP = cmd.includes("\n") ? undefined : listPipelines(cmd);
+  if (SECRET_PATH.test(scanText(cmd)) && !(lsP && lsP.length === 1 && lsP[0].stages.length === 1 && firstWord(lsP[0].stages[0]) === "ls")) return "touches a secret file (.env, auth.json, keys, T3 settings)";
   return undefined;
 }
 
