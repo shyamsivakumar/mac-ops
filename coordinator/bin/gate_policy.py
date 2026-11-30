@@ -164,10 +164,23 @@ def complete_pass(reply, head, provides=True):
 RECORDED_EVENTS = ("merged", "merged_outside_lane")
 
 
+EMPHASIS = re.compile(r"[*`_]")
+
+
 def pass_lines(reply):
-    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
-    return "\n".join(line.rstrip() for line in (reply or "").splitlines()
-                     if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line))
+    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record.
+
+    `verdict` reads a verdict through markdown emphasis, so a bold verdict
+    line is a PASS the live check accepts. The record drops the same
+    characters, so the lines it holds are accepted exactly as the thread's
+    reply was.
+    """
+    kept = []
+    for line in (reply or "").splitlines():
+        plain = EMPHASIS.sub("", line.rstrip())
+        if re.match(r"(?:PROVIDES|CHECK|VERDICT):", plain):
+            kept.append(plain)
+    return "\n".join(kept)
 
 
 def recorded_pass(repo, number, head, base=None):

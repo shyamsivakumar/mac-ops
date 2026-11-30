@@ -120,6 +120,14 @@ def main():
     print(f"lane gate_verdict on {other[:8]} (no record, no gate attempt): "
           f"{lane.gate_verdict(REPO, PR, other, 'main', ledger)[0]}")
 
+    # The live check reads a bold verdict as a PASS, so the record it writes
+    # has to read back the same way.
+    import gate_policy
+
+    bold = gate_policy.pass_lines(f"**PROVIDES: PASS {HEAD}**\n**CHECK: PASS {HEAD}**\n**VERDICT: PASS**\n")
+    print(f"recorded from a bold reply: {bold.splitlines()}")
+    print(f"complete_pass on those recorded lines: {gate_policy.complete_pass(bold, HEAD)}")
+
 
 if __name__ == "__main__":
     main()

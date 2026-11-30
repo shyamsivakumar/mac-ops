@@ -934,6 +934,16 @@ def completion_boundary():
                        row("merged", head, {})]), [])
         exact(durable([row("gate_verdict", head, lines, pr=21)]), [])
         exact(durable([]), [])
+        # The live check reads a bold verdict as a PASS, so the record does too.
+        bold = dict(lines, lines=lane.gate_policy.pass_lines(proof.replace("VERDICT: PASS", "**VERDICT: PASS**")))
+        exact(bold["lines"].endswith("VERDICT: PASS"), True)
+        exact(durable([row("gate_verdict", head, bold)]), ["close"])
+        # The newest journal file decides across files too: a later FAIL in a
+        # newer file beats an older PASS on the same head.
+        older = Path(scratch, "events-2026-10.jsonl")
+        older.write_text(row("gate_verdict", head, lines) + "\n")
+        exact(durable([row("gate_verdict", head, {"verdict": "FAIL"})]), [])
+        older.unlink()
         # A thread that did answer is believed as it stands, FAIL included.
         exact(durable([row("gate_verdict", head, lines)], proof.replace("VERDICT: PASS", "VERDICT: FAIL")), [])
 
