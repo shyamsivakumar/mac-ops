@@ -1628,6 +1628,71 @@ def bar_visible(t):
     return journal.treatment_names(arm(t), "builder", "severity_bar")
 
 
+def short_context_active(t):
+    return journal.treatment_names(arm(t), "builder", "short_context")
+
+
+BRIEF_HISTORY_SECTIONS = frozenset({
+    "context",
+    "ci",
+    "data/secrets and stop conditions",
+    "rollback",
+    "gate",
+    "finish",
+})
+
+
+def _split_top_sections(body):
+    sections, cur, fence = [], [], None
+    for line in body.splitlines(keepends=True):
+        m = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if m:
+            tok = m.group(1)
+            if fence is None:
+                fence = tok[0]
+            elif tok[0] == fence:
+                fence = None
+        if fence is None and line.startswith("## ") and cur:
+            sections.append("".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        sections.append("".join(cur))
+    return sections
+
+
+def _slice_short_context(body, decisions, request_id):
+    """Keep the actionable card slice inline and offload older context/decisions to a named file."""
+    kept, moved = [], []
+    for chunk in _split_top_sections(body):
+        first = chunk.splitlines()[0].strip() if chunk.strip() else ""
+        heading = re.match(r"^##\s+(.+)$", first)
+        if heading and heading.group(1).strip().lower() in BRIEF_HISTORY_SECTIONS:
+            moved.append(chunk.strip())
+        elif chunk.strip():
+            kept.append(chunk.strip())
+    if decisions:
+        moved.append(DECISIONS_HEADING + "\n\n" + "\n\n".join(decisions))
+    if not moved:
+        return body, None
+    hist_dir = os.environ.get("COORD_BRIEF_HISTORY_DIR") or os.path.join(CACHE_DIR, "brief-history")
+    os.makedirs(hist_dir, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", request_id).strip("._") or "brief"
+    hist_path = os.path.join(hist_dir, f"{slug}.md")
+    hist_text = "\n\n".join(moved) + "\n"
+    fd, tmp_path = tempfile.mkstemp(dir=hist_dir, prefix=f".{slug}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(hist_text)
+        os.replace(tmp_path, hist_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+    return ("\n\n".join(kept) if kept else "(See history file below.)"), hist_path
+
+
 PREGATE_RULE = ("Before you open the PR, run `ticket size --issue <n>`. It prints runtime lines, proof lines, code files and "
                 "whether the proof file exists, and exits non-zero over the caps or on an edit to an existing proof or test.")
 SELF_GATE_RULE = (
@@ -1674,8 +1739,14 @@ def assemble_brief(cfg, t, request_id, issue):
     parts = [brief_prefix()]
     if bar_visible(t):
         parts.append(builder_bar_section())
-    parts += ["\n".join(head), body]
     decisions = coordinator_decisions(issue)
+    if short_context_active(t):
+        sliced, hist_path = _slice_short_context(body, decisions, request_id)
+        parts += ["\n".join(head), sliced]
+        if hist_path:
+            parts.append(f"History file (read on demand): `{hist_path}`")
+        return "\n\n".join(parts)
+    parts += ["\n".join(head), body]
     if decisions:
         parts.append(DECISIONS_HEADING + "\n\n" + "\n\n".join(decisions))
     return "\n\n".join(parts)

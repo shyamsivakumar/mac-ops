@@ -20,6 +20,10 @@
     "p13_codemode_inbox_ablation": [
       "bin/journal.py",
       "pi/extensions/coordinator.ts"
+    ],
+    "short_context": [
+      "bin/ticket",
+      "config/AGENT-RULES.md"
     ]
   },
   "experiments": []
