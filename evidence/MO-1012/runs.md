@@ -1,10 +1,6 @@
 # MO-1286 / #1012 · Ablation P13 (Code Mode and Durable Inbox)
 
-- **Config registration**: `coordinator/config/factory.json` registers `p13_codemode_inbox_ablation` (`bin/journal.py`, `pi/extensions/coordinator.ts`) while keeping `experiments: []` so live production traffic is unaffected.
-- **Activation stanza (when running live cluster A/B)**:
-  ```json
-  {"name": "p13_codemode_inbox_ablation", "side": "builder", "split": 50, "names": ["p13_codemode_inbox_ablation"]}
-  ```
+- **Config registration**: `coordinator/config/factory.json` registers the `p13_codemode_inbox_ablation` manifest paths (`bin/journal.py`, `pi/extensions/coordinator.ts`) with `experiments: []` so live production traffic is unaffected; registering those paths does not wire a live toggle isolating Code Mode and durable inbox behavior.
 
 ## `#844` Locked-Scorer Paired Ablation (`p13_on` vs `p13_off`)
 
@@ -25,8 +21,8 @@
 
 ### Scope & Measurement Limitation (Why Live Rule Toggling Is Not Yet Measured)
 
-- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `Code Mode tool execution and durable journal inbox in coordinator.ts / journal.py`. Activating live cluster A/B in `coordinator/config/factory.json` (`experiments: []`) is out of scope for this PR so production traffic stays unchanged; the arm is registered and ready for live activation.
-- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P13 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED** pending live cluster A/B, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P13 stays `Planned`**.
+- **Why runtime rule-level toggling cannot yet be measured offline on `#844`**: `evals/ladder/score.py locked` is a text-only decision-card benchmark (`{id, kind, item_text, options} -> option`) with no shell, git, PR, or lane runtime that executes `Code Mode tool execution and durable journal inbox in coordinator.ts / journal.py`. Activating live experiments in `coordinator/config/factory.json` (`experiments: []`) is out of scope for this PR; this PR registers the manifest only and does not claim live-ready toggling of Code Mode or inbox behavior.
+- **What the paired `#844` run below measures**: a **prompt-level proxy ablation** toggling the P13 policy description in the system prompt (`on` vs `off`, 5 paired repeats on frozen `HELDOUT`, `n=27`). Runtime rule-level lift remains **UNVERIFIED**, and because neither live rule lift nor prompt-proxy lift clears `2 * paired_se` (`beats_noise=False`), **P13 stays `Planned`**.
 
 ### Honest Assessment
 
