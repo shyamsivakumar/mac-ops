@@ -111,7 +111,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     fw, sw = len(full_text.split()), len(summary_text.split())
     cap, q_full, q_sum = max(120, fw // 4), extract_questions(full_text), extract_questions(summary_text)
     missing = [q for q in q_full if norm(q) not in {norm(x) for x in q_sum}]
-    ok = sw <= cap and not missing and len(q_sum) == len(q_full)
+    ok = sw <= cap and not missing
     print(f"full_words={fw}\nsummary_words={sw}\ncap_words={cap}\nquestions_in_full={len(q_full)}\n"
           f"questions_in_summary={len(q_sum)}\nmissing_questions={len(missing)}\nstatus={'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

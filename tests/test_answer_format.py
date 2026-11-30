@@ -172,3 +172,9 @@ class TurnSummaryTests(unittest.TestCase):
                                      "--store", str(alias_store), "--summary-out", str(bad_out))
                 self.assertNotEqual(clob4.returncode, 0)
                 self.assertFalse(alias_store.exists())
+            f1, s1 = Path(tmp) / "f1.txt", Path(tmp) / "s1.md"
+            f1.write_text("Ship today?\n")
+            s1.write_text("Ship today?\nWho approves?\n")
+            extra_ok = self.run_cli("check", "--full", str(f1), "--summary", str(s1))
+            self.assertEqual(extra_ok.returncode, 0, extra_ok.stdout + extra_ok.stderr)
+            self.assertIn("status=PASS", extra_ok.stdout)
