@@ -18,6 +18,9 @@ None.
 ## Acceptance and proof
 Run tests/ticket_start_proof.py and read the outputs.
 
+## Empirical proof
+Be empirical. Prove it empirically. `python3 tests/ticket_start_proof.py` prints the outputs.
+
 ## CI
 python3 -m unittest tests.test_ticket_section_headings.
 

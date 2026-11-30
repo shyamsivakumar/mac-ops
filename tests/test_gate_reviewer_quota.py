@@ -21,23 +21,24 @@ class ReviewerQuotaTests(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def test_vendor_routing(self):
+        # Reviews run on Astra only (2026-11-30); an OpenAI builder gets Opus.
         for builder, expected in [
-            ('claude', 'kimi'),
-            ('gpt-6.1-sol', 'kimi'),
-            ('morph/morph-kimik31', 'neon'),
-            ('gemini-4-neon', 'kimi'),
-            ('grok-4.7', 'kimi'),
-            ('minimax/m3', 'kimi'),
-            ('deepseek/flash', 'kimi'),
-            ('glm/5', 'kimi'),
+            ('claude', 'astra-api'),
+            ('gpt-6.1-sol', 'opus-api'),
+            ('morph/morph-kimik31', 'astra-api'),
+            ('gemini-4-neon', 'astra-api'),
+            ('grok-4.7', 'astra-api'),
+            ('minimax/m3', 'astra-api'),
+            ('deepseek/flash', 'astra-api'),
+            ('glm/5', 'astra-api'),
         ]:
             self.assertEqual(C['reviewer_model']([builder]), review_selection(expected))
-        self.assertEqual(C['reviewer_model']([]), review_selection('kimi'))
+        self.assertEqual(C['reviewer_model']([]), review_selection('astra-api'))
 
     def test_quota_exhaustion_excludes_builder(self):
         queue = {}
         current = review_selection('astra-api')
-        expected_chain = ['opus-api', 'opus-sub', 'kimi', 'neon', 'grok']
+        expected_chain = ['opus-api', 'opus-sub']
         for entry_id in expected_chain:
             current = C['fallback_reviewer'](queue, 'head', current, ['gpt-6.1-sol'])
             self.assertEqual(current, review_selection(entry_id))
