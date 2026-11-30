@@ -22,7 +22,7 @@ const WRITE_OK = [
   "/var/folders/",
   "/private/var/folders/",
 ];
-const SECRET_PATH = /(^|[\/\s'"=])(\.env(\.[\w-]+)?|auth\.json|\.netrc|\.npmrc|\.pypirc|id_[rd]sa\w*|[\w.-]*\.pem|credentials(\.json)?)(?=$|[\s'"\/;|&)])|\.ssh\/|\.aws\/|\.t3\/userdata\/settings\.json|\.config\/gh\/hosts\.yml/;
+const SECRET_PATH = /(^|[/\s'"=<>])(\.env(\.[\w-]+)?|auth\.json|\.netrc|\.npmrc|\.pypirc|id_[rd]sa\w*|[\w.-]*\.pem|credentials(\.json)?)(?=$|[\s'"/;|&)<>\\])|\.ssh\/|\.aws\/|\.t3\/(?:userdata\/)?settings\.json|\.config\/gh\/hosts\.yml/;
 
 function abs(p: string, cwd: string) {
   if (!p) return p;
@@ -93,23 +93,134 @@ function dispatchText(cmd: string): string {
   return close === lines.length - 1 ? words : cmd;
 }
 
+// Sensitive-file rule scans paths commands open, not quoted-heredoc/prose payloads.
+const DATA_CMD = /^(?:cat|cd|echo|mkdir|printf|pwd|rm|tee|ticket|coordq|t3mcp)$/;
+const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&()<>])/;
+const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
+const PROSE_FLAG = /^(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;
+const FILE_FLAG = /^(?:-[Ffio]|--(?:[a-z0-9-]+-)?(?:file|path|input|output|template))$/i;
+const firstWord = (seg: string) => { const m = seg.match(CMD_WORD); return (m && (m[1] ?? m[2] ?? m[3])) || ""; };
+const dataCmd = (seg: string) => { const w = firstWord(seg); return w === "gh" ? /^[ \t]*(?:"gh"|'gh'|gh)[ \t]+(?:issue|pr)[ \t]+(?:create|edit|comment|close)(?=$|[ \t])/.test(seg) : DATA_CMD.test(w); };
+const isBlank = (s: string) => /^[ \t]*$/.test(s);
+function skipDQ(s: string, i: number, rejectSub = false): number {
+  for (let j = i + 1; j < s.length; j += s[j] === "\\" ? 2 : 1) {
+    if (s[j] === '"') return j;
+    if (rejectSub && ((s[j] === "$" && s[j + 1] === "(") || s[j] === "`")) return -1;
+  }
+  return -1;
+}
+type Pipe = { start: number; end: number; stages: string[] };
+function listPipelines(line: string): Pipe[] | undefined {
+  const pipes: Pipe[] = [];
+  let stages: string[] = [], pipeStart = 0, segStart = 0, wordStart = true;
+  const finish = (end: number, next: number) => { stages.push(line.slice(segStart, end)); pipes.push({ start: pipeStart, end, stages }); stages = []; pipeStart = segStart = next; wordStart = true; };
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === "\\") { if (i + 1 >= line.length || isBlank(line.slice(i + 1))) return undefined; i++; wordStart = false; continue; }
+    if (c === "#" && wordStart) { finish(i, i); return pipes; }
+    if (c === "'" || c === '"') { const end = c === "'" ? line.indexOf("'", i + 1) : skipDQ(line, i, true); if (end < 0) return undefined; i = end; wordStart = false; continue; }
+    if (c === "(" || c === ")" || c === "`" || (wordStart && (c === "{" || c === "}"))) return undefined;
+    if (c === ";") { finish(i, i + 1); continue; }
+    if (c === "&") {
+      if (line[i + 1] === "&") { finish(i, i + 2); i++; continue; }
+      if (line[i - 1] !== ">" && line[i - 1] !== "<" && line[i + 1] !== ">") { finish(i, i + 1); continue; }
+      wordStart = false; continue;
+    }
+    if (c === "|") {
+      if (line[i + 1] === "|") { finish(i, i + 2); i++; continue; }
+      stages.push(line.slice(segStart, i)); if (line[i + 1] === "&") i++; segStart = i + 1; wordStart = true; continue;
+    }
+    wordStart = /[ \t;|&()<>]/.test(c);
+  }
+  finish(line.length, line.length);
+  return pipes;
+}
+const dataPipeline = (line: string, at: number) => { const p = listPipelines(line)?.find((x) => x.start <= at && at < x.end); return Boolean(p && p.stages.length > 0 && p.stages.every(dataCmd)); };
+type Heredoc = { dash: string; delim: string; at: number };
+function heredocOf(line: string): Heredoc | "unsafe" | undefined {
+  let found: Heredoc | undefined, wordStart = true;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === "\\") { i++; wordStart = false; continue; }
+    if (c === "#" && wordStart) return found;
+    if (c === "'" || c === '"') { const end = c === "'" ? line.indexOf("'", i + 1) : skipDQ(line, i); if (end < 0) return "unsafe"; i = end; wordStart = false; continue; }
+    if (c === "<" && line[i + 1] === "<" && line[i - 1] !== "<" && line[i + 2] !== "<") {
+      const m = found ? null : line.slice(i).match(OPERATOR);
+      if (!m) return "unsafe";
+      found = { dash: m[1], delim: m[2] ?? m[3], at: i }; i += m[0].length - 1; wordStart = false; continue;
+    }
+    wordStart = /[ \t;|&()<>]/.test(c);
+  }
+  return found;
+}
+const unquote = (s: string) => s.replace(/\\([\s\S])|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g, (_, b, q, d) => (b === "\n" ? "" : b) ?? q ?? d.replace(/\\\n/g, "").replace(/\\(["$`\\])/g, "$1"));
+const rawScan = (s: string) => { const u = unquote(s); return `${s}\n${u}\n${unquote(u)}`; };
+function maskSeg(seg: string, allowPrint = true): string {
+  const cmd = firstWord(seg), payload = (allowPrint ? /^(?:coordq|t3mcp|echo|printf)$/ : /^(?:coordq|t3mcp)$/).test(cmd), prose = /^(?:gh|ticket|coordq|t3mcp)$/.test(cmd);
+  let out = "", prev = "", redir = false, endFlags = false, i = 0;
+  while (i < seg.length) {
+    if (seg[i] === " " || seg[i] === "\t") { out += seg[i++]; continue; }
+    if (seg[i] === "<" || seg[i] === ">") { let j = i; while (j < seg.length && /[<>|&]/.test(seg[j])) j++; out += seg.slice(i, j); redir = true; i = j; continue; }
+    let j = i, qStart = -1, qEnd = -1, eqPos = -1, clean = true;
+    while (j < seg.length && !/[ \t<>]/.test(seg[j])) {
+      if (seg[j] === "\\") { clean = false; j += Math.min(2, seg.length - j); }
+      else if (seg[j] === '"') { const e = skipDQ(seg, j); clean = false; j = e < 0 ? seg.length : e + 1; }
+      else if (seg[j] === "'") {
+        const e = seg.indexOf("'", j + 1);
+        if (e < 0) return seg;
+        if (qStart < 0 && (j === i || (eqPos === j - 1 && eqPos > i))) { qStart = j; qEnd = e; } else clean = false;
+        j = e + 1;
+      } else { if (seg[j] === "=" && eqPos < 0 && qStart < 0) eqPos = j; j++; }
+    }
+    const tok = seg.slice(i, j), unq = unquote(tok), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&|\{[A-Za-z_]\w*\})$/.test(tok), isEnd = !endFlags && !redir && unq === "--", inFileArg = !endFlags && !redir && !isFd && FILE_FLAG.test(prev), flag = !inFileArg && eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
+    if (cmd === "printf" && !endFlags && !redir && !isFd && (unq === "-v" || unq.startsWith("-v"))) return rawScan(seg);
+    const optFlag = !endFlags && (inFileArg || eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
+    const mask = !isEnd && !inFileArg && clean && !redir && !isFd && qStart >= 0 && qEnd === j - 1 && ((prose && !endFlags && PROSE_FLAG.test(flag)) || (payload && (!optFlag || PROSE_FLAG.test(flag)) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/")));
+    endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : (unq === tok ? tok : `${tok} ${unq}`); if (!redir && !isFd) prev = mask || isEnd || inFileArg ? "" : unq; redir = false; i = j;
+  }
+  return out;
+}
+const writesFile = (stages: string[]) => stages.some((s) => firstWord(s) === "tee" || />/.test(s.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, "")));
+function maskProse(line: string): string {
+  const pipes = listPipelines(line);
+  return !pipes ? rawScan(line) : pipes.map((p) => (!p.stages.every(dataCmd) ? p.stages.map(rawScan) : p.stages.map((s) => maskSeg(s, !writesFile(p.stages)))).join(" | ")).join(" ; ") + line.slice(pipes[pipes.length - 1].end);
+}
+const COMPOUND = /^(?:if|then|elif|else|for|while|until|do|case|select|function|coproc|time|trap|!|alias|shopt|eval|source|\.)$/;
+const isOpenScope = (pipes: Pipe[] | undefined) => !pipes || pipes.some((p) => (p.stages.length > 1 && p.stages.some(isBlank)) || p.stages.some((s) => COMPOUND.test(firstWord(s))));
+function scanText(cmd: string): string {
+  const lines = cmd.split("\n"), kept: string[] = [];
+  let wroteHeredoc = false, hasBgExec = false;
+  for (let i = 0; i < lines.length; i++) {
+    const pipes = listPipelines(lines[i]);
+    if (isOpenScope(pipes) || /\u00a0/.test(lines[i])) return rawScan(cmd);
+    const nonData = !pipes!.every((p) => p.stages.every((s) => isBlank(s) || dataCmd(s)));
+    if (wroteHeredoc && nonData) return rawScan(cmd);
+    if (nonData && /(?:^|[^>&])&(?:$|[^>&])/.test(lines[i].replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/g, ""))) hasBgExec = true;
+    kept.push(maskProse(lines[i]));
+    const open = heredocOf(lines[i]);
+    if (!open) continue;
+    if (open === "unsafe" || !dataPipeline(lines[i], open.at)) return rawScan(cmd);
+    const hp = pipes!.find((p) => p.start <= open.at && open.at < p.end)!;
+    if (writesFile(hp.stages)) {
+      wroteHeredoc = true;
+      if (hasBgExec || pipes!.some((p) => p.start > hp.end && !p.stages.every((s) => isBlank(s) || dataCmd(s)))) return rawScan(cmd);
+    }
+    const close = lines.findIndex((l, j) => j > i && (l === open.delim || (open.dash && l.replace(/^\t+/, "") === open.delim)));
+    if (close < 0) return rawScan(cmd);
+    kept.push(...lines.slice(i + 1, close).map(() => ""));
+    i = close;
+  }
+  return kept.join("\n");
+}
+
 function checkBash(cmd: string): string | undefined {
   for (const [re, why] of DENY) if (re.test(re === DENY[0][0] ? dispatchText(cmd) : cmd)) return why;
   const rmWhy = checkRm(cmd);
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
   if (clob) return clob;
-  const literal = cmd.match(/^\s*cat\s+(?:>>?\s*(["']?)([^\s"'<>;|&]+)\1\s*<<(["'])([A-Za-z_][A-Za-z0-9_]*)\3|<<(["'])([A-Za-z_][A-Za-z0-9_]*)\5\s*>>?\s*(["']?)([^\s"'<>;|&]+)\7)\s*\n[\s\S]*?\n[A-Za-z_][A-Za-z0-9_]*\s*$/);
-  let secretCmd = cmd;
-  if (literal) {
-    const target = literal[2] || literal[8];
-    const delimiter = literal[4] || literal[6];
-    const resolvedTarget = abs(target.replace(/^\$(?:TMPDIR|\{TMPDIR\})\//, (process.env.TMPDIR || "/tmp") + "/"), COORD);
-    const lines = cmd.trimEnd().split("\n");
-    const end = lines.findIndex((line, i) => i > 0 && line === delimiter);
-    if (end === lines.length - 1 && (TEMP.test(resolvedTarget) || resolvedTarget.startsWith(COORD + "/"))) secretCmd = lines[0];
-  }
-  if (SECRET_PATH.test(secretCmd) && !/^\s*ls\b/.test(cmd)) return "touches a secret file (.env, auth.json, keys, T3 settings)";
+  const lsP = cmd.includes("\n") ? undefined : listPipelines(cmd);
+  if (SECRET_PATH.test(scanText(cmd)) && !(lsP && lsP.length === 1 && lsP[0].stages.length === 1 && firstWord(lsP[0].stages[0]) === "ls" && !/[<>]/.test(lsP[0].stages[0]))) return "touches a secret file (.env, auth.json, keys, T3 settings)";
   return undefined;
 }
 
