@@ -2042,6 +2042,7 @@ def merge_pass(repo, ledger):
         print(f"{CFG[repo]['key']:5} {note}")
         if not note.endswith("no merge until it is"):
             ledger[settled] = note
+            PASS_PRS.pop(repo, None)
             if ledger.pop(wait) >= MERGE_WAIT_PASSES:
                 withdraw_decision(merge_wait_item(repo, number, head, 0)["id"])
 
@@ -2063,12 +2064,18 @@ def pr_pass(repo, ledger):
         return
     try:
         prs = open_prs(repo)
-    except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+    except (RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print(f"{CFG[repo]['key']:5} pr-pass skipped: open PR list unreadable ({exc})")
         return
     if not isinstance(prs, dict):
         return
-    numbers = sorted(n for n, p in prs.items() if isinstance(p, dict) and not p.get("isDraft"))
+    numbers = sorted(
+        n for n, p in prs.items()
+        if isinstance(n, int) and isinstance(p, dict)
+        and p.get("isDraft") is False
+        and isinstance(p.get("body"), str)
+        and isinstance(p.get("headRefOid"), str) and p["headRefOid"]
+    )
     if not numbers:
         return
     try:
@@ -2077,7 +2084,13 @@ def pr_pass(repo, ledger):
     except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"{CFG[repo]['key']:5} pr-pass skipped: open issue list unreadable ({exc})")
         return
-    if not isinstance(issues, list) or any(not isinstance(item, dict) for item in issues):
+    if not isinstance(issues, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("number"), int)
+        or not isinstance(item.get("labels", []), list)
+        or any(not isinstance(lbl, dict) or not isinstance(lbl.get("name"), str)
+               for lbl in item.get("labels", []))
+        for item in issues
+    ):
         print(f"{CFG[repo]['key']:5} pr-pass skipped: open issue list malformed")
         return
     SNAPSHOT.setdefault("repos", {})[repo] = {"prs": list(prs.values()), "issues": issues}

@@ -102,7 +102,8 @@ class MergeRepoPrPassTests(unittest.TestCase):
             if cmd[:3] == ["gh", "pr", "list"]:
                 if repo == idle_repo:
                     return []
-                return [{"number": 10, "state": "OPEN", "isDraft": False, "headRefName": "x", "baseRefName": "main", "headRefOid": "c" * 40}]
+                return [{"number": 10, "state": "OPEN", "isDraft": False, "body": "",
+                         "headRefName": "x", "baseRefName": "main", "headRefOid": "c" * 40}]
             if cmd[:3] == ["gh", "issue", "list"]:
                 raise RuntimeError("gh offline")
             raise AssertionError(cmd)
@@ -118,6 +119,63 @@ class MergeRepoPrPassTests(unittest.TestCase):
             lane.pr_passes({})
         self.assertNotIn(bad_repo, snap["repos"])
         self.assertEqual(sum(1 for c in calls if c[:3] == ["gh", "issue", "list"]), 1)
+
+    def test_merge_pass_invalidates_pass_prs_before_pr_pass(self):
+        repo = "shyamsivakumar/alpha-agent"
+        head = "d" * 40
+        pr = {
+            "number": 520, "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
+            "headRefName": "t3/at-57", "baseRefName": "main", "headRefOid": head,
+            "body": f"Refs #419\nBuilder check: PASS {head}\n", "changedFiles": 1, "labels": [],
+        }
+        pr_list_calls = []
+
+        def fake_read_json(cmd, **_):
+            if cmd[:3] == ["gh", "pr", "list"]:
+                pr_list_calls.append(cmd)
+                return [pr] if len(pr_list_calls) == 1 else []
+            raise AssertionError(cmd)
+
+        lane.PASS_PRS.clear()
+        with patch.object(lane, "CFG", {repo: {"key": "AT", "projectId": "proj-at"}}), \
+             patch.object(lane, "SNAPSHOT", {"repos": {}}), \
+             patch.object(lane, "read_json", side_effect=fake_read_json), \
+             patch.object(lane, "merge_candidates", return_value=[(520, head, "g-mer", "main")]), \
+             patch.object(lane, "gate_verdict", return_value=("PASS", {"threadId": "g-mer"}, "VERDICT: PASS")), \
+             patch.object(lane, "journal_verdict"), \
+             patch.object(lane, "merge_passed_pr", return_value="merged #520"), \
+             patch.object(lane, "act_on_pr", side_effect=AssertionError("merged PR must not be re-acted on")):
+            ledger = {}
+            lane.merge_pass(repo, ledger)
+            self.assertNotIn(repo, lane.PASS_PRS)
+            lane.pr_pass(repo, ledger)
+        self.assertEqual(len(pr_list_calls), 2)
+
+    def test_pr_pass_rejects_malformed_pr_and_issue_rows(self):
+        repo = "shyamsivakumar/alpha-agent"
+        malformed_prs = [
+            {"number": 1, "headRefOid": "e" * 40, "body": ""},  # missing isDraft
+            {"number": 2, "isDraft": False, "headRefOid": "e" * 40},  # missing body
+            {"number": 3, "isDraft": False, "body": "", "headRefOid": ""},  # empty head
+        ]
+        lane.PASS_PRS.clear()
+        with patch.object(lane, "CFG", {repo: {"key": "AT"}}), \
+             patch.object(lane, "read_json", return_value=malformed_prs), \
+             patch.object(lane, "act_on_pr", side_effect=AssertionError("malformed PR rows must be skipped")):
+            lane.pr_pass(repo, {})
+
+        valid_pr = [{"number": 4, "isDraft": False, "body": "", "headRefOid": "f" * 40}]
+        for bad_issues in ([{}], [{"number": 1, "labels": None}], [{"number": 1, "labels": [{}]}]):
+            lane.PASS_PRS.clear()
+            snap = {"repos": {}}
+            def fake_read(cmd, _bad=bad_issues, **_):
+                return valid_pr if cmd[:3] == ["gh", "pr", "list"] else _bad
+            with patch.object(lane, "CFG", {repo: {"key": "AT"}}), \
+                 patch.object(lane, "SNAPSHOT", snap), \
+                 patch.object(lane, "read_json", side_effect=fake_read), \
+                 patch.object(lane, "act_on_pr", side_effect=AssertionError("malformed issues must fail closed")):
+                lane.pr_pass(repo, {})
+            self.assertNotIn(repo, snap["repos"])
 
 
 if __name__ == "__main__":
