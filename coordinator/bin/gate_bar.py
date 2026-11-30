@@ -15,6 +15,8 @@ Exception, full proof bar kept: if the diff changes stop logic, exit logic, or t
 
 Fixture or waiver, per acceptance case (Shyam, 2026-11-27). A case that names a fixture (a path in the repo) is proved with that fixture. A case with a `Waiver: <case> — <reason>` line in the ticket counts as met, including when the blast-radius rule below would otherwise ask for it: do not raise it as missing proof. The waiver is visible in the ticket, and you may still reject one whose reason does not hold, with a finding that names the case and why. A case that names neither a fixture nor a waiver is still required, and missing proof for it is a major finding under the exception above. Nothing else in this bar is weaker for a waiver.
 
+Deletion-only exception (Shyam, 2026-12-01): a PR whose diff only deletes files (plus at most 150 added-or-edited lines in kept files for import, route, link and config unwiring) is exempt from the 150-line and 3-file caps, and may delete tests, fixtures and proofs that only exercise deleted modules, when the PR shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` (or the repo's full check) CHECK: PASS on the head with the pinned dashboard case where applicable, and (c) the Bot 1 and parity proofs still pass where applicable. The gate still reviews it. Deleting any test that covers kept code is a major finding.
+
 Say in one line which bar you applied and why."""
 
 SEVERITY_BAR = """Severity bar (Shyam, 2026-11-19). This applies to every gate:

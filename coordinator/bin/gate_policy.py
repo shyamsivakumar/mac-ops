@@ -92,16 +92,49 @@ def size_numbers(files):
     return {"runtime": runtime, "proof": sum(f["additions"] + f["deletions"] for f in proof), "files": count}
 
 
+DELETION_ONLY_UNWIRE_MAX = 150
+
+
+def deletion_only_summary(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
+    """Summary dict when a diff qualifies for the deletion-only exception, else None."""
+    if not files:
+        return None
+    removed = [f for f in files if f.get("status") == "removed"]
+    if not any(not f["filename"].startswith("evidence/") for f in removed):
+        return None
+    if any(f.get("status") == "added" and not f["filename"].startswith("evidence/") for f in files):
+        return None
+    kept = [f for f in files if f.get("status") not in ("removed", "added") and not f["filename"].startswith("evidence/")]
+    kept_lines = sum(f["additions"] + f["deletions"] for f in kept)
+    if kept_lines > max_unwire:
+        return None
+    return {"deleted_files": len(removed), "deleted_lines": sum(f["deletions"] for f in removed),
+            "kept_files": len(kept), "kept_lines": kept_lines}
+
+
+def is_deletion_only(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
+    return deletion_only_summary(files, max_unwire) is not None
+
+
 def size_text(files, cap_lines, cap_files):
     n = size_numbers(files)
-    return (f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in "
+    text = (f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in "
             f"{n['files']} code files (caps {cap_lines} lines, {cap_files} files); proof, fixture and evidence lines {n['proof']}. "
             "The cap counts runtime code only.")
+    summary = deletion_only_summary(files, cap_lines)
+    if summary is not None:
+        text += (f" Deletion-only exception applies: {summary['deleted_files']} deleted files ({summary['deleted_lines']} deleted lines), "
+                 f"{summary['kept_lines']} changed lines in {summary['kept_files']} kept files (<= {cap_lines} unwiring cap); "
+                 f"exempt from the {cap_lines}-line and {cap_files}-file caps, and may delete tests, fixtures and proofs that only exercise deleted modules "
+                 "(tests covering kept code may not be deleted).")
+    return text
 
 
-def edited_proof_or_test(files):
+def edited_proof_or_test(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
+    allow_removed = is_deletion_only(files, max_unwire)
     return [f["filename"] for f in files
             if f.get("status") != "added"
+            and not (allow_removed and f.get("status") == "removed")
             and (is_test_file(f) or "proof" in f["filename"].rsplit("/", 1)[-1]
                  or f["filename"].startswith("evidence/"))]
 
@@ -110,18 +143,18 @@ def diff_files(base="origin/main", cwd=None):
     def git(*args):
         return subprocess.run(["git", *args, f"{base}...HEAD"], capture_output=True, text=True, check=True, cwd=cwd).stdout
     ns = [x for x in git("diff", "--name-status", "-z").split("\0") if x]
-    added, i = {}, 0
+    statuses, i = {}, 0
     while i < len(ns):
         code = ns[i]
         if code.startswith(("R", "C")):
             if i + 2 >= len(ns):
                 raise ValueError(f"truncated rename status: {code}")
-            added[ns[i + 2]] = False
+            statuses[ns[i + 2]] = "added" if code.startswith("C") else "modified"
             i += 3
         else:
             if i + 1 >= len(ns):
                 raise ValueError(f"truncated status: {code}")
-            added[ns[i + 1]] = code == "A"
+            statuses[ns[i + 1]] = "added" if code == "A" else ("removed" if code == "D" else "modified")
             i += 2
     raw = git("diff", "--numstat", "-z").split("\0")
     if raw and raw[-1] == "":
@@ -136,7 +169,7 @@ def diff_files(base="origin/main", cwd=None):
             j += 3
         else:
             j += 1
-        files.append({"filename": name, "status": "added" if added.get(name, False) else "modified",
+        files.append({"filename": name, "status": statuses.get(name, "modified"),
                       "additions": int(plus) if plus != "-" else 0, "deletions": int(minus) if minus != "-" else 0})
     return files
 
@@ -331,7 +364,7 @@ Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{
 {proof_text}
 Re-read prior gate findings and say whether each is resolved.
 Tag findings critical, major, minor with file:line. Runtime changes outside the task, unrelated test weakening, circular proof and workflow files are major; secrets are critical.
-List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding.
+List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding. Exception (deletion-only PRs): a PR whose diff only deletes files plus at most 150 changed lines in kept files for import, route, link and config unwiring is exempt from the 150-line and 3-file caps and may delete tests, fixtures and proofs that ONLY exercise deleted modules when it shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` / repo check CHECK: PASS on head (with pinned dashboard case where applicable), and (c) Bot 1 and parity proofs still pass where applicable; deleting any test that covers kept code is still a major finding.
 {GATE_BAR}
 {ANSWER_FORMAT}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
