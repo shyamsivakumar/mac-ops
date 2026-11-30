@@ -77,12 +77,19 @@ function checkClobber(cmd: string): string | undefined {
   return undefined;
 }
 
-// A lone coordq or t3mcp call carries a T3 message; git named inside its
-// single-quoted or quoted-heredoc text is payload, not a command this shell runs.
+// A lone coordq or t3mcp call carries a T3 message. Only two exact shapes are
+// treated as payload: plain words plus single-quoted strings (bash expands
+// nothing inside '...'), optionally ending in a quoted-delimiter heredoc whose
+// first closing line is the last line. Anything else is checked in full.
+const PLAIN = "(?:[A-Za-z0-9_./:#=@,+%-]+|'[^']*')";
+const CALL = new RegExp("^\\s*(?:coordq|t3mcp)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
 function dispatchText(cmd: string): string {
-  if (!/^\s*(?:coordq|t3mcp)\s/.test(cmd)) return cmd;
-  const bare = cmd.replace(/<<-?\s*(['"])(\w+)\1[ \t]*\n[\s\S]*?\n\2\s*$/, "").replace(/'[^']*'/g, "''");
-  return /[;&|`\n]|\$\(/.test(bare) ? cmd : bare;
+  const lines = cmd.split("\n");
+  const head = lines[0].match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?$"));
+  if (!head) return cmd;
+  if (!head[1]) return lines.length === 1 ? "coordq" : cmd;
+  const close = lines.findIndex((line, i) => i > 0 && line === head[1]);
+  return close === lines.length - 1 ? "coordq" : cmd;
 }
 
 function checkBash(cmd: string): string | undefined {

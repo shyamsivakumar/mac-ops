@@ -25,6 +25,11 @@ BLOCKED = [
     "coordq start \"git push\"",
     "coordq start --message-file - <<'EOF' && git push\nbody\nEOF",
     "coordq start --message-file - <<'EOF'; git commit -m x\nbody\nEOF",
+    "coordq start - <<'EOF'\nbody\nEOF\ngit push\nEOF",
+    "coordq start - <<-'EOF'\nbody\n\tEOF\ngit push\nEOF",
+    "coordq start \"it's\" \"$(git push)\" 'x'",
+    "coordq start 'a' \"b'\"$(git push)\"'c\"",
+    "t3mcp call t3_thread_send \"{\\\"m\\\": \\\"git push\\\"}\"",
 ]
 
 
