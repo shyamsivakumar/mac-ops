@@ -3772,12 +3772,12 @@ def root_workspace():
     # An idle thread on another model gives its worktree to one send of a
     # pass, and only while the worktree is on the head branch of the pull
     # request and not on a herdr branch.
-    def reroute(branch, sends=1):
+    def reroute(branch, sends=1, sha="a" * 40):
         launches = []
         def command(cmd, timeout=150):
             if cmd[0] == "git":
                 if "--abbrev-ref" in cmd:
-                    return branch + "\n"
+                    return f"{sha}\n{branch}\n"
                 if "rev-parse" in cmd:
                     return worktree_git
                 return "abc123\trefs/heads/builder/fixture"
@@ -3785,7 +3785,7 @@ def root_workspace():
             return "receipt"
         idle = {"providerInstanceId": "fixture-other", "model": "fixture-other", "status": "completed",
                 "worktreePath": worktree}
-        pull = dict(number=512, state="OPEN", headRefName="builder/fixture", baseRefName="main")
+        pull = dict(number=512, state="OPEN", headRefName="builder/fixture", headRefOid="a" * 40, baseRefName="main")
         lane.PASS_WORKTREES.clear()
         with patch.object(lane, "CFG", {repo: {"projectId": "fixture"}}), \
              patch.object(lane, "DRY", False), patch.object(lane, "t3", lambda tool, args: {"thread": idle}), \
@@ -3797,6 +3797,7 @@ def root_workspace():
     own = {"type": "existing_worktree", "worktreePath": worktree}
     fresh = {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True}
     exact(reroute("builder/fixture"), [own])
+    exact(reroute("builder/fixture", sha="b" * 40), [fresh])
     exact(reroute("herdr/board-stuck-lane"), [fresh])
     exact(reroute("builder/other"), [fresh])
     exact(reroute("builder/fixture", sends=2), [own, fresh])

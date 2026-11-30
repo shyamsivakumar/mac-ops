@@ -936,13 +936,13 @@ def reusable_worktree(thread, pr):
     a herdr branch, and no other send of this pass may hold it.
     """
     path = thread.get("worktreePath")
-    if not path or pr is None or path in PASS_WORKTREES:
+    if not path or not (pr or {}).get("headRefOid") or path in PASS_WORKTREES:
         return False
     try:
-        branch = run(["git", "-C", path, "rev-parse", "--abbrev-ref", "HEAD"], timeout=60).strip()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        sha, branch = run(["git", "-C", path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeout=60).splitlines()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
         return False
-    return branch == pr["headRefName"] and not branch.startswith("herdr/")
+    return sha.strip() == pr["headRefOid"] and branch.strip() == pr["headRefName"] and not branch.strip().startswith("herdr/")
 
 
 def dropped_ledger_item(entry):
