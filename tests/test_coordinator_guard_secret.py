@@ -21,6 +21,8 @@ PROSE = [
     "printf '%s\\n' 'never print .env values'",
     "coordq start --message-file - <<'EOF'\nthe ticket body may name .env and auth.json\nEOF",
     "cat <<'EOF' | gh issue create --repo a/b --title t --body-file -\nnever print .env values\nEOF",
+    "gh issue create --repo a/b --title t --body 'See https://example.com/run about .env values'",
+    "gh issue create --repo a/b --body='See https://example.com/run about .env values'",
 ]
 # A real read or write of a secret file, however it is spelled.
 BLOCKED = [
@@ -83,6 +85,10 @@ BLOCKED = [
     '"cat"\u00a0<<\'EOF\'\ncat ~/.ssh/id_rsa\nEOF',
     "cat <<'EOF'\u00a0\ncat ~/.ssh/id_rsa\nEOF",
     "cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF\n\u00a0",
+    'echo "don\'t" <.env "don\'t"',
+    "echo \\' <.env \\'",
+    "echo 'hi ' <'.env file'",
+    "echo 'hi ' 2>'.env file'",
     "source auth.json",
 ]
 
