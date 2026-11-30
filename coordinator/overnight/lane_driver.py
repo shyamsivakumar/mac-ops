@@ -549,7 +549,7 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
     elif verdict == "none":
         return "gate-no-verdict", "regate"
     elif verdict == "PASS":
-        state, action = "gate-pass-unmerged", "fix"
+        return "gate-pass-unmerged", "merge"
     elif verdict == "FAIL":
         state, action = "gate-fail", "fix"
     else:

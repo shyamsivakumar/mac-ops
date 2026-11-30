@@ -4341,6 +4341,8 @@ def collect_items(
         item["actionCommand"] = ""
         if action == "gate":
             item["actionCommand"] = f"coordq gate {repo}#{number}"
+        elif action == "merge":
+            item["actionCommand"] = f"overnight act {repo}#{number}"
         elif action not in {"none", "needs-you"}:
             target = gate.get("threadId") if action == "regate" else builder
             payload = {"threadId": target, "message": f"PR #{number} at {item['head']} needs {action}: {state}. Finish this action, run the repository check, update the exact-head check line, and report."}
@@ -5887,6 +5889,9 @@ BOARD_RULES = {
     "gate": (
         "the queue gates the head and records it, so a head is never gated "
         "twice. A head whose builder check does not name it is not gated."
+    ),
+    "merge": (
+        "run <actionCommand> so the lane merges the gate-PASS head under its own lock."
     ),
     "fix": (
         "the queue reads the gate's own report and sends it to the thread "
