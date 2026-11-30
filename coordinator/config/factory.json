@@ -4,6 +4,9 @@
       "models.json",
       "bin/gate_bar.py",
       "config/AGENT-RULES.md"
+    ],
+    "short_context": [
+      "bin/ticket#short_context"
     ]
   },
   "experiments": []
