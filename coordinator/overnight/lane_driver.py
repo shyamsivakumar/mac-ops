@@ -1639,14 +1639,14 @@ def merge_on_reviewed_base(repo, number, head, base):
                               "--json", "baseRefName,headRefOid,mergeable"])) or {}
     held = (f"#{number}: gate PASS, but it conflicts with {base}; the rebase lane "
             f"owns it, no merge until it is")
-    if current.get("mergeable") == "CONFLICTING":
-        return False, held
     if current.get("baseRefName") != base or current.get("headRefOid") != head:
         journal_event("merge_held", repo, number, head,
                       reason="base moved" if current.get("baseRefName") != base else "head moved")
         return False, (f"skip #{number}: gate PASS, but the pull request moved (base {base} -> "
                        f"{current.get('baseRefName')}, head {head[:8]} -> "
                        f"{str(current.get('headRefOid'))[:8]}); nothing merged, the next pass reviews it")
+    if current.get("mergeable") == "CONFLICTING":
+        return False, held
     try:
         run(["gh", "pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", head])
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):

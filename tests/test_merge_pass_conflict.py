@@ -38,6 +38,17 @@ class MergeConflictHold(unittest.TestCase):
         self.assertTrue(note.endswith("no merge until it is"))
         self.assertEqual(self.merges(calls), [])
 
+    def test_retargeted_conflicting_head_reports_the_move(self):
+        run, calls = fake_run([{"baseRefName": "other", "headRefOid": HEAD, "mergeable": "CONFLICTING"}])
+        events = []
+        with mock.patch.object(lane_driver, "run", run), \
+                mock.patch.object(lane_driver, "journal_event", lambda *a, **k: events.append(k)):
+            merged, note = lane_driver.merge_on_reviewed_base("o/r", 7, HEAD, "main")
+        self.assertFalse(merged)
+        self.assertIn("pull request moved", note)
+        self.assertEqual(events, [{"reason": "base moved"}])
+        self.assertEqual(self.merges(calls), [])
+
     def test_failed_merge_then_conflicting_holds(self):
         run, calls = fake_run([{"baseRefName": "main", "headRefOid": HEAD, "mergeable": "MERGEABLE"},
                                {"state": "OPEN", "mergeable": "CONFLICTING"}], merge_fails=True)
