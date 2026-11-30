@@ -106,8 +106,15 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_check_merge(args: argparse.Namespace) -> int:
-    after, waiting = valid_tab(args.after_tab), valid_tab(args.waiting_tab)
-    rec = load_tab(Path(args.store), after)
+    after, waiting, store = valid_tab(args.after_tab), valid_tab(args.waiting_tab), Path(args.store)
+    if args.proof_out and any(
+        Path(args.proof_out).resolve() == (store / f"{t}.json").resolve()
+        or ((store / f"{t}.json").exists() and Path(args.proof_out).exists() and Path(args.proof_out).samefile(store / f"{t}.json"))
+        for t in (after, waiting)
+    ):
+        sys.stderr.write("standby_watcher: --proof-out collides with tab store record\n")
+        return 1
+    rec = load_tab(store, after)
     if rec is None:
         sys.stderr.write(f"standby_watcher: no ingested turn for {after}\n")
         return 1
@@ -130,18 +137,15 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     for name, flags in (
         ("ingest", (("--tab", True), ("--turn", "1"), ("--user", None), ("--user-file", None),
-                    ("--reply", None), ("--reply-file", None), ("--store", str(DEFAULT_STORE)))),
+                    ("--reply", None), ("--reply-file", None), ("--store", str(DEFAULT_STORE)), ("--dry-run", False))),
         ("status", (("--tabs", True), ("--store", str(DEFAULT_STORE)))),
         ("check-merge", (("--after-tab", True), ("--waiting-tab", True),
-                         ("--store", str(DEFAULT_STORE)), ("--proof-out", None))),
+                         ("--store", str(DEFAULT_STORE)), ("--proof-out", None), ("--dry-run", False))),
     ):
         sp = sub.add_parser(name)
         for flag, spec in flags:
-            sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
-        if name in ("ingest", "check-merge"):
-            sp.add_argument("--dry-run", action="store_true")
-    args = p.parse_args(argv)
-    return {"ingest": cmd_ingest, "status": cmd_status, "check-merge": cmd_check_merge}[args.cmd](args)
+            sp.add_argument(flag, action="store_true") if spec is False else sp.add_argument(flag, required=spec is True, default=None if spec is True else spec)
+    return {"ingest": cmd_ingest, "status": cmd_status, "check-merge": cmd_check_merge}[p.parse_args(argv).cmd](p.parse_args(argv))
 
 
 if __name__ == "__main__":
