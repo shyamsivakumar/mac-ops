@@ -94,7 +94,7 @@ function dispatchText(cmd: string): string {
 }
 
 // Sensitive-file rule scans paths commands open, not quoted-heredoc/prose payloads.
-const DATA_CMD = /^(?:cat|cd|echo|mkdir|printf|pwd|tee|ticket|coordq|t3mcp)$/;
+const DATA_CMD = /^(?:cat|cd|echo|mkdir|printf|pwd|rm|tee|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t;&|()<>'"]+))(?=$|[ \t;|&()<>])/;
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[ \t;|&()<>])/;
 const PROSE_FLAG = /^(?:--(?:body|title|message|comment|description|notes|text|reason|details|what)|-m)$/;

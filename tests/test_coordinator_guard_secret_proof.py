@@ -31,6 +31,7 @@ SECRET_PROSE = [
     "mkdir -p /tmp/review\ncat > /tmp/review/body.md <<'EOF'\nnever print .env values\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/review/body.md",
     "pwd\ncat > /tmp/review/body.md <<'EOF'\nnever print .env values\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/review/body.md",
     "git status\ngh issue create --repo a/b --title t --body-file - <<'EOF'\nnever print .env values\nEOF",
+    "cat > /tmp/x.md <<'EOF'\nnever print .env values or ~/.ssh/id_rsa\nEOF\ngh issue create --repo a/b --title t --body-file /tmp/x.md\nrm /tmp/x.md",
 ]
 # A real read or write of a secret file, however it is spelled.
 SECRET_BLOCKED = [
@@ -150,6 +151,7 @@ SECRET_BLOCKED = [
     "cat > /tmp/x.sh <<'EOF' && sh /tmp/x.sh\ncat .env\nEOF",
     "sh -c 'sleep 1; sh /tmp/x.sh' &\ncat > /tmp/x.sh <<'EOF'\ncat .env\nEOF",
     "trap 'sh /tmp/x.sh' EXIT\ncat > /tmp/x.sh <<'EOF'\ncat .env\nEOF",
+    "cat > /tmp/x.md <<'EOF'\nhello\nEOF\nrm /tmp/.env",
 ]
 
 
