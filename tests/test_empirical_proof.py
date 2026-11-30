@@ -122,7 +122,8 @@ class HandoffCheckTests(unittest.TestCase):
         self.assertNotIn("Traceback", missing.stderr)
 
     def test_audit_batch_and_empirical_gate(self):
-        import json, tempfile
+        import json
+        import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             plain = Path(tmp) / "plain.md"
             plain.write_text("Fix the typo in README.\n")
@@ -140,6 +141,30 @@ class HandoffCheckTests(unittest.TestCase):
             self.assertIn("s1: added_instruction_sentences=0", ares.stdout)
             self.assertIn("s2: added_instruction_sentences=1", ares.stdout)
             self.assertIn("total_added_instruction_sentences=1", ares.stdout)
+
+    def test_rejects_dropped_restriction_and_reordered_body(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            approved = Path(tmp) / "approved.md"
+            approved.write_text("Update the parser. Do not deploy.\n")
+            dropped = Path(tmp) / "dropped.md"
+            dropped.write_text("Update the parser.\n")
+            res = self.run_cli("--approved", str(approved), "--candidate", str(dropped))
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("missing_approved_sentences=1", res.stdout)
+            self.assertIn("missing: Do not deploy.", res.stdout)
+            reordered = Path(tmp) / "reordered.md"
+            reordered.write_text("Do not deploy. Update the parser.\n")
+            rres = self.run_cli("--approved", str(approved), "--candidate", str(reordered))
+            self.assertNotEqual(rres.returncode, 0)
+            audit = Path(tmp) / "audit-drop.json"
+            audit.write_text(json.dumps([
+                {"id": "drop", "approved": "Update the parser. Do not deploy.", "candidate": "Update the parser."},
+            ]))
+            ares = self.run_cli("--audit", str(audit))
+            self.assertNotEqual(ares.returncode, 0)
+            self.assertIn("missing_approved_sentences=1", ares.stdout)
 
     def test_agent_rules_document_fail_closed_handoff(self):
         rules = (ROOT / "coordinator/config/AGENT-RULES.md").read_text()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
 import sys
@@ -16,11 +17,7 @@ ALLOWED_PREFIXES = (
     "From Coordinator:",
 )
 EMPIRICAL_RE = re.compile(r"\bbe empirical\b|\bprove it empirically\b", re.IGNORECASE)
-EMPIRICAL_ALLOWED = {
-    "be empirical",
-    "prove it empirically",
-    "be empirical: prove it empirically",
-}
+EMPIRICAL_ALLOWED = {"be empirical", "prove it empirically", "be empirical: prove it empirically"}
 LINE_LEAD = re.compile(r"^\s*(?:#+\s+|[-*]\s+|\d+\.\s+)")
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
@@ -41,28 +38,28 @@ def sentences(text: str) -> list[str]:
     found: list[str] = []
     for raw_line in text.splitlines():
         line = LINE_LEAD.sub("", raw_line).strip()
-        if not line:
-            continue
-        for part in SENT_SPLIT.split(line):
-            part = part.strip()
-            if part:
-                found.append(part)
+        if line:
+            found.extend(p.strip() for p in SENT_SPLIT.split(line) if p.strip())
     return found
 
 
-def find_added(approved: str, candidate: str) -> list[str]:
-    approved_norm = {normalize(s) for s in sentences(approved)}
+def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]]:
+    approved_sents = sentences(approved)
+    cand_sents = sentences(strip_prefix(candidate))
+    approved_norm = [normalize(s) for s in approved_sents]
+    cand_norm = [normalize(s) for s in cand_sents]
     allow_empirical = bool(EMPIRICAL_RE.search(approved))
-    body = strip_prefix(candidate)
     added: list[str] = []
-    for sent in sentences(body):
-        norm = normalize(sent)
-        if not norm or norm in approved_norm:
-            continue
-        if allow_empirical and norm in EMPIRICAL_ALLOWED:
-            continue
-        added.append(sent)
-    return added
+    missing: list[str] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, approved_norm, cand_norm).get_opcodes():
+        if tag in ("delete", "replace"):
+            missing.extend(approved_sents[i1:i2])
+        if tag in ("insert", "replace"):
+            for sent in cand_sents[j1:j2]:
+                norm = normalize(sent)
+                if norm and not (allow_empirical and norm in EMPIRICAL_ALLOWED):
+                    added.append(sent)
+    return added, missing
 
 
 def read_text(path_str: str) -> str:
@@ -73,7 +70,7 @@ def read_text(path_str: str) -> str:
         sys.exit(1)
 
 
-def record_send(log_path: str, approved_ref: str, candidate: str, added: list[str]) -> None:
+def record_send(log_path: str, approved_ref: str, candidate: str, added: list[str], missing: list[str]) -> None:
     target = Path(log_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     row = {
@@ -81,7 +78,8 @@ def record_send(log_path: str, approved_ref: str, candidate: str, added: list[st
         "approved": approved_ref,
         "candidate_words": len(candidate.split()),
         "added_instruction_sentences": len(added),
-        "passed": not added,
+        "missing_approved_sentences": len(missing),
+        "passed": not added and not missing,
     }
     with target.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row) + "\n")
@@ -96,18 +94,19 @@ def run_audit(audit_path: str) -> int:
     if not isinstance(items, list):
         sys.stderr.write(f"handoff_check: {audit_path} must be a JSON list\n")
         return 1
-    total = 0
+    total_added, total_missing = 0, 0
     for idx, item in enumerate(items, 1):
         if not isinstance(item, dict):
             continue
         label = str(item.get("id") or f"send-{idx}")
         approved = read_text(item["approved_file"]) if "approved_file" in item else str(item.get("approved", ""))
         candidate = read_text(item["candidate_file"]) if "candidate_file" in item else str(item.get("candidate", ""))
-        added = find_added(approved, candidate)
-        total += len(added)
-        print(f"{label}: added_instruction_sentences={len(added)}")
-    print(f"total_added_instruction_sentences={total}")
-    return 0 if total == 0 else 1
+        added, missing = compare_handoff(approved, candidate)
+        total_added += len(added)
+        total_missing += len(missing)
+        print(f"{label}: added_instruction_sentences={len(added)} missing_approved_sentences={len(missing)}")
+    print(f"total_added_instruction_sentences={total_added} total_missing_approved_sentences={total_missing}")
+    return 0 if total_added == 0 and total_missing == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -123,16 +122,17 @@ def main(argv: list[str] | None = None) -> int:
     if not args.approved or not args.candidate:
         sys.stderr.write("handoff_check: pass --approved and --candidate, or --audit\n")
         return 1
-    approved = read_text(args.approved)
-    candidate = read_text(args.candidate)
-    added = find_added(approved, candidate)
+    approved, candidate = read_text(args.approved), read_text(args.candidate)
+    added, missing = compare_handoff(approved, candidate)
     if args.record_log and not args.dry_run:
-        record_send(args.record_log, args.approved, candidate, added)
-    print(f"added_instruction_sentences={len(added)}")
-    if added:
+        record_send(args.record_log, args.approved, candidate, added, missing)
+    print(f"added_instruction_sentences={len(added)}\nmissing_approved_sentences={len(missing)}")
+    if added or missing:
         print("status=FAIL")
         for sent in added:
             print(f"added: {sent}")
+        for sent in missing:
+            print(f"missing: {sent}")
         return 1
     print("status=PASS")
     return 0
