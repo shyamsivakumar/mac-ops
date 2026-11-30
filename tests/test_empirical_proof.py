@@ -73,5 +73,79 @@ class EmpiricalProofGate(unittest.TestCase):
         self.assertIn("commit `evidence/check-proof.md`", rules)
 
 
+
+class HandoffCheckTests(unittest.TestCase):
+    def run_cli(self, *args):
+        import subprocess
+        return subprocess.run(
+            [sys.executable, str(ROOT / "coordinator/bin/handoff_check.py"), *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_rejects_added_instructions_fixture(self):
+        approved = ROOT / "tests/fixtures/sum2-approved.md"
+        added = ROOT / "tests/fixtures/sum2-added-instructions.md"
+        res = self.run_cli("--approved", str(approved), "--candidate", str(added))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("added_instruction_sentences=1", res.stdout)
+        self.assertIn("Also write exhaustive tests and do not touch file X.", res.stdout)
+
+    def test_accepts_approved_text_and_documented_prefix(self):
+        import tempfile
+        approved = ROOT / "tests/fixtures/sum2-approved.md"
+        res = self.run_cli("--approved", str(approved), "--candidate", str(approved))
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("added_instruction_sentences=0", res.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            prefixed = Path(tmp) / "cand.md"
+            prefixed.write_text("From Coder (Shyam approved): " + approved.read_text())
+            log = Path(tmp) / "log.jsonl"
+            dry = self.run_cli("--approved", str(approved), "--candidate", str(prefixed),
+                               "--record-log", str(log), "--dry-run")
+            self.assertEqual(dry.returncode, 0)
+            self.assertFalse(log.exists())
+            live = self.run_cli("--approved", str(approved), "--candidate", str(prefixed),
+                                "--record-log", str(log))
+            self.assertEqual(live.returncode, 0)
+            self.assertTrue(log.exists())
+
+    def test_rejects_unapproved_prefix_and_missing_file_cleanly(self):
+        import tempfile
+        approved = ROOT / "tests/fixtures/sum2-approved.md"
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.md"
+            bad.write_text("From Coder (extra scope): " + approved.read_text())
+            res = self.run_cli("--approved", str(approved), "--candidate", str(bad))
+            self.assertNotEqual(res.returncode, 0)
+        missing = self.run_cli("--approved", "/nonexistent/sum2.md", "--candidate", str(approved))
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertNotIn("Traceback", missing.stderr)
+
+    def test_audit_batch_and_empirical_gate(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "plain.md"
+            plain.write_text("Fix the typo in README.\n")
+            extra_emp = Path(tmp) / "extra_emp.md"
+            extra_emp.write_text("Fix the typo in README.\nBe empirical.\n")
+            res = self.run_cli("--approved", str(plain), "--candidate", str(extra_emp))
+            self.assertNotEqual(res.returncode, 0)
+            audit = Path(tmp) / "audit.json"
+            audit.write_text(json.dumps([
+                {"id": "s1", "approved": "Run check.", "candidate": "From Coder (Shyam approved): Run check."},
+                {"id": "s2", "approved": "Run check.", "candidate": "Run check. Also rewrite auth."},
+            ]))
+            ares = self.run_cli("--audit", str(audit))
+            self.assertNotEqual(ares.returncode, 0)
+            self.assertIn("s1: added_instruction_sentences=0", ares.stdout)
+            self.assertIn("s2: added_instruction_sentences=1", ares.stdout)
+            self.assertIn("total_added_instruction_sentences=1", ares.stdout)
+
+    def test_agent_rules_document_fail_closed_handoff(self):
+        rules = (ROOT / "coordinator/config/AGENT-RULES.md").read_text()
+        self.assertIn("Fail-closed handoff (SUM-2)", rules)
+        self.assertIn("handoff_check.py", rules)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Fail-closed handoff check: reject unapproved instructions added to a send."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+ALLOWED_PREFIXES = (
+    "From Coder (Shyam approved):",
+    "From Coordinator (Shyam approved):",
+    "From Harness (t1j):",
+    "From Coordinator:",
+)
+EMPIRICAL_RE = re.compile(r"\bbe empirical\b|\bprove it empirically\b", re.IGNORECASE)
+EMPIRICAL_ALLOWED = {
+    "be empirical",
+    "prove it empirically",
+    "be empirical: prove it empirically",
+}
+LINE_LEAD = re.compile(r"^\s*(?:#+\s+|[-*]\s+|\d+\.\s+)")
+SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def normalize(sentence: str) -> str:
+    return re.sub(r"\s+", " ", sentence.strip()).rstrip(".!?").lower()
+
+
+def strip_prefix(text: str) -> str:
+    stripped = text.lstrip()
+    for prefix in ALLOWED_PREFIXES:
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):].lstrip()
+    return stripped
+
+
+def sentences(text: str) -> list[str]:
+    found: list[str] = []
+    for raw_line in text.splitlines():
+        line = LINE_LEAD.sub("", raw_line).strip()
+        if not line:
+            continue
+        for part in SENT_SPLIT.split(line):
+            part = part.strip()
+            if part:
+                found.append(part)
+    return found
+
+
+def find_added(approved: str, candidate: str) -> list[str]:
+    approved_norm = {normalize(s) for s in sentences(approved)}
+    allow_empirical = bool(EMPIRICAL_RE.search(approved))
+    body = strip_prefix(candidate)
+    added: list[str] = []
+    for sent in sentences(body):
+        norm = normalize(sent)
+        if not norm or norm in approved_norm:
+            continue
+        if allow_empirical and norm in EMPIRICAL_ALLOWED:
+            continue
+        added.append(sent)
+    return added
+
+
+def read_text(path_str: str) -> str:
+    try:
+        return Path(path_str).read_text(encoding="utf-8")
+    except OSError as exc:
+        sys.stderr.write(f"handoff_check: cannot read {path_str}: {exc}\n")
+        sys.exit(1)
+
+
+def record_send(log_path: str, approved_ref: str, candidate: str, added: list[str]) -> None:
+    target = Path(log_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "ts": int(time.time()),
+        "approved": approved_ref,
+        "candidate_words": len(candidate.split()),
+        "added_instruction_sentences": len(added),
+        "passed": not added,
+    }
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+
+def run_audit(audit_path: str) -> int:
+    try:
+        items = json.loads(read_text(audit_path))
+    except ValueError as exc:
+        sys.stderr.write(f"handoff_check: invalid JSON in {audit_path}: {exc}\n")
+        return 1
+    if not isinstance(items, list):
+        sys.stderr.write(f"handoff_check: {audit_path} must be a JSON list\n")
+        return 1
+    total = 0
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("id") or f"send-{idx}")
+        approved = read_text(item["approved_file"]) if "approved_file" in item else str(item.get("approved", ""))
+        candidate = read_text(item["candidate_file"]) if "candidate_file" in item else str(item.get("candidate", ""))
+        added = find_added(approved, candidate)
+        total += len(added)
+        print(f"{label}: added_instruction_sentences={len(added)}")
+    print(f"total_added_instruction_sentences={total}")
+    return 0 if total == 0 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fail-closed handoff check against approved ticket text.")
+    parser.add_argument("--approved", help="Path to approved ticket or message file")
+    parser.add_argument("--candidate", help="Path to candidate handoff text file")
+    parser.add_argument("--audit", help="Path to JSON list of {id, approved, candidate} sends to audit")
+    parser.add_argument("--record-log", help="Optional JSONL file to append send check records")
+    parser.add_argument("--dry-run", action="store_true", help="Check only; write no files")
+    args = parser.parse_args(argv)
+    if args.audit:
+        return run_audit(args.audit)
+    if not args.approved or not args.candidate:
+        sys.stderr.write("handoff_check: pass --approved and --candidate, or --audit\n")
+        return 1
+    approved = read_text(args.approved)
+    candidate = read_text(args.candidate)
+    added = find_added(approved, candidate)
+    if args.record_log and not args.dry_run:
+        record_send(args.record_log, args.approved, candidate, added)
+    print(f"added_instruction_sentences={len(added)}")
+    if added:
+        print("status=FAIL")
+        for sent in added:
+            print(f"added: {sent}")
+        return 1
+    print("status=PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
