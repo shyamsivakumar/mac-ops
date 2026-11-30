@@ -2995,6 +2995,15 @@ def passing_local_commit(path, reply):
     return not text.strip()
 
 
+def strip_continue_prefix(title):
+    cleaned = (title or "").strip()
+    while True:
+        updated = re.sub(r"^Continue\s+\S+#\d+\s*:\s*", "", cleaned, count=1, flags=re.I)
+        if updated == cleaned:
+            return cleaned
+        cleaned = updated.strip()
+
+
 def recover_dead_runs(ledger):
     settle_idle_completed(ledger)
     receipts = stall_receipts()
@@ -3081,6 +3090,8 @@ def recover_dead_runs(ledger):
             if not work_match:
                 print(f"DEAD {thread_id}: coordinator needed, invalid ticket receipt")
                 continue
+            if ledger.get(f"dead-relaunch-refused:{thread_id}"):
+                continue
             ticket = int(work_match.group(1))
             work_key = receipt_key.rsplit(":a", 1)[0]
             full_thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or thread
@@ -3152,6 +3163,11 @@ def recover_dead_runs(ledger):
                 if not DRY:
                     settle_dead_run(thread_id)
                 continue
+            if CFG.get(repo, {}).get("builtBy") == "harness":
+                print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: skip, {repo} is built only by the Harness tab")
+                if not DRY:
+                    ledger[f"dead-relaunch-refused:{thread_id}"] = "harness-only"
+                continue
             if is_completed and any(t.get("threadId") in same_ticket_threads for t in live if isinstance(t, dict)):
                 print(f"NO-PR {thread_id}: skip, builder already live for {work_key}"); continue
             failure = reply.lower()
@@ -3201,13 +3217,23 @@ def recover_dead_runs(ledger):
             next_attempt = max((int(match.group(1)) for key in receipts
                                 if key.startswith(work_key + ":a")
                                 and (match := re.search(r":a(\d+)$", key))), default=0) + 1
+            base_title = strip_continue_prefix(title)
+            relaunch_title = f"Continue {repo}#{ticket}: {base_title}" if base_title else f"Continue {repo}#{ticket}"
             args = {"projectId": project_id, "clientRequestId": f"{work_key}:a{next_attempt}",
-                    "title": f"Continue {repo}#{ticket}: {title}", "taskType": "worker", "modelSelection": model,
+                    "title": relaunch_title, "taskType": "worker", "modelSelection": model,
                     "runtimeMode": "full-access", "workspaceStrategy": {"type": "existing_worktree", "worktreePath": path}, "message": message}
             print(f"NO-PR {thread_id}: relaunch {model['model']} on {path}" if is_completed else f"DEAD {thread_id}: relaunch {model['model']}")
             relaunched_paths.add(norm_path)
             if not DRY:
-                result = run([COORDQ, "start", json.dumps(args), "--priority", "800"]).strip()
+                try:
+                    result = run([COORDQ, "start", json.dumps(args), "--priority", "800"]).strip()
+                except subprocess.CalledProcessError as exc:
+                    relaunched_paths.discard(norm_path)
+                    detail = ((exc.stderr or "") + "\n" + (exc.stdout or "")).strip()
+                    reason = next((ln.strip() for ln in reversed(detail.splitlines()) if ln.strip()), str(exc))
+                    print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: relaunch refused ({reason}); marked so it is not retried")
+                    ledger[f"dead-relaunch-refused:{thread_id}"] = reason
+                    continue
                 if not result:
                     raise RuntimeError(f"Empty dead-run dispatch receipt for {thread_id}")
                 ledger[count_key] = count + 1

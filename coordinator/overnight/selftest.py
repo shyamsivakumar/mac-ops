@@ -299,6 +299,86 @@ def dead_run_recovery():
     exact(settled, ["fixture-dead", "fixture-dead"])
     completed_no_pr_recovery()
     dead_run_no_receipt()
+    dead_run_refusal_and_prefix()
+
+
+def dead_run_refusal_and_prefix():
+    import lane_driver as lane
+    exact(lane.strip_continue_prefix("Continue shyamsivakumar/mac-ops#1291: Continue mac-ops#1291: MO-1429 · Title"), "MO-1429 · Title")
+    exact(lane.strip_continue_prefix("Continue shyamsivakumar/mac-ops#1291:"), "")
+    harness_repo = "shyamsivakumar/mac-ops"
+    prod_repo = "shyamsivakumar/alpha-agent"
+    harness_threads = [
+        {"threadId": "fixture-h-open", "title": "MO-1291", "settled": False},
+        {"threadId": "fixture-h-closed", "title": "MO-1300", "settled": False},
+    ]
+    prod_threads = [
+        {"threadId": "fixture-refused", "title": "AT-8 · Bad", "settled": False},
+        {"threadId": "fixture-next", "title": "Continue shyamsivakumar/alpha-agent#9: Continue shyamsivakumar/alpha-agent#9: AT-9 · Good", "settled": False},
+    ]
+    wt_map = {"fixture-h-open": "/tmp/wt-h-open", "fixture-h-closed": "/tmp/wt-h-closed",
+              "fixture-refused": "/tmp/wt-shared", "fixture-next": "/tmp/wt-shared"}
+    launches, settled, start_calls, issue_reads = [], [], [], []
+
+    def t3(tool, args):
+        if tool == "t3_thread_list":
+            if args.get("statuses") == ["failed", "interrupted"]:
+                return {"threads": harness_threads if args["projectId"] == "proj-h" else prod_threads}
+            return {"threads": []}
+        if tool == "t3_thread_read":
+            tid = args["threadId"]
+            return {"thread": {"threadId": tid, "worktreePath": wt_map[tid], "pullRequests": []}}
+        if tool == "t3_thread_organize":
+            settled.append(args["threadId"])
+            return {}
+        raise AssertionError(f"unexpected T3 call {tool}")
+
+    def read_json(cmd):
+        issue_reads.append((cmd[5], cmd[3]))
+        return {"state": "CLOSED" if cmd[3] == "1300" else "OPEN"}
+
+    def run_cmd(cmd):
+        if cmd[0] == "git":
+            return "\n".join(f"worktree {p}" for p in set(wt_map.values())) + "\n"
+        payload = json.loads(cmd[2])
+        start_calls.append(payload["clientRequestId"])
+        if payload["clientRequestId"].startswith(f"ticket:{prod_repo}#8:"):
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr="refused: worktree gone\n")
+        launches.append(payload)
+        return "fixture-next-relaunch"
+
+    receipts = {
+        f"ticket:{harness_repo}#1291:a1": "fixture-h-open",
+        f"ticket:{harness_repo}#1300:a1": "fixture-h-closed",
+        f"ticket:{prod_repo}#8:a1": "fixture-refused",
+        f"ticket:{prod_repo}#9:a1": "fixture-next",
+    }
+    ledger = {}
+    out = io.StringIO()
+    with patch.object(lane, "LANE_REPOS", [harness_repo, prod_repo]), \
+         patch.object(lane, "PATHS", {harness_repo: "mac-ops", prod_repo: "alpha-agent"}), \
+         patch.object(lane, "CFG", {harness_repo: {"projectId": "proj-h", "builtBy": "harness"},
+                                    prod_repo: {"projectId": "proj-p"}}), \
+         patch.object(lane, "DRY", False), patch.object(lane, "t3", side_effect=t3), \
+         patch.object(lane, "last_reply", return_value="stopped"), \
+         patch.object(lane, "stall_receipts", return_value=receipts), \
+         patch.object(lane, "read_json", side_effect=read_json), \
+         patch.object(lane, "run", side_effect=run_cmd), \
+         contextlib.redirect_stdout(out):
+        lane.recover_dead_runs(ledger)
+        first_reads = len(issue_reads)
+        lane.recover_dead_runs(ledger)
+    text = out.getvalue()
+    exact("DEAD fixture-h-open: skip, shyamsivakumar/mac-ops is built only by the Harness tab" in text, True)
+    exact("DEAD fixture-refused: relaunch refused (refused: worktree gone); marked so it is not retried" in text, True)
+    exact(ledger["dead-relaunch-refused:fixture-h-open"], "harness-only")
+    exact(ledger["dead-relaunch-refused:fixture-refused"], "refused: worktree gone")
+    exact(len(launches), 1)
+    exact(launches[0]["title"], f"Continue {prod_repo}#9: AT-9 · Good")
+    exact(start_calls, [f"ticket:{prod_repo}#8:a2", f"ticket:{prod_repo}#9:a2"])
+    exact("fixture-h-closed" in settled and "fixture-next" in settled, True)
+    exact("fixture-h-open" not in settled and "fixture-refused" not in settled, True)
+    exact(len(issue_reads), first_reads + 2)
 
 
 def completed_no_pr_recovery():
