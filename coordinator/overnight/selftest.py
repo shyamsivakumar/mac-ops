@@ -345,6 +345,7 @@ def completed_no_pr_recovery():
     for dry in (True, False):
         launches.clear(); settled.clear(); out = io.StringIO()
         with patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "CFG", {repo: {"projectId": "fixture-project"}}), \
+             patch.object(lane, "IDLE_SETTLE_PER_PASS", 2), \
              patch.object(lane, "DRY", dry), patch.object(lane, "t3", side_effect=t3), \
              patch.object(lane, "last_reply", side_effect=lambda tid: replies.get(tid, "")), \
              patch.object(lane, "stall_receipts", return_value=receipts), patch.object(lane, "dead_ticket_prs", side_effect=ticket_prs), \

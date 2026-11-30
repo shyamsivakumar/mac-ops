@@ -311,11 +311,15 @@ def settle_idle_completed(ledger):
     over an hour are already unloaded and are left as they are."""
     builder_ids = {v for k, v in stall_receipts().items()
                    if isinstance(k, str) and k.startswith("ticket:")}
-    for thread in idle_completed_threads()[:IDLE_SETTLE_PER_PASS]:
+    settled_count = 0
+    for thread in idle_completed_threads():
+        if settled_count >= IDLE_SETTLE_PER_PASS:
+            break
         thread_id = thread["threadId"]
         if thread_id in builder_ids and not (thread.get("pullRequests") or []):
             print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
             continue
+        settled_count += 1
         print(f"IDLE-SETTLE {thread_id}: completed and idle, settle")
         if DRY:
             continue
