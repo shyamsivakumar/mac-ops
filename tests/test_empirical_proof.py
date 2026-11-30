@@ -214,6 +214,12 @@ class HandoffCheckTests(unittest.TestCase):
             pref_ok = self.run_cli("--approved", str(pref_doc), "--candidate", str(pref_doc))
             self.assertEqual(pref_ok.returncode, 0, pref_ok.stdout + pref_ok.stderr)
             self.assertIn("status=PASS", pref_ok.stdout)
+            bad_utf8 = Path(tmp) / "bad.bin"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            ures = self.run_cli("--approved", str(bad_utf8), "--candidate", str(pref_doc))
+            self.assertNotEqual(ures.returncode, 0)
+            self.assertEqual(len(ures.stderr.strip().splitlines()), 1)
+            self.assertNotIn("Traceback", ures.stderr)
 
     def test_agent_rules_document_fail_closed_handoff(self):
         rules = (ROOT / "coordinator/config/AGENT-RULES.md").read_text()

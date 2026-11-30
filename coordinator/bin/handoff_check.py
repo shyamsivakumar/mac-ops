@@ -69,7 +69,7 @@ def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]
 def read_text(path_str: str) -> str:
     try:
         return Path(path_str).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         sys.stderr.write(f"handoff_check: cannot read {path_str}: {exc}\n")
         sys.exit(1)
 
