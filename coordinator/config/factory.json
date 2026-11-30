@@ -4,6 +4,10 @@
       "models.json",
       "bin/gate_bar.py",
       "config/AGENT-RULES.md"
+    ],
+    "p13_codemode_inbox_ablation": [
+      "coordinator/bin/journal.py",
+      "coordinator/pi/extensions/coordinator.ts"
     ]
   },
   "experiments": []
