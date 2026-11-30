@@ -73,12 +73,12 @@ def parse_manifesto(text):
     return rows, errors
 
 
-START = r"(?<![A-Za-z0-9_.,+-])"
+START = r"(?<![A-Za-z0-9_.,+-=:])"
 NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
 END = r"(?![A-Za-z0-9_.]|,\d)"
-LIFT_VAL_RE = re.compile(rf"\blift\s*(?:=|:|of)?\s*([+-]?{NUM}){END}", re.I)
-SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)", re.I)
-BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band)", re.I)
+LIFT_VAL_RE = re.compile(rf"(?:(?P<qual>\b(?:held[\s-]?out|train(?:ing)?|dev))\s+)?\blift\s*(?:=|:|of)?\s*(?P<val>[+-]?{NUM}){END}", re.I)
+SE_VAL_RE = re.compile(rf"(?:\bpaired_se\b|\bse\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*(?:paired_se|\bse\b)(?!\s*(?:=|:|of\b))", re.I)
+BAND_VAL_RE = re.compile(rf"(?:(?:±|\+/-)\s*({NUM}){END}|(?:2\s*\*\s*(?:paired_)?se|min_detectable_lift|noise(?:\s+band)?|\bci\b)\s*(?:=|:|of)?\s*({NUM}){END}|{START}({NUM}){END}\s*(?:pts?|pp|%)?\s*noise\s+band(?!\s*(?:=|:|of\b)))", re.I)
 
 
 def _num(s):
@@ -88,14 +88,23 @@ def _num(s):
 def lift_beats_noise(cleaned):
     if NOISE_NEG_RE.search(cleaned):
         return False
-    lifts = [_num(m.group(1)) for m in LIFT_VAL_RE.finditer(cleaned)]
+    heldout, plain = [], []
+    for m in LIFT_VAL_RE.finditer(cleaned):
+        qual = (m.group("qual") or "").lower()
+        val = _num(m.group("val"))
+        if qual.startswith("held"):
+            heldout.append(val)
+        elif not qual:
+            plain.append(val)
+    lifts = heldout if heldout else plain
     if not lifts:
         return False
     thresholds = [_num(next(g for g in m.groups() if g is not None)) for m in BAND_VAL_RE.finditer(cleaned)]
     thresholds += [2.0 * _num(next(g for g in m.groups() if g is not None)) for m in SE_VAL_RE.finditer(cleaned)]
     if not thresholds:
         return False
-    return max(lifts) > 0 and max(lifts) > max(thresholds)
+    req = max(thresholds)
+    return all(v > 0 and v > req for v in lifts)
 
 
 def check_manifesto(path):
