@@ -69,6 +69,8 @@ BLOCKED = [
     "bash <<'OUTER'\ncat <<'INNER'\ncat ~/.ssh/id_rsa\nINNER\nOUTER",
     "cat <<'EOF'\ncat <<'INNER'\ncat ~/.ssh/id_rsa\nINNER",
     "cat <<'A' && bash <<'B'\nhi\nA\ncat <<'C'\ncat ~/.ssh/id_rsa\nC\nB",
+    "shasum -c <<'EOF'\n0000  .env\nEOF",
+    "wc --files0-from=- <<'EOF'\n.env\nEOF",
     "source auth.json",
 ]
 

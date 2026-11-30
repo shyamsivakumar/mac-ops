@@ -97,7 +97,7 @@ function dispatchText(cmd: string): string {
 // heredoc body is text when its delimiter is quoted and the command it feeds
 // reads its input as data. A body handed to a shell or an interpreter is code,
 // and so are the opening line, redirect targets and double-quoted words.
-const DATA_CMD = /^(?:cat|echo|printf|tee|wc|head|tail|sort|uniq|grep|egrep|fgrep|jq|diff|column|base64|shasum|md5|gh|ticket|coordq|t3mcp)$/;
+const DATA_CMD = /^(?:cat|echo|printf|tee|gh|ticket|coordq|t3mcp)$/;
 const CMD_WORD = /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*(?:"([^"]*)"|'([^']*)'|([^\s;&|()<>]+))/;
 const OPERATOR = /^<<(-?)[ \t]*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)")(?=$|[\s;|&()<>])/;
 // A quoted word is text when a flag or a dispatch call carries it and it holds
