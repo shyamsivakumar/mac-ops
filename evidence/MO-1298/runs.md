@@ -144,3 +144,19 @@ The Amp route checks for a full provider thread ID so abbreviated local IDs
 retain the parking reader's existing missing-thread handling.
 `python3 evidence/MO-1428/parking_thread_missing_retry.py` ran six checks
 and exited 0.
+
+## Preflight
+
+`python3 coordinator/bin/ticket preflight shyamsivakumar/mac-ops#1298`
+exited 1:
+
+```text
+scope: FAIL - the ticket names no file in this repository, so the scope cannot be judged: the ticket has to name the files it changes
+proof: PASS - exit 0
+merge: PASS - clean merge with origin/main (dd8f2336)
+```
+
+The gate reads scope from the issue's Scope In section. The implementation
+changes `coordinator/bin/orb_bridge.py`, `coordinator/bin/coordq`, and
+`coordinator/overnight/overnight`. The issue needs to name the authorized
+paths before preflight can pass.
