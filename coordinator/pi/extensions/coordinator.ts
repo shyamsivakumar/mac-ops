@@ -196,7 +196,7 @@ function maskSeg(seg: string): string {
         j = e + 1;
       } else { if (seg[j] === "=" && eqPos < 0 && qStart < 0) eqPos = j; j++; }
     }
-    const tok = seg.slice(i, j), unq = tok.replace(/\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, b, s, d) => b ?? s ?? d.replace(/\\(["$`\\])/g, "$1")), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&)$/.test(tok), isEnd = !endFlags && !redir && unq === "--", flag = eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
+    const tok = seg.slice(i, j), unq = tok.replace(/\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, b, s, d) => b ?? s ?? d.replace(/\\(["$`\\])/g, "$1")), isFd = !redir && (seg[j] === "<" || seg[j] === ">") && /^(?:\d+|&|\{[A-Za-z_]\w*\})$/.test(tok), isEnd = !endFlags && !redir && unq === "--", flag = eqPos >= 0 ? unq.slice(0, unq.indexOf("=")) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
     const optFlag = !endFlags && (eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
     const mask = !isEnd && clean && !redir && !isFd && qStart >= 0 && qEnd === j - 1 && ((payload && (!optFlag || PROSE_FLAG.test(flag))) || (prose && !endFlags && PROSE_FLAG.test(flag))) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/");
     endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : tok; if (!redir && !isFd) prev = mask || isEnd ? "" : unq; redir = false; i = j;
