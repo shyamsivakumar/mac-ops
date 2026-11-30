@@ -166,6 +166,31 @@ class HandoffCheckTests(unittest.TestCase):
             self.assertNotEqual(ares.returncode, 0)
             self.assertIn("missing_approved_sentences=1", ares.stdout)
 
+    def test_rejects_quoted_empirical_prohibition_and_incomplete_audit_records(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            approved = Path(tmp) / "approved.md"
+            approved.write_text('Do not add "Be empirical." to this handoff.\n')
+            cand = Path(tmp) / "cand.md"
+            cand.write_text('Do not add "Be empirical." to this handoff.\nBe empirical.\n')
+            res = self.run_cli("--approved", str(approved), "--candidate", str(cand))
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("added_instruction_sentences=1", res.stdout)
+            empty_rec = Path(tmp) / "empty-rec.json"
+            empty_rec.write_text(json.dumps([{}]))
+            eres = self.run_cli("--audit", str(empty_rec))
+            self.assertNotEqual(eres.returncode, 0)
+            self.assertIn("record 1", eres.stderr)
+            missing_cand = Path(tmp) / "missing-cand.json"
+            missing_cand.write_text(json.dumps([
+                {"id": "ok", "approved": "Run check.", "candidate": "Run check."},
+                {"id": "bad", "approved": "Run check."},
+            ]))
+            mres = self.run_cli("--audit", str(missing_cand))
+            self.assertNotEqual(mres.returncode, 0)
+            self.assertIn("record 2", mres.stderr)
+
     def test_agent_rules_document_fail_closed_handoff(self):
         rules = (ROOT / "coordinator/config/AGENT-RULES.md").read_text()
         self.assertIn("Fail-closed handoff (SUM-2)", rules)

@@ -16,7 +16,6 @@ ALLOWED_PREFIXES = (
     "From Harness (t1j):",
     "From Coordinator:",
 )
-EMPIRICAL_RE = re.compile(r"\bbe empirical\b|\bprove it empirically\b", re.IGNORECASE)
 EMPIRICAL_ALLOWED = {"be empirical", "prove it empirically", "be empirical: prove it empirically"}
 LINE_LEAD = re.compile(r"^\s*(?:#+\s+|[-*]\s+|\d+\.\s+)")
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
@@ -48,7 +47,7 @@ def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]
     cand_sents = sentences(strip_prefix(candidate))
     approved_norm = [normalize(s) for s in approved_sents]
     cand_norm = [normalize(s) for s in cand_sents]
-    allow_empirical = bool(EMPIRICAL_RE.search(approved))
+    allow_empirical = any(n in EMPIRICAL_ALLOWED for n in approved_norm)
     added: list[str] = []
     missing: list[str] = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, approved_norm, cand_norm).get_opcodes():
@@ -74,15 +73,20 @@ def record_send(log_path: str, approved_ref: str, candidate: str, added: list[st
     target = Path(log_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     row = {
-        "ts": int(time.time()),
-        "approved": approved_ref,
-        "candidate_words": len(candidate.split()),
-        "added_instruction_sentences": len(added),
-        "missing_approved_sentences": len(missing),
+        "ts": int(time.time()), "approved": approved_ref, "candidate_words": len(candidate.split()),
+        "added_instruction_sentences": len(added), "missing_approved_sentences": len(missing),
         "passed": not added and not missing,
     }
     with target.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row) + "\n")
+
+
+def audit_field(item: dict, text_key: str, file_key: str, idx: int) -> str | None:
+    val = read_text(str(item[file_key])) if file_key in item and item[file_key] else item.get(text_key)
+    if not isinstance(val, str) or not val.strip():
+        sys.stderr.write(f"handoff_check: audit record {idx} missing {text_key}/{file_key}\n")
+        return None
+    return val
 
 
 def run_audit(audit_path: str) -> int:
@@ -91,16 +95,19 @@ def run_audit(audit_path: str) -> int:
     except ValueError as exc:
         sys.stderr.write(f"handoff_check: invalid JSON in {audit_path}: {exc}\n")
         return 1
-    if not isinstance(items, list):
-        sys.stderr.write(f"handoff_check: {audit_path} must be a JSON list\n")
+    if not isinstance(items, list) or not items:
+        sys.stderr.write(f"handoff_check: {audit_path} must be a non-empty JSON list\n")
         return 1
     total_added, total_missing = 0, 0
     for idx, item in enumerate(items, 1):
         if not isinstance(item, dict):
-            continue
+            sys.stderr.write(f"handoff_check: audit record {idx} must be a JSON object\n")
+            return 1
+        approved = audit_field(item, "approved", "approved_file", idx)
+        candidate = audit_field(item, "candidate", "candidate_file", idx)
+        if approved is None or candidate is None:
+            return 1
         label = str(item.get("id") or f"send-{idx}")
-        approved = read_text(item["approved_file"]) if "approved_file" in item else str(item.get("approved", ""))
-        candidate = read_text(item["candidate_file"]) if "candidate_file" in item else str(item.get("candidate", ""))
         added, missing = compare_handoff(approved, candidate)
         total_added += len(added)
         total_missing += len(missing)
