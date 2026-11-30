@@ -20,12 +20,8 @@ EMPIRICAL_ALLOWED = {"be empirical", "prove it empirically", "be empirical: prov
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 
-def normalize(sentence: str) -> str:
-    return re.sub(r"\s+", " ", sentence.strip())
-
-
 def is_empirical_line(sentence: str) -> bool:
-    return normalize(sentence).rstrip(".!?").lower() in EMPIRICAL_ALLOWED
+    return re.sub(r"\s+", " ", sentence.strip()).rstrip(".!?").lower() in EMPIRICAL_ALLOWED
 
 
 def strip_prefix(text: str) -> str:
@@ -46,18 +42,23 @@ def sentences(text: str) -> list[str]:
 
 
 def compare_handoff(approved: str, candidate: str) -> tuple[list[str], list[str]]:
-    approved_sents, cand_sents = sentences(approved), sentences(strip_prefix(candidate))
-    approved_norm, cand_norm = [normalize(s) for s in approved_sents], [normalize(s) for s in cand_sents]
-    allow_empirical = any(is_empirical_line(s) for s in approved_norm)
+    approved_body, cand_body = approved.strip(), strip_prefix(candidate).strip()
+    approved_sents, cand_sents = sentences(approved_body), sentences(cand_body)
+    allow_empirical = any(is_empirical_line(s) for s in approved_sents)
     added: list[str] = []
     missing: list[str] = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, approved_norm, cand_norm).get_opcodes():
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, approved_sents, cand_sents).get_opcodes():
         if tag in ("delete", "replace"):
             missing.extend(approved_sents[i1:i2])
         if tag in ("insert", "replace"):
             for sent in cand_sents[j1:j2]:
-                if normalize(sent) and not (allow_empirical and is_empirical_line(sent)):
+                if sent and not (allow_empirical and is_empirical_line(sent)):
                     added.append(sent)
+    if not added and not missing and approved_body != cand_body:
+        kept = "\n".join(ln for ln in cand_body.splitlines() if not (allow_empirical and is_empirical_line(ln)))
+        app_kept = "\n".join(ln for ln in approved_body.splitlines() if not (allow_empirical and is_empirical_line(ln)))
+        if kept.strip() != app_kept.strip():
+            added.append(cand_body)
     return added, missing
 
 

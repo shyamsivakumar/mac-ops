@@ -203,6 +203,12 @@ class HandoffCheckTests(unittest.TestCase):
             pres = self.run_cli("--approved", str(p_app), "--candidate", str(p_cand))
             self.assertNotEqual(pres.returncode, 0)
             self.assertIn("status=FAIL", pres.stdout)
+            w_app, w_cand = Path(tmp) / "w_app.md", Path(tmp) / "w_cand.md"
+            w_app.write_text('Run cat "a  b"\n')
+            w_cand.write_text('Run cat "a b"\n')
+            wres = self.run_cli("--approved", str(w_app), "--candidate", str(w_cand))
+            self.assertNotEqual(wres.returncode, 0)
+            self.assertIn("status=FAIL", wres.stdout)
 
     def test_agent_rules_document_fail_closed_handoff(self):
         rules = (ROOT / "coordinator/config/AGENT-RULES.md").read_text()
