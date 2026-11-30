@@ -1,6 +1,6 @@
 # MO-1286 / #1012 · Ablation P13 (Code Mode and Durable Inbox)
 
-- **Config registration**: `coordinator/config/factory.json` registers `p13_codemode_inbox_ablation` (`coordinator/bin/journal.py`, `coordinator/pi/extensions/coordinator.ts`) while keeping `experiments: []` so live production traffic is unaffected.
+- **Config registration**: `coordinator/config/factory.json` registers `p13_codemode_inbox_ablation` (`bin/journal.py`, `pi/extensions/coordinator.ts`) while keeping `experiments: []` so live production traffic is unaffected.
 - **Activation stanza (when running live cluster A/B)**:
   ```json
   {"name": "p13_codemode_inbox_ablation", "side": "builder", "split": 50, "names": ["p13_codemode_inbox_ablation"]}

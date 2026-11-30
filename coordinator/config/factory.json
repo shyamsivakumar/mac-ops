@@ -6,8 +6,8 @@
       "config/AGENT-RULES.md"
     ],
     "p13_codemode_inbox_ablation": [
-      "coordinator/bin/journal.py",
-      "coordinator/pi/extensions/coordinator.ts"
+      "bin/journal.py",
+      "pi/extensions/coordinator.ts"
     ]
   },
   "experiments": []
