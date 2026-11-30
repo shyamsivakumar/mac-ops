@@ -972,6 +972,7 @@ def completion_boundary():
         exact(lane_verdict([row("gate_verdict", head, lines)]), "PASS")
         exact(lane_verdict([row("gate_verdict", head, {"verdict": "PASS"}), row("merged", head, {})]), "none")
         # A PASS another gate attempt wrote is not this thread's verdict.
+        exact(durable([row("gate_verdict", head, lines, thread="T-other")]), [])
         exact(lane_verdict([row("gate_verdict", head, lines, thread="T-other")]), "none")
         exact(lane_verdict([row("gate_verdict", "c" * 40, lines)]), "none")
         exact(lane_verdict([row("merged", head, {})]), "none")
