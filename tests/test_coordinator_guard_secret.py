@@ -51,6 +51,8 @@ BLOCKED = [
     "cat <<'EOF'2\nEOF2\ncat ~/.ssh/id_rsa\nEOF",
     "cat <<'EOF'#x\nEOF#x\ncat ~/.ssh/id_rsa\nEOF",
     "cat <<<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    "tee >(bash) <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+    "cat <<'EOF' > >(bash)\ncat ~/.ssh/id_rsa\nEOF",
     "source auth.json",
 ]
 

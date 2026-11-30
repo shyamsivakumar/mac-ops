@@ -140,12 +140,16 @@ function pipelineStages(line: string, at: number): string[] {
     }
     if (c === '"') {
       let j = i + 1;
-      while (j < line.length && line[j] !== '"') j += line[j] === "\\" ? 2 : 1;
+      while (j < line.length && line[j] !== '"') {
+        if ((line[j] === "$" && line[j + 1] === "(") || line[j] === "`") return [];
+        j += line[j] === "\\" ? 2 : 1;
+      }
       if (j >= line.length) return [];
       i = j;
       wordStart = false;
       continue;
     }
+    if (((c === ">" || c === "<" || c === "$") && line[i + 1] === "(") || c === "`") return [];
     if (c === ";" || (c === "&" && line[i + 1] === "&") || (c === "|" && line[i + 1] === "|")) {
       stages.push(line.slice(segStart, i));
       return stages;
