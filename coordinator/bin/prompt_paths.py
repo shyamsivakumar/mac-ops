@@ -10,7 +10,9 @@ which pull requests the lane holds.
 
 A path is prompt text when its file name is one of the prompt files or when
 one of its directories is a prompt directory. The match is by path, never by
-the words in the diff or the ticket.
+the words in the diff or the ticket. A list that carries loop code as well as
+prompt text waits for the loop label: loop code cannot ride a prompt edit past
+it.
 """
 
 import subprocess
@@ -149,12 +151,17 @@ def prompt_scan(paths):
 
     An unreadable list (None) is UNKNOWN, never CLEAR: its caller retries or
     defers the gate, because CLEAR lets the pull request merge.
+
+    Loop code that is not prompt text decides the answer before prompt text
+    does, so a prompt edit cannot carry loop code past its release label.
+    Prompt text that lives under `coordinator/` is still prompt text: a
+    playbook, an agent rule or a reviewer prompt merges on its verdict.
     """
     if paths is None:
         return UNKNOWN
-    if prompt_change(paths):
-        return HOLD
-    return LOOP_HOLD if any(is_loop_path(path) for path in paths) else CLEAR
+    if any(is_loop_path(path) and not is_prompt_path(path) for path in paths):
+        return LOOP_HOLD
+    return HOLD if prompt_change(paths) else CLEAR
 
 
 def one_object(value):

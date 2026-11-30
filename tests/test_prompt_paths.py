@@ -70,6 +70,25 @@ class PromptPathTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompt_paths.prompt_change(None)
 
+    def test_loop_code_does_not_ride_a_prompt_edit(self):
+        """Merging is the dangerous direction: loop code outranks prompt text.
+
+        A skill or playbook edit must not carry loop code past its release
+        label, while prompt text that lives under `coordinator/` still merges.
+        """
+        self.assertEqual(
+            prompt_paths.prompt_scan(["skills/x/SKILL.md",
+                                      "coordinator/overnight/lane_driver.py"]),
+            prompt_paths.LOOP_HOLD)
+        self.assertEqual(
+            prompt_paths.prompt_scan(["coordinator/overnight/playbook.md",
+                                      "coordinator/bin/heavy.py"]),
+            prompt_paths.LOOP_HOLD)
+        self.assertEqual(prompt_paths.prompt_scan(["coordinator/config/AGENT-RULES.md"]),
+                         prompt_paths.HOLD)
+        self.assertEqual(prompt_paths.prompt_scan([
+            "coordinator/overnight/lane_driver.py"]), prompt_paths.LOOP_HOLD)
+
     def test_a_renamed_prompt_file_still_counts(self):
         """Moving prompt text out of a prompt directory still changed it."""
         entry = {"filename": "archive/reviewer.md",

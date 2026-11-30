@@ -79,8 +79,11 @@ unreadable list never reads as clear.
 The lane driver reads the same list before it merges a passing pull request:
 prompt text merges, and the merge is journaled with `prompt: true`. Loop code
 merges nothing without the `merge:human-ok` label and writes one item to the
-decisions board asking Shyam to merge it. A dry run writes no item, and an
-unreadable list defers the pull request to the next run.
+decisions board asking Shyam to merge it. A list that carries loop code as
+well as prompt text is loop code, so a skill or playbook edit cannot carry
+loop code past its label; prompt text that lives under `coordinator/` is
+still prompt text and merges. A dry run writes no item, and an unreadable
+list defers the pull request to the next run.
 
 ## What it refuses
 

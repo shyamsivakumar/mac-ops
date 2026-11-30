@@ -813,7 +813,9 @@ instead of remembered. One list lives in
 ## Loop code waits for its release label (Refs #543)
 
 Loop code keeps its hold: it never auto-merges without the `merge:human-ok`
-label. The lane driver merges nothing and writes one item
+label, and a pull request that carries loop code as well as prompt text waits
+for the label too, because merging is the direction that needs guarding. The
+lane driver merges nothing and writes one item
 (`kind: action`, id `prompt-merge-<key>-<pr>`, the id the card is raised
 under) asking Shyam to merge it. The
 item goes to `~/Code/coordinator/decisions.json`, except for mac-ops (key

@@ -53,6 +53,11 @@ def show(name, *args, **kwargs):
 print(f"root: {ROOT}")
 show("prompt change, dry run", prompt_paths.HOLD)
 show("loop code, dry run", prompt_paths.LOOP_HOLD)
+# A list that carries loop code and prompt text is loop code: merging is the
+# direction that needs guarding.
+mixed = ["skills/x/SKILL.md", "coordinator/overnight/lane_driver.py"]
+print("mixed skill + loop code scans as:", prompt_paths.prompt_scan(mixed))
+show("mixed skill + loop code, dry run", prompt_paths.prompt_scan(mixed))
 show("loop code, no release label", prompt_paths.LOOP_HOLD, dry=False)
 show("loop code, merge:human-ok label", prompt_paths.LOOP_HOLD,
      labels=[{"name": "merge:human-ok"}])

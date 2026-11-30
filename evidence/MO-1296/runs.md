@@ -11,6 +11,8 @@ $ timeout 120 python3 evidence/MO-1296/proof.py /tmp/mo1296-base.NQ7kp4/base
 root: /private/tmp/mo1296-base.NQ7kp4/base
 prompt change, dry run: DRY hold #544 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 loop code, dry run: DRY hold #544 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mixed skill + loop code scans as: hold
+mixed skill + loop code, dry run: DRY hold #544 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 loop code, no release label: skip #544: gate PASS, loop code change, Shyam merges
   board item: prompt-merge-MO-544
   journal: merge_held {'reason': 'loop code hold'}
@@ -27,6 +29,8 @@ $ timeout 120 python3 evidence/MO-1296/proof.py .
 root: /Users/shyamsivakumar/.t3/worktrees/mac-ops/t3-06835dcd-b6cad739f90219d3
 prompt change, dry run: DRY merge #544 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 loop code, dry run: DRY hold #544 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mixed skill + loop code scans as: loop_hold
+mixed skill + loop code, dry run: DRY hold #544 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 loop code, no release label: skip #544: gate PASS, loop code change, Shyam merges
   board item: prompt-merge-MO-544
   journal: merge_held {'reason': 'loop code hold'}
@@ -37,10 +41,13 @@ prompt gate brief orders the merge: True
 prompt gate brief says never auto-merges: False
 ```
 
-The two lines that change are the prompt change's: a hold becomes a merge, and
+The lines that change are the prompt change's: a hold becomes a merge, and
 the brief's "review only ... never auto-merges" becomes "review and merge"
-with the ordinary merge order. Every loop-code line is the same on both
-sides.
+with the ordinary merge order. The mixed list scans as `hold` before and
+`loop_hold` after, because before the change a patch that carried loop code
+alongside a skill edit read as prompt text and would now merge, which is the
+one direction the hold exists to stop. Every loop-code line is the same on
+both sides.
 
 ## The red signature is gone
 
