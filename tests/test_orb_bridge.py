@@ -61,6 +61,9 @@ class OrbBridgeTests(unittest.TestCase):
         two = "findings\nCHECK: PASS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nCHECK: PASS bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nVERDICT: PASS"
         self.assertFalse(bridge.verdict_checks_head(two, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
         self.assertTrue(bridge.verdict_checks_head("findings\nCHECK: PASS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nVERDICT: PASS", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        spread = "findings\nCHECK: PASS bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nCHECK: PASS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nOpen findings: 0\nVERDICT: PASS"
+        self.assertFalse(bridge.verdict_checks_head(spread, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        self.assertFalse(bridge.verdict_checks_head(spread, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
         with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": two}), patch.object(bridge, "remember") as kept:
             read = bridge.read_thread("T-two", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         self.assertEqual(read["thread"]["status"], "preparing")

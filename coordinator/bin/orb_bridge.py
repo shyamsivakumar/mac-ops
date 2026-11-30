@@ -123,9 +123,9 @@ def gate_head(key):
 def verdict_checks_head(report, head):
     """The CHECK names this head; the verdict it supports is the last line, so a
     last-round report may put its open-findings count between the two."""
-    lines = [line.strip() for line in report.splitlines() if line.strip()][-3:]
-    checks = [line for line in lines if line.startswith("CHECK: ")]
-    check = checks[0] if len(checks) == 1 else ""
+    every = [line.strip() for line in report.splitlines() if line.strip()]
+    lines, checks = every[-3:], [line for line in every if line.startswith("CHECK: ")]
+    check = checks[0] if len(checks) == 1 and checks[0] in lines else ""
     verdict = lines[-1] if lines else ""
     return check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL" or check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"}
 
