@@ -36,6 +36,8 @@ BLOCKED = [
     "cat <<'EOF' | tee /tmp/x | sh\ncat .env\nEOF",
     "cat <<'EOF' | python3\nprint(open('.env').read())\nEOF",
     "cat <<'EOF' |& sh\ncat .env\nEOF",
+    "cat <<'EOF' \\\n| bash\ncat .env\nEOF",
+    "cat <<'EOF' |\nbash\ncat .env\nEOF",
     'echo "<<\'EOF\'"\ncat .env\nEOF',
     "cat '/tmp/review 1294/.env'",
     "head '/tmp/review 1294/.ssh/id_rsa'",

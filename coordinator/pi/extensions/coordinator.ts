@@ -120,6 +120,7 @@ function pipelineStages(line: string, at: number): string[] {
     const i = line.lastIndexOf(sep, at - 1);
     if (i >= 0) start = Math.max(start, i + sep.length);
   }
+  if (/(?:\\|\|&?)[ \t]*$/.test(line.slice(start))) return [];
   const stages: string[] = [];
   let segStart = start;
   for (let i = start; i < line.length; i++) {
