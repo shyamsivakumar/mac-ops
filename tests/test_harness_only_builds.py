@@ -42,6 +42,19 @@ class HarnessOnlyBuilds(unittest.TestCase):
             self.assertNotEqual(code, 0, task_type)
             self.assertIn("built only by the Harness tab", out, task_type)
 
+    def test_a_direct_coordq_launch_into_mac_ops_is_refused_too(self):
+        # `coordq t3 t3_thread_launch` and dispatch reach t3_call without `coordq start`.
+        env = {**os.environ, "COORDQ_DIR": self.tmp.name, "COORDQ_TICKETS_CONFIG": str(self.config),
+               "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+               "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal"), "COORDQ_T3MCP": "/usr/bin/false"}
+        env.pop("COORD_HARNESS", None)
+        env.pop("ORB_DISPATCH", None)
+        for project, task_type, refused in ((MO, "worker", True), (MO, "review", False), (OTHER, "worker", False)):
+            args = {"projectId": project, "title": "x", "taskType": task_type, "message": "x"}
+            done = subprocess.run([sys.executable, str(COORDQ), "t3", "t3_thread_launch", json.dumps(args)], env=env,
+                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual("built only by the Harness tab" in done.stdout + done.stderr, refused, (project, task_type))
+
     def test_the_harness_tab_may_build_mac_ops(self):
         code, out = self.start(MO, "standard", harness=True)
         self.assertNotIn("built only by the Harness tab", out)

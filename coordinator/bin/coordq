@@ -695,6 +695,9 @@ def call(tool, args, rules=None):
 
 def t3_call(tool, args, timeout=None):
     timeout = T3MCP_TIMEOUT if timeout is None else timeout
+    refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
+    if refusal:
+        return 1, refusal
     if orb_bridge.on():
         routed = orb_bridge.call(tool, args, orb_project(args.get("projectId")) if tool == "t3_thread_launch" else None)
         if routed is not None:
