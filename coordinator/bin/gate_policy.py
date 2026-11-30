@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -96,15 +97,16 @@ DELETION_ONLY_UNWIRE_MAX = 150
 
 
 def deletion_only_summary(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
-    """Summary dict when a diff qualifies for the deletion-only exception, else None."""
+    """Summary dict when a diff meets preliminary deletion-only counts, else None."""
     if not files:
         return None
-    removed = [f for f in files if f.get("status") == "removed"]
-    if not any(not f["filename"].startswith("evidence/") for f in removed):
+    non_ev = [f for f in files if not f["filename"].startswith("evidence/")]
+    removed = [f for f in non_ev if f.get("status") == "removed"]
+    if not any(counted_code_file(f) for f in removed):
         return None
-    if any(f.get("status") == "added" and not f["filename"].startswith("evidence/") for f in files):
+    if any(f.get("status") not in ("removed", "modified") or f.get("binary") for f in non_ev):
         return None
-    kept = [f for f in files if f.get("status") not in ("removed", "added") and not f["filename"].startswith("evidence/")]
+    kept = [f for f in non_ev if f.get("status") == "modified"]
     kept_lines = sum(f["additions"] + f["deletions"] for f in kept)
     if kept_lines > max_unwire:
         return None
@@ -123,10 +125,11 @@ def size_text(files, cap_lines, cap_files):
             "The cap counts runtime code only.")
     summary = deletion_only_summary(files, cap_lines)
     if summary is not None:
-        text += (f" Deletion-only exception applies: {summary['deleted_files']} deleted files ({summary['deleted_lines']} deleted lines), "
-                 f"{summary['kept_lines']} changed lines in {summary['kept_files']} kept files (<= {cap_lines} unwiring cap); "
-                 f"exempt from the {cap_lines}-line and {cap_files}-file caps, and may delete tests, fixtures and proofs that only exercise deleted modules "
-                 "(tests covering kept code may not be deleted).")
+        text += (f" Deletion-only exception (preliminary count match: {summary['deleted_files']} deleted files, {summary['deleted_lines']} deleted lines; "
+                 f"{summary['kept_lines']} changed lines in {summary['kept_files']} kept files <= {cap_lines} unwiring cap): "
+                 f"grant exemption from the {cap_lines}-line and {cap_files}-file caps only after confirming kept-file edits are unwiring only, "
+                 "no kept callers remain, deleted tests/fixtures/proofs only cover deleted modules (tests covering kept code may not be deleted), "
+                 "and required (a)/(b)/(c) proofs pass.")
     return text
 
 
@@ -139,38 +142,54 @@ def edited_proof_or_test(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
                  or f["filename"].startswith("evidence/"))]
 
 
-def diff_files(base="origin/main", cwd=None):
-    def git(*args):
-        return subprocess.run(["git", *args, f"{base}...HEAD"], capture_output=True, text=True, check=True, cwd=cwd).stdout
-    ns = [x for x in git("diff", "--name-status", "-z").split("\0") if x]
+def diff_files(base="origin/main", cwd=None, timeout=30):
+    def git_bytes(*args):
+        return subprocess.run(["git", *args], capture_output=True, check=True, cwd=cwd, timeout=timeout).stdout
+    base_sha = git_bytes("rev-parse", "--verify", base).decode("ascii").strip()
+    head_sha = git_bytes("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    rev_range = f"{base_sha}...{head_sha}"
+    ns = [x for x in git_bytes("diff", "--name-status", "-z", rev_range).split(b"\0") if x]
     statuses, i = {}, 0
     while i < len(ns):
-        code = ns[i]
+        code = ns[i].decode("ascii", "replace")
         if code.startswith(("R", "C")):
             if i + 2 >= len(ns):
                 raise ValueError(f"truncated rename status: {code}")
-            statuses[ns[i + 2]] = "added" if code.startswith("C") else "modified"
+            statuses[os.fsdecode(ns[i + 2])] = "added" if code.startswith("C") else "renamed"
             i += 3
         else:
             if i + 1 >= len(ns):
                 raise ValueError(f"truncated status: {code}")
-            statuses[ns[i + 1]] = "added" if code == "A" else ("removed" if code == "D" else "modified")
+            st = {"A": "added", "D": "removed", "M": "modified", "T": "modified"}.get(code, "unknown")
+            statuses[os.fsdecode(ns[i + 1])] = st
             i += 2
-    raw = git("diff", "--numstat", "-z").split("\0")
-    if raw and raw[-1] == "":
+    raw = git_bytes("diff", "--numstat", "-z", rev_range).split(b"\0")
+    if raw and raw[-1] == b"":
         raw.pop()
-    files, j = [], 0
+    files, seen, j = [], set(), 0
     while j < len(raw):
-        plus, minus, name = raw[j].split("\t", 2)
-        if name == "":
+        plus_b, minus_b, name_b = raw[j].split(b"\t", 2)
+        if name_b == b"":
             if j + 2 >= len(raw):
-                raise ValueError(f"truncated rename numstat: {raw[j]}")
-            name = raw[j + 2]
+                raise ValueError(f"truncated rename numstat: {raw[j]!r}")
+            name = os.fsdecode(raw[j + 2])
             j += 3
         else:
+            name = os.fsdecode(name_b)
             j += 1
-        files.append({"filename": name, "status": statuses.get(name, "modified"),
-                      "additions": int(plus) if plus != "-" else 0, "deletions": int(minus) if minus != "-" else 0})
+        plus, minus = plus_b.decode("ascii"), minus_b.decode("ascii")
+        binary = plus == "-" or minus == "-"
+        if name not in statuses:
+            raise ValueError(f"git diff status/numstat mismatch for {name!r}")
+        seen.add(name)
+        entry = {"filename": name, "status": statuses[name],
+                 "additions": 0 if binary else int(plus), "deletions": 0 if binary else int(minus)}
+        if binary:
+            entry["binary"] = True
+        files.append(entry)
+    missing = sorted(set(statuses) - seen)
+    if missing:
+        raise ValueError(f"git diff status/numstat mismatch: missing {missing[0]!r}")
     return files
 
 

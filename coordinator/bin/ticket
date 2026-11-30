@@ -939,16 +939,25 @@ def check_body(cfg, body, labels):
             return gap
     lines = body.splitlines()
     unscoped = FENCED_BLOCK.sub(" ", body)
-    deletion_only = bool(re.search(r"(?im)^[ \t]*(?:Deletion-only:[ \t]*yes\b|Size:[^\n]*\bdeletion-only\b)", unscoped))
+    size = next((line for line in lines if line.startswith("Size:")), None)
+    del_line = next((line for line in unscoped.splitlines() if re.match(r"^[ \t]*Deletion-only:", line, re.I)), None)
+    neg_del = bool(re.search(r"(?i)\b(?:not|non)[-\s]+deletion-only\b|^[ \t]*Deletion-only:[ \t]*no\b",
+                             "\n".join(x for x in (size, del_line) if x), re.M))
+    deletion_only = (not neg_del) and bool(
+        (del_line and re.match(r"^[ \t]*Deletion-only:[ \t]*yes\b", del_line, re.I))
+        or (size and re.search(r"\bdeletion-only\b", size, re.I))
+    )
     files = scope_files(body)
     cap = cfg.get("limits", {}).get("maxCodeFiles", MAX_CODE_FILES)
     if len(files) > cap and "type:large" not in labels and not deletion_only:
         return f"Scope In names {len(files)} code files, the cap is {cap}"
-    size = next((line for line in lines if line.startswith("Size:")), None)
     cap = cfg.get("limits", {}).get("maxCodeLines", MAX_CODE_LINES)
     if deletion_only:
-        unwire = re.search(r"(\d[\d,]*)\s+(?:kept|unwiring|edited)\s+(?:code\s+)?lines?", size or "", re.I)
-        if unwire and int(unwire.group(1).replace(",", "")) > cap and "type:large" not in labels:
+        unwire_src = " ".join(x for x in (size, del_line) if x)
+        unwire = re.search(r"\b(\d[\d,]*)\s+(?:kept|unwiring|edited)\s+(?:code\s+)?lines?\b", unwire_src, re.I)
+        if not unwire:
+            return "deletion-only Size must name an explicit kept/unwiring line count (e.g. `0 unwiring lines`)"
+        if int(unwire.group(1).replace(",", "")) > cap and "type:large" not in labels:
             return f"Size names {unwire.group(1)} kept/unwiring lines, the cap is {cap}"
     else:
         match = re.search(r"(\d[\d,]*) code lines", size or "")
@@ -2637,7 +2646,10 @@ def cmd_size(a):
     try:
         files = diff_files(a.base)
     except subprocess.CalledProcessError as e:
-        die(e.stderr.strip() or "git diff failed", 2)
+        err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        die(err.strip() or "git diff failed", 2)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        die(f"git diff unavailable: {e}", 2)
     except ValueError as e:
         die(f"unreadable diff line: {e}", 2)
     numbers = size_numbers(files)

@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "coordinator/bin"))
-import gate_bar
-import gate_policy
+import gate_bar  # noqa: E402
+import gate_policy  # noqa: E402
 
 
 def load_ticket():
@@ -44,7 +44,7 @@ class DeletionOnlyExceptionTests(unittest.TestCase):
         self.assertTrue(gate_policy.is_deletion_only(files))
         self.assertEqual(gate_policy.edited_proof_or_test(files), [])
         text = gate_policy.size_text(files, 150, 3)
-        self.assertIn("Deletion-only exception applies", text)
+        self.assertIn("Deletion-only exception (preliminary count match", text)
         self.assertIn("150 changed lines in 1 kept files", text)
 
         # 151 kept unwiring lines -> rejected
@@ -68,7 +68,8 @@ class DeletionOnlyExceptionTests(unittest.TestCase):
 
     def test_diff_files_preserves_removed_status_in_real_git_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
-            git = lambda *a: subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True, text=True)
+            def git(*a):
+                return subprocess.run(["git", "-C", tmp, *a], check=True, capture_output=True, text=True)
             git("init", "-b", "main")
             git("config", "user.email", "test@example.com")
             git("config", "user.name", "Test")
@@ -106,6 +107,31 @@ class DeletionOnlyExceptionTests(unittest.TestCase):
         self.assertIn("Exception (deletion-only PRs)", brief)
         self.assertIn("deleting any test that covers kept code is still a major finding", brief)
 
+    def test_prereview_hardening_rejects_test_only_rename_binary_and_negated_ticket(self):
+        # Test-only deletion with zero deleted runtime code files does NOT qualify
+        test_only = [{"filename": "tests/test_kept.py", "status": "removed", "additions": 0, "deletions": 80}]
+        self.assertIsNone(gate_policy.deletion_only_summary(test_only))
+        self.assertEqual(gate_policy.edited_proof_or_test(test_only), ["tests/test_kept.py"])
+        # Rename or binary change disqualifies deletion-only
+        with_rename = [
+            {"filename": "old/a.py", "status": "removed", "additions": 0, "deletions": 200},
+            {"filename": "kept/new.py", "status": "renamed", "additions": 0, "deletions": 0},
+        ]
+        self.assertIsNone(gate_policy.deletion_only_summary(with_rename))
+        with_binary = [
+            {"filename": "old/a.py", "status": "removed", "additions": 0, "deletions": 200},
+            {"filename": "kept/blob.bin", "status": "modified", "additions": 0, "deletions": 0, "binary": True},
+        ]
+        self.assertIsNone(gate_policy.deletion_only_summary(with_binary))
+        # size_text states preliminary count match, requiring gate confirmation
+        qualifying = [
+            {"filename": "old/a.py", "status": "removed", "additions": 0, "deletions": 200},
+            {"filename": "kept/app.py", "status": "modified", "additions": 2, "deletions": 3},
+        ]
+        st = gate_policy.size_text(qualifying, 150, 3)
+        self.assertIn("preliminary count match", st)
+        self.assertIn("only after confirming", st)
+
     def test_ticket_open_and_size_handle_deletion_only(self):
         cfg = {"limits": {"maxCodeLines": 150, "maxCodeFiles": 3}, "repos": {"shyamsivakumar/alpha-agent": {"key": "AT"}}}
         body_ok = (
@@ -116,6 +142,16 @@ class DeletionOnlyExceptionTests(unittest.TestCase):
         )
         with patch.object(self.ticket, "template_status", return_value={}):
             self.assertIsNone(self.ticket.check_body(cfg, body_ok, []))
+            body_zero = body_ok.replace("40 unwiring lines", "0 unwiring lines")
+            self.assertIsNone(self.ticket.check_body(cfg, body_zero, []))
+            body_missing_kept = body_ok.replace("40 unwiring lines ", "")
+            self.assertIn("explicit kept/unwiring line count", self.ticket.check_body(cfg, body_missing_kept, []))
+            body_negated = (
+                "Size: 900 code lines (not deletion-only)\n"
+                "## Scope\nIn:\n- `a.py`\n"
+                "Proof command: `echo ok`\n"
+            )
+            self.assertIn("cap is 150", self.ticket.check_body(cfg, body_negated, []))
             body_over_unwire = body_ok.replace("40 unwiring lines", "180 unwiring lines")
             self.assertIn("kept/unwiring lines", self.ticket.check_body(cfg, body_over_unwire, []))
             body_regular = body_ok.replace("Deletion-only: yes\n", "").replace("(deletion-only)", "")
