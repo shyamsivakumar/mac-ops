@@ -1,6 +1,6 @@
 # MO-1285 / #1011 · Ablation P12 (Separate-Vendor Gate and 3-Round Cap)
 
-- **Config registration**: `coordinator/config/factory.json` registers `p12_vendor_gate_cap_ablation` (`coordinator/bin/models.py`, `coordinator/overnight/lane_driver.py`) while keeping `experiments: []` so live production traffic is unaffected.
+- **Config registration**: `coordinator/config/factory.json` registers `p12_vendor_gate_cap_ablation` (`bin/models.py`, `overnight/lane_driver.py`) while keeping `experiments: []` so live production traffic is unaffected.
 - **Activation stanza (when running live cluster A/B)**:
   ```json
   {"name": "p12_vendor_gate_cap_ablation", "side": "gate", "split": 50, "names": ["p12_vendor_gate_cap_ablation"]}
