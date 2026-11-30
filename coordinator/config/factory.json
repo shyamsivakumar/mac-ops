@@ -6,7 +6,8 @@
       "config/AGENT-RULES.md"
     ],
     "short_context": [
-      "bin/ticket#short_context"
+      "bin/ticket",
+      "config/AGENT-RULES.md"
     ]
   },
   "experiments": []
