@@ -1024,19 +1024,22 @@ def cmd_quota(args):
     models_cfg = json.loads(open(mpath).read())
     runs = [json.loads(open(p).read()) for p in dict.fromkeys(os.path.realpath(p) for p in args.runs)]
     res = quota_report(runs, models_cfg, noise=args.noise, min_wins=args.min_wins)
-    if args.propose_out and res["proposals"]:
+    if args.propose_out:
         if os.path.realpath(args.propose_out) in {os.path.realpath(mpath), canon}:
             sys.exit("quota: refusing to overwrite live models.json; pass a separate --propose-out path")
-        prop = json.loads(json.dumps(models_cfg))
-        for p in res["proposals"]:
-            for e in prop.get("build", []):
-                leads = [t for t in e.get("leads", []) if t != p["card_type"]] + ([p["card_type"]] if e["id"] == p["proposed_leader"] else [])
-                if leads:
-                    e["leads"] = leads
-                else:
-                    e.pop("leads", None)
-        prop.update({"_proposed_for_shyam_review": True, "_proposals": res["proposals"]})
-        open(args.propose_out, "w").write(json.dumps(prop, indent=2))
+        if os.path.exists(args.propose_out):
+            sys.exit(f"quota: refusing to overwrite existing --propose-out path: {args.propose_out}")
+        if res["proposals"]:
+            prop = json.loads(json.dumps(models_cfg))
+            for p in res["proposals"]:
+                for e in prop.get("build", []):
+                    leads = [t for t in e.get("leads", []) if t != p["card_type"]] + ([p["card_type"]] if e["id"] == p["proposed_leader"] else [])
+                    if leads:
+                        e["leads"] = leads
+                    else:
+                        e.pop("leads", None)
+            prop.update({"_proposed_for_shyam_review": True, "_proposals": res["proposals"]})
+            open(args.propose_out, "w").write(json.dumps(prop, indent=2))
     if args.json:
         return print(json.dumps(res, indent=2))
     fmt = lambda v, pat: "UNVERIFIED" if v is None else pat.format(v)  # noqa: E731

@@ -99,6 +99,11 @@ class TestScorecardQuota(unittest.TestCase):
         before = canon.read_text()
         self.assertNotEqual(self._run(cfg, [w1, w2], out=canon)[0].returncode, 0)
         self.assertEqual(canon.read_text(), before)
+        with tempfile.TemporaryDirectory() as td:
+            stale = Path(td) / "existing-prop.json"
+            stale.write_text('{"stale": true}')
+            self.assertNotEqual(self._run(cfg, [w1], out=stale)[0].returncode, 0)
+            self.assertEqual(stale.read_text(), '{"stale": true}')
 
 
 if __name__ == "__main__":
