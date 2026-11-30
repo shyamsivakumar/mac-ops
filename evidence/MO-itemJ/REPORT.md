@@ -78,11 +78,13 @@ Raw machine dump: methodology + lists in this folder’s companion JSON
 High-value quadrant list added as a **menu** on the new `be-delusional` skill
 (canonical wiki copy). Gated PR — **do not merge until Shyam picks**:
 
-- Skill PR: see shipping comment / links on the paired llmwiki PR.
+- Skill PR: <https://github.com/shyamsivakumar/sams-llm-wiki/pull/335>
 
 ---
 
 ## Links
 
+- Report PR: <https://github.com/shyamsivakumar/mac-ops/pull/1282>
 - This report (branch `itemj-adk-delusional`): `evidence/MO-itemJ/REPORT.md`
 - Bug-fix JSON: `evidence/MO-itemJ/bugfix-30d.json`
+- Skill PR (gated): <https://github.com/shyamsivakumar/sams-llm-wiki/pull/335>
