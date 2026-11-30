@@ -980,11 +980,20 @@ def _eligible_build_ids(build_entries, ctype):
 
 
 def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
-    """Score models per card type by pass rate per quota; propose reorder only on >= min_wins clear wins."""
+    """Score models per card type by pass rate per quota; propose reorder only on >= min_wins distinct clear wins."""
+    if min_wins < 2:
+        raise ValueError("min_wins must be >= 2")
     build_entries = models_cfg.get("build") or []
     rows_by_type = collections.defaultdict(lambda: collections.defaultdict(list))
     wins = collections.defaultdict(lambda: collections.Counter())
+    distinct_runs, seen_digests = [], set()
     for run in runs:
+        digest = json.dumps(run, sort_keys=True)
+        if digest in seen_digests:
+            continue
+        seen_digests.add(digest)
+        distinct_runs.append(run)
+    for run in distinct_runs:
         per_type = collections.defaultdict(dict)
         for item in run.get("results") or []:
             ctype, mid = item.get("card_type") or "standard", item.get("model")
@@ -997,7 +1006,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
             per_type[ctype][mid] = rec
         for ctype, m_map in per_type.items():
             ordered = _eligible_build_ids(build_entries, ctype)
-            leader = next((m for m in ordered if m in m_map), next(iter(m_map), None))
+            leader = ordered[0] if ordered else None
             lrec = m_map.get(leader) or {}
             if lrec.get("pass_rate_per_quota") is None or lrec.get("pass_rate") is None:
                 continue
@@ -1010,7 +1019,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
     summary_rows, proposals = [], []
     for ctype in sorted(rows_by_type):
         ordered = _eligible_build_ids(build_entries, ctype)
-        leader = next((m for m in ordered if m in rows_by_type[ctype]), None)
+        leader = ordered[0] if ordered else None
         means = {}
         for mid, recs in rows_by_type[ctype].items():
             prqs = [r["pass_rate_per_quota"] for r in recs]
@@ -1018,7 +1027,7 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
         best_win = max(wins[ctype].items(), key=lambda kv: (kv[1], means.get(kv[0], -1.0), kv[0]), default=(None, 0))
         if best_win[0] and best_win[1] >= min_wins:
             proposals.append({"card_type": ctype, "current_leader": leader, "proposed_leader": best_win[0],
-                              "clear_wins": best_win[1], "runs": len(runs)})
+                              "clear_wins": best_win[1], "runs": len(distinct_runs)})
         for mid in sorted(rows_by_type[ctype]):
             recs = rows_by_type[ctype][mid]
             prs = [r["pass_rate"] for r in recs]
@@ -1034,21 +1043,29 @@ def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
                 "pass_rate_per_quota": statistics.mean(prqs) if prqs and all(v is not None for v in prqs) else None,
                 "clear_wins": w, "status": status,
             })
-    return {"rows": summary_rows, "proposals": proposals, "noise": noise, "min_wins": min_wins}
+    return {"rows": summary_rows, "proposals": proposals, "noise": noise, "min_wins": min_wins, "distinct_runs": len(distinct_runs)}
 
 
 def cmd_quota(args):
+    if args.min_wins < 2:
+        sys.exit("quota: --min-wins must be at least 2")
     here = os.path.dirname(os.path.realpath(__file__))
-    models_path = args.models or os.path.join(here, "..", "models.json")
+    canonical_models = os.path.realpath(os.path.join(here, "..", "models.json"))
+    models_path = args.models or canonical_models
     with open(models_path) as handle:
         models_cfg = json.load(handle)
-    runs = []
+    runs, seen_paths = [], set()
     for path in args.runs:
+        rp = os.path.realpath(path)
+        if rp in seen_paths:
+            continue
+        seen_paths.add(rp)
         with open(path) as handle:
             runs.append(json.load(handle))
     result = quota_report(runs, models_cfg, noise=args.noise, min_wins=args.min_wins)
     if args.propose_out and result["proposals"]:
-        if os.path.realpath(args.propose_out) == os.path.realpath(models_path):
+        out_real = os.path.realpath(args.propose_out)
+        if out_real in {os.path.realpath(models_path), canonical_models}:
             sys.exit("quota: refusing to overwrite live models.json; pass a separate --propose-out path")
         proposed = json.loads(json.dumps(models_cfg))
         for prop in result["proposals"]:
