@@ -197,7 +197,8 @@ function maskSeg(seg: string): string {
       } else { if (seg[j] === "=" && eqPos < 0 && qStart < 0) eqPos = j; j++; }
     }
     const tok = seg.slice(i, j), isEnd = !endFlags && !redir && tok === "--", flag = eqPos >= 0 ? seg.slice(i, eqPos) : prev, body = qStart >= 0 ? seg.slice(qStart + 1, qEnd) : "";
-    const mask = !isEnd && clean && !redir && qStart >= 0 && qEnd === j - 1 && (payload || (prose && !endFlags && PROSE_FLAG.test(flag))) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/");
+    const optFlag = !endFlags && (eqPos >= 0 || /^-[A-Za-z-]/.test(prev));
+    const mask = !isEnd && clean && !redir && qStart >= 0 && qEnd === j - 1 && ((payload && (!optFlag || PROSE_FLAG.test(flag))) || (prose && !endFlags && PROSE_FLAG.test(flag))) && /[ \t]/.test(body) && !body.replace(/https?:\/\/[^ \t]+/g, "").includes("/");
     endFlags ||= isEnd; out += mask ? seg.slice(i, qStart) + "''" : tok; prev = mask || redir || isEnd ? "" : tok; redir = false; i = j;
   }
   return out;
