@@ -429,7 +429,7 @@ def gate_pipeline():
     cases = [
         ("checked-head", repo, "absent", "", {}, [], None),
         ("pass", repo, "PASS", full, {}, ["merge", "provides", "ff"], "src/ticket"),
-        ("prompt-pass", repo, "PASS", f"CHECK: PASS {head}\nVERDICT: PASS", {}, ["decisions"],
+        ("prompt-pass", repo, "PASS", full, {}, ["merge", "provides", "ff"],
          "coordinator/config/AGENT-RULES.md"),
         ("fail", repo, "FAIL", "finding\nVERDICT: FAIL", {}, ["builder"], "src/ticket"),
         ("no-verdict", repo, "none", "interrupted", {}, [], None),
@@ -2332,11 +2332,25 @@ def gate_round_cap():
             act(34, heads[0], {}, verdict=("FAIL", {"threadId": "gate"}, none_line))
         exact(sent, [f"fix:{repo}#34:{heads[0]}"])
         exact(merged, [(30, heads[2])])
-        # (e) a prompt PR with the none line waits for Shyam.
+        # (e) a prompt PR requires a complete PASS before the lane merges it:
+        # at the round cap, VERDICT: FAIL with the none line never merges.
         with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.HOLD):
             result, _ = at_cap(35, none_line)
-        exact(result, "skip #35: gate PASS, prompt change, Shyam merges")
-        exact(merged, [(30, heads[2])])
+        exact(round_item(35), True)
+        exact(merged[-1], (30, heads[2]))
+        # Defer on UNKNOWN before entering merge_passed_pr so a second lookup
+        # returning HOLD cannot merge a prompt PR on FAIL.
+        with patch.object(lane, "prompt_pull",
+                          side_effect=[lane.prompt_paths.UNKNOWN, lane.prompt_paths.HOLD]):
+            result, _ = at_cap(34, none_line)
+        exact("changed-file list could not be read" in result, True)
+        exact(merged[-1], (30, heads[2]))
+        # Loop code keeps its hold: without the release label it merges
+        # nothing and one item asks Shyam to merge it.
+        with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.LOOP_HOLD):
+            result, _ = at_cap(36, none_line)
+        exact(result, "skip #36: gate PASS, loop code change, Shyam merges")
+        exact(merged[-1], (30, heads[2]))
         # A repository the owner does not build in is not asked on the board:
         # the lane writes the round cap to its ledger and coordq status lists it.
         import importlib.machinery, importlib.util

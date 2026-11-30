@@ -794,20 +794,31 @@ reinstall:
 python3 install_coordinator.py
 ```
 
-## Prompt changes wait for Shyam (Refs #543)
+## Prompt changes merge on their gate PASS (Refs #1296)
 
-A prompt, skill or playbook change never auto-merges (Shyam, 2026-11-17).
-The gate merged such a pull request anyway (mac-ops #542), so the paths are
-now checked instead of remembered. One list lives in
+Shyam (2026-11-30): "dont wait for me to merge. Just merge it." A prompt,
+skill or playbook change merges on its gate PASS through the normal merge
+path, with the same head pin, base checks and close step as code. Before
+that it never auto-merged (Shyam, 2026-11-17, Refs #543) because the gate
+merged such a pull request anyway (mac-ops #542), so the paths are checked
+instead of remembered. One list lives in
 `coordinator/bin/prompt_paths.py` and two places read it:
 
-- `ticket gate` builds the brief with the no-merge sentence in place of the
-  merge order. The brief says do not merge and close nothing, and names the
-  change as prompt text.
+- `ticket gate` builds the same merge order it builds for code, and names
+  the change as prompt text in the heading.
 - The lane driver checks the same list before it merges a passing pull
-  request. On a prompt change it merges nothing and writes one item
-  (`kind: action`, id `prompt-merge-<key>-<pr>`) asking Shyam to merge it. The
-  item goes to `~/Code/coordinator/decisions.json`, except for mac-ops (key
+  request. A prompt change merges, and the merge is journaled with
+  `prompt: true` so the board shows a prompt merge.
+
+## Loop code waits for its release label (Refs #543)
+
+Loop code keeps its hold: it never auto-merges without the `merge:human-ok`
+label, and a pull request that carries loop code as well as prompt text waits
+for the label too, because merging is the direction that needs guarding. The
+lane driver merges nothing and writes one item
+(`kind: action`, id `prompt-merge-<key>-<pr>`, the id the card is raised
+under) asking Shyam to merge it. The
+item goes to `~/Code/coordinator/decisions.json`, except for mac-ops (key
   `MO`), which goes to the mac-ops owner board
   `~/Code/coordinator/mac-ops-owner.json` (`COORDINATOR_OWNER_BOARD` moves
   it). The item is keyed by
@@ -819,18 +830,19 @@ now checked instead of remembered. One list lives in
 
 A file list GitHub cannot give is not code: the read is retried, and a list
 still unknown defers the gate or the merge instead of guessing. A brief
-written without the list could order a merge of prompt text, so an unknown
-list never reads as clear. A list shorter than the pull request's own
+written without the list could order a merge of loop code without its
+release label, so an unknown list never reads as clear. A list shorter than
+the pull request's own
 changed-file count is unknown too, because GitHub's files endpoint stops at
-3,000 and the dropped entry can be the prompt file; when the caller holds no
+3,000 and the dropped entry can be a loop file; when the caller holds no
 count, the pull request itself is read for it. A list that can never be
 completed falls back to the complete diff, comparing the merge base's tree
 with the head's tree, so a 3,001-file pull request of ordinary code still
-merges while one that hides a prompt file still holds. That read is paginated and slurped like the rest,
+merges while one that hides a loop file still waits for its label. That read is paginated and slurped like the rest,
 so the single pull request is the only row of a list and the count is read
 from that row. A renamed file counts
-under both names, so moving prompt text out of `prompts/` still holds the
-pull request. The list covers
+under both names, so moving a prompt file out of `prompts/` is still read as
+prompt text. The list covers
 `AGENT-RULES.md`,
 `answer_format.py`, `gate_bar.py`, `gate_policy.py`, `playbook.md`,
 `code-reviewer.md`, any `SKILL.md`, and anything under a `skills/` or
@@ -838,8 +850,9 @@ pull request. The list covers
 
 The replay is the registered `gate-pipeline` eval
 (`python3 coordinator/overnight/overnight selftest`): its `prompt-pass` case
-requires one decisions item and no merge, provides or fast-forward, and the
-negative control with the path list switched off must fail.
+requires the merge, provides and fast-forward actions like code, and
+`gate-round-cap` keeps one decisions item and no merge for loop code without
+the label.
 
 ## Lane execution ownership (Refs #363)
 
