@@ -2355,6 +2355,22 @@ def cmd_waits(a):
     print(json.dumps(wait_ages(load())))
 
 
+BOARD_READS = ("t3_thread_list", "t3_thread_read")
+
+
+def cmd_t3(a):
+    """One t3 call for the board. Reads go through the orb bridge so orb runs
+    show up; every other tool goes to t3mcp unchanged."""
+    if a.tool in BOARD_READS:
+        os.environ["ORB_DISPATCH"] = "1"
+    else:
+        os.environ.pop("ORB_DISPATCH", None)
+    args = json.loads(sys.stdin.read() if a.args == "-" else a.args)
+    code, out = t3_call(a.tool, args)
+    print(out, file=sys.stderr if code else sys.stdout)
+    sys.exit(code)
+
+
 def cmd_status(a):
     # A reservation outlives its launch when nothing reconciles it, so the read
     # reconciles before it reports: a slot a finished launch no longer needs
@@ -4598,6 +4614,10 @@ def main():
     lg.add_argument("--tail", type=int, default=200, help="at most this many lines per source")
     lg.set_defaults(fn=cmd_logs)
     sub.add_parser("waits", help="list open approval waits with owner and age").set_defaults(fn=cmd_waits)
+    t3 = sub.add_parser("t3", help="one t3 call for the board; thread reads include orb runs")
+    t3.add_argument("tool")
+    t3.add_argument("args", help="JSON arguments, or - to read them from stdin")
+    t3.set_defaults(fn=cmd_t3)
     d = sub.add_parser("dispatch")
     d.add_argument("--dry-run", action="store_true",
                    help="start nothing: the queue is left alone and the refill only reports")
