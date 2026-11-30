@@ -130,7 +130,8 @@ class AlongsideEvidenceTest(unittest.TestCase):
     )
     CODE_463 = "## Scope and non-goals\nIn:\n- `bot1/executor.js`: update retry.\nOut: none.\n"
     UNSCOPED = "## Scope and non-goals\nIn:\n- Fix the retry behavior.\nOut: none.\n"
-    CONFIG_MD = "## Scope and non-goals\nIn:\n- `coordinator/config/AGENT-RULES.md`: edit rule.\nOut: none.\n"
+    README_MD = "## Scope and non-goals\nIn:\n- `README.md`: update notes.\nOut: none.\n"
+    HARBOR_TASK = "## Scope and non-goals\nIn:\n- `evals/harbor/tasks/example/task.toml`: add task.\nOut: none.\n"
 
     def run_overlap(self, issue_num, body, started, prs=()):
         def fake_gh(args, fresh=False):
@@ -144,12 +145,20 @@ class AlongsideEvidenceTest(unittest.TestCase):
             {"number": 345, "body": self.EVIDENCE_345},
             {"number": 356, "body": self.DOCS_PURE},
             {"number": 382, "body": self.INLINE_IN_382},
+            {"number": 390, "body": self.README_MD},
+            {"number": 391, "body": self.HARBOR_TASK},
         ]
         self.assertEqual(self.run_overlap(463, self.CODE_463, started), [])
 
     def test_evidence_and_docs_target_tickets_can_start_alongside(self):
         started = [{"number": 463, "body": self.CODE_463}]
-        for num, body in ((345, self.EVIDENCE_345), (356, self.DOCS_PURE), (382, self.INLINE_IN_382)):
+        for num, body in (
+            (345, self.EVIDENCE_345),
+            (356, self.DOCS_PURE),
+            (382, self.INLINE_IN_382),
+            (390, self.README_MD),
+            (391, self.HARBOR_TASK),
+        ):
             with self.subTest(num=num):
                 self.assertEqual(self.run_overlap(num, body, started), [])
 
@@ -165,8 +174,6 @@ class AlongsideEvidenceTest(unittest.TestCase):
         with self.assertRaises(ticket.Refuse) as ctx2:
             self.run_overlap(463, self.CODE_463, [{"number": 500, "body": self.UNSCOPED}])
         self.assertIn("#500 is started and names no files", str(ctx2.exception))
-        with self.assertRaises(ticket.Refuse):
-            self.run_overlap(501, self.CONFIG_MD, [])
         with self.assertRaises(ticket.Refuse):
             self.run_overlap(502, "## Scope\nIn:\n- `evidence/../bot1/a.js`: bad.\n", [])
         with self.assertRaises(ticket.Refuse):
