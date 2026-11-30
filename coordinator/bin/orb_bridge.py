@@ -74,8 +74,7 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
             row = {"projectId": project_id, "title": title, "state": state or "running"}
             if gate_report is not None:
                 row["gateReport"] = redact(gate_report)
-            # The launch selection is kept so a provider failure can name the
-            # reviewer it came from, and a later write never drops it.
+            # The launch selection is kept so a failure can name its reviewer.
             for field, value in (("model", model), ("providerInstanceId", instance)):
                 kept = value.strip() if isinstance(value, str) and value.strip() else prior.get(field)
                 if isinstance(kept, str) and kept.strip():
@@ -101,7 +100,6 @@ def eligible(project):
 
 
 def is_amp_thread(thread):
-    """A provider thread id: a T3 id is `mcp:launch:…`."""
     return str(thread).startswith("T-")
 
 
@@ -111,8 +109,8 @@ def gate_head(key):
 
 
 def verdict_checks_head(report, head):
-    """The CHECK names this head and the last line is a verdict it supports.
-    A last-round report puts its open-findings count between the two."""
+    """The CHECK names this head; the verdict it supports is the last line, so a
+    last-round report may put its open-findings count between the two."""
     lines = [line.strip() for line in report.splitlines() if line.strip()][-3:]
     check = next((line for line in lines if line.startswith("CHECK: ")), "")
     verdict = lines[-1] if lines else ""
@@ -126,32 +124,26 @@ def thread_result(thread, status, text="", **fields):
 
 
 def read_thread(thread, head="", *, persist=True, timeout=120):
-    """An Amp thread's read. The head comes from the caller or from the gate key
-    the registry row remembers. A report that ends in a verdict is exposed only
-    when its CHECK names that head, and a validated report is stored so it
-    outlives the thread: a run that later says `Error` still carries the gate's
-    own verdict."""
+    """An Amp thread's read, with the head from the caller or from the gate key
+    the row remembers. A validated report is stored so it outlives the thread."""
     info = registry()[1].get(thread)
     info = info if isinstance(info, dict) else {}
     head = head or gate_head(str(info.get("title") or ""))
-    saved = info.get("gateReport")
-    if isinstance(saved, str) and saved:
-        return thread_result(thread, "completed", saved)
+    if isinstance(info.get("gateReport"), str) and info["gateReport"]:
+        return thread_result(thread, "completed", info["gateReport"])
     known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
     try:
         result = orb.transcript(thread, timeout=timeout)
         status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
         text = result["text"]
     except orb.RateLimited as error:
-        # coordq reads a provider failure from `thread.error`, so a rate limit
-        # names this reviewer for the cooldown instead of exhausting the chain.
+        # coordq reads `thread.error`, so the cooldown can name this reviewer.
         return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
     except orb.OrbError as error:
         return thread_result(thread, "preparing", str(error), **known)
     except (AttributeError, KeyError, TypeError):
         return thread_result(thread, "preparing", "invalid Amp transcript", **known)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if head and any(line.startswith("VERDICT: ") for line in lines[-3:]):
+    if head and any(line.strip().startswith("VERDICT: ") for line in text.splitlines()[-3:]):
         if not verdict_checks_head(text, head):
             return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
         if persist:
