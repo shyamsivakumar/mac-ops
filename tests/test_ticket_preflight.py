@@ -171,6 +171,18 @@ class AlongsideEvidenceTest(unittest.TestCase):
             self.run_overlap(502, "## Scope\nIn:\n- `evidence/../bot1/a.js`: bad.\n", [])
         with self.assertRaises(ticket.Refuse):
             self.run_overlap(503, self.DOCS_PLUS_CODE_PROSE, [{"number": 463, "body": self.CODE_463}])
+        with self.assertRaises(ticket.Refuse):
+            self.run_overlap(
+                504,
+                "## Scope and non-goals\nIn: Edit `bot1/executor.js`\n- `docs/run.md`: notes.\nOut: none.\n",
+                [{"number": 463, "body": self.CODE_463}],
+            )
+        with self.assertRaises(ticket.Refuse):
+            self.run_overlap(
+                505,
+                "## Scope and non-goals\nIn:\n- `docs/run.md`: also edit `bot1/executor.js`.\nOut: none.\n",
+                [{"number": 463, "body": self.CODE_463}],
+            )
 
     def test_overlapping_code_tickets_still_detected(self):
         hits = self.run_overlap(464, self.CODE_463, [{"number": 463, "body": self.CODE_463}])
