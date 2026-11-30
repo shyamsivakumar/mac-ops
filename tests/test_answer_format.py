@@ -53,6 +53,45 @@ class AnswerFormatTests(unittest.TestCase):
     def test_the_reviewer_prompt_carries_the_same_sentence(self):
         self.assertIn(flat(self.answer_format), flat(REVIEWER_PROMPT.read_text()))
 
+    def test_self_gate_in_builder_brief_and_pre_pr_mode(self):
+        import subprocess
+        brief = self.ticket.assemble_brief({},
+                                           {"body": "Do the work.", "url": "https://fixture/1", "reviewerAlias": "astra-api"},
+                                           "fixture-run", {"comments": []})
+        self.assertIn("ticket gate <owner/repo>#<issue> --pre-pr --print-brief", brief)
+        self.assertIn("Fixers change only the lines a finding names.", brief)
+        local_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ROOT), text=True).strip()
+        res = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
+                              "--pre-pr", "--print-brief"], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("VERDICT: PASS", res.stdout)
+        self.assertIn(local_head, res.stdout)
+        self.assertIn("Task: https://github.com/shyamsivakumar/mac-ops/issues/1", res.stdout)
+        self.assertNotIn("0000000000000000000000000000000000000000", res.stdout)
+        lane_txt = (ROOT / "coordinator/overnight/lane_driver.py").read_text()
+        self.assertEqual(lane_txt.count("--pre-pr --print-brief"), 2)
+        bad = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
+                              "--pre-pr"], capture_output=True, text=True, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        import tempfile
+        with tempfile.TemporaryDirectory() as nogit:
+            bad2 = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
+                                   "--pre-pr", "--print-brief"], cwd=nogit, capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad2.returncode, 0)
+            self.assertNotIn("Traceback", bad2.stderr)
+
+    def test_best_of_25_only_on_non_trivial_tickets(self):
+        for kind in ("design", "large"):
+            brief = self.ticket.assemble_brief(
+                {}, {"body": "Plan it.", "url": "https://fixture/2", "reviewerAlias": "astra-api", "type": kind},
+                "fixture-run", {"comments": []})
+            self.assertIn(self.ticket.BEST_OF_25_SKILL_PATH, brief)
+        for kind in ("standard", "chore", "quick"):
+            brief = self.ticket.assemble_brief(
+                {}, {"body": "Small fix.", "url": "https://fixture/3", "reviewerAlias": "astra-api", "type": kind},
+                "fixture-run", {"comments": []})
+            self.assertNotIn(self.ticket.BEST_OF_25_SKILL_PATH, brief)
+
 
 class TurnSummaryTests(unittest.TestCase):
     def run_cli(self, *args):
