@@ -680,6 +680,7 @@ def call(tool, args, rules=None):
     if tool == "t3_thread_launch":
         task_type = args.get("taskType")
         args, refusal = with_model(args)
+        refusal = refusal or harness_only_refusal(args)
         if refusal:
             return 1, refusal
         if wants_rules(args, task_type):

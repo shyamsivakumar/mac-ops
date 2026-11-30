@@ -55,6 +55,27 @@ class HarnessOnlyBuilds(unittest.TestCase):
                                   capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             self.assertEqual("built only by the Harness tab" in done.stdout + done.stderr, refused, (project, task_type))
 
+    def test_queued_dispatch_through_call_is_refused_before_task_type_is_stripped(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        from unittest.mock import patch
+        env = {"COORDQ_DIR": self.tmp.name, "COORDQ_TICKETS_CONFIG": str(self.config),
+               "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+               "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal")}
+        with patch.dict(os.environ, env):
+            os.environ.pop("COORD_HARNESS", None)
+            loader = SourceFileLoader("coordq_ho", str(COORDQ))
+            spec = importlib.util.spec_from_loader("coordq_ho", loader)
+            q = importlib.util.module_from_spec(spec)
+            loader.exec_module(q)
+            with patch.object(q, "t3_call", return_value=(0, "{}")) as sent:
+                code, out = q.call("t3_thread_launch", {"projectId": MO, "title": "x", "taskType": "worker",
+                                                        "modelSelection": {"instanceId": "router", "model": "task/standard"},
+                                                        "message": "x"}, rules="rules")
+        self.assertEqual(code, 1)
+        self.assertIn("built only by the Harness tab", out)
+        sent.assert_not_called()
+
     def test_the_harness_tab_may_build_mac_ops(self):
         code, out = self.start(MO, "standard", harness=True)
         self.assertNotIn("built only by the Harness tab", out)
