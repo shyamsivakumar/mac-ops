@@ -1753,8 +1753,8 @@ def shyam_review_hold(repo, pr, issue):
     if not target:
         return False
     record = issue_record(SNAPSHOT, repo, target)
-    if record is not None:
-        return gate_policy.has_shyam_review_label(record.get("labels"))
+    if record is not None and isinstance(record.get("labels"), list):
+        return gate_policy.has_shyam_review_label(record["labels"])
     try:
         row = read_json(["gh", "issue", "view", str(target), "-R", repo, "--json", "labels"])
     except (RuntimeError, ValueError):

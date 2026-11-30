@@ -807,6 +807,9 @@ def merge_pass():
     exact((actions, items), ([], []))
     exact("no merge until it is" in shown, True)
     exact(f"merge-pass:{repo}#20:{head}:gate" in unread_ledger, False)
+    with patch.object(lane, "SNAPSHOT", {"repos": {repo: {"issues": [{"number": 10, "labels": None}]}}}), \
+         patch.object(lane, "read_json", side_effect=RuntimeError("offline")):
+        exact(lane.shyam_review_hold(repo, {"body": "Refs #10", "labels": []}, "10"), None)
     manual_brief = gp.build_gate_brief({"key": "AT"}, "shyamsivakumar/fixture", 10, 20, head, False, manual=True)
     exact("Shyam merges passed PRs himself" in manual_brief and "gh pr merge" not in manual_brief, True)
     exact(gp.SHYAM_REVIEW_HOLD in load_coordq().HOLD_REASONS, True)
