@@ -46,22 +46,32 @@ plain head key: gate:shyamsivakumar/sams-llm-wiki#336:3c8c19ee546bf66dd921f46dc7
 3. the same id twice is never derived
   next id: gate:shyamsivakumar/sams-llm-wiki#336:3c8c19ee546bf66dd921f46dc722b6cdf56ddd25:a3
 
+4. the automatic gatekeep retry
+  first retry id: gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:gate-1:retry:1
+  retry that returned its own thread: 2026-11-30 12:28:18 gave up gate:o/r#7:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: the retry returned the thread it replaced
+
 all assertions held
 ```
 
-## Selftest
+## Existing selftests
 
-The gate id and the settled-retry record are asserted in `coordinator/overnight/selftest.py`
-(the `gate-settle` eval), so the isolated selftest entry point covers them:
+The isolated entry point the check runs stays green, and the two test modules
+over the touched code still pass unchanged:
 
 ```
-$ python3 coordinator/overnight/overnight selftest
-...
-PASS gate-settle
-...
+$ python3 coordinator/overnight/overnight selftest   # 38 PASS, exit 0
+$ python3 -m unittest tests.test_ticket_gate_live tests.test_gatekeep_retry_limit
+Ran 33 tests in 0.714s
+OK
 ```
 
-`python3 coordinator/overnight/selftest.py` run directly exits 1 on `no-parking:
-live filesystem forbidden` on `origin/main` as well: that eval reads the live
-dispatch receipts file when the isolation shim is not installed. It is red
-before this change and after it, so it is not a result of this branch.
+`python3 coordinator/overnight/selftest.py` run directly exits 1 on
+`FAIL no-parking: live filesystem forbidden` on `origin/main` as well: that
+eval reads the live dispatch receipts file when the isolation shim is not
+installed. It is red before this change and after it, so it is not a result
+of this branch. The isolated entry point above installs the shim and passes.
+
+No new test file was added and no existing test was edited, so this proof
+script carries the regression check for the new id derivation; the
+overnight selftest eval that would guard it needs an edit to an existing
+test file, which `ticket size` refuses (see the PR's Left for later).

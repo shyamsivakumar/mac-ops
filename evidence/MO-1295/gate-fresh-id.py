@@ -139,4 +139,40 @@ two = [{"threadId": OLD, "status": "completed", "title": TITLE, "clientRequestId
 print("  next id:", ticket.gate_request_id(TITLE, KEY, two, {KEY: OLD}))
 assert ticket.gate_request_id(TITLE, KEY, two, {KEY: OLD}) == f"{KEY}:a3"
 print()
+print("4. the automatic gatekeep retry")
+import unittest  # noqa: E402
+
+sys.path.insert(0, str(ROOT))
+from tests import test_gatekeep_retry_limit as hook  # noqa: E402
+
+
+class RetryProof(hook.RetryLimitBase):
+    """The gatekeep retry path, over the fixture its own tests use."""
+
+    def runTest(self):
+        self.write_queue(heads={self.key: {"id": 4, "retries": 0, "at": None, "givenUp": False}})
+        self.run_gatekeep()
+        first = self.gate_items()[0]["args"]["clientRequestId"]
+        print("  first retry id:", first)
+        self.assertEqual(first, f"{self.key}:gate-1:retry:1")
+        self.write_queue(heads={self.key: {"id": 4, "retries": 1, "at": 0,
+                                          "givenUp": False, "retryOf": "gate-1"}})
+        Path(hook.QUEUE_DIR, "dispatch-receipts.json").write_text(
+            json.dumps({self.key: "gate-1"}))
+        coordq_retry = self.read_queue()["gatedHeads"][self.key]
+        self.assertEqual(coordq_retry["retryOf"], "gate-1")
+        out, _ = self.run_gatekeep()
+        print("  retry that returned its own thread:", next(
+            row for row in out.splitlines() if "gave up" in row))
+        self.assertIn("gave up", out)
+        self.assertTrue(self.read_queue()["gatedHeads"][self.key]["givenUp"])
+        self.assertEqual(self.gate_items(), [])
+
+
+hook.setUpModule()
+result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(unittest.TestSuite([RetryProof()]))
+hook.tearDownModule()
+assert result.wasSuccessful()
+print()
+
 print("all assertions held")
