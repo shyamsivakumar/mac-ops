@@ -101,6 +101,49 @@ def failure_fixtures():
         assert path.read_text() == "{}"
 
 
+def review_fixes():
+    """The four cases a self-review found: a report for another head, a report
+    a run classified `failed`, a last-round footer, and a rate limit."""
+    head, other = "a" * 40, "b" * 40
+    thread = "T-11111111-2222-3333-4444-555555555555"
+    wrong = f"PROVIDES: FAIL {other}\nCHECK: FAIL {other}\nVERDICT: FAIL"
+    with TemporaryDirectory(prefix="mo1298-review-") as directory, patch.dict(
+        os.environ, {"COORDQ_DIR": directory, "AMP_BIN": str(Path(directory, "missing-amp"))}
+    ):
+        path = Path(directory, "orb-projects.json")
+
+        def read(report):
+            path.write_text(json.dumps({thread: {"projectId": "p", "state": "running",
+                                                 "model": "openai/gpt-6.2-astra",
+                                                 "providerInstanceId": "openai-api"}}))
+            export = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": report}]}]}
+            with patch.object(orb_bridge.orb, "_run", return_value=json.dumps(export)):
+                result = orb_bridge.read_gate(thread, head, persist=True)
+            return result["thread"]["status"], bool(orb_bridge.registry()[1][thread].get("gateReport"))
+
+        assert read(wrong) == ("preparing", False)
+        assert read(wrong + "\nError: command failed") == ("preparing", False)
+        assert read(f"CHECK: PASS {other}\nVERDICT: PASS") == ("preparing", False)
+        assert read(f"CHECK: FAIL {head}\nOpen critical or major findings: 2\nVERDICT: FAIL") == ("completed", True)
+        print("other-head and failed-run reports refused; last-round footer kept")
+        path.write_text(json.dumps({thread: {"model": "openai/gpt-6.2-astra", "providerInstanceId": "openai-api"}}))
+        with patch.object(orb_bridge.orb, "_run", side_effect=orb_bridge.orb.RateLimited("429 rate limit exceeded")):
+            limited = orb_bridge.read_thread(thread)["thread"]
+        assert limited["status"] == "failed" and limited["error"]["code"] == "rate_limited"
+        assert limited["providerInstanceId"] == "openai-api" and limited["model"] == "openai/gpt-6.2-astra"
+        print("rate limit: thread.error names the reviewer, launch selection kept")
+        path.write_text(json.dumps({thread: {
+            "title": f"gate:r/x#1:{head}", "state": "completed", "gateReport": f"CHECK: FAIL {head}\nVERDICT: FAIL"}}))
+        Path(directory, "dispatch-receipts.json").write_text(json.dumps({f"gate:r/x#1:{head}": thread}))
+        os.environ.pop("ORB_DISPATCH", None)
+        import lane_driver
+        lane_driver.RECEIPTS = str(Path(directory, "dispatch-receipts.json"))
+        assert lane_driver.gate_verdict("r/x", 1, head, "main", {})[0] == "FAIL"
+        path.write_text(json.dumps({thread: {"state": "completed", "gateReport": wrong}}))
+        assert lane_driver.gate_verdict("r/x", 1, head, "main", {})[0] != "FAIL"
+        print("lane with dispatch off and Amp missing: own head FAIL, other head no verdict")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("scratch_queue", type=Path, nargs="?")
@@ -108,3 +151,4 @@ if __name__ == "__main__":
     failure_fixtures()
     if args.scratch_queue:
         prove(args.scratch_queue)
+    review_fixes()

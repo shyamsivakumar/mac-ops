@@ -61,7 +61,7 @@ def read_builder_model(thread):
     return recorded_model(thread)
 
 
-def remember(thread, project_id, title=None, state=None, model=None, gate_report=None):
+def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None):
     with WRITE_LOCK:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
@@ -74,10 +74,12 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
             row = {"projectId": project_id, "title": title, "state": state or "running"}
             if gate_report is not None:
                 row["gateReport"] = redact(gate_report)
-            kept_model = model.strip() if isinstance(model, str) else ""
-            kept_model = kept_model or prior.get("model")
-            if isinstance(kept_model, str) and kept_model.strip():
-                row["model"] = kept_model.strip()
+            # The launch selection is kept so a provider failure can name the
+            # reviewer it came from, and a later write never drops it.
+            for field, value in (("model", model), ("providerInstanceId", instance)):
+                kept = value.strip() if isinstance(value, str) and value.strip() else prior.get(field)
+                if isinstance(kept, str) and kept.strip():
+                    row[field] = kept.strip()
             rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
             with temp.open("w") as handle:
@@ -107,54 +109,59 @@ def gate_head(key):
 
 
 def verdict_checks_head(report, head):
-    lines = [line.strip() for line in report.splitlines() if line.strip()]
-    if len(lines) < 2:
-        return False
-    check, verdict = lines[-2:]
-    return (check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"}
-            or check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL")
+    """The report's CHECK names this head and its last line is a verdict that
+    CHECK supports. A last-round report puts its open-findings count between
+    the two, so the CHECK is looked for above the verdict."""
+    lines = [line.strip() for line in report.splitlines() if line.strip()][-3:]
+    check = next((line for line in lines if line.startswith("CHECK: ")), "")
+    verdict = lines[-1] if lines else ""
+    return (check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL"
+            or check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"})
 
 
-def thread_result(thread, status, text=""):
-    return {"thread": {"threadId": thread, "status": status},
+def thread_result(thread, status, text="", **fields):
+    return {"thread": {"threadId": thread, "status": status, **fields},
             "items": [{"type": "assistant_message", "text": text}] if text else []}
 
 
 def read_thread(thread, *, timeout=120):
     info = registry()[1].get(thread)
-    saved = info.get("gateReport") if isinstance(info, dict) else None
+    info = info if isinstance(info, dict) else {}
+    saved = info.get("gateReport")
     if isinstance(saved, str) and saved:
         return thread_result(thread, "completed", saved)
+    known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
     try:
         result = orb.transcript(thread, timeout=timeout)
         status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
-        return thread_result(thread, status, result["text"])
+        return thread_result(thread, status, result["text"], **known)
     except orb.RateLimited as error:
-        return thread_result(thread, "failed", str(error))
+        # coordq reads a provider failure from `thread.error`, so a rate limit
+        # names this reviewer for the cooldown instead of exhausting the chain.
+        failure = {"code": "rate_limited", "message": str(error)}
+        return thread_result(thread, "failed", "", error=failure, **known)
     except orb.OrbError as error:
-        return thread_result(thread, "preparing", str(error))
+        return thread_result(thread, "preparing", str(error), **known)
     except (AttributeError, KeyError, TypeError):
-        return thread_result(thread, "preparing", "invalid Amp transcript")
-
-
-def record_gate(thread, head, result, info):
-    items = result.get("items") or []
-    text = items[-1].get("text") if items else None
-    if head and isinstance(text, str) and verdict_checks_head(text, head):
-        remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text)
-        return True
-    return False
+        return thread_result(thread, "preparing", "invalid Amp transcript", **known)
 
 
 def read_gate(thread, head, *, persist=False, timeout=120):
+    """A gate thread's read. A report that ends in a verdict is exposed only
+    when its CHECK names `head`, whatever the transcript state: a run that
+    mentions the word `Error` still carries the gate's own verdict, and a
+    report for another head is never exposed as this head's."""
     result = read_thread(thread, timeout=timeout)
-    if result["thread"]["status"] == "completed":
-        text = result["items"][-1]["text"]
-        if text.splitlines()[-1].strip() in {"VERDICT: PASS", "VERDICT: FAIL"} and not verdict_checks_head(text, head):
+    items = result.get("items") or []
+    text = (items[-1].get("text") or "") if items else ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if head and any(line.startswith("VERDICT: ") for line in lines[-3:]):
+        if not verdict_checks_head(text, head):
             return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
         if persist:
             info = registry()[1].get(thread)
-            record_gate(thread, head, result, info if isinstance(info, dict) else {})
+            info = info if isinstance(info, dict) else {}
+            remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text)
     return result
 
 
@@ -169,15 +176,13 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
             continue
         jobs.append((title, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
-        responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1]})), jobs)
+        responses = pool.map(lambda job: (job, read_gate(job[1], gate_head(job[0]), persist=True)), jobs)
     live = {"running", "starting", "preparing", "queued", "waiting"}
     for (title, thread, info), result in responses:
         project = info.get("projectId") if isinstance(info, dict) else info
         shown = info.get("title") or title if isinstance(info, dict) else title
         if isinstance(result, dict) and result["thread"]["status"] in {"completed", "failed"}:
-            if not (result["thread"]["status"] == "completed"
-                    and record_gate(thread, gate_head(title), result, {"projectId": project, "title": shown})):
-                remember(thread, project, shown, result["thread"]["status"])
+            remember(thread, project, shown, result["thread"]["status"])
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
         row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
@@ -197,10 +202,12 @@ def with_orbs(text, receipts, args):
 
 
 def call(tool, args, project=None, cwd=None):
+    if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
+        head = str(args.get("head") or "")
+        return (read_gate(args["threadId"], head, persist=not args.get("dryRun")) if head
+                else read_thread(args["threadId"]))
     if not on():
         return None
-    if tool == "t3_thread_read" and str(args.get("threadId", "")).startswith("T-"):
-        return read_thread(args["threadId"])
     if tool == "t3_thread_organize" and args.get("action") == "settle" and is_amp_thread(str(args.get("threadId", ""))):
         return {}
     if tool != "t3_thread_launch" or args.get("scratch") is True:
@@ -230,7 +237,8 @@ def call(tool, args, project=None, cwd=None):
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
-        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model)
+        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
+                 instance=(args.get("modelSelection") or {}).get("instanceId"))
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

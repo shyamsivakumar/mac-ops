@@ -194,3 +194,44 @@ shyamsivakumar/alpha-agent#450 Amp unavailable: lane=FAIL board=FAIL parking=rea
 shyamsivakumar/alpha-agent#451 Amp unavailable: lane=FAIL board=FAIL parking=readable wrong-head=refused
 shyamsivakumar/alpha-agent#452 Amp unavailable: lane=FAIL board=FAIL parking=readable wrong-head=refused
 ```
+
+## Self-review fixes (2026-11-30)
+
+An Astra self-review of the first head found five majors. Each was reproduced
+before it was fixed, and `review_fixes()` in `proof_orb_gate.py` now runs all
+four cases on every proof run.
+
+1. **A verdict for another head could be used.** `read_gate` checked the head
+   only when the transcript state was `completed`, and the lane read the
+   thread without a head at all. Now any report whose last lines carry a
+   `VERDICT` must have a `CHECK` naming the requested head, whatever the
+   state, and the lane passes the head (`lane_driver.last_reply(thread, head)`).
+   `orb_bridge.call` also reads an Amp thread when `ORB_DISPATCH` is off, so a
+   stored report is readable without the launch flag.
+2. **A `failed` run bypassed the head check.** A report for head `b` with
+   `Error: command failed` appended was classified `failed` and exposed. It is
+   now refused like any other report for another head.
+3. **A last-round report could never be stored.** The last-round brief puts
+   `Open critical or major findings: <n>` between `CHECK` and `VERDICT`, and
+   `verdict_checks_head` compared only the last two lines. It now looks for the
+   `CHECK` in the last three lines and keeps the verdict as the last line.
+4. **The first successful read could still be lost.** The board read and the
+   round-1 thread list now persist a validated report (`persist=True`), not
+   only the gatekeeper.
+5. **A rate-limited gate could exhaust the reviewer chain.** A rate limit came
+   back as `failed` with the text in `items` and no `thread.error`, so
+   `coordq`'s `failure_word` saw no rate limit and retried the same reviewer.
+   It now returns `error={"code": "rate_limited", ...}` with the launch
+   selection (`model`, `providerInstanceId`) on `thread`, which `remember`
+   keeps, so the cooldown names the reviewer it came from.
+
+One minor is left for later: an Amp `settle` returns `{}`, so the lane's
+`settle_dead_run` reports success although Amp has no settle operation.
+
+```
+$ python3 evidence/MO-1298/proof_orb_gate.py <scratch queue>
+...
+other-head and failed-run reports refused; last-round footer kept
+rate limit: thread.error names the reviewer, launch selection kept
+lane with dispatch off and Amp missing: own head FAIL, other head no verdict
+```
