@@ -480,7 +480,7 @@ def gate_pipeline():
 
         def command(cmd, timeout=150, target=target, changed=changed, actions=actions,
                     head=head, reply=reply, verdict=verdict, name=name):
-            if cmd == ["gh", "pr", "view", "20", "-R", target, "--json", "baseRefName,headRefOid"]:
+            if cmd == ["gh", "pr", "view", "20", "-R", target, "--json", "baseRefName,headRefOid,mergeable"]:
                 # The pre-merge guard: the base and head the review was taken
                 # against, read in one call immediately before the merge.
                 return json.dumps({"baseRefName": "other" if name == "retargeted-regated-pass" else "main", "headRefOid": head})
@@ -515,7 +515,7 @@ def gate_pipeline():
             if cmd[:2] == ["ticket", "close"]:
                 actions.append("provides")
                 return "closed"
-            if cmd == ["gh", "pr", "view", "20", "-R", target, "--json", "state"]:
+            if cmd == ["gh", "pr", "view", "20", "-R", target, "--json", "state,mergeable"]:
                 return json.dumps({"state": "MERGED"})
             if cmd[:3] == ["gh", "pr", "merge"]:
                 exact(cmd[cmd.index("--match-head-commit") + 1], head)
@@ -707,8 +707,8 @@ def merge_pass():
                 gh_calls.append(cmd)
             if cmd[:3] == ["gh", "pr", "view"]:
                 fields = cmd[-1]
-                return json.dumps({"baseRefName,headRefOid": {"baseRefName": "main", "headRefOid": head},
-                                   "state": {"state": "OPEN" if merge_fails else "MERGED"},
+                return json.dumps({"baseRefName,headRefOid,mergeable": {"baseRefName": "main", "headRefOid": head},
+                                   "state,mergeable": {"state": "OPEN" if merge_fails else "MERGED"},
                                    "baseRefName": {"baseRefName": "main"}}[fields])
             if cmd[:3] == ["gh", "pr", "merge"]:
                 exact(cmd[cmd.index("--match-head-commit") + 1], head)
