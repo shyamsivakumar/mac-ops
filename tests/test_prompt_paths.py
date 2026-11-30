@@ -1,8 +1,10 @@
-"""Prompt, skill and playbook changes never auto-merge (Refs #543).
+"""Prompt, skill and playbook changes merge on gate PASS (Refs #1296).
 
-One path list decides it, and two places read it: the gate brief built by
-`ticket gate`, and the lane driver that merges a passing pull request. The
-tests here pin the list and both call sites.
+One path list decides the loop-code hold and the unreadable case, and two
+places read it: the gate brief built by `ticket gate`, and the lane driver
+that merges a passing pull request. The tests here pin the list and both call
+sites. Prompt text stopped stopping at the verdict on 2026-11-30; the merged
+pull request is journaled as a prompt merge.
 """
 import json
 import subprocess
@@ -236,7 +238,7 @@ class PromptPathTest(unittest.TestCase):
 
 
 class GateBriefTest(unittest.TestCase):
-    """The gate brief says do not merge, in place of the merge order."""
+    """The gate brief orders the same merge for prompt text as for code."""
 
     def brief(self, **kwargs):
         gate_policy = load(BIN / "gate_policy.py", "gate_policy")
@@ -245,16 +247,16 @@ class GateBriefTest(unittest.TestCase):
             proof="| syntax | passed |", proof_path="evidence/MO-543/check-proof.md",
             proof_state="found", **kwargs)
 
-    def test_a_prompt_change_gets_no_merge_order(self):
+    def test_a_prompt_change_keeps_the_merge_order(self):
         text = self.brief(prompt=True)
-        self.assertIn("never auto-merges", text)
-        self.assertIn("do not merge", text)
-        self.assertNotIn("gh pr merge", text)
-        self.assertIn("review only", text)
+        self.assertNotIn("never auto-merges", text)
+        self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture --squash", text)
+        self.assertIn("review and merge", text)
+        self.assertIn("This pull request's task is prompt, skill or playbook text.", text)
 
-    def test_a_prompt_change_closes_no_issue(self):
+    def test_a_prompt_change_closes_its_issue_like_code(self):
         text = self.brief(prompt=True)
-        self.assertNotIn("gh issue close", text)
+        self.assertIn("gh issue close", text)
 
     def test_code_only_keeps_the_merge_order(self):
         text = self.brief(prompt=False)
@@ -533,13 +535,13 @@ class CoordqGateTest(unittest.TestCase):
                 self.coordq.gate_prompt_state(self.REPO, 7, 1, base="main", head=self.HEAD),
                 prompt_paths.HOLD)
 
-    def test_the_queued_brief_says_do_not_merge(self):
+    def test_the_queued_brief_orders_the_merge(self):
         settings = {"key": "MO", "projectId": "fixture"}
         model = {"instanceId": "codex", "model": "gpt-6.2-astra"}
         args = self.coordq.gate_args(settings, "shyamsivakumar/mac-ops", 543, 544,
                                      "a" * 40, False, model, prompt=True)
-        self.assertIn("never auto-merges", args["message"])
-        self.assertNotIn("gh pr merge", args["message"])
+        self.assertNotIn("never auto-merges", args["message"])
+        self.assertIn("This pull request's task is prompt, skill or playbook text.", args["message"])
         code = self.coordq.gate_args(settings, "shyamsivakumar/fixture", 543, 544,
                                      "a" * 40, False, model)
         self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture", code["message"])
@@ -594,10 +596,10 @@ class CoordqGateTest(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         return messages[0]
 
-    def test_the_gatekeep_queues_a_held_gate(self):
+    def test_the_gatekeep_queues_a_mergeable_gate(self):
         message = self.gatekeep(["coordinator/config/AGENT-RULES.md"])
-        self.assertIn("never auto-merges", message)
-        self.assertNotIn("gh pr merge", message)
+        self.assertNotIn("never auto-merges", message)
+        self.assertIn("This pull request's task is prompt, skill or playbook text.", message)
 
     def test_the_gatekeep_queues_a_mergeable_gate_for_code(self):
         message = self.gatekeep(["tools/ticket"])
@@ -651,7 +653,7 @@ class CoordqGateTest(unittest.TestCase):
 
 
 class LanePassTest(unittest.TestCase):
-    """A passing prompt pull request writes one item and merges nothing."""
+    """A passing prompt change merges; loop code still waits for its label."""
 
     def setUp(self):
         import lane_driver
@@ -659,13 +661,14 @@ class LanePassTest(unittest.TestCase):
         self.saved_cfg = lane_driver.CFG
         lane_driver.CFG = {"shyamsivakumar/mac-ops": {"key": "MO", "projectId": "fixture"}}
         self.addCleanup(lambda: setattr(lane_driver, "CFG", self.saved_cfg))
-        self.item = self.lane.prompt_merge_item("shyamsivakumar/mac-ops", 544, "a" * 40)
+        self.item = self.lane.loop_merge_item("shyamsivakumar/mac-ops", 544, "a" * 40)
 
     def test_the_item_is_one_action_for_shyam(self):
         self.assertEqual(self.item["id"], "prompt-merge-MO-544")
         self.assertEqual(self.item["group"], "Coordinator")
         self.assertEqual(self.item["kind"], "action")
         self.assertNotIn("options", self.item)
+        self.assertIn("loop", self.item["title"])
         self.assertIn("gh pr merge 544 -R shyamsivakumar/mac-ops", self.item["why"])
 
     def test_the_lane_reads_the_same_list(self):
@@ -782,9 +785,27 @@ class LanePassTest(unittest.TestCase):
         with patch.object(self.lane, "DRY", True), \
                 patch.object(self.lane, "publish_decision", lambda item: written.append(item)):
             held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40,
-                                         prompt_paths.HOLD)
+                                         prompt_paths.LOOP_HOLD)
         self.assertEqual(held, "DRY hold #544 " + "a" * 40)
         self.assertEqual(written, [])
+
+    def test_a_prompt_change_merges(self):
+        """Prompt, skill and playbook text merges on its verdict (Refs #1296)."""
+        with patch.object(self.lane, "publish_decision",
+                          side_effect=AssertionError("a prompt pass writes no board item")):
+            self.assertIsNone(self.lane.prompt_pass("shyamsivakumar/mac-ops", 544,
+                                                    "a" * 40, prompt_paths.HOLD))
+
+    def test_loop_code_waits_for_its_label(self):
+        written = []
+        with patch.object(self.lane, "publish_decision", lambda item: written.append(item) or "wrote"):
+            held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40,
+                                         prompt_paths.LOOP_HOLD)
+            released = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40,
+                                             prompt_paths.LOOP_HOLD, [{"name": "merge:human-ok"}])
+        self.assertEqual(held, "skip #544: gate PASS, loop code change, Shyam merges")
+        self.assertIsNone(released)
+        self.assertEqual([item["id"] for item in written], ["prompt-merge-MO-544"])
 
     def test_a_code_pull_request_merges(self):
         with patch.object(self.lane, "publish_decision",
@@ -796,7 +817,7 @@ class LanePassTest(unittest.TestCase):
         with patch.object(self.lane, "DRY", False), \
                 patch.object(self.lane, "publish_decision", return_value="failed"):
             held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40,
-                                         prompt_paths.HOLD)
+                                         prompt_paths.LOOP_HOLD)
         self.assertIn("could not be written", held)
         self.assertNotIn("Shyam merges", held)
 

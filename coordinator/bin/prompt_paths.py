@@ -1,10 +1,12 @@
 """The changed paths that decide a pull request waits for Shyam.
 
-Shyam's rule: a prompt, skill or playbook change never auto-merges. On
-2026-11-17 the gate merged such a pull request (mac-ops #542) because nothing
-in the gate path looked at the paths it changed. The list lives here once,
-and both the gate brief builder and the lane driver read it, so the two
-cannot disagree about which pull requests stop at the verdict.
+Shyam's rule, 2026-11-30: a prompt, skill or playbook change merges on its
+gate PASS like any other change, and loop code keeps its release label.
+Before that, prompt text never auto-merged (2026-11-17, Refs #543), because
+nothing in the gate path looked at the paths a pull request changed and the
+gate merged one (mac-ops #542). The list lives here once, and both the gate
+brief builder and the lane driver read it, so the two cannot disagree about
+which pull requests the lane holds.
 
 A path is prompt text when its file name is one of the prompt files or when
 one of its directories is a prompt directory. The match is by path, never by
