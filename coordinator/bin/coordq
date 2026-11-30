@@ -3632,11 +3632,7 @@ def receiptless_stranded_head(queue, key, receipts):
     if state["id"] in queue_live_ids(queue):
         return False
     until = state.get("cooldownUntil")
-    thread_id = receipts.get(key)
-    if (isinstance(thread_id, str) and thread_id
-            and state.get("cooldownOf") == thread_id
-            and isinstance(until, (int, float)) and not isinstance(until, bool)
-            and time.time() < until):
+    if isinstance(until, (int, float)) and not isinstance(until, bool) and time.time() < until:
         return False
     if key in receipts or lane_gated(receipts, key):
         return False
@@ -3904,7 +3900,9 @@ def cmd_gatekeep(a):
             die(f"refused: {only[0]} is not on the board")
         if not a.dry_run:
             receipts = read_receipts()
-            if receipts is not None:
+            if receipts is None:
+                print(stamped("receiptless prune skipped: dispatch-receipts unreadable"), flush=True)
+            else:
                 with Lock(True):
                     queue = load()
                     if prune_receiptless_gated_heads(queue, receipts, only):
