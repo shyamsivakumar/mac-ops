@@ -106,3 +106,31 @@ class TurnSummaryTests(unittest.TestCase):
             miss = self.run_cli("report", "--tab", "missing", "--store", str(Path(tmp) / "empty"))
             self.assertNotEqual(miss.returncode, 0)
             self.assertNotIn("Traceback", miss.stderr)
+
+    def test_annotated_questions_preserved_and_checked(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "full.txt"
+            summary = Path(tmp) / "summary.md"
+            dropped = Path(tmp) / "dropped.md"
+            store = Path(tmp) / "store"
+            full.write_text(
+                "Build finished cleanly; see https://example.com/run?id=7 for logs.\n"
+                "Should we merge? (owner: Shyam)\n"
+                "\"Should we rotate keys?\" [security]\n"
+            )
+            dropped.write_text("Build finished cleanly.\n")
+            sres = self.run_cli("summarize", "--tab", "t56", "--turn", "7", "--full", str(full),
+                                "--store", str(store), "--summary-out", str(summary))
+            self.assertEqual(sres.returncode, 0, sres.stderr)
+            self.assertIn("Should we merge? (owner: Shyam)", summary.read_text())
+            self.assertIn("\"Should we rotate keys?\" [security]", summary.read_text())
+            ok = self.run_cli("check", "--full", str(full), "--summary", str(summary))
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn("questions_in_full=2", ok.stdout)
+            self.assertIn("missing_questions=0", ok.stdout)
+            fail = self.run_cli("check", "--full", str(full), "--summary", str(dropped))
+            self.assertNotEqual(fail.returncode, 0)
+            self.assertIn("questions_in_full=2", fail.stdout)
+            self.assertIn("missing_questions=2", fail.stdout)
+            self.assertIn("status=FAIL", fail.stdout)
