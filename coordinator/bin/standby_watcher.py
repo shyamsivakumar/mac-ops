@@ -12,13 +12,13 @@ from pathlib import Path
 
 DEFAULT_STORE = Path.home() / ".local/state/coordinator/turn-summaries/standby"
 MERGE_POS = re.compile(
-    r"^(?:(?:i|we)\s+(?:have\s+)?(?:squash[- ]?)?merged|(?:i've|we've)\s+(?:squash[- ]?)?merged|"
-    r"(?:squash[- ]?)?merged\s+(?:the\s+changes|pr\s*#?\d+|#\d+|to\s+main)|"
+    r"^(?:(?:(?:i|we)\s+(?:have\s+)?|(?:i've|we've)\s+)?(?:squash[- ]?)?merged\s+"
+    r"(?:the\s+(?:changes|pr|branch|fix|patch)|pr\s*#?\d+|#\d+|it|this|that|to\s+main|into\s+main)|"
     r"(?:the\s+)?(?:changes|pr(?:\s*#?\d+)?|branch)\s+(?:has\s+been|have\s+been|is|are|was|were)\s+(?:squash[- ]?)?merged)\b", re.IGNORECASE)
 MERGE_NEG = re.compile(
-    r"\b(?:not|never|nobody|no\s+one|nothing|none|neither|nor|unmerged|haven't|hasn't|didn't|don't|"
-    r"isn't|aren't|wasn't|weren't|cannot|can't|won't|wouldn't|shouldn't|couldn't|if|unless|before|"
-    r"until|once|when|whether|would|should|could|might|may|will|ready\s+to|waiting\s+for|pending|failed\s+to)\b", re.IGNORECASE)
+    r"\b(?:no|not|never|nobody|nothing|none|neither|nor|zero|0|unmerged|but|except|instead|fail\w*|refus\w*|block\w*|"
+    r"haven't|hasn't|didn't|don't|isn't|aren't|wasn't|weren't|cannot|can't|won't|wouldn't|shouldn't|couldn't|"
+    r"if|unless|before|until|once|when|whether|would|should|could|might|may|will|ready\s+to|wait\w*|pending)\b", re.IGNORECASE)
 SENT_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 TAB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
