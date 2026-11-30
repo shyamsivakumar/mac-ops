@@ -49,13 +49,14 @@ Size cap: **<= 16 KiB** (max 30 `learned` entries, max 20 `remaining` entries, s
 
 ### 4.1 Grace Window Before `SIGKILL`
 
-Currently `coord-tick` kills the child process group at 600s. The checkpoint design uses a 2-stage shutdown inside the 600s budget:
-1. **At `t = 420s` (7 minutes — existing `loop/tick.md` soft wrap)**: tick prompt writes `tick-checkpoint.json` voluntarily if work remains, appends its `loop/ticks.log` line, and exits 0.
-2. **At `t = 585s` (`SIGTERM` warning, 15 seconds before the 600s `SIGKILL` ceiling)**:
+Currently `coord-tick` kills the child process group at 600s. The checkpoint design uses a 2-stage shutdown inside the 600s budget with **distinct completion vs. checkpoint-saved outcomes**:
+1. **Clean completion (`exit 0`, no new checkpoint written by this `tick_id`)**: all steps finished; `coord-tick` removes any prior consumed `tick-checkpoint.json` so the next tick starts fresh.
+2. **At `t = 420s` (7 minutes — existing `loop/tick.md` soft wrap, `exit 75` / `TICK_CHECKPOINT_SAVED`)**: tick atomically writes `tick-checkpoint.json` stamped with the current `tick_id` and `reason: "soft_wrap_420s"`, appends its `loop/ticks.log` line, and exits with dedicated code **`75`** (`EX_TEMPFAIL` / `TICK_CHECKPOINT_SAVED`, logged as healthy wrap rather than an error). `coord-tick` **preserves** any checkpoint whose `tick_id` matches the current run or on exit `75` / `124` — it ONLY deletes `tick-checkpoint.json` on `exit 0` when the file was NOT written/updated by the current `tick_id`.
+3. **At `t = 585s` (`SIGTERM` warning, 15 seconds before the 600s `SIGKILL` ceiling)**:
    - `coord-tick` sends `SIGTERM` to the tick runner wrapper.
-   - The signal handler sets a `shutting_down` flag, stops issuing new subprocess/model calls, flushes any partial progress collected by the wrapper (stdout/stderr summary, completed checklist steps, partial tool log tail, elapsed seconds, `reason: "sigterm_600s"`) to `tick-checkpoint.json.<pid>.tmp` in the same directory, calls `fsync`, and atomically renames via `os.replace(tmp, checkpoint_path)`.
-   - Exits cleanly within <= 5 seconds (`exit 124` preserved for telemetry/logging consistency).
-3. **At `t = 600s`**: if the process failed to exit after `SIGTERM`, `coord-tick` still sends `SIGKILL` as the unbreakable hard ceiling.
+   - The signal handler sets a `shutting_down` flag, stops issuing new subprocess/model calls, flushes any partial progress collected by the wrapper (stdout/stderr summary, completed checklist steps, partial tool log tail, elapsed seconds, `tick_id`, `reason: "sigterm_600s"`) to `tick-checkpoint.json.<pid>.tmp` in the same directory, calls `fsync`, and atomically renames via `os.replace(tmp, checkpoint_path)`.
+   - Exits cleanly within <= 5 seconds (`exit 124` preserved for telemetry/logging consistency; wrapper preserves the saved checkpoint for next-tick resume).
+4. **At `t = 600s`**: if the process failed to exit after `SIGTERM`, `coord-tick` still sends `SIGKILL` as the unbreakable hard ceiling.
 
 ## 5. Next-Tick Resume & Staleness Guard
 
@@ -68,8 +69,8 @@ When the next tick starts (`coord-tick`):
 3. **Resume injection**:
    - Prepend a compact `## Resuming from prior tick checkpoint (<tick_id>, age=<N>m)` block to the tick prompt listing `completed_steps`, `learned`, `actions_already_taken` (so the tick never repeats an already-sent message or label edit), and `remaining` (prioritized first after the mandatory jobs-alive check).
    - **Safety invariant**: `jobs_alive` and `coordq status` are *always* re-checked live on resume (cached health from 30 minutes ago is never trusted blindly).
-4. **Cleanup on clean completion**:
-   - Once the resumed tick finishes cleanly (all steps done, `loop/ticks.log` written), atomically remove `tick-checkpoint.json` so subsequent ticks start fresh.
+4. **Cleanup on clean completion only**:
+   - Delete `tick-checkpoint.json` **only** when the tick exits `0` AND did not write a new checkpoint for the current `tick_id`. If the tick wrapped early (`exit 75`, `reason: "soft_wrap_420s"`) or hit the 585s warning (`exit 124`, `reason: "sigterm_600s"`), preserve `tick-checkpoint.json` intact for the next tick to resume.
 
 ## 6. Failure Paths & Edge Cases
 
@@ -85,9 +86,9 @@ When the next tick starts (`coord-tick`):
 1. **Slice 1 — Checkpoint Module & Atomic I/O** (~100 lines, 2 files: `coordinator/bin/tick_checkpoint.py`, existing `tests/test_tick_health.py` or `tests/test_prompt_paths.py`):
    - `write_checkpoint_atomic()`, `load_valid_checkpoint(max_age_secs=2700)`, `clear_checkpoint()`, size capping, `consecutive_resumes` cap, unit tests for valid/stale/corrupt/oversized/mid-write cases.
 2. **Slice 2 — `coord-tick` 585s `SIGTERM` Trap & Resume Injection** (~85 lines, 2 files: `coord-tick` source in `mac-ops`, existing test file):
-   - 585s `SIGTERM` + 600s `SIGKILL` two-stage watchdog, signal-safe checkpoint flush, resume-block injection into tick prompt, cleanup on exit 0.
+   - 585s `SIGTERM` + 600s `SIGKILL` two-stage watchdog, signal-safe checkpoint flush, resume-block injection into tick prompt, preserving checkpoint on `exit 75` (soft wrap) / `exit 124` (`SIGTERM`) / current-`tick_id` write and deleting only on clean `exit 0` completion without a new checkpoint.
 3. **Slice 3 — `loop/tick.md` Soft-Wrap Integration + 24h Watch** (~15 lines, 1 doc + watch window):
-   - Document 7-minute voluntary checkpoint write in `loop/tick.md`, preserve 600s cap, run 24h watch (`loop/watch-*.md`).
+   - Document 7-minute voluntary checkpoint write (`exit 75`) in `loop/tick.md`, preserve 600s cap, run 24h watch (`loop/watch-*.md`).
 
 ## 8. Approvals Required Before Build
 
