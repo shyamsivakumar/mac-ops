@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, size_numbers, size_text
+from gate_policy import complete_pass, diff_files, edited_proof_or_test, partial_claim, partial_state, recorded_pass, size_numbers, size_text, thread_is_gone
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
@@ -845,26 +845,49 @@ def body_section(body, name):
     return None
 
 
-def scope_files(body, wide=False):
+NON_OVERLAPPING_PREFIXES = ("evidence/", "docs/")
+
+
+def _scope_in_lines(body, include_inline=False):
     lines = body.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip() == "In:"), None)
-    files = []
+    start = next((i for i, line in enumerate(lines)
+                  if line.strip() == "In:" or line.strip().startswith("In: ")), None)
     if start is None:
-        return files
+        return []
+    out = []
+    if include_inline:
+        inline = lines[start].strip()[3:].strip()
+        if inline:
+            out.append(inline)
     for line in lines[start + 1:]:
         if line.startswith(("Out:", "Size:", "#")):
             break
-        if wide and line.startswith("- `"):
-            found = re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0])
+        out.append(line)
+    return out
+
+
+def _clean_path_tokens(tokens, wide=False):
+    out = []
+    for token in tokens:
+        if wide:
+            token = token.removeprefix("./")
+            if token.startswith("-"):
+                continue
+        if not ("/" in token or re.search(r"\.\w+$", token)):
+            continue
+        if token not in out:
+            out.append(token)
+    return out
+
+
+def scope_files(body, wide=False):
+    files = []
+    for line in _scope_in_lines(body, include_inline=wide):
+        if wide:
+            found = re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0] if line.startswith("- `") else line)
         else:
             found = re.findall(r"^- `([^`\s]+)`", line)
-        for token in found:
-            if wide:
-                token = token.removeprefix("./")
-                if token.startswith("-"):
-                    continue
-            if not ("/" in token or re.search(r"\.\w+$", token)):
-                continue
+        for token in _clean_path_tokens(found, wide=wide):
             if token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md"):
                 continue
             if not wide and ("fixtures" in token.split("/") or "proof" in token.rsplit("/", 1)[-1]):
@@ -872,6 +895,20 @@ def scope_files(body, wide=False):
             if token not in files:
                 files.append(token)
     return files
+
+
+def is_evidence_or_docs_only(body):
+    """True when Scope In names only non-code docs/evidence/harbor-task paths (and no code files)."""
+    if scope_files(body, wide=True):
+        return False
+    tokens = []
+    for line in _scope_in_lines(body, include_inline=True):
+        tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line), wide=True))
+    return bool(tokens) and all(
+        (t.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or t.endswith(".md"))
+        and ".." not in t.split("/")
+        for t in tokens
+    )
 
 
 EMPIRICAL_LINE = "Be empirical. Prove it empirically."
@@ -1354,9 +1391,10 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
 
     own = scope_files(issue["body"], alongside)
     if not own:
-        if alongside:
+        if not alongside:
+            return []
+        if not is_evidence_or_docs_only(issue["body"]):
             raise Refuse("--alongside needs a Scope In that names a readable file")
-        return []
     hot = {p.removeprefix("./") for p in (hot_files or ())}
     own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
     try:
@@ -1389,8 +1427,11 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     hits = set()
     for other in started:
         if other["number"] != issue["number"]:
-            files = scope_files(other.get("body") or "", alongside)
-            if alongside and not files and not any(references_issue(p.get("body"), other["number"], repo) for p in prs):
+            other_body = other.get("body") or ""
+            files = scope_files(other_body, alongside)
+            if (alongside and not files
+                    and not is_evidence_or_docs_only(other_body)
+                    and not any(references_issue(p.get("body"), other["number"], repo) for p in prs)):
                 raise Refuse(f"#{other['number']} is started and names no files and has no open pull request")
             hits.update((other["number"], p) for p in files if any(matches(p, o) for o in own))
     for pull in prs:
@@ -1597,6 +1638,11 @@ RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/r
 RESEARCH_SKILL_LINE = (
     f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
 )
+BEST_OF_25_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/best-of-25/SKILL.md"
+BEST_OF_25_SKILL_LINE = (
+    f"Planning skill: for this non-trivial ticket, read and follow `{BEST_OF_25_SKILL_PATH}` before building."
+)
+BEST_OF_25_TYPES = frozenset(("design", "large"))
 
 
 def brief_prefix():
@@ -1618,6 +1664,8 @@ def assemble_brief(cfg, t, request_id, issue):
         head.append(f"Run id: `{request_id}`")
     if t.get("type") == "research":
         head.append(RESEARCH_SKILL_LINE)
+    if t.get("type") in BEST_OF_25_TYPES:
+        head.append(BEST_OF_25_SKILL_LINE)
     parts = [brief_prefix()]
     if bar_visible(t):
         parts.append(builder_bar_section())
@@ -2305,7 +2353,7 @@ def cmd_close(a):
     if repo.split("/")[0] != "shyamsivakumar":
         raise Refuse("issue completion is personal repositories only")
     pull = gh_json(["pr", "view", str(a.pr), "-R", repo, "--json",
-                    "state,headRefOid,body,mergeCommit"])
+                    "state,headRefOid,body,mergeCommit,baseRefName"])
     if (pull.get("state") != "MERGED" or pull.get("headRefOid") != a.head
             or refs_issue(repo, pull.get("body")) != number
             or not (pull.get("mergeCommit") or {}).get("oid")):
@@ -2319,9 +2367,22 @@ def cmd_close(a):
     replies = [item.get("text", "").rstrip() for item in report.get("items", [])
                if item.get("type") == "assistant_message"]
     reply = replies[-1] if replies else ""
-    if not complete_pass(reply, a.head) and not (
-            complete_pass(reply, a.head, provides=False)
-            and prompt_pull(repo, a.pr) == prompt_paths.HOLD):
+
+    def accepted(text):
+        if complete_pass(text, a.head):
+            return True
+        return prompt_pull(repo, a.pr) == prompt_paths.HOLD and complete_pass(text, a.head, provides=False)
+
+    # The lane writes the lines it read to the journal, so a gone thread's
+    # exact-head PASS is still the verdict. A thread that answered stands.
+    from_journal = False
+    if not accepted(reply) and not replies and thread_is_gone(report):
+        record = recorded_pass(repo, a.pr, a.head, pull["baseRefName"])
+        if record and record.get("thread") == a.gate_thread:
+            reply = record["reply"]
+            from_journal = True
+            print(f"gate thread unreadable: verdict for {a.head} read from the journal record {a.gate_thread}")
+    if not (complete_pass(reply, a.head) if from_journal else accepted(reply)):
         raise Refuse("completion requires exact-head gate verification of Provides, CHECK and VERDICT")
     merge = pull["mergeCommit"]["oid"]
     close_check = close_check_module()
