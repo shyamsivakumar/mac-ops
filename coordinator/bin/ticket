@@ -2307,13 +2307,15 @@ def cmd_close(a):
 
     # The lane writes the lines it read to the journal, so a gone thread's
     # exact-head PASS is still the verdict. A thread that answered stands.
+    from_journal = False
     if not accepted(reply) and not replies and thread_is_gone(report):
         record = recorded_pass(repo, a.pr, a.head, pull["baseRefName"])
         if record:
             reply = record["reply"]
             a.gate_thread = record["thread"] or a.gate_thread
+            from_journal = True
             print(f"gate thread unreadable: verdict for {a.head} read from the journal record {a.gate_thread}")
-    if not accepted(reply):
+    if not (complete_pass(reply, a.head) if from_journal else accepted(reply)):
         raise Refuse("completion requires exact-head gate verification of Provides, CHECK and VERDICT")
     merge = pull["mergeCommit"]["oid"]
     close_check = close_check_module()

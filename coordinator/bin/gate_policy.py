@@ -190,7 +190,7 @@ def recorded_pass(repo, number, head, base=None):
             if data.get("verdict") != "PASS" or (base and data.get("base") and data["base"] != base):
                 return None
             lines = data.get("lines") if isinstance(data.get("lines"), str) else ""
-            if not (complete_pass(lines, head) or complete_pass(lines, head, provides=False)):
+            if not complete_pass(lines, head):
                 return None
             return {"reply": lines, "thread": row.get("thread") or ""}
     return None
