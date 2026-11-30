@@ -87,11 +87,12 @@ Planned migration (in Slice 2–3, only after design approval):
 2. **Update `coordinator-refresh` handoff flow**:
    - `HANDOFF_PROMPT` asks the retiring Coordinator to update `context/MEMORY.md` and active `context/tasks/*/STATE.md` via `context_store.py write` (which enforces caps before `DONE` is accepted) and rotate retired handoff notes into `context/archive/<YYYY-MM>/`.
    - `FIRST_PROMPT` reads the bounded boot pack: `context/GOAL.md` (`<= 8,000 chars`), `context/INSTRUCTIONS.md` (`<= 16,000 chars`), `context/MEMORY.md` (`<= 10,000 chars`), up to the **6** active `context/tasks/*/STATE.md` files (each `<= 40 lines` and `<= 2,000 chars`), the parked-task path index (`<= 1,000 chars`), and the `coordq status` summary (`<= 1,000 chars`), staying strictly `<= 48,000 chars` total.
-3. **Compatibility fallback**: while migrating, if `context/` is absent, `coordinator-refresh` continues using `notes.md` unchanged.
+3. **Fail-closed initialization when `context/` is absent**: `coordinator-refresh` never bypasses the `48,000`-char hard boot ceiling by reading raw unbounded `notes.md`. If `context/` does not exist yet (e.g., before Slice 2 seeding), `context_store.py boot-pack` exits non-zero with an explicit initialization instruction (`context/ not initialized; run context_store.py seed or slice-2 migration before booting under the capped store`), halting startup cleanly rather than loading unbounded legacy notes.
 
 ## 5. Failure Paths Checked
 
 - **Over-cap write**: `context_store.py write` refuses with exit 2 and leaves the existing file byte-identical (no silent truncation).
+- **Absent `context/` store at boot**: `context_store.py boot-pack` refuses unbounded legacy `notes.md` boot and prints the initialization command, preserving the `<= 48,000`-char ceiling unconditionally.
 - **Missing `STATE.md` on new task**: `init-task` creates the template atomically in one write; readers seeing a missing `STATE.md` report `STATE: uninitialized` rather than crashing.
 - **Invalid task key / path traversal (`../evil`)**: reject any task ID not matching `^[A-Za-z0-9._-]+$` before constructing paths.
 - **Concurrent refresh + tick read**: atomic `os.replace` guarantees readers never observe half-written files.
@@ -103,7 +104,7 @@ Planned migration (in Slice 2–3, only after design approval):
 2. **Slice 2 — Initial Store Seed & Archive Snapshot** (~0 runtime lines, docs/data only):
    - Seed `context/GOAL.md`, `context/INSTRUCTIONS.md`, `context/MEMORY.md` from current `CLAUDE.md`/`notes.md`; archive full legacy `notes.md` and `loop/decisions.md` intact; prove `context_store.py check` passes.
 3. **Slice 3 — `coordinator-refresh` & Tick Boot Cutover** (~45 lines, 2 files: `coordinator/bin/coordinator-refresh`, `tests/test_answer_format.py` or existing test):
-   - Switch `HANDOFF_PROMPT` and `FIRST_PROMPT` to `context/` (with fallback when `context/` is absent) and verify startup token count drops sharply.
+   - Switch `HANDOFF_PROMPT` and `FIRST_PROMPT` to `context/` (halting with an initialization instruction via `context_store.py boot-pack` when `context/` is absent) and verify startup token count drops sharply.
 
 ## 7. Confirmation Needed Before Build
 
