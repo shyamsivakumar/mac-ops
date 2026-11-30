@@ -57,6 +57,29 @@ class OrbBridgeTests(unittest.TestCase):
         self.assertTrue(all(bridge.call("t3_thread_launch", {"modelSelection": selected, "projectId": "p1"}, self.project)[0] == 1 for selected in ({"model": "default"}, {"instanceId": "cursor"}, {"model": ""}, {"id": "openscan", "title": "iOS workspace", "repositoryIdentity": None})))
         with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")): self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
 
+    def test_a_footer_with_two_checks_never_passes_a_head(self):
+        two = "findings\nCHECK: PASS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nCHECK: PASS bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nVERDICT: PASS"
+        self.assertFalse(bridge.verdict_checks_head(two, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        self.assertTrue(bridge.verdict_checks_head("findings\nCHECK: PASS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nVERDICT: PASS", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": two}), patch.object(bridge, "remember") as kept:
+            read = bridge.read_thread("T-two", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        self.assertEqual(read["thread"]["status"], "preparing")
+        kept.assert_not_called()
+
+    def test_a_busy_registry_lock_returns_a_retryable_read_within_the_deadline(self):
+        good = "findings\nCHECK: PASS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nVERDICT: PASS"
+        path, _ = bridge.registry()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(path) + ".lock", "a") as held:
+            bridge.fcntl.flock(held, bridge.fcntl.LOCK_EX)
+            with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": good}):
+                started = bridge.time.monotonic()
+                read = bridge.read_thread("T-busy", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout=0.5)
+                spent = bridge.time.monotonic() - started
+        self.assertEqual(read["thread"]["status"], "preparing")
+        self.assertIn("lock is busy", read["items"][0]["text"])
+        self.assertLess(spent, 3)
+
     def test_live_orbs_merge_into_thread_count_and_project(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"COORDQ_DIR": root}):
             Path(root, "orb-projects.json").write_text(json.dumps({"T-live": "p1", "T-other": "p2"}))

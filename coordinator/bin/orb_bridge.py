@@ -1,5 +1,5 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl, json, os, re, threading
+import fcntl, json, os, re, threading, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
@@ -61,11 +61,21 @@ def read_builder_model(thread):
     return recorded_model(thread)
 
 
-def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None):
-    with WRITE_LOCK:
+def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None):
+    end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
+    if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
+        raise orb.OrbError("the orb registry lock is busy")
+    try:
         path, _ = registry()
         with open(str(path) + ".lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | (0 if end is None else fcntl.LOCK_NB))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise orb.OrbError("the orb registry lock is busy") from None
+                    time.sleep(0.05)
             path, rows = registry()
             prior = rows.get(thread)
             prior = prior if isinstance(prior, dict) else {}
@@ -87,6 +97,8 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
                     handle.flush()
                     os.fsync(handle.fileno())
             os.replace(temp, path)
+    finally:
+        WRITE_LOCK.release()
 
 
 def on():
@@ -112,7 +124,8 @@ def verdict_checks_head(report, head):
     """The CHECK names this head; the verdict it supports is the last line, so a
     last-round report may put its open-findings count between the two."""
     lines = [line.strip() for line in report.splitlines() if line.strip()][-3:]
-    check = next((line for line in lines if line.startswith("CHECK: ")), "")
+    checks = [line for line in lines if line.startswith("CHECK: ")]
+    check = checks[0] if len(checks) == 1 else ""
     verdict = lines[-1] if lines else ""
     return check == f"CHECK: FAIL {head}" and verdict == "VERDICT: FAIL" or check == f"CHECK: PASS {head}" and verdict in {"VERDICT: PASS", "VERDICT: FAIL"}
 
@@ -134,6 +147,7 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
             return thread_result(thread, "completed", saved)
         return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
     known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
+    start = time.monotonic()
     try:
         result = orb.transcript(thread, timeout=timeout)
         status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
@@ -149,7 +163,11 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
         if not verdict_checks_head(text, head):
             return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
         if persist:
-            remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text)
+            try:
+                remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text,
+                         wait=max(0.0, timeout - (time.monotonic() - start)))
+            except orb.OrbError as error:
+                return thread_result(thread, "preparing", str(error), **known)
     return thread_result(thread, status, text, **known)
 
 
