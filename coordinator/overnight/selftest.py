@@ -431,7 +431,7 @@ def gate_pipeline():
         ("pass", repo, "PASS", full, {}, ["merge", "provides", "ff"], "src/ticket"),
         ("prompt-pass", repo, "PASS", full, {}, ["merge", "provides", "ff"],
          "coordinator/config/AGENT-RULES.md"),
-        ("fail", repo, "FAIL", "finding\nVERDICT: FAIL", {}, ["builder"], "src/ticket"),
+        ("fail", repo, "FAIL", "finding\nVERDICT: FAIL", {}, [fixer_identity()["providerInstanceId"]], "src/ticket"),
         ("no-verdict", repo, "none", "interrupted", {}, [], None),
         ("second-no-verdict", repo, "none", "interrupted", {}, [], None),
         ("pass-then-no-verdict-attempt", repo, "none", "interrupted", {}, ["merge", "provides", "ff"], None),
@@ -693,7 +693,7 @@ def merge_pass():
     full = f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"
 
     def replay(repo, reply=full, brief="lane-merges", passes=1, merge_fails=False, checkout=True,
-               earlier=None, finished=True, ledger=None, live_base="main"):
+               earlier=None, finished=True, ledger=None, live_base="main", pr_labels=(), issue_labels=()):
         key = f"gate:{repo}#20:{head}"
         receipts = {key: "gate", "base:gate": "main", "brief:gate": brief} if brief else {}
         replies = {"gate": reply}
@@ -730,8 +730,12 @@ def merge_pass():
 
         def read(cmd, **_):
             gh_calls.append(cmd)
+            if cmd[:3] == ["gh", "issue", "view"]:
+                if issue_labels is None:
+                    raise RuntimeError("issue labels unreadable")
+                return {"labels": [{"name": name} for name in issue_labels]}
             row = dict(number=20, state="OPEN", headRefName="builder/x", baseRefName=live_base, headRefOid=head,
-                       body="Refs #10", changedFiles=1)
+                       body="Refs #10", changedFiles=1, labels=[{"name": name} for name in pr_labels])
             return [row] if cmd[:3] == ["gh", "pr", "list"] else row
 
         def threads(tool, args):
@@ -792,6 +796,23 @@ def merge_pass():
     for passes, expected in ((lane.MERGE_WAIT_PASSES - 1, []), (lane.MERGE_WAIT_PASSES, ["merge-pass-stuck-TNR-20"])):
         actions, _, items, _, _ = replay(repo, merge_fails=True, passes=passes)
         exact((actions, items), (["merge"] * passes, expected))
+    # Per-ticket merge:shyam-review hold on issue or PR stops auto-merge, raises manual-merge card, and fails closed if unread.
+    gp = lane.gate_policy
+    for kw in ({"issue_labels": (gp.SHYAM_REVIEW_LABEL,)}, {"pr_labels": (gp.SHYAM_REVIEW_LABEL,)}):
+        actions, _, items, shown, held_ledger = replay(repo, **kw)
+        exact((actions, items), ([], ["manual-merge-TNR-20"]))
+        exact("held by merge:shyam-review" in shown, True)
+        exact(f"merge-pass:{repo}#20:{head}:gate" in held_ledger, True)
+    actions, _, items, shown, unread_ledger = replay(repo, issue_labels=None)
+    exact((actions, items), ([], []))
+    exact("no merge until it is" in shown, True)
+    exact(f"merge-pass:{repo}#20:{head}:gate" in unread_ledger, False)
+    with patch.object(lane, "SNAPSHOT", {"repos": {repo: {"issues": [{"number": 10, "labels": None}]}}}), \
+         patch.object(lane, "read_json", side_effect=RuntimeError("offline")):
+        exact(lane.shyam_review_hold(repo, {"body": "Refs #10", "labels": []}, "10"), None)
+    manual_brief = gp.build_gate_brief({"key": "AT"}, "shyamsivakumar/fixture", 10, 20, head, False, manual=True)
+    exact("Shyam merges passed PRs himself" in manual_brief and "gh pr merge" not in manual_brief, True)
+    exact(gp.SHYAM_REVIEW_HOLD in load_coordq().HOLD_REASONS, True)
 
 
 def main_update_boundary():
@@ -1015,17 +1036,26 @@ def no_parking(status="interrupted"):
         if cmd == [lane.COORDQ, "list"]:
             return ""
         exact(cmd[0:2], [lane.COORDQ, "start"])
-        exact(cmd[3:5], ["--tool", "t3_thread_send"])
         payload = json.loads(cmd[2])
-        exact(payload["threadId"], "builder")
-        actions.append("continue" if payload["message"].startswith("Continue") else "fix")
+        if payload["message"].startswith("Continue"):
+            exact(cmd[3:5], ["--tool", "t3_thread_send"])
+            exact(payload["threadId"], "fixer-thread")
+            actions.append("continue")
+        else:
+            exact("--tool" in cmd, False)
+            exact(payload["taskType"], "fix")
+            exact(payload["workspaceStrategy"]["type"], "worktree")
+            actions.append("fix")
         return "sent"
 
+    receipts = {f"fix:{repo}#20:{head}": "fixer-thread", f"fix:{repo}#20:{'b' * 40}": "fixer-thread"}
     with tempfile.TemporaryDirectory() as scratch, \
          scratch_board(scratch), \
          patch.object(lane, "SNAPSHOT", snapshot), patch.object(lane, "DRY", False), \
-         patch.object(lane, "CFG", {repo: {"key": "MO"}}), \
+         patch.object(lane, "CFG", {repo: {"key": "MO", "projectId": "fixture"}}), \
          patch.object(lane, "builder_thread", return_value=("10", "builder")), \
+         patch.object(lane, "stall_receipts", return_value=receipts), \
+         patch.object(lane, "RECEIPTS", os.path.join(scratch, "r.json")), \
          patch.object(lane, "gate_verdict", return_value=("FAIL", None, "findings")), \
          patch.object(lane, "read_json", side_effect=pr_reads(lane, dict(number=20, state="OPEN", headRefName="builder/fixture", baseRefName="main"))), \
          patch.object(lane, "run", command), \
@@ -3763,12 +3793,12 @@ def root_workspace():
     # An idle thread on another model gives its worktree to one send of a
     # pass, and only while the worktree is on the head branch of the pull
     # request and not on a herdr branch.
-    def reroute(branch, sends=1):
+    def reroute(branch, sends=1, sha="a" * 40):
         launches = []
         def command(cmd, timeout=150):
             if cmd[0] == "git":
                 if "--abbrev-ref" in cmd:
-                    return branch + "\n"
+                    return f"{sha}\n{branch}\n"
                 if "rev-parse" in cmd:
                     return worktree_git
                 return "abc123\trefs/heads/builder/fixture"
@@ -3776,7 +3806,7 @@ def root_workspace():
             return "receipt"
         idle = {"providerInstanceId": "fixture-other", "model": "fixture-other", "status": "completed",
                 "worktreePath": worktree}
-        pull = dict(number=512, state="OPEN", headRefName="builder/fixture", baseRefName="main")
+        pull = dict(number=512, state="OPEN", headRefName="builder/fixture", headRefOid="a" * 40, baseRefName="main")
         lane.PASS_WORKTREES.clear()
         with patch.object(lane, "CFG", {repo: {"projectId": "fixture"}}), \
              patch.object(lane, "DRY", False), patch.object(lane, "t3", lambda tool, args: {"thread": idle}), \
@@ -3788,6 +3818,7 @@ def root_workspace():
     own = {"type": "existing_worktree", "worktreePath": worktree}
     fresh = {"type": "worktree", "baseRef": "origin/builder/fixture", "startFromOrigin": True}
     exact(reroute("builder/fixture"), [own])
+    exact(reroute("builder/fixture", sha="b" * 40), [fresh])
     exact(reroute("herdr/board-stuck-lane"), [fresh])
     exact(reroute("builder/other"), [fresh])
     exact(reroute("builder/fixture", sends=2), [own, fresh])

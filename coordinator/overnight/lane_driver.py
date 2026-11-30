@@ -935,14 +935,23 @@ def reusable_worktree(thread, pr):
     The worktree must be on the head branch of the pull request, never on
     a herdr branch, and no other send of this pass may hold it.
     """
-    path = thread["worktreePath"]
-    if pr is None or path in PASS_WORKTREES:
+    path = thread.get("worktreePath")
+    if not path or not (pr or {}).get("headRefOid") or path in PASS_WORKTREES:
         return False
     try:
-        branch = run(["git", "-C", path, "rev-parse", "--abbrev-ref", "HEAD"], timeout=60).strip()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        sha, branch = run(["git", "-C", path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeout=60).splitlines()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
         return False
-    return branch == pr["headRefName"] and not branch.startswith("herdr/")
+    return sha.strip() == pr["headRefOid"] and branch.strip() == pr["headRefName"] and not branch.strip().startswith("herdr/")
+
+
+def dropped_ledger_item(entry):
+    m = re.search(r"#(\d+)", str(entry or ""))
+    try:
+        failed = json.loads(Path(QUEUE).read_text()).get("failed") or [] if m else []
+    except (OSError, ValueError):
+        failed = []
+    return int(m.group(1)) if m and any(isinstance(i, dict) and i.get("id") == int(m.group(1)) for i in failed) else None
 
 
 def branch_on_origin(repo, branch):
@@ -962,7 +971,7 @@ def branch_on_origin(repo, branch):
     return bool(listing.strip())
 
 
-def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None, worktree_only=False):
+def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None, worktree_only=False, force_fresh=False):
     """Send work to a thread, or start a fresh one when it cannot take it.
 
     With `worktree_only` the work belongs in a worktree of its own: a
@@ -976,9 +985,12 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         pr, skip = pr_action_skip(repo, pr_number)
         if skip:
             return skip
-    if lkey in ledger:
+    dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
+    if lkey in ledger and not dropped_id:
         return f"already done {lkey}"
-    thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {}
+    if dropped_id:
+        force_fresh = True
+    thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
     fixer = model_list.first_available("fix")
     if fixer is None:
         return f"skip {lkey}: every fix model is blocked"
@@ -987,10 +999,10 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
             _, skip = pr_action_skip(repo, attached["number"])
             if skip:
                 return skip
-    sendable = (thread.get("status") in {"completed", "interrupted", "failed", "running", "waiting", "queued", "starting", "preparing"}
+    sendable = (not force_fresh and bool(thread_id) and thread.get("status") in {"completed", "interrupted", "failed", "running", "waiting", "queued", "starting", "preparing"}
                 and not thread.get("archived") and not thread.get("settled")
                 and thread.get("sendable") is not False and thread.get("canSend") is not False)
-    reroute = "settled" if thread.get("settled") else "unreachable"
+    reroute = ("dropped retry" if dropped_id else "fresh fixer") if force_fresh else ("settled" if thread.get("settled") else "unreachable")
     thread_model = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
     if sendable and not model_list.same_selection(thread_model, fixer["selection"]):
         if thread.get("status") in {"running", "waiting", "queued", "starting", "preparing"}:
@@ -1014,7 +1026,7 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         repo = repo or next((r for r in CFG if r in lkey), None)
         if not repo:
             raise ValueError(f"No repository for {lkey}")
-        if reroute == "model is not first available" and not root_workspace(thread) and reusable_worktree(thread, pr):
+        if reroute in {"model is not first available", "fresh fixer", "dropped retry", "settled"} and thread.get("status") in {"completed", "interrupted", "failed"} and not root_workspace(thread) and reusable_worktree(thread, pr):
             workspace = {"type": "existing_worktree", "worktreePath": thread["worktreePath"]}
         else:
             if pr is None:
@@ -1027,7 +1039,7 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         args = {"projectId": CFG[repo]["projectId"], "title": title,
                 "taskType": "fix", "modelSelection": fixer["selection"], "runtimeMode": "full-access",
                 "workspaceStrategy": workspace, "message": message,
-                "clientRequestId": lkey}
+                "clientRequestId": f"{lkey}:retry{dropped_id}" if dropped_id else lkey}
         options = ["--priority", str(priority)]
     if DRY:
         return f"DRY {lkey}: {json.dumps(workspace) if workspace else 'send existing thread'}"
@@ -1050,8 +1062,8 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
                      rerouted_from=None if sendable else thread_id,
                      model=fixer["selection"]["model"], **journal.parse_request_id(lkey))
     if not sendable:
-        print(f"SEND REROUTE {thread_id}: {out}")
-        return f"fresh ({thread_id} {reroute}): {out}"
+        print(f"SEND REROUTE {thread_id or 'none'}: {out}")
+        return f"fresh ({thread_id or 'none'} {reroute}): {out}"
     return out
 
 
@@ -1742,6 +1754,33 @@ def superseded_by(repo, number, issue):
     return False
 
 
+def shyam_review_hold(repo, pr, issue):
+    """True when merge:shyam-review holds PR or any referenced issue, False when clear, None when unreadable."""
+    if gate_policy.has_shyam_review_label(pr.get("labels")):
+        return True
+    targets = list(dict.fromkeys(([str(issue)] if issue else []) + re.findall(r"\bRefs #(\d+)", pr.get("body") or "")))
+    if not targets:
+        return False
+    unknown = False
+    for target in targets:
+        record = issue_record(SNAPSHOT, repo, target)
+        if record is not None and isinstance(record.get("labels"), list):
+            if gate_policy.has_shyam_review_label(record["labels"]):
+                return True
+            continue
+        try:
+            row = read_json(["gh", "issue", "view", str(target), "-R", repo, "--json", "labels"])
+        except (RuntimeError, ValueError):
+            unknown = True
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("labels"), list):
+            unknown = True
+            continue
+        if gate_policy.has_shyam_review_label(row["labels"]):
+            return True
+    return None if unknown else False
+
+
 def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
     status = publisher_status(repo, pr)
     if status not in (None, "success"):
@@ -1764,6 +1803,14 @@ def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:manual repo", reason="manual repo")
         return manual_merge_ask(repo, number, head)
+    shyam_hold = shyam_review_hold(repo, pr, issue)
+    if shyam_hold is None:
+        return f"#{number}: gate PASS, {gate_policy.SHYAM_REVIEW_LABEL} check could not read issue labels, no merge until it is"
+    if shyam_hold:
+        journal_once("merge_held", repo, number, head, ledger,
+                     f"journal-held:{repo}#{number}:{head}:{gate_policy.SHYAM_REVIEW_HOLD}",
+                     reason=gate_policy.SHYAM_REVIEW_HOLD)
+        return manual_merge_ask(repo, number, head, label=gate_policy.SHYAM_REVIEW_LABEL)
     base = pr.get("baseRefName") or "main"
     if DRY:
         return f"DRY merge #{number} {head}"
@@ -1784,14 +1831,15 @@ def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
     return note
 
 
-def manual_merge_ask(repo, number, head):
+def manual_merge_ask(repo, number, head, label=None):
     key = CFG[repo]["key"]
+    detail = f"Held by `{label}`: review and merge it or send it back." if label else "This repository merges by hand: merge it or send it back."
     item = {"id": f"manual-merge-{key}-{number}", "group": "Coordinator", "kind": "action",
-            "title": f"{key}-{number} passed its gate in {repo}. This repository merges by hand: merge it or send it back.",
+            "title": f"{key}-{number} passed its gate in {repo}. {detail}",
             "why": f"Nothing merged. Merge with `gh pr merge {number} -R {repo} --squash --match-head-commit {head}`."}
     if not DRY:
         publish_decision(item)
-    return f"#{number}: gate PASS, manual merge, decisions item raised"
+    return f"#{number}: gate PASS, {'held by ' + label if label else 'manual merge'}, decisions item raised"
 
 
 def after_merge(repo, number, head, issue, gate):
@@ -2092,12 +2140,10 @@ def act_on_pr(repo, number, ledger):
         why = "it conflicts with main" if pr.get("mergeable") == "CONFLICTING" else f"it has no passing check on head {head}"
         if CFG[repo].get("build") == "here":
             return owned_by_live_builder(repo, number, head, body, builder, ledger) or herdr_build_card(repo, number, head, why)
-        if not builder:
-            return f"skip #{number}: {why}, no builder thread"
         msg = (f"Coordinator: PR #{number} cannot be gated because {why}. Update the branch from origin/main if needed, "
                f"{check_step(repo, proof_path)}, push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the head. 20 minutes at most; every command under `timeout 300` (full repo check up to `timeout 900`).")
-        return f"#{number} fix-check: " + send(builder, msg, message_title(repo, number, "check", head), ledger, f"check:{repo}#{number}:{head}", pr_number=number, worktree_only=True)
+        return f"#{number} fix-check: " + send(builder or "", msg, message_title(repo, number, "check", head), ledger, f"check:{repo}#{number}:{head}", pr_number=number, worktree_only=True)
     findings = prereview_findings(repo, number, head, body, builder, proof_path, ledger)
     if findings:
         return findings
@@ -2138,24 +2184,28 @@ def act_on_pr(repo, number, ledger):
     if verdict == "FAIL" and CFG[repo].get("build") == "here":
         return (owned_by_live_builder(repo, number, head, body, builder, ledger)
                 or herdr_build_card(repo, number, head, "the gate returned FAIL findings"))
-    if verdict == "FAIL" and f"fix:{repo}#{number}:{head}" in ledger and builder:
-        status = (t3("t3_thread_read", {"threadId": builder, "limit": 1}).get("thread") or {}).get("status")
+    fix_key = f"fix:{repo}#{number}:{head}"
+    if verdict == "FAIL" and fix_key in ledger and not dropped_ledger_item(ledger[fix_key]):
+        rc = stall_receipts()
+        rk = sorted((k for k in rc if k.startswith(fix_key + ":retry")), key=lambda k: int(k.rsplit(":retry", 1)[1]) if k.rsplit(":retry", 1)[1].isdigit() else 0)
+        fixer_id = rc.get(rk[-1]) if rk else rc.get(fix_key)
+        if not fixer_id:
+            return f"skip #{number}: gate findings for this head are already queued"
+        status = (t3("t3_thread_read", {"threadId": fixer_id, "limit": 1}).get("thread") or {}).get("status")
         if status in ("completed", "interrupted", "failed"):
             return f"#{number} continue: " + send(
-                builder, "Continue fixing the gate findings for this head. Push the fixes and report the new head.",
+                fixer_id, "Continue fixing the gate findings for this head. Push the fixes and report the new head.",
                 message_title(repo, number, "continue", head), ledger, f"continue:{repo}#{number}:{head}", pr_number=number)
         # The findings for this head are already with the builder, which is
         # still working them. A second copy is the padding the queue had.
-        return f"skip #{number}: gate findings for this head are already with the builder ({status})"
+        return f"skip #{number}: gate findings for this head are already with the fixer ({status})"
     if verdict == "FAIL":
-        if not builder:
-            return f"skip #{number}: FAIL, no builder thread"
         issue_ref = issue or "<issue>"
         msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Change only the lines a finding names to fix every critical and major finding below, "
                f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n"
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
-        return f"#{number} fix: " + send(builder, msg, message_title(repo, number, "gate findings", head), ledger, f"fix:{repo}#{number}:{head}", pr_number=number)
+        return f"#{number} fix: " + send(builder or "", msg, message_title(repo, number, "gate findings", head), ledger, fix_key, pr_number=number, force_fresh=True)
     if gate_rounds_used(repo, number, ledger) and not waive_round_cap(repo, number, head, pr, ledger):
         # The pull request has used the three reviews the rule gives it.
         # It is re-cut into smaller pull requests, or Shyam takes it

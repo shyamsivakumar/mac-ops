@@ -257,11 +257,19 @@ def brief_base(message, head):
     return found.group(1) if found else None
 
 
-def merge_mode(repo, settings, ascend=None):
+SHYAM_REVIEW_LABEL = "merge:shyam-review"
+SHYAM_REVIEW_HOLD = "shyam review hold"
+
+
+def has_shyam_review_label(labels):
+    return any((label.get("name") if isinstance(label, dict) else label) == SHYAM_REVIEW_LABEL for label in (labels or []))
+
+
+def merge_mode(repo, settings, ascend=None, manual=False):
     if ascend is None:
         ascend = (settings.get("ascend", False) or repo.split("/")[0] != PERSONAL_OWNER
                   or any(part in repo for part in ASCEND_PARTS))
-    if settings.get("merge") == "manual":
+    if settings.get("merge") == "manual" or manual:
         return "manual"
     if ascend:
         return "ascend"
@@ -276,9 +284,9 @@ def manual_gate_ending():
     return "Do not merge or close; Shyam merges passed PRs himself." + NO_LATER_MERGE
 
 
-def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None):
+def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None, manual=False):
     import proof_file
-    mode = merge_mode(repo, settings, ascend_override)
+    mode = merge_mode(repo, settings, ascend_override, manual=manual)
     merge = ("Ascend repo: do not merge; stop at the verdict." if mode == "ascend" else
              f"If and only if CHECK and VERDICT are PASS on {head}, run `gh pr merge {number} -R {repo} --squash --match-head-commit {head}`; report the merge commit or refusal.")
     provides_ask = (f"Verify every Provides claim from the ticket on head {head}. A ticket with no Provides section has "
