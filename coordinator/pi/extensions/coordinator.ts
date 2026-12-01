@@ -123,29 +123,27 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     for (const clause of title.split(CLAUSE_SPLIT)) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
       if (!matches.length) { if (acts.length === 1) prevActs = acts; continue; }
+      if (grant && (acts.length > 1 || NEGATE_CLS.test(clause))) { prevActs = []; continue; }
       const endOf = (g: RegExpMatchArray) => g.index! + g[0].length;
-      const pre0 = clause.slice(0, matches[0].index!);
-      if (CTX_PRE.test(pre0) || (COND_WORD.test(pre0) && !decisionActions(pre0.split(COND_WORD).pop()!).length)) continue;
-      let useActs: string[] = [];
-      const targets = [matches[0]];
-      let ambig = false;
-      for (let k = 1; k < matches.length; k++) {
-        const gap = clause.slice(endOf(matches[k - 1]), matches[k].index!);
-        if (/^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; if (!grant) targets.push(matches[k]); else break; }
-        else if (LIST_SEP.test(gap)) targets.push(matches[k]);
-        else break;
+      const pure = matches.every((g, i) => i === 0 ? !clause.slice(0, g.index!).trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)))
+        && !clause.slice(endOf(matches[matches.length - 1])).trim();
+      const chosen: Array<[RegExpMatchArray, string[]]> = [];
+      let prevOk = false, curActs: string[] = [], ambig = false;
+      for (let k = 0; k < matches.length; k++) {
+        const gm = matches[k], gap = clause.slice(k === 0 ? 0 : endOf(matches[k - 1]), gm.index!);
+        if (k > 0 && LIST_SEP.test(gap)) { if (prevOk) chosen.push([gm, curActs]); continue; }
+        if (k > 0 && /^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; if (!grant && prevOk) chosen.push([gm, curActs]); continue; }
+        const tail = gap.split(COND_WORD).pop()!.split(",").pop()!, tActs = decisionActions(tail);
+        if (CTX_PRE.test(tail) || (COND_WORD.test(gap) && (grant ? tActs.length !== 1 : !tActs.length))) { prevOk = false; continue; }
+        if (k > 0) { if (grant ? tActs.length === 1 : tActs.length > 0) { prevOk = true; curActs = HOLD_ANS.test(answer) && !grant ? ["close", "unlabel"] : tActs; chosen.push([gm, curActs]); } else prevOk = false; continue; }
+        const base = tActs.length ? tActs : (acts.length === 1 ? acts : (prevActs.length ? (grant && !pure ? [] : prevActs) : fallbackActs));
+        if (tActs.length === 1 || acts.length === 1) prevActs = tActs.length === 1 ? tActs : acts;
+        curActs = grant ? (base.length === 1 ? base : []) : (HOLD_ANS.test(answer) || !base.length ? ["close", "unlabel"] : base);
+        prevOk = curActs.length > 0;
+        if (prevOk) chosen.push([gm, curActs]);
       }
-      if (!grant) {
-        const base = acts.length ? acts : (prevActs.length ? prevActs : fallbackActs);
-        useActs = HOLD_ANS.test(answer) || !base.length ? ["close", "unlabel"] : base;
-      } else {
-        if (acts.length > 1 || NEGATE_CLS.test(clause)) { prevActs = []; continue; }
-        if (acts.length === 1) { prevActs = acts; useActs = acts; }
-        else if (prevActs.length === 1) useActs = (matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!))) && !clause.slice(endOf(matches[matches.length - 1])).trim()) ? prevActs : [];
-        else if (fallbackActs.length === 1 && !prevActs.length) useActs = fallbackActs;
-        if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
-      }
-      for (const gm of targets) {
+      if (grant && (ambig || (chosen.length && /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(chosen[chosen.length - 1][0])))))) continue;
+      for (const [gm, useActs] of chosen) {
         const repo = gm[1].toLowerCase(), hasSlash = repo.includes("/");
         if (isMacOpsRepo(repo) || (!hasSlash && NOT_A_REPO.test(repo))) continue;
         const prefix = hasSlash ? `full:${repo}` : `short:${repo}`;

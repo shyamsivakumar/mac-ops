@@ -255,6 +255,20 @@ await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alph
 await emit("input", { text: "Decisions:\\n- close-476 (After alpha-agent#499 merges, please close alpha-agent#476): yes" });
 const afterAfterCondRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
 const afterAfterPrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (After alpha-agent#499 lands please close alpha-agent#476): yes" });
+const afterNoCommaRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterNoCommaPrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (After alpha-agent#499 lands, we can close alpha-agent#476): yes" });
+const afterWeCanRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterWeCanPrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476 and shyamsivakumar/alpha-agent#477): yes\\n- close-500 (Close shyamsivakumar/alpha-agent#500): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (After alpha-agent#499 and alpha-agent#500 land, we can close alpha-agent#476 and alpha-agent#477): yes" });
+const afterMultiPrereqRevoke476 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterMultiPrereqRevoke477 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 477 -R shyamsivakumar/alpha-agent" } });
+const afterMultiPrereqPreserved499 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+const afterMultiPrereqPreserved500 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 500 -R shyamsivakumar/alpha-agent" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -272,6 +286,14 @@ console.log(JSON.stringify({
   afterLeadingCondRevokeBlocked: Boolean(afterLeadingCondRevoke?.block),
   afterAfterCondRevokeBlocked: Boolean(afterAfterCondRevoke?.block),
   afterAfterPrereqPreservedBlocked: Boolean(afterAfterPrereqPreserved?.block),
+  afterNoCommaRevokeBlocked: Boolean(afterNoCommaRevoke?.block),
+  afterNoCommaPrereqPreservedBlocked: Boolean(afterNoCommaPrereqPreserved?.block),
+  afterWeCanRevokeBlocked: Boolean(afterWeCanRevoke?.block),
+  afterWeCanPrereqPreservedBlocked: Boolean(afterWeCanPrereqPreserved?.block),
+  afterMultiPrereqRevoke476Blocked: Boolean(afterMultiPrereqRevoke476?.block),
+  afterMultiPrereqRevoke477Blocked: Boolean(afterMultiPrereqRevoke477?.block),
+  afterMultiPrereqPreserved499Blocked: Boolean(afterMultiPrereqPreserved499?.block),
+  afterMultiPrereqPreserved500Blocked: Boolean(afterMultiPrereqPreserved500?.block),
 }));
 """
         )
@@ -291,6 +313,14 @@ console.log(JSON.stringify({
         self.assertTrue(result["afterLeadingCondRevokeBlocked"])
         self.assertTrue(result["afterAfterCondRevokeBlocked"])
         self.assertFalse(result["afterAfterPrereqPreservedBlocked"])
+        self.assertTrue(result["afterNoCommaRevokeBlocked"])
+        self.assertFalse(result["afterNoCommaPrereqPreservedBlocked"])
+        self.assertTrue(result["afterWeCanRevokeBlocked"])
+        self.assertFalse(result["afterWeCanPrereqPreservedBlocked"])
+        self.assertTrue(result["afterMultiPrereqRevoke476Blocked"])
+        self.assertTrue(result["afterMultiPrereqRevoke477Blocked"])
+        self.assertFalse(result["afterMultiPrereqPreserved499Blocked"])
+        self.assertFalse(result["afterMultiPrereqPreserved500Blocked"])
 
 
 if __name__ == "__main__":
