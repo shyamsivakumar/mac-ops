@@ -438,15 +438,45 @@ def task_list(task_type):
     return {"fix": "fix", "review": "review", "panel": "panel"}.get(task_type, "build")
 
 
+def project_for_orb(project_id):
+    if not project_id:
+        return {}
+    if os.path.exists(TICKETS_CONFIG):
+        try:
+            with open(TICKETS_CONFIG) as f:
+                repos = (json.load(f) or {}).get("repos") or {}
+            for repo, settings in repos.items():
+                if isinstance(settings, dict) and settings.get("projectId") == project_id:
+                    return {"id": project_id, "repositoryIdentity": {"displayName": repo}}
+        except (OSError, ValueError):
+            pass
+    return orb_project(project_id)
+
+
+def launch_uses_amp(args):
+    if not orb_bridge.on() or args.get("scratch") is True:
+        return False
+    project = project_for_orb(args.get("projectId"))
+    return bool(project) and orb_bridge.eligible(project)
+
+
+def amp_allow(args, task_type):
+    if not launch_uses_amp(args):
+        return None
+    gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
+    return lambda entry: orb_bridge.supports_selection(model_list.selection_for(entry, task_type), gate=gate)
+
+
 def with_model(args, active_counts=None):
     task_type = args.get("taskType")
     if task_type not in TASK_TYPES:
         return None, f"refused: a launch needs a taskType, got {task_type!r}. Accepted taskTypes: {', '.join(sorted(TASK_TYPES))}"
     resolved = dict(args)
+    allow = amp_allow(resolved, task_type)
     if not resolved.get("modelSelection"):
         if task_type == "panel":
             return None, "refused: a panel launch names its model from the panel list"
-        entry = model_list.first_available(task_list(task_type), task_type=task_type, active_counts=active_counts)
+        entry = model_list.first_available(task_list(task_type), task_type=task_type, active_counts=active_counts, allow=allow)
         if entry is None:
             return None, f"refused: every model for taskType {task_type!r} is blocked"
         resolved["modelSelection"] = model_list.selection_for(entry, task_type)
@@ -460,10 +490,18 @@ def with_model(args, active_counts=None):
         if allowed is None:
             return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
                           f"but the payload names {resolved['modelSelection']!r}")
-        if model_list.entry_blocked(allowed):
+        if allow is not None and not allow(allowed):
+            if task_type == "panel":
+                return None, f"refused: {model_list.identity(allowed['selection'])} is not available on Amp"
+            alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
+            if alt is None:
+                return None, f"refused: every Amp-compatible model for taskType {task_type!r} is blocked"
+            resolved["modelSelection"] = model_list.selection_for(alt, task_type)
+        elif model_list.entry_blocked(allowed):
             return None, (f"refused: {model_list.identity(allowed['selection'])} is blocked, "
                           f"so taskType {task_type!r} cannot run on it")
-        resolved["modelSelection"] = model_list.selection_for(allowed, task_type)
+        else:
+            resolved["modelSelection"] = model_list.selection_for(allowed, task_type)
     return resolved, None
 
 
@@ -473,22 +511,30 @@ def entry_at_cap(entry, active_counts):
 
 
 def rebalance_launch_args(args, active_counts):
-    """Spread unpinned build/fix launches and reroute blocked or at-cap selections; return None if all are at cap."""
+    """Spread unpinned build/fix launches and reroute blocked, at-cap, or Amp-incompatible selections; return None if all eligible models are at cap."""
     task_type = args.get("taskType")
     if task_type not in BUILD_TASK_TYPES and task_type != "fix":
         return args
     list_name, selection = task_list(task_type), args.get("modelSelection")
+    allow = amp_allow(args, task_type)
     allowed = (model_list.find(selection, (list_name,)) or model_list.router_covers(list_name, selection)) if selection else None
-    if selection and (allowed is None or (not model_list.entry_blocked(allowed) and not entry_at_cap(allowed, active_counts))):
+    unsupported = allow is not None and selection is not None and (
+        not allow(allowed) if allowed is not None else not orb_bridge.supports_selection(selection)
+    )
+    if selection and not unsupported and (allowed is None or (not model_list.entry_blocked(allowed) and not entry_at_cap(allowed, active_counts))):
         return args
-    alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
+    alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
     if alt is None or entry_at_cap(alt, active_counts):
         return None
     if allowed and alt["id"] == allowed["id"]:
         return args
     if allowed:
-        reason = "blocked" if model_list.entry_blocked(allowed) else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}"
+        reason = ("not available on Amp" if unsupported else
+                  "blocked" if model_list.entry_blocked(allowed) else
+                  f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}")
         log(f"rerouted {task_type} launch from {allowed['id']} ({reason}) to {alt['id']}")
+    elif unsupported:
+        log(f"rerouted {task_type} launch from {model_list.identity(selection) or selection} (not available on Amp) to {alt['id']}")
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
@@ -1126,7 +1172,8 @@ def handle_build_launch_failure(item, failed_selection, failure, active_counts):
             log(f"cooled provider {ident} for {int(delay or 0)}s: {r_word}")
             journal.emit("provider_rate_limited", "coordq", provider=ident, reason=r_word,
                          seconds=int(delay or 0), **journal.parse_request_id(key))
-    nxt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
+    nxt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts,
+                                     allow=amp_allow(item["args"], task_type))
     if nxt is None:
         return
     next_sel = model_list.selection_for(nxt, task_type)

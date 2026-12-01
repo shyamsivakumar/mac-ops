@@ -591,7 +591,7 @@ def load_of(entry, active_counts):
     return total
 
 
-def first_available(list_name, preferred=None, blocked=None, task_type=None, active_counts=None):
+def first_available(list_name, preferred=None, blocked=None, task_type=None, active_counts=None, allow=None):
     """The first entry that is not blocked, or None when every entry is.
 
     When `active_counts` is given and no explicit `preferred` entry matches,
@@ -599,7 +599,10 @@ def first_available(list_name, preferred=None, blocked=None, task_type=None, act
     so concurrent launches spread dynamically across subscriptions.
     """
     blocked = blocked_identities() if blocked is None else blocked
-    unblocked = [e for e in in_order(list_name, preferred, task_type) if not entry_blocked(e, blocked)]
+    unblocked = [
+        e for e in in_order(list_name, preferred, task_type)
+        if not entry_blocked(e, blocked) and (allow is None or allow(e))
+    ]
     if not unblocked:
         return None
     if not active_counts or (preferred is not None and unblocked[0]["id"] == preferred):

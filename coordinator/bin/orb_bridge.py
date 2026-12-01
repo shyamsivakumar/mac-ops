@@ -207,6 +207,46 @@ def with_orbs(text, receipts, args):
     return json.dumps(data)
 
 
+def _router_amp_model(route, gate=False):
+    if gate:
+        return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-astra"
+    override = os.environ.get("ORB_BUILDER_MODEL")
+    if override:
+        return override
+    try:
+        import models as model_list
+        entry = model_list.router_entry("build")
+        if entry:
+            blocked = model_list.blocked_identities()
+            chains = entry.get("chains") or {}
+            for step in chains.get(route) or chains.get("standard") or ():
+                if model_list.pi_identity(step) not in blocked:
+                    return step
+    except (ImportError, OSError, ValueError):
+        pass
+    return "morph/morph-dsv41flash"
+
+
+def amp_model(selection, gate=False, explicit=False):
+    """Resolve a caller `modelSelection` to an Amp `vendor/model` name, or `(None, reason)` if unavailable."""
+    model = str((selection or {}).get("model") or "").strip() if isinstance(selection, dict) else ""
+    if explicit and not model:
+        return None, "an explicit modelSelection must contain a usable Amp model"
+    if model.startswith("task/"):
+        model = _router_amp_model(model.split("/", 1)[1], gate=gate)
+    model = model or _router_amp_model("standard", gate=gate)
+    if "/" not in model:
+        model = {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
+    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
+        return None, f"caller model {model!r} is not available on Amp"
+    return model, None
+
+
+def supports_selection(selection, gate=False):
+    """True when `selection` resolves to a model Amp can run."""
+    return amp_model(selection, gate=gate, explicit=True)[0] is not None
+
+
 def call(tool, args, project=None, cwd=None):
     if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
         return read_thread(args["threadId"], str(args.get("head") or ""))
@@ -228,16 +268,9 @@ def call(tool, args, project=None, cwd=None):
     if not root:
         return 1, "the orb project has no workspace root"
     gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
-    model = str((args.get("modelSelection") or {}).get("model") or "").strip()
-    if "modelSelection" in args and not model: return 1, "an explicit modelSelection must contain a usable Amp model"
-    # Router aliases (task/standard etc.) are not Amp models; map to Morph/Astra.
-    if model.startswith("task/"):
-        model = os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL",
-                               "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
-    model = model or os.environ.get("ORB_GATE_MODEL" if gate else "ORB_BUILDER_MODEL", "openai/gpt-6.2-astra" if gate else "morph/morph-dsv41flash")
-    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
-    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
-        return 1, f"caller model {model!r} is not available on Amp"
+    model, err = amp_model(args.get("modelSelection"), gate=gate, explicit="modelSelection" in args)
+    if err:
+        return 1, err
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
