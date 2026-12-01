@@ -117,7 +117,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
     const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title);
-    const fallbackActs = decisionActions(title).length ? [] : decisionActions(`${cardId} ${answer}`);
+    const fallbackActs = decisionActions(title).length || [...title.matchAll(/#\d+/g)].length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
     let prevActs: string[] = [];
     for (const clause of title.split(CLAUSE_SPLIT)) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
