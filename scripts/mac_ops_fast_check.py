@@ -339,7 +339,6 @@ def check_isolation(run, isolation, env):
         # The root carries the run's own prefix, because the isolation tests
         # read the log paths and expect the run's name in them.
         roots[name] = isolation.make_dir(f"{isolation.CALLER}-check-{name}-")
-    # The two suites are independent, so they run at once.
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {name: pool.submit(run, command, timeout=timeout, check=False, capture=True,
                                      child_env={**env, isolation.ROOT_VAR: str(roots[name])})
@@ -475,7 +474,7 @@ class Proof:
         self.incomplete = False
 
     def check(self, name, command, action):
-        """Run one check and record what happened to it and how long it took."""
+        """Run one check and record what happened to it."""
         if self.failed:
             self.rows.append((name, command, "not run", "an earlier check failed", 0.0))
             return False
@@ -685,8 +684,6 @@ def check_lane_selection():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", action="store_true")
-    parser.add_argument("--quick", action="store_true",
-                        help="iteration check: syntax, Ruff and the tests of touched files; writes no proof")
     parser.add_argument("--lane-selection", action="store_true")
     parser.add_argument("--proof", default=DEFAULT_PROOF,
                         help="the proof file this run writes")
@@ -752,36 +749,7 @@ def main():
         return subprocess.run(actual, cwd=cwd, env=child_env or env, check=check, timeout=timeout,
                               capture_output=capture, text=capture)
 
-    def syntax_checks():
-        checks = []
-        for name in changed_python:
-            command = ["python3", "-c",
-                       "import ast,sys;[ast.parse(open(f,'rb').read(),f) for f in sys.argv[1:]]", name]
-            checks.append((f"python syntax: {name}", shlex.join(command),
-                           lambda command=command: run(command, timeout=120)))
-        for name in changed_shell:
-            command = ["/bin/sh", "-n", name]
-            checks.append((f"shell syntax: {name}", shlex.join(command),
-                           lambda command=command: run(command, timeout=120)))
-        return checks
-
-    def test_checks():
-        checks = []
-        for name in tests:
-            command = ["python3", "-m", "unittest", name[:-3].replace("/", ".")]
-            checks.append((f"tests: {command[-1]}", shlex.join(command),
-                           lambda command=command: run(command, timeout=300)))
-        return checks
-
     ruff = ruff_command()
-    if args.quick:
-        # Iteration only: the full check runs once before the pull request.
-        proof.parallel(syntax_checks() + [(f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff)] + test_checks())
-        for name, _, status, detail, seconds in proof.rows:
-            print(f"fast-check quick: {status:7} {seconds:6.1f}s {name} {detail[:120]}", flush=True)
-        print(f"fast-check quick: {'failed' if proof.failed else 'passed'} in "
-              f"{time.monotonic() - proof.started:.0f}s; not a proof run", flush=True)
-        sys.exit(1 if proof.failed else 0)
 
     def installed():
         ok, detail = installed_selftest(ROOT)
@@ -827,7 +795,16 @@ def main():
         ("finding rules", "check_finding_rules(changed files)", finding_rules),
         ("TLC heavy queue model", shlex.join(tlc_command), tlc),
         ("heavy help", shlex.join(heavy), lambda: run(heavy, timeout=120)),
-    ] + syntax_checks())
+    ])
+    for name in changed_python:
+        command = ["python3", "-c",
+                   "import ast,sys;[ast.parse(open(f,'rb').read(),f) for f in sys.argv[1:]]", name]
+        proof.check(f"python syntax: {name}", shlex.join(command),
+                    lambda command=command: run(command, timeout=120))
+    for name in changed_shell:
+        command = ["/bin/sh", "-n", name]
+        proof.check(f"shell syntax: {name}", shlex.join(command),
+                    lambda command=command: run(command, timeout=120))
     proof.write(head, bool(dirty))
     if proof.failed:
         print(f"fast-check: failed; the proof file is {args.proof}", flush=True)
