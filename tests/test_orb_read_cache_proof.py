@@ -162,6 +162,39 @@ class OrbReadCacheProofTests(unittest.TestCase):
         with patch.dict(os.environ, {"ORB_READ_TTL": "inf"}):
             self.assertEqual(bridge._read_ttl(), 25.0)
 
+    def test_round1_astra_probes(self):
+        # F1: Oversized (>20000 chars) verdict report is never truncated in cache and still enforces head check.
+        head_a, head_b = "a" * 40, "b" * 40
+        big_report = ("x" * 21000) + f"\nCHECK: PASS {head_a}\nVERDICT: PASS"
+        bridge.remember("T-big-verdict", "p1", "AT-9 review #9")
+        with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": big_report}):
+            first = bridge.read_thread("T-big-verdict")
+            second = bridge.read_thread("T-big-verdict", head_b)
+        self.assertEqual(first["thread"]["status"], "completed")
+        self.assertNotIn("readText", bridge.registry()[1]["T-big-verdict"])
+        self.assertEqual(second["thread"]["status"], "preparing")
+        self.assertIn("requested head", second["items"][0]["text"])
+
+        # F2: Unrelated export error containing 'thread' and 'not found' stays retryable OrbError (not ThreadNotFound).
+        cfg_err_amp = self._fake_amp('echo "Failed to export thread: configuration file not found" >&2; exit 1')
+        with patch.dict(os.environ, {"AMP_BIN": cfg_err_amp}):
+            with self.assertRaises(od.OrbError) as ctx:
+                od.transcript("T-cfg")
+            self.assertNotIsInstance(ctx.exception, od.ThreadNotFound)
+        other_tid_amp = self._fake_amp('echo "Thread https://ampcode.com/threads/T-other does not exist." >&2; exit 1')
+        with patch.dict(os.environ, {"AMP_BIN": other_tid_amp}):
+            with self.assertRaises(od.OrbError) as ctx:
+                od.transcript("T-requested")
+            self.assertNotIsInstance(ctx.exception, od.ThreadNotFound)
+
+        # F3: Four immediate reads of a registered, uncached throttled thread only invoke export once (readAt TTL).
+        bridge.remember("T-throttle-burst", "p1", "ticket:o/r#9")
+        with patch.object(bridge.orb, "transcript", side_effect=od.ReadThrottled("amp threads export read-throttled")) as mock_tx:
+            statuses = [bridge.read_thread("T-throttle-burst")["thread"]["status"] for _ in range(4)]
+        self.assertEqual(statuses, ["running", "running", "running", "running"])
+        self.assertEqual(mock_tx.call_count, 1)
+        self.assertIn("readAt", bridge.registry()[1]["T-throttle-burst"])
+
 
 if __name__ == "__main__":
     unittest.main()

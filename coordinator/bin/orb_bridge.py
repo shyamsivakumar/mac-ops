@@ -154,7 +154,7 @@ def _cached_read(info):
     state, text, at = info.get("state"), info.get("readText"), info.get("readAt")
     if state in {"completed", "failed"} and isinstance(text, str):
         return state, text, True
-    if state == "running" and type(at) in (int, float):
+    if type(at) in (int, float):
         ttl = _read_ttl()
         delta = time.time() - at
         if ttl > 0 and -1.0 <= delta < ttl:
@@ -186,10 +186,13 @@ def _remember_read(thread, status, text):
             if prior.get("state") in {"completed", "failed"} and isinstance(prior.get("readText"), str):
                 return
             updated = dict(prior)
-            updated["readAt"] = time.time()
             if status in {"completed", "failed"}:
+                redacted = redact(text)
+                if len(redacted) > 20000:
+                    return
                 updated["state"] = status
-                updated["readText"] = redact(text)[:20000]
+                updated["readText"] = redacted
+            updated["readAt"] = time.time()
             rows[thread] = updated
             temp = Path(f"{path}.{os.getpid()}.{threading.get_ident()}.tmp")
             temp.write_text(json.dumps(rows))
@@ -224,6 +227,8 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
         # coordq reads `thread.error`, so the cooldown can name this reviewer.
         return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
     except orb.ReadThrottled:
+        if persist and info:
+            _remember_read(thread, "running", "")
         return thread_result(thread, "running", "", **known)
     except orb.ThreadNotFound as error:
         return thread_result(thread, "preparing", json.dumps({"code": "thread_not_found", "message": str(error)}), **known)
