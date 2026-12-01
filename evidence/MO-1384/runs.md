@@ -1,11 +1,14 @@
-# MO-1384 Runs
+# MO-1384 · Allow explicit payload modelSelection for rca/research/chore in coordq
 
-## Summary
-- Added `EXPLICIT_MODEL_TASK_TYPES = ("rca", "research", "chore")` and `explicit_model_ok()` in `coordinator/bin/coordq`.
-- Updated `with_model()` so explicit out-of-list `modelSelection` payloads for `rca`, `research`, and `chore` are accepted when well-formed, not `router` or `openai-api`, Amp-compatible (on orb-enabled repos), and unblocked (or deferred at enqueue).
-- Updated `rebalance_launch_args()` to preserve unblocked explicit selections while rerouting blocked explicit selections instead of dispatching into a blocked provider.
-- Kept strict list validation intact for `standard`, `fix`, `review`, `panel`, `ui`, `risky`, `design`, etc.
+## Baseline red (on origin/main `1a6097d4`)
+- `coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "morph", "model": "morph-dsv41flash"}})` refused with:
+  `refused: taskType 'rca' runs on a model from the build list, but the payload names {'instanceId': 'morph', 'model': 'morph-dsv41flash'}`.
 
-## Proof Run
-- `python3 -m unittest tests.test_coordq_explicit_model_proof`: verified explicit model acceptance for `rca`/`research`/`chore`, strict refusal for other task types, safety/block/Amp guards, and `rebalance_launch_args` preservation/rerouting.
-- Full fast check recorded in `evidence/MO-1384/check-proof.md`.
+## Round 1 -> Round 2 (Astra gate findings on `191f3cd7`)
+1. Checked unfiltered active blocks via `model_list.blocked_identities(table=None)` in both `with_model` and `rebalance_launch_args` so blocks on out-of-list explicit models (e.g. `morph:morph-dsv41flash`) are enforced; tested against a real temp `blocked.json` file without mocking `blocked_identities`.
+2. Rejected `task/*` model names in `explicit_model_ok` so non-router instances like `morph:task/bogus` cannot bypass router route validation.
+3. Replaced truthy `if not resolved.get("modelSelection"):` with `if "modelSelection" not in resolved or resolved["modelSelection"] is None:` so malformed empty values (`{}`, `""`, `[]`) are refused rather than silently treated as omitted.
+
+## Verification
+- `python3 -m unittest -v tests.test_coordq_explicit_model_proof tests.test_orb_amp_model_resolution_proof` -> 16/16 OK (0.056s)
+- `python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1384/check-proof.md` -> see `evidence/MO-1384/check-proof.md`.

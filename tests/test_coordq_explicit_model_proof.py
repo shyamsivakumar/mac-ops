@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -90,6 +93,35 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": bad_sel}, project=orb_proj)
             self.assertIsNone(res)
             self.assertIn("is not available on Amp", ref)
+            # Non-router instanceId with task/* model is refused even on orb repo
+            bogus_route = {"instanceId": "morph", "model": "task/bogus"}
+            res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": bogus_route}, project=orb_proj)
+            self.assertIsNone(res)
+            self.assertIn("runs on a model from the", ref)
+
+    def test_unconfigured_block_file_and_empty_model_selection_refused(self):
+        sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked_file = Path(tmp) / "blocked.json"
+            blocked_file.write_text(json.dumps({
+                "blocked": {
+                    "morph:morph-dsv41flash": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
+                }
+            }))
+            with patch.object(coordq.orb_bridge, "on", return_value=False), \
+                 patch.object(coordq.model_list, "blocked_path", return_value=blocked_file):
+                # Real blocked_models.json (without mocking blocked_identities) blocks unconfigured explicit model!
+                res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
+                self.assertIsNone(res)
+                self.assertIn("is blocked", ref)
+                # Rebalance also sees the unconfigured active block and reroutes away
+                rerouted = coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {})
+                self.assertNotEqual(rerouted["modelSelection"], sel)
+                # Empty dict modelSelection: {} is refused as malformed rather than treated as omitted
+                for bad in ({}, "", []):
+                    res, ref = coordq.with_model({"taskType": "rca", "modelSelection": bad})
+                    self.assertIsNone(res)
+                    self.assertIn("runs on a model from the", ref)
 
 
 if __name__ == "__main__":
