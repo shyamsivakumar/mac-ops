@@ -842,7 +842,8 @@ def gate_verdict(repo, number, head, base, ledger):
         return row if row and (row["thread"] or gate) == gate and passes(row["reply"]) else None
 
     reports = list(map(last_reply, finished)) if voted else [last_reply(current)]
-    reply = gate_vote.merge_reports(reports, head) if voted else reports[0]
+    valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
+    reply = gate_vote.merge_reports(valid_reports, head) if voted else reports[0]
     primary = read_verdict(reply)[0]
     if primary == "FAIL" and gate_score_on(repo, number):
         reply = second_pass(reply, repo, number, head, current, ledger)

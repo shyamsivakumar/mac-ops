@@ -83,6 +83,27 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
         )
         self.assertFalse(gate_policy.complete_pass(truncated, HEAD))
         self.assertFalse(gate_policy.complete_pass(gate_policy.pass_lines(truncated, HEAD), HEAD))
+        complete_ok = _verdict_reply("PASS", [])
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "receipts.json"
+            receipts.write_text(json.dumps({
+                f"gate:shyamsivakumar/alpha-agent#11:{HEAD}": "t-v1",
+                f"vote:shyamsivakumar/alpha-agent#11:{HEAD}:2": "t-v2",
+                f"vote:shyamsivakumar/alpha-agent#11:{HEAD}:3": "t-v3",
+                "voters:t-v1": 3,
+                "base:t-v1": "main",
+            }))
+            with patch.object(lane, "RECEIPTS", str(receipts)), \
+                 patch.object(lane, "gate_in_flight", return_value=False), \
+                 patch.object(lane, "gate_score_on", return_value=False):
+                with patch.object(lane, "last_reply", return_value=truncated):
+                    v_trunc, _, rep_trunc = lane.gate_verdict("shyamsivakumar/alpha-agent", 11, HEAD, "main", {})
+                with patch.object(lane, "last_reply", return_value=complete_ok):
+                    v_ok, _, rep_ok = lane.gate_verdict("shyamsivakumar/alpha-agent", 11, HEAD, "main", {})
+        self.assertEqual(v_trunc, "FAIL")
+        self.assertIn("only 0 carried", rep_trunc)
+        self.assertEqual(v_ok, "PASS")
+        self.assertIn("Merged gate review of 3 reports", rep_ok)
 
     def test_new_web_only_exempt_from_size_recut_and_strict_on_existing_changes(self):
         new_web = [
