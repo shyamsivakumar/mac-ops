@@ -3330,14 +3330,36 @@ def round_cap_report():
     return round_caps(ledger) if isinstance(ledger, dict) else None
 
 
-def gate_rounds_used(repo, number, ledger):
-    """True when the lane's ledger says a pull request used its rounds.
+KEEP_FIXING_LABEL = "gate:keep-fixing"
+ESCALATION_DECISION_RE = re.compile(
+    r"^\s*(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-    The count is the lane's: the failed reviews it recorded for the pull
-    request, and the fix rounds it already sent, whichever is larger. A
-    pull request at or over the cap is re-cut into smaller pull requests
-    or taken over by Shyam, so gatekeep queues no gate for it.
-    """
+
+def cap_waived(pr):
+    """True when the pull request carries the owner's keep-fixing label."""
+    return any(isinstance(label, dict) and label.get("name") == KEEP_FIXING_LABEL
+               for label in (pr.get("labels") or []))
+
+
+def escalation_decisions(comments, login):
+    """Count owner-authored PR comments that record a Coordinator escalation decision."""
+    if not login or not isinstance(comments, list):
+        return 0
+    total = 0
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        user = comment.get("user")
+        body = comment.get("body")
+        if isinstance(user, dict) and user.get("login") == login and isinstance(body, str) and ESCALATION_DECISION_RE.search(body):
+            total += 1
+    return total
+
+
+def gate_rounds_count(repo, number, ledger):
+    """The failed review rounds recorded for a pull request in the lane's ledger."""
     state = ledger.get(f"rounds:{repo}#{number}")
     if not isinstance(state, dict):
         state = {}
@@ -3346,8 +3368,20 @@ def gate_rounds_used(repo, number, ledger):
     except (TypeError, ValueError):
         count = 0
     prefix = f"fix:{repo}#{number}:"
-    count = max(count, sum(1 for key in ledger if key.startswith(prefix)))
-    return count >= GATE_ROUND_CAP
+    return max(count, sum(1 for key in ledger if key.startswith(prefix)))
+
+
+def gate_rounds_used(repo, number, ledger, extra=0):
+    """True when the lane's ledger says a pull request used its rounds.
+
+    The count is the lane's: the failed reviews it recorded for the pull
+    request, and the fix rounds it already sent, whichever is larger. A
+    pull request at or over the cap is re-cut into smaller pull requests
+    or taken over by Shyam, so gatekeep queues no gate for it unless
+    waived or granted an extra round by a recorded escalation decision.
+    """
+    bonus = extra if is_int(extra) and extra > 0 else 0
+    return gate_rounds_count(repo, number, ledger) >= GATE_ROUND_CAP + bonus
 
 
 def unreadable_ticket_reason(error, issue, body, title):
@@ -4060,11 +4094,38 @@ def gate_candidates(config, rounds=None):
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
+    cap_decisions = {}
+
+    def round_cap_blocked(repo, pr):
+        number = pr["number"]
+        cache_key = (repo, number)
+        if cache_key in cap_decisions:
+            return cap_decisions[cache_key]
+        if not gate_rounds_used(repo, number, rounds):
+            cap_decisions[cache_key] = False
+            return False
+        if cap_waived(pr):
+            cap_decisions[cache_key] = False
+            return False
+        if only is None:
+            cap_decisions[cache_key] = True
+            return True
+        try:
+            with timed("pr_reads"):
+                comments = gh_json(f"repos/{repo}/issues/{number}/comments?per_page=100", fresh=True)
+        except (GhReadError, ValueError):
+            extra = 0
+        else:
+            extra = escalation_decisions(comments, login)
+        blocked = gate_rounds_used(repo, number, rounds, extra=extra)
+        cap_decisions[cache_key] = blocked
+        return blocked
+
     def active_pr(repo, pr):
         if pr["draft"] or pr.get("state", "open") != "open":
             return False
         head, number = pr["head"]["sha"], pr["number"]
-        if gate_rounds_used(repo, number, rounds):
+        if round_cap_blocked(repo, pr):
             return False
         key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
         if repo in SIZE_STATUS_REPOS and queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
@@ -4096,7 +4157,7 @@ def gate_candidates(config, rounds=None):
             # The lane's round count is read before anything else, so a
             # pull request that used its reviews is skipped instead of
             # gated again on every new head (SRW#1338 was gated ten times).
-            if gate_rounds_used(repo, number, rounds):
+            if round_cap_blocked(repo, pr):
                 print(stamped(f"skip {repo}#{number}: at the gate round cap, no gate queued"),
                       file=sys.stderr)
                 yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
