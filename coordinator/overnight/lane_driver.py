@@ -575,15 +575,16 @@ def _thread_matches_pr(info, repo, number, head_ref, *, allow_branch=True):
     return bool(repo and number is not None and any(isinstance(r, dict) and r.get("repository") == repo and r.get("number") == number for r in refs))
 
 
-def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id=None, live_ids=(), max_reads=20):
+def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id=None, live_ids=(), exclude_ids=(), max_reads=20):
     """Match a builder thread for a PR by its branch, worktree branch, or linked PR."""
     head_ref = (pr.get("headRefName") or "").strip() if isinstance(pr, dict) else ""
     head_ref = "" if head_ref in ("main", "master") else head_ref
     number = pr.get("number") if isinstance(pr, dict) else None
     if not head_ref and not (repo and number is not None): return ""
-    live_set = set(live_ids or ())
+    live_set, excl = set(live_ids or ()), set(exclude_ids or ())
     cands = sorted(
         [t for t in (threads or []) if is_builder_thread_candidate(t)
+         and str(t["threadId"]) not in excl
          and not (project_id and t.get("projectId") and t["projectId"] != project_id)],
         key=lambda t: (str(t["threadId"]) in live_set, str(t.get("updatedAt") or "")), reverse=True,
     )

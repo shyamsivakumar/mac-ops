@@ -205,6 +205,19 @@ class BuilderBranchMatchProofTest(unittest.TestCase):
                 9999999999.0, {"p-mo": []}, {}, lane,
             )
             self.assertEqual(tid, "t-ok")
+        # Role-less live gate thread (recorded in receipts) with innocent title and linked PR is excluded across all paths.
+        gate_live = {
+            "ids": {"t-gate-id"}, "keys": set(),
+            "threads": [{"threadId": "t-gate-id", "projectId": "p-sts", "title": "Inspect changes", "branch": "t3/shared-branch",
+                         "linkedPullRequest": {"repository": repo, "number": 91}}],
+        }
+        receipts = {f"gate:{repo}#91:{'a' * 40}": "t-gate-id"}
+        with patch.object(overnight, "run", return_value=json.dumps({"threads": gate_live["threads"]})), \
+             patch.object(lane, "CFG", {repo: {"key": "STS", "projectId": "p-sts"}}):
+            tid_g, _ = overnight.resolve_pr_builder(
+                repo, pr, 90, receipts, gate_live, {repo: "STS"}, 9999999999.0, {}, {}, lane,
+            )
+            self.assertEqual(tid_g, "")
 
     def test_collect_items_loads_config_for_build_here_and_rejects_cross_project_live_branch(self):
         with tempfile.TemporaryDirectory() as tmp:
