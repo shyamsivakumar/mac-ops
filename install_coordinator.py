@@ -65,13 +65,60 @@ function sharedBlocked(): Set<string> {
 	if (!existsSync(SHARED_BLOCKS_PATH)) return new Set();
 	const blocked = JSON.parse(readFileSync(SHARED_BLOCKS_PATH, "utf8")).blocked;
 	if (typeof blocked !== "object" || blocked === null || Array.isArray(blocked)) throw new Error(`${SHARED_BLOCKS_PATH} must hold a blocked object`);
-	return new Set(Object.entries(blocked).filter(([, e]: [string, any]) => !(Number.isFinite(e?.expires_at) && e.expires_at <= Date.now() / 1000)).map(([key]) => key));
+	const now = Date.now() / 1000;
+	return new Set(Object.entries(blocked).filter(([, e]: [string, any]) => !(e?.cooldown === true && Number.isFinite(e?.expires_at) && e.expires_at <= now)).map(([key]) => key));
+}
+
+function recordSharedCooldown(key: string, errorMessage: string): void {
+	const id = SHARED_IDENTITIES[key];
+	if (!id) return;
+	try {
+		const data = existsSync(SHARED_BLOCKS_PATH) ? JSON.parse(readFileSync(SHARED_BLOCKS_PATH, "utf8")) : { blocked: {} };
+		const blocked = data?.blocked;
+		if (typeof blocked !== "object" || blocked === null || Array.isArray(blocked)) return;
+		const now = Math.floor(Date.now() / 1000);
+		const prev = blocked[id];
+		const ended = prev?.cooldown === true && Number.isFinite(prev?.expires_at) && prev.expires_at <= now;
+		const active = prev && typeof prev === "object" && !ended;
+		if (active && (!prev.cooldown || !Number.isFinite(prev.expires_at))) return;
+		const reason = errorMessage.slice(0, 200);
+		if (HARD_QUOTA.test(errorMessage) || QUOTA_LIKE.test(errorMessage)) {
+			const expires = now + Math.max(3600, Math.round(blockDuration(errorMessage) / 1000));
+			if (active && Number.isFinite(prev.expires_at) && prev.expires_at >= expires) return;
+			blocked[id] = { blocked_at: now, expires_at: expires, reason };
+		} else {
+			if (active && Number.isFinite(prev.probe_after) && prev.probe_after > now) return;
+			const strikes = active && Number.isFinite(prev.probe_after) ? (Number.isInteger(prev.strikes) && prev.strikes >= 1 ? prev.strikes : 1) + 1 : 1;
+			const delay = Math.min(900, 180 * 2 ** Math.min(strikes - 1, 6));
+			const expires = Math.max(now + Math.max(delay * 2, 900), active && Number.isFinite(prev.expires_at) ? prev.expires_at : 0);
+			blocked[id] = { cooldown: true, strikes, blocked_at: now, probe_after: now + delay, expires_at: expires, reason };
+		}
+		const temp = `${SHARED_BLOCKS_PATH}.${process.pid}.tmp`;
+		writeFileSync(temp, JSON.stringify({ ...data, blocked }));
+		renameSync(temp, SHARED_BLOCKS_PATH);
+	} catch (error) {
+		console.error(`task-router: could not update ${SHARED_BLOCKS_PATH}: ${error}`);
+	}
 }
 """
 SHARED_CHECK = (
     '\tif (sharedBlocked().has(SHARED_IDENTITIES[entry.key] ?? "")) return "blocked in the shared provider store";\n'
 )
 BLOCK_ANCHOR = "\tconst block = blocks[entry.key];\n"
+BLOCK_MODEL_ANCHOR = "function blockModel(key: string, errorMessage: string): void {\n"
+RECORD_SHARED_CALL = "\trecordSharedCooldown(key, errorMessage);\n"
+ROUTER_PATCHES = (
+    (
+        "\t\tconst limitHit = LIMIT.test(errorMessage) && !OVERLOADED.test(errorMessage);\n",
+        "\t\tconst limitHit = LIMIT.test(errorMessage) || OVERLOADED.test(errorMessage);\n",
+        "limitHit check",
+    ),
+    (
+        "\tconst entry = picked?.entry ?? soonestRateLimited(name, ctx);\n",
+        "\tconst entry = picked?.entry;\n",
+        "fail-fast entry selection",
+    ),
+)
 OWNERSHIP_PARAGRAPH = re.compile(r" \* Ownership:.*?\n \*\n", re.DOTALL)
 OWNERSHIP_TEXT = (
     " * Ownership: mac-ops install_coordinator.py regenerates the ROUTES table on every\n"
@@ -235,6 +282,16 @@ def task_router_text(text: str, routes: dict[str, list[str]], identities: dict[s
         if text.count(BLOCK_ANCHOR) != 1:
             raise RuntimeError("task-router.ts has no single place to check the shared provider store")
         text = text.replace(BLOCK_ANCHOR, SHARED_CHECK + BLOCK_ANCHOR)
+    if RECORD_SHARED_CALL not in text:
+        if text.count(BLOCK_MODEL_ANCHOR) != 1:
+            raise RuntimeError("task-router.ts has no single blockModel function")
+        text = text.replace(BLOCK_MODEL_ANCHOR, BLOCK_MODEL_ANCHOR + RECORD_SHARED_CALL)
+    for old, new, label in ROUTER_PATCHES:
+        if new in text:
+            continue
+        if text.count(old) != 1:
+            raise RuntimeError(f"task-router.ts has no single {label}")
+        text = text.replace(old, new)
     return text
 
 
