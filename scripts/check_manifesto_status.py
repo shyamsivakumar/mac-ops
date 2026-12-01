@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check harness-manifesto.md status table (P18, MO-1297 / #1023)."""
+"""Check harness-manifesto.md status table (P18, MO-1297 / #1023, MO-1466 / #1413)."""
 
 import argparse
 import re
@@ -7,10 +7,34 @@ import sys
 from pathlib import Path
 
 DEFAULT_PATH = Path.home() / "Code" / "llmwiki" / "source" / "docs" / "reference" / "harness-manifesto.md"
-VALID_STATUSES = ("Proven", "Planned", "Idea")
+VALID_STATUSES = ("Shipped", "Proven", "Planned", "Idea")
 EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
+_EVIDENCE_REL = r"(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z0-9]+"
+PR_REF_RE = re.compile(
+    r"(?!evidence/)(?!(?:pr|issue|issues|ticket)#)"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/)?"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*#[1-9]\d*",
+    re.I,
+)
+PR_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
+    r"[A-Za-z0-9_-][A-Za-z0-9._-]*/pull/[1-9]\d*",
+    re.I,
+)
+PR_NEG_RE = re.compile(
+    r"\b(?:unmerged|not(?:\s+yet)?\s+merged|not-merged|draft\s+pr|closed\s+without\s+merg\w*|"
+    r"pr\s+(?:is\s+)?(?:draft|open|unmerged|pending)|"
+    r"(?:no|without|missing)\s+(?:merged\s+)?pr)\b",
+    re.I,
+)
+PROOF_PATH_RE = re.compile(
+    rf"(?:(?:\./)?evidence/{_EVIDENCE_REL}"
+    rf"|https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
+    rf"[A-Za-z0-9_-][A-Za-z0-9._-]*/blob/[A-Za-z0-9_-][A-Za-z0-9._-]*/evidence/{_EVIDENCE_REL}(?:#[A-Za-z0-9._-]+)?)",
+    re.I,
+)
 RESULT_DEST_RE = re.compile(
     r"(?:https://github\.com/shyamsivakumar/(?:mac-ops|sams-llm-wiki)/(?:(?:blob|pull|commit)/[A-Za-z0-9._/#-]+|issues/\d+#issuecomment-\d+)"
     r"|(?:\./)?(?:evidence|coordinator/evals)/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)", re.I,
@@ -46,6 +70,44 @@ def has_valid_result_link(evidence):
     if any(RESULT_DEST_RE.fullmatch(dest.strip("<>")) for dest in MD_LINK_RE.findall(evidence)):
         return True
     return any(RESULT_DEST_RE.fullmatch(tok.strip("`'\"(),;<>:")) for tok in MD_LINK_RE.sub(" ", evidence).split())
+
+
+def _clean_token(tok):
+    return tok.lstrip("`'\"()[]<>:").rstrip(".`'\"()[]<>:")
+
+
+def _evidence_tokens(evidence):
+    for dest in MD_LINK_RE.findall(evidence):
+        yield dest.strip("<>"), True
+    for tok in re.split(r"[\s,;]+", MD_LINK_RE.sub(" ", evidence)):
+        cleaned = _clean_token(tok)
+        if cleaned:
+            yield cleaned, False
+
+
+def has_shipped_pr(evidence):
+    unlinked = re.sub(r"\[([^\]]*)\]\([^)\s]+\)", r"\1", evidence)
+    prose = " ".join(
+        tok for tok in re.split(r"[\s,;]+", unlinked)
+        if not PROOF_PATH_RE.fullmatch(_clean_token(tok))
+    )
+    if PR_NEG_RE.search(prose):
+        return False
+    return any(
+        PR_URL_RE.fullmatch(tok) or (not is_link and PR_REF_RE.fullmatch(tok))
+        for tok, is_link in _evidence_tokens(evidence)
+    )
+
+
+def has_proof_path(evidence):
+    return any(PROOF_PATH_RE.fullmatch(tok) for tok, _ in _evidence_tokens(evidence))
+
+
+def format_summary(counts):
+    parts = [f"{counts[s]} {s}" for s in ("Shipped", "Planned", "Idea")]
+    if counts.get("Proven"):
+        parts.append(f"{counts['Proven']} Proven")
+    return ", ".join(parts)
 
 
 def parse_manifesto(text):
@@ -112,11 +174,24 @@ def check_manifesto(path):
     target = Path(path)
     if not target.is_file():
         return {status: 0 for status in VALID_STATUSES}, [f"manifesto file not found: {target}"]
-    rows, errors = parse_manifesto(target.read_text(encoding="utf-8"))
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {status: 0 for status in VALID_STATUSES}, [f"manifesto file unreadable: {target} ({exc})"]
+    rows, errors = parse_manifesto(text)
     counts = {status: 0 for status in VALID_STATUSES}
     for lineno, pid, _, status, _, evidence in rows:
         if status in counts:
             counts[status] += 1
+        if status == "Shipped":
+            missing = []
+            if not has_shipped_pr(evidence):
+                missing.append("merged PR reference")
+            if not has_proof_path(evidence):
+                missing.append("proof path under evidence/")
+            if missing:
+                errors.append(f"line {lineno}: {pid} marked Shipped without {', '.join(missing)}")
+            continue
         if status != "Proven":
             continue
         missing = []
@@ -135,7 +210,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", nargs="?", default=str(DEFAULT_PATH), help="Path to harness-manifesto.md")
     counts, errors = check_manifesto(parser.parse_args(argv).path)
-    summary = f"{counts['Proven']} Proven, {counts['Planned']} Planned, {counts['Idea']} Idea"
+    summary = format_summary(counts)
     if errors:
         print(f"MANIFESTO_FAIL: {summary}\n" + "\n".join(f"  - {e}" for e in errors), file=sys.stderr)
         return 1
