@@ -431,6 +431,8 @@ def journal_alarm(path, alarm_id, event):
     if event is None:
         return
     fields = {"alarm": alarm_id, "board": str(path), "group": event[1]}
+    if event[0] == "alarm_raised" and getattr(_STATE, "raised_ids", None) is not None:
+        _STATE.raised_ids.add(alarm_id)
     if event[0] == "alarm_withdrawn":
         reason = event[2] if len(event) > 2 else "healed"
         fields.update(healed=(reason == "healed"), reason=reason)
@@ -643,7 +645,8 @@ def raised(state, alarm_id, cause, now=None):
     waits for an answer."""
     current = now or dt.datetime.now(dt.timezone.utc)
     key = key_of(alarm_id, cause)
-    state[key] = {"cause": cause_of(cause), "raised": stamp(current)}
+    paged = entry(state, key).get("paged")
+    state[key] = {"cause": cause_of(cause), "raised": stamp(current), **({"paged": paged} if paged else {})}
     return state[key]
 
 
@@ -661,6 +664,7 @@ def gone(state, alarm_id):
         if not isinstance(record, dict):
             continue
         record.pop("raised", None)
+        record.pop("paged", None)
 
 
 def decide(state, alarm_id, cause, now=None):
@@ -708,11 +712,11 @@ def decide_and_publish(alarm_id, cause, publish):
         # published anyway, and the fault is said out loud.
         return publish("unchecked") or "unchecked"
     try:
-        already_open = False
+        already_paged, state, key = False, None, key_of(alarm_id, cause)
         try:
             state = load_state()
             action = decide(state, alarm_id, cause)
-            already_open = bool(entry(state, key_of(alarm_id, cause)).get("raised"))
+            already_paged = bool(entry(state, key).get("paged"))
             if action == "raise":
                 raised(state, alarm_id, cause)
                 if not write_state(merge(load_state(), state)):
@@ -726,12 +730,20 @@ def decide_and_publish(alarm_id, cause, publish):
             # one.
         except (OSError, ValueError):
             action = "unchecked"
-        suppress = ("remove",) if action == "quiet" else (("raise",) if action == "raise" and already_open else ())
+        suppress = ("remove",) if action == "quiet" else (("raise",) if action == "raise" and already_paged else ())
+        prev_raised, raised_ids = getattr(_STATE, "raised_ids", None), set()
+        _STATE.raised_ids = raised_ids
         with _suppress(suppress):
             try:
-                return publish(action) or action
+                result = publish(action) or action
             except OSError:
                 return "failed"
+            finally:
+                _STATE.raised_ids = prev_raised
+        if alarm_id in raised_ids and isinstance(state, dict) and key in state:
+            state[key]["paged"] = stamp()
+            write_state(merge(load_state(), state))
+        return result
     finally:
         drop_lock(handle)
 
@@ -753,20 +765,23 @@ def forget_and_save(alarm_id, publish=None):
     try:
         with locked():
             state = load_state()
-            was_open = any(isinstance(r, dict) and r.get("raised")
+            was_open = any(isinstance(r, dict) and r.get("paged")
                            for k, r in state.items() if k.startswith(f"{alarm_id}|"))
             gone(state, alarm_id)
             written = write_state(merge(load_state(), state))
     except (OSError, ValueError):
         written = False
-    prev = (getattr(_STATE, "healed_ids", None), getattr(_STATE, "failed_ids", None))
     healed_ids, failed_ids = set(), set()
-    _STATE.healed_ids, _STATE.failed_ids = healed_ids, failed_ids
-    try:
-        if publish is not None:
+    if publish is not None:
+        # The board is cleaned whether the state was written or not: a
+        # mute state that could not be read or locked must not leave a
+        # stale alarm on the board.
+        prev = (getattr(_STATE, "healed_ids", None), getattr(_STATE, "failed_ids", None))
+        _STATE.healed_ids, _STATE.failed_ids = healed_ids, failed_ids
+        try:
             publish()
-    finally:
-        _STATE.healed_ids, _STATE.failed_ids = prev
+        finally:
+            _STATE.healed_ids, _STATE.failed_ids = prev
     if was_open and alarm_id not in healed_ids and alarm_id not in failed_ids:
         journal_alarm(board_for(DECISIONS_PATH, alarm_id), alarm_id,
                       ("alarm_withdrawn", "Coordinator", "healed"))

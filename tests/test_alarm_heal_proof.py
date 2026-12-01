@@ -239,6 +239,55 @@ class AlarmHealProofTest(unittest.TestCase):
         )
         self.assertTrue(rows[1]["data"].get("healed"))
 
+    def test_failed_first_publish_on_unreadable_board_still_pages_on_recovery(self):
+        """Major 1: if first publish fails on an unreadable board, recovery still emits the first alarm_raised."""
+        aid = "factory-watchdog"
+        cause = "gatekeep failing (last exit code 1)"
+
+        def publish_once():
+            return alarms.decide_and_publish(
+                aid,
+                cause,
+                lambda a: None
+                if alarms.board_update(
+                    self.board,
+                    aid,
+                    "raise" if a in ("raise", "unchecked") else "remove",
+                    self._item(aid, cause) if a in ("raise", "unchecked") else None,
+                )
+                == "wrote"
+                else "failed",
+            )
+
+        # Pass 1: board is unreadable -> publish fails, no alarm_raised, not marked paged.
+        self.board.write_text("{corrupt")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(publish_once(), "failed")
+        self.assertIn("board unreadable", stderr.getvalue())
+        self.assertEqual(alarm_rows(self.jdir), [])
+
+        # If it heals before ever paging, no phantom heal is journaled.
+        self.board.write_text(json.dumps({"items": []}))
+        alarms.forget_and_save(aid, lambda: alarms.board_update(self.board, aid, "remove"))
+        self.assertEqual(alarm_rows(self.jdir), [])
+
+        # Re-trigger failure on unreadable board, then recover -> MUST emit the first alarm_raised!
+        self.board.write_text("{corrupt")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(publish_once(), "failed")
+        self.board.write_text(json.dumps({"items": []}))
+        self.assertEqual(publish_once(), "raise")
+        self.assertEqual([i["id"] for i in json.loads(self.board.read_text())["items"]], [aid])
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # Subsequent hold pass does not re-page; heal emits 1 heal.
+        self.assertEqual(publish_once(), "raise")
+        alarms.forget_and_save(aid, lambda: alarms.board_update(self.board, aid, "remove"))
+        rows = alarm_rows(self.jdir)
+        self.assertEqual([r["event"] for r in rows], ["alarm_raised", "alarm_withdrawn"])
+        self.assertTrue(rows[1]["data"].get("healed"))
+
     def test_reconcile_raise_hold_heal_come_back(self):
         """Pass-level reconcile withdraws healed alarms on first clear pass."""
         aid = "lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-1867"
