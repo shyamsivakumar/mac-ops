@@ -2518,6 +2518,8 @@ def cmd_close(a):
     if failed:
         if getattr(a, "dry_run", False):
             raise Refuse("the close checklist failed; the ticket stays open")
+        if all(item.get("unknown") for item in failed):
+            die(f"{repo}#{number} close checklist could not be read; rerun ticket close")
         body = close_check.report(items, f"{repo}#{number}")
         item = {"id": f"close-check-{repo.split('/')[1]}-{number}-{a.pr}", "group": "Coordinator", "kind": "action",
                 "title": f"{repo}#{number} close checklist failed after #{a.pr} merged: review and follow up",
@@ -2960,6 +2962,8 @@ def main():
     a = p.parse_args()
     try:
         a.fn(a)
+    except Refuse as e:
+        die(f"refused: {e}", 2)
     except GhError as e:
         die(f"gh failed ({e.kind}): {e}")
 

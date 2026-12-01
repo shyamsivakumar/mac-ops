@@ -2017,15 +2017,34 @@ def settle_ticket_threads(repo, number, issue, ledger):
             ledger[lkey] = "settled"
 
 
+CLOSE_TRANSIENT_RETRIES = 3
+
+
 def close_after_merge(repo, number, head, issue, gate, ledger):
     lkey = f"after-merge:{repo}#{number}:{head}"
+    tkey = f"close-retries:{repo}#{number}:{head}"
     try:
         after_merge(repo, number, head, issue, gate)
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        err_text = f"{getattr(exc, 'output', '') or ''}\n{getattr(exc, 'stderr', '') or ''}".lower()
+        permanent = (isinstance(exc, subprocess.CalledProcessError)
+                     and (exc.returncode == 2 or "refused:" in err_text)
+                     and "timed out" not in err_text
+                     and "t3 call " not in err_text)
+        transient = isinstance(exc, subprocess.TimeoutExpired) or not permanent
+        tries = int(ledger.get(tkey, 0) or 0) + 1
+        if transient and tries < CLOSE_TRANSIENT_RETRIES:
+            ledger[tkey] = tries
+            print(f"{CFG.get(repo, {}).get('key', repo):5} #{number}: transient close failure ({tries}/{CLOSE_TRANSIENT_RETRIES}), will retry")
+            return False
+        ledger.pop(tkey, None)
         ledger[lkey] = "close failed"
-        publish_decision(close_failed_item(repo, number, head, issue,
-                                           failed_checklist_lines(repo, number, issue, exc)))
+        failed = (failed_checklist_lines(repo, number, issue, exc)
+                  if isinstance(exc, subprocess.CalledProcessError)
+                  else [f"ticket close timed out: {exc}"])
+        publish_decision(close_failed_item(repo, number, head, issue, failed))
         return False
+    ledger.pop(tkey, None)
     ledger[lkey] = "closed"
     settle_ticket_threads(repo, number, issue, ledger)
     try:

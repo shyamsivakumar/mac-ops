@@ -229,18 +229,46 @@ def scope_tokens(body):
     return {token for token in tokens if not token_matches_any(token, excluded)}
 
 
+DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
+EXT_EXCLUSION = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.[A-Za-z][A-Za-z0-9_-]{0,15}" + _FILE_END)
+BACKTICK_TOKEN = re.compile(r"`([^`\r\n]+)`")
+BARE_EXCLUSION_FILE = re.compile(
+    _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|README|LICENSE|CHANGELOG|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|NOTICE|CNAME)\b")
+STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
+EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e"})
+
+
 def exclusion_tokens(text):
     """The files and paths the ticket excludes."""
-    tokens = set()
+    tokens, prose_lines = set(), []
     text = token_text(text)
-    for match in PATH_TOKEN.finditer(text):
-        token = strip_token(match.group(0))
-        if token and "://" not in token:
+
+    def add(raw, quoted=False):
+        token = raw.strip()
+        if token and "://" not in token and (quoted or token.lower() not in EXCLUSION_NOOPS):
             tokens.add(token)
-    for match in FILE_TOKEN.finditer(text):
-        tokens.add(strip_token(match.group(0)))
-    for match in DOCKERFILE_TOKEN.finditer(text):
-        tokens.add(strip_token(match.group(0)))
+
+    for match in BACKTICK_TOKEN.finditer(text):
+        add(match.group(1), quoted=True)
+    for raw_line in BACKTICK_TOKEN.sub(" ", text).splitlines():
+        remainder = []
+        for part in re.sub(r"^\s*(?:[-*+]\s+)?", "", raw_line).strip().split(","):
+            piece = part.strip()
+            if len(piece) > 4 and piece[:2] == piece[-2:] and piece[:2] in ("**", "__"):
+                piece = piece[2:-2].strip()
+            piece = piece.rstrip(".,;:")
+            if len(piece) > 2 and piece[0] == "(" and piece[-1] == ")":
+                piece = piece[1:-1].strip()
+            if piece and STANDALONE_EXCLUSION.fullmatch(piece):
+                add(piece)
+            elif part.strip():
+                remainder.append(part)
+        if remainder:
+            prose_lines.append(",".join(remainder))
+    prose = "\n".join(prose_lines)
+    for pattern in (PATH_TOKEN, EXT_EXCLUSION, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
+        for match in pattern.finditer(prose):
+            add(strip_token(match.group(0)))
     return tokens
 
 
@@ -252,12 +280,14 @@ def token_matches_any(token, tokens):
     not reach `src/config.py`. A bare name carries no directory, so it
     names any token that ends with it.
     """
+    t_norm = re.sub(r"^(?:\./)+", "", token)
     for other in tokens:
-        if token == other:
+        o_norm = re.sub(r"^(?:\./)+", "", other)
+        if t_norm == o_norm:
             return True
         if "/" in token and "/" in other:
             continue
-        if token.rsplit("/", 1)[-1] == other.rsplit("/", 1)[-1]:
+        if t_norm.rsplit("/", 1)[-1] == o_norm.rsplit("/", 1)[-1]:
             return True
     return False
 
@@ -342,18 +372,25 @@ def named_sources(changed, tokens=None):
             if not path.startswith("evidence/") and not path.startswith("tests/")]
 
 
-def token_matches(path, token):
+def token_matches(path, token, *, match_dir=False):
     """Does a token name this file?
 
     A token names a file when it is the file, a directory that holds it,
     a glob that matches it, or the file's own name.
     """
+    qualified = "/" in token
+    target = token
+    while target.startswith("./"):
+        target = target[2:]
     base = os.path.basename(path)
-    if any(char in token for char in "*?["):
-        return fnmatch.fnmatch(path, token) or fnmatch.fnmatch(base, token)
-    if "/" in token:
-        return path == token or path.startswith(token.rstrip("/") + "/")
-    return base == token
+    if path == target or (not qualified and base == target):
+        return True
+    if (qualified or match_dir) and target and path.startswith(target.rstrip("/") + "/"):
+        return True
+    if "*" in target or "?" in target:
+        pattern = target.replace("[", "[[]")
+        return fnmatch.fnmatchcase(path, pattern) or (not qualified and fnmatch.fnmatchcase(base, pattern))
+    return False
 
 
 def names_a_scope(tokens):
@@ -376,15 +413,16 @@ def names_a_scope(tokens):
     return False
 
 
-def item_scope(body, files, evidence="", error=""):
+def item_scope(body, files, evidence="", error="", *, strict=True):
     """Item 1: the diff stays inside the ticket's stated scope.
 
     The ticket is the only authority for the scope. A pull request cannot
     widen the scope of the ticket that asked for the change, so nothing in
-    the pull request body is read here. When the ticket names no file in
-    this repository the scope cannot be judged, and an unjudged scope
-    authorizes no close: the item fails. The evidence that travels is the
-    evidence of this ticket, never another ticket's.
+    the pull request body is read here. In mac-ops (strict=True) every
+    changed file must be named by the ticket or sit in its own evidence
+    directory. Outside mac-ops (strict=False), explicit exclusions and
+    unreadable diffs still block the close, while non-excluded companion
+    files reviewed by the gate do not leave a merged ticket open.
     """
     if error:
         return {"item": "scope", "status": FAIL, "required": True, "unknown": True,
@@ -392,12 +430,15 @@ def item_scope(body, files, evidence="", error=""):
                            f"cannot be judged: {error}")}
     permission, exclusion = scope_texts(body)
     excluded = exclusion_tokens(exclusion)
-    blocked = [path for path in files if any(token_matches(path, token) for token in excluded)]
+    blocked = [path for path in files if any(token_matches(path, token, match_dir=True) for token in excluded)]
     if blocked:
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": "the ticket excludes it: " + ", ".join(sorted(blocked))}
     tokens = scope_tokens(body)
     if not tokens or not names_a_scope(tokens):
+        if not strict:
+            return {"item": "scope", "status": PASS, "required": True,
+                    "detail": "no excluded files changed (product repo scope reviewed by gate)"}
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": ("the ticket names no file in this repository, so the scope cannot be "
                            "judged: the ticket has to name the files it changes")}
@@ -407,6 +448,10 @@ def item_scope(body, files, evidence="", error=""):
         if not ok:
             outside.append(path)
     if outside:
+        if not strict:
+            return {"item": "scope", "status": PASS, "required": True,
+                    "detail": ("no excluded files changed (product repo scope reviewed by gate; "
+                               "additional files: " + ", ".join(sorted(outside)) + ")")}
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": "outside the ticket's stated scope: " + ", ".join(sorted(outside))}
     return {"item": "scope", "status": PASS, "required": True,
@@ -443,7 +488,7 @@ def latest_status(statuses, context):
 
 
 def item_agent_check(repo, head, pr_body, statuses):
-    if repo == SRW_REPO:
+    if (repo or "").lower() == SRW_REPO.lower():
         status = latest_status(statuses, SRW_CHECK_CONTEXT)
         state = status.get("state") if status else "missing"
         return {"item": "proof file", "status": PASS if state == "success" else FAIL, "required": True,
@@ -541,8 +586,11 @@ def proof_rows(text):
 def item_checks(state, text):
     """Item 3: every check the proof file lists passed."""
     if state != proof_file.FOUND:
-        return {"item": "checks", "status": SKIPPED, "required": True,
+        item = {"item": "checks", "status": SKIPPED, "required": True,
                 "detail": "there is no proof file to read"}
+        if state != proof_file.MISSING:
+            item["unknown"] = True
+        return item
     rows = proof_rows(text)
     if not rows:
         return {"item": "checks", "status": FAIL, "required": True,
@@ -568,7 +616,7 @@ def item_cost(body, report_state, detail=""):
         return {"item": "cost note", "status": SKIPPED, "required": False,
                 "detail": f"the MO-1068 cost report ({COST_REPORT}) does not exist yet"}
     if report_state == "unknown":
-        return {"item": "cost note", "status": FAIL, "required": True,
+        return {"item": "cost note", "status": FAIL, "required": True, "unknown": True,
                 "detail": (f"the lookup of the cost report did not answer, so the cost note "
                            f"cannot be confirmed: {detail}")}
     if COST_NOTE.search(body or ""):
@@ -578,7 +626,7 @@ def item_cost(body, report_state, detail=""):
             "detail": "the cost report exists, but the pull request body carries no cost note"}
 
 
-def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None):
+def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True):
     """The four items, in the order the checklist reads them.
 
     Outside mac-ops, repo_items is the (proof, checks) pair that replaces
@@ -588,7 +636,7 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
                                              item_checks(proof_state, proof_text))
     return [
         item_scope(body, files if scope_files is None else scope_files,
-                   evidence_dir(proof_path), scope_error),
+                   evidence_dir(proof_path), scope_error, strict=strict_scope),
         proof_item,
         checks_item,
         item_cost(pr_body, report_state, report_detail),
@@ -738,14 +786,16 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     proof_path = proof_file.path_for(ticket_key(title), number)
     repo_items = None
     state, text, proof_detail = proof_file.MISSING, None, ""
-    if repo == MAC_OPS_REPO:
+    is_mac_ops = (repo or "").lower() == MAC_OPS_REPO.lower()
+    is_srw = (repo or "").lower() == SRW_REPO.lower()
+    if is_mac_ops:
         if reader is None:
             state, text = proof_file.fetch(repo, proof_path, merge)
         else:
             state, text = reader(proof_path, merge)
     else:
         head = pull["headRefOid"]
-        statuses = (status_reader or fetch_statuses)(repo, head) if repo == SRW_REPO else []
+        statuses = (status_reader or fetch_statuses)(repo, head) if is_srw else []
         repo_items = (item_agent_check(repo, head, pull.get("body"), statuses),
                       item_checks_skipped(repo))
     proof_unknown = False
@@ -755,17 +805,20 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
         proof_detail = (f"the proof file at {proof_path} is not part of this change: the pull "
                         "request does not change it, so it is an earlier run's proof")
         proof_unknown = bool(files_error)
-    if reader is None:
+    if not is_mac_ops:
+        report, report_detail = "absent", ""
+    elif reader is None:
         report, report_detail = report_state(repo, merge)
     else:
         found, _ = reader(COST_REPORT, merge)
         report = {"found": "exists", "missing": "absent"}.get(found, "unknown")
         report_detail = ""
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
-                      report_detail, proof_detail, scope_files, files_error, repo_items)
+                      report_detail, proof_detail, scope_files, files_error, repo_items,
+                      strict_scope=is_mac_ops)
     if proof_unknown:
         for item in items:
-            if item["item"] == "proof file":
+            if item["item"] in ("proof file", "checks"):
                 item["unknown"] = True
     return {"repo": repo, "pr": pr, "issue": number, "merge": merge, "files": files, "items": items}
 
