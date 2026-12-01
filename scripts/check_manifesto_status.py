@@ -11,22 +11,35 @@ VALID_STATUSES = ("Shipped", "Proven", "Planned", "Idea")
 EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
-_EVIDENCE_REL = r"(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)*[A-Za-z0-9_-][A-Za-z0-9._-]*\.[A-Za-z0-9]+"
+_SEG = r"[A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?"
+_EVIDENCE_REL = rf"(?:{_SEG}/)*{_SEG}"
 PR_REF_RE = re.compile(
     r"(?!evidence/)(?!(?:pr|issue|issues|ticket)#)"
-    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/)?"
-    r"[A-Za-z0-9][A-Za-z0-9._-]*#[1-9]\d*",
+    r"(?:(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/)?"
+    r"(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]*)#(?P<num>[1-9]\d*)",
     re.I,
 )
 PR_URL_RE = re.compile(
-    r"https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
-    r"[A-Za-z0-9_-][A-Za-z0-9._-]*/pull/[1-9]\d*",
+    r"https://github\.com/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/"
+    r"(?P<repo>[A-Za-z0-9_-][A-Za-z0-9._-]*)/pull/(?P<num>[1-9]\d*)",
     re.I,
 )
+ISSUE_URL_RE = re.compile(
+    r"https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
+    r"(?P<repo>[A-Za-z0-9_-][A-Za-z0-9._-]*)/issues/(?P<num>[1-9]\d*)",
+    re.I,
+)
+RANGE_REF_RE = re.compile(
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/)?"
+    r"(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]*)#(?P<start>[1-9]\d*)`?\s*[–—-]\s*`?#(?P<end>[1-9]\d*)",
+    re.I,
+)
+SUPERSEDES_RE = re.compile(r"\b(?:supersedes|replaces)\b[^,;.)]*", re.I)
 PR_NEG_RE = re.compile(
-    r"\b(?:unmerged|not(?:\s+yet)?\s+merged|not-merged|draft\s+pr|closed\s+without\s+merg\w*|"
-    r"pr\s+(?:is\s+)?(?:draft|open|unmerged|pending)|"
-    r"(?:no|without|missing)\s+(?:merged\s+)?pr)\b",
+    r"\b(?:unmerged|not(?:\s+yet)?\s+merged|not-merged|closed\s+without\s+merg\w*|"
+    r"(?:draft|open|pending|unmerged)\s+pr|pr\s+(?:is\s+)?(?:draft|open|unmerged|pending)|"
+    r"(?:no|without|missing)\s+(?:merged\s+)?pr|"
+    r"(?:issue|ticket)\s+(?:only\b|[`'\"(\[]*(?:[A-Za-z0-9._/-]*#\d+|https://)))\b",
     re.I,
 )
 PROOF_PATH_RE = re.compile(
@@ -85,18 +98,36 @@ def _evidence_tokens(evidence):
             yield cleaned, False
 
 
-def has_shipped_pr(evidence):
-    unlinked = re.sub(r"\[([^\]]*)\]\([^)\s]+\)", r"\1", evidence)
-    prose = " ".join(
-        tok for tok in re.split(r"[\s,;]+", unlinked)
-        if not PROOF_PATH_RE.fullmatch(_clean_token(tok))
-    )
-    if PR_NEG_RE.search(prose):
-        return False
-    return any(
-        PR_URL_RE.fullmatch(tok) or (not is_link and PR_REF_RE.fullmatch(tok))
-        for tok, is_link in _evidence_tokens(evidence)
-    )
+def _ticket_refs(ticket):
+    refs = set()
+    for m in RANGE_REF_RE.finditer(ticket):
+        start, end = int(m.group("start")), int(m.group("end"))
+        if start <= end and end - start <= 1000:
+            repo = m.group("repo").lower()
+            refs.update((repo, n) for n in range(start, end + 1))
+    for tok, is_link in _evidence_tokens(ticket):
+        m = ISSUE_URL_RE.fullmatch(tok) or (None if is_link else PR_REF_RE.fullmatch(tok))
+        if m:
+            refs.add((m.group("repo").lower(), int(m.group("num"))))
+    return refs
+
+
+def has_shipped_pr(evidence, ticket=""):
+    ticket_refs = _ticket_refs(ticket) if ticket else set()
+    for raw_clause in re.split(r"(?:[;\n|]+|\.(?=\s|$)|,(?=\s))", evidence):
+        clause = SUPERSEDES_RE.sub(" ", raw_clause)
+        unlinked = re.sub(r"\[([^\]]*)\]\([^)\s]+\)", r"\1", clause)
+        prose = " ".join(
+            tok for tok in re.split(r"[\s,;]+", unlinked)
+            if not PROOF_PATH_RE.fullmatch(_clean_token(tok))
+        )
+        if PR_NEG_RE.search(prose):
+            continue
+        for tok, is_link in _evidence_tokens(clause):
+            m = PR_URL_RE.fullmatch(tok) or (None if is_link else PR_REF_RE.fullmatch(tok))
+            if m and (m.group("repo").lower(), int(m.group("num"))) not in ticket_refs:
+                return True
+    return False
 
 
 def has_proof_path(evidence):
@@ -180,12 +211,12 @@ def check_manifesto(path):
         return {status: 0 for status in VALID_STATUSES}, [f"manifesto file unreadable: {target} ({exc})"]
     rows, errors = parse_manifesto(text)
     counts = {status: 0 for status in VALID_STATUSES}
-    for lineno, pid, _, status, _, evidence in rows:
+    for lineno, pid, _, status, ticket, evidence in rows:
         if status in counts:
             counts[status] += 1
         if status == "Shipped":
             missing = []
-            if not has_shipped_pr(evidence):
+            if not has_shipped_pr(evidence, ticket):
                 missing.append("merged PR reference")
             if not has_proof_path(evidence):
                 missing.append("proof path under evidence/")

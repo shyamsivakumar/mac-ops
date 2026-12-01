@@ -64,13 +64,15 @@ class ManifestoShippedProofTests(unittest.TestCase):
                 "`mac-ops#1333`, `shyamsivakumar/mac-ops#1334`, "
                 "`evidence/MO-1006/check-proof.md`, `evidence/MO-1006/unmerged-pr-fix.md`",
             ),
+            "P7": ("Shipped", "`mac-ops#1007`", "`mac-ops#1335` `evidence/LICENSE` (supersedes unmerged PR)"),
+            "P8": ("Shipped", "`mac-ops#1008`", "`mac-ops#1336`, open PR `mac-ops#1421`, `evidence/MO-224/armed`"),
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_manifesto(tmp, overrides)
             rc, out, err = _run_cli(path)
         self.assertEqual(rc, 0, err)
         self.assertEqual(err, "")
-        self.assertEqual(out.strip(), "MANIFESTO_OK: 6 Shipped, 7 Planned, 14 Idea")
+        self.assertEqual(out.strip(), "MANIFESTO_OK: 8 Shipped, 5 Planned, 14 Idea")
         self.assertNotIn("Proven", out)
 
     def test_shipped_missing_pr_or_proof_reports_line_number_and_reason(self):
@@ -106,20 +108,42 @@ class ManifestoShippedProofTests(unittest.TestCase):
             "unmerged mac-ops#1328, evidence/MO-1001/check-proof.md",
             "mac-ops#1328 (not merged), evidence/MO-1001/check-proof.md",
             "mac-ops#1328 (not yet merged), evidence/MO-1001/check-proof.md",
+            "open PR mac-ops#1421 evidence/a.md",
+            "pending PR mac-ops#1421, evidence/a.md",
             "draft PR mac-ops#1328, evidence/MO-1001/check-proof.md",
             "mac-ops#1328 (PR is open), evidence/MO-1001/check-proof.md",
             "mac-ops#1328 (closed without merging), evidence/MO-1001/check-proof.md",
             "[unmerged PR](https://github.com/shyamsivakumar/mac-ops/pull/1328), evidence/MO-1001/check-proof.md",
+            "issue mac-ops#1413, evidence/a.md",
+            "issue `mac-ops#1413`, evidence/a.md",
+            "ticket mac-ops#1413, evidence/a.md",
+            "supersedes unmerged PR mac-ops#1300, evidence/a.md",
         ]
         for ev in bad_pr_evidences:
             with self.subTest(evidence=ev):
                 self.assertFalse(cms.has_shipped_pr(ev))
 
+    def test_shipped_rejects_ticket_issue_ref_and_open_pr_in_manifesto(self):
+        overrides = {
+            "P1": ("Shipped", "`mac-ops#1413`", "mac-ops#1413 evidence/a.md"),
+            "P2": ("Shipped", "`mac-ops#877`–`#883`", "shyamsivakumar/mac-ops#880, evidence/a.md"),
+            "P3": ("Shipped", "`mac-ops#1413`", "open PR mac-ops#1421 evidence/a.md"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_manifesto(tmp, overrides)
+            rc, out, err = _run_cli(path)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("line 5: P1 marked Shipped without merged PR reference", err)
+        self.assertIn("line 6: P2 marked Shipped without merged PR reference", err)
+        self.assertIn("line 7: P3 marked Shipped without merged PR reference", err)
+
     def test_shipped_rejects_bad_proof_paths(self):
         bad_proof_evidences = [
             "mac-ops#1328, evidence/",
             "mac-ops#1328, evidence/MO-1001/",
-            "mac-ops#1328, evidence/MO-1001",
+            "mac-ops#1328, evidence/.",
+            "mac-ops#1328, evidence/..",
             "mac-ops#1328, evidence/../README.md",
             "mac-ops#1328, evidence/MO-1001/../README.md",
             "mac-ops#1328, docs/MO-1001/check-proof.md",
