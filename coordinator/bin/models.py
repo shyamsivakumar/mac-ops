@@ -54,6 +54,8 @@ VENDOR_PREFIXES = (
 ROUTER_INSTANCE = "router"
 ROUTE_PREFIX = "task/"
 DEFAULT_CHAIN = "standard"
+COOLDOWN_BASE_SECONDS = 180
+COOLDOWN_MAX_SECONDS = 900
 
 
 class ModelsError(ValueError):
@@ -94,6 +96,10 @@ def validate(data):
                 types = entry.get(key, [])
                 if not (isinstance(types, list) and all(nonempty_string(t) for t in types)):
                     raise ModelsError(f"models.json {name} entry {key} must be a list of task types: {entry!r}")
+            if "maxConcurrent" in entry:
+                cap = entry["maxConcurrent"]
+                if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+                    raise ModelsError(f"models.json {name} entry maxConcurrent must be a positive integer: {entry!r}")
             if is_router(entry):
                 validate_router(entry, name)
             if entry["id"] in seen:
@@ -375,6 +381,10 @@ def selection_of(key):
         for entry in entries(name):
             if identity(entry["selection"]) == key:
                 return entry["selection"]
+            if is_router(entry):
+                for model in chain_models(entry):
+                    if pi_identity(model) == key:
+                        return {"instanceId": "pi", "model": model}
     instance, _, model = key.partition(":")
     return {"instanceId": instance, "model": model}
 
@@ -415,6 +425,94 @@ def block_provider(selection, expires_at, now=None, cooldown=False):
             entry["cooldown"] = True
         data["blocked"] = {**blocked, key: entry}
         write_blocked(file_path, data)
+
+
+def _finite_number(value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _cooldown_delay(strikes, base_seconds, max_seconds):
+    step = max(0, int(strikes) - 1)
+    return min(max_seconds, base_seconds * (2 ** min(step, 6)))
+
+
+def cool_provider(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
+                  max_seconds=COOLDOWN_MAX_SECONDS, reason=None, force_escalate=False):
+    """Record or escalate an exponential-backoff probeable cooldown.
+
+    Manual blocks and non-cooldown quota blocks are preserved untouched.
+    Concurrent failures while a probe window is still in the future coalesce
+    instead of escalating strikes prematurely. Returns the probe delay in
+    seconds, or None when an existing stronger block was kept.
+    """
+    key = identity(selection)
+    base = _finite_number(base_seconds)
+    cap = _finite_number(max_seconds)
+    if not key or base is None or cap is None or base <= 0 or cap < base:
+        raise ModelsError(f"cool_provider needs a selection and positive bounds: {selection!r}")
+    now = time.time() if now is None else now
+    file_path = blocked_path()
+    with blocked_lock():
+        try:
+            data = read_blocked_file(file_path)
+        except ModelsError as e:
+            print(f"models: refusing to write {file_path}: {e}", file=sys.stderr)
+            raise
+        blocked = data["blocked"]
+        existing = blocked.get(key)
+        if key in blocked and not ended_cooldown(existing, now):
+            if not (isinstance(existing, dict) and existing.get("cooldown")) or expiry(existing) == math.inf:
+                return None
+            prev_probe = _finite_number(existing.get("probe_after"))
+            prev_strikes = existing.get("strikes")
+            have_strikes = isinstance(prev_strikes, int) and not isinstance(prev_strikes, bool) and prev_strikes >= 1
+            if prev_probe is not None and prev_probe > now and not force_escalate:
+                return max(0.0, prev_probe - now)
+            strikes = (prev_strikes if have_strikes else 1) + 1 if prev_probe is not None else 1
+        else:
+            strikes = 1
+        delay = _cooldown_delay(strikes, base, cap)
+        expires_at = now + max(delay * 2, cap)
+        if isinstance(existing, dict) and expiry(existing) != math.inf and expiry(existing) > expires_at:
+            expires_at = expiry(existing)
+        entry = {**(existing if isinstance(existing, dict) else {}),
+                 "cooldown": True, "strikes": strikes, "blocked_at": now,
+                 "probe_after": now + delay, "expires_at": expires_at}
+        if reason:
+            entry["reason"] = str(reason)
+        data["blocked"] = {**blocked, key: entry}
+        write_blocked(file_path, data)
+        return delay
+
+
+def extend_cooldown(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
+                    max_seconds=COOLDOWN_MAX_SECONDS):
+    """Back off an active cooldown after a recovery probe fails."""
+    return cool_provider(selection, now=now, base_seconds=base_seconds,
+                         max_seconds=max_seconds, force_escalate=True)
+
+
+def due_cooldown_probes(now=None):
+    """Probeable cooldown identities whose `probe_after` timestamp has passed."""
+    now = time.time() if now is None else now
+    blocked = read_blocked_file(blocked_path())["blocked"]
+    due = []
+    for key in sorted(set(blocked) & known_identities()):
+        entry = blocked[key]
+        if not isinstance(entry, dict) or not entry.get("cooldown"):
+            continue
+        if expiry(entry) == math.inf or ended_cooldown(entry, now):
+            continue
+        probe_after = _finite_number(entry.get("probe_after"))
+        if probe_after is not None and probe_after <= now:
+            due.append(key)
+    return due
 
 
 def write_blocked(file_path, data):
@@ -477,13 +575,45 @@ def in_order(list_name, preferred=None, task_type=None, table=None):
     return sorted(listed, key=rank)
 
 
-def first_available(list_name, preferred=None, blocked=None, task_type=None):
-    """The first entry that is not blocked, or None when every entry is."""
+def load_of(entry, active_counts):
+    """Count active threads attributed to `entry` in an identity->count map."""
+    if not active_counts:
+        return 0
+    keys = set(entry_identities(entry)) | {identity(entry["selection"])}
+    if is_router(entry):
+        instance = entry["selection"]["instanceId"]
+        keys |= {f"{instance}:{chain}" for chain in entry.get("chains") or {}}
+    total = 0
+    for key in keys:
+        count = active_counts.get(key, 0)
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            total += count
+    return total
+
+
+def first_available(list_name, preferred=None, blocked=None, task_type=None, active_counts=None):
+    """The first entry that is not blocked, or None when every entry is.
+
+    When `active_counts` is given and no explicit `preferred` entry matches,
+    picks the least-utilized unblocked entry by `(at_cap, load / cap, rank)`
+    so concurrent launches spread dynamically across subscriptions.
+    """
     blocked = blocked_identities() if blocked is None else blocked
-    for entry in in_order(list_name, preferred, task_type):
-        if not entry_blocked(entry, blocked):
-            return entry
-    return None
+    unblocked = [e for e in in_order(list_name, preferred, task_type) if not entry_blocked(e, blocked)]
+    if not unblocked:
+        return None
+    if not active_counts or (preferred is not None and unblocked[0]["id"] == preferred):
+        return unblocked[0]
+
+    def score(item):
+        rank, entry = item
+        load = load_of(entry, active_counts)
+        cap = entry.get("maxConcurrent")
+        at_cap = cap is not None and load >= cap
+        ratio = (load / cap) if cap else float(load)
+        return (at_cap, ratio, rank)
+
+    return min(enumerate(unblocked), key=score)[1]
 
 
 def find(selection, list_names=LISTS):
