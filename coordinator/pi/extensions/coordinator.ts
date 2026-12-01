@@ -99,16 +99,14 @@ function dispatchText(cmd: string): string {
 const NOT_A_REPO = /^(?:pr|prs|issue|issues|ticket|tickets|pull|pulls|merge|close|closed|open|edit|remove|label|approve|approved|yes|no|and|or|the|for|on|in|of|with|from|to|by|as|at|re|see|via|head|gate|pass|fail|card|item)$/i;
 const PR_GROUP = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*(#\d+(?:(?:\s*,\s*|\s+and\s+|\s+)#\d+)*)/g;
 const isMacOpsRepo = (r: string) => { const l = r.toLowerCase(); return l === "mac-ops" || l.endsWith("/mac-ops"); };
-const CLOSE_ACT = /\b(?:close|closing|drop)\b/i;
-const UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
+const CLOSE_ACT = /\b(?:close|closing|drop)\b/i, UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
 const PURE_YES = /^(?:yes|approved|approve)(?:[\s,.!]*(?:close(?:\s+(?:it|them))?|merge(?:\s+(?:it|them))?|land(?:\s+(?:it|them))?|unlabel(?:\s+(?:it|them))?|remove(?:\s+the)?\s+label|proceed|go\s+ahead))?[.!]*$/i;
-const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|reject|revoke|avoid|prevent|without|keep|leave|wait|defer|pause|postpone|(?:stay|remain)\s+open)\b/i;
-const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke|keep|leave|wait|defer|pause|postpone|(?:stay|remain)\s+open)\b/i;
-const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i;
-const CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i;
-const LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
+const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|reject|revoke|avoid|prevent|without|keep|leave|wait|defer|pause|postpone|(?:stay|remain)\s+open)\b/i, HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke|keep|leave|wait|defer|pause|postpone|(?:stay|remain)\s+open)\b/i;
+const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i, CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i, LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
 const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:(?:please|then)\s+)?(?:close|closing|merge|land|remove|unlabel|keep|leave|hold|don['’]?t|do\s+not)\b)/i;
-const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; };
+const LEAD = "(?:(?:please|then|ok\\s+to|ready\\s+to|go\\s+ahead\\s+and|approve(?:\\s+to)?|can\\s+we|should\\s+we)\\s+)?", BAD_AFTER = /^\s*(?:'s\b|\b(?:conflicts?|into|onto|branch|comments?|threads?|discussions?|checklist|issues?|review)\b)/i;
+const GRANT_CLOSE = new RegExp(`^\\s*${LEAD}(?:close|drop)(?:\\s+(?:the|this|these|two|three|\\d+|superseded|stale|duplicate|obsolete|old|open|remaining|product|pull\\s+requests?|prs?))*\\s*:?\\s*\\[?$`, "i"), GRANT_UNLABEL = new RegExp(`^\\s*${LEAD}(?:(?:merge|land|unlabel)(?:\\s+(?:the|this|these|two|three|\\d+|ready|passing|approved|product|pull\\s+requests?|prs?))*|remove(?:\\s+the)?\\s+(?:merge:shyam-review|shyam-review|review)(?:\\s+label)?(?:\\s+(?:from|on|off))?(?:\\s+(?:the|this|these|pull\\s+requests?|prs?))*)\\s*:?\\s*\\[?$`, "i");
+const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; }, grantPreActs = (s: string) => [...(GRANT_CLOSE.test(s) ? ["close"] : []), ...(GRANT_UNLABEL.test(s) ? ["unlabel"] : [])];
 
 function applyDecisionApprovals(text: string, approved: Set<string>): void {
   const trimmed = (text || "").replace(/\r\n?/g, "\n").trimStart();
@@ -120,8 +118,8 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     let prevActs: string[] = [], cardNum = cardId.match(/-(\d+)$/)?.[1], ansActs = decisionActions(answer), fallbackActs = decisionActions(title).length || clauses.length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
     for (const clause of clauses) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
-      if (!matches.length) { if (acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = acts; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
-      const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [], doGrant = grant && !NEGATE_CLS.test(clause);
+      if (!matches.length) { const g = grantPreActs(clause); if (g.length === 1 && acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = g; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
+      const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [], ansBad = ansActs.length > 0 && (ansActs.length !== 1 || (acts.length ? !acts.includes(ansActs[0]) : prevActs.length ? !prevActs.includes(ansActs[0]) : fallbackActs.length ? (fallbackActs.length !== 1 || fallbackActs[0] !== ansActs[0]) : false)), doGrant = grant && !NEGATE_CLS.test(clause) && !ansBad;
       if (doGrant) {
         if (acts.length > 1) { prevActs = []; continue; }
         const pre0 = clause.slice(0, matches[0].index!), m0 = matches[0], prN = m0[2].match(/^#(\d+)$/)?.[1];
@@ -135,8 +133,8 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
         const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
         const full0 = m0[1].includes("/") ? m0[1].toLowerCase() : `shyamsivakumar/${m0[1].toLowerCase()}`, rest = clause.slice(endOf(m0)).replace(/^\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#][^)]*)?\)/i, (s, r, n) => r.toLowerCase() === full0 && n === prN ? "" : s);
         const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && (fallbackActs[0] === "unlabel" ? /^(?:\s*passed(?:\s+(?:its|the)\s+gate|\s+(?:all\s+)?(?:\d+\s+)?(?:(?:pr|ci)\s+)?checks?)(?:\s+(?:on|at)\s+[0-9a-f]{7,40})?)?\s*[.!?]?\s*$/i : /^\s*[.!?]?\s*$/).test(rest);
-        const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
-        if (useActs.length !== 1 || (ansActs.length && (ansActs.length !== 1 || ansActs[0] !== useActs[0])) || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
+        const gPre = grantPreActs(pre0), after = clause.slice(endOf(targets[targets.length - 1])), useActs = acts.length === 1 ? (gPre.length === 1 && gPre[0] === acts[0] && !BAD_AFTER.test(after) ? (prevActs = gPre) : []) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
+        if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(after)) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
       } else {
         if (NEGATE_CLS.test(clause)) prevActs = [];

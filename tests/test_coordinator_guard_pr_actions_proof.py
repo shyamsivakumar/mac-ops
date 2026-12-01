@@ -156,6 +156,9 @@ const msg = [
   "- manual-merge-AT-550 (alpha-agent#550 is red and pull request number 551 passed): yes",
   "- close-552 (alpha-agent#552 should stay open for review): yes",
   "- close-553 (Close alpha-agent#553): yes, merge it",
+  "- conflict-554 (Resolve merge conflicts on alpha-agent#554): yes",
+  "- conflict-555 (Resolve merge conflicts; alpha-agent#555): yes",
+  "- conflict-556 (Merge alpha-agent#556 conflicts): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -220,6 +223,9 @@ const blocked = [
   "gh pr close 552 -R shyamsivakumar/alpha-agent",
   "gh pr close 553 -R shyamsivakumar/alpha-agent",
   "gh pr edit 553 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 554 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 555 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 556 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),
@@ -342,6 +348,10 @@ const afterKeepRevokes499 = await emit("tool_call", { toolName: "bash", input: {
 const afterKeepGrants476 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
 await emit("input", { text: "Decisions:\\n- close-476 (alpha-agent#476 should stay open for review): yes" });
 const afterStayOpenRevokes476 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476): yes, merge it" });
+const afterConflictAnsRevokes476Close = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterConflictAnsBlocks476Unlabel = await emit("tool_call", { toolName: "bash", input: { command: "gh pr edit 476 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -376,6 +386,8 @@ console.log(JSON.stringify({
   afterKeepRevokes499Blocked: Boolean(afterKeepRevokes499?.block),
   afterKeepGrants476Blocked: Boolean(afterKeepGrants476?.block),
   afterStayOpenRevokes476Blocked: Boolean(afterStayOpenRevokes476?.block),
+  afterConflictAnsRevokes476CloseBlocked: Boolean(afterConflictAnsRevokes476Close?.block),
+  afterConflictAnsBlocks476UnlabelBlocked: Boolean(afterConflictAnsBlocks476Unlabel?.block),
 }));
 """
         )
@@ -412,6 +424,8 @@ console.log(JSON.stringify({
         self.assertTrue(result["afterKeepRevokes499Blocked"])
         self.assertFalse(result["afterKeepGrants476Blocked"])
         self.assertTrue(result["afterStayOpenRevokes476Blocked"])
+        self.assertTrue(result["afterConflictAnsRevokes476CloseBlocked"])
+        self.assertTrue(result["afterConflictAnsBlocks476UnlabelBlocked"])
 
 
 if __name__ == "__main__":
