@@ -141,17 +141,37 @@ class TwoLanesProofTests(unittest.TestCase):
     def test_abandoned_worker_cannot_corrupt_ledger_and_next_pass_retries(self):
         repo = "o/flaky-repo"
         hang_gate = self._new_gate()
-        late_write_done = threading.Event()
+        late_done = threading.Event()
         pass_no = {"n": 0}
-        snapshot = {"tickets": [], "repos": {repo: {"prs": [], "issues": []}}}
+        post_expiry_calls = []
+        pr1 = {"number": 10, "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "body": "Refs #1"}
+        pr2 = {"number": 11, "state": "OPEN", "isDraft": False, "headRefOid": "b" * 40, "body": "Refs #2"}
+        snapshot = {"tickets": [], "repos": {repo: {"prs": [pr1, pr2], "issues": []}}}
+
+        def fake_act(r, number, ledger):
+            if pass_no["n"] == 1:
+                if number == 10:
+                    hang_gate.wait()
+                    ledger["late_corrupt"] = "must-not-leak"
+                    try:
+                        lane.run(["echo", "should-not-run"])
+                        post_expiry_calls.append("run-not-fenced")
+                    except lane._WorkerCancelled:
+                        late_done.set()
+                        return "#10 late"
+                post_expiry_calls.append(f"act#{number}")
+                return f"#{number} late"
+            ledger[f"recovered#{number}"] = "pass-2-ok"
+            return f"#{number} ok"
+
+        def fake_unstick(r, ledger, excl=frozenset()):
+            if pass_no["n"] == 1:
+                post_expiry_calls.append("unstick")
+            return "nothing ready"
 
         def fake_start_next(r, tickets, ledger, excl=frozenset()):
             if pass_no["n"] == 1:
-                hang_gate.wait()
-                ledger["late_corrupt"] = "must-not-leak"
-                late_write_done.set()
-                return "late"
-            ledger["recovered"] = "pass-2-ok"
+                post_expiry_calls.append("start_next")
             return "started #9"
 
         ledger = {}
@@ -169,6 +189,8 @@ class TwoLanesProofTests(unittest.TestCase):
             patch.object(lane, "stall_receipts", return_value={}),
             patch.object(lane, "recover_dead_runs"),
             patch.object(lane, "settle_merged_prs"),
+            patch.object(lane, "act_on_pr", side_effect=fake_act),
+            patch.object(lane, "unstick", side_effect=fake_unstick),
             patch.object(lane, "start_next", side_effect=fake_start_next),
             patch.object(lane, "check_experiments"),
         ]
@@ -181,27 +203,33 @@ class TwoLanesProofTests(unittest.TestCase):
                 lane.run_pass(ledger)
             self.assertEqual(ledger.get("_item_failures"), 1)
 
-            # Mid-wait / post-deadline unblock of the abandoned worker must not mutate the live ledger.
+            # Mid-wait / post-deadline unblock of the abandoned worker is fenced:
+            # external calls raise _WorkerCancelled, PR #11 / unstick / start_next never run,
+            # and its discarded work_ledger never leaks into the live ledger.
             with contextlib.redirect_stdout(io.StringIO()):
                 hang_gate.set()
-                self.assertTrue(late_write_done.wait(2.0))
+                self.assertTrue(late_done.wait(2.0))
+                time.sleep(0.05)
+            self.assertEqual(post_expiry_calls, [])
             self.assertNotIn("late_corrupt", ledger)
 
             # Next pass tries the repo again and succeeds cleanly.
             pass_no["n"] = 2
             with contextlib.redirect_stdout(io.StringIO()):
                 lane.run_pass(ledger)
-            self.assertEqual(ledger.get("recovered"), "pass-2-ok")
+            self.assertEqual(ledger.get("recovered#10"), "pass-2-ok")
+            self.assertEqual(ledger.get("recovered#11"), "pass-2-ok")
             self.assertNotIn("_item_failures", ledger)
 
     def test_hang_in_busy_merge_passes_and_pr_passes_isolates_other_repos(self):
         hung_repo = "o/hung"
         fast_repo = "o/fast"
-        deadline = 0.2
+        merge_repo = "o/merge-only"
+        deadline = 0.25
 
-        # 1) busy() hang on hung_repo still lets fast_repo complete its lane pass.
+        # 1) busy() hang on hung_repo does NOT delay fast_repo's start or merge_repo's merge/pr pass.
         busy_gate = self._new_gate()
-        fast_started = []
+        action_at = {}
         snapshot = {"tickets": [], "repos": {
             hung_repo: {"prs": [], "issues": []},
             fast_repo: {"prs": [], "issues": []},
@@ -213,13 +241,16 @@ class TwoLanesProofTests(unittest.TestCase):
             return ""
 
         ledger = {}
+        t0 = time.monotonic()
         with patch.object(lane, "REPO_WORKER_DEADLINE", deadline), \
              patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]), \
-             patch.object(lane, "MERGE_REPOS", []), \
+             patch.object(lane, "MERGE_REPOS", [merge_repo]), \
+             patch.object(lane.gate_policy, "LANE_REPOS", ()), \
              patch.object(lane, "ORDER", {}), \
              patch.object(lane, "CFG", {
                  hung_repo: {"key": "HR", "projectId": "p1"},
                  fast_repo: {"key": "FR", "projectId": "p2"},
+                 merge_repo: {"key": "MR", "projectId": "p3"},
              }), \
              patch.object(lane, "DRY", False), \
              patch.object(lane, "watchdog"), \
@@ -229,16 +260,24 @@ class TwoLanesProofTests(unittest.TestCase):
              patch.object(lane, "stall_receipts", return_value={}), \
              patch.object(lane, "recover_dead_runs"), \
              patch.object(lane, "settle_merged_prs"), \
-             patch.object(lane, "start_next", side_effect=lambda r, *_: fast_started.append(r) or "started"), \
+             patch.object(lane, "start_next", side_effect=lambda r, *_: action_at.setdefault(("start", r), time.monotonic()) and "started"), \
+             patch.object(lane, "merge_pass", side_effect=lambda r, wl: action_at.setdefault(("merge", r), time.monotonic())), \
+             patch.object(lane, "pr_pass", side_effect=lambda r, wl: action_at.setdefault(("pr", r), time.monotonic())), \
              patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(io.StringIO()):
             lane.STALL_STATE = {}
             with self.assertRaises(RuntimeError):
                 lane.run_pass(ledger)
-        self.assertEqual(fast_started, [fast_repo])
+        self.assertIn(("start", fast_repo), action_at)
+        self.assertIn(("merge", merge_repo), action_at)
+        self.assertIn(("pr", merge_repo), action_at)
+        # No cross-phase barrier: fast_repo and merge_repo finished well before hung_repo's deadline.
+        self.assertLess(action_at[("start", fast_repo)] - t0, deadline * 0.8)
+        self.assertLess(action_at[("merge", merge_repo)] - t0, deadline * 0.8)
+        self.assertLess(action_at[("pr", merge_repo)] - t0, deadline * 0.8)
         self.assertEqual(ledger.get("_item_failures"), 1)
 
-        # 2) merge_passes(): hang in one merge repo does not delay another repo's merge.
+        # 2) Standalone merge_passes(): hang in one merge repo does not delay another repo's merge.
         merge_gate = self._new_gate()
         merged_at = {}
         t0 = time.monotonic()
@@ -261,7 +300,7 @@ class TwoLanesProofTests(unittest.TestCase):
         self.assertEqual(m_ledger.get(f"merged:{fast_repo}"), "ok")
         self.assertEqual(m_ledger.get("_item_failures"), 1)
 
-        # 3) pr_passes(): hang in one merge repo does not delay another repo's pr_pass.
+        # 3) Standalone pr_passes(): hang in one merge repo does not delay another repo's pr_pass.
         pr_gate = self._new_gate()
         pr_at = {}
         t1 = time.monotonic()
@@ -284,6 +323,63 @@ class TwoLanesProofTests(unittest.TestCase):
         self.assertLess(pr_at[fast_repo] - t1, deadline * 0.8)
         self.assertEqual(p_ledger.get(f"pr:{fast_repo}"), "ok")
         self.assertEqual(p_ledger.get("_item_failures"), 1)
+
+    def test_board_snapshot_cache_miss_hang_is_bounded_and_other_repo_finishes(self):
+        hung_repo = "o/snap-hung"
+        fast_repo = "o/snap-fast"
+        snap_gate = self._new_gate()
+        fast_read_at = {}
+        fast_acted = []
+        deadline = 0.25
+
+        def fake_read_json(cmd, fresh=False):
+            lane._check_cancelled()
+            if cmd[:2] == ["ticket", "list"]:
+                return {"issues": []}
+            repo = cmd[cmd.index("-R") + 1]
+            if repo == hung_repo:
+                snap_gate.wait()
+                return []
+            fast_read_at[cmd[1]] = time.monotonic()
+            if cmd[1] == "pr":
+                return [{"number": 7, "state": "OPEN", "isDraft": False, "headRefName": "b",
+                         "baseRefName": "main", "headRefOid": "c" * 40, "body": "Refs #7"}]
+            return []
+
+        ledger = {}
+        buf = io.StringIO()
+        t0 = time.monotonic()
+        with patch.object(lane, "REPO_WORKER_DEADLINE", deadline), \
+             patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]), \
+             patch.object(lane, "MERGE_REPOS", []), \
+             patch.object(lane, "ORDER", {}), \
+             patch.object(lane, "CFG", {
+                 hung_repo: {"key": "SH", "projectId": "p1"},
+                 fast_repo: {"key": "SF", "projectId": "p2"},
+             }), \
+             patch.object(lane, "DRY", False), \
+             patch.object(lane, "watchdog"), \
+             patch.object(lane, "drift_ff"), \
+             patch.object(lane, "read_json", side_effect=fake_read_json), \
+             patch.object(lane, "busy", return_value=""), \
+             patch.object(lane, "stall_receipts", return_value={}), \
+             patch.object(lane, "recover_dead_runs"), \
+             patch.object(lane, "settle_merged_prs"), \
+             patch.object(lane, "act_on_pr", side_effect=lambda r, n, wl: fast_acted.append((r, n)) or f"#{n}: merged"), \
+             patch.object(lane, "unstick", return_value="nothing ready"), \
+             patch.object(lane, "check_experiments"), \
+             contextlib.redirect_stdout(buf):
+            lane.STALL_STATE = {}
+            with self.assertRaises(RuntimeError):
+                lane.run_pass(ledger)
+        elapsed = time.monotonic() - t0
+        self.assertIn("pr", fast_read_at)
+        self.assertLess(fast_read_at["pr"] - t0, deadline * 0.8)
+        self.assertLess(elapsed, deadline + 1.0)
+        self.assertEqual(fast_acted, [(fast_repo, 7)])
+        self.assertEqual(ledger.get("_read_failures"), 1)
+        self.assertEqual(ledger.get("_item_failures"), 1)
+        self.assertIn(f"ITEM ERROR repo={hung_repo} item=snapshot", buf.getvalue())
 
     def test_bad_deadline_falls_back_safely_and_dry_run_writes_no_journal(self):
         for bad in (None, 0, -5, True, False, "bad", float("inf"), float("nan")):

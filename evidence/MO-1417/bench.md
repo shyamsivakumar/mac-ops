@@ -35,7 +35,7 @@ Two repos in `LANE_REPOS`: `o/hung` blocks on an unset `threading.Event().wait()
 ## 4. Red-Then-Green Proof Command
 
 - On `origin/main` (`02310d6a`): `python3 -m unittest tests.test_two_lanes_proof` -> exit `1` (`ModuleNotFoundError: No module named 'tests.test_two_lanes_proof'`).
-- On `mo1417-two-lanes`: `python3 -m unittest -v tests.test_two_lanes_proof` -> exit `0` (`Ran 5 tests in 1.165s`, `OK`).
+- On `mo1417-two-lanes`: `python3 -m unittest -v tests.test_two_lanes_proof` -> exit `0` (`Ran 6 tests`, `OK`).
 
 ## 5. Live 48 h Bar
 
