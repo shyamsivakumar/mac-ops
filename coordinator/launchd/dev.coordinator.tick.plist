@@ -28,6 +28,8 @@
         <string>on</string>
         <key>COORD_TICK_MODEL</key>
         <string>morph/morph-dsv41flash</string>
+        <key>COORD_TICK_MODELS</key>
+        <string>morph/morph-dsv41flash,morph/morph-dsv41flash-1017,morph/morph-kimik31,claude-team/claude-sonnet-5-5,cursor-acp/default</string>
         <key>PATH</key>
         <string>@HOME@/.local/bin:@HOME@/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
         <key>HOME</key>
