@@ -69,33 +69,50 @@ function sharedBlocked(): Set<string> {
 	return new Set(Object.entries(blocked).filter(([, e]: [string, any]) => !(e?.cooldown === true && Number.isFinite(e?.expires_at) && e.expires_at <= now)).map(([key]) => key));
 }
 
+const SHARED_LOCK_SCRIPT = [
+	"import fcntl, json, math, os, sys, tempfile, time",
+	"path, key, reason, quota_exp = sys.argv[1:5]",
+	"now = int(time.time())",
+	"with open(path + '.lock', 'w') as lf:",
+	"    fcntl.flock(lf, fcntl.LOCK_EX)",
+	"    data = json.load(open(path)) if os.path.exists(path) else {'blocked': {}}",
+	"    blocked = data.get('blocked') if isinstance(data, dict) else None",
+	"    if not isinstance(blocked, dict): sys.exit(0)",
+	"    prev = blocked.get(key)",
+	"    pexp = prev.get('expires_at') if isinstance(prev, dict) else None",
+	"    finite = isinstance(pexp, (int, float)) and not isinstance(pexp, bool) and math.isfinite(pexp)",
+	"    ended = isinstance(prev, dict) and prev.get('cooldown') is True and finite and pexp <= now",
+	"    active = isinstance(prev, dict) and not ended",
+	"    if active and (not prev.get('cooldown') or not finite): sys.exit(0)",
+	"    if quota_exp:",
+	"        exp = int(quota_exp)",
+	"        if active and finite and pexp >= exp: sys.exit(0)",
+	"        blocked[key] = {'blocked_at': now, 'expires_at': exp, 'reason': reason}",
+	"    else:",
+	"        pa = prev.get('probe_after') if active else None",
+	"        pa_fin = isinstance(pa, (int, float)) and not isinstance(pa, bool) and math.isfinite(pa)",
+	"        if pa_fin and pa > now: sys.exit(0)",
+	"        st = prev.get('strikes') if active else None",
+	"        strikes = ((st if isinstance(st, int) and not isinstance(st, bool) and st >= 1 else 1) + 1) if pa_fin else 1",
+	"        delay = min(900, 180 * (2 ** min(strikes - 1, 6)))",
+	"        exp = max(now + max(delay * 2, 900), int(pexp) if active and finite else 0)",
+	"        blocked[key] = {'cooldown': True, 'strikes': strikes, 'blocked_at': now, 'probe_after': now + delay, 'expires_at': exp, 'reason': reason}",
+	"    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or '.', prefix='.providers-blocked.json.')",
+	"    try:",
+	"        with os.fdopen(fd, 'w') as out:",
+	"            json.dump({**data, 'blocked': blocked}, out); out.flush(); os.fsync(out.fileno())",
+	"        os.replace(tmp, path)",
+	"    except BaseException:",
+	"        os.unlink(tmp); raise",
+].join("\\n");
+
 function recordSharedCooldown(key: string, errorMessage: string): void {
 	const id = SHARED_IDENTITIES[key];
 	if (!id) return;
 	try {
-		const data = existsSync(SHARED_BLOCKS_PATH) ? JSON.parse(readFileSync(SHARED_BLOCKS_PATH, "utf8")) : { blocked: {} };
-		const blocked = data?.blocked;
-		if (typeof blocked !== "object" || blocked === null || Array.isArray(blocked)) return;
-		const now = Math.floor(Date.now() / 1000);
-		const prev = blocked[id];
-		const ended = prev?.cooldown === true && Number.isFinite(prev?.expires_at) && prev.expires_at <= now;
-		const active = prev && typeof prev === "object" && !ended;
-		if (active && (!prev.cooldown || !Number.isFinite(prev.expires_at))) return;
-		const reason = errorMessage.slice(0, 200);
-		if (HARD_QUOTA.test(errorMessage) || QUOTA_LIKE.test(errorMessage)) {
-			const expires = now + Math.max(3600, Math.round(blockDuration(errorMessage) / 1000));
-			if (active && Number.isFinite(prev.expires_at) && prev.expires_at >= expires) return;
-			blocked[id] = { blocked_at: now, expires_at: expires, reason };
-		} else {
-			if (active && Number.isFinite(prev.probe_after) && prev.probe_after > now) return;
-			const strikes = active && Number.isFinite(prev.probe_after) ? (Number.isInteger(prev.strikes) && prev.strikes >= 1 ? prev.strikes : 1) + 1 : 1;
-			const delay = Math.min(900, 180 * 2 ** Math.min(strikes - 1, 6));
-			const expires = Math.max(now + Math.max(delay * 2, 900), active && Number.isFinite(prev.expires_at) ? prev.expires_at : 0);
-			blocked[id] = { cooldown: true, strikes, blocked_at: now, probe_after: now + delay, expires_at: expires, reason };
-		}
-		const temp = `${SHARED_BLOCKS_PATH}.${process.pid}.tmp`;
-		writeFileSync(temp, JSON.stringify({ ...data, blocked }));
-		renameSync(temp, SHARED_BLOCKS_PATH);
+		const isQuota = HARD_QUOTA.test(errorMessage) || QUOTA_LIKE.test(errorMessage);
+		const quotaExp = isQuota ? String(Math.floor(Date.now() / 1000) + Math.max(3600, Math.round(blockDuration(errorMessage) / 1000))) : "";
+		execFileSync("/usr/bin/python3", ["-c", SHARED_LOCK_SCRIPT, SHARED_BLOCKS_PATH, id, errorMessage.slice(0, 200), quotaExp], { stdio: "ignore", timeout: 5000 });
 	} catch (error) {
 		console.error(`task-router: could not update ${SHARED_BLOCKS_PATH}: ${error}`);
 	}
@@ -105,6 +122,8 @@ SHARED_CHECK = (
     '\tif (sharedBlocked().has(SHARED_IDENTITIES[entry.key] ?? "")) return "blocked in the shared provider store";\n'
 )
 BLOCK_ANCHOR = "\tconst block = blocks[entry.key];\n"
+EXEC_IMPORT_ANCHOR = 'import { join } from "node:path";\n'
+EXEC_IMPORT = 'import { execFileSync } from "node:child_process";\n'
 BLOCK_MODEL_ANCHOR = "function blockModel(key: string, errorMessage: string): void {\n"
 RECORD_SHARED_CALL = "\trecordSharedCooldown(key, errorMessage);\n"
 ROUTER_PATCHES = (
@@ -278,6 +297,10 @@ def task_router_text(text: str, routes: dict[str, list[str]], identities: dict[s
         text, count = pattern.subn(lambda _match, new=replacement: new, text, count=1)
         if not count:
             raise RuntimeError(f"task-router.ts has no section matching {pattern.pattern[:40]}")
+    if EXEC_IMPORT not in text:
+        if text.count(EXEC_IMPORT_ANCHOR) != 1:
+            raise RuntimeError("task-router.ts has no single node:path import")
+        text = text.replace(EXEC_IMPORT_ANCHOR, EXEC_IMPORT_ANCHOR + EXEC_IMPORT)
     if SHARED_CHECK not in text:
         if text.count(BLOCK_ANCHOR) != 1:
             raise RuntimeError("task-router.ts has no single place to check the shared provider store")

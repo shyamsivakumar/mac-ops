@@ -294,6 +294,52 @@ console.log(JSON.stringify({ next: r.model.id }));
             subprocess.run([bun, "run", str(harness)], capture_output=True, text=True, env=env)
             self.assertEqual(blocked_file.read_text(), "{corrupt")
 
+    def test_concurrent_router_writes_do_not_lose_blocks(self):
+        bun = _find_bun()
+        routes, identities = ic.checkout_pi_models(ROOT)
+        rendered = ic.task_router_text(SAMPLE_ROUTER, routes, identities)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            (home / ".pi/agent").mkdir(parents=True)
+            queue = root / "queue"
+            queue.mkdir()
+            (root / "router.ts").write_text(rendered)
+            worker = root / "worker.ts"
+            worker.write_text(
+                """import register from "./router.ts";
+const virtual: Record<string, any> = {};
+register({ registerVirtualModel(def: any) { virtual[def.id] = def; } });
+const ctx = {
+	modelRegistry: {
+		find(provider: string, id: string) { return { provider, id }; },
+		hasConfiguredAuth() { return true; },
+	},
+};
+const modelId = process.argv[2];
+try {
+	virtual.standard.route({
+		model: { id: "standard" },
+		reason: "retry",
+		failed: { model: { provider: "morph", id: modelId }, message: { errorMessage: '429: {"code":"service_overloaded"}' } },
+	}, ctx);
+} catch {}
+"""
+            )
+            env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
+            procs = [
+                subprocess.Popen([bun, "run", str(worker), model_id], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for model_id in ("morph-dsv41flash", "morph-dsv41flash-1017", "morph-kimik31")
+            ]
+            for proc in procs:
+                proc.wait(timeout=15)
+                self.assertEqual(proc.returncode, 0)
+            data = json.loads((queue / "providers-blocked.json").read_text())
+            self.assertEqual(
+                set(data["blocked"]),
+                {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"},
+            )
+
 
 class MergeRepoDeadRunRecoveryProofTests(unittest.TestCase):
     def test_recover_dead_runs_scans_merge_repos_and_fails_over_on_overload_or_shared_block(self):
