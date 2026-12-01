@@ -101,9 +101,10 @@ const PR_GROUP = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*(#\d+(?:(?:\s*,\s*
 const isMacOpsRepo = (r: string) => { const l = r.toLowerCase(); return l === "mac-ops" || l.endsWith("/mac-ops"); };
 const CLOSE_ACT = /\b(?:close|closing|superseded|drop)\b/i;
 const UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
-const NEGATE_ANS = /\b(?:no|not|don'?t|never|cancel|hold|holding|skip|stop|reject|revoke)\b/i;
+const PURE_YES = /^(?:yes|approved|approve)(?:[\s,.!]*(?:close(?:\s+(?:it|them))?|merge(?:\s+(?:it|them))?|land(?:\s+(?:it|them))?|unlabel(?:\s+(?:it|them))?|remove(?:\s+the)?\s+label|proceed|go\s+ahead))?[.!]*$/i;
+const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|reject|revoke)\b/i;
 const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke)\b/i;
-const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on))\b/i;
+const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i;
 const CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i;
 const LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
 const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:close|closing|merge|land|remove|unlabel)\b)/i;
@@ -116,32 +117,33 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
     const [, cardId, title, answer] = m;
-    const grant = /^yes(?=$|[\s,.;!])/i.test(answer) && !NEGATE_ANS.test(answer) && !COND_WORD.test(title) && !COND_WORD.test(answer);
+    const grant = PURE_YES.test(answer) && !COND_WORD.test(title);
     const fallbackActs = decisionActions(`${cardId} ${title} ${answer}`);
     let prevActs: string[] = [];
     for (const clause of title.split(CLAUSE_SPLIT)) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
       if (!matches.length) { if (acts.length === 1) prevActs = acts; continue; }
-      let useActs: string[] = [], targets = matches;
+      const endOf = (g: RegExpMatchArray) => g.index! + g[0].length;
+      const pre0 = clause.slice(0, matches[0].index!);
+      if (CTX_PRE.test(pre0) || COND_WORD.test(pre0)) continue;
+      let useActs: string[] = [];
+      const targets = [matches[0]];
+      let ambig = false;
+      for (let k = 1; k < matches.length; k++) {
+        const gap = clause.slice(endOf(matches[k - 1]), matches[k].index!);
+        if (/^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; if (!grant) targets.push(matches[k]); else break; }
+        else if (LIST_SEP.test(gap)) targets.push(matches[k]);
+        else break;
+      }
       if (!grant) {
         const base = acts.length ? acts : (prevActs.length ? prevActs : fallbackActs);
         useActs = HOLD_ANS.test(answer) || !base.length ? ["close", "unlabel"] : base;
       } else {
-        if (acts.length > 1 || NEGATE_ANS.test(clause)) { prevActs = []; continue; }
-        const endOf = (g: RegExpMatchArray) => g.index! + g[0].length;
+        if (acts.length > 1 || NEGATE_CLS.test(clause)) { prevActs = []; continue; }
         if (acts.length === 1) { prevActs = acts; useActs = acts; }
-        else if (prevActs.length === 1) useActs = (matches.every((g, i) => i === 0 ? !clause.slice(0, g.index!).trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!))) && !clause.slice(endOf(matches[matches.length - 1])).trim()) ? prevActs : [];
+        else if (prevActs.length === 1) useActs = (matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!))) && !clause.slice(endOf(matches[matches.length - 1])).trim()) ? prevActs : [];
         else if (fallbackActs.length === 1 && !prevActs.length) useActs = fallbackActs;
-        if (useActs.length !== 1 || CTX_PRE.test(clause.slice(0, matches[0].index!))) continue;
-        targets = [matches[0]];
-        let ambig = false;
-        for (let k = 1; k < matches.length; k++) {
-          const gap = clause.slice(endOf(matches[k - 1]), matches[k].index!);
-          if (/^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; break; }
-          if (!LIST_SEP.test(gap)) break;
-          targets.push(matches[k]);
-        }
-        if (ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
+        if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
       }
       for (const gm of targets) {
         const repo = gm[1].toLowerCase(), hasSlash = repo.includes("/");

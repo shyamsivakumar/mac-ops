@@ -236,13 +236,17 @@ const afterUserMerge = await emit("tool_call", { toolName: "bash", input: { comm
 await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476): no\\n- manual-merge-AT-519 (alpha-agent#519): hold" });
 const afterRevokeClose = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
 const afterRevokeUnlabel = await emit("tool_call", { toolName: "bash", input: { command: "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review" } });
-// Conditional narrowing of an active approval must also revoke the earlier grant.
-await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes\\n- manual-merge-AT-519 (shyamsivakumar/alpha-agent#519 passed its gate): yes" });
-await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476): yes, once the replacement lands" });
+// Conditional narrowing of an active approval must revoke the target without clobbering unrelated/prerequisite grants.
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes\\n- close-499 (Close shyamsivakumar/alpha-agent#499): yes\\n- manual-merge-AT-519 (shyamsivakumar/alpha-agent#519 passed its gate): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476 after alpha-agent#499 lands): yes" });
 const afterCondRevokeClose = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const prereqClosePreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
 const unrelatedUnlabelStillAllowed = await emit("tool_call", { toolName: "bash", input: { command: "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review" } });
-await emit("input", { text: "Decisions:\\n- manual-merge-AT-519 (alpha-agent#519): yes, if CI is green" });
-const afterCondRevokeUnlabel = await emit("tool_call", { toolName: "bash", input: { command: "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review" } });
+// Qualified answers ("subject to ...", typographic apostrophe "don’t") must never grant and must revoke active grants.
+await emit("input", { text: "Decisions:\\n- manual-merge-AT-519 (alpha-agent#519): yes, subject to CI passing" });
+const afterQualifiedRevokeUnlabel = await emit("tool_call", { toolName: "bash", input: { command: "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review" } });
+await emit("input", { text: "Decisions:\\n- close-499 (Close alpha-agent#499): yes, don\\u2019t close it" });
+const afterCurlyAposRevokeClose = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -253,8 +257,10 @@ console.log(JSON.stringify({
   afterRevokeCloseBlocked: Boolean(afterRevokeClose?.block),
   afterRevokeUnlabelBlocked: Boolean(afterRevokeUnlabel?.block),
   afterCondRevokeCloseBlocked: Boolean(afterCondRevokeClose?.block),
+  prereqClosePreservedBlocked: Boolean(prereqClosePreserved?.block),
   unrelatedUnlabelStillAllowedBlocked: Boolean(unrelatedUnlabelStillAllowed?.block),
-  afterCondRevokeUnlabelBlocked: Boolean(afterCondRevokeUnlabel?.block),
+  afterQualifiedRevokeUnlabelBlocked: Boolean(afterQualifiedRevokeUnlabel?.block),
+  afterCurlyAposRevokeCloseBlocked: Boolean(afterCurlyAposRevokeClose?.block),
 }));
 """
         )
@@ -267,8 +273,10 @@ console.log(JSON.stringify({
         self.assertTrue(result["afterRevokeCloseBlocked"])
         self.assertTrue(result["afterRevokeUnlabelBlocked"])
         self.assertTrue(result["afterCondRevokeCloseBlocked"])
+        self.assertFalse(result["prereqClosePreservedBlocked"])
         self.assertFalse(result["unrelatedUnlabelStillAllowedBlocked"])
-        self.assertTrue(result["afterCondRevokeUnlabelBlocked"])
+        self.assertTrue(result["afterQualifiedRevokeUnlabelBlocked"])
+        self.assertTrue(result["afterCurlyAposRevokeCloseBlocked"])
 
 
 if __name__ == "__main__":
