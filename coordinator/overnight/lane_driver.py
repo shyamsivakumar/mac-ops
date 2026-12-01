@@ -2027,15 +2027,17 @@ def close_after_merge(repo, number, head, issue, gate, ledger):
         after_merge(repo, number, head, issue, gate)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         err_text = f"{getattr(exc, 'output', '') or ''}\n{getattr(exc, 'stderr', '') or ''}".lower()
-        transient = (isinstance(exc, subprocess.TimeoutExpired)
-                     or exc.returncode != 2
-                     or "timed out" in err_text
-                     or "t3 call " in err_text)
+        permanent = (isinstance(exc, subprocess.CalledProcessError)
+                     and (exc.returncode == 2 or "refused:" in err_text)
+                     and "timed out" not in err_text
+                     and "t3 call " not in err_text)
+        transient = isinstance(exc, subprocess.TimeoutExpired) or not permanent
         tries = int(ledger.get(tkey, 0) or 0) + 1
         if transient and tries < CLOSE_TRANSIENT_RETRIES:
             ledger[tkey] = tries
             print(f"{CFG.get(repo, {}).get('key', repo):5} #{number}: transient close failure ({tries}/{CLOSE_TRANSIENT_RETRIES}), will retry")
             return False
+        ledger.pop(tkey, None)
         ledger[lkey] = "close failed"
         failed = (failed_checklist_lines(repo, number, issue, exc)
                   if isinstance(exc, subprocess.CalledProcessError)

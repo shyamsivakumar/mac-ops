@@ -215,17 +215,20 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
                     self.assertEqual(ledger_to[tkey], i + 1)
                 self.assertFalse(lane_driver.close_after_merge(repo, 602, head, 530, "mcp:g1", ledger_to))
                 self.assertEqual(ledger_to[lkey], "close failed")
+                self.assertNotIn(tkey, ledger_to)
                 pub.assert_called_once()
 
-            # 3. Permanent exit 2 refusal locks immediately without retrying
-            ledger_ref = {}
-            err2 = subprocess.CalledProcessError(2, ["ticket", "close"], stderr="refused: the close checklist failed")
-            with patch.object(lane_driver, "after_merge", side_effect=err2), \
-                 patch.object(lane_driver, "failed_checklist_lines", return_value=["scope: fail"]), \
-                 patch.object(lane_driver, "publish_decision") as pub:
-                self.assertFalse(lane_driver.close_after_merge(repo, 602, head, 530, "mcp:g1", ledger_ref))
-                self.assertEqual(ledger_ref[lkey], "close failed")
-                pub.assert_called_once()
+            # 3. Permanent exit 2 or exit 1 'refused:' locks immediately without retrying
+            for rc in (2, 1):
+                ledger_ref = {}
+                err_ref = subprocess.CalledProcessError(rc, ["ticket", "close"], stderr="refused: the close checklist failed")
+                with patch.object(lane_driver, "after_merge", side_effect=err_ref), \
+                     patch.object(lane_driver, "failed_checklist_lines", return_value=["scope: fail"]), \
+                     patch.object(lane_driver, "publish_decision") as pub:
+                    self.assertFalse(lane_driver.close_after_merge(repo, 602, head, 530, "mcp:g1", ledger_ref))
+                    self.assertEqual(ledger_ref[lkey], "close failed")
+                    self.assertNotIn(tkey, ledger_ref)
+                    pub.assert_called_once()
 
             # 4. t3 call timeout (exit 2 with "t3 call " in stderr) is still treated as transient
             ledger_t3 = {}
