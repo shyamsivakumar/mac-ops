@@ -713,7 +713,8 @@ def fail_size(repo, number, head, ledger, report):
                  and f.get("additions", 0) == 0 and f.get("deletions", 0) == 0 else f)
                 for f in raw_files
             ]
-            if gate_policy.is_deletion_only(files, OVER_CAP_LINES) or gate_policy.is_new_web_only(files):
+            if gate_policy.is_deletion_only(files, OVER_CAP_LINES) or (
+                    repo not in gate_policy.STRICT_SIZE_REPOS and gate_policy.is_new_web_only(files)):
                 ledger[key] = "ok"
             else:
                 lines, count = gate_policy.code_size(files)

@@ -74,6 +74,16 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
             self.assertFalse(gate_policy.minor_only_pass(reply, HEAD), f"unexpected minor_only_pass for: {reply}")
             self.assertFalse(gate_policy.complete_pass(reply, HEAD), f"unexpected complete_pass for: {reply}")
 
+        # F1 probe: truncated reply with JSON PASS + CHECK/PROVIDES PASS but missing final VERDICT: PASS
+        truncated = (
+            "Summary.\n"
+            f"```json\n{json.dumps({'verdict': 'PASS', 'findings': []})}\n```\n"
+            f"PROVIDES: PASS {HEAD}\n"
+            f"CHECK: PASS {HEAD}"
+        )
+        self.assertFalse(gate_policy.complete_pass(truncated, HEAD))
+        self.assertFalse(gate_policy.complete_pass(gate_policy.pass_lines(truncated, HEAD), HEAD))
+
     def test_new_web_only_exempt_from_size_recut_and_strict_on_existing_changes(self):
         new_web = [
             {"filename": "web/src/Dashboard.tsx", "status": "added", "additions": 250, "deletions": 0},
@@ -84,6 +94,10 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
         self.assertTrue(gate_policy.is_new_web_only(new_web))
         self.assertIn("never re-cut for size", gate_policy.size_text(new_web, 150, 3, guidance=True))
         self.assertIn("guidance 150 lines, 3 files", gate_policy.size_text(new_web, 150, 3, guidance=True))
+        # F2 probe: strict (mac-ops) size brief does NOT claim web/ exemption
+        strict_text = gate_policy.size_text(new_web, 150, 3, guidance=False)
+        self.assertIn("caps 150 lines, 3 files", strict_text)
+        self.assertNotIn("never re-cut for size", strict_text)
 
         modified_web = [*new_web, {"filename": "web/src/App.tsx", "status": "modified", "additions": 3, "deletions": 1}]
         self.assertFalse(gate_policy.is_new_web_only(modified_web))
@@ -91,11 +105,21 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
         self.assertFalse(gate_policy.is_new_web_only(mixed_backend))
         docs_only = [{"filename": "docs/ui.md", "status": "added", "additions": 50, "deletions": 0}]
         self.assertFalse(gate_policy.is_new_web_only(docs_only))
+        # F3 probe: runtime file renamed into docs/ or rename without previous_filename fails closed
+        renamed_runtime = [*new_web, {"filename": "docs/retired.py", "previous_filename": "src/worker.py",
+                                      "status": "renamed", "additions": 0, "deletions": 0}]
+        self.assertFalse(gate_policy.is_new_web_only(renamed_runtime))
+        renamed_unknown_src = [*new_web, {"filename": "docs/retired.md", "status": "renamed", "additions": 0, "deletions": 0}]
+        self.assertFalse(gate_policy.is_new_web_only(renamed_unknown_src))
 
         report = "Major: PR is 430 lines, over the 150-line size cap.\n\nVERDICT: FAIL"
         with patch.object(lane, "SNAPSHOT", {"repos": {"shyamsivakumar/alpha-agent": {"prs": [{"number": 601, "body": "Refs #600", "labels": []}]}}}), \
              patch.object(lane, "run", return_value=json.dumps([new_web])):
             self.assertEqual(lane.fail_size("shyamsivakumar/alpha-agent", 601, HEAD, {}, report), "ok")
+        # F2 probe: same oversized web/ addition in mac-ops yields recut
+        with patch.object(lane, "SNAPSHOT", {"repos": {"shyamsivakumar/mac-ops": {"prs": [{"number": 602, "body": "Refs #600", "labels": []}]}}}), \
+             patch.object(lane, "run", return_value=json.dumps([new_web])):
+            self.assertEqual(lane.fail_size("shyamsivakumar/mac-ops", 602, HEAD, {}, report), "recut")
 
     def test_fixer_prompts_and_agent_rules_reflect_45m_and_single_round_push(self):
         src = (ROOT / "coordinator" / "overnight" / "lane_driver.py").read_text()
@@ -108,6 +132,7 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
         self.assertIn("Stop runs past 45 minutes", rules)
         self.assertIn("Size guidance (Shyam, 2026-12-01)", rules)
         self.assertIn("new files under `web/`", rules)
+        self.assertIn("A gate round with only minor findings passes", rules)
         self.assertIn("Fixers push fixes in one round", rules)
 
 

@@ -116,9 +116,22 @@ def is_deletion_only(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
     return deletion_only_summary(files, max_unwire) is not None
 
 
+STRICT_SIZE_REPOS = frozenset({"shyamsivakumar/mac-ops"})
+
+
+def _is_size_meta(path):
+    return path.startswith(SIZE_EXCLUDED_PREFIXES) or path.endswith(".md")
+
+
 def is_new_web_only(files):
     """True when a diff only adds new files under web/ (plus docs/evidence/proofs) without changing existing behavior."""
-    non_meta = [f for f in files if not f["filename"].startswith(SIZE_EXCLUDED_PREFIXES) and not f["filename"].endswith(".md")]
+    for f in files:
+        prev = f.get("previous_filename") or ""
+        if prev and not _is_size_meta(prev):
+            return False
+        if f.get("status") == "renamed" and (not prev or not _is_size_meta(prev)):
+            return False
+    non_meta = [f for f in files if not _is_size_meta(f["filename"])]
     code = [f for f in non_meta if counted_code_file(f)]
     if not code or any(f.get("status") != "added" for f in non_meta):
         return False
@@ -132,7 +145,7 @@ def size_text(files, cap_lines, cap_files, *, guidance=False):
     text = (f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in "
             f"{n['files']} code files ({label}); proof, fixture and evidence lines {n['proof']}. "
             "The cap counts runtime code only.")
-    if is_new_web_only(files):
+    if guidance and is_new_web_only(files):
         text += " New files under web/ (no existing behavior changed): never re-cut for size."
     summary = deletion_only_summary(files, cap_lines)
     if summary is not None:
@@ -220,8 +233,8 @@ def minor_only_pass(reply, head, provides=True):
 def complete_pass(reply, head, provides=True):
     """True when a gate reply carries every line `ticket close` requires on this head."""
     lines = [line.rstrip() for line in reply.splitlines()]
-    return ((bool(lines) and read_verdict(reply)[0] == "PASS" and f"CHECK: PASS {head}" in lines
-             and (not provides or f"PROVIDES: PASS {head}" in lines))
+    return ((bool(lines) and verdict(reply) == "PASS" and read_verdict(reply)[0] == "PASS"
+             and f"CHECK: PASS {head}" in lines and (not provides or f"PROVIDES: PASS {head}" in lines))
             or minor_only_pass(reply, head, provides=provides))
 
 
