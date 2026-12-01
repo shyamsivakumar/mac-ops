@@ -15,11 +15,21 @@ STATE = os.path.join(LOOP_DIR, ".turn_cap.json")
 LOADED_MTIME = os.path.getmtime(__file__)
 TICKS = os.path.join(LOOP_DIR, "ticks.log")
 NOTES = os.path.join(LOOP_DIR, "caps.log")
-CAP_SECONDS = 2700
+MODEL_SILENCE_SECONDS = 600
+TOOL_SILENCE_SECONDS = 900
+BACKSTOP_SECONDS = 8100
 WARN_SECONDS = 600
 RESUME_GAP_SECONDS = 60
 POLL_SECONDS = 60
 CALL_TIMEOUT = 30
+ACTIVITY_TAIL_LIMIT = 20
+ACTIVITY_END_POSITION = 2147483647
+TOOL_ITEM_TYPES = frozenset((
+    "command_execution", "dynamic_tool", "mcp_tool_call",
+    "web_search", "subagent", "file_change", "file_search",
+))
+IN_PROGRESS_STATUSES = frozenset(("pending", "running", "waiting", "in_progress"))
+IGNORED_ITEM_TYPES = frozenset(("run_interrupt_request", "run_interrupt_result", "checkpoint"))
 T3_FALLBACK_PROJECTS = [
     "mcp:a187512a-ba4d-430a-826c-e305adc8f72e",
     "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33",
@@ -38,7 +48,10 @@ def call(cli, tool, args):
 
 
 def parse_time(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if not isinstance(text, str) or not text:
+        raise ValueError("timestamp must be a non-empty string")
+    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def load_state():
@@ -113,27 +126,71 @@ def ticket_start(runs):
     return start
 
 
-def current_run(cli, read_tool, thread):
-    data = call(
-        cli, read_tool, {"threadId": thread["threadId"], "runLimit": 5, "limit": 1}
+def latest_item_state(items, run_id, started):
+    if not isinstance(items, list):
+        return None, False
+    candidates = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict) or item.get("type") in IGNORED_ITEM_TYPES:
+            continue
+        item_run = item.get("runId")
+        if item_run is not None and item_run != run_id:
+            continue
+        try:
+            ts = parse_time(item.get("updatedAt"))
+        except ValueError:
+            continue
+        if item_run is None and ts < started:
+            continue
+        pos = item.get("position")
+        has_pos = isinstance(pos, int) and not isinstance(pos, bool)
+        key = (1 if has_pos else 0, pos if has_pos else 0, ts, idx)
+        candidates.append((key, ts, item))
+    if not candidates:
+        return None, False
+    last_activity = max(started, max(ts for _, ts, _ in candidates))
+    last_non_tool = max(
+        (key for key, _, it in candidates if it.get("type") not in TOOL_ITEM_TYPES),
+        default=None,
     )
-    runs = data.get("recentRuns", [])
-    running = [r for r in runs if r.get("status") == "running"]
-    run = max(running, key=lambda r: r.get("ordinal", 0), default=None)
+    tool_in_progress = any(
+        it.get("type") in TOOL_ITEM_TYPES
+        and it.get("status") in IN_PROGRESS_STATUSES
+        and (last_non_tool is None or key > last_non_tool)
+        for key, _, it in candidates
+    )
+    return last_activity, tool_in_progress
+
+
+def cut_decision(age, silence, tool_in_progress):
+    if silence is None:
+        return age > BACKSTOP_SECONDS, "backstop", BACKSTOP_SECONDS, age
+    limit = TOOL_SILENCE_SECONDS if tool_in_progress else MODEL_SILENCE_SECONDS
+    reason = "tool-silence" if tool_in_progress else "model-silence"
+    return silence > limit, reason, limit, silence
+
+
+def current_run(cli, read_tool, thread):
+    data = call(cli, read_tool, {
+        "threadId": thread["threadId"], "view": "activity",
+        "beforePosition": ACTIVITY_END_POSITION, "limit": ACTIVITY_TAIL_LIMIT,
+        "runLimit": 5, "maxCharsPerItem": 1,
+    })
+    if not isinstance(data, dict) or not isinstance(data.get("recentRuns"), list):
+        raise ValueError("thread read missing recentRuns list")
+    running = [r for r in data["recentRuns"] if isinstance(r, dict) and r.get("status") == "running"]
+    run = max(running, key=lambda r: r.get("ordinal") or 0, default=None)
     if run and run.get("startedAt"):
-        return (
-            run["runId"],
-            run.get("ordinal", 0),
-            parse_time(run["startedAt"]),
-            parse_time(run["startedAt"]),
-            False,
-        )
+        started = parse_time(run["startedAt"])
+        last_item_at, tool_in_progress = latest_item_state(data.get("items"), run["runId"], started)
+        return run["runId"], run.get("ordinal") or 0, started, last_item_at, tool_in_progress
     return None
 
 
-def log_hit(harness, thread, run_id, minutes, dry_run, kind="hit"):
+def log_hit(harness, thread, run_id, minutes, dry_run, kind="hit", detail=None):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-    line = f"- cap {kind} {now} | {harness} | {thread['title']} | {run_id} | {minutes:.1f} min"
+    suffix = f" | {detail}" if detail else ""
+    line = f"- cap {kind} {now} | {harness} | {thread.get('title', '')} | {run_id} | {minutes:.1f} min{suffix}"
     if dry_run:
         print(f"DRY-RUN would log: {line}")
         return
@@ -147,14 +204,17 @@ def handle_thread(harness, thread, state, dry_run):
     active = current_run("t3mcp", "t3_thread_read", thread)
     if active is None:
         return
-    run_id, _, started, _, _ = active
+    run_id, _, started, last_item_at, tool_in_progress = active
     now = datetime.now(timezone.utc)
     tid = thread["threadId"]
-    if "staging test and promote" in thread["title"].lower():
+    if "staging test and promote" in (thread.get("title") or "").lower():
         return
     clock = state.setdefault("clocks", {}).setdefault(
         f"{tid}:{run_id}", {"paused": 0, "waiting_since": None}
     )
+    item_ts = last_item_at.timestamp() if last_item_at is not None else None
+    if item_ts is not None and clock.get("item_ts") != item_ts:
+        clock["item_ts"], clock["item_paused"] = item_ts, 0
     if "WAITING: heavy busy" in thread.get("message", ""):
         if clock["waiting_since"] is None:
             clock["waiting_since"] = now.timestamp()
@@ -162,9 +222,13 @@ def handle_thread(harness, thread, state, dry_run):
             save_state(state)
         return
     if clock["waiting_since"] is not None:
-        clock["paused"] += max(0, now.timestamp() - clock["waiting_since"])
+        wait_start = clock["waiting_since"]
+        clock["paused"] += max(0, now.timestamp() - wait_start)
+        if item_ts is not None:
+            clock["item_paused"] = clock.get("item_paused", 0) + max(0, now.timestamp() - max(wait_start, item_ts))
         clock["waiting_since"] = None
-    age = (now - started).total_seconds() - clock["paused"]
+    age = max(0, (now - started).total_seconds() - clock["paused"])
+    silence = None if last_item_at is None else max(0, (now - last_item_at).total_seconds() - clock.get("item_paused", 0))
     if run_id in state["handled"]:
         return
     warning_key = f"{tid}:{run_id}"
@@ -172,12 +236,13 @@ def handle_thread(harness, thread, state, dry_run):
         log_hit(harness, thread, run_id, age / 60, dry_run, kind="mis-sized")
         if not dry_run:
             state["warned"].append(warning_key)
-    if age > CAP_SECONDS:
+    should_cut, reason, _, observed = cut_decision(age, silence, tool_in_progress)
+    if should_cut:
         if dry_run:
-            print(f"DRY-RUN would interrupt and park: {harness} {tid} {run_id}")
+            print(f"DRY-RUN would interrupt and park: {harness} {tid} {run_id} ({reason})")
             return
         call("t3mcp", "t3_thread_interrupt", {"threadId": tid, "runId": run_id})
-        log_hit(harness, thread, run_id, age / 60, dry_run)
+        log_hit(harness, thread, run_id, age / 60, dry_run, detail=f"{reason} {observed / 60:.1f} min")
         state["handled"].append(run_id)
         if tid not in state.setdefault("parked", []):
             state["parked"].append(tid)
@@ -201,12 +266,7 @@ def one_pass(dry_run):
         for thread in threads:
             try:
                 handle_thread(harness, thread, state, dry_run)
-            except (
-                subprocess.SubprocessError,
-                json.JSONDecodeError,
-                OSError,
-                KeyError,
-            ) as e:
+            except (subprocess.SubprocessError, json.JSONDecodeError, OSError, KeyError, ValueError, TypeError) as e:
                 print(
                     f"{harness} {thread.get('threadId')} failed: {e}", file=sys.stderr
                 )
