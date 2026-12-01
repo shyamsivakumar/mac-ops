@@ -3103,7 +3103,8 @@ def recover_dead_runs(ledger):
     settle_idle_completed(ledger)
     receipts = stall_receipts()
     relaunched_paths = set()
-    for repo in LANE_REPOS:
+    repos = [r for r in dict.fromkeys(list(LANE_REPOS) + list(MERGE_REPOS)) if r in CFG and r in PATHS]
+    for repo in repos:
         project_id = CFG[repo]["projectId"]
         threads = []
         cursor = None
@@ -3267,7 +3268,15 @@ def recover_dead_runs(ledger):
             if is_completed and any(t.get("threadId") in same_ticket_threads for t in live if isinstance(t, dict)):
                 print(f"NO-PR {thread_id}: skip, builder already live for {work_key}"); continue
             failure = reply.lower()
-            limit_failure = any(term in failure for term in ("rate limit", "spend limit", "quota", "individual spend"))
+            own_identities = model_list.selection_identities(
+                {"instanceId": full_thread.get("providerInstanceId"), "model": full_thread.get("model")}, "build"
+            )
+            limit_failure = any(
+                term in failure for term in (
+                    "rate limit", "spend limit", "quota", "individual spend",
+                    "overloaded", "service_overloaded", "rate_limit",
+                )
+            ) or bool(own_identities & model_list.blocked_identities())
             day = time.strftime("%Y-%m-%d")
             count_key = f"dead-relaunch:{day}:{work_key}"
             count = int(ledger.get(count_key, 0))
