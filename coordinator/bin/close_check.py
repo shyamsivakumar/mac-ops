@@ -238,39 +238,29 @@ STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
 EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e"})
 
 
-def _exclusion_token(raw, *, quoted=False):
-    token = raw.strip().removeprefix("./")
-    if not token or "://" in token or (not quoted and token.lower() in EXCLUSION_NOOPS):
-        return None
-    return token
-
-
 def exclusion_tokens(text):
     """The files and paths the ticket excludes."""
-    tokens = set()
+    tokens, prose_lines = set(), []
     text = token_text(text)
-    for match in BACKTICK_TOKEN.finditer(text):
-        token = _exclusion_token(match.group(1), quoted=True)
-        if token:
+
+    def add(raw, quoted=False):
+        token = raw.strip()
+        if token and "://" not in token and (quoted or token.lower() not in EXCLUSION_NOOPS):
             tokens.add(token)
-    prose_lines = []
+
+    for match in BACKTICK_TOKEN.finditer(text):
+        add(match.group(1), quoted=True)
     for raw_line in BACKTICK_TOKEN.sub(" ", text).splitlines():
-        line = re.sub(r"^\s*(?:[-*+]\s+)?", "", raw_line).strip()
-        if not line:
-            continue
         remainder = []
-        for part in line.split(","):
+        for part in re.sub(r"^\s*(?:[-*+]\s+)?", "", raw_line).strip().split(","):
             piece = part.strip()
-            for wrap in ("**", "__"):
-                if piece.startswith(wrap) and piece.endswith(wrap) and len(piece) > 4:
-                    piece = piece[2:-2].strip()
+            if len(piece) > 4 and piece[:2] == piece[-2:] and piece[:2] in ("**", "__"):
+                piece = piece[2:-2].strip()
             piece = piece.rstrip(".,;:")
-            if piece.startswith("(") and piece.endswith(")") and len(piece) > 2:
+            if len(piece) > 2 and piece[0] == "(" and piece[-1] == ")":
                 piece = piece[1:-1].strip()
             if piece and STANDALONE_EXCLUSION.fullmatch(piece):
-                token = _exclusion_token(piece)
-                if token:
-                    tokens.add(token)
+                add(piece)
             elif part.strip():
                 remainder.append(part)
         if remainder:
@@ -278,9 +268,7 @@ def exclusion_tokens(text):
     prose = "\n".join(prose_lines)
     for pattern in (PATH_TOKEN, EXT_EXCLUSION, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
         for match in pattern.finditer(prose):
-            token = _exclusion_token(strip_token(match.group(0)))
-            if token:
-                tokens.add(token)
+            add(strip_token(match.group(0)))
     return tokens
 
 
@@ -292,12 +280,14 @@ def token_matches_any(token, tokens):
     not reach `src/config.py`. A bare name carries no directory, so it
     names any token that ends with it.
     """
+    t_norm = re.sub(r"^(?:\./)+", "", token)
     for other in tokens:
-        if token == other:
+        o_norm = re.sub(r"^(?:\./)+", "", other)
+        if t_norm == o_norm:
             return True
         if "/" in token and "/" in other:
             continue
-        if token.rsplit("/", 1)[-1] == other.rsplit("/", 1)[-1]:
+        if t_norm.rsplit("/", 1)[-1] == o_norm.rsplit("/", 1)[-1]:
             return True
     return False
 
@@ -388,14 +378,18 @@ def token_matches(path, token):
     A token names a file when it is the file, a directory that holds it,
     a glob that matches it, or the file's own name.
     """
+    qualified = "/" in token
+    target = token
+    while target.startswith("./"):
+        target = target[2:]
     base = os.path.basename(path)
-    if path == token or ("/" not in token and base == token):
+    if path == target or (not qualified and base == target):
         return True
-    if "/" in token and path.startswith(token.rstrip("/") + "/"):
+    if qualified and target and path.startswith(target.rstrip("/") + "/"):
         return True
-    if "*" in token or "?" in token:
-        pattern = token.replace("[", "[[]")
-        return fnmatch.fnmatchcase(path, pattern) or ("/" not in token and fnmatch.fnmatchcase(base, pattern))
+    if "*" in target or "?" in target:
+        pattern = target.replace("[", "[[]")
+        return fnmatch.fnmatchcase(path, pattern) or (not qualified and fnmatch.fnmatchcase(base, pattern))
     return False
 
 
