@@ -1,0 +1,34 @@
+"""--quick is the iteration check: fast, writes no proof, and never passes when a check could not run."""
+import os
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipIf(os.environ.get("MAC_OPS_FAST_CHECK_QUICK"), "started by --quick itself")
+class Quick(unittest.TestCase):
+    def run_quick(self, path):
+        started = time.monotonic()
+        env = {**os.environ, "PATH": path}
+        result = subprocess.run([sys.executable, "scripts/mac_ops_fast_check.py", "--quick"], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        return result, time.monotonic() - started
+
+    def test_a_missing_tool_fails_quick(self):
+        result, _ = self.run_quick("/usr/bin:/bin")  # no uvx, so Ruff is `not run`
+        self.assertEqual(result.returncode, 1, result.stdout[-400:])
+        self.assertIn("not run", result.stdout)
+        self.assertIn("quick: failed", result.stdout)
+
+    def test_quick_writes_no_proof_file(self):
+        before = set(ROOT.glob("evidence/**/check-proof.md"))
+        self.run_quick("/usr/bin:/bin")
+        self.assertEqual(set(ROOT.glob("evidence/**/check-proof.md")), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

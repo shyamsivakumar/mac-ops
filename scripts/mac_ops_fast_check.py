@@ -333,13 +333,16 @@ def check_isolation(run, isolation, env):
     results = {}
     roots = {}
     refused = []
-    suites = (("unittest", ["python3", "-m", "unittest"], 300),
+    # The unit suite runs as two shards of test modules, alongside the selftest.
+    modules = sorted(f"tests.{path.stem}" for path in (ROOT / "tests").glob("test*.py"))
+    suites = (("unittest", ["python3", "-m", "unittest", *modules[0::2]], 300),
+              ("unittest-2", ["python3", "-m", "unittest", *modules[1::2]], 300),
               ("selftest", ["python3", "coordinator/overnight/overnight", "selftest"], 180))
     for name, _, _ in suites:
         # The root carries the run's own prefix, because the isolation tests
         # read the log paths and expect the run's name in them.
         roots[name] = isolation.make_dir(f"{isolation.CALLER}-check-{name}-")
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
         futures = {name: pool.submit(run, command, timeout=timeout, check=False, capture=True,
                                      child_env={**env, isolation.ROOT_VAR: str(roots[name])})
                    for name, command, timeout in suites}
@@ -373,9 +376,12 @@ def check_isolation(run, isolation, env):
         raise AssertionError(
             f"the isolation tests failed under the check's own environment: "
             f"{' | '.join(tail)}")
-    suite = results["unittest"]
+    shards = [results["unittest"], results["unittest-2"]]
+    suite = subprocess.CompletedProcess("unittest", max(abs(r.returncode) for r in shards),
+                                        "".join(r.stdout for r in shards), "".join(r.stderr for r in shards))
     selftest = results["selftest"]
-    ran = re.search(r"^Ran (\d+) tests? in ", suite.stdout + suite.stderr, re.MULTILINE)
+    counts = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", suite.stdout + suite.stderr, re.MULTILINE)]
+    ran = re.match(r"(\d+)", str(sum(counts))) if len(counts) == len(shards) else None
     if ran is None or int(ran.group(1)) < MIN_TESTS:
         found = ran.group(1) if ran else "no test count"
         raise AssertionError(
@@ -684,6 +690,8 @@ def check_lane_selection():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--quick", action="store_true",
+                        help="iteration check: syntax, Ruff and the tests of touched files; writes no proof")
     parser.add_argument("--lane-selection", action="store_true")
     parser.add_argument("--proof", default=DEFAULT_PROOF,
                         help="the proof file this run writes")
@@ -750,6 +758,21 @@ def main():
                               capture_output=capture, text=capture)
 
     ruff = ruff_command()
+    if args.quick:
+        # Iteration only: the full check runs once before the pull request.
+        quick = [(f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff)]
+        quick += [(f"python syntax: {name}", name, lambda name=name: ast.parse((ROOT / name).read_bytes(), name))
+                  for name in changed_python]
+        quick_env = {**env, "MAC_OPS_FAST_CHECK_QUICK": "1"}
+        quick += [(f"tests: {name}", name, lambda name=name: run(["python3", "-m", "unittest", name[:-3].replace("/", ".")],
+                                                               child_env=quick_env))
+                  for name in tests]
+        proof.parallel(quick)
+        for name, _, status, detail, seconds in proof.rows:
+            print(f"fast-check quick: {status:7} {seconds:6.1f}s {name} {detail[:120]}", flush=True)
+        ok = not (proof.failed or proof.incomplete)
+        print(f"fast-check quick: {'passed' if ok else 'failed'} in {time.monotonic() - proof.started:.0f}s; not a proof run", flush=True)
+        sys.exit(0 if ok else 1)
 
     def installed():
         ok, detail = installed_selftest(ROOT)
