@@ -158,8 +158,8 @@ def start_routing():
     labels_cfg = {"labels": {"stage": ["todo"], "type": ["standard"], "priority": ["1"]}}
     exact(ticket.label_problems(labels_cfg, {"stage": ["todo"], "type": ["standard"],
                                              "priority": ["1"], "builder": ["kimi"], "reviewer": []}), [])
-    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
-    for kind, walk in [("standard", ["cursor", "terra"]), ("risky", ["sol", "neon", "cursor"])]:
+    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}
+    for kind, walk in [("standard", ["cursor", "terra", "sonnet", "carbon"]), ("risky", ["sol", "neon", "opus", "cursor"])]:
         blocked = set(morph)
         for expected_id in walk:
             exact(lane.model_list.first_available("build", None, blocked, kind)["id"], expected_id)
@@ -5110,11 +5110,11 @@ def router_build():
     # The router entry is blocked only when every Morph identity it covers is.
     router = lane.model_list.router_entry("build")
     exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
-    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}), True)
+    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}), True)
     exact(lane.model_list.selection_identities({"instanceId": "router", "model": "task/standard"}),
-          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"})
-    # The installer still builds the hard route Kimi first.
-    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
+          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"})
+    # The installer builds the hard route with both DeepSeek models then Kimi.
+    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31"])
     # A review launch still refuses a builder model.
     _, refusal = queue.with_model({"taskType": "review",
                                    "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
@@ -5125,22 +5125,25 @@ def router_blocked():
     """A router entry with every Morph identity blocked falls to the next entry.
 
     The shared provider store blocks one identity per Morph model, so the
-    router is out only when both are blocked; then the build list continues
-    on Cursor and a quick task still ends on Terra.
+    router is out only when all three are blocked; then the build list continues
+    on Cursor, Terra, Sonnet and Carbon.
     """
     import lane_driver as lane
     queue = load_coordq()
-    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
+    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}
     exact(lane.model_list.first_available("build", None, both, "standard")["id"], "cursor")
     exact(lane.model_list.first_available("build", None, both, "rca")["id"], "sol")
     exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol"}, "rca")["id"], "neon")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon"}, "rca")["id"], "cursor")
+    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon"}, "rca")["id"], "opus")
+    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon", "claudeAgent:claude-opus-5-5"}, "rca")["id"], "cursor")
     exact(lane.model_list.first_available("fix", None, both, "fix")["id"], "sol-max")
     exact(lane.model_list.first_available("fix", None, both | {"codex:gpt-6.2-sol"}, "fix")["id"], "cursor")
     # One blocked Morph model leaves the router in place.
     exact(lane.model_list.first_available("build", None, {"pi:morph-dsv41flash"}, "standard")["id"], "router")
-    # A quick task still ends on Terra once Cursor is out too.
+    # A quick task walks Terra, Sonnet and Carbon once Morph and Cursor are out.
     exact(lane.model_list.first_available("build", None, both | {"cursor:default"}, "quick")["id"], "terra")
+    exact(lane.model_list.first_available("build", None, both | {"cursor:default", "codex:gpt-6.1-terra"}, "quick")["id"], "sonnet")
+    exact(lane.model_list.first_available("build", None, both | {"cursor:default", "codex:gpt-6.1-terra", "claudeAgent:claude-sonnet-5-5"}, "quick")["id"], "carbon")
     # The CLI lookup behind `models.py first build` skips a blocked router too.
     with patch.object(lane.model_list, "blocked_identities", return_value=both):
         exact(lane.model_list.first_other("build")["id"], "cursor")
