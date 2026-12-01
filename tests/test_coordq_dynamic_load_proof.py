@@ -235,6 +235,36 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertEqual(len(self.q.load()["items"]), 1)
         self.assertIn("all eligible subscriptions at maxConcurrent cap", (self.dir / "dispatch.log").read_text())
 
+    def test_all_subscriptions_blocked_defers_launch_instead_of_exhausting_retries(self):
+        # Block/cool every eligible standard build subscription.
+        for entry in models.in_order("build", task_type="standard"):
+            for ident in models.entry_identities(entry):
+                models.cool_provider(models.selection_of(ident), reason="service_overloaded")
+        pinned_args = {"taskType": "standard", "modelSelection": {"instanceId": "pi", "model": "task/standard"}}
+        unpinned_args = {"taskType": "standard"}
+        self.assertIsNone(self.q.rebalance_launch_args(pinned_args, {}))
+        self.assertIsNone(self.q.rebalance_launch_args(unpinned_args, {}))
+
+        # Verify drain() defers the item with attempts=0 instead of launching back onto a blocked provider.
+        (self.dir / "config.json").write_text(json.dumps({"cap": 20}))
+        queue = self.q.load()
+        queue["items"] = [{
+            "id": 2, "priority": 10, "tool": "t3_thread_launch",
+            "args": {**pinned_args, "title": "MO-all-blocked", "message": "build"},
+            "attempts": 0, "pre": [],
+        }]
+        self.q.save(queue)
+        launched = []
+        with patch.object(self.q, "live", return_value=0), \
+             patch.object(self.q, "active_thread_ids", return_value=set()), \
+             patch.object(self.q, "review_threads", return_value=set()), \
+             patch.object(self.q, "call", side_effect=lambda *a, **k: launched.append(a) or (0, "{}")):
+            self.q.drain()
+        self.assertEqual(launched, [])
+        remaining = self.q.load()["items"]
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0]["attempts"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

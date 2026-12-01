@@ -482,9 +482,7 @@ def rebalance_launch_args(args, active_counts):
     if selection and (allowed is None or (not model_list.entry_blocked(allowed) and not entry_at_cap(allowed, active_counts))):
         return args
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
-    if alt is None:
-        return args
-    if entry_at_cap(alt, active_counts):
+    if alt is None or entry_at_cap(alt, active_counts):
         return None
     if allowed and alt["id"] == allowed["id"]:
         return args
