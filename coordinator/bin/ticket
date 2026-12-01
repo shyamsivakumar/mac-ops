@@ -2960,6 +2960,8 @@ def main():
     a = p.parse_args()
     try:
         a.fn(a)
+    except Refuse as e:
+        die(f"refused: {e}", 2)
     except GhError as e:
         die(f"gh failed ({e.kind}): {e}")
 

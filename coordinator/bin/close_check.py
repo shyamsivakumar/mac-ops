@@ -376,15 +376,16 @@ def names_a_scope(tokens):
     return False
 
 
-def item_scope(body, files, evidence="", error=""):
+def item_scope(body, files, evidence="", error="", *, strict=True):
     """Item 1: the diff stays inside the ticket's stated scope.
 
     The ticket is the only authority for the scope. A pull request cannot
     widen the scope of the ticket that asked for the change, so nothing in
-    the pull request body is read here. When the ticket names no file in
-    this repository the scope cannot be judged, and an unjudged scope
-    authorizes no close: the item fails. The evidence that travels is the
-    evidence of this ticket, never another ticket's.
+    the pull request body is read here. In mac-ops (strict=True) every
+    changed file must be named by the ticket or sit in its own evidence
+    directory. Outside mac-ops (strict=False), explicit exclusions and
+    unreadable diffs still block the close, while non-excluded companion
+    files reviewed by the gate do not leave a merged ticket open.
     """
     if error:
         return {"item": "scope", "status": FAIL, "required": True, "unknown": True,
@@ -398,6 +399,9 @@ def item_scope(body, files, evidence="", error=""):
                 "detail": "the ticket excludes it: " + ", ".join(sorted(blocked))}
     tokens = scope_tokens(body)
     if not tokens or not names_a_scope(tokens):
+        if not strict:
+            return {"item": "scope", "status": PASS, "required": True,
+                    "detail": "no excluded files changed (product repo scope reviewed by gate)"}
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": ("the ticket names no file in this repository, so the scope cannot be "
                            "judged: the ticket has to name the files it changes")}
@@ -407,6 +411,10 @@ def item_scope(body, files, evidence="", error=""):
         if not ok:
             outside.append(path)
     if outside:
+        if not strict:
+            return {"item": "scope", "status": PASS, "required": True,
+                    "detail": ("no excluded files changed (product repo scope reviewed by gate; "
+                               "additional files: " + ", ".join(sorted(outside)) + ")")}
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": "outside the ticket's stated scope: " + ", ".join(sorted(outside))}
     return {"item": "scope", "status": PASS, "required": True,
@@ -578,7 +586,7 @@ def item_cost(body, report_state, detail=""):
             "detail": "the cost report exists, but the pull request body carries no cost note"}
 
 
-def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None):
+def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True):
     """The four items, in the order the checklist reads them.
 
     Outside mac-ops, repo_items is the (proof, checks) pair that replaces
@@ -588,7 +596,7 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
                                              item_checks(proof_state, proof_text))
     return [
         item_scope(body, files if scope_files is None else scope_files,
-                   evidence_dir(proof_path), scope_error),
+                   evidence_dir(proof_path), scope_error, strict=strict_scope),
         proof_item,
         checks_item,
         item_cost(pr_body, report_state, report_detail),
@@ -755,14 +763,18 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
         proof_detail = (f"the proof file at {proof_path} is not part of this change: the pull "
                         "request does not change it, so it is an earlier run's proof")
         proof_unknown = bool(files_error)
-    if reader is None:
+    is_mac_ops = (repo == MAC_OPS_REPO)
+    if not is_mac_ops:
+        report, report_detail = "absent", ""
+    elif reader is None:
         report, report_detail = report_state(repo, merge)
     else:
         found, _ = reader(COST_REPORT, merge)
         report = {"found": "exists", "missing": "absent"}.get(found, "unknown")
         report_detail = ""
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
-                      report_detail, proof_detail, scope_files, files_error, repo_items)
+                      report_detail, proof_detail, scope_files, files_error, repo_items,
+                      strict_scope=is_mac_ops)
     if proof_unknown:
         for item in items:
             if item["item"] == "proof file":
