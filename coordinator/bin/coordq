@@ -3337,7 +3337,7 @@ ESCALATION_DENY_RE = re.compile(r"\b(?:do\s+not\s+gate|no\s+(?:more|extra|furthe
 
 
 def _valid_comment_id(value):
-    return is_int(value) or (isinstance(value, str) and bool(value))
+    return is_int(value) and value > 0
 
 
 def cap_waived(pr):
@@ -3357,7 +3357,9 @@ def escalation_decision_ids(comments, login):
         if not (_valid_comment_id(cid) and isinstance(user, dict) and user.get("login") == login and isinstance(body, str)):
             continue
         first_line = next((line for line in body.splitlines() if line.strip()), "")
-        if ESCALATION_DECISION_RE.match(first_line) and ESCALATION_GRANT_RE.search(body) and not ESCALATION_DENY_RE.search(body) and cid not in ids:
+        m = ESCALATION_DECISION_RE.match(first_line)
+        rest = first_line[m.end():] if m else ""
+        if m and "?" not in rest and ESCALATION_GRANT_RE.search(rest) and not ESCALATION_DENY_RE.search(rest) and cid not in ids:
             ids.append(cid)
     return ids
 
@@ -4138,7 +4140,10 @@ def gate_candidates(config, rounds=None):
         except (GhReadError, ValueError, subprocess.TimeoutExpired, OSError):
             return "at the gate round cap (PR comments could not be read)", None
         ids = escalation_decision_ids(comments, live_login)
-        grants = queue.get("escalationGrants") or {}
+        grants = queue.get("escalationGrants")
+        if grants is not None and not isinstance(grants, dict):
+            return "at the gate round cap (escalation grants unreadable)", None
+        grants = grants or {}
         gkeys = [f"{repo}#{number}:{cid}" for cid in ids]
         bound = next((k for k in gkeys if grants.get(k) == head), None)
         if bound:
@@ -4571,8 +4576,9 @@ def cmd_gatekeep(a):
                     if journal.treatment_names(gate_arm, "gate", "vote3") and not retry_of
                     else [with_json_ask(args, gate_arm)]
                 )
-                grant_key = event.get("escalationGrant")
-                if grant_key and (queue.get("escalationGrants") or {}).get(grant_key) not in (None, event["head"]):
+                grant_key, grants = event.get("escalationGrant"), queue.get("escalationGrants")
+                if grant_key and ((grants is not None and not isinstance(grants, dict))
+                                  or (isinstance(grants, dict) and grant_key in grants and grants[grant_key] != event["head"])):
                     continue
                 for ballot in ballots:
                     print(stamped(("would queue " if a.dry_run else "queued ") + (key if ballot is ballots[0] else ballot["clientRequestId"])
@@ -4595,7 +4601,7 @@ def cmd_gatekeep(a):
                 if retry_of:
                     heads[key]["retryOf"] = retry_of
                 if grant_key:
-                    queue.setdefault("escalationGrants", {})[grant_key] = event["head"]
+                    queue["escalationGrants"] = {**(grants or {}), grant_key: event["head"]}
                 save(queue)
                 journal.emit("gate_queued", "gatekeep", item=item["id"],
                              reviewer=args["modelSelection"]["model"],

@@ -276,10 +276,20 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
             {"id": 7, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): re-cut, do not gate again."},
             {"id": 8, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): no more gates; re-cut."},
             {"id": 9, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): logged for audit only."},
+            {"id": 10, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: should we allow one more gate?"},
+            {"id": 0, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
+            {"id": -1, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
+            {"id": "101", "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
+            {"id": True, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
         ]
         self.assertEqual(self.coordq.escalation_decision_ids(bad_comments, "shyamsivakumar"), [])
         self.assertEqual(self.coordq.escalation_decision_ids("not-a-list", "shyamsivakumar"), [])
         self.assertEqual(self.coordq.escalation_decision_ids(bad_comments, ""), [])
+
+        # Quoted denial on a later line must not suppress a valid first-line approval.
+        quoted_follow = [{"id": 11, "user": {"login": "shyamsivakumar"},
+                          "body": "Coordinator escalation decision (2026-12-01): one more gate.\n> earlier note: do not gate"}]
+        self.assertEqual(self.coordq.escalation_decision_ids(quoted_follow, "shyamsivakumar"), [11])
 
     def test_damaged_ledger_row_and_read_or_login_failures_fail_closed_with_reasons(self):
         pr = self._pr(590)
@@ -308,6 +318,8 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
             ("single_object", _Run(json.dumps(valid_grant))),
             ("non_array_page", _Run(json.dumps([valid_grant]))),
             ("malformed_row_mixed", _Run(json.dumps([[valid_grant, {"id": 102, "user": None, "body": "x"}]]))),
+            ("malformed_row_zero_id", _Run(json.dumps([[{**valid_grant, "id": 0}]]))),
+            ("malformed_row_str_id", _Run(json.dumps([[{**valid_grant, "id": "101"}]]))),
             ("timeout", subprocess.TimeoutExpired(["gh"], 40)),
             ("oserror", OSError("gh missing")),
         ):
@@ -327,6 +339,64 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
             self.assertEqual([e["kind"] for e in found], ["skip"], mode)
             self.assertEqual(found[0]["reason"], read_reason, mode)
             self.assertIn(read_reason, errors, mode)
+
+        # Damaged non-dict escalationGrants in queue.json fails closed cleanly in gate_candidates and cmd_gatekeep;
+        # explicit JSON null is treated as an empty map.
+        def run_valid_grant(argv, **kwargs):
+            if argv[:3] == ["gh", "api", "user"]:
+                return _Run("shyamsivakumar\n")
+            ep = argv[-1]
+            if ep == f"repos/{self.repo}/pulls/590":
+                return _Run(json.dumps(pr))
+            if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
+                return _Run(json.dumps([[valid_grant]]))
+            if ep.endswith("/files?per_page=100") or ep.endswith("/statuses?per_page=100"):
+                return _Run("[[]]")
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        for bad_grants in ([], ["bad"], "bad", 123):
+            found, errors = self._run_candidates(
+                pr, ledger, run_valid_grant, only=(self.repo, 590),
+                queue_data={"next": 1, "items": [], "gatedHeads": {}, "escalationGrants": bad_grants},
+            )
+            self.assertEqual([e["kind"] for e in found], ["skip"], repr(bad_grants))
+            self.assertEqual(found[0]["reason"], "at the gate round cap (escalation grants unreadable)", repr(bad_grants))
+            self.assertIn("escalation grants unreadable", errors)
+
+        with tempfile.TemporaryDirectory() as scratch, \
+             patch.object(self.coordq, "DIR", scratch), \
+             patch.object(self.coordq, "LANE_LEDGER", str(pathlib.Path(scratch) / "lanes-ledger.json")), \
+             patch.object(self.coordq.gh_gateway, "run", run_valid_grant), \
+             patch.object(self.coordq.gh_gateway, "remaining_or_none", return_value=None), \
+             patch.object(self.coordq, "gate_proof", return_value=("none", "", "path")), \
+             patch.object(self.coordq, "gate_prompt_state", return_value=self.coordq.prompt_paths.CLEAR), \
+             patch.object(self.coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}), \
+             patch.object(self.coordq, "gate_args", return_value={"title": "gate", "modelSelection": {"instanceId": "fixture", "model": "m"}, "message": "m"}), \
+             patch.object(self.coordq, "post_size_status", return_value=None), \
+             patch.object(self.coordq, "prereview_gate", return_value=True), \
+             patch.object(self.coordq.journal, "emit", return_value=None):
+            pathlib.Path(scratch, "lanes-ledger.json").write_text(json.dumps(ledger))
+            cfg_path = pathlib.Path(scratch, "cfg.json")
+            cfg_path.write_text(json.dumps(self.config))
+            # Explicit JSON null works cleanly.
+            pathlib.Path(scratch, "queue.json").write_text(json.dumps({"next": 1, "items": [], "gatedHeads": {}, "escalationGrants": None}))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.coordq.cmd_gatekeep(argparse.Namespace(config=str(cfg_path), dry_run=False, pr=f"{self.repo}#590"))
+            q_null = json.loads(pathlib.Path(scratch, "queue.json").read_text())
+            self.assertEqual(q_null["escalationGrants"][f"{self.repo}#590:101"], self.head)
+
+            # Corrupt escalationGrants arriving before the lock in cmd_gatekeep prints no 'queued' and does not crash.
+            pathlib.Path(scratch, "queue.json").write_text(json.dumps({"next": 1, "items": [], "gatedHeads": {}, "escalationGrants": ["bad"]}))
+            cand = [{"kind": "candidate", "backstop": False, "pr": f"{self.repo}#590", "head": self.head,
+                     "key": f"gate:{self.repo}#590:{self.head}", "builderModels": [],
+                     "args": {"title": "gate", "modelSelection": {"instanceId": "fixture", "model": "m"}, "message": "m"},
+                     "scopeIssue": None, "login": "shyamsivakumar", "prAuthor": "shyamsivakumar",
+                     "escalationGrant": f"{self.repo}#590:101"}]
+            with patch.object(self.coordq, "gate_candidates", return_value=iter(cand)), \
+                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                self.coordq.cmd_gatekeep(argparse.Namespace(config=str(cfg_path), dry_run=False, pr=f"{self.repo}#590"))
+            self.assertNotIn("queued ", out.getvalue())
+            self.assertEqual(json.loads(pathlib.Path(scratch, "queue.json").read_text())["items"], [])
 
         # Live login lookup failures (empty, nonzero, timeout, OSError) report distinct reason;
         # cached gh-login allows gate_candidates to reach round_cap_check cleanly.
