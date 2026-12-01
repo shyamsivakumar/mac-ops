@@ -3333,18 +3333,20 @@ def round_cap_report():
 KEEP_FIXING_LABEL = "gate:keep-fixing"
 ESCALATION_DECISION_RE = re.compile(
     r"^\s*(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?\b",
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE,
 )
 
 
 def cap_waived(pr):
     """True when the pull request carries the owner's keep-fixing label."""
-    return any(isinstance(label, dict) and label.get("name") == KEEP_FIXING_LABEL
-               for label in (pr.get("labels") or []))
+    labels = pr.get("labels") if isinstance(pr, dict) else None
+    return isinstance(labels, list) and any(
+        isinstance(label, dict) and label.get("name") == KEEP_FIXING_LABEL for label in labels
+    )
 
 
 def escalation_decisions(comments, login):
-    """Count owner-authored PR comments that record a Coordinator escalation decision."""
+    """Count owner-authored PR comments whose first non-blank line records an escalation decision."""
     if not login or not isinstance(comments, list):
         return 0
     total = 0
@@ -3353,9 +3355,25 @@ def escalation_decisions(comments, login):
             continue
         user = comment.get("user")
         body = comment.get("body")
-        if isinstance(user, dict) and user.get("login") == login and isinstance(body, str) and ESCALATION_DECISION_RE.search(body):
+        if not (isinstance(user, dict) and user.get("login") == login and isinstance(body, str)):
+            continue
+        first_line = next((line for line in body.splitlines() if line.strip()), "")
+        if ESCALATION_DECISION_RE.match(first_line):
             total += 1
     return total
+
+
+def read_pr_comments(repo, number):
+    """Read paginated PR comments strictly, rejecting non-array pages."""
+    endpoint = f"repos/{repo}/issues/{number}/comments?per_page=100"
+    run = gh_gateway.run(["gh", "api", "--paginate", "--slurp", endpoint],
+                         timeout=40, limit=FLOOR, fresh=True)
+    if run.returncode:
+        raise GhReadError(endpoint, run.stderr)
+    pages = json.loads(run.stdout)
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        raise ValueError("PR comments response is not a list of pages")
+    return [row for page in pages for row in page]
 
 
 def gate_rounds_count(repo, number, ledger):
@@ -4096,36 +4114,36 @@ def gate_candidates(config, rounds=None):
     scanned = [only[0]] if only else list(config["repos"])
     cap_decisions = {}
 
-    def round_cap_blocked(repo, pr):
+    def round_cap_reason(repo, pr):
         number = pr["number"]
         cache_key = (repo, number)
         if cache_key in cap_decisions:
             return cap_decisions[cache_key]
-        if not gate_rounds_used(repo, number, rounds):
-            cap_decisions[cache_key] = False
-            return False
-        if cap_waived(pr):
-            cap_decisions[cache_key] = False
-            return False
+        if not gate_rounds_used(repo, number, rounds) or cap_waived(pr):
+            cap_decisions[cache_key] = None
+            return None
         if only is None:
-            cap_decisions[cache_key] = True
-            return True
+            cap_decisions[cache_key] = "at the gate round cap"
+            return cap_decisions[cache_key]
+        if not login:
+            cap_decisions[cache_key] = "at the gate round cap (authenticated login unavailable)"
+            return cap_decisions[cache_key]
         try:
             with timed("pr_reads"):
-                comments = gh_json(f"repos/{repo}/issues/{number}/comments?per_page=100", fresh=True)
-        except (GhReadError, ValueError):
-            extra = 0
-        else:
-            extra = escalation_decisions(comments, login)
-        blocked = gate_rounds_used(repo, number, rounds, extra=extra)
-        cap_decisions[cache_key] = blocked
-        return blocked
+                comments = read_pr_comments(repo, number)
+        except (GhReadError, ValueError, subprocess.TimeoutExpired, OSError):
+            cap_decisions[cache_key] = "at the gate round cap (PR comments could not be read)"
+            return cap_decisions[cache_key]
+        extra = escalation_decisions(comments, login)
+        reason = "at the gate round cap" if gate_rounds_used(repo, number, rounds, extra=extra) else None
+        cap_decisions[cache_key] = reason
+        return reason
 
     def active_pr(repo, pr):
         if pr["draft"] or pr.get("state", "open") != "open":
             return False
         head, number = pr["head"]["sha"], pr["number"]
-        if round_cap_blocked(repo, pr):
+        if round_cap_reason(repo, pr):
             return False
         key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
         if repo in SIZE_STATUS_REPOS and queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
@@ -4157,11 +4175,12 @@ def gate_candidates(config, rounds=None):
             # The lane's round count is read before anything else, so a
             # pull request that used its reviews is skipped instead of
             # gated again on every new head (SRW#1338 was gated ten times).
-            if round_cap_blocked(repo, pr):
-                print(stamped(f"skip {repo}#{number}: at the gate round cap, no gate queued"),
+            cap_reason = round_cap_reason(repo, pr)
+            if cap_reason:
+                print(stamped(f"skip {repo}#{number}: {cap_reason}, no gate queued"),
                       file=sys.stderr)
                 yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
-                       "reason": "at the gate round cap"}
+                       "reason": cap_reason}
                 continue
             gated_key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
             if (repo in SIZE_STATUS_REPOS
