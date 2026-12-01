@@ -368,6 +368,96 @@ function checkWrite(p: string, cwd: string): string | undefined {
   return `the coordinator writes only in ${COORD}, its own skills folder and temp dirs; send repo changes to a T3 thread`;
 }
 
+// ---------- tick budget (COORD_TICK_RUN=1 only) ----------
+const TICK_WRAP_EDIT = new Set(["loop/ticks.log", "loop/decisions.md", "decisions.json"]);
+const TICK_WRAP_WRITE = new Set(["decisions.json"]);
+const TICK_WRAP_APPEND = new Set(["loop/ticks.log", "loop/decisions.md"]);
+const TICK_WRAP_MAX_CALLS = 3;
+const TICK_WRAP_BASH_TIMEOUT_S = 15;
+
+export interface TickBudgetState {
+  enabled: boolean; startedAt: number; softBudgetMs: number; hardBudgetMs: number; bashTimeoutS: number; wrapCalls: number;
+}
+
+const posInt = (raw: string | undefined, fallback: number) => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+};
+
+export function tickBudgetConfig(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): TickBudgetState {
+  const softS = posInt(env.COORD_TICK_BUDGET_S, 420);
+  const hardS = Math.max(softS, posInt(env.COORD_TICK_HARD_BUDGET_S, Math.max(softS, 540)));
+  return {
+    enabled: env.COORD_TICK_RUN === "1", startedAt: nowMs,
+    softBudgetMs: softS * 1000, hardBudgetMs: hardS * 1000,
+    bashTimeoutS: Math.min(hardS, posInt(env.COORD_TICK_BASH_TIMEOUT_S, 120)), wrapCalls: 0,
+  };
+}
+
+function isTickWrapFile(p: string, cwd: string, allowed: ReadonlySet<string>): boolean {
+  if (!p) return false;
+  const full = abs(p.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, HOME), cwd);
+  return full.startsWith(COORD + "/") && allowed.has(path.relative(COORD, full));
+}
+
+function isTickWrapAppendBash(cmd: string, cwd: string): boolean {
+  const trimmed = (cmd || "").trim();
+  if (!trimmed || trimmed.includes("\n")) return false;
+  const pipes = listPipelines(trimmed);
+  if (!pipes || pipes.length !== 1 || pipes[0].stages.length !== 1) return false;
+  const seg = pipes[0].stages[0].trim();
+  const word = firstWord(seg);
+  if (word !== "echo" && word !== "printf") return false;
+  let target: string | undefined;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === "\\") { i++; continue; }
+    if (c === "'" || c === '"') { const end = c === "'" ? seg.indexOf("'", i + 1) : skipDQ(seg, i, true); if (end < 0) return false; i = end; continue; }
+    if (c === "<") return false;
+    if (c === ">") {
+      if (seg[i + 1] !== ">" || seg[i + 2] === ">" || target !== undefined) return false;
+      let j = i + 2;
+      while (j < seg.length && (seg[j] === " " || seg[j] === "\t")) j++;
+      const start = j;
+      while (j < seg.length && !/[ \t<>]/.test(seg[j])) {
+        if (seg[j] === "\\") { j += Math.min(2, seg.length - j); continue; }
+        if (seg[j] === "'" || seg[j] === '"') { const end = seg[j] === "'" ? seg.indexOf("'", j + 1) : skipDQ(seg, j, true); if (end < 0) return false; j = end + 1; continue; }
+        j++;
+      }
+      if (j === start) return false;
+      target = unquote(seg.slice(start, j)); i = j - 1;
+    }
+  }
+  return Boolean(target && isTickWrapFile(target, cwd, TICK_WRAP_APPEND));
+}
+
+function clampBashTimeout(input: Record<string, any>, capS: number): void {
+  const cap = Math.max(1, capS), t = input.timeout;
+  if (typeof t !== "number" || !Number.isFinite(t) || t <= 0 || t > cap) input.timeout = cap;
+}
+
+export function applyTickBudget(name: string, input: Record<string, any>, cwd: string, state: TickBudgetState, nowMs = Date.now()): string | undefined {
+  if (!state.enabled) return undefined;
+  const elapsedMs = Math.max(0, nowMs - state.startedAt), elapsedS = Math.floor(elapsedMs / 1000);
+  const remainingHardS = Math.floor((state.hardBudgetMs - elapsedMs) / 1000);
+  if (elapsedMs >= state.hardBudgetMs) {
+    return `tick hard time cap reached (${elapsedS}s/${Math.round(state.hardBudgetMs / 1000)}s): stop all tool calls and output your final NOOP / ALERT: / HARNESS: reply now`;
+  }
+  if (elapsedMs >= state.softBudgetMs) {
+    const fileArg = String(input.path || input.file_path || "");
+    const wrapFile = (name === "edit" && isTickWrapFile(fileArg, cwd, TICK_WRAP_EDIT)) || (name === "write" && isTickWrapFile(fileArg, cwd, TICK_WRAP_WRITE));
+    const wrapBash = name === "bash" && isTickWrapAppendBash(String(input.command || ""), cwd);
+    if ((!wrapFile && !wrapBash) || state.wrapCalls >= TICK_WRAP_MAX_CALLS) {
+      return `tick time budget reached (${elapsedS}s/${Math.round(state.softBudgetMs / 1000)}s): stop investigating, append your loop/ticks.log line with what you have if not yet written, and output your final NOOP / ALERT: / HARNESS: reply now`;
+    }
+    state.wrapCalls += 1;
+    if (wrapBash) clampBashTimeout(input, Math.min(TICK_WRAP_BASH_TIMEOUT_S, remainingHardS));
+    return undefined;
+  }
+  if (name === "bash") clampBashTimeout(input, Math.min(state.bashTimeoutS, remainingHardS));
+  return undefined;
+}
+
 // ---------- backups ----------
 // The coordinator folder has no git, so every edit/write of an existing file first
 // copies it to ~/.pi/agent-coordinator/backups/<day>/<time>/<relative path>.
@@ -537,6 +627,7 @@ export default function (pi: any) {
   let timer: any;
   const approvedPrs = new Set<string>();
   const recordApprovals = (text: string) => applyDecisionApprovals(text, approvedPrs);
+  const tickBudget = tickBudgetConfig();
 
   pi.on("tool_call", async (event: any, ctx: any) => {
     const cwd = ctx?.cwd || process.cwd();
@@ -552,6 +643,8 @@ export default function (pi: any) {
     else if (name === "write" || name === "edit") why = checkWrite(String(input.path || input.file_path || ""), cwd);
     else if (name === "read" && SECRET_PATH.test(abs(String(input.path || ""), cwd))) why = "secret file";
     if (why) return { block: true, reason: `Coordinator guard: ${why}. Do not work around it; route it or park it in loop/decisions.md.` };
+    const budgetWhy = applyTickBudget(name, input, cwd, tickBudget);
+    if (budgetWhy) return { block: true, reason: `Coordinator guard: ${budgetWhy}.` };
     if (name === "write" || name === "edit") backup(String(input.path || input.file_path || ""), cwd);
   });
 
