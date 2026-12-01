@@ -91,9 +91,10 @@ function dispatchText(cmd: string): string {
   if (!m) return cmd;
   const delim = m[1], rest = m[2];
   const head = rest === undefined ? cmd : cmd.slice(0, cmd.length - rest.length - 1);
-  const words = head.replace(/'[^']*'(?:\\''[^']*')*/g, (tok) => {
-    const unq = tok.slice(1, -1).replace(/'\\''/g, "'");
-    return /^(?:--(?:no-verify|admin|force)|-f)$/.test(unq) ? unq : "''";
+  const words = head.replace(new RegExp(PLAIN, "g"), (tok) => {
+    if (!tok.includes("'")) return tok;
+    const unq = tok.replace(/'[^']*'(?:\\''[^']*')*/g, (q) => q.slice(1, -1).replace(/'\\''/g, "'"));
+    return /^(?:--(?:no-verify|admin|force)(?:=.*)?|-f|origin|\+refs\/\S*)$/.test(unq) ? unq : "''";
   });
   if (!delim) return rest === undefined || /^\n*$/.test(rest) ? words : cmd;
   if (rest === undefined) return cmd;

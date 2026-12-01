@@ -79,16 +79,21 @@ class GuardDeployProseProofTest(unittest.TestCase):
         res = self.verdicts([
             "coordq start --force '{\"message\": \"hi\"}'",
             "coordq start '--force' '{\"message\": \"hi\"}'",
+            "coordq start --'force' '{\"message\": \"hi\"}'",
             "coordq start '--admin' '{\"message\": \"hi\"}'",
             "coordq start '--no-verify' '{\"message\": \"hi\"}'",
             "coordq start '-f' origin '{\"message\": \"hi\"}'",
+            "coordq start -f 'origin' '{\"message\": \"hi\"}'",
+            "coordq start '-f' 'origin' '{\"message\": \"hi\"}'",
+            "coordq start -f o'rigin' '{\"message\": \"hi\"}'",
+            "coordq start '+refs/heads/main' '{\"message\": \"hi\"}'",
             "coordq start '{\"message\": \"hi\"}' && rm /etc/hosts",
             "rm ~/Code/coordinator/state.json",
         ])
-        for i in range(5):
+        for i in range(10):
             self.assertEqual(res[i], "no --no-verify, --admin or force flags")
-        self.assertIn("rm outside temp dirs", res[5])
-        self.assertIn("rm outside temp dirs", res[6])
+        self.assertIn("rm outside temp dirs", res[10])
+        self.assertIn("rm outside temp dirs", res[11])
 
 
 if __name__ == "__main__":
