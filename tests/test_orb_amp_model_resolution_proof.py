@@ -295,17 +295,20 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
 
         with patch.object(self.q, "orb_project", side_effect=one_shot), \
              patch.object(self.q.orb_bridge, "call", return_value={"thread": {"threadId": "T-1"}}) as bridge_call:
+            proj_out = []
             step_args = self.q.rebalance_launch_args(
                 {"projectId": "mcp:alpha", "taskType": "standard", "title": "AT-1", "message": "go",
                  "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}},
                 {},
+                project_out=proj_out,
             )
             self.assertIsNotNone(step_args)
-            code, _ = self.q.call("t3_thread_launch", step_args, rules="rules")
+            self.assertNotIn("_orbProject", step_args)
+            self.assertEqual(proj_out, [self.projects["mcp:alpha"]])
+            code, _ = self.q.call("t3_thread_launch", step_args, rules="rules", project=proj_out[0])
         self.assertEqual(code, 0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(bridge_call.call_args.args[2], self.projects["mcp:alpha"])
-        self.assertNotIn("_orbProject", bridge_call.call_args.args[1])
 
         # 2. Unreceipted live orb threads in registry still count toward maxConcurrent.
         for i in range(3):
@@ -334,11 +337,37 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             self.assertIsNotNone(refusal)
             self.assertIn("blocked", refusal)
 
-        # 5. Malformed tickets.json in harness_only_refusal returns a clean refusal instead of AttributeError.
-        self.tickets_file.write_text(json.dumps({"repos": ["repo"]}))
-        ref = self.q.harness_only_refusal({"projectId": "mcp:alpha", "taskType": "standard"})
-        self.assertIsNotNone(ref)
-        self.assertIn("invalid repos mapping", ref)
+        # 5. Malformed tickets.json in harness_only_refusal returns a clean refusal instead of AttributeError or bypass.
+        for bad in ({"repos": ["repo"]}, {"repos": {"example": []}}):
+            self.tickets_file.write_text(json.dumps(bad))
+            with patch.dict(os.environ, {"COORD_HARNESS": "0"}):
+                ref = self.q.harness_only_refusal({"projectId": "mcp:alpha", "taskType": "standard"})
+            self.assertIsNotNone(ref, f"expected refusal for {bad}")
+            self.assertIn("invalid repos mapping", ref)
+
+    def test_round3_direct_create_ignores_spoofed_orb_project(self):
+        spoofed = {"id": "mcp:evil", "repositoryIdentity": {"displayName": "evil/repo"}, "workspaceRoot": "/tmp/evil"}
+        lookups = []
+        def live_lookup(pid):
+            lookups.append(pid)
+            return self.projects[pid]
+
+        payload = json.dumps({
+            "projectId": "mcp:alpha",
+            "taskType": "standard",
+            "title": "AT-create",
+            "_orbProject": spoofed,
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
+        })
+        ns = type("Args", (), {"args": payload})()
+        with patch.object(self.q, "orb_project", side_effect=live_lookup), \
+             patch.object(self.q.orb_bridge, "call", return_value={"thread": {"threadId": "T-live"}}) as bridge_call, \
+             self.assertRaises(SystemExit) as exited:
+            self.q.cmd_create(ns)
+        self.assertEqual(exited.exception.code, 0)
+        self.assertGreaterEqual(len(lookups), 1)
+        self.assertTrue(all(pid == "mcp:alpha" for pid in lookups))
+        self.assertEqual(bridge_call.call_args.args[2], self.projects["mcp:alpha"])
 
 
 if __name__ == "__main__":
