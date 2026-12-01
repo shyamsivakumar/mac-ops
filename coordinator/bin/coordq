@@ -3331,9 +3331,12 @@ def round_cap_report():
 
 
 KEEP_FIXING_LABEL = "gate:keep-fixing"
-ESCALATION_DECISION_RE = re.compile(r"^[ ]{0,3}(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?(?:\s*\([^)\n]*\))?\s*:", re.IGNORECASE)
-ESCALATION_GRANT_RE = re.compile(r"\b(?:no\s+re-?cut|one\s+more\s+gate|extra\s+gate|additional\s+gate|keep\s+fixing)\b", re.IGNORECASE)
-ESCALATION_DENY_RE = re.compile(r"\b(?:do\s+not|don't|stop|never|cannot|can't|won't|no\s+(?:more|extra|further)|denied|refused|reject(?:ed)?|if|unless|pending)\b", re.IGNORECASE)
+ESCALATION_DECISION_RE = re.compile(
+    r"^[ ]{0,3}(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?(?:\s*\([^)\n]*\))?\s*:\s*"
+    r"(?:no\s+re-?cut|keep\s+fixing|(?:allow\s+)?(?:one\s+more|an?\s+(?:extra|additional)|extra|additional)\s+gate(?:\s+approved)?)"
+    r"\s*(?:\.(?:\s|$)|$)",
+    re.IGNORECASE,
+)
 
 
 def _valid_comment_id(value):
@@ -3357,9 +3360,7 @@ def escalation_decision_ids(comments, login):
         if not (_valid_comment_id(cid) and isinstance(user, dict) and user.get("login") == login and isinstance(body, str)):
             continue
         first_line = next((line for line in body.splitlines() if line.strip()), "")
-        m = ESCALATION_DECISION_RE.match(first_line)
-        rest = first_line[m.end():] if m else ""
-        if m and "?" not in rest and ESCALATION_GRANT_RE.search(rest) and not ESCALATION_DENY_RE.search(rest) and cid not in ids:
+        if ESCALATION_DECISION_RE.match(first_line) and cid not in ids:
             ids.append(cid)
     return ids
 

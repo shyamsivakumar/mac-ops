@@ -279,6 +279,11 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
             {"id": 10, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: should we allow one more gate?"},
             {"id": 12, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: do not keep fixing."},
             {"id": 13, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: one more gate if tests pass."},
+            {"id": 14, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: No additional gate"},
+            {"id": 15, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: one more gate is not approved."},
+            {"id": 16, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: one more gate?"},
+            {"id": 17, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): no re-cut, do not gate."},
+            {"id": 18, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: no extra gate."},
             {"id": 0, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
             {"id": -1, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
             {"id": "101", "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
@@ -288,10 +293,19 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
         self.assertEqual(self.coordq.escalation_decision_ids("not-a-list", "shyamsivakumar"), [])
         self.assertEqual(self.coordq.escalation_decision_ids(bad_comments, ""), [])
 
-        # Quoted denial on a later line must not suppress a valid first-line approval.
-        quoted_follow = [{"id": 11, "user": {"login": "shyamsivakumar"},
-                          "body": "Coordinator escalation decision (2026-12-01): one more gate.\n> earlier note: do not gate"}]
-        self.assertEqual(self.coordq.escalation_decision_ids(quoted_follow, "shyamsivakumar"), [11])
+        # Valid full directives — including verbatim production comments whose rationale mentions "not"/"If"
+        # and a quoted denial on a later line — are accepted.
+        valid_comments = [
+            {"id": 11, "user": {"login": "shyamsivakumar"},
+             "body": "Coordinator escalation decision (2026-12-01): one more gate.\n> earlier note: do not gate"},
+            {"id": 7316185536, "user": {"login": "shyamsivakumar"},
+             "body": "Coordinator escalation decision (2026-12-01): no re-cut. The round-3 gate on 3fdf9ac0 failed only because no decision was recorded (not 1 hour per PR). If that gate finds only minor items, it passes."},
+            {"id": 7316186069, "user": {"login": "shyamsivakumar"},
+             "body": "Coordinator escalation decision (2026-12-01): no re-cut. A fixer reruns both proofs; one more gate on that head is approved."},
+            {"id": 19, "user": {"login": "shyamsivakumar"},
+             "body": "Coordinator escalation decision: keep fixing."},
+        ]
+        self.assertEqual(self.coordq.escalation_decision_ids(valid_comments, "shyamsivakumar"), [11, 7316185536, 7316186069, 19])
 
     def test_damaged_ledger_row_and_read_or_login_failures_fail_closed_with_reasons(self):
         pr = self._pr(590)
