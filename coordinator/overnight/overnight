@@ -3637,7 +3637,11 @@ def read_thread_data(thread_id: str, deadline: float, *, head=None, run_limit=No
             raise RepoError("the thread read deadline passed")
         data = orb_bridge.read_thread(thread_id, head or "", timeout=timeout)
         if data["thread"]["status"] == "preparing" and data["items"]:
-            raise RepoError("the Amp thread could not be read")
+            detail = str(data["items"][0].get("text") or "").strip()
+            raise RepoError(
+                f"the Amp thread {thread_id} could not be read"
+                + (f": {detail}" if detail else "")
+            )
         return data
     args = {"threadId": thread_id, "maxCharsPerItem": 20000, **({"runLimit": run_limit} if run_limit is not None else {})}
     return json.loads(run([T3MCP, "call", "t3_thread_read", json.dumps(args)], T3_TIMEOUT, deadline))
