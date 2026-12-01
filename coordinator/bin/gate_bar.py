@@ -17,13 +17,15 @@ Fixture or waiver, per acceptance case (Shyam, 2026-11-27). A case that names a 
 
 Deletion-only exception (Shyam, 2026-12-01): a PR whose diff only deletes files (plus at most 150 added-or-edited lines in kept files for import, route, link and config unwiring) is exempt from the 150-line and 3-file caps, and may delete tests, fixtures and proofs that only exercise deleted modules, when the PR shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` (or the repo's full check) CHECK: PASS on the head with the pinned dashboard case where applicable, and (c) the Bot 1 and parity proofs still pass where applicable. The gate still reviews it. Deleting any test that covers kept code is a major finding.
 
+Size guidance (Shyam, 2026-12-01): for product repositories, the 150-line and 3-file PR cap is guidance, not a hard cap. A builder may exceed it when splitting would only create a dependent chain of PRs. Judge the PR on its findings, not size alone. New files under `web/` that change no existing behavior are never re-cut for size. Keep paper-only rules, review holds, `mac-ops` strict size rules, and landing rules as they are.
+
 Say in one line which bar you applied and why."""
 
 SEVERITY_BAR = """Severity bar (Shyam, 2026-11-19). This applies to every gate:
 - A finding is critical or major only when it is likely to happen in this fleet's real use, or would cause harm that is hard to undo: data loss, a merge or push that should not happen, a lane or queue that stays stuck, a secret leak, a wrong trade or exit. State in one sentence how it happens in practice: who or what triggers it, and how often.
 - A case that needs an unlikely sequence of events, an attacker inside our own agents, or input our own tools never produce is minor. Minors never fail a PR. List them under 'Left for later'; the Coordinator turns them into a follow-up issue.
 - A proof or check that fails the same way on origin/main is pre-existing: note it as minor, not the PR's finding. One that fails only on this PR's head, or fails differently, is the PR's finding. Compare against origin/main before calling a proof failure major.
-- If every remaining finding is minor, the verdict is PASS."""
+- If every remaining finding is minor, the verdict is PASS. A gate round with only minor findings passes when required CHECK/PROVIDES lines pass on the exact head."""
 
 _REST = """Convergence rule (Shyam, 2026-11-18 09:55 PT, from Fable's review). This applies to every gate:
 - Round 1 must list every critical and major found, not just the first.

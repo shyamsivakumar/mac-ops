@@ -7,7 +7,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import complete_pass, deletion_only_summary, diff_files, edited_proof_or_test, partial_claim, partial_state, recorded_pass, size_numbers, size_text, thread_is_gone
+from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
+                         edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
+                         recorded_pass, size_numbers, size_text, thread_is_gone)
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
@@ -626,7 +628,7 @@ def cmd_open(a):
     if a.body_file:
         with open(a.body_file) as handle:
             body = handle.read()
-    refusal = check_body(cfg, body, [n.strip() for n in (a.label or "").split(",")])
+    refusal = check_body(cfg, body, [n.strip() for n in (a.label or "").split(",")], repo=repo)
     if refusal:
         die(f"refused: {refusal}", 2)
     allowed = {name for _, name in label_names(cfg)}
@@ -929,7 +931,7 @@ def empirical_gap(cfg, body):
     return None
 
 
-def check_body(cfg, body, labels):
+def check_body(cfg, body, labels, repo=None):
     for name, status in template_status(cfg, body).items():
         if status != "ok":
             return f"template section '{name}' is {status}"
@@ -947,9 +949,10 @@ def check_body(cfg, body, labels):
         (del_line and re.match(r"^[ \t]*Deletion-only:[ \t]*yes\b", del_line, re.I))
         or (size and re.search(r"\bdeletion-only\b", size, re.I))
     )
+    strict_size = repo is None or repo in STRICT_SIZE_REPOS
     files = scope_files(body)
     cap = cfg.get("limits", {}).get("maxCodeFiles", MAX_CODE_FILES)
-    if len(files) > cap and "type:large" not in labels and not deletion_only:
+    if strict_size and len(files) > cap and "type:large" not in labels and not deletion_only:
         return f"Scope In names {len(files)} code files, the cap is {cap}"
     cap = cfg.get("limits", {}).get("maxCodeLines", MAX_CODE_LINES)
     if deletion_only:
@@ -959,7 +962,7 @@ def check_body(cfg, body, labels):
             return "deletion-only Size must name an explicit kept/unwiring line count (e.g. `0 unwiring lines`)"
         if int(unwire.group(1).replace(",", "")) > cap and "type:large" not in labels:
             return f"Size names {unwire.group(1)} kept/unwiring lines, the cap is {cap}"
-    else:
+    elif strict_size:
         match = re.search(r"(\d[\d,]*) code lines", size or "")
         if match:
             value = match.group(1)
@@ -2315,7 +2318,7 @@ def cmd_gate(a):
                            prompt=prompt_hold(repo, number, pull.get("changedFiles"),
                                               base, head),
                            partial=partial_state(pull.get("body"), lambda: files),
-                           sizes=size_text(files, *size_caps(cfg)))
+                           sizes=size_text(files, *size_caps(cfg), guidance=(repo not in STRICT_SIZE_REPOS)))
         gate_id = f"gate:{repo}#{number}:{head}"
         payload = {"projectId": rcfg["projectId"], "title": title, "taskType": "review", "modelSelection": model,
                    "runtimeMode": "full-access", "workspaceStrategy": {"type": "root"},
@@ -2657,16 +2660,24 @@ def cmd_size(a):
         die(f"unreadable diff line: {e}", 2)
     numbers = size_numbers(files)
     summary = deletion_only_summary(files, cap_lines)
+    strict = a.repo in STRICT_SIZE_REPOS
+    web_only = (not strict) and is_new_web_only(files)
     proof_path = proof_file.path_for(cfg["repos"][a.repo]["key"], a.issue)
-    print(f"runtime lines: {numbers['runtime']} (cap {cap_lines})")
+    label = "cap" if strict else "guidance"
+    print(f"runtime lines: {numbers['runtime']} ({label} {cap_lines})")
     print(f"proof lines: {numbers['proof']}")
-    print(f"code files: {numbers['files']} (cap {cap_files})")
+    print(f"code files: {numbers['files']} ({label} {cap_files})")
     if summary is not None:
         print(f"deletion-only exception: {summary['deleted_files']} deleted files ({summary['deleted_lines']} deleted lines), "
               f"{summary['kept_lines']} changed lines in {summary['kept_files']} kept files (cap {cap_lines})")
+    elif web_only:
+        print("new-web-only exemption: new files under web/ (no existing behavior changed) are never re-cut for size")
+    elif not strict and (numbers["runtime"] > cap_lines or numbers["files"] > cap_files):
+        print(f"size guidance: {numbers['runtime']} runtime lines in {numbers['files']} code files "
+              f"(guidance {cap_lines}/{cap_files}; may exceed when splitting would only create a dependent chain of PRs)")
     print(f"proof file: {proof_path} {'present' if os.path.exists(proof_path) else 'missing'}")
     problems = []
-    if summary is None:
+    if strict and summary is None:
         if numbers["runtime"] > cap_lines:
             problems.append(f"over the cap: {numbers['runtime']} runtime lines, cap {cap_lines}")
         if numbers["files"] > cap_files:
