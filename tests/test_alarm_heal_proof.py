@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -71,33 +72,28 @@ class AlarmHealProofTest(unittest.TestCase):
         }
 
     def test_raise_hold_heal_come_back_board_update(self):
-        """Raise, hold across cause updates, heal, come back: 2 raises and 1 heal."""
-        aid = "factory-watchdog"
+        """Raise, hold for several passes, heal, come back: 2 raises and 1 heal."""
+        aid = "lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-1867"
         self.assertEqual(
-            alarms.board_update(self.board, aid, "raise", self._item(aid, "gatekeep exit 1")),
+            alarms.board_update(self.board, aid, "raise", self._item(aid, "head aaa11111")),
             "wrote",
         )
-        # Hold for several passes, including when cause/title text drifts while open.
+        # Hold across repeated passes including display-text / head drift while open.
         self.assertEqual(
-            alarms.board_update(self.board, aid, "raise", self._item(aid, "gatekeep exit 1")),
-            "wrote",
-        )
-        self.assertEqual(
-            alarms.board_update(
-                self.board, aid, "raise", self._item(aid, "gatekeep exit 1; lanes exit 2")
-            ),
+            alarms.board_update(self.board, aid, "raise", self._item(aid, "head aaa11111")),
             "wrote",
         )
         self.assertEqual(
-            alarms.board_update(
-                self.board, aid, "raise", self._item(aid, "gatekeep exit 78; lanes exit 2")
-            ),
+            alarms.board_update(self.board, aid, "raise", self._item(aid, "head bbb22222")),
             "wrote",
         )
-        # Board card stays present with updated cause, but journal has only 1 raise.
+        self.assertEqual(
+            alarms.board_update(self.board, aid, "raise", self._item(aid, "head ccc33333")),
+            "wrote",
+        )
         items = json.loads(self.board.read_text())["items"]
         self.assertEqual([i["id"] for i in items], [aid])
-        self.assertEqual(items[0]["cause"], "gatekeep exit 78; lanes exit 2")
+        self.assertEqual(items[0]["cause"], "head ccc33333")
 
         # First healthy pass heals and removes from board.
         self.assertEqual(alarms.board_update(self.board, aid, "remove"), "wrote")
@@ -107,16 +103,141 @@ class AlarmHealProofTest(unittest.TestCase):
 
         # Incident comes back -> raises a second time.
         self.assertEqual(
-            alarms.board_update(self.board, aid, "raise", self._item(aid, "gatekeep exit 1")),
+            alarms.board_update(self.board, aid, "raise", self._item(aid, "head ddd44444")),
             "wrote",
         )
 
         rows = alarm_rows(self.jdir)
-        events = [r["event"] for r in rows]
-        self.assertEqual(events, ["alarm_raised", "alarm_withdrawn", "alarm_raised"])
+        self.assertEqual(
+            [r["event"] for r in rows],
+            ["alarm_raised", "alarm_withdrawn", "alarm_raised"],
+        )
         healed = rows[1]["data"]
         self.assertTrue(healed.get("healed"), f"heal event missing healed=True: {healed}")
         self.assertEqual(healed.get("reason"), "healed")
+
+    def test_watchdog_same_cause_suppresses_and_new_subcause_pages(self):
+        """Watchdog suppresses same/subset failures while open, but pages on a genuinely new job/exit failure."""
+        aid = "factory-watchdog"
+        self.assertEqual(
+            alarms.board_update(
+                self.board, aid, "raise", self._item(aid, "gatekeep silent 200 min (limit 120)")
+            ),
+            "wrote",
+        )
+        # Same silence aging does not re-raise.
+        self.assertEqual(
+            alarms.board_update(
+                self.board, aid, "raise", self._item(aid, "gatekeep silent 261 min (limit 120)")
+            ),
+            "wrote",
+        )
+        # A genuinely new failure (different job / exit code) pages even though the card is open.
+        self.assertEqual(
+            alarms.board_update(
+                self.board,
+                aid,
+                "raise",
+                self._item(aid, "gatekeep silent 270 min (limit 120); lanes failing (last exit code 2)"),
+            ),
+            "wrote",
+        )
+        # Partial recovery (subset of already-open failures) does not re-raise.
+        self.assertEqual(
+            alarms.board_update(
+                self.board, aid, "raise", self._item(aid, "lanes failing (last exit code 2)")
+            ),
+            "wrote",
+        )
+        # Another new failure after lanes recovers DOES page.
+        self.assertEqual(
+            alarms.board_update(
+                self.board, aid, "raise", self._item(aid, "tick failing (last exit code 78)")
+            ),
+            "wrote",
+        )
+        # Full heal clears board and journals healed=True.
+        self.assertEqual(alarms.board_update(self.board, aid, "remove"), "wrote")
+        self.assertEqual(json.loads(self.board.read_text())["items"], [])
+
+        rows = alarm_rows(self.jdir)
+        self.assertEqual(
+            [r["event"] for r in rows],
+            ["alarm_raised", "alarm_raised", "alarm_raised", "alarm_withdrawn"],
+        )
+        self.assertTrue(rows[-1]["data"].get("healed"))
+
+    def test_acked_outage_does_not_repage_on_expiry_and_heals_while_muted(self):
+        """Ack quiet tick does not emit a fake heal; mute expiry restores card without re-paging; heal journals once."""
+        aid = "factory-watchdog"
+        cause = "gatekeep failing (last exit code 1)"
+        t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+
+        def run_pass(at):
+            class Clock(dt.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return at
+
+            with patch.object(dt, "datetime", Clock):
+                return alarms.decide_and_publish(
+                    aid,
+                    cause,
+                    lambda a: None
+                    if alarms.board_update(
+                        self.board,
+                        aid,
+                        "raise" if a in ("raise", "unchecked") else "remove",
+                        self._item(aid, cause) if a in ("raise", "unchecked") else None,
+                    )
+                    == "wrote"
+                    else "failed",
+                )
+
+        # 1. Initial raise pages once.
+        self.assertEqual(run_pass(t0), "raise")
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 2. Ack + quiet pass removes card without emitting alarm_withdrawn (no false heal / inbox gen bump).
+        class AckClock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return t0 + dt.timedelta(minutes=5)
+
+        with patch.object(dt, "datetime", AckClock), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(alarms.main(["ack", aid, cause]), 0)
+        self.assertEqual(run_pass(t0 + dt.timedelta(minutes=6)), "quiet")
+        self.assertEqual(json.loads(self.board.read_text())["items"], [])
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 3. Mute expires after 4h while outage is still continuous: card returns, NO second alarm_raised.
+        self.assertEqual(run_pass(t0 + dt.timedelta(hours=4, minutes=10)), "raise")
+        self.assertEqual([i["id"] for i in json.loads(self.board.read_text())["items"]], [aid])
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 4. Ack again (card leaves board), then incident heals WHILE muted -> journals 1 heal!
+        class AckClock2(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return t0 + dt.timedelta(hours=4, minutes=12)
+
+        with patch.object(dt, "datetime", AckClock2), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(alarms.main(["ack", aid, cause]), 0)
+        self.assertEqual(run_pass(t0 + dt.timedelta(hours=4, minutes=13)), "quiet")
+        self.assertEqual(json.loads(self.board.read_text())["items"], [])
+        alarms.forget_and_save(aid, lambda: alarms.board_update(self.board, aid, "remove"))
+        # Second healthy pass emits no duplicate heal.
+        alarms.forget_and_save(aid, lambda: alarms.board_update(self.board, aid, "remove"))
+
+        # 5. After 4h mute expires and incident comes back -> raises a 2nd time!
+        self.assertEqual(run_pass(t0 + dt.timedelta(hours=9)), "raise")
+
+        rows = alarm_rows(self.jdir)
+        self.assertEqual(
+            [r["event"] for r in rows],
+            ["alarm_raised", "alarm_withdrawn", "alarm_raised"],
+        )
+        self.assertTrue(rows[1]["data"].get("healed"))
 
     def test_reconcile_raise_hold_heal_come_back(self):
         """Pass-level reconcile withdraws healed alarms on first clear pass."""
@@ -134,10 +255,8 @@ class AlarmHealProofTest(unittest.TestCase):
             alarms.reconcile(self.board, {aid: self._item(aid, "head ccc")}, managed=managed),
             "wrote",
         )
-        # Heal: condition no longer holds on pass 4.
         self.assertEqual(alarms.reconcile(self.board, {}, managed=managed), "wrote")
         self.assertEqual(json.loads(self.board.read_text())["items"], [])
-        # Come back on pass 5.
         self.assertEqual(
             alarms.reconcile(self.board, {aid: self._item(aid, "head ddd")}, managed=managed),
             "wrote",
@@ -150,18 +269,22 @@ class AlarmHealProofTest(unittest.TestCase):
         )
         self.assertTrue(rows[1]["data"].get("healed"))
 
-    def test_owner_route_migration_does_not_emit_false_heal(self):
-        """Migrating a stale owner alarm off decisions.json must not journal a heal."""
+    def test_owner_route_migration_preserves_single_raise_and_checks_unreadable_decisions(self):
+        """Migrating an already-journaled decisions card to owner keeps 1 raise, 0 false heals; corrupt decisions fails clear_stale."""
         aid = "factory-overnight-stall"
-        self.board.write_text(json.dumps({"items": [self._item(aid, "stalled: repo#1")]}))
+        # Raise onto decisions.json first (journaled raise #1).
+        self.assertEqual(
+            alarms.board_update(self.board, aid, "raise", self._item(aid, "stalled: repo#1")),
+            "wrote",
+        )
+        # Route update migrates it to owner board without a duplicate raise or false heal.
         self.assertEqual(
             alarms.route_update(self.board, aid, "raise", self._item(aid, "stalled: repo#1, repo#2")),
             "wrote",
         )
-        # Stale copy removed from decisions.json; active copy on owner board.
         self.assertEqual(json.loads(self.board.read_text())["items"], [])
         self.assertEqual([i["id"] for i in json.loads(self.owner.read_text())["items"]], [aid])
-        # Second pass with different stalled list does not re-raise.
+        # Second pass on owner board with different stalled list does not re-raise.
         self.assertEqual(
             alarms.route_update(self.board, aid, "raise", self._item(aid, "stalled: repo#3")),
             "wrote",
@@ -174,35 +297,12 @@ class AlarmHealProofTest(unittest.TestCase):
         self.assertEqual([r["event"] for r in rows], ["alarm_raised", "alarm_withdrawn"])
         self.assertTrue(rows[1]["data"].get("healed"))
 
-    def test_acked_mute_removal_is_not_journaled_as_healed(self):
-        """A quiet tick removes the card with reason='acked' (healed=False), while heal sets healed=True."""
-        aid = "factory-watchdog"
-        cause = "gatekeep failing (last exit code 1)"
-        self.assertEqual(
-            alarms.decide_and_publish(
-                aid,
-                cause,
-                lambda a: None
-                if alarms.board_update(self.board, aid, "raise", self._item(aid, cause)) == "wrote"
-                else "failed",
-            ),
-            "raise",
-        )
-        self.assertEqual(alarms.main(["ack", aid, cause]), 0)
-        self.assertEqual(
-            alarms.decide_and_publish(
-                aid,
-                cause,
-                lambda a: None
-                if alarms.board_update(self.board, aid, "remove" if a == "quiet" else "raise") == "wrote"
-                else "failed",
-            ),
-            "quiet",
-        )
-        rows = alarm_rows(self.jdir)
-        self.assertEqual([r["event"] for r in rows], ["alarm_raised", "alarm_withdrawn"])
-        self.assertFalse(rows[1]["data"].get("healed"))
-        self.assertEqual(rows[1]["data"].get("reason"), "acked")
+        # Unreadable decisions.json during clear_stale must return failed and log (never silently 'wrote').
+        self.board.write_text("{corrupt")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(alarms.route_update(self.board, aid, "remove"), "failed")
+        self.assertIn("board unreadable", stderr.getvalue())
 
     def test_unreadable_board_keeps_behavior_and_logs(self):
         """Failure behavior: unreadable board keeps existing failure return, touches nothing, logs."""
@@ -223,7 +323,6 @@ class AlarmHealProofTest(unittest.TestCase):
         self.assertIn("board unreadable", stderr.getvalue())
         self.assertEqual(alarm_rows(self.jdir), [])
 
-        # Directory in place of board file (OSError, not FileNotFoundError) also fails cleanly.
         dir_board = self.root / "dir-board.json"
         dir_board.mkdir()
         stderr = io.StringIO()
@@ -244,11 +343,10 @@ class AlarmHealProofTest(unittest.TestCase):
             before, board = real_read(path)
             if not injected["done"] and Path(path) == self.board and board is not None:
                 injected["done"] = True
-                # Simulate another publisher writing both an unrelated item and this alarm mid-wait.
                 concurrent = {
                     "items": [
                         {"id": "other-card", "group": "Coordinator", "cause": "other"},
-                        self._item(aid, "gatekeep exit 1"),
+                        self._item(aid, "gatekeep silent 200 min (limit 120)"),
                     ]
                 }
                 self.board.write_text(json.dumps(concurrent))
@@ -257,21 +355,20 @@ class AlarmHealProofTest(unittest.TestCase):
         with patch.object(alarms, "take_lock", return_value=None), \
                 patch.object(alarms, "read_board", side_effect=racy_read):
             result = alarms.board_update(
-                self.board, aid, "raise", self._item(aid, "gatekeep exit 2")
+                self.board, aid, "raise", self._item(aid, "gatekeep silent 215 min (limit 120)")
             )
         self.assertEqual(result, "wrote")
         ids = [i["id"] for i in json.loads(self.board.read_text())["items"]]
         self.assertIn("other-card", ids)
         self.assertIn(aid, ids)
-        # Because the alarm was already present after the concurrent write, retry emits no duplicate raise.
         self.assertEqual(alarm_rows(self.jdir), [])
 
     def test_bad_input_and_partial_failure_and_multi_value_reconcile(self):
-        """Bad input fails safe; multi-value reconcile handles multiple boards and partial failures."""
+        """Bad input fails safe without removing cards; multi-value reconcile handles multiple boards and partial failures."""
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             self.assertEqual(alarms.reconcile(self.board, "not-a-dict"), "failed")
-        self.assertIn("invalid active", stderr.getvalue())
+        self.assertIn("invalid reconcile input", stderr.getvalue())
 
         # Multi-value pass across decisions.json and mac-ops-owner.json.
         a_dec = "recut-SRW-10"
@@ -288,6 +385,16 @@ class AlarmHealProofTest(unittest.TestCase):
             ),
             "wrote",
         )
+        # Malformed active item fails BEFORE removing any existing card.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(alarms.reconcile(self.board, {a_dec: "bad-item"}, managed=managed), "failed")
+            self.assertEqual(alarms.reconcile(self.board, {}, managed="not-a-set"), "failed")
+        self.assertIn("invalid active alarm item", stderr.getvalue())
+        self.assertIn("invalid reconcile input", stderr.getvalue())
+        self.assertEqual([i["id"] for i in json.loads(self.board.read_text())["items"]], [a_dec])
+        self.assertEqual([i["id"] for i in json.loads(self.owner.read_text())["items"]], [a_own])
+
         # Hold a_own with updated cause; heal a_dec.
         self.assertEqual(
             alarms.reconcile(
@@ -309,14 +416,6 @@ class AlarmHealProofTest(unittest.TestCase):
             ],
         )
 
-        # Bad item value and bad managed type fail safe without crashing.
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertEqual(alarms.reconcile(self.board, {a_dec: "bad-item"}), "failed")
-            self.assertEqual(alarms.reconcile(self.board, {}, managed="not-a-set"), "failed")
-        self.assertIn("invalid active alarm item", stderr.getvalue())
-        self.assertIn("invalid managed alarm set", stderr.getvalue())
-
         # Partial failure: corrupt owner board while decisions board is healthy.
         self.owner.write_text("{corrupt")
         stderr = io.StringIO()
@@ -332,29 +431,22 @@ class AlarmHealProofTest(unittest.TestCase):
         self.assertIn("board unreadable", stderr.getvalue())
 
     def test_replay_stream_has_zero_repeated_raises_while_open(self):
-        """Replaying repeated raises of an open incident through alarm_event yields 0 repeats."""
+        """Replaying repeated raises of open incidents through board_update yields 0 repeats."""
         stream = [
-            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep exit 1"),
-            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep exit 1; lanes exit 2"),
-            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep exit 78"),
+            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep silent 200 min (limit 120)"),
+            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep silent 250 min (limit 120)"),
             ("alarm_raised", "factory-overnight-stall", "Coordinator", "stalled: a#1"),
             ("alarm_raised", "factory-overnight-stall", "Coordinator", "stalled: a#1, b#2"),
             ("alarm_withdrawn", "factory-watchdog", "Coordinator", None),
-            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep exit 1"),
+            ("alarm_raised", "factory-watchdog", "Coordinator", "gatekeep silent 200 min (limit 120)"),
         ]
-        board = {"items": []}
-        emitted = []
         for kind, aid, group, cause in stream:
             if kind == "alarm_raised":
-                item = self._item(aid, cause, group=group)
-                event = alarms.alarm_event(board, aid, "raise", item)
-                board, _ = alarms.change_board(board, aid, "raise", item)
+                alarms.board_update(self.board, aid, "raise", self._item(aid, cause, group=group))
             else:
-                event = alarms.alarm_event(board, aid, "remove", None)
-                board, _ = alarms.change_board(board, aid, "remove", None)
-            if event is not None:
-                emitted.append((event[0], aid))
+                alarms.board_update(self.board, aid, "remove")
 
+        emitted = [(r["event"], r["data"]["alarm"]) for r in alarm_rows(self.jdir)]
         self.assertEqual(
             emitted,
             [
