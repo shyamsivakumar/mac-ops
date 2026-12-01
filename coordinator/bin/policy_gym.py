@@ -69,11 +69,14 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT):
         if up is not None: items.setdefault(row[0], []).append((up, row[1], row[2]))
     for seq in (*items.values(), *bykey.values()): seq.sort()
     hits = [m.group(1) for line in cap_lines for m in (HIT_RE.match(line),) if m]
-    waits = [(nxt - tcut) / 60.0 for rid in hits if rid in runs and runs[rid][4]
+    waits = [(tcut, nxt, (nxt - tcut) / 60.0) for rid in hits if rid in runs and runs[rid][4]
              for tcut in (next((e[0] for e in items.get(rid, ()) if e[1] == "run_interrupt_request"), runs[rid][3]),)
              for nxt in (next((t for t in bykey.get(runs[rid][4], ()) if tcut is not None and t > tcut), None),)
              if nxt is not None]
-    restart, hitset, dev, held = (statistics.median(waits) if waits else 0.0), set(hits), [], []
+    if not waits: raise ValueError("no restart waits in caps.log")
+    dev_waits = [w for tcut, nxt, w in waits if tcut < split_ts and nxt < split_ts]
+    restart, dev_restart = statistics.median(w for _, _, w in waits), (statistics.median(dev_waits) if dev_waits else None)
+    hitset, dev, held, held_ev = set(hits), [], [], False
     for rid, st, t0, t1, _ in runs.values():
         if t0 is None or t1 is None or t1 - t0 < 120: continue
         ev_all = items.get(rid, ())
@@ -84,11 +87,12 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT):
         gaps = [(ts[i], ts[i + 1] - ts[i], done[i][1] in TOOLS) for i in range(len(done))]
         if end - ts[-1] <= 86400:
             tail = (ts[-1], end - ts[-1], bool({e[1] for e in ev if e[2] == "interrupted"} & TOOLS))
+            if t0 >= split_ts and ev_all: held_ev = True
             (dev if t0 < split_ts else held).append((t0, st == "completed", end, rid in hitset, gaps, tail))
     if {dt.datetime.fromtimestamp(c[0], TRT).date() for c in dev} & {dt.datetime.fromtimestamp(c[0], TRT).date() for c in held}:
         raise ValueError("dev and held-out splits share calendar days")
-    if not held: raise ValueError("no held-out runs in replay data")
-    return {"dev": dev, "held": held, "restart": restart}
+    if not held or not held_ev: raise ValueError("no held-out runs with item events in replay data")
+    return {"dev": dev, "held": held, "restart": restart, "dev_restart": dev_restart}
 
 def run_cost(case, policy, restart):
     t0, ok, end, capped, gaps, tail = case
@@ -108,7 +112,7 @@ def hours_lost(cases, policy, restart):
     return sum(run_cost(c, policy, restart) for c in cases) / 60.0
 
 def pick_dev(dev, restart, grid=DEV_GRID):
-    if not dev: raise ValueError("no dev runs for candidate selection")
+    if not dev or restart is None: raise ValueError("no dev runs or restart waits for candidate selection")
     return min(grid, key=lambda pol: hours_lost(dev, pol, restart))
 
 def main(argv=None):
@@ -121,9 +125,9 @@ def main(argv=None):
     try:
         incumbent, replay = load_policy(args.incumbent), load_replay(args.data, args.split)
         cands = [(p, load_policy(p)) for p in args.candidate]
-        if args.pick_dev: cands.append(("dev-pick", pick_dev(replay["dev"], replay["restart"])))
+        if args.pick_dev: cands.append(("dev-pick", pick_dev(replay["dev"], replay["dev_restart"])))
         if not cands: raise ValueError("pass --candidate or --pick-dev")
-    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error) as exc:
+    except (OSError, EOFError, ValueError, csv.Error, tarfile.TarError, zlib.error) as exc:
         print(f"policy_gym: {exc}", file=sys.stderr)
         return 1
     held, restart = replay["held"], replay["restart"]

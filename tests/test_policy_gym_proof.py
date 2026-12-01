@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import io
 import json
 from pathlib import Path
@@ -67,33 +68,45 @@ class PolicyGymProofTest(unittest.TestCase):
             self.skipTest(f"local replay archive absent in isolated HOME: {policy_gym.DEFAULT_DATA}")
         replay = policy_gym.load_replay(policy_gym.DEFAULT_DATA)
         dev, held, restart = replay["dev"], replay["held"], replay["restart"]
+        dev_restart = replay["dev_restart"]
         self.assertEqual(len(dev), 4602)
         self.assertEqual(len(held), 1610)
         self.assertAlmostEqual(restart, 4.1, places=1)
+        self.assertAlmostEqual(dev_restart, 2.4, places=1)
 
         incumbent = policy_gym.load_policy(policy_gym.DEFAULT_POLICY)
         self.assertAlmostEqual(policy_gym.hours_lost(dev, incumbent, restart), 66.6, places=1)
         self.assertAlmostEqual(policy_gym.hours_lost(held, incumbent, restart), 19.3, places=1)
 
-        best_dev = policy_gym.pick_dev(dev, restart)
-        self.assertEqual(best_dev, (300, 1800, None))
-        self.assertAlmostEqual(policy_gym.hours_lost(dev, best_dev, restart), 26.0, places=1)
-        self.assertAlmostEqual(policy_gym.hours_lost(held, best_dev, restart), 14.1, places=1)
-
-        rc, out, err = _run_cli(["--pick-dev", "--gate"])
-        self.assertEqual(rc, 0, err)
-        self.assertIn("19.3 h lost", out)
-        self.assertIn("14.1 h lost", out)
-        self.assertIn("ACCEPT", out)
-
-        naive_pick = min(
-            policy_gym.DEV_GRID,
-            key=lambda pol: sum(_naive_silence_minutes(c, pol) for c in held),
-        )
-        self.assertEqual(naive_pick, (60, 300, None))
-        self.assertAlmostEqual(policy_gym.hours_lost(held, naive_pick, restart), 29.1, places=1)
+        proto_best = (300, 1800, None)
+        self.assertAlmostEqual(policy_gym.hours_lost(dev, proto_best, restart), 26.0, places=1)
+        self.assertAlmostEqual(policy_gym.hours_lost(held, proto_best, restart), 14.1, places=1)
 
         with tempfile.TemporaryDirectory() as tmp:
+            best_path = _write_json(
+                tmp,
+                "best.json",
+                {"model_silence_seconds": 300, "tool_silence_seconds": 1800, "wall_cap_seconds": None},
+            )
+            rc, out, err = _run_cli(["--candidate", best_path, "--gate"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("19.3 h lost", out)
+            self.assertIn("14.1 h lost", out)
+            self.assertIn("ACCEPT", out)
+
+            rc, out, err = _run_cli(["--pick-dev", "--gate"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("19.3 h lost", out)
+            self.assertIn("16.9 h lost", out)
+            self.assertIn("ACCEPT", out)
+
+            naive_pick = min(
+                policy_gym.DEV_GRID,
+                key=lambda pol: sum(_naive_silence_minutes(c, pol) for c in held),
+            )
+            self.assertEqual(naive_pick, (60, 300, None))
+            self.assertAlmostEqual(policy_gym.hours_lost(held, naive_pick, restart), 29.1, places=1)
+
             cand_path = _write_json(
                 tmp,
                 "silence_only.json",
@@ -149,15 +162,101 @@ class PolicyGymProofTest(unittest.TestCase):
             self.assertEqual(len(err.strip().splitlines()), 1)
             self.assertNotIn("Traceback", err)
 
+    def test_empty_items_or_caps_and_oversized_csv_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cand = _write_json(
+                tmp,
+                "silence.json",
+                {"model_silence_seconds": 60, "tool_silence_seconds": 300, "wall_cap_seconds": None},
+            )
+            no_caps = _write_synthetic_dir(
+                tmp,
+                ["run:h1,t1,1,p,failed,2026-11-26T01:00:00Z,2026-11-26T02:00:00Z,MO-50 a,proj"],
+                ["run:h1,agent_message,interrupted,2026-11-26T02:00:00Z"],
+                [],
+            )
+            rc, _out, err = _run_cli(["--candidate", cand, "--data", no_caps, "--gate"])
+            self.assertEqual(rc, 1)
+            self.assertIn("no restart waits", err)
+            self.assertNotIn("Traceback", err)
+
+            no_items = _write_synthetic_dir(
+                tmp,
+                [
+                    "run:d1,t1,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:45:00Z,MO-50 a,proj",
+                    "run:d2,t1,2,p,completed,2026-11-25T10:50:00Z,2026-11-25T11:00:00Z,MO-50 a,proj",
+                    "run:h1,t2,1,p,failed,2026-11-26T01:00:00Z,2026-11-26T02:00:00Z,MO-51 b,proj",
+                ],
+                [],
+                ["- cap hit 2026-11-25T10:45Z | t3 | MO-50 a | run:d1 | 45.0 min"],
+            )
+            rc, _out, err = _run_cli(["--candidate", cand, "--data", no_items, "--gate"])
+            self.assertEqual(rc, 1)
+            self.assertIn("item events", err)
+            self.assertNotIn("Traceback", err)
+
+            big_field = "x" * (csv.field_size_limit() + 10)
+            oversized = _write_synthetic_dir(
+                tmp,
+                [f"run:h1,t1,1,p,completed,2026-11-26T01:00:00Z,2026-11-26T01:10:00Z,{big_field},proj"],
+                [],
+                [],
+            )
+            rc, _out, err = _run_cli(["--candidate", cand, "--data", oversized, "--gate"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(err.strip().splitlines()), 1)
+            self.assertNotIn("Traceback", err)
+
+    def test_dev_selection_invariant_to_held_out_restart_waits(self):
+        base_runs = [
+            "run:d1,t1,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:45:00Z,MO-60 a,proj",
+            "run:d2,t1,2,p,completed,2026-11-25T10:47:00Z,2026-11-25T11:00:00Z,MO-60 a,proj",
+            "run:d3,t2,1,p,completed,2026-11-25T12:00:00Z,2026-11-25T12:20:00Z,MO-61 b,proj",
+            "run:h1,t3,1,p,interrupted,2026-11-26T01:00:00Z,2026-11-26T01:45:00Z,MO-62 c,proj",
+        ]
+        items = [
+            "run:d1,run_interrupt_request,completed,2026-11-25T10:45:00Z",
+            "run:d3,agent_message,completed,2026-11-25T12:04:00Z",
+            "run:h1,run_interrupt_request,completed,2026-11-26T01:45:00Z",
+        ]
+        caps = [
+            "- cap hit 2026-11-25T10:45Z | t3 | MO-60 a | run:d1 | 45.0 min",
+            "- cap hit 2026-11-26T01:45Z | t3 | MO-62 c | run:h1 | 45.0 min",
+        ]
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            d1 = _write_synthetic_dir(
+                tmp1,
+                base_runs + ["run:h2,t3,2,p,completed,2026-11-26T01:46:00Z,2026-11-26T01:55:00Z,MO-62 c,proj"],
+                items,
+                caps,
+            )
+            d2 = _write_synthetic_dir(
+                tmp2,
+                base_runs + ["run:h2,t3,2,p,completed,2026-11-26T05:45:00Z,2026-11-26T05:55:00Z,MO-62 c,proj"],
+                items,
+                caps,
+            )
+            r1 = policy_gym.load_replay(d1, "2026-11-25T21:00:00Z")
+            r2 = policy_gym.load_replay(d2, "2026-11-25T21:00:00Z")
+            self.assertNotEqual(r1["restart"], r2["restart"])
+            self.assertEqual(r1["dev_restart"], r2["dev_restart"])
+            self.assertAlmostEqual(r1["dev_restart"], 2.0, places=3)
+            self.assertEqual(
+                policy_gym.pick_dev(r1["dev"], r1["dev_restart"]),
+                policy_gym.pick_dev(r2["dev"], r2["dev_restart"]),
+            )
+
     def test_failure_bad_policy_and_missing_args(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = _write_synthetic_dir(
                 tmp,
                 [
-                    "run:1,t1,1,p,completed,2026-11-26T01:00:00Z,2026-11-26T01:10:00Z,MO-1 build,proj",
+                    "run:d1,t0,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:45:00Z,MO-1 a,proj",
+                    "run:d2,t0,2,p,completed,2026-11-25T10:50:00Z,2026-11-25T11:00:00Z,MO-1 a,proj",
+                    "run:1,t1,1,p,completed,2026-11-26T01:00:00Z,2026-11-26T01:10:00Z,MO-2 build,proj",
                 ],
-                [],
-                [],
+                ["run:1,agent_message,completed,2026-11-26T01:02:00Z"],
+                ["- cap hit 2026-11-25T10:45Z | t3 | MO-1 a | run:d1 | 45.0 min"],
             )
             bad_cases = [
                 ("bad.json", "{not json"),
@@ -192,11 +291,14 @@ class PolicyGymProofTest(unittest.TestCase):
             data_dir = _write_synthetic_dir(
                 tmp,
                 [
-                    "run:1,t1,1,p,completed,2026-11-26T02:00:00Z,2026-11-26T02:10:00Z,MO-10 a,proj",
-                    "run:2,t2,1,p,completed,2026-11-26T10:00:00Z,2026-11-26T10:10:00Z,MO-11 b,proj",
+                    "run:1,t1,1,p,interrupted,2026-11-26T02:00:00Z,2026-11-26T02:10:00Z,MO-10 a,proj",
+                    "run:2,t1,2,p,completed,2026-11-26T10:00:00Z,2026-11-26T10:10:00Z,MO-10 a,proj",
                 ],
-                [],
-                [],
+                [
+                    "run:1,agent_message,completed,2026-11-26T02:02:00Z",
+                    "run:2,agent_message,completed,2026-11-26T10:02:00Z",
+                ],
+                ["- cap hit 2026-11-26T02:10Z | t3 | MO-10 a | run:1 | 10.0 min"],
             )
             cand = _write_json(
                 tmp,
@@ -229,15 +331,10 @@ class PolicyGymProofTest(unittest.TestCase):
                     "bad,short,row",
                     "run:badts,t0,1,p,completed,not-ts,2026-11-25T01:10:00Z,MO-1 x,proj",
                     "run:ascend,t0,1,p,failed,2026-11-26T01:00:00Z,2026-11-26T02:00:00Z,MCP-99 skip,proj",
-                    # Dev day (2026-11-25 TRT): a capped run followed 6 min later by resume -> restart = 6.0 min
                     "run:d1,t1,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:50:00Z,MO-20 work,proj",
                     "run:d2,t1,2,p,completed,2026-11-25T10:51:00Z,2026-11-25T11:00:00Z,MO-20 work,proj",
-                    # Held day (2026-11-26 TRT):
-                    # h1: healthy 50-min run (45m wall cap kills it -> 6 min lost; progress cut loses 0)
                     "run:h1,t2,1,p,completed,2026-11-26T01:00:00Z,2026-11-26T01:50:00Z,MO-21 long,proj",
-                    # h2: hung 30-min mid-model-wait interrupted by run_interrupt_request at 02:30 (t1 is 02:45)
                     "run:h2,t3,1,p,interrupted,2026-11-26T02:00:00Z,2026-11-26T02:45:00Z,MO-22 hung,proj",
-                    # h3: healthy run with a 400s tool call (tool_silence=600 spares it; model_silence=300 spares it because it is a tool)
                     "run:h3,t4,1,p,completed,2026-11-26T03:00:00Z,2026-11-26T03:10:00Z,MO-23 tool,proj",
                 ],
                 [
