@@ -705,8 +705,26 @@ export default function (pi: any) {
     enqueueMirror(mirror);
   });
 
+  // Reload in place once idle when the installed extension or rules change,
+  // so a long-running session never keeps running old harness code.
+  const WATCHED = [path.join(SELF, "extensions/coordinator.ts"), path.join(SELF, "AGENTS.md")];
+  const stamp = () => WATCHED.map((f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } }).join(",");
+  const loadedStamp = stamp();
+  let reloadSent = false;
+  const reloadIfChanged = () => {
+    if (reloadSent || stamp() === loadedStamp) return false;
+    reloadSent = true;
+    pi.sendUserMessage("/harness-reload", { expandPromptTemplates: true });
+    return true;
+  };
+  pi.registerCommand("harness-reload", {
+    description: "Reload the coordinator extension and rules",
+    handler: async (_args: string, ctx: any) => { await ctx.reload(); return; },
+  });
+
   pi.on("agent_settled", async (event: any, ctx: any) => {
     touch(event, ctx);
+    if (!ctx?.mode || ctx.mode === "tui") reloadIfChanged();
   });
 
   function arm() {
@@ -716,6 +734,7 @@ export default function (pi: any) {
       try {
         if (!ctxRef.isIdle() || ctxRef.hasPendingMessages()) return;
       } catch { return; }
+      if (reloadIfChanged()) return;
       if (Date.now() - lastActivity < WAKE_MIN * 60_000) return;
       lastActivity = Date.now();
       pi.sendUserMessage(TICK_PROMPT);

@@ -11,6 +11,8 @@ COORDINATOR_DIR = os.path.expanduser(
 )
 LOOP_DIR = os.path.join(COORDINATOR_DIR, "loop")
 STATE = os.path.join(LOOP_DIR, ".turn_cap.json")
+# The daemon runs for days; it restarts itself between passes when installed code changes.
+LOADED_MTIME = os.path.getmtime(__file__)
 TICKS = os.path.join(LOOP_DIR, "ticks.log")
 NOTES = os.path.join(LOOP_DIR, "caps.log")
 CAP_SECONDS = 2700
@@ -220,6 +222,8 @@ def main():
         if args.once:
             return
         time.sleep(POLL_SECONDS)
+        if os.path.getmtime(__file__) != LOADED_MTIME:
+            os.execv(sys.executable, [sys.executable, __file__] + sys.argv[1:])
 
 
 if __name__ == "__main__":
