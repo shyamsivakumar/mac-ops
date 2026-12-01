@@ -247,6 +247,14 @@ await emit("input", { text: "Decisions:\\n- manual-merge-AT-519 (alpha-agent#519
 const afterQualifiedRevokeUnlabel = await emit("tool_call", { toolName: "bash", input: { command: "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review" } });
 await emit("input", { text: "Decisions:\\n- close-499 (Close alpha-agent#499): yes, don\\u2019t close it" });
 const afterCurlyAposRevokeClose = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+// Leading-condition wording ("Once CI passes, please close ...") must revoke the target while preserving prerequisites.
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes\\n- close-499 (Close shyamsivakumar/alpha-agent#499): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (Once CI passes, please close alpha-agent#476): yes" });
+const afterLeadingCondRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (After alpha-agent#499 merges, please close alpha-agent#476): yes" });
+const afterAfterCondRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterAfterPrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -261,6 +269,9 @@ console.log(JSON.stringify({
   unrelatedUnlabelStillAllowedBlocked: Boolean(unrelatedUnlabelStillAllowed?.block),
   afterQualifiedRevokeUnlabelBlocked: Boolean(afterQualifiedRevokeUnlabel?.block),
   afterCurlyAposRevokeCloseBlocked: Boolean(afterCurlyAposRevokeClose?.block),
+  afterLeadingCondRevokeBlocked: Boolean(afterLeadingCondRevoke?.block),
+  afterAfterCondRevokeBlocked: Boolean(afterAfterCondRevoke?.block),
+  afterAfterPrereqPreservedBlocked: Boolean(afterAfterPrereqPreserved?.block),
 }));
 """
         )
@@ -277,6 +288,9 @@ console.log(JSON.stringify({
         self.assertFalse(result["unrelatedUnlabelStillAllowedBlocked"])
         self.assertTrue(result["afterQualifiedRevokeUnlabelBlocked"])
         self.assertTrue(result["afterCurlyAposRevokeCloseBlocked"])
+        self.assertTrue(result["afterLeadingCondRevokeBlocked"])
+        self.assertTrue(result["afterAfterCondRevokeBlocked"])
+        self.assertFalse(result["afterAfterPrereqPreservedBlocked"])
 
 
 if __name__ == "__main__":

@@ -107,7 +107,7 @@ const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke)\b/i;
 const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i;
 const CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i;
 const LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
-const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:close|closing|merge|land|remove|unlabel)\b)/i;
+const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:(?:please|then)\s+)?(?:close|closing|merge|land|remove|unlabel)\b)/i;
 const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; };
 
 function applyDecisionApprovals(text: string, approved: Set<string>): void {
@@ -125,7 +125,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
       if (!matches.length) { if (acts.length === 1) prevActs = acts; continue; }
       const endOf = (g: RegExpMatchArray) => g.index! + g[0].length;
       const pre0 = clause.slice(0, matches[0].index!);
-      if (CTX_PRE.test(pre0) || COND_WORD.test(pre0)) continue;
+      if (CTX_PRE.test(pre0) || (COND_WORD.test(pre0) && !decisionActions(pre0.split(COND_WORD).pop()!).length)) continue;
       let useActs: string[] = [];
       const targets = [matches[0]];
       let ambig = false;
