@@ -171,17 +171,13 @@ def _known_identity(model: str) -> tuple[dict | None, str | None]:
 
 
 def model_listed(output: str, model: str) -> bool:
-    """True when `pi --list-models` output lists the exact provider/model entry."""
-    want_provider, _, want_id = model.partition("/")
-    if not want_id:
-        want_provider, want_id = "", want_provider
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[1] == want_id and (not want_provider or parts[0] == want_provider):
-            return True
-        if len(parts) == 1 and parts[0] in {model, want_id}:
-            return True
-    return False
+    """True when `pi --list-models` lists the exact provider/model entry."""
+    prov, sep, mid = model.partition("/")
+    prov, mid = (prov, mid) if sep else ("", prov)
+    return any(
+        (len(p) >= 2 and p[1] == mid and (not prov or p[0] == prov)) or (len(p) == 1 and p[0] in {model, mid})
+        for p in (line.split() for line in output.splitlines())
+    )
 
 
 def candidate_models(available_output: str | None = None) -> list[str]:
