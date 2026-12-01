@@ -58,6 +58,15 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.q = _load_coordq()
         self.q.DIR = str(self.dir)
         self.q.TICKETS_CONFIG = str(self.tickets_file)
+        self.projects = {
+            "mcp:alpha": {"id": "mcp:alpha", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-agent"}},
+            "mcp:sts": {"id": "mcp:sts", "repositoryIdentity": {"displayName": "shyamsivakumar/scripture-scroll"}},
+            "mcp:mac-ops": {"id": "mcp:mac-ops", "repositoryIdentity": {"displayName": "shyamsivakumar/mac-ops"}},
+            "mcp:openscan": {"id": "mcp:openscan", "repositoryIdentity": {"displayName": "shyamsivakumar/openscan"}},
+        }
+        p = patch.object(self.q, "orb_project", side_effect=lambda pid: self.projects.get(pid, {}))
+        p.start()
+        self.addCleanup(p.stop)
 
     def _cool_router(self):
         for ident in models.selection_identities({"instanceId": "router", "model": "task/standard"}, "build"):
@@ -74,7 +83,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertIsNotNone(rebalanced)
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
-        self.assertTrue(orb_bridge.supports_selection(rebalanced["modelSelection"]))
+        self.assertTrue(orb_bridge.supports_selection(rebalanced["modelSelection"], list_name="fix"))
 
     def test_orb_risky_rebalance_skips_neon_and_cursor(self):
         args = {
@@ -83,13 +92,10 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             "title": "SRW-2006 build",
             "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]},
         }
-        # With sol at cap 2/2, must pick opus (not neon or cursor).
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
-        # With sol and opus both at cap 2/2, must spill to router (not neon or cursor).
         rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2})
         self.assertEqual(rebalanced2["modelSelection"], {"instanceId": "router", "model": "task/risky"})
-        # With all Amp-compatible risky models at cap, waits (returns None) instead of picking neon or cursor.
         saturated = self.q.rebalance_launch_args(
             args,
             {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2, "router:risky": 3},
@@ -97,7 +103,6 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertIsNone(saturated)
 
     def test_orb_standard_with_model_and_rebalance_skip_non_amp_and_reroute_explicit_cursor(self):
-        # Unpinned standard launch on orb repo skips cursor/terra/carbon when router has load.
         resolved, refusal = self.q.with_model(
             {"projectId": "mcp:sts", "taskType": "standard", "title": "STS-28 build"},
             active_counts={"router:standard": 1},
@@ -105,7 +110,6 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(resolved["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
 
-        # Explicitly supplied non-Amp modelSelection on orb repo is rerouted cleanly in both with_model and rebalance.
         for bad in (
             {"instanceId": "cursor", "model": "default"},
             {"instanceId": "codex", "model": "gpt-6.1-terra"},
@@ -127,7 +131,6 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                 self.assertTrue(orb_bridge.supports_selection(out_rb["modelSelection"]))
 
     def test_non_orb_and_scratch_keep_all_five_subscriptions(self):
-        # Local repo (mac-ops) can still pick cursor when router has load.
         resolved_local, refusal = self.q.with_model(
             {"projectId": "mcp:mac-ops", "taskType": "standard"},
             active_counts={"router:standard": 1},
@@ -135,7 +138,6 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(resolved_local["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
-        # Scratch launches bypass Amp even on an orb repo.
         resolved_scratch, refusal = self.q.with_model(
             {"projectId": "mcp:alpha", "taskType": "standard", "scratch": True},
             active_counts={"router:standard": 1},
@@ -143,7 +145,6 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(resolved_scratch["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
-        # With ORB_DISPATCH=0, orb repos can still pick cursor.
         with patch.dict(os.environ, {"ORB_DISPATCH": "0"}):
             resolved_off, refusal = self.q.with_model(
                 {"projectId": "mcp:alpha", "taskType": "standard"},
@@ -167,35 +168,96 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.q.handle_build_launch_failure(item, failed_sel, "service_overloaded: retry", {})
         self.assertEqual(item["args"]["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
 
-    def test_orb_bridge_router_chain_skips_cooled_morph_model(self):
+    def test_renamed_repo_uses_live_project_identity_and_lookup_failure_defers(self):
+        # Finding 1: tickets.json has old name, live T3 project has renamed repo listed in ORB_REPOS.
+        self.projects["mcp:alpha"] = {"id": "mcp:alpha", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-renamed"}}
+        with patch.dict(os.environ, {"ORB_REPOS": "alpha-renamed"}):
+            out = self.q.rebalance_launch_args(
+                {"projectId": "mcp:alpha", "taskType": "standard", "modelSelection": {"instanceId": "cursor", "model": "default"}},
+                {},
+            )
+            self.assertIsNotNone(out)
+            self.assertTrue(orb_bridge.supports_selection(out["modelSelection"]))
+
+        # When live project lookup fails, rebalance returns None so drain keeps the item queued.
+        self.projects.pop("mcp:alpha", None)
+        deferred = self.q.rebalance_launch_args(
+            {"projectId": "mcp:alpha", "taskType": "standard", "modelSelection": {"instanceId": "cursor", "model": "default"}},
+            {},
+        )
+        self.assertIsNone(deferred)
+
+        # Minor finding: malformed tickets.json shape ("repos": ["repo"]) never raises AttributeError.
+        self.tickets_file.write_text(json.dumps({"repos": ["repo"]}))
+        self.assertEqual(self.q.project_for_orb("mcp:alpha"), {})
+
+    def test_running_orb_threads_count_toward_model_capacity_across_drains(self):
+        # Finding 2: persist selectionModel and expose it in with_orbs so active_thread_ids counts orb load.
+        receipts = {}
+        for i in range(3):
+            tid = f"T-r{i}"
+            orb_bridge.remember(tid, "mcp:alpha", f"AT-{i}", "running",
+                                model="morph/morph-dsv41flash", instance="router", selection_model="task/standard")
+            receipts[f"ticket:r{i}"] = tid
+        for i in range(2):
+            tid = f"T-s{i}"
+            orb_bridge.remember(tid, "mcp:alpha", f"AT-s{i}", "running",
+                                model="anthropic/claude-sonnet-5-5", instance="claudeAgent", selection_model="claude-sonnet-5-5")
+            receipts[f"ticket:s{i}"] = tid
+
+        running = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
+        with patch.object(orb_bridge, "call", side_effect=running):
+            merged = orb_bridge.with_orbs('{"total":0,"threads":[]}', receipts, {"allProjects": True})
+        with patch.object(self.q, "call", return_value=(0, merged)):
+            ids = self.q.active_thread_ids()
+        self.assertEqual(len(ids), 5)
+        self.assertEqual(dict(self.q.LAST_ACTIVE_COUNTS), {"router:standard": 3, "claudeAgent:claude-sonnet-5-5": 2})
+        # Fresh drain sees both router (3/3) and sonnet (2/2) at cap and defers instead of launching a 4th router.
+        self.assertIsNone(self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, self.q.LAST_ACTIVE_COUNTS))
+
+    def test_orb_bridge_router_chain_skips_cooled_exhausts_cleanly_and_uses_fix_list(self):
         project = {"id": "mcp:alpha", "title": "alpha-agent", "workspaceRoot": str(Path.home())}
-        # First morph model cooled -> resolves to second model in chain.
         models.cool_provider(models.selection_of("pi:morph-dsv41flash"), reason="service_overloaded")
         with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-m2"}) as picked:
             out = orb_bridge.call(
                 "t3_thread_launch",
-                {
-                    "projectId": "mcp:alpha",
-                    "title": "AT#590 fix",
-                    "message": "fix",
-                    "modelSelection": {"instanceId": "router", "model": "task/standard"},
-                },
+                {"projectId": "mcp:alpha", "title": "AT#590 fix", "message": "fix",
+                 "modelSelection": {"instanceId": "router", "model": "task/standard"}},
                 project,
             )
         self.assertEqual(out["thread"]["threadId"], "T-m2")
         self.assertEqual(picked.call_args.args[1], "morph/morph-dsv41flash-1017")
+        self.assertEqual(orb_bridge.registry()[1]["T-m2"]["selectionModel"], "task/standard")
 
-        # Both flash models cooled -> resolves to kimik31.
         models.cool_provider(models.selection_of("pi:morph-dsv41flash-1017"), reason="service_overloaded")
         with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-m3"}) as picked:
             orb_bridge.call(
                 "t3_thread_launch",
-                {
-                    "projectId": "mcp:alpha",
-                    "title": "AT#590 fix",
-                    "message": "fix",
-                    "modelSelection": {"instanceId": "router", "model": "task/standard"},
-                },
+                {"projectId": "mcp:alpha", "title": "AT#590 fix", "message": "fix",
+                 "modelSelection": {"instanceId": "router", "model": "task/standard"}},
+                project,
+            )
+        self.assertEqual(picked.call_args.args[1], "morph/morph-kimik31")
+
+        # Finding 3a: cooling all 3 Morph models makes amp_model & supports_selection return unavailable.
+        models.cool_provider(models.selection_of("pi:morph-kimik31"), reason="service_overloaded")
+        resolved_model, err = orb_bridge.amp_model({"instanceId": "router", "model": "task/standard"}, explicit=True)
+        self.assertIsNone(resolved_model)
+        self.assertIn("blocked", err)
+        self.assertFalse(orb_bridge.supports_selection({"instanceId": "router", "model": "task/standard"}))
+
+        # Finding 3b: fix list chain is resolved against "fix", not "build".
+        data = json.loads(SEED.read_text())
+        for e in data["fix"]:
+            if e["id"] == "router":
+                e["chains"]["standard"] = ["morph/morph-kimik31"]
+        self.models_file.write_text(json.dumps(data))
+        models.unblock(models.selection_of("pi:morph-kimik31"))
+        with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-fix"}) as picked:
+            orb_bridge.call(
+                "t3_thread_launch",
+                {"projectId": "mcp:alpha", "title": "AT#590 fix", "message": "fix", "taskType": "fix",
+                 "modelSelection": {"instanceId": "router", "model": "task/standard"}},
                 project,
             )
         self.assertEqual(picked.call_args.args[1], "morph/morph-kimik31")
@@ -205,29 +267,24 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-env"}) as picked:
                 orb_bridge.call(
                     "t3_thread_launch",
-                    {
-                        "projectId": "mcp:alpha",
-                        "title": "AT#590 fix",
-                        "message": "fix",
-                        "modelSelection": {"instanceId": "router", "model": "task/standard"},
-                    },
+                    {"projectId": "mcp:alpha", "title": "AT#590 fix", "message": "fix",
+                     "modelSelection": {"instanceId": "router", "model": "task/standard"}},
                     project,
                 )
             self.assertEqual(picked.call_args.args[1], "anthropic/claude-sonnet-5-5")
 
-    def test_orb_project_fallback_when_not_in_tickets_config(self):
-        with patch.object(
-            self.q,
-            "orb_project",
-            return_value={"id": "mcp:unknown", "repositoryIdentity": {"displayName": "shyamsivakumar/new-orb-repo"}},
-        ) as lookup:
-            resolved, refusal = self.q.with_model(
-                {"projectId": "mcp:unknown", "taskType": "standard"},
-                active_counts={"router:standard": 1},
-            )
+    def test_cooling_all_amp_models_still_queues_at_enqueue_and_defers_at_drain(self):
+        # Finding 4: cool both router and sonnet; enqueue (with_model) accepts valid request, drain defers.
+        self._cool_router()
+        models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="service_overloaded")
+        resolved, refusal = self.q.with_model({"projectId": "mcp:sts", "taskType": "standard"})
         self.assertIsNone(refusal)
-        lookup.assert_called_once_with("mcp:unknown")
-        self.assertEqual(resolved["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
+        self.assertIn("modelSelection", resolved)
+        # Rebalance defers during drain until a compatible model unblocks.
+        self.assertIsNone(self.q.rebalance_launch_args({"projectId": "mcp:sts", "taskType": "standard"}, {}))
+        # Direct live launch (require_unblocked=True) still refuses while all compatible models are blocked.
+        _, live_refusal = self.q.with_model({"projectId": "mcp:sts", "taskType": "standard"}, require_unblocked=True)
+        self.assertIsNotNone(live_refusal)
 
 
 if __name__ == "__main__":

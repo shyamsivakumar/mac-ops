@@ -61,7 +61,7 @@ def read_builder_model(thread):
     return recorded_model(thread)
 
 
-def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None):
+def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None, selection_model=None):
     end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
     if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
         raise orb.OrbError("the orb registry lock is busy")
@@ -84,8 +84,8 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
             row = {"projectId": project_id, "title": title, "state": state or "running"}
             if gate_report is not None:
                 row["gateReport"] = redact(gate_report)
-            # The launch selection is kept so a failure can name its reviewer.
-            for field, value in (("model", model), ("providerInstanceId", instance)):
+            # The launch selection is kept so failures name their reviewer and drains enforce maxConcurrent.
+            for field, value in (("model", model), ("providerInstanceId", instance), ("selectionModel", selection_model)):
                 kept = value.strip() if isinstance(value, str) and value.strip() else prior.get(field)
                 if isinstance(kept, str) and kept.strip():
                     row[field] = kept.strip()
@@ -192,6 +192,11 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         if not isinstance(result, dict) or result["thread"]["status"] not in live or result["thread"]["status"] not in (statuses or live):
             continue
         row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
+        if isinstance(info, dict):
+            inst = info.get("providerInstanceId")
+            sel_model = info.get("selectionModel") or ("task/standard" if inst == "router" else info.get("model"))
+            if inst: row["providerInstanceId"] = inst
+            if sel_model: row["model"] = sel_model
         if not project_id and all_projects or project_id and project == project_id:
             rows.append(row)
     return rows
@@ -207,47 +212,40 @@ def with_orbs(text, receipts, args):
     return json.dumps(data)
 
 
-def _router_amp_model(route, gate=False):
-    if gate:
-        return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-astra"
-    override = os.environ.get("ORB_BUILDER_MODEL")
-    if override:
-        return override
+def _router_amp_model(route, gate=False, list_name="build", ignore_blocked=False):
+    if gate: return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-astra", None
+    if os.environ.get("ORB_BUILDER_MODEL"): return os.environ["ORB_BUILDER_MODEL"], None
     try:
         import models as model_list
-        entry = model_list.router_entry("build")
+        entry = model_list.router_entry(list_name)
         if entry:
-            blocked = model_list.blocked_identities()
-            chains = entry.get("chains") or {}
-            for step in chains.get(route) or chains.get("standard") or ():
-                if model_list.pi_identity(step) not in blocked:
-                    return step
+            blocked = set() if ignore_blocked else model_list.blocked_identities()
+            chain = (entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()
+            for step in chain:
+                if model_list.pi_identity(step) not in blocked: return step, None
+            if chain: return None, f"all Morph models for {list_name}:{route} are blocked"
     except (ImportError, OSError, ValueError):
         pass
-    return "morph/morph-dsv41flash"
+    return "morph/morph-dsv41flash", None
 
 
-def amp_model(selection, gate=False, explicit=False):
-    """Resolve a caller `modelSelection` to an Amp `vendor/model` name, or `(None, reason)` if unavailable."""
+def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_blocked=False):
     model = str((selection or {}).get("model") or "").strip() if isinstance(selection, dict) else ""
-    if explicit and not model:
-        return None, "an explicit modelSelection must contain a usable Amp model"
-    if model.startswith("task/"):
-        model = _router_amp_model(model.split("/", 1)[1], gate=gate)
-    model = model or _router_amp_model("standard", gate=gate)
-    if "/" not in model:
-        model = {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
+    if explicit and not model: return None, "an explicit modelSelection must contain a usable Amp model"
+    if not model or model.startswith("task/"):
+        model, err = _router_amp_model(model.split("/", 1)[1] if model.startswith("task/") else "standard", gate=gate, list_name=list_name, ignore_blocked=ignore_blocked)
+        if err: return None, err
+    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
     if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
         return None, f"caller model {model!r} is not available on Amp"
     return model, None
 
 
-def supports_selection(selection, gate=False):
-    """True when `selection` resolves to a model Amp can run."""
-    return amp_model(selection, gate=gate, explicit=True)[0] is not None
+def supports_selection(selection, gate=False, list_name="build", ignore_blocked=False):
+    return amp_model(selection, gate=gate, explicit=True, list_name=list_name, ignore_blocked=ignore_blocked)[0] is not None
 
 
-def call(tool, args, project=None, cwd=None):
+def call(tool, args, project=None, cwd=None, list_name=None):
     if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
         return read_thread(args["threadId"], str(args.get("head") or ""))
     if not on():
@@ -268,14 +266,14 @@ def call(tool, args, project=None, cwd=None):
     if not root:
         return 1, "the orb project has no workspace root"
     gate = str(args.get("title", "")).lower().startswith(("gate:", "prereview:"))
-    model, err = amp_model(args.get("modelSelection"), gate=gate, explicit="modelSelection" in args)
-    if err:
-        return 1, err
+    sel = args.get("modelSelection") if isinstance(args.get("modelSelection"), dict) else {}
+    model, err = amp_model(args.get("modelSelection"), gate=gate, explicit="modelSelection" in args, list_name=list_name or ("fix" if args.get("taskType") == "fix" else "build"))
+    if err: return 1, err
     try:
         result = orb.launch(str(args.get("message", "")), model, root)
         thread = result["threadId"]
         remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
-                 instance=(args.get("modelSelection") or {}).get("instanceId"))
+                 instance=sel.get("instanceId"), selection_model=sel.get("model"))
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}
