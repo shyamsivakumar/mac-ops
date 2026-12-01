@@ -17,6 +17,7 @@ import functools
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -279,9 +280,96 @@ def emit(event, actor, **fields):
             os.close(fd)
     except OSError as exc:
         print(f"journal: {event} not written: {exc}", file=sys.stderr)
+        return None
     else:
         if os.environ.get("COORD_INBOX_HOOK") == "on":
             _record_inbox(row)
+        return row
+
+
+def _nonempty_text(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if text else None
+
+
+def _valid_subject(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_ts(value):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= 10**18
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _decision_months(now=None):
+    at = time.time() if now is None else now
+    prev = at - time.gmtime(at).tm_mday * 86400
+    return (journal_path(at), journal_path(prev))
+
+
+def record_decision(subject, answer, by, source):
+    values = {
+        "subject": subject if _valid_subject(subject) else None,
+        "answer": _nonempty_text(answer),
+        "by": _nonempty_text(by),
+        "source": _nonempty_text(source),
+    }
+    bad = [key for key, val in values.items() if val is None]
+    if bad:
+        print(f"journal: decision not written: invalid {', '.join(bad)}", file=sys.stderr)
+        return None
+    row = emit("decision", values["source"], **values)
+    if not row:
+        return None
+    return {**values, "time": row["ts"], "ts": row["ts"]}
+
+
+def latest_decision(subject, now=None):
+    if not _valid_subject(subject):
+        return None
+    for path in _decision_months(now):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f"journal: decision not read ({path}): {exc}", file=sys.stderr)
+            return None
+        for line in reversed(lines):
+            if '"decision"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("event") != "decision":
+                continue
+            ts = row.get("ts")
+            data = row.get("data")
+            if not _valid_ts(ts) or not isinstance(data, dict):
+                continue
+            if data.get("subject") != subject:
+                continue
+            answer = _nonempty_text(data.get("answer"))
+            by = _nonempty_text(data.get("by"))
+            source = _nonempty_text(data.get("source"))
+            if answer is None or by is None or source is None:
+                continue
+            return {
+                "subject": subject,
+                "answer": answer,
+                "by": by,
+                "source": source,
+                "time": ts,
+                "ts": ts,
+            }
+    return None
 
 
 def emit_gap(actor, card, missing, looked, topic=None):
