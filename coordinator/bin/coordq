@@ -458,6 +458,17 @@ def amp_allow(args, task_type, *, project=None, ignore_blocked=False):
     return lambda e: orb_bridge.supports_selection(model_list.selection_for(e, task_type), gate=gate, list_name=ln, ignore_blocked=ignore_blocked)
 
 
+EXPLICIT_MODEL_TASK_TYPES = ("rca", "research", "chore")
+
+
+def explicit_model_ok(selection):
+    return (isinstance(selection, dict)
+            and model_list.nonempty_string(selection.get("instanceId"))
+            and model_list.nonempty_string(selection.get("model"))
+            and bool(selection["instanceId"].strip()) and bool(selection["model"].strip())
+            and selection["instanceId"] not in (model_list.ROUTER_INSTANCE, "openai-api"))
+
+
 def with_model(args, active_counts=None, *, require_unblocked=False, project=None):
     task_type = args.get("taskType")
     if task_type not in TASK_TYPES:
@@ -476,14 +487,23 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
         resolved["modelSelection"] = model_list.selection_for(entry, task_type)
     else:
         list_name = task_list(task_type)
-        allowed = model_list.find(resolved["modelSelection"], (list_name,))
+        sel = resolved["modelSelection"]
+        allowed = model_list.find(sel, (list_name,))
         if allowed is None:
             # A caller that still names a direct `pi` Morph model goes through
             # the router entry, so its launch keeps the in-thread fallback.
-            allowed = model_list.router_covers(list_name, resolved["modelSelection"])
+            allowed = model_list.router_covers(list_name, sel)
         if allowed is None:
+            if task_type in EXPLICIT_MODEL_TASK_TYPES and explicit_model_ok(sel):
+                gate = str(resolved.get("title", "")).lower().startswith(("gate:", "prereview:"))
+                if allow is not None and not orb_bridge.supports_selection(sel, gate=gate, list_name=list_name):
+                    return None, f"refused: {model_list.identity(sel)} is not available on Amp"
+                if not defer and model_list.identity(sel) in model_list.blocked_identities():
+                    return None, (f"refused: {model_list.identity(sel)} is blocked, "
+                                  f"so taskType {task_type!r} cannot run on it")
+                return resolved, None
             return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
-                          f"but the payload names {resolved['modelSelection']!r}")
+                          f"but the payload names {sel!r}")
         if allow is not None and not allow(allowed):
             if task_type == "panel": return None, f"refused: {model_list.identity(allowed['selection'])} is not available on Amp"
             allowed = (model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
@@ -514,16 +534,17 @@ def rebalance_launch_args(args, active_counts, *, project_out=None):
     allow = amp_allow(args, task_type, project=project)
     allowed = (model_list.find(selection, (list_name,)) or model_list.router_covers(list_name, selection)) if selection else None
     unsupported = allow is not None and selection is not None and (not allow(allowed) if allowed is not None else not orb_bridge.supports_selection(selection, list_name=list_name))
-    if selection and not unsupported and (allowed is None or (not model_list.entry_blocked(allowed) and not entry_at_cap(allowed, active_counts))):
+    sel_blocked = model_list.entry_blocked(allowed) if allowed is not None else (bool(selection) and model_list.identity(selection) in model_list.blocked_identities())
+    if selection and not unsupported and not sel_blocked and (allowed is None or not entry_at_cap(allowed, active_counts)):
         return args
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
     if alt is None or entry_at_cap(alt, active_counts):
         return None
     if allowed and alt["id"] == allowed["id"]:
         return args
-    if allowed or unsupported:
+    if allowed or unsupported or sel_blocked:
         src = allowed["id"] if allowed else (model_list.identity(selection) or selection)
-        reason = "not available on Amp" if unsupported else ("blocked" if model_list.entry_blocked(allowed) else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}")
+        reason = "not available on Amp" if unsupported else ("blocked" if sel_blocked else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}")
         log(f"rerouted {task_type} launch from {src} ({reason}) to {alt['id']}")
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 

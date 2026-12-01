@@ -1,0 +1,96 @@
+"""Empirical proof tests for #1384: allow explicit payload modelSelection for rca/research/chore."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = str(ROOT / "coordinator/bin")
+if BIN not in sys.path:
+    sys.path.insert(0, BIN)
+
+
+def _load_coordq():
+    path = ROOT / "coordinator/bin/coordq"
+    loader = importlib.machinery.SourceFileLoader("coordq_mod_1384", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+coordq = _load_coordq()
+
+
+class CoordqExplicitModelProofTest(unittest.TestCase):
+    def test_explicit_model_allowed_for_rca_research_chore(self):
+        selections = [
+            {"instanceId": "morph", "model": "morph-dsv41flash"},
+            {"instanceId": "claudeAgent", "model": "claude-fable-5-2"},
+            {"instanceId": "codex", "model": "gpt-6.2-astra"},
+        ]
+        with patch.object(coordq.orb_bridge, "on", return_value=False), \
+             patch.object(coordq.model_list, "blocked_identities", return_value=set()):
+            for task_type in ("rca", "research", "chore"):
+                for sel in selections:
+                    resolved, refusal = coordq.with_model({"taskType": task_type, "modelSelection": sel})
+                    self.assertIsNone(refusal, f"{task_type} + {sel} unexpectedly refused: {refusal}")
+                    self.assertEqual(resolved["modelSelection"], sel)
+                    kept = coordq.rebalance_launch_args(resolved, {})
+                    self.assertEqual(kept["modelSelection"], sel)
+
+    def test_strict_task_types_still_refuse_out_of_list_models(self):
+        sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+        with patch.object(coordq.orb_bridge, "on", return_value=False), \
+             patch.object(coordq.model_list, "blocked_identities", return_value=set()):
+            for task_type in ("standard", "fix", "review", "panel", "ui", "risky", "design"):
+                resolved, refusal = coordq.with_model({"taskType": task_type, "modelSelection": sel})
+                self.assertIsNone(resolved)
+                self.assertIn("runs on a model from the", refusal)
+
+    def test_safety_and_block_and_amp_guards_still_enforced(self):
+        with patch.object(coordq.orb_bridge, "on", return_value=False), \
+             patch.object(coordq.model_list, "blocked_identities", return_value={"morph:morph-dsv41flash"}):
+            # openai-api never allowed as builder/rca
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}})
+            self.assertIsNone(res)
+            self.assertIsNotNone(ref)
+            # bogus router route still refused
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
+            self.assertIsNone(res)
+            self.assertIsNotNone(ref)
+            # malformed selection refused
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "morph", "model": "   "}})
+            self.assertIsNone(res)
+            self.assertIsNotNone(ref)
+            # blocked explicit model refused at with_model and rerouted in rebalance_launch_args
+            sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
+            self.assertIsNone(res)
+            self.assertIn("is blocked", ref)
+            rerouted = coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {})
+            self.assertNotEqual(rerouted["modelSelection"], sel)
+
+    def test_amp_compatibility_enforced_for_orb_repos(self):
+        orb_proj = {"id": "mcp:at", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-agent"}}
+        with patch.object(coordq.orb_bridge, "on", return_value=True), \
+             patch.object(coordq.orb_bridge, "eligible", return_value=True), \
+             patch.object(coordq.model_list, "blocked_identities", return_value=set()):
+            # Amp-compatible explicit model passes on orb repo
+            ok_sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+            res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": ok_sel}, project=orb_proj)
+            self.assertIsNone(ref)
+            self.assertEqual(res["modelSelection"], ok_sel)
+            # Amp-incompatible explicit model refused cleanly
+            bad_sel = {"instanceId": "deepseek", "model": "deepseek-flash"}
+            res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": bad_sel}, project=orb_proj)
+            self.assertIsNone(res)
+            self.assertIn("is not available on Amp", ref)
+
+
+if __name__ == "__main__":
+    unittest.main()
