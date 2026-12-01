@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import argparse
 import contextlib
 import io
+import math
 import runpy
 import shlex
 import json
@@ -11,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime as local_datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -246,6 +248,74 @@ def item_boundary(repo, item, ledger):
         code = getattr(exc, "returncode", "timeout")
         command = shlex.join(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
         print(f"ITEM ERROR repo={repo} item={item} command={command!r} exit={code} output={(first[0] if first else '')!r}")
+
+
+DEFAULT_REPO_DEADLINE = 180.0
+
+
+def _parse_deadline(value):
+    try:
+        parsed = float(value) if not isinstance(value, bool) else float("nan")
+    except (TypeError, ValueError):
+        return DEFAULT_REPO_DEADLINE
+    return parsed if math.isfinite(parsed) and parsed > 0 else DEFAULT_REPO_DEADLINE
+
+
+REPO_WORKER_DEADLINE = _parse_deadline(os.environ.get("LANE_REPO_DEADLINE"))
+
+
+def _merge_worker_ledger(ledger, base, work_ledger):
+    failures = work_ledger.pop("_item_failures", 0)
+    if failures:
+        ledger["_item_failures"] = ledger.get("_item_failures", 0) + failures
+    for key, value in work_ledger.items():
+        if key not in base or (value is not base[key] and base[key] != value):
+            ledger[key] = value
+    for key in base:
+        if key not in work_ledger:
+            ledger.pop(key, None)
+
+
+def run_repo_workers(repos, phase, worker, ledger, deadline=None):
+    repos = list(dict.fromkeys(repos))
+    if not repos:
+        return {}
+    limit = _parse_deadline(REPO_WORKER_DEADLINE if deadline is None else deadline)
+    base = {k: v for k, v in ledger.items() if k != "_item_failures"}
+    work_ledgers = {repo: dict(base) for repo in repos}
+    results, errors, threads = {}, {}, []
+
+    def target(repo):
+        try:
+            results[repo] = worker(repo, work_ledgers[repo])
+        except BaseException as exc:
+            errors[repo] = exc
+
+    end = time.monotonic() + limit
+    for repo in repos:
+        thread = threading.Thread(target=target, args=(repo,), name=f"lane-{phase}-{repo}", daemon=True)
+        threads.append((repo, thread))
+        thread.start()
+    for _, thread in threads:
+        thread.join(max(0.0, end - time.monotonic()))
+    completed, raised = {}, None
+    for repo, thread in threads:
+        if thread.is_alive():
+            ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1
+            print(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout "
+                  f"output='worker exceeded {limit:g}s deadline; abandoned for this pass'")
+            if not DRY:
+                journal.emit("worker_timeout", "lane", repo=repo, item=phase, deadline=limit)
+            continue
+        _merge_worker_ledger(ledger, base, work_ledgers[repo])
+        if repo in errors:
+            if raised is None or isinstance(errors[repo], ApiBudgetExhausted):
+                raised = errors[repo]
+        elif repo in results:
+            completed[repo] = results[repo]
+    if raised is not None:
+        raise raised
+    return completed
 
 
 def t3(tool, args):
@@ -2174,10 +2244,13 @@ def restrict_merge_repos(allowed):
 
 
 def merge_passes(ledger):
-    for repo in MERGE_REPOS:
-        if repo not in gate_policy.LANE_REPOS:
-            with item_boundary(repo, "merge-pass", ledger):
-                merge_pass(repo, ledger)
+    repos = [repo for repo in MERGE_REPOS if repo not in gate_policy.LANE_REPOS]
+
+    def _one(repo, work_ledger):
+        with item_boundary(repo, "merge-pass", work_ledger):
+            merge_pass(repo, work_ledger)
+
+    run_repo_workers(repos, "merge-pass", _one, ledger)
 
 
 def pr_pass(repo, ledger):
@@ -2223,10 +2296,14 @@ def pr_pass(repo, ledger):
 
 
 def pr_passes(ledger):
-    for repo in MERGE_REPOS:
-        if repo not in LANE_REPOS and repo not in gate_policy.LANE_REPOS:
-            with item_boundary(repo, "pr-pass", ledger):
-                pr_pass(repo, ledger)
+    SNAPSHOT.setdefault("repos", {})
+    repos = [repo for repo in MERGE_REPOS if repo not in LANE_REPOS and repo not in gate_policy.LANE_REPOS]
+
+    def _one(repo, work_ledger):
+        with item_boundary(repo, "pr-pass", work_ledger):
+            pr_pass(repo, work_ledger)
+
+    run_repo_workers(repos, "pr-pass", _one, ledger)
 
 
 def closed_ticket_reason(repo, issue):
@@ -3600,10 +3677,13 @@ def run_pass(ledger):
         receipts = stall_receipts()
         markers = stall_markers(SNAPSHOT, receipts)
         swept = True
-    busy_by_repo = {}
-    for repo in LANE_REPOS:
-        with item_boundary(repo, "busy", ledger):
-            busy_by_repo[repo] = busy(repo)
+    def _check_busy(repo, work_ledger):
+        got = []
+        with item_boundary(repo, "busy", work_ledger):
+            got.append(busy(repo))
+        return got
+
+    busy_by_repo = {repo: got[0] for repo, got in run_repo_workers(LANE_REPOS, "busy", _check_busy, ledger).items() if got}
     fresh = stall.arrived(state, board_keys(SNAPSHOT))
     progressed = any(
         stall.moved(state, key, item["marker"]) for key, item in markers.items()
@@ -3632,9 +3712,7 @@ def run_pass(ledger):
             SNAPSHOT = board_snapshot(ledger, force=True)
     tickets = SNAPSHOT["tickets"]
     recover_dead_runs(ledger)
-    for repo in LANE_REPOS:
-        if repo not in busy_by_repo or repo not in SNAPSHOT["repos"]:
-            continue
+    def _lane_repo(repo, ledger):
         with item_boundary(repo, "lane", ledger):
             prs = list(ORDER.get(repo, []))
             others = SNAPSHOT["repos"][repo]["prs"]
@@ -3655,7 +3733,7 @@ def run_pass(ledger):
                         continue
                     done = True
             if CFG[repo].get("build") == "here":
-                continue
+                return
             if repo != "shyamsivakumar/strategy-replay-workbench" and done and not DRY and not b:
                 u = unstick(repo, ledger)
                 if not u.startswith("nothing ready"):
@@ -3666,7 +3744,7 @@ def run_pass(ledger):
                 live = response.get("threads") if isinstance(response, dict) else None
                 if not isinstance(live, list) or any(not isinstance(t, dict) or not isinstance(t.get("title"), str) for t in live):
                     print(f"{CFG[repo]['key']:5} refused: invalid thread-list response")
-                    continue
+                    return
                 excluded = {group_of(t.get("title") or "") for t in live}
                 if len(live) < 3:
                     if done:
@@ -3676,6 +3754,8 @@ def run_pass(ledger):
                         print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger, excluded))
             elif not done and not b:
                 print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger))
+
+    run_repo_workers([repo for repo in LANE_REPOS if repo in busy_by_repo and repo in SNAPSHOT["repos"]], "lane", _lane_repo, ledger)
 
     merge_passes(ledger)
     pr_passes(ledger)

@@ -8,6 +8,7 @@
       "key": "MO",
     "builtBy": "harness",
       "build": "here",
+      "lanes": 2,
       "proofOnOpen": true,
       "proofRequired": true,
       "checkout": "~/Code/mac-ops",
