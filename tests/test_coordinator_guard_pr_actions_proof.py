@@ -151,6 +151,8 @@ const msg = [
   "- manual-merge-AT-543 ([alpha-agent#543](https://github.com/other-org/alpha-agent/pull/543) passed its gate): yes",
   "- close-fork (Close [alpha-agent#545](https://github.com/other-org/alpha-agent/pull/545)): yes",
   "- manual-merge-AT-544 (alpha-agent#544 passed all PR checks): yes",
+  "- manual-merge-AT-546 (alpha-agent#546 failed its gate, pull request 547 passed): yes",
+  "- manual-merge-AT-548 (alpha-agent#548 passed its gate and pull request 549 passed): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -206,6 +208,10 @@ const blocked = [
   "gh pr edit 543 -R other-org/alpha-agent --remove-label merge:shyam-review",
   "gh pr close 545 -R shyamsivakumar/alpha-agent",
   "gh pr close 545 -R other-org/alpha-agent",
+  "gh pr edit 546 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 547 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 548 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 549 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),

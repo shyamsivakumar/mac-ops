@@ -134,7 +134,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
         }
         const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
         const full0 = m0[1].includes("/") ? m0[1].toLowerCase() : `shyamsivakumar/${m0[1].toLowerCase()}`, rest = clause.slice(endOf(m0)).replace(/^\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#][^)]*)?\)/i, (s, r, n) => r.toLowerCase() === full0 && n === prN ? "" : s);
-        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && !/#\d+|\/pulls?\/\d+|\b(?:prs?\s*#?\d|pulls?\s*#?\d|but|however|in\s+review)\b/i.test(rest);
+        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && !/#\d+|\/(?:pulls?|issues?)\/\d+|\b(?:prs?|pulls?(?:\s+requests?)?|mrs?|issues?|tickets?)\s*#?\d|\b(?:but|however|yet|still|in\s+review|fail(?:ed|ing|s)?|blocked|broken|stale|draft|closed|rejected|conflict|needs?\s+|supersed(?:ed|es|ing)|replac(?:ed|es|ing))\b|,/i.test(rest);
         const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
         if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
