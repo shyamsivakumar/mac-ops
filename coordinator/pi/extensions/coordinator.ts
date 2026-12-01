@@ -39,11 +39,12 @@ const PROTECTED = new RegExp(
 const MUTATING = /(?:^|[^<0-9&])>>?(?!&)|\btee\b|\b(?:cp|mv|rm|rmdir|ln|touch|mkdir|install|rsync|truncate|patch|chmod|chown)\b|\bsed\s+(?:-\w*\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|\bwrite_text\b|open\([^)]*['"][wa]/;
 const GIT_SUB = "\\bgit(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--[\\w-]+(?:=\\S+)?))*\\s+";
 
+const GH_PR_RE = /\bgh\s+pr\s+(?:merge|close|ready|edit|review)\b/;
 const DENY: Array<[RegExp, string]> = [
   [new RegExp(GIT_SUB + "(?:commit|push|merge|rebase|reset|revert|cherry-pick|am|clean|restore|switch|checkout|stash|tag|filter-branch|update-ref)\\b"), "git writes belong to T3 threads; send it to the task thread"],
   [new RegExp(GIT_SUB + "(?:branch\\s+-[dDmM]|worktree\\s+(?:remove|prune|move)|gc|prune)\\b"), "git deletions need Shyam's OK"],
   [/--no-verify|--admin\b|--force\b|\s-f\s+origin|\+refs\//, "no --no-verify, --admin or force flags"],
-  [/\bgh\s+pr\s+(?:merge|close|ready|edit|review)\b/, "gates merge PRs themselves; the coordinator never does"],
+  [GH_PR_RE, "gates merge PRs themselves; the coordinator never does"],
   [/\bgh\s+(?:repo|release|secret|variable|workflow|ruleset)\s+(?:delete|create|edit|set|remove|archive|rename|run|enable|disable)\b/, "repo-level gh writes need Shyam"],
   [/\bgh\s+api\b(?=[^;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--(?:raw-)?field|--input))/i, "gh api is read-only here (use gh issue for ticket edits)"],
   [/(?:^|[;&|(`'"]\s*|\bnpx\s+|\bbunx\s+|\$\(\s*)(?:vercel|railway|wrangler|flyctl|fly|netlify|heroku|terraform|pulumi|alchemy)\b/, "deploys and infra go through T3 threads under an approval"],
@@ -77,12 +78,13 @@ function checkClobber(cmd: string): string | undefined {
   return undefined;
 }
 
-// A lone coordq or t3mcp call carries a T3 message. Only two exact shapes are
-// treated as payload: plain words plus single-quoted strings (bash expands
-// nothing inside '...'), optionally ending in a quoted-delimiter heredoc whose
-// first closing line is the last line. Anything else is checked in full.
+// A lone coordq, t3mcp, or hc send call carries message payload text. Only two
+// exact shapes are treated as payload: plain words plus single-quoted strings
+// (bash expands nothing inside '...'), optionally ending in a quoted-delimiter
+// heredoc whose first closing line is the last line. Anything else is checked in full.
 const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*')";
-const CALL = new RegExp("^\\s*(?:coordq|t3mcp)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
+const HC_SEND = "(?:" + H + "\\/\\.local\\/bin\\/)?hc[ \\t]+send";
+const CALL = new RegExp("^\\s*(?:coordq|t3mcp|" + HC_SEND + ")(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
 function dispatchText(cmd: string): string {
   const lines = cmd.split("\n");
   const head = lines[0].match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?$"));
@@ -91,6 +93,118 @@ function dispatchText(cmd: string): string {
   if (!head[1]) return lines.length === 1 ? words : cmd;
   const close = lines.findIndex((line, i) => i > 0 && line === head[1]);
   return close === lines.length - 1 ? words : cmd;
+}
+
+// ---------- approved Decisions-board product-PR actions ----------
+const NOT_A_REPO = /^(?:pr|prs|issue|issues|ticket|tickets|pull|pulls|merge|close|closed|open|edit|remove|label|approve|approved|yes|no|and|or|the|for|on|in|of|with|from|to|by|as|at|re|see|via|head|gate|pass|fail|card|item)$/i;
+const PR_GROUP = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*(#\d+(?:(?:\s*,\s*|\s+and\s+|\s+)#\d+)*)/g;
+const isMacOpsRepo = (r: string) => { const l = r.toLowerCase(); return l === "mac-ops" || l.endsWith("/mac-ops"); };
+const CLOSE_ACT = /\b(?:close|closing|drop)\b/i, UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
+const PURE_YES = /^(?:yes|approved|approve)(?:[\s,.!]*(?:close(?:\s+(?:it|them))?|merge(?:\s+(?:it|them))?|land(?:\s+(?:it|them))?|unlabel(?:\s+(?:it|them))?|remove(?:\s+the)?\s+label|proceed|go\s+ahead))?[.!]*$/i;
+const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|reject|revoke|avoid|prevent|without|keep|leave|wait|defer|pause|postpone|(?:stay|remain)\s+open)\b/i, HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke|keep|leave|wait|defer|pause|postpone|(?:stay|remain)\s+open)\b/i;
+const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i, CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i, LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
+const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:(?:please|then)\s+)?(?:close|closing|merge|land|remove|unlabel|keep|leave|hold|don['’]?t|do\s+not)\b)/i;
+const LEAD = "(?:(?:please|then|ok\\s+to|ready\\s+to|go\\s+ahead\\s+and|approve(?:\\s+to)?|can\\s+we|should\\s+we)\\s+)?", SAFE_AFTER = /^(?:\s*\((?:(?:superseded|replaced)\s+by\s+[^)]+|duplicate\s+of\s+[^)]+|[A-Z]+-\d+)\)|\s*,\s*(?:replacing|superseding)\s+\S+(?:\s*#\d+)?)?\s*[.!?]?\s*$/i;
+const GRANT_CLOSE = new RegExp(`^\\s*${LEAD}(?:close|drop)(?:\\s+(?:the|this|these|two|three|\\d+|superseded|stale|duplicate|obsolete|old|open|remaining|product|pull\\s+requests?|prs?))*\\s*:?\\s*$`, "i"), GRANT_UNLABEL = new RegExp(`^\\s*${LEAD}(?:(?:merge|land|unlabel)(?:\\s+(?:the|this|these|two|three|\\d+|ready|passing|approved|product|pull\\s+requests?|prs?))*|remove(?:\\s+the)?\\s+(?:merge:shyam-review|shyam-review|review)(?:\\s+label)?(?:\\s+(?:from|on|off))?(?:\\s+(?:the|this|these|pull\\s+requests?|prs?))*)\\s*:?\\s*$`, "i");
+const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; }, grantPreActs = (s: string) => [...(GRANT_CLOSE.test(s) ? ["close"] : []), ...(GRANT_UNLABEL.test(s) ? ["unlabel"] : [])];
+const normMd = (t: string) => t.replace(/\[([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*#(\d+)\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\/?\)/gi, (s, ref, n, r, p) => (ref.includes("/") ? ref : `shyamsivakumar/${ref}`).toLowerCase() === r.toLowerCase() && p === n ? `${ref}#${n}` : s);
+
+function applyDecisionApprovals(text: string, approved: Set<string>): void {
+  const trimmed = (text || "").replace(/\r\n?/g, "\n").trimStart();
+  if (!trimmed.startsWith("Decisions:")) return;
+  for (const line of trimmed.split("\n").slice(1)) {
+    const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
+    if (!m) continue;
+    const [, cardId, rawTitle, answer] = m, title = normMd(rawTitle), grant = PURE_YES.test(answer) && !COND_WORD.test(title), clauses = title.split(CLAUSE_SPLIT);
+    let prevActs: string[] = [], cardNum = cardId.match(/-(\d+)$/)?.[1], ansActs = decisionActions(answer), fallbackActs = decisionActions(title).length || clauses.length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
+    for (const clause of clauses) {
+      const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
+      if (!matches.length) { const g = grantPreActs(clause); if (g.length === 1 && acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = g; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
+      const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [], ansBad = ansActs.length > 0 && (ansActs.length !== 1 || (acts.length ? !acts.includes(ansActs[0]) : prevActs.length ? !prevActs.includes(ansActs[0]) : fallbackActs.length ? (fallbackActs.length !== 1 || fallbackActs[0] !== ansActs[0]) : false)), doGrant = grant && !NEGATE_CLS.test(clause) && !ansBad;
+      if (doGrant) {
+        if (acts.length > 1) { prevActs = []; continue; }
+        const pre0 = clause.slice(0, matches[0].index!), m0 = matches[0], prN = m0[2].match(/^#(\d+)$/)?.[1];
+        if (CTX_PRE.test(pre0) || COND_WORD.test(pre0)) continue;
+        let ambig = false, targets = [m0];
+        for (let k = 1; k < matches.length; k++) {
+          const gap = clause.slice(endOf(matches[k - 1]), matches[k].index!);
+          if (/^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; break; }
+          if (LIST_SEP.test(gap)) targets.push(matches[k]); else break;
+        }
+        const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
+        const rest = clause.slice(endOf(m0)), after = clause.slice(endOf(targets[targets.length - 1]));
+        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:(?:pr|pull\s+request)\s+)?$/i.test(pre0) && (fallbackActs[0] === "unlabel" ? /^(?:\s*passed(?:\s+(?:its|the)\s+gate|\s+(?:all\s+)?(?:\d+\s+)?(?:(?:pr|ci)\s+)?checks?)(?:\s+(?:on|at)\s+[0-9a-f]{7,40})?)?\s*[.!?]?\s*$/i : /^\s*[.!?]?\s*$/).test(rest);
+        const gPre = grantPreActs(pre0), useActs = acts.length === 1 ? (gPre.length === 1 && gPre[0] === acts[0] && SAFE_AFTER.test(after) ? (prevActs = gPre) : []) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
+        if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(after)) continue;
+        for (const gm of targets) chosen.push([gm, useActs]);
+      } else {
+        if (NEGATE_CLS.test(clause)) prevActs = [];
+        let prevOk = false, curActs: string[] = [];
+        for (let k = 0; k < matches.length; k++) {
+          const gm = matches[k], gap = clause.slice(k === 0 ? 0 : endOf(matches[k - 1]), gm.index!);
+          if (k > 0 && (LIST_SEP.test(gap) || /^\s*,?\s*or\s*$/i.test(gap))) { if (prevOk) chosen.push([gm, curActs]); continue; }
+          const seg = gap.split(",").pop()!, tail = seg.split(COND_WORD).pop()!, tActs = decisionActions(tail);
+          if (CTX_PRE.test(seg) || (COND_WORD.test(seg) && (k > 0 || /^\s*(?:(?:the|pr|pull\s+request|merge|merging|land|landing|close|closing|of)\s+)*$/i.test(tail)))) { prevOk = false; continue; }
+          const base = tActs.length ? tActs : (k === 0 && acts.length ? acts : []);
+          curActs = HOLD_ANS.test(answer) || HOLD_ANS.test(clause) || !base.length ? ["close", "unlabel"] : base;
+          prevOk = true; chosen.push([gm, curActs]);
+        }
+      }
+      for (const [gm, useActs] of chosen) {
+        const repo = gm[1].toLowerCase(), hasSlash = repo.includes("/"), link = clause.slice(endOf(gm)).match(/^\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#][^)]*)?\)/i);
+        if (isMacOpsRepo(repo) || (!hasSlash && NOT_A_REPO.test(repo)) || (doGrant && link && (link[1].toLowerCase() !== (hasSlash ? repo : `shyamsivakumar/${repo}`) || link[2] !== gm[2].slice(1)))) continue;
+        const prefix = hasSlash ? `full:${repo}` : `short:${repo}`, alt = hasSlash && repo.startsWith("shyamsivakumar/") ? `short:${repo.slice(15)}` : (!hasSlash ? `full:shyamsivakumar/${repo}` : "");
+        for (const nm of gm[2].matchAll(/#(\d+)/g)) for (const act of useActs) {
+          if (doGrant) approved.add(`${act}:${prefix}#${nm[1]}`);
+          else { approved.delete(`${act}:${prefix}#${nm[1]}`); if (alt) approved.delete(`${act}:${alt}#${nm[1]}`); }
+        }
+      }
+    }
+  }
+}
+const parseDecisionApprovals = (text: string) => { const a = new Set<string>(); applyDecisionApprovals(text, a); return a; };
+function splitSimpleArgs(cmd: string): string[] | undefined {
+  const pipes = /[\r\n]/.test(cmd) ? undefined : listPipelines(cmd);
+  if (!pipes || pipes.length !== 1 || pipes[0].stages.length !== 1) return undefined;
+  const s = pipes[0].stages[0].trim(), args: string[] = [];
+  for (let i = 0; i < s.length; ) {
+    while (i < s.length && (s[i] === " " || s[i] === "\t")) i++;
+    if (i >= s.length) break;
+    let tok = "";
+    while (i < s.length && s[i] !== " " && s[i] !== "\t") {
+      const c = s[i];
+      if (/[<>;&|()`{}]/.test(c)) return undefined;
+      if (c === "'") { const e = s.indexOf("'", i + 1); if (e < 0) return undefined; tok += s.slice(i + 1, e); i = e + 1; }
+      else if (c === '"') {
+        for (i++; i < s.length && s[i] !== '"'; ) { if (s[i] === "$" || s[i] === "`" || (s[i] === "\\" && ++i >= s.length)) return undefined; tok += s[i++]; }
+        if (i++ >= s.length) return undefined;
+      } else if (c === "\\") { if (++i >= s.length) return undefined; tok += s[i++]; }
+      else { if (/[$*?[\]~]/.test(c)) return undefined; tok += s[i++]; }
+    }
+    args.push(tok);
+  }
+  return args;
+}
+function isApprovedProductPrCmd(cmd: string, approved?: ReadonlySet<string>): boolean {
+  const argv = approved?.size ? splitSimpleArgs(cmd) : undefined;
+  if (!argv || argv.length < 5 || argv[0] !== "gh" || argv[1] !== "pr") return false;
+  const sub = argv[2];
+  if (sub !== "close" && sub !== "edit") return false;
+  let num = "", repo = "", removed = "";
+  for (let i = 3; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-R" || a === "--repo") { if (repo || i + 1 >= argv.length) return false; repo = argv[++i]; }
+    else if (a.startsWith("--repo=")) { if (repo) return false; repo = a.slice(7); }
+    else if (sub === "close" && (a === "-c" || a === "--comment")) { if (i + 1 >= argv.length) return false; i++; }
+    else if (sub === "close" && a.startsWith("--comment=")) continue;
+    else if (sub === "edit" && a === "--remove-label") { if (removed || i + 1 >= argv.length) return false; removed = argv[++i]; }
+    else if (sub === "edit" && a.startsWith("--remove-label=")) { if (removed) return false; removed = a.slice(15); }
+    else if (/^\d+$/.test(a)) { if (num) return false; num = a; }
+    else return false;
+  }
+  if (!num || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || isMacOpsRepo(repo) || (sub === "edit" && removed !== "merge:shyam-review")) return false;
+  const act = sub === "close" ? "close" : "unlabel", lower = repo.toLowerCase(), slash = lower.indexOf("/");
+  return approved!.has(`${act}:full:${lower}#${num}`) || (lower.slice(0, slash) === "shyamsivakumar" && approved!.has(`${act}:short:${lower.slice(slash + 1)}#${num}`));
 }
 
 // Sensitive-file rule scans paths commands open, not quoted-heredoc/prose payloads.
@@ -213,8 +327,14 @@ function scanText(cmd: string): string {
   return kept.join("\n");
 }
 
-function checkBash(cmd: string): string | undefined {
-  for (const [re, why] of DENY) if (re.test(re === DENY[0][0] ? dispatchText(cmd) : cmd)) return why;
+function checkBash(cmd: string, approved?: ReadonlySet<string>): string | undefined {
+  const dispatched = dispatchText(cmd);
+  for (const [re, why] of DENY) {
+    const target = re === DENY[0][0] || re === GH_PR_RE ? dispatched : cmd;
+    if (!re.test(target)) continue;
+    if (re === GH_PR_RE && isApprovedProductPrCmd(cmd, approved)) continue;
+    return why;
+  }
   const rmWhy = checkRm(cmd);
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
@@ -398,6 +518,8 @@ export default function (pi: any) {
   let lastActivity = Date.now();
   let wakeOn = process.env.COORD_WAKE !== "0";
   let timer: any;
+  const approvedPrs = new Set<string>();
+  const recordApprovals = (text: string) => applyDecisionApprovals(text, approvedPrs);
 
   pi.on("tool_call", async (event: any, ctx: any) => {
     const cwd = ctx?.cwd || process.cwd();
@@ -409,7 +531,7 @@ export default function (pi: any) {
         (name === "bgmon_events" && input.action === "list");
       if (!observation) why = "monitor execution and control belong to the lane; only observation tools are allowed";
     }
-    else if (name === "bash") why = checkBash(String(input.command || ""));
+    else if (name === "bash") why = checkBash(String(input.command || ""), approvedPrs);
     else if (name === "write" || name === "edit") why = checkWrite(String(input.path || input.file_path || ""), cwd);
     else if (name === "read" && SECRET_PATH.test(abs(String(input.path || ""), cwd))) why = "secret file";
     if (why) return { block: true, reason: `Coordinator guard: ${why}. Do not work around it; route it or park it in loop/decisions.md.` };
@@ -430,13 +552,17 @@ export default function (pi: any) {
   // The custom message that started a run with no prompt of its own.
   let runCustom: CustomMessage = undefined;
   pi.on("input", (event: any) => {
-    if (typeof event?.text === "string" && event.text.trim()) latestInput = event.text;
+    if (typeof event?.text === "string" && event.text.trim()) {
+      latestInput = event.text;
+      recordApprovals(event.text);
+    }
   });
   pi.on("before_agent_start", (event: any) => {
     if (event?.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
       runPrompt = event.prompt;
       latestInput = event.prompt;
       runCustom = undefined;
+      recordApprovals(event.prompt);
       return;
     }
     // A run that no user message started (a custom message such as a
@@ -504,4 +630,4 @@ export default function (pi: any) {
   });
 }
 
-export { checkBash, checkWrite };
+export { checkBash, checkWrite, parseDecisionApprovals };
