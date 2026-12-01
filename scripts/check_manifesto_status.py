@@ -2,51 +2,36 @@
 """Check harness-manifesto.md status table (P18, MO-1297 / #1023, MO-1466 / #1413)."""
 
 import argparse
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 DEFAULT_PATH = Path.home() / "Code" / "llmwiki" / "source" / "docs" / "reference" / "harness-manifesto.md"
+DEFAULT_OWNER = "shyamsivakumar"
 VALID_STATUSES = ("Shipped", "Proven", "Planned", "Idea")
 EXPECTED_IDS = [f"P{i}" for i in range(1, 28)]
 
 ROW_RE = re.compile(r"^\|\s*(P\d+)\s*\|(.*)\|$")
 _SEG = r"[A-Za-z0-9_-](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?"
 _EVIDENCE_REL = rf"(?:{_SEG}/)*{_SEG}"
-PR_REF_RE = re.compile(
-    r"(?!evidence/)(?!(?:pr|issue|issues|ticket)#)"
-    r"(?:(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/)?"
-    r"(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]*)#(?P<num>[1-9]\d*)",
-    re.I,
-)
-PR_URL_RE = re.compile(
-    r"https://github\.com/(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/"
-    r"(?P<repo>[A-Za-z0-9_-][A-Za-z0-9._-]*)/pull/(?P<num>[1-9]\d*)",
-    re.I,
-)
-ISSUE_URL_RE = re.compile(
-    r"https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
-    r"(?P<repo>[A-Za-z0-9_-][A-Za-z0-9._-]*)/issues/(?P<num>[1-9]\d*)",
-    re.I,
-)
-RANGE_REF_RE = re.compile(
-    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/)?"
-    r"(?P<repo>[A-Za-z0-9][A-Za-z0-9._-]*)#(?P<start>[1-9]\d*)`?\s*[–—-]\s*`?#(?P<end>[1-9]\d*)",
-    re.I,
-)
+_OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_REPO = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+PR_REF_RE = re.compile(rf"(?!evidence/)(?!(?:pr|issue|issues|ticket)#)(?:(?P<owner>{_OWNER})/)?(?P<repo>{_REPO})#(?P<num>[1-9]\d*)", re.I)
+PR_URL_RE = re.compile(rf"https://github\.com/(?P<owner>{_OWNER})/(?P<repo>{_REPO})/pull/(?P<num>[1-9]\d*)", re.I)
+ISSUE_URL_RE = re.compile(rf"https://github\.com/{_OWNER}/(?P<repo>{_REPO})/issues/(?P<num>[1-9]\d*)", re.I)
+RANGE_REF_RE = re.compile(rf"(?:{_OWNER}/)?(?P<repo>{_REPO})#(?P<start>[1-9]\d*)`?\s*[–—-]\s*`?#(?P<end>[1-9]\d*)", re.I)
 SUPERSEDES_RE = re.compile(r"\b(?:supersedes|replaces)\b[^,;.)]*", re.I)
 PR_NEG_RE = re.compile(
     r"\b(?:unmerged|not(?:\s+yet)?\s+merged|not-merged|closed\s+without\s+merg\w*|"
     r"(?:draft|open|pending|unmerged)\s+pr|pr\s+(?:is\s+)?(?:draft|open|unmerged|pending)|"
     r"(?:no|without|missing)\s+(?:merged\s+)?pr|"
-    r"(?:issue|ticket)\s+(?:only\b|[`'\"(\[]*(?:[A-Za-z0-9._/-]*#\d+|https://)))\b",
-    re.I,
+    r"(?:issue|ticket)\s+(?:only\b|[`'\"(\[]*(?:[A-Za-z0-9._/-]*#\d+|https://)))\b", re.I,
 )
 PROOF_PATH_RE = re.compile(
     rf"(?:(?:\./)?evidence/{_EVIDENCE_REL}"
-    rf"|https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/"
-    rf"[A-Za-z0-9_-][A-Za-z0-9._-]*/blob/[A-Za-z0-9_-][A-Za-z0-9._-]*/evidence/{_EVIDENCE_REL}(?:#[A-Za-z0-9._-]+)?)",
-    re.I,
+    rf"|https://github\.com/{_OWNER}/{_REPO}/blob/{_SEG}/evidence/{_EVIDENCE_REL}(?:#[A-Za-z0-9._-]+)?)", re.I,
 )
 RESULT_DEST_RE = re.compile(
     r"(?:https://github\.com/shyamsivakumar/(?:mac-ops|sams-llm-wiki)/(?:(?:blob|pull|commit)/[A-Za-z0-9._/#-]+|issues/\d+#issuecomment-\d+)"
@@ -112,7 +97,22 @@ def _ticket_refs(ticket):
     return refs
 
 
-def has_shipped_pr(evidence, ticket=""):
+def is_pr_merged(owner, repo, num):
+    try:
+        proc = subprocess.run(
+            ["gh", "api", f"repos/{owner}/{repo}/pulls/{num}"],
+            capture_output=True, text=True, timeout=15,
+        )
+        data = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    if not isinstance(data, dict) or ("number" in data and data["number"] != num):
+        return False
+    return data.get("merged") is True or (isinstance(data.get("merged_at"), str) and bool(data["merged_at"]))
+
+
+def has_shipped_pr(evidence, ticket="", pr_merged=None):
+    check_pr = pr_merged or is_pr_merged
     ticket_refs = _ticket_refs(ticket) if ticket else set()
     for raw_clause in re.split(r"(?:[;\n|]+|\.(?=\s|$)|,(?=\s))", evidence):
         clause = SUPERSEDES_RE.sub(" ", raw_clause)
@@ -125,7 +125,10 @@ def has_shipped_pr(evidence, ticket=""):
             continue
         for tok, is_link in _evidence_tokens(clause):
             m = PR_URL_RE.fullmatch(tok) or (None if is_link else PR_REF_RE.fullmatch(tok))
-            if m and (m.group("repo").lower(), int(m.group("num"))) not in ticket_refs:
+            if not m:
+                continue
+            owner, repo, num = m.group("owner") or DEFAULT_OWNER, m.group("repo"), int(m.group("num"))
+            if (repo.lower(), num) not in ticket_refs and check_pr(owner, repo, num):
                 return True
     return False
 
@@ -201,7 +204,7 @@ def lift_beats_noise(cleaned):
     return found_heldout
 
 
-def check_manifesto(path):
+def check_manifesto(path, pr_merged=None):
     target = Path(path)
     if not target.is_file():
         return {status: 0 for status in VALID_STATUSES}, [f"manifesto file not found: {target}"]
@@ -211,12 +214,20 @@ def check_manifesto(path):
         return {status: 0 for status in VALID_STATUSES}, [f"manifesto file unreadable: {target} ({exc})"]
     rows, errors = parse_manifesto(text)
     counts = {status: 0 for status in VALID_STATUSES}
+    check_fn, cache = pr_merged or is_pr_merged, {}
+
+    def cached_pr_merged(owner, repo, num):
+        key = (owner.lower(), repo.lower(), num)
+        if key not in cache:
+            cache[key] = check_fn(owner, repo, num)
+        return cache[key]
+
     for lineno, pid, _, status, ticket, evidence in rows:
         if status in counts:
             counts[status] += 1
         if status == "Shipped":
             missing = []
-            if not has_shipped_pr(evidence, ticket):
+            if not has_shipped_pr(evidence, ticket, pr_merged=cached_pr_merged):
                 missing.append("merged PR reference")
             if not has_proof_path(evidence):
                 missing.append("proof path under evidence/")

@@ -1,12 +1,16 @@
 """Proof tests for manifesto Shipped status and evidence validation (Refs #1413)."""
 import io
+import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -28,10 +32,14 @@ def _build_manifesto(overrides=None):
     return "\n".join(lines) + "\n"
 
 
-def _run_cli(path):
+def _run_cli(path, pr_merged=None):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
-        rc = cms.main([str(path)])
+        if pr_merged is not None:
+            with patch.object(cms, "is_pr_merged", side_effect=pr_merged):
+                rc = cms.main([str(path)])
+        else:
+            rc = cms.main([str(path)])
     return rc, out.getvalue(), err.getvalue()
 
 
@@ -69,7 +77,7 @@ class ManifestoShippedProofTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_manifesto(tmp, overrides)
-            rc, out, err = _run_cli(path)
+            rc, out, err = _run_cli(path, pr_merged=lambda owner, repo, num: True)
         self.assertEqual(rc, 0, err)
         self.assertEqual(err, "")
         self.assertEqual(out.strip(), "MANIFESTO_OK: 8 Shipped, 5 Planned, 14 Idea")
@@ -85,7 +93,7 @@ class ManifestoShippedProofTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_manifesto(tmp, overrides)
-            rc, out, err = _run_cli(path)
+            rc, out, err = _run_cli(path, pr_merged=lambda owner, repo, num: True)
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
         self.assertIn("MANIFESTO_FAIL: 4 Shipped, 9 Planned, 14 Idea", err)
@@ -121,7 +129,7 @@ class ManifestoShippedProofTests(unittest.TestCase):
         ]
         for ev in bad_pr_evidences:
             with self.subTest(evidence=ev):
-                self.assertFalse(cms.has_shipped_pr(ev))
+                self.assertFalse(cms.has_shipped_pr(ev, pr_merged=lambda o, r, n: True))
 
     def test_shipped_rejects_ticket_issue_ref_and_open_pr_in_manifesto(self):
         overrides = {
@@ -131,12 +139,66 @@ class ManifestoShippedProofTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_manifesto(tmp, overrides)
-            rc, out, err = _run_cli(path)
+            rc, out, err = _run_cli(path, pr_merged=lambda o, r, n: True)
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
         self.assertIn("line 5: P1 marked Shipped without merged PR reference", err)
         self.assertIn("line 6: P2 marked Shipped without merged PR reference", err)
         self.assertIn("line 7: P3 marked Shipped without merged PR reference", err)
+
+    def test_shipped_verifies_merge_state_and_rejects_bare_open_pr_and_issue(self):
+        calls = []
+
+        def fake_gh(argv, **kwargs):
+            calls.append(argv)
+            endpoint = argv[-1]
+            if endpoint == "repos/shyamsivakumar/mac-ops/pulls/1414":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({"number": 1414, "state": "closed", "merged": True, "merged_at": "2026-12-01T23:09:50Z"}),
+                )
+            if endpoint == "repos/shyamsivakumar/mac-ops/pulls/1421":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({"number": 1421, "state": "open", "merged": False, "merged_at": None}),
+                )
+            if endpoint == "repos/shyamsivakumar/mac-ops/pulls/1420":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({"number": 1420, "state": "closed", "merged": False, "merged_at": None}),
+                )
+            return SimpleNamespace(returncode=1, stdout="")
+
+        overrides = {
+            "P1": ("Shipped", "`mac-ops#1413`", "mac-ops#1421 evidence/MO-1413/check-proof.md"),
+            "P2": ("Shipped", "`mac-ops#1002`", "mac-ops#1413 evidence/MO-1413/check-proof.md"),
+            "P3": ("Shipped", "`mac-ops#1003`", "mac-ops#1420 evidence/MO-1413/check-proof.md"),
+            "P4": ("Shipped", "`mac-ops#1004`", "mac-ops#1414 evidence/MO-1413/check-proof.md"),
+            "P5": ("Shipped", "`mac-ops#1005`", "shyamsivakumar/mac-ops#1414 evidence/MO-1413/check-proof.md"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_manifesto(tmp, overrides)
+            with patch.object(cms.subprocess, "run", side_effect=fake_gh):
+                rc, out, err = _run_cli(path)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("line 5: P1 marked Shipped without merged PR reference", err)
+        self.assertIn("line 6: P2 marked Shipped without merged PR reference", err)
+        self.assertIn("line 7: P3 marked Shipped without merged PR reference", err)
+        self.assertNotIn("P4", err)
+        self.assertNotIn("P5", err)
+        # Same merged PR referenced twice is queried only once.
+        self.assertEqual(calls.count(["gh", "api", "repos/shyamsivakumar/mac-ops/pulls/1414"]), 1)
+
+    def test_is_pr_merged_fails_closed_on_errors_and_bad_payloads(self):
+        with patch.object(cms.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="{bad")):
+            self.assertFalse(cms.is_pr_merged("shyamsivakumar", "mac-ops", 1414))
+        with patch.object(cms.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps({"number": 999, "merged": True}))):
+            self.assertFalse(cms.is_pr_merged("shyamsivakumar", "mac-ops", 1414))
+        with patch.object(cms.subprocess, "run", side_effect=OSError("gh missing")):
+            self.assertFalse(cms.is_pr_merged("shyamsivakumar", "mac-ops", 1414))
+        with patch.object(cms.subprocess, "run", side_effect=subprocess.TimeoutExpired(["gh"], 15)):
+            self.assertFalse(cms.is_pr_merged("shyamsivakumar", "mac-ops", 1414))
 
     def test_shipped_rejects_bad_proof_paths(self):
         bad_proof_evidences = [
@@ -166,7 +228,7 @@ class ManifestoShippedProofTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = self._write_manifesto(tmp, overrides)
-            rc, out, err = _run_cli(path)
+            rc, out, err = _run_cli(path, pr_merged=lambda o, r, n: True)
         self.assertEqual(rc, 0, err)
         self.assertEqual(out.strip(), "MANIFESTO_OK: 1 Shipped, 11 Planned, 14 Idea, 1 Proven")
 
