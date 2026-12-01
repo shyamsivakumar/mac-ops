@@ -257,14 +257,14 @@ def model_available(env: dict, model: str | None = None) -> bool:
 
 
 _HARNESS_WHERE_RE = re.compile(r"\bharness\b", re.IGNORECASE)
-_PASS_GATE_RE = re.compile(r"\b(?:passed\s+(?:its\s+|the\s+)?gate|gate\s+pass(?:ed)?|gate-pass-unmerged)\b", re.IGNORECASE)
+_PASS_GATE_RE = re.compile(r"\b(?:passed\s+(?:its\s+|the\s+)?gate|gate[\s-]+pass(?:ed)?(?:-unmerged)?)\b", re.IGNORECASE)
 _MERGE_ASK_RE = re.compile(
     r"\b(?:merge\s+it|merge\s+pr\b|merge\s+#\d+|merge\s+[a-z]{2,5}[#-]\d+|merge:shyam-review"
     r"|manual[- ]merge|merge-pass-stuck|(?:should\s+we|ready\s+to|ok(?:ay)?\s+to)\s+merge\b)|\bmerge\?",
     re.IGNORECASE,
 )
 _PASS_MERGE_EXCLUDE_RE = re.compile(
-    r"\b(?:zero\s+merges|without\s+(?:a\s+)?gate\s+pass|no\s+gate\s+pass|merged\s+without)\b", re.IGNORECASE
+    r"\b(?:zero\s+merges|without\s+(?:a\s+)?gate[\s-]+pass|no\s+gate[\s-]+pass|merged\s+without)\b", re.IGNORECASE
 )
 
 

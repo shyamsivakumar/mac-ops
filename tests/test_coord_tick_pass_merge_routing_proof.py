@@ -63,6 +63,7 @@ class TestCoordTickPassMergeRouting(unittest.TestCase):
             "ALERT: alpha-agent #519 passed its gate on f088827e and is held by `merge:shyam-review`, so its ticket AT-56 cannot close. Merge it, or send it back with what to change? (Recommended: merge it)",
             "ALERT: AT-593 has a gate PASS on head bbee0bf2 and is still unmerged after 3 passes: check why and merge it.",
             "ALERT: SRW#2880 gate PASS unmerged — ready to merge?",
+            "ALERT: AT#593 is gate-PASS. Merge it?",
             "ALERT: PR #593 passed the gate and waits on manual-merge",
         ]
         for line in positives:
@@ -72,7 +73,9 @@ class TestCoordTickPassMergeRouting(unittest.TestCase):
             "ALERT: Zero merges for 86 minutes with 9 open PRs. alpha-agent#519 passed its gate and sits on `merge:shyam-review`. Merge #519?",
             "ALERT: zero merges in 60 minutes across all repos with 7 open pull requests, 4 of them ungated.",
             "ALERT: AT#593 merged without a gate PASS on head bbee0bf2 — investigate.",
+            "ALERT: AT#593 merged without a gate-PASS on head bbee0bf2 — investigate.",
             "ALERT: AT#593 has no gate PASS yet; do not merge it.",
+            "ALERT: AT#593 has no gate-PASS yet; do not merge it.",
             "ALERT: STS-28 (#89) is at the gate round cap.",
             "ALERT: lanes.log last lines read 'overnight: the parking step did not write its records'.",
             "",
