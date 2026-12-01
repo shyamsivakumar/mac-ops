@@ -465,8 +465,9 @@ def explicit_model_ok(selection):
     return (isinstance(selection, dict)
             and model_list.nonempty_string(selection.get("instanceId"))
             and model_list.nonempty_string(selection.get("model"))
-            and bool(selection["instanceId"].strip()) and bool(selection["model"].strip())
-            and not selection["model"].strip().startswith("task/")
+            and selection["instanceId"] == selection["instanceId"].strip()
+            and selection["model"] == selection["model"].strip()
+            and not selection["model"].startswith("task/")
             and selection["instanceId"] not in (model_list.ROUTER_INSTANCE, "openai-api"))
 
 
@@ -489,6 +490,10 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
     else:
         list_name = task_list(task_type)
         sel = resolved["modelSelection"]
+        if (isinstance(sel, dict) and sel.get("instanceId") != model_list.ROUTER_INSTANCE
+                and isinstance(sel.get("model"), str) and sel["model"].strip().startswith("task/")):
+            return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
+                          f"but the payload names {sel!r}")
         allowed = model_list.find(sel, (list_name,))
         if allowed is None:
             # A caller that still names a direct `pi` Morph model goes through
@@ -499,7 +504,7 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
                 gate = str(resolved.get("title", "")).lower().startswith(("gate:", "prereview:"))
                 if allow is not None and not orb_bridge.supports_selection(sel, gate=gate, list_name=list_name):
                     return None, f"refused: {model_list.identity(sel)} is not available on Amp"
-                if not defer and model_list.identity(sel) in model_list.blocked_identities(table=None):
+                if model_list.identity(sel) in model_list.blocked_identities(table=None):
                     return None, (f"refused: {model_list.identity(sel)} is blocked, "
                                   f"so taskType {task_type!r} cannot run on it")
                 return resolved, None

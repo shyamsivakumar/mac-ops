@@ -123,6 +123,34 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                     self.assertIsNone(res)
                     self.assertIn("runs on a model from the", ref)
 
+    def test_whitespace_orb_defer_and_non_router_task_prefix_refused(self):
+        orb_proj = {"id": "mcp:at", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-agent"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked_file = Path(tmp) / "blocked.json"
+            blocked_file.write_text(json.dumps({
+                "blocked": {
+                    "morph:morph-dsv41flash": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
+                }
+            }))
+            with patch.object(coordq.orb_bridge, "on", return_value=True), \
+                 patch.object(coordq.orb_bridge, "eligible", return_value=True), \
+                 patch.object(coordq.model_list, "blocked_path", return_value=blocked_file):
+                # 1. Trailing whitespace cannot slip past block lookup
+                padded = {"instanceId": "morph", "model": "morph-dsv41flash "}
+                res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": padded}, project=orb_proj)
+                self.assertIsNone(res)
+                self.assertIn("runs on a model from the", ref)
+                # 2. Orb-enqueued explicit selection still enforces active block (even when defer=True)
+                sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+                res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": sel}, project=orb_proj)
+                self.assertIsNone(res)
+                self.assertIn("is blocked", ref)
+                # 3. Non-router task/* model matching a real build model tail is refused before model_list.find
+                sneaky = {"instanceId": "codex", "model": "task/gpt-6.2-sol"}
+                res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": sneaky}, project=orb_proj)
+                self.assertIsNone(res)
+                self.assertIn("runs on a model from the", ref)
+
 
 if __name__ == "__main__":
     unittest.main()
