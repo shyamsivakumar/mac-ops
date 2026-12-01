@@ -340,6 +340,70 @@ try {
                 {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"},
             )
 
+    def test_router_quota_block_expires_on_clock_and_allows_reselection(self):
+        bun = _find_bun()
+        routes, identities = ic.checkout_pi_models(ROOT)
+        rendered = ic.task_router_text(SAMPLE_ROUTER, routes, identities)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            (home / ".pi/agent").mkdir(parents=True)
+            queue = root / "queue"
+            queue.mkdir()
+            (root / "router.ts").write_text(rendered)
+            harness = root / "quota.ts"
+            harness.write_text(
+                """import register from "./router.ts";
+const virtual: Record<string, any> = {};
+register({ registerVirtualModel(def: any) { virtual[def.id] = def; } });
+const ctx = {
+	modelRegistry: {
+		find(provider: string, id: string) { return { provider, id }; },
+		hasConfiguredAuth() { return true; },
+	},
+};
+const mode = process.argv[2];
+if (mode === "fail") {
+	const r = virtual.standard.route({
+		model: { id: "standard" },
+		reason: "retry",
+		failed: { model: { provider: "morph", id: "morph-dsv41flash" }, message: { errorMessage: "insufficient_quota: out of credits" } },
+	}, ctx);
+	console.log(JSON.stringify({ picked: r.model.id }));
+} else {
+	const r = virtual.standard.route({ model: { id: "standard" }, reason: "initial" }, ctx);
+	console.log(JSON.stringify({ picked: r.model.id }));
+}
+"""
+            )
+            env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
+            proc = subprocess.run([bun, "run", str(harness), "fail"], capture_output=True, text=True, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout.strip())["picked"], "morph-dsv41flash-1017")
+            blocked_file = queue / "providers-blocked.json"
+            data = json.loads(blocked_file.read_text())
+            entry = data["blocked"]["pi:morph-dsv41flash"]
+            self.assertIs(entry["cooldown"], True)
+            self.assertGreaterEqual(entry["expires_at"], entry["blocked_at"] + 3600)
+            self.assertGreater(entry["probe_after"], entry["blocked_at"])
+
+            # A second process sharing COORDQ_DIR skips morph-dsv41flash while active.
+            home2 = root / "home2"
+            (home2 / ".pi/agent").mkdir(parents=True)
+            env2 = {**os.environ, "HOME": str(home2), "COORDQ_DIR": str(queue)}
+            proc2 = subprocess.run([bun, "run", str(harness), "pick"], capture_output=True, text=True, env=env2, check=True)
+            self.assertEqual(json.loads(proc2.stdout.strip())["picked"], "morph-dsv41flash-1017")
+
+            # After expires_at passes, both sharedBlocked() and Python models.py allow reselection and fresh writes.
+            entry["expires_at"] = int(time.time()) - 5
+            blocked_file.write_text(json.dumps(data))
+            with patch.dict(os.environ, {"COORDQ_DIR": str(queue), "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
+                self.assertEqual(models.blocked_identities(), set())
+            proc3 = subprocess.run([bun, "run", str(harness), "pick"], capture_output=True, text=True, env=env2, check=True)
+            self.assertEqual(json.loads(proc3.stdout.strip())["picked"], "morph-dsv41flash")
+            subprocess.run([bun, "run", str(harness), "fail"], capture_output=True, text=True, env=env2, check=True)
+            refreshed = json.loads(blocked_file.read_text())["blocked"]["pi:morph-dsv41flash"]
+            self.assertGreater(refreshed["expires_at"], int(time.time()))
+
 
 class MergeRepoDeadRunRecoveryProofTests(unittest.TestCase):
     def test_recover_dead_runs_scans_merge_repos_and_fails_over_on_overload_or_shared_block(self):

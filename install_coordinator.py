@@ -85,9 +85,9 @@ const SHARED_LOCK_SCRIPT = [
 	"    active = isinstance(prev, dict) and not ended",
 	"    if active and (not prev.get('cooldown') or not finite): sys.exit(0)",
 	"    if quota_exp:",
-	"        exp = int(quota_exp)",
+	"        exp = now + int(quota_exp)",
 	"        if active and finite and pexp >= exp: sys.exit(0)",
-	"        blocked[key] = {'blocked_at': now, 'expires_at': exp, 'reason': reason}",
+	"        blocked[key] = {'cooldown': True, 'strikes': 1, 'blocked_at': now, 'probe_after': min(exp, now + 1800), 'expires_at': exp, 'reason': reason}",
 	"    else:",
 	"        pa = prev.get('probe_after') if active else None",
 	"        pa_fin = isinstance(pa, (int, float)) and not isinstance(pa, bool) and math.isfinite(pa)",
@@ -111,8 +111,8 @@ function recordSharedCooldown(key: string, errorMessage: string): void {
 	if (!id) return;
 	try {
 		const isQuota = HARD_QUOTA.test(errorMessage) || QUOTA_LIKE.test(errorMessage);
-		const quotaExp = isQuota ? String(Math.floor(Date.now() / 1000) + Math.max(3600, Math.round(blockDuration(errorMessage) / 1000))) : "";
-		execFileSync("/usr/bin/python3", ["-c", SHARED_LOCK_SCRIPT, SHARED_BLOCKS_PATH, id, errorMessage.slice(0, 200), quotaExp], { stdio: "ignore", timeout: 5000 });
+		const quotaSec = isQuota ? String(Math.max(3600, Math.round(blockDuration(errorMessage) / 1000))) : "";
+		execFileSync("/usr/bin/python3", ["-c", SHARED_LOCK_SCRIPT, SHARED_BLOCKS_PATH, id, errorMessage.slice(0, 200), quotaSec], { stdio: "ignore", timeout: 5000 });
 	} catch (error) {
 		console.error(`task-router: could not update ${SHARED_BLOCKS_PATH}: ${error}`);
 	}
