@@ -284,6 +284,49 @@ def emit(event, actor, **fields):
             _record_inbox(row)
 
 
+def recent_rows(now=None):
+    """Rows from this month's and last month's journal, oldest first."""
+    now = time.time() if now is None else now
+    for path in sorted({journal_path(now - 32 * 86400), journal_path(now)}):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as handle:
+                for line in handle:
+                    try:
+                        yield json.loads(line)
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+
+
+def open_attempt(repo, ticket, now=None):
+    """The last started attempt of a ticket that has no attempt_ended row, or None."""
+    last = None
+    for row in recent_rows(now):
+        if row.get("repo") != repo or str(row.get("ticket")) != str(ticket):
+            continue
+        if row.get("event") == "ticket_started":
+            last = row
+        elif row.get("event") == "attempt_ended":
+            last = None
+    return last
+
+
+def end_attempt(repo, ticket, status, **fields):
+    """Write attempt_ended{completed|failed|cut|superseded} once for an open attempt."""
+    row = open_attempt(repo, ticket)
+    if row is None:
+        return False
+    emit("attempt_ended", fields.pop("actor", "ticket"), repo=repo, ticket=ticket, status=status,
+         attempt=row.get("attempt"), started=row.get("ts"), **fields)
+    return True
+
+
+SIDE_EFFECT_WINDOW = 600
+
+
 def emit_gap(actor, card, missing, looked, topic=None):
     ticket = int(card) if str(card).isdigit() else None
     emit("gap", actor, ticket=ticket, card=str(card), missing=missing, looked=looked,

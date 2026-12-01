@@ -431,8 +431,10 @@ def build(day, live, backfill, bad_lines, github, window_closed, repos, cost_sou
     gh_why = "" if gh_ok else github["error"]
     merged = github["merged"] if gh_ok else {}
     merged_refs = {ref(repo, pr["number"]) for repo, prs in merged.items() for pr in prs}
-    lane_merged = {ref(row["repo"], row["pr"]) for row in live if row["event"] == "merged"}
-    outside = {ref(row["repo"], row["pr"]) for row in live if row["event"] == "merged_outside_lane"}
+    via_outside = lambda row: row["event"] == "merged_outside_lane" or (
+        row["event"] == "merged" and (row.get("data") or {}).get("via") == "outside_lane")
+    lane_merged = {ref(row["repo"], row["pr"]) for row in live if row["event"] == "merged" and not via_outside(row)}
+    outside = {ref(row["repo"], row["pr"]) for row in live if via_outside(row)}
     matched_refs = (merged_refs & lane_merged) | (merged_refs & outside)
     state = coverage_state(first, start, end, len(matched_refs) if gh_ok else None,
                            len(merged_refs) if gh_ok else None)

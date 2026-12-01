@@ -148,6 +148,7 @@ def start_routing():
                                 "post_comment": None, "gh": ""}.items():
                 stack.enter_context(patch.object(ticket, name, return_value=value))
             stack.enter_context(patch.object(ticket, "run", launch))
+            stack.enter_context(patch.dict(os.environ, {"COORD_JOURNAL_DIR": stack.enter_context(tempfile.TemporaryDirectory())}))
             ticket.cmd_start(Namespace(ref=f"{item['repo']}#{item['number']}", force_text_blockers=False,
                                        print_brief=False, dry_run=False, alongside=False))
         exact(len(commands), 1)
