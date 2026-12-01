@@ -710,10 +710,11 @@ export default function (pi: any) {
   const WATCHED = [path.join(SELF, "extensions/coordinator.ts"), path.join(SELF, "AGENTS.md")];
   const stamp = () => WATCHED.map((f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } }).join(",");
   const loadedStamp = stamp();
-  let reloadSent = false;
+  let reloadSentAt = 0;
   const reloadIfChanged = () => {
-    if (reloadSent || stamp() === loadedStamp) return false;
-    reloadSent = true;
+    // Retry after 5 minutes in case the command was dropped; a real reload replaces this instance.
+    if (Date.now() - reloadSentAt < 300_000 || stamp() === loadedStamp) return false;
+    reloadSentAt = Date.now();
     pi.sendUserMessage("/harness-reload", { expandPromptTemplates: true });
     return true;
   };
