@@ -47,7 +47,7 @@ const DENY: Array<[RegExp, string]> = [
   [GH_PR_RE, "gates merge PRs themselves; the coordinator never does"],
   [/\bgh\s+(?:repo|release|secret|variable|workflow|ruleset)\s+(?:delete|create|edit|set|remove|archive|rename|run|enable|disable)\b/, "repo-level gh writes need Shyam"],
   [/\bgh\s+api\b(?=[^;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--(?:raw-)?field|--input))/i, "gh api is read-only here (use gh issue for ticket edits)"],
-  [/(?:^|[;&|(`'"]\s*|\bnpx\s+|\bbunx\s+|\$\(\s*)(?:vercel|railway|wrangler|flyctl|fly|netlify|heroku|terraform|pulumi|alchemy)\b/, "deploys and infra go through T3 threads under an approval"],
+  [/(?:^|[\n;&|(`'"]\s*|\bnpx\s+|\bbunx\s+|\$\(\s*)(?:vercel|railway|wrangler|flyctl|fly|netlify|heroku|terraform|pulumi|alchemy)\b/, "deploys and infra go through T3 threads under an approval"],
   [/\brm\s+(?:-\w*[rR]|--recursive)|\bfind\b[^|;&]*\s-(?:delete|exec\s+rm)\b|\bsrm\b|\bshred\b|\bunlink\b|\brmdir\b|\bos\.(?:remove|unlink|rmdir)\b|\bshutil\.rmtree\b|\bfs\.(?:rm|unlink)/, "deletion needs Shyam's OK"],
   [/\btruncate\b|\bcp\s+\/dev\/null\b|:\s*>\s*\S/, "truncating files needs Shyam's OK"],
   [/\blaunchctl\s+(?:bootout|unload|remove|disable|kill)\b/, "stopping launchd jobs needs Shyam's OK"],
@@ -82,17 +82,21 @@ function checkClobber(cmd: string): string | undefined {
 // exact shapes are treated as payload: plain words plus single-quoted strings
 // (bash expands nothing inside '...'), optionally ending in a quoted-delimiter
 // heredoc whose first closing line is the last line. Anything else is checked in full.
-const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*')";
-const HC_SEND = "(?:" + H + "\\/\\.local\\/bin\\/)?hc[ \\t]+send";
-const CALL = new RegExp("^\\s*(?:coordq|t3mcp|" + HC_SEND + ")(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
+const SQ = "'[^']*'(?:\\\\''[^']*')*";
+const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+(?:" + SQ + ")?|" + SQ + ")";
+const BIN = "(?:" + H + "\\/\\.local\\/bin\\/)?";
+const CALL = new RegExp("^\\s*" + BIN + "(?:coordq|t3mcp|hc[ \\t]+send)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
 function dispatchText(cmd: string): string {
-  const lines = cmd.split("\n");
-  const head = lines[0].match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?$"));
-  if (!head) return cmd;
-  const words = lines[0].replace(/'[^']*'/g, "''");
-  if (!head[1]) return lines.length === 1 ? words : cmd;
-  const close = lines.findIndex((line, i) => i > 0 && line === head[1]);
-  return close === lines.length - 1 ? words : cmd;
+  const m = cmd.match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?(?:\\n([\\s\\S]*))?$"));
+  if (!m) return cmd;
+  const delim = m[1], rest = m[2];
+  const head = rest === undefined ? cmd : cmd.slice(0, cmd.length - rest.length - 1);
+  const words = head.replace(/'[^']*'(?:\\''[^']*')*/g, "''");
+  if (!delim) return rest === undefined ? words : cmd;
+  if (rest === undefined) return cmd;
+  const bodyLines = rest.split("\n");
+  const close = bodyLines.findIndex((line) => line === delim);
+  return close === bodyLines.length - 1 ? words : cmd;
 }
 
 // ---------- approved Decisions-board product-PR actions ----------
@@ -330,14 +334,13 @@ function scanText(cmd: string): string {
 function checkBash(cmd: string, approved?: ReadonlySet<string>): string | undefined {
   const dispatched = dispatchText(cmd);
   for (const [re, why] of DENY) {
-    const target = re === DENY[0][0] || re === GH_PR_RE ? dispatched : cmd;
-    if (!re.test(target)) continue;
+    if (!re.test(dispatched)) continue;
     if (re === GH_PR_RE && isApprovedProductPrCmd(cmd, approved)) continue;
     return why;
   }
-  const rmWhy = checkRm(cmd);
+  const rmWhy = checkRm(dispatched);
   if (rmWhy) return rmWhy;
-  const clob = checkClobber(cmd);
+  const clob = checkClobber(dispatched);
   if (clob) return clob;
   const lsP = cmd.includes("\n") ? undefined : listPipelines(cmd);
   if (SECRET_PATH.test(scanText(cmd)) && !(lsP && lsP.length === 1 && lsP[0].stages.length === 1 && firstWord(lsP[0].stages[0]) === "ls" && !/[<>]/.test(lsP[0].stages[0]))) return "touches a secret file (.env, auth.json, keys, T3 settings)";

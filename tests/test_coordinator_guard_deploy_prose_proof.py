@@ -1,0 +1,86 @@
+"""Empirical proof tests for #1386: guard checks commands, not coordq/t3mcp payload prose."""
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+EXTENSION = ROOT / "coordinator/pi/extensions/coordinator.ts"
+BUN = shutil.which("bun")
+
+DEPLOY_WHY = "deploys and infra go through T3 threads under an approval"
+
+ALLOWED_DISPATCH_PROSE = [
+    # Single-quoted JSON payloads mentioning hosting CLIs, deploy, and other prose keywords
+    'coordq start \'{"taskType": "rca", "message": "Read-only RCA: why did `vercel` deploy fail and why did fly.io time out?"}\'',
+    'coordq start \'{"taskType": "rca", "message": "Check \\"vercel\\" and \\"flyctl\\" logs; don\'\\\'\'t run deploy or npm install or rm -rf dist"}\'',
+    '~/.local/bin/coordq start \'{"taskType": "rca", "message": "Compare railway, netlify, heroku, wrangler, terraform, pulumi, alchemy configs"}\'',
+    "t3mcp call t3_thread_send '{\"threadId\": \"t1\", \"message\": \"Read-only RCA of `vercel` deploy and `fly` status (do not sudo or rm /tmp/x)\"}'",
+    "hc send t56 'vercel deploy RCA queued; no deploy executed'",
+    "coordq start --message='Read-only RCA of `vercel` deploy logs' --priority 800",
+    # Multiline single-quoted payload (bash expands nothing inside '...')
+    "coordq start '{\"taskType\": \"rca\", \"message\": \"line 1: check `vercel` logs\nline 2: do not run fly deploy\"}'",
+    # Quoted heredoc dispatch payload
+    "coordq start --message-file - <<'EOF'\nRead-only RCA: inspect why `vercel` deploy failed.\nDo not run `fly deploy`, `npx vercel`, `rm -rf`, `sudo`, or `npm install`.\nEOF",
+    # Combined multiline single-quoted arg + quoted heredoc
+    "coordq start 'note:\nvercel' --message-file - <<'EOF'\ninspect flyctl logs\nEOF",
+]
+
+BLOCKED_DEPLOY_COMMANDS = [
+    "vercel",
+    "vercel --prod",
+    "npx vercel deploy",
+    "bunx flyctl status",
+    "fly deploy",
+    "terraform apply",
+    "coordq start '{}' ; vercel deploy",
+    "coordq start '{}' && fly deploy",
+    "coordq start '{}' | vercel",
+    'coordq start "$(vercel deploy)"',
+    'coordq start "vercel deploy"',
+    "bash -c 'vercel deploy'",
+    "coordq start 'ok'\nvercel deploy",
+    "coordq start --message-file - <<'EOF'\nbody\nEOF\nvercel deploy\nEOF",
+    "coordq start --message-file - <<-'EOF'\nbody\n\tEOF\nfly deploy\nEOF",
+    "coordq start #x <<'EOF'\nvercel deploy\nEOF",
+    "coordq start a#b <<'EOF'\nvercel deploy\nEOF",
+]
+
+
+@unittest.skipIf(BUN is None, "bun is not installed")
+class GuardDeployProseProofTest(unittest.TestCase):
+    def verdicts(self, commands):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "probe.ts"
+            script.write_text(
+                'import { checkBash } from "%s";\n'
+                "const cmds = JSON.parse(process.argv[2]);\n"
+                "console.log(JSON.stringify(cmds.map((c: string) => checkBash(c) ?? null)));\n" % EXTENSION
+            )
+            out = subprocess.run(
+                [BUN, "run", str(script), json.dumps(commands)],
+                capture_output=True, text=True, timeout=60, check=True,
+            )
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_dispatch_payload_prose_mentioning_hosting_clis_is_allowed(self):
+        self.assertEqual(self.verdicts(ALLOWED_DISPATCH_PROSE), [None] * len(ALLOWED_DISPATCH_PROSE))
+
+    def test_real_hosting_cli_commands_and_shell_escapes_stay_blocked(self):
+        self.assertEqual(self.verdicts(BLOCKED_DEPLOY_COMMANDS), [DEPLOY_WHY] * len(BLOCKED_DEPLOY_COMMANDS))
+
+    def test_unquoted_force_flag_and_rm_outside_payload_stay_blocked(self):
+        res = self.verdicts([
+            "coordq start --force '{\"message\": \"hi\"}'",
+            "coordq start '{\"message\": \"hi\"}' && rm /etc/hosts",
+            "rm ~/Code/coordinator/state.json",
+        ])
+        self.assertEqual(res[0], "no --no-verify, --admin or force flags")
+        self.assertIn("rm outside temp dirs", res[1])
+        self.assertIn("rm outside temp dirs", res[2])
+
+
+if __name__ == "__main__":
+    unittest.main()
