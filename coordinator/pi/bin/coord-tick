@@ -38,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
+import models as model_list
 from tick_health import tick_alarm
 from hourly_selftest import tick_selftest
 
@@ -48,7 +49,15 @@ SANDBOX_PROFILE = PI_DIR / "coordinator.sb"
 LOG_PATH = Path(
     os.environ.get("COORD_TICK_LOG", HOME / "Library/Logs/coordinator/tick.log")
 )
-MODEL = os.environ.get("COORD_TICK_MODEL", "morph/morph-dsv41flash")
+DEFAULT_MODELS = (
+    "morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31",
+    "claude-team/claude-sonnet-5-5", "cursor-acp/default",
+)
+MODEL = os.environ.get("COORD_TICK_MODEL", DEFAULT_MODELS[0])
+PROVIDER_LIMIT_MARKERS = (
+    "service_overloaded", "overloaded", "rate_limit", "rate limit", "too many requests",
+    "insufficient_quota", "quota exceeded", "usage limit", "spend limit", "credit balance",
+)
 TIMEOUT_S = int(os.environ.get("COORD_TICK_TIMEOUT", "600"))
 WAKE_EVENTS = tuple(
     os.environ.get(
@@ -86,6 +95,7 @@ CHILD_PATH = ":".join(
 )
 # The pi process of the run in flight, so a signal can stop it.
 RUNNING: list = []
+_LAST_MODEL_LIST: list[str | None] = [None]
 
 
 def log(message: str) -> None:
@@ -125,14 +135,87 @@ def child_env() -> dict:
     return env
 
 
-def model_available(env: dict) -> bool:
-    """True when the provider still offers the tick model. A check that cannot
+def tick_models() -> list[str]:
+    """Ordered candidate models from COORD_TICK_MODELS, or COORD_TICK_MODEL + defaults."""
+    items = [p.strip() for p in os.environ.get("COORD_TICK_MODELS", "").split(",") if p.strip()]
+    return list(dict.fromkeys(items or [os.environ.get("COORD_TICK_MODEL") or MODEL, *DEFAULT_MODELS]))
+
+
+def tick_model_selection(model: str) -> dict | None:
+    """Map a coord-tick pi model spec to a models.py selection, if represented."""
+    if model.startswith("morph/"):
+        return {"instanceId": "pi", "model": model}
+    if model.startswith("cursor-acp/"):
+        return {"instanceId": "cursor", "model": model.split("/", 1)[1]}
+    if model.startswith(("claude-team/", "pi-claude-cli/")):
+        return {"instanceId": "claudeAgent", "model": model.split("/", 1)[1]}
+    return None
+
+
+def is_provider_limit(text: str) -> str | None:
+    """Return the first provider overload/rate-limit/quota marker in text, or None."""
+    lower = (text or "").lower()
+    return next((marker for marker in PROVIDER_LIMIT_MARKERS if marker in lower), None)
+
+
+def _known_identity(model: str) -> tuple[dict | None, str | None]:
+    sel = tick_model_selection(model)
+    if sel is None:
+        return None, None
+    try:
+        ident = model_list.identity(sel)
+        return (sel, ident) if ident in model_list.known_identities() else (None, None)
+    except (OSError, ValueError, model_list.ModelsError) as exc:
+        log(f"shared models unavailable while resolving {model}: {exc}")
+        return None, None
+
+
+def model_listed(output: str, model: str) -> bool:
+    """True when `pi --list-models` lists the exact provider/model entry."""
+    prov, sep, mid = model.partition("/")
+    prov, mid = (prov, mid) if sep else ("", prov)
+    return any(
+        (len(p) >= 2 and p[1] == mid and (not prov or p[0] == prov)) or (len(p) == 1 and p[0] in {model, mid})
+        for p in (line.split() for line in output.splitlines())
+    )
+
+
+def candidate_models(available_output: str | None = None) -> list[str]:
+    """Candidate models in priority order, skipping unavailable or cooled models."""
+    ordered = tick_models()
+    if available_output:
+        ordered = [m for m in ordered if model_listed(available_output, m)] or ordered
+    try:
+        blocked = model_list.blocked_identities()
+    except (OSError, ValueError, model_list.ModelsError) as exc:
+        log(f"shared block store unreadable; trying tick models in order: {exc}")
+        return ordered
+    healthy = [m for m in ordered if (_known_identity(m)[1] or "") not in blocked]
+    return healthy or ordered
+
+
+def cool_tick_model(model: str, marker: str) -> None:
+    """Record a shared cooldown for a known provider identity after a limit error."""
+    sel, ident = _known_identity(model)
+    if sel is None or ident is None:
+        return
+    try:
+        delay = model_list.cool_provider(sel, reason=f"coord-tick: {marker}")
+        if delay is not None:
+            log(f"cooled shared provider {ident} for {int(delay)}s ({marker})")
+    except (OSError, ValueError, model_list.ModelsError) as exc:
+        log(f"could not record shared cooldown for {ident}: {exc}")
+
+
+def model_available(env: dict, model: str | None = None) -> bool:
+    """True when the provider still offers at least one tick model. A check that cannot
     answer says yes: the run itself reports a real failure.
 
     The check is bounded: the call runs in a process group of its own and
     gets a timeout, and a check that hangs has its group killed. The skip
     is named in the tick log, so a tick that ran on an unchecked model says
     so instead of looking like a clean run."""
+    _LAST_MODEL_LIST[0] = None
     command = [
         "/usr/bin/sandbox-exec",
         "-f",
@@ -156,14 +239,16 @@ def model_available(env: dict) -> bool:
     except subprocess.TimeoutExpired:
         end_group(process)
         log(
-            f"skipped: the model check for {MODEL} timed out after "
+            f"skipped: the model check for {model or tick_models()[0]} timed out after "
             f"{MODEL_CHECK_TIMEOUT}s"
         )
         return True
     output = (stdout or "") + (stderr or "")
     if not output.strip():
         return True
-    return MODEL.split("/", 1)[-1] in output
+    _LAST_MODEL_LIST[0] = output
+    targets = [model] if model else tick_models()
+    return any(model_listed(output, target) for target in targets)
 
 
 def coordinator_terminal() -> str | None:
@@ -265,8 +350,8 @@ def stop_on_signal(signum, _frame):
     sys.exit(128 + signum)
 
 
-def run_tick(env: dict, lock_fd: int) -> int:
-    """Run the tick and return the exit code."""
+def _run_once(env: dict, lock_fd: int, model: str) -> tuple[int, str, str]:
+    """Run one headless pi attempt on `model` and return (returncode, stdout, stderr)."""
     command = [
         "/usr/bin/sandbox-exec",
         "-f",
@@ -276,7 +361,7 @@ def run_tick(env: dict, lock_fd: int) -> int:
         "--no-session",
         "--no-skills",
         "--model",
-        MODEL,
+        model,
         prompt(),
     ]
     # The lock fd goes to the child: the lock then lives as long as the pi
@@ -297,21 +382,45 @@ def run_tick(env: dict, lock_fd: int) -> int:
             stdout, stderr = process.communicate(timeout=TIMEOUT_S)
         except subprocess.TimeoutExpired:
             stdout, stderr = end_group(process, 10)
-            log(f"tick killed after {TIMEOUT_S}s")
+            log(f"tick killed after {TIMEOUT_S}s (model={model})")
             deliver(alert_lines(stdout or ""))
-            return 124
-        reply = (stdout or "").strip()
-        if reply:
-            print(reply)
-        if stderr and process.returncode != 0:
-            log(f"pi exited {process.returncode}: {stderr.strip()[:500]}")
-        deliver(alert_lines(reply))
-        log(f"exit={process.returncode} reply={reply[:200] or '(empty)'}")
-        return process.returncode
+            return 124, stdout or "", stderr or ""
+        return process.returncode, stdout or "", stderr or ""
     finally:
         if process.poll() is None:
             kill_group(process, signal.SIGKILL)
         RUNNING.remove(process)
+
+
+def run_tick(env: dict, lock_fd: int) -> int:
+    """Run the tick across candidate models, cooling and falling back on provider limits."""
+    candidates = candidate_models(_LAST_MODEL_LIST[0])
+    last_code = 1
+    for idx, model in enumerate(candidates):
+        code, stdout, stderr = _run_once(env, lock_fd, model)
+        if code == 124:
+            return 124
+        reply = stdout.strip()
+        if code != 0:
+            last_code = code
+            detail = (stderr.strip() or reply)[:500]
+            marker = is_provider_limit(f"{stderr}\n{stdout}")
+            if marker:
+                log(f"pi exited {code} on {model} ({marker}): {detail}")
+                cool_tick_model(model, marker)
+                if idx + 1 < len(candidates):
+                    log(f"fallback: {model} -> {candidates[idx + 1]}")
+                    continue
+                break
+            if detail:
+                log(f"pi exited {code} on {model}: {detail}")
+        if reply:
+            print(reply)
+        deliver(alert_lines(reply))
+        log(f"exit={code} model={model} reply={reply[:200] or '(empty)'}")
+        return code
+    log(f"exit={last_code} reply=(all tick models failed on provider limits)")
+    return last_code
 
 
 def lock_path() -> Path:
@@ -439,8 +548,9 @@ def main() -> int:
             log(f"skip: {reason}")
             return 0
         log(f"overnight selftest: {tick_selftest()}")
+        _LAST_MODEL_LIST[0] = None
         if not model_available(env):
-            log(f"WAITING: {MODEL} is not available on the provider")
+            log(f"WAITING: none of {','.join(tick_models())} are available on the provider")
             return 75
         code = run_tick(env, lock_fd)
         if code == 0 and os.environ.get("COORD_TICK_PRECHECK") == "on":
