@@ -1,0 +1,10 @@
+a34231c5 old rc=1 result=failed seconds=161 load=11.19
+a34231c5 new rc=0 result=passed seconds=164 load=9.42
+12b9db3c old rc=1 result=failed seconds=58 load=8.13
+12b9db3c new rc=0 result=passed seconds=141 load=8.47
+bb32d2de old rc=0 result=passed seconds=229 load=8.69
+bb32d2de new rc=0 result=passed seconds=92 load=12.33
+95d500b1 old rc=0 result=passed seconds=223 load=10.69
+95d500b1 new rc=0 result=passed seconds=88 load=17.57
+0e667ce5 old rc=0 result=passed seconds=224 load=17.18
+0e667ce5 new rc=0 result=passed seconds=112 load=11.31
