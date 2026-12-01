@@ -47,7 +47,7 @@ EXIT:1
 On branch head:
 
 ```text
-Ran 7 tests in 6.609s
+Ran 8 tests in 9.340s
 OK
 EXIT:0
 ```
