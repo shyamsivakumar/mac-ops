@@ -2895,7 +2895,7 @@ def failure_word(value, words):
         try:
             value = json.loads(value)
         except ValueError:
-            return False
+            return next((word for word in words if word in value.lower()), False)
     if not isinstance(value, dict):
         return False
     if "thread" in value:
