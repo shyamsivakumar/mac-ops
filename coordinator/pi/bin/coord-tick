@@ -170,11 +170,25 @@ def _known_identity(model: str) -> tuple[dict | None, str | None]:
         return None, None
 
 
+def model_listed(output: str, model: str) -> bool:
+    """True when `pi --list-models` output lists the exact provider/model entry."""
+    want_provider, _, want_id = model.partition("/")
+    if not want_id:
+        want_provider, want_id = "", want_provider
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == want_id and (not want_provider or parts[0] == want_provider):
+            return True
+        if len(parts) == 1 and parts[0] in {model, want_id}:
+            return True
+    return False
+
+
 def candidate_models(available_output: str | None = None) -> list[str]:
     """Candidate models in priority order, skipping unavailable or cooled models."""
     ordered = tick_models()
     if available_output:
-        ordered = [m for m in ordered if m.split("/", 1)[-1] in available_output] or ordered
+        ordered = [m for m in ordered if model_listed(available_output, m)] or ordered
     try:
         blocked = model_list.blocked_identities()
     except (OSError, ValueError, model_list.ModelsError) as exc:
@@ -238,7 +252,7 @@ def model_available(env: dict, model: str | None = None) -> bool:
         return True
     _LAST_MODEL_LIST[0] = output
     targets = [model] if model else tick_models()
-    return any(target.split("/", 1)[-1] in output for target in targets)
+    return any(model_listed(output, target) for target in targets)
 
 
 def coordinator_terminal() -> str | None:

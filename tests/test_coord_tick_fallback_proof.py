@@ -185,14 +185,24 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,claude-team/claude-sonnet-5-5",
+                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017,claude-team/claude-sonnet-5-5",
             }
             with patch.dict(os.environ, env), \
                  patch.object(tick, "LOG_PATH", log_path):
+                # When morph-dsv41flash-1017 is listed but morph-dsv41flash is dropped, substring matching must NOT falsely match morph-dsv41flash.
+                overlap = "morph            morph-dsv41flash-1017      1M       32K      yes       yes\n"
+                with patch.object(tick.subprocess, "Popen", return_value=FakeProcess(0, stdout=overlap)):
+                    self.assertTrue(tick.model_available({}))
+                    self.assertFalse(tick.model_listed(overlap, "morph/morph-dsv41flash"))
+                    self.assertTrue(tick.model_listed(overlap, "morph/morph-dsv41flash-1017"))
+                    self.assertEqual(tick.candidate_models(tick._LAST_MODEL_LIST[0]), ["morph/morph-dsv41flash-1017"])
+                # Provider mismatch must not match either (cursor-acp sonnet != claude-team sonnet).
+                wrong_provider = "cursor-acp       claude-sonnet-5-5          1M       65.5K    yes       yes\n"
+                self.assertFalse(tick.model_listed(wrong_provider, "claude-team/claude-sonnet-5-5"))
                 with patch.object(tick.subprocess, "Popen", return_value=FakeProcess(0, stdout="claude-team  claude-sonnet-5-5\n")):
                     self.assertTrue(tick.model_available({}))
                     self.assertEqual(tick.candidate_models(tick._LAST_MODEL_LIST[0]), ["claude-team/claude-sonnet-5-5"])
-                with patch.object(tick.subprocess, "Popen", return_value=FakeProcess(0, stdout="unrelated-model\n")):
+                with patch.object(tick.subprocess, "Popen", return_value=FakeProcess(0, stdout="other  unrelated-model\n")):
                     self.assertFalse(tick.model_available({}))
 
 
