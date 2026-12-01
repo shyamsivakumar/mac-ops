@@ -125,12 +125,25 @@ def prompt() -> str:
     return os.environ.get("COORD_TICK_PROMPT_OVERRIDE") or DEFAULT_PROMPT
 
 
+def _tick_budget_defaults(timeout_s: int) -> tuple[int, int, int]:
+    """Return (soft_budget_s, hard_budget_s, bash_timeout_s) derived from timeout_s."""
+    total = max(1, int(timeout_s))
+    soft = min(420, max(1, int(total * 0.7)))
+    hard = max(soft, total - 60) if total >= 120 else max(soft, int(total * 0.9))
+    bash = min(120, hard)
+    return soft, hard, bash
+
+
 def child_env() -> dict:
     env = dict(os.environ)
+    soft, hard, bash = _tick_budget_defaults(TIMEOUT_S)
     env.update(
         {
             "PI_CODING_AGENT_DIR": str(PI_DIR),
             "COORD_TICK_RUN": "1",
+            "COORD_TICK_BUDGET_S": os.environ.get("COORD_TICK_BUDGET_S") or str(soft),
+            "COORD_TICK_HARD_BUDGET_S": os.environ.get("COORD_TICK_HARD_BUDGET_S") or str(hard),
+            "COORD_TICK_BASH_TIMEOUT_S": os.environ.get("COORD_TICK_BASH_TIMEOUT_S") or str(bash),
             # One-shot run: the wake timer has nothing to wake.
             "COORD_WAKE": "0",
             "HOME": str(HOME),
@@ -436,7 +449,9 @@ def run_tick(env: dict, lock_fd: int) -> int:
     candidates = candidate_models(_LAST_MODEL_LIST[0])
     last_code = 1
     for idx, model in enumerate(candidates):
+        started = time.monotonic()
         code, stdout, stderr = _run_once(env, lock_fd, model)
+        elapsed = int(time.monotonic() - started)
         if code == 124:
             return 124
         reply = stdout.strip()
@@ -456,7 +471,7 @@ def run_tick(env: dict, lock_fd: int) -> int:
         if reply:
             print(reply)
         deliver(alert_lines(reply), harness_lines(reply))
-        log(f"exit={code} model={model} reply={reply[:200] or '(empty)'}")
+        log(f"exit={code} model={model} elapsed={elapsed}s reply={reply[:200] or '(empty)'}")
         return code
     log(f"exit={last_code} reply=(all tick models failed on provider limits)")
     return last_code
