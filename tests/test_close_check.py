@@ -3,8 +3,10 @@ import importlib.util
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -966,6 +968,17 @@ class CloseStepTest(unittest.TestCase):
     """The ticket CLI closes only when the checklist passes."""
 
     def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        board = Path(self._tmp.name) / "decisions.json"
+        board.write_text('{"items": []}\n')
+        env_patch = patch.dict(os.environ, {
+            "COORDINATOR_DECISIONS": str(board),
+            "COORDINATOR_OWNER_BOARD": str(Path(self._tmp.name) / "mac-ops-owner.json"),
+            "COORD_JOURNAL_DIR": str(Path(self._tmp.name) / "journal"),
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.check = close_check()
         sys.modules["close_check"] = self.check
         self.ticket = load(BIN / "ticket", "ticket")
