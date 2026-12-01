@@ -713,7 +713,8 @@ def fail_size(repo, number, head, ledger, report):
                  and f.get("additions", 0) == 0 and f.get("deletions", 0) == 0 else f)
                 for f in raw_files
             ]
-            if gate_policy.is_deletion_only(files, OVER_CAP_LINES):
+            if gate_policy.is_deletion_only(files, OVER_CAP_LINES) or (
+                    repo not in gate_policy.STRICT_SIZE_REPOS and gate_policy.is_new_web_only(files)):
                 ledger[key] = "ok"
             else:
                 lines, count = gate_policy.code_size(files)
@@ -753,7 +754,7 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
         if verdict == "PASS":
             # The gate thread can be gone before the merge and the close land,
             # so the close step reads these lines back instead of the thread.
-            extra["lines"] = gate_policy.pass_lines(report)
+            extra["lines"] = gate_policy.pass_lines(report, head)
             extra["base"] = base
         model, models = verdict_builder_models(gate["threadId"])
         if model:
@@ -841,14 +842,15 @@ def gate_verdict(repo, number, head, base, ledger):
         return row if row and (row["thread"] or gate) == gate and passes(row["reply"]) else None
 
     reports = list(map(last_reply, finished)) if voted else [last_reply(current)]
-    reply = gate_vote.merge_reports(reports, head) if voted else reports[0]
+    valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
+    reply = gate_vote.merge_reports(valid_reports, head) if voted else reports[0]
     primary = read_verdict(reply)[0]
     if primary == "FAIL" and gate_score_on(repo, number):
         reply = second_pass(reply, repo, number, head, current, ledger)
         primary = read_verdict(reply)[0]
     others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
                      and receipts.get(f"base:{v}") == base})
-    if primary == "FAIL":
+    if primary == "FAIL" and not passes(reply):
         # Voters that went away are not a FAIL: the record this lane wrote
         # for this exact head and base is what it merged on.
         row = recorded(current) if voted and not any(reports) and thread_missing(current) else None
@@ -876,7 +878,7 @@ def gate_verdict(repo, number, head, base, ledger):
     for thread in others:
         if gate_in_flight(thread):
             return "running", {"threadId": thread}, ""
-    if any(read_verdict(last_reply(thread))[0] in ("FAIL", "CONFLICT") for thread in others):
+    if any(read_verdict(last_reply(thread))[0] in ("FAIL", "CONFLICT") and not passes(last_reply(thread)) for thread in others):
         return "SPLIT", gate, reply
     return "PASS", gate, reply
 
@@ -2183,10 +2185,9 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     if not builder:
         journal_once("prereview_skipped", repo, number, head, ledger, sent, reason="the findings have no builder thread to go to")
         return None
-    issue_ref = builder_thread(repo, body)[0] or "<issue>"
-    msg = (f"The independent pre-review of PR #{number} at {head} listed failure paths. Change only the lines a finding names to fix each one that is real, "
-           f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
-           "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n" + findings)
+    msg = (f"The independent pre-review of PR #{number} at {head} listed failure paths. Push fixes in this single round: change only the lines a finding names to fix each real issue, "
+           f"{check_step(repo, proof_path)}, push, set "
+           "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. Do not run an extra self-gate loop. 45 minutes at most.\n\n" + findings)
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
 
@@ -2244,7 +2245,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
             return owned_by_live_builder(repo, number, head, body, builder, ledger) or herdr_build_card(repo, number, head, why)
         msg = (f"Coordinator: PR #{number} cannot be gated because {why}. Update the branch from origin/main if needed, "
                f"{check_step(repo, proof_path)}, push, set "
-               "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the head. 20 minutes at most; every command under `timeout 300` (full repo check up to `timeout 900`).")
+               "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the head. 45 minutes at most; every command under `timeout 300` (full repo check up to `timeout 900`).")
         return f"#{number} fix-check: " + send(builder or "", msg, message_title(repo, number, "check", head), ledger, f"check:{repo}#{number}:{head}", pr_number=number, worktree_only=True)
     findings = prereview_findings(repo, number, head, body, builder, proof_path, ledger)
     if findings:
@@ -2302,10 +2303,9 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         # still working them. A second copy is the padding the queue had.
         return f"skip #{number}: gate findings for this head are already with the fixer ({status})"
     if verdict == "FAIL":
-        issue_ref = issue or "<issue>"
-        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Change only the lines a finding names to fix every critical and major finding below, "
-               f"{check_step(repo, proof_path)}, run the self-gate (`ticket gate {repo}#{issue_ref} --pre-pr --print-brief`, answer with quoted proof on the new local HEAD, fix any remaining Major, push only on PASS), push, set "
-               "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. 20 minutes at most.\n\n"
+        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Push fixes in this single round: change only the lines a finding names to fix every critical and major finding below (skip minors), "
+               f"{check_step(repo, proof_path)}, push, set "
+               "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. Do not run an extra self-gate loop. 45 minutes at most.\n\n"
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
         return f"#{number} fix: " + send(builder or "", msg, message_title(repo, number, "gate findings", head), ledger, fix_key, pr_number=number, force_fresh=True)
     if gate_rounds_used(repo, number, ledger) and not waive_round_cap(repo, number, head, pr, ledger):

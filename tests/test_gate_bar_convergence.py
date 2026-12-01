@@ -88,7 +88,7 @@ class GateBarTests(unittest.TestCase):
 
     def test_the_builder_rules_say_push_early(self):
         rules = flat((ROOT / "coordinator" / "config" / "AGENT-RULES.md").read_text())
-        for phrase in ("Push early. The turn cap can stop your turn at 20 minutes",
+        for phrase in ("Push early. The turn cap can stop your turn at 45 minutes",
                        "open a normal pull request (not a draft)",
                        "run `coordq gatekeep` only after the fast-check passes",
                        "Add the `Builder check: PASS <full head sha>` line and run `coordq gatekeep` only after the fast-check passes",

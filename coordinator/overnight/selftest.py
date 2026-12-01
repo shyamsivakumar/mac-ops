@@ -1171,8 +1171,8 @@ def turncap(early_interrupt=False):
             return now
 
     failures = []
-    for seconds, waiting in [(600, False), (601, False), (1200, False),
-                             (1201, False), (1800, True)]:
+    for seconds, waiting in [(600, False), (601, False), (2700, False),
+                             (2701, False), (3000, True)]:
         state = dict(handled=[], wrapped={}, wrapped_at={}, finalized=[])
         thread = dict(threadId="fixture", title="ticket:fixture/repo#1:a1",
                       status="running", message="WAITING: heavy busy" if waiting else "")
@@ -1192,17 +1192,17 @@ def turncap(early_interrupt=False):
             cap.handle_thread("t3", thread, state, False)
 
         try:
-            expected = [] if waiting or seconds <= 1200 else [
+            expected = [] if waiting or seconds <= 2700 else [
                 ("t3_thread_interrupt", {"threadId": "fixture", "runId": "run"})]
             exact(actions, expected)
             lines = [entry.args[0] for entry in logs().write.call_args_list]
             expected_lines = [] if waiting or seconds <= 600 else [
                 f"- cap mis-sized 2026-11-15T00:00Z | t3 | {thread['title']} | run | {seconds / 60:.1f} min\n"] * 2
-            if seconds > 1200 and not waiting:
+            if seconds > 2700 and not waiting:
                 expected_lines += [
                     f"- cap hit 2026-11-15T00:00Z | t3 | {thread['title']} | run | {seconds / 60:.1f} min\n"] * 2
             exact(lines, expected_lines)
-            exact(state.get("parked", []), ["fixture"] if seconds > 1200 and not waiting else [])
+            exact(state.get("parked", []), ["fixture"] if seconds > 2700 and not waiting else [])
             exact(state.get("attempts", 0), 0)
         except AssertionError as exc:
             failures.append(f"runtime={seconds}, heavy_wait={waiting}: {exc}")
@@ -1221,9 +1221,9 @@ def turncap(early_interrupt=False):
             (2390, False, 1800, None),
             (2400, False, 1800, None),
             (2401, False, 1800, None),
-            (3000, False, 1800, None),
-            (3001, False, 1800, None),
-            (3002, False, 1800, None),
+            (4500, False, 1800, None),
+            (4501, False, 1800, None),
+            (4502, False, 1800, None),
         ]:
             now = origin + timedelta(seconds=seconds)
             thread["message"] = "WAITING: heavy busy" if waiting else ""
@@ -1231,14 +1231,14 @@ def turncap(early_interrupt=False):
             exact(state["clocks"]["paused:paused-run"],
                   {"paused": paused, "waiting_since": waiting_since})
             exact(state["attempts"], 7)
-            exact(actions, [] if seconds <= 3000 else [
+            exact(actions, [] if seconds <= 4500 else [
                 ("t3mcp", "t3_thread_interrupt", {"threadId": "paused", "runId": "paused-run"})])
-            exact(state.get("parked", []), [] if seconds <= 3000 else ["paused"])
+            exact(state.get("parked", []), [] if seconds <= 4500 else ["paused"])
             expected_lines = [] if seconds <= 2400 else [
                 "- cap mis-sized 2026-11-15T00:40Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 10.0 min\n"] * 2
-            if seconds > 3000:
+            if seconds > 4500:
                 expected_lines += [
-                    "- cap hit 2026-11-15T00:50Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 20.0 min\n"] * 2
+                    "- cap hit 2026-11-15T01:15Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 45.0 min\n"] * 2
             exact([c.args[0] for c in logs().write.call_args_list], expected_lines)
     if failures:
         raise AssertionError("; ".join(failures))

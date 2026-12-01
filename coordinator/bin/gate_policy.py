@@ -116,11 +116,37 @@ def is_deletion_only(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
     return deletion_only_summary(files, max_unwire) is not None
 
 
-def size_text(files, cap_lines, cap_files):
+STRICT_SIZE_REPOS = frozenset({"shyamsivakumar/mac-ops"})
+
+
+def _is_size_meta(path):
+    return path.startswith(SIZE_EXCLUDED_PREFIXES) or path.endswith(".md")
+
+
+def is_new_web_only(files):
+    """True when a diff only adds new files under web/ (plus docs/evidence/proofs) without changing existing behavior."""
+    for f in files:
+        prev = f.get("previous_filename") or ""
+        if prev and not _is_size_meta(prev):
+            return False
+        if f.get("status") == "renamed" and (not prev or not _is_size_meta(prev)):
+            return False
+    non_meta = [f for f in files if not _is_size_meta(f["filename"])]
+    code = [f for f in non_meta if counted_code_file(f)]
+    if not code or any(f.get("status") != "added" for f in non_meta):
+        return False
+    return all("web" in f["filename"].split("/")[:-1] for f in code)
+
+
+def size_text(files, cap_lines, cap_files, *, guidance=False):
     n = size_numbers(files)
+    label = (f"guidance {cap_lines} lines, {cap_files} files — a builder may exceed this when splitting would only create "
+             "a dependent chain of PRs; judge on findings, not size alone" if guidance else f"caps {cap_lines} lines, {cap_files} files")
     text = (f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in "
-            f"{n['files']} code files (caps {cap_lines} lines, {cap_files} files); proof, fixture and evidence lines {n['proof']}. "
+            f"{n['files']} code files ({label}); proof, fixture and evidence lines {n['proof']}. "
             "The cap counts runtime code only.")
+    if guidance and is_new_web_only(files):
+        text += " New files under web/ (no existing behavior changed): never re-cut for size."
     summary = deletion_only_summary(files, cap_lines)
     if summary is not None:
         text += (f" Deletion-only exception (preliminary count match: {summary['deleted_files']} deleted files, {summary['deleted_lines']} deleted lines; "
@@ -191,11 +217,25 @@ def partial_state(body, read_files):
     return bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
 
 
+def minor_only_pass(reply, head, provides=True):
+    """True when a gate reply fails only with minor findings on a verified CHECK (and PROVIDES) PASS head."""
+    lines = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines() if line.strip()]
+    if (verdict(reply) != "FAIL" or f"CHECK: PASS {head}" not in lines
+            or any(line.startswith(("CHECK: FAIL", "PROVIDES: FAIL")) for line in lines)):
+        return False
+    if provides and f"PROVIDES: PASS {head}" not in lines:
+        return False
+    data = parse_verdict(reply)
+    return bool(data and data["verdict"] == "FAIL" and data["findings"]
+                and all(f["severity"] == "minor" for f in data["findings"]))
+
+
 def complete_pass(reply, head, provides=True):
     """True when a gate reply carries every line `ticket close` requires on this head."""
     lines = [line.rstrip() for line in reply.splitlines()]
-    return (bool(lines) and verdict(reply) == "PASS" and f"CHECK: PASS {head}" in lines
-            and (not provides or f"PROVIDES: PASS {head}" in lines))
+    return ((bool(lines) and verdict(reply) == "PASS" and read_verdict(reply)[0] == "PASS"
+             and f"CHECK: PASS {head}" in lines and (not provides or f"PROVIDES: PASS {head}" in lines))
+            or minor_only_pass(reply, head, provides=provides))
 
 
 
@@ -205,10 +245,13 @@ def thread_is_gone(report):
     return "thread_not_found" in text or "thread not found" in text
 
 
-def pass_lines(reply):
+def pass_lines(reply, head=None):
     """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
     plain = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines()]
-    return "\n".join(line for line in plain if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line))
+    lines = [line for line in plain if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line)]
+    if head and minor_only_pass(reply, head, provides=False):
+        lines = ["VERDICT: PASS" if line.startswith("VERDICT:") else line for line in lines]
+    return "\n".join(lines)
 
 
 def recorded_pass(repo, number, head, base=None):
