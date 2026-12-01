@@ -39,11 +39,12 @@ const PROTECTED = new RegExp(
 const MUTATING = /(?:^|[^<0-9&])>>?(?!&)|\btee\b|\b(?:cp|mv|rm|rmdir|ln|touch|mkdir|install|rsync|truncate|patch|chmod|chown)\b|\bsed\s+(?:-\w*\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|\bwrite_text\b|open\([^)]*['"][wa]/;
 const GIT_SUB = "\\bgit(?:\\s+(?:-C\\s+\\S+|-c\\s+\\S+|--[\\w-]+(?:=\\S+)?))*\\s+";
 
+const GH_PR_RE = /\bgh\s+pr\s+(?:merge|close|ready|edit|review)\b/;
 const DENY: Array<[RegExp, string]> = [
   [new RegExp(GIT_SUB + "(?:commit|push|merge|rebase|reset|revert|cherry-pick|am|clean|restore|switch|checkout|stash|tag|filter-branch|update-ref)\\b"), "git writes belong to T3 threads; send it to the task thread"],
   [new RegExp(GIT_SUB + "(?:branch\\s+-[dDmM]|worktree\\s+(?:remove|prune|move)|gc|prune)\\b"), "git deletions need Shyam's OK"],
   [/--no-verify|--admin\b|--force\b|\s-f\s+origin|\+refs\//, "no --no-verify, --admin or force flags"],
-  [/\bgh\s+pr\s+(?:merge|close|ready|edit|review)\b/, "gates merge PRs themselves; the coordinator never does"],
+  [GH_PR_RE, "gates merge PRs themselves; the coordinator never does"],
   [/\bgh\s+(?:repo|release|secret|variable|workflow|ruleset)\s+(?:delete|create|edit|set|remove|archive|rename|run|enable|disable)\b/, "repo-level gh writes need Shyam"],
   [/\bgh\s+api\b(?=[^;&|]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--(?:raw-)?field|--input))/i, "gh api is read-only here (use gh issue for ticket edits)"],
   [/(?:^|[;&|(`'"]\s*|\bnpx\s+|\bbunx\s+|\$\(\s*)(?:vercel|railway|wrangler|flyctl|fly|netlify|heroku|terraform|pulumi|alchemy)\b/, "deploys and infra go through T3 threads under an approval"],
@@ -77,12 +78,13 @@ function checkClobber(cmd: string): string | undefined {
   return undefined;
 }
 
-// A lone coordq or t3mcp call carries a T3 message. Only two exact shapes are
-// treated as payload: plain words plus single-quoted strings (bash expands
-// nothing inside '...'), optionally ending in a quoted-delimiter heredoc whose
-// first closing line is the last line. Anything else is checked in full.
+// A lone coordq, t3mcp, or hc send call carries message payload text. Only two
+// exact shapes are treated as payload: plain words plus single-quoted strings
+// (bash expands nothing inside '...'), optionally ending in a quoted-delimiter
+// heredoc whose first closing line is the last line. Anything else is checked in full.
 const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*')";
-const CALL = new RegExp("^\\s*(?:coordq|t3mcp)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
+const HC_SEND = "(?:" + H + "\\/\\.local\\/bin\\/)?hc[ \\t]+send";
+const CALL = new RegExp("^\\s*(?:coordq|t3mcp|" + HC_SEND + ")(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
 function dispatchText(cmd: string): string {
   const lines = cmd.split("\n");
   const head = lines[0].match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?$"));
@@ -91,6 +93,98 @@ function dispatchText(cmd: string): string {
   if (!head[1]) return lines.length === 1 ? words : cmd;
   const close = lines.findIndex((line, i) => i > 0 && line === head[1]);
   return close === lines.length - 1 ? words : cmd;
+}
+
+// ---------- approved Decisions-board product-PR actions ----------
+const NOT_A_REPO = /^(?:pr|prs|issue|issues|ticket|tickets|pull|pulls|merge|close|closed|open|edit|remove|label|approve|approved|yes|no|and|or|the|for|on|in|of|with|from|to|by|as|at|re|see|via|head|gate|pass|fail|card|item)$/i;
+const PR_GROUP = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*(#\d+(?:(?:\s*,\s*|\s+and\s+|\s+)#\d+)*)/g;
+const isMacOpsRepo = (repo: string) => { const r = repo.toLowerCase(); return r === "mac-ops" || r.endsWith("/mac-ops"); };
+
+function parseDecisionApprovals(text: string): Set<string> {
+  const approved = new Set<string>();
+  const trimmed = (text || "").replace(/\r\n?/g, "\n").trimStart();
+  if (!trimmed.startsWith("Decisions:")) return approved;
+  for (const line of trimmed.split("\n").slice(1)) {
+    const m = line.match(/^\s*-\s+\S+\s+\((.+)\):\s*(.+?)\s*$/);
+    if (!m) continue;
+    const [, title, answer] = m;
+    if (!/^yes(?=$|[\s,.;!])/i.test(answer) || /\b(?:no|not|don'?t|never|cancel|hold|skip)\b/i.test(answer)) continue;
+    for (const gm of title.matchAll(PR_GROUP)) {
+      const repo = gm[1].toLowerCase();
+      if (isMacOpsRepo(repo) || (!repo.includes("/") && NOT_A_REPO.test(repo))) continue;
+      const prefix = repo.includes("/") ? `full:${repo}` : `short:${repo}`;
+      for (const nm of gm[2].matchAll(/#(\d+)/g)) approved.add(`${prefix}#${nm[1]}`);
+    }
+  }
+  return approved;
+}
+
+function splitSimpleArgs(cmd: string): string[] | undefined {
+  if (/[\r\n]/.test(cmd)) return undefined;
+  const pipes = listPipelines(cmd);
+  if (!pipes || pipes.length !== 1 || pipes[0].stages.length !== 1) return undefined;
+  const s = pipes[0].stages[0].trim();
+  const args: string[] = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && (s[i] === " " || s[i] === "\t")) i++;
+    if (i >= s.length) break;
+    let tok = "";
+    while (i < s.length && s[i] !== " " && s[i] !== "\t") {
+      const c = s[i];
+      if (/[<>;&|()`{}]/.test(c)) return undefined;
+      if (c === "'") {
+        const end = s.indexOf("'", i + 1);
+        if (end < 0) return undefined;
+        tok += s.slice(i + 1, end);
+        i = end + 1;
+      } else if (c === '"') {
+        i++;
+        while (i < s.length && s[i] !== '"') {
+          if (s[i] === "$" || s[i] === "`") return undefined;
+          if (s[i] === "\\") { if (i + 1 >= s.length) return undefined; tok += s[i + 1]; i += 2; }
+          else tok += s[i++];
+        }
+        if (i >= s.length) return undefined;
+        i++;
+      } else if (c === "\\") {
+        if (i + 1 >= s.length) return undefined;
+        tok += s[i + 1];
+        i += 2;
+      } else {
+        if (/[$*?[\]~]/.test(c)) return undefined;
+        tok += c;
+        i++;
+      }
+    }
+    args.push(tok);
+  }
+  return args;
+}
+
+function isApprovedProductPrCmd(cmd: string, approved?: ReadonlySet<string>): boolean {
+  if (!approved || approved.size === 0) return false;
+  const argv = splitSimpleArgs(cmd);
+  if (!argv || argv.length < 5 || argv[0] !== "gh" || argv[1] !== "pr") return false;
+  const sub = argv[2];
+  if (sub !== "close" && sub !== "edit") return false;
+  let num = "", repo = "", removed = "";
+  for (let i = 3; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-R" || a === "--repo") { if (repo || i + 1 >= argv.length) return false; repo = argv[++i]; }
+    else if (a.startsWith("--repo=")) { if (repo) return false; repo = a.slice(7); }
+    else if (sub === "close" && (a === "-c" || a === "--comment")) { if (i + 1 >= argv.length) return false; i++; }
+    else if (sub === "close" && a.startsWith("--comment=")) { /* allowed */ }
+    else if (sub === "edit" && a === "--remove-label") { if (removed || i + 1 >= argv.length) return false; removed = argv[++i]; }
+    else if (sub === "edit" && a.startsWith("--remove-label=")) { if (removed) return false; removed = a.slice(15); }
+    else if (/^\d+$/.test(a)) { if (num) return false; num = a; }
+    else return false;
+  }
+  if (!num || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || isMacOpsRepo(repo)) return false;
+  if (sub === "edit" && removed !== "merge:shyam-review") return false;
+  const lower = repo.toLowerCase();
+  const slash = lower.indexOf("/");
+  return approved.has(`full:${lower}#${num}`) || (lower.slice(0, slash) === "shyamsivakumar" && approved.has(`short:${lower.slice(slash + 1)}#${num}`));
 }
 
 // Sensitive-file rule scans paths commands open, not quoted-heredoc/prose payloads.
@@ -213,8 +307,14 @@ function scanText(cmd: string): string {
   return kept.join("\n");
 }
 
-function checkBash(cmd: string): string | undefined {
-  for (const [re, why] of DENY) if (re.test(re === DENY[0][0] ? dispatchText(cmd) : cmd)) return why;
+function checkBash(cmd: string, approved?: ReadonlySet<string>): string | undefined {
+  const dispatched = dispatchText(cmd);
+  for (const [re, why] of DENY) {
+    const target = re === DENY[0][0] || re === GH_PR_RE ? dispatched : cmd;
+    if (!re.test(target)) continue;
+    if (re === GH_PR_RE && isApprovedProductPrCmd(cmd, approved)) continue;
+    return why;
+  }
   const rmWhy = checkRm(cmd);
   if (rmWhy) return rmWhy;
   const clob = checkClobber(cmd);
@@ -398,6 +498,8 @@ export default function (pi: any) {
   let lastActivity = Date.now();
   let wakeOn = process.env.COORD_WAKE !== "0";
   let timer: any;
+  const approvedPrs = new Set<string>();
+  const recordApprovals = (text: string) => { for (const k of parseDecisionApprovals(text)) approvedPrs.add(k); };
 
   pi.on("tool_call", async (event: any, ctx: any) => {
     const cwd = ctx?.cwd || process.cwd();
@@ -409,7 +511,7 @@ export default function (pi: any) {
         (name === "bgmon_events" && input.action === "list");
       if (!observation) why = "monitor execution and control belong to the lane; only observation tools are allowed";
     }
-    else if (name === "bash") why = checkBash(String(input.command || ""));
+    else if (name === "bash") why = checkBash(String(input.command || ""), approvedPrs);
     else if (name === "write" || name === "edit") why = checkWrite(String(input.path || input.file_path || ""), cwd);
     else if (name === "read" && SECRET_PATH.test(abs(String(input.path || ""), cwd))) why = "secret file";
     if (why) return { block: true, reason: `Coordinator guard: ${why}. Do not work around it; route it or park it in loop/decisions.md.` };
@@ -430,13 +532,17 @@ export default function (pi: any) {
   // The custom message that started a run with no prompt of its own.
   let runCustom: CustomMessage = undefined;
   pi.on("input", (event: any) => {
-    if (typeof event?.text === "string" && event.text.trim()) latestInput = event.text;
+    if (typeof event?.text === "string" && event.text.trim()) {
+      latestInput = event.text;
+      recordApprovals(event.text);
+    }
   });
   pi.on("before_agent_start", (event: any) => {
     if (event?.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
       runPrompt = event.prompt;
       latestInput = event.prompt;
       runCustom = undefined;
+      recordApprovals(event.prompt);
       return;
     }
     // A run that no user message started (a custom message such as a
@@ -504,4 +610,4 @@ export default function (pi: any) {
   });
 }
 
-export { checkBash, checkWrite };
+export { checkBash, checkWrite, parseDecisionApprovals };
