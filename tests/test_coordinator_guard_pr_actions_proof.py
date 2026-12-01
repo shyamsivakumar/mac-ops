@@ -136,6 +136,7 @@ const msg = [
   "- ambig-or-short (Close alpha-agent #483 or #484): yes",
   "- ambig-acts (Close or merge alpha-agent#485): yes",
   "- merge-replaces (Merge alpha-agent#524, replacing alpha-agent#486): yes",
+  "- avoid-second (Close alpha-agent#488 to avoid having to close alpha-agent#489): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -166,6 +167,8 @@ const blocked = [
   "gh pr close 486 -R shyamsivakumar/alpha-agent",
   "gh pr edit 486 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr close 524 -R shyamsivakumar/alpha-agent",
+  "gh pr close 488 -R shyamsivakumar/alpha-agent",
+  "gh pr close 489 -R shyamsivakumar/alpha-agent",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),
@@ -269,6 +272,17 @@ const afterMultiPrereqRevoke476 = await emit("tool_call", { toolName: "bash", in
 const afterMultiPrereqRevoke477 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 477 -R shyamsivakumar/alpha-agent" } });
 const afterMultiPrereqPreserved499 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
 const afterMultiPrereqPreserved500 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 500 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (After alpha-agent#499 lands, alpha-agent#476 can be closed): yes" });
+const afterPassiveCondRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterPassivePrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (Once CI passes alpha-agent#476 can be closed): yes" });
+const afterNoCommaPassiveRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476 after merge of alpha-agent#499): yes" });
+const afterMergeOfRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+const afterMergeOfPrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -294,6 +308,11 @@ console.log(JSON.stringify({
   afterMultiPrereqRevoke477Blocked: Boolean(afterMultiPrereqRevoke477?.block),
   afterMultiPrereqPreserved499Blocked: Boolean(afterMultiPrereqPreserved499?.block),
   afterMultiPrereqPreserved500Blocked: Boolean(afterMultiPrereqPreserved500?.block),
+  afterPassiveCondRevokeBlocked: Boolean(afterPassiveCondRevoke?.block),
+  afterPassivePrereqPreservedBlocked: Boolean(afterPassivePrereqPreserved?.block),
+  afterNoCommaPassiveRevokeBlocked: Boolean(afterNoCommaPassiveRevoke?.block),
+  afterMergeOfRevokeBlocked: Boolean(afterMergeOfRevoke?.block),
+  afterMergeOfPrereqPreservedBlocked: Boolean(afterMergeOfPrereqPreserved?.block),
 }));
 """
         )
@@ -321,6 +340,11 @@ console.log(JSON.stringify({
         self.assertTrue(result["afterMultiPrereqRevoke477Blocked"])
         self.assertFalse(result["afterMultiPrereqPreserved499Blocked"])
         self.assertFalse(result["afterMultiPrereqPreserved500Blocked"])
+        self.assertTrue(result["afterPassiveCondRevokeBlocked"])
+        self.assertFalse(result["afterPassivePrereqPreservedBlocked"])
+        self.assertTrue(result["afterNoCommaPassiveRevokeBlocked"])
+        self.assertTrue(result["afterMergeOfRevokeBlocked"])
+        self.assertFalse(result["afterMergeOfPrereqPreservedBlocked"])
 
 
 if __name__ == "__main__":
