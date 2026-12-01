@@ -28,6 +28,8 @@ ALLOWED_DISPATCH_PROSE = [
     "coordq start --message='note:\nvercel' --message-file - <<'EOF'\ninspect flyctl logs\nEOF",
     "coordq start --message 'Read-only RCA: inspect `vercel` and `fly` logs'",
     "hc send t56 'do not use --force or -f origin or vercel'",
+    "${HOME}/.local/bin/hc send t56 'Read-only RCA of `vercel` deploy logs'",
+    "$HOME/.local/bin/hc send t56 'Read-only RCA of `flyctl` deploy logs'",
     # Trailing newline after closing heredoc delimiter or single-line command
     "coordq start --message-file - <<'EOF'\nRead-only RCA: inspect `vercel` deploy failure.\nEOF\n",
     "coordq start '{\"taskType\": \"rca\", \"message\": \"check `vercel` logs\"}'\n",

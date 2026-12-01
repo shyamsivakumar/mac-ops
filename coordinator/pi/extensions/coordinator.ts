@@ -82,33 +82,31 @@ function checkClobber(cmd: string): string | undefined {
 // exact shapes are treated as payload: plain words plus single-quoted strings
 // (bash expands nothing inside '...'), optionally ending in a quoted-delimiter
 // heredoc whose first closing line is the last line. Anything else is checked in full.
-const WORD = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*'|\\\\')+";
+const WORD = "(?:[A-Za-z0-9_./:=@,+%-]|'[^']*'|\\\\')+";
 const BIN = "(?:" + H + "\\/\\.local\\/bin\\/)?";
-const CALL = new RegExp("^\\s*" + BIN + "(?:coordq|t3mcp|hc[ \\t]+send)(?:[ \\t]+" + WORD + ")*[ \\t]*");
+const CALL = new RegExp("^\\s*" + BIN + "(coordq|t3mcp|hc[ \\t]+send)((?:[ \\t]+" + WORD + ")*)[ \\t]*");
 const unqWord = (tok: string) => tok.replace(/'([^']*)'|\\'/g, (_, q) => (q !== undefined ? q : "'"));
 function dispatchText(cmd: string): string {
   const m = cmd.match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?(?:\\n([\\s\\S]*))?$"));
   if (!m) return cmd;
-  const delim = m[1], rest = m[2];
-  const head = (rest === undefined ? cmd : cmd.slice(0, cmd.length - rest.length - 1))
-    .replace(/<<[ \t]*'\w+'[ \t]*$/, "");
+  const cmdName = m[1], argText = m[2], delim = m[3], rest = m[4];
   if (!delim ? rest !== undefined && !/^\n*$/.test(rest) : rest === undefined) return cmd;
   if (delim) {
     const bodyLines = rest.replace(/\n+$/, "").split("\n");
     if (bodyLines.findIndex((line) => line === delim) !== bodyLines.length - 1) return cmd;
   }
-  const raw = head.match(new RegExp(WORD, "g")) || [];
+  const raw = argText.match(new RegExp(WORD, "g")) || [];
   const args = raw.map(unqWord);
-  const bin = path.basename(args[0] || "");
-  const out: string[] = [];
+  const isHc = cmdName.startsWith("hc");
+  const out: string[] = [cmdName];
   for (let i = 0; i < args.length; i++) {
     const a = args[i], prev = i > 0 ? args[i - 1] : "";
     const msgEq = /^--(?:message|msg)=/.test(a);
     const isPayload =
-      i > 0 && raw[i].includes("'") && (
+      raw[i].includes("'") && (
         msgEq || prev === "--message" || prev === "-m" ||
         (a.trimStart().startsWith("{") && a.trimEnd().endsWith("}")) ||
-        (bin === "hc" && i >= 3 && prev !== "-f" && !a.startsWith("-") && !a.startsWith("+refs/"))
+        (isHc && i >= 1 && prev !== "-f" && !a.startsWith("-") && !a.startsWith("+refs/"))
       );
     out.push(isPayload ? (msgEq ? a.slice(0, a.indexOf("=") + 1) + "''" : "''") : a);
   }
