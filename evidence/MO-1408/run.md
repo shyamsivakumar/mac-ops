@@ -38,12 +38,14 @@ test_partial_failure_missing_file_reports_error_and_checks_readable (tests.test_
 test_unreadable_lines_counted_and_skipped_multi_file_and_readonly (tests.test_ticket_spec_proof.InvariantCheckCliTests) ... ok
 test_clean_traces_and_attempt_ended_between_starts (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
 test_each_invariant_fires_on_violation (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
+test_malformed_shapes_and_huge_or_nonfinite_timestamps_never_crash (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
 test_post_attempt_end_replay_clears_i0_and_i4 (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
+test_pr_normalization_pass_before_queue_and_repeat_merge (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
 test_seeded_violations_exact_counts (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
 test_spec_data_and_purity (tests.test_ticket_spec_proof.TicketSpecUnitTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 0.182s
+Ran 10 tests in 0.160s
 
 OK
 ```

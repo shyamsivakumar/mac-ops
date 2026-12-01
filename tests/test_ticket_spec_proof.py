@@ -152,6 +152,36 @@ class TicketSpecUnitTests(unittest.TestCase):
         self.assertEqual(after["I4"], 0)
         self.assertEqual(after["I6"], 0)
 
+    def test_pr_normalization_pass_before_queue_and_repeat_merge(self):
+        # Int and string PR ids share one history across verdict, merge, close, and stale-head checks.
+        clean_mixed_pr = [
+            _ev(1, "gate_verdict", "o/r", pr=12, head="a" * 40, data={"verdict": "PASS"}),
+            _ev(2, "merged", "o/r", pr="12", head="a" * 40),
+            _ev(3, "merged", "o/r", pr=12, head="a" * 40),
+            _ev(4, "ticket_closed", "o/r", ticket=12, pr=12, head="a" * 40),
+        ]
+        self.assertIn(None, ticket_spec.TRANSITIONS["pr"]["gate_verdict:PASS"][0])
+        self.assertEqual(ticket_spec.check(clean_mixed_pr), [])
+        stale_mixed_pr = [
+            _ev(1, "gate_queued", "o/r", pr=13, head="a" * 40),
+            _ev(2, "fix_sent", "o/r", pr="13", head="b" * 40),
+            _ev(3, "gate_verdict", "o/r", pr=13, head="a" * 40, data={"verdict": "PASS"}),
+        ]
+        self.assertEqual([v["invariant"] for v in ticket_spec.check(stale_mixed_pr)], ["I2"])
+        # Unapproved repeated merge still flags I1 rather than marking the head merged.
+        unapproved = [_ev(1, "merged", "o/r", pr=14, head="c" * 40),
+                      _ev(2, "merged", "o/r", pr=14, head="c" * 40)]
+        self.assertEqual([v["invariant"] for v in ticket_spec.check(unapproved)], ["I1", "I1"])
+
+    def test_malformed_shapes_and_huge_or_nonfinite_timestamps_never_crash(self):
+        bad_rows = [
+            {"ts": 10**400, "event": "merged_outside_lane", "repo": "o/r", "pr": 1},
+            {"ts": float("inf"), "event": "merged_outside_lane", "repo": "o/r", "pr": 2},
+            {"ts": 1, "event": "gate_queued", "repo": "o/r", "pr": [12], "head": "a" * 40},
+            {"ts": 2, "event": "ticket_started", "repo": ["o/r"], "ticket": 1},
+        ]
+        self.assertEqual(ticket_spec.check(bad_rows), [])
+
 
 class InvariantCheckCliTests(unittest.TestCase):
     def test_last_two_months_calendar_boundaries(self):
@@ -175,6 +205,9 @@ class InvariantCheckCliTests(unittest.TestCase):
                 + b"\xff\xfe\n"
                 + b"[]\n"
                 + (json.dumps({"ts": 101, "repo": "o/r"}) + "\n").encode()
+                + b'{"ts": 1e999, "event": "merged_outside_lane", "repo": "o/r", "pr": 99}\n'
+                + ('{"ts": ' + "9" * 400 + ', "event": "merged_outside_lane", "repo": "o/r", "pr": 98}\n').encode()
+                + b'{"ts": 102, "event": "gate_queued", "repo": "o/r", "pr": [12], "head": "abcd"}\n'
             )
             p2.write_text(
                 "\n".join(json.dumps(r) for r in [
@@ -188,9 +221,9 @@ class InvariantCheckCliTests(unittest.TestCase):
             res = subprocess.run([sys.executable, str(CHECKER), "--json", str(p1), str(p2)],
                                  capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
-            report = json.loads(res.stdout)
+            report = json.loads(res.stdout, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
             self.assertEqual(report["events"], 5)
-            self.assertEqual(report["skipped"], 4)
+            self.assertEqual(report["skipped"], 7)
             self.assertEqual(report["invariants"]["I0"]["count"], 3)
             self.assertEqual(len(report["invariants"]["I0"]["examples"]), 2)
             self.assertEqual(report["invariants"]["I4"]["count"], 1)
@@ -198,7 +231,7 @@ class InvariantCheckCliTests(unittest.TestCase):
             txt = subprocess.run([sys.executable, str(CHECKER), str(p1), str(p2)],
                                  capture_output=True, text=True, check=False)
             self.assertEqual(txt.returncode, 0)
-            self.assertIn("skipped: 4", txt.stdout)
+            self.assertIn("skipped: 7", txt.stdout)
             self.assertEqual(txt.stdout.count("e.g."), 3)
             # Read-only guarantee: no marker/lock files created in journal dir.
             self.assertEqual(sorted(os.listdir(tmp)), before_files)

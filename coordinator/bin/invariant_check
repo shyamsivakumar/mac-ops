@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only journal invariant checker using ticket_spec."""
-import argparse, collections, datetime, json, math, os, sys, time
+import argparse, collections, datetime, json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import journal, ticket_spec
 
@@ -11,18 +11,17 @@ def last_two_months(directory, now=None):
 
 def load_events(paths, explicit=False):
     events, read_files, skipped, errors = [], [], 0, 0
+    bad_const = lambda t: (_ for _ in ()).throw(ValueError(t))
     for path in paths:
-        if not explicit and not os.path.exists(path):
-            continue
+        if not explicit and not os.path.exists(path): continue
         try:
             with open(path, "rb") as fh:
                 read_files.append(path)
                 for raw in fh:
-                    if not raw.strip():
-                        continue
-                    try: row = json.loads(raw.decode("utf-8"))
+                    if not raw.strip(): continue
+                    try: row = json.loads(raw.decode("utf-8"), parse_constant=bad_const)
                     except (UnicodeDecodeError, ValueError): row = None
-                    if isinstance(row, dict) and isinstance(row.get("event"), str): events.append(row)
+                    if ticket_spec.valid_row(row): events.append(row)
                     else: skipped += 1
         except OSError as exc:
             print(f"invariant_check: cannot read {path}: {exc}", file=sys.stderr)
@@ -31,7 +30,7 @@ def load_events(paths, explicit=False):
 
 def _fmt_example(row):
     ts, when = row.get("ts"), "?"
-    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+    if ts is not None:
         try: when = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
         except (OverflowError, OSError, ValueError): pass
     extras = [s for ok, s in ((row.get("ticket") is not None, f"#{row.get('ticket')}"),
@@ -41,8 +40,7 @@ def _fmt_example(row):
 
 def build_report(events, files, skipped):
     grouped = collections.defaultdict(list)
-    for row in ticket_spec.check(events):
-        grouped[row["invariant"]].append(row)
+    for row in ticket_spec.check(events): grouped[row["invariant"]].append(row)
     inv = {c: {"description": d, "count": len(grouped[c]), "examples": grouped[c][:2]}
            for c, d in ticket_spec.INVARIANTS.items()}
     return {"events": len(events), "skipped": skipped, "files": files,
@@ -57,14 +55,12 @@ def main(argv=None):
     base = a.directory or os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR)
     events, files, skipped, errors = load_events(a.paths or last_two_months(base), explicit=bool(a.paths))
     report = build_report(events, files, skipped)
-    if a.as_json:
-        print(json.dumps(report, indent=2))
+    if a.as_json: print(json.dumps(report, indent=2, allow_nan=False))
     else:
         print(f"events: {report['events']}  skipped: {report['skipped']}  violations: {report['total_violations']}")
         for code, info in report["invariants"].items():
             print(f"{code}  {info['count']:5d}  {info['description']}")
-            for ex in info["examples"]:
-                print(f"    e.g. {_fmt_example(ex)}")
+            for ex in info["examples"]: print(f"    e.g. {_fmt_example(ex)}")
     return 1 if errors else 0
 
 if __name__ == "__main__":
