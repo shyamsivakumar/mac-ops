@@ -45,6 +45,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
@@ -58,6 +59,7 @@ MUTE_SECONDS = 4 * 60 * 60
 DECISIONS_PATH = os.environ.get("COORDINATOR_DECISIONS", "/Users/shyamsivakumar/Code/coordinator/decisions.json")
 # The key of the mute state inside the state file.
 STATE_KEY = "alarms"
+_STATE = threading.local()
 # The minutes of a quiet log and the minutes of a stuck run change on
 # every tick, so they are not part of the cause. The idle tick count of a
 # stall is the same: a stall that is reported on the fourth tick is the
@@ -287,6 +289,13 @@ def board_for(decisions, alarm_id):
                 or Path(decisions).with_name("mac-ops-owner.json"))
 
 
+def _has_alarm(path, alarm_id):
+    _, board = read_board(Path(path))
+    return board is not None and any(
+        isinstance(e, dict) and e.get("id") == alarm_id for e in board["items"]
+    )
+
+
 def route_update(decisions, alarm_id, action, item=None):
     """board_update on the board the id belongs to, clearing any stale copy.
 
@@ -298,12 +307,14 @@ def route_update(decisions, alarm_id, action, item=None):
     if target == Path(decisions):
         return board_update(decisions, alarm_id, action, item)
     owned = {"owner": OWNER_SESSION, **item} if item else item
+    on_target = action != "raise" and _has_alarm(target, alarm_id)
     if board_update(target, alarm_id, action, owned, create=True) != "wrote":
         return "failed"
-    return clear_stale(decisions, alarm_id)
+    stale_action = "migrate" if action == "raise" or on_target else "remove"
+    return clear_stale(decisions, alarm_id, action=stale_action)
 
 
-def clear_stale(decisions, alarm_id, attempts=5):
+def clear_stale(decisions, alarm_id, attempts=5, action="remove"):
     """Take an id off the decisions board when it is still there.
 
     The board is replaced only when its bytes still match the read, under
@@ -320,7 +331,7 @@ def clear_stale(decisions, alarm_id, attempts=5):
             if board is None or not any(
                     isinstance(e, dict) and e.get("id") == alarm_id for e in board["items"]):
                 return "wrote"
-            result = swap_alarm(path, alarm_id, "remove", None)
+            result = swap_alarm(path, alarm_id, action, None)
             if result != "retry":
                 return result
         return "failed"
@@ -341,11 +352,15 @@ def migrate_stale(decisions, alarm_id):
     return route_update(decisions, alarm_id, "raise", held[0])
 
 
+def _log_unreadable(path):
+    sys.stderr.write(f"alarms: board unreadable ({path}); keeping existing behavior for this pass\n")
+
+
 def read_board(path):
     """Return (the board's bytes, the board) or (bytes, None)."""
     try:
         before = path.read_bytes()
-    except FileNotFoundError:
+    except OSError:
         return b"", None
     try:
         board = json.loads(before)
@@ -381,13 +396,22 @@ def alarm_event(board, alarm_id, action, item):
     held = next((e for e in board["items"]
                  if isinstance(e, dict) and e.get("id") == alarm_id), None)
     if action == "raise" and item is not None:
-        return ("alarm_raised", item.get("group")) if alarm_shape(held) != alarm_shape(item) else None
-    return ("alarm_withdrawn", held.get("group")) if held is not None else None
+        return ("alarm_raised", item.get("group")) if held is None else None
+    if action == "migrate" or held is None:
+        return None
+    reason = getattr(_STATE, "remove_reason", None) or "healed"
+    return ("alarm_withdrawn", held.get("group"), reason)
 
 
 def journal_alarm(path, alarm_id, event):
-    if event is not None:
-        journal.emit(event[0], "alarms", alarm=alarm_id, board=str(path), group=event[1])
+    if event is None:
+        return
+    fields = {"alarm": alarm_id, "board": str(path), "group": event[1]}
+    if event[0] == "alarm_withdrawn":
+        reason = event[2] if len(event) > 2 else "healed"
+        fields["healed"] = reason == "healed"
+        fields["reason"] = reason
+    journal.emit(event[0], "alarms", **fields)
 
 
 def write_alarm(path, alarm_id, action, item, create=False):
@@ -398,6 +422,7 @@ def write_alarm(path, alarm_id, action, item, create=False):
             return True
         board = {"items": []}
     if board is None:
+        _log_unreadable(path)
         return False
     event = alarm_event(board, alarm_id, action, item)
     board, _ = change_board(board, alarm_id, action, item)
@@ -416,6 +441,7 @@ def swap_alarm(path, alarm_id, action, item):
     "retry" or "failed"."""
     before, board = read_board(path)
     if board is None:
+        _log_unreadable(path)
         return "failed"
     event = alarm_event(board, alarm_id, action, item)
     board, _ = change_board(board, alarm_id, action, item)
@@ -439,6 +465,45 @@ def swap_alarm(path, alarm_id, action, item):
         return "wrote"
     except OSError:
         return "failed"
+
+
+def reconcile(decisions, active, managed=None):
+    """Sync one pass of active alarms: raise once while open, heal on clear."""
+    if not isinstance(active, dict):
+        sys.stderr.write("alarms: invalid active alarm map\n")
+        return "failed"
+    if isinstance(managed, (str, bytes)):
+        sys.stderr.write("alarms: invalid managed alarm set\n")
+        return "failed"
+    to_raise = {aid: {**item, "id": aid} for aid, item in active.items() if isinstance(item, dict)}
+    to_heal = {aid for aid, item in active.items() if item is None}
+    ok = len(to_raise) + len(to_heal) == len(active)
+    if not ok:
+        sys.stderr.write("alarms: invalid active alarm item\n")
+    if callable(managed):
+        boards = list(dict.fromkeys((Path(decisions), board_for(decisions, "x-MO-0"))))
+        for path in boards:
+            _, board = read_board(path)
+            if board is None:
+                if path == Path(decisions) or path.exists():
+                    _log_unreadable(path)
+                    ok = False
+                continue
+            for entry in board["items"]:
+                aid = entry.get("id") if isinstance(entry, dict) else None
+                if aid and managed(aid) and aid not in to_raise:
+                    to_heal.add(aid)
+    elif managed is not None:
+        for aid in managed:
+            if aid not in to_raise:
+                to_heal.add(aid)
+    for aid in sorted(to_heal):
+        if route_update(decisions, aid, "remove") != "wrote":
+            ok = False
+    for aid, item in to_raise.items():
+        if route_update(decisions, aid, "raise", item) != "wrote":
+            ok = False
+    return "wrote" if ok else "failed"
 
 
 def write_board(path, board):
@@ -643,10 +708,14 @@ def decide_and_publish(alarm_id, cause, publish):
             # one.
         except (OSError, ValueError):
             action = "unchecked"
+        previous = getattr(_STATE, "remove_reason", None)
+        _STATE.remove_reason = "acked" if action == "quiet" else None
         try:
             return publish(action) or action
         except OSError:
             return "failed"
+        finally:
+            _STATE.remove_reason = previous
     finally:
         drop_lock(handle)
 
