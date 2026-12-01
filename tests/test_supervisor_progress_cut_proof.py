@@ -151,23 +151,23 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
             )
             self.assertTrue(any("tool-silence" in line for line in written_16))
 
-        # Parallel tool batch: sibling tool completed while slow command_execution is still running.
+        # Completed latest sibling tool uses 10-min model silence even if an older item still reports running.
         parallel_items = [
             {"position": 0, "runId": "run:tp", "type": "user_message", "status": "completed", "updatedAt": _iso(origin)},
             {"position": 5, "runId": "run:tp", "type": "command_execution", "status": "running", "updatedAt": _iso(tool_at)},
             {"position": 6, "runId": "run:tp", "type": "dynamic_tool", "status": "completed", "updatedAt": _iso(tool_at + timedelta(seconds=10))},
         ]
         parallel_payload = _read_payload("run:tp", origin, parallel_items)
-        state_p14 = {"handled": [], "wrapped": {}, "wrapped_at": {}, "finalized": []}
-        actions_p14, _, _, _ = self._run_handle(tool_at + timedelta(minutes=14), thread, state_p14, parallel_payload)
-        self.assertEqual(actions_p14, [], "parallel running tool was cut at 14 min")
-        state_p16 = {"handled": [], "wrapped": {}, "wrapped_at": {}, "finalized": []}
-        actions_p16, _, _, _ = self._run_handle(tool_at + timedelta(minutes=16), thread, state_p16, parallel_payload)
-        self.assertEqual(
-            actions_p16,
-            [("t3_thread_interrupt", {"threadId": "th-tool", "runId": "run:tp"})],
-            "parallel running tool was not cut at 16 min",
+        state_p11 = {"handled": [], "wrapped": {}, "wrapped_at": {}, "finalized": []}
+        actions_p11, _, written_p11, _ = self._run_handle(
+            tool_at + timedelta(minutes=11), thread, state_p11, parallel_payload
         )
+        self.assertEqual(
+            actions_p11,
+            [("t3_thread_interrupt", {"threadId": "th-tool", "runId": "run:tp"})],
+            "completed latest sibling tool silent 11 min was not cut for model silence",
+        )
+        self.assertTrue(any("model-silence" in line for line in written_p11))
 
         # Completed tool call uses 10-min model silence, not 15-min tool silence.
         done_items = [
@@ -193,6 +193,10 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
             _read_payload("run:u3", origin, []),
             _read_payload("run:u4", origin, [{"position": 1, "runId": "run:old", "type": "reasoning", "status": "completed", "updatedAt": _iso(origin - timedelta(hours=2))}]),
             _read_payload("run:u5", origin, [{"position": 1, "runId": "run:u5", "type": "reasoning", "status": "completed", "updatedAt": "not-a-timestamp"}]),
+            _read_payload("run:u6", origin, [
+                {"position": 1, "runId": "run:u6", "type": "reasoning", "status": "completed", "updatedAt": _iso(origin)},
+                {"position": 2, "runId": "run:u6", "type": "command_execution", "status": "running"},
+            ]),
         ]
 
         for idx, payload in enumerate(bad_payloads):
@@ -222,6 +226,7 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
         threads = [
             {"threadId": "th-err", "title": "MO-1409 subprocess error", "status": "running", "message": ""},
             {"threadId": "th-bad-json", "title": "MO-1409 malformed payload", "status": "running", "message": ""},
+            {"threadId": "th-no-start", "title": "MO-1409 missing startedAt", "status": "running", "message": ""},
             {"threadId": "th-stalled", "title": "MO-1409 stalled sibling", "status": "running", "message": ""},
         ]
         actions = []
@@ -240,6 +245,8 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, "t3mcp", stderr="connection refused")
                 if tid == "th-bad-json":
                     return {"recentRuns": [{"runId": "run:bad", "status": "running", "startedAt": "bogus-date"}]}
+                if tid == "th-no-start":
+                    return {"recentRuns": [{"runId": "run:nostart", "status": "running"}]}
                 return _read_payload(
                     "run:stalled",
                     origin,
@@ -266,6 +273,7 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
         err_text = stderr.getvalue()
         self.assertIn("th-err", err_text)
         self.assertIn("th-bad-json", err_text)
+        self.assertIn("th-no-start", err_text)
 
     def test_mid_wait_state_changes_completed_and_heavy_busy(self):
         origin = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)

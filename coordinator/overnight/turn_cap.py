@@ -129,35 +129,33 @@ def ticket_start(runs):
 def latest_item_state(items, run_id, started):
     if not isinstance(items, list):
         return None, False
-    candidates = []
+    relevant = []
     for idx, item in enumerate(items):
-        if not isinstance(item, dict) or item.get("type") in IGNORED_ITEM_TYPES:
+        if not isinstance(item, dict):
+            return None, False
+        if item.get("type") in IGNORED_ITEM_TYPES:
             continue
         item_run = item.get("runId")
         if item_run is not None and item_run != run_id:
             continue
+        pos = item.get("position")
+        has_pos = isinstance(pos, int) and not isinstance(pos, bool)
         try:
             ts = parse_time(item.get("updatedAt"))
         except ValueError:
+            ts = None
+        if item_run is None and ts is not None and ts < started:
             continue
-        if item_run is None and ts < started:
-            continue
-        pos = item.get("position")
-        has_pos = isinstance(pos, int) and not isinstance(pos, bool)
-        key = (1 if has_pos else 0, pos if has_pos else 0, ts, idx)
-        candidates.append((key, ts, item))
-    if not candidates:
+        relevant.append((has_pos, pos if has_pos else idx, ts, item))
+    if not relevant:
         return None, False
-    last_activity = max(started, max(ts for _, ts, _ in candidates))
-    last_non_tool = max(
-        (key for key, _, it in candidates if it.get("type") not in TOOL_ITEM_TYPES),
-        default=None,
-    )
-    tool_in_progress = any(
-        it.get("type") in TOOL_ITEM_TYPES
-        and it.get("status") in IN_PROGRESS_STATUSES
-        and (last_non_tool is None or key > last_non_tool)
-        for key, _, it in candidates
+    latest = max(relevant, key=lambda row: (row[0], row[1], row[2] or started))
+    if latest[2] is None:
+        return None, False
+    last_activity = max(started, max(row[2] for row in relevant if row[2] is not None))
+    tool_in_progress = (
+        latest[3].get("type") in TOOL_ITEM_TYPES
+        and latest[3].get("status") in IN_PROGRESS_STATUSES
     )
     return last_activity, tool_in_progress
 
@@ -180,11 +178,13 @@ def current_run(cli, read_tool, thread):
         raise ValueError("thread read missing recentRuns list")
     running = [r for r in data["recentRuns"] if isinstance(r, dict) and r.get("status") == "running"]
     run = max(running, key=lambda r: r.get("ordinal") or 0, default=None)
-    if run and run.get("startedAt"):
-        started = parse_time(run["startedAt"])
-        last_item_at, tool_in_progress = latest_item_state(data.get("items"), run["runId"], started)
-        return run["runId"], run.get("ordinal") or 0, started, last_item_at, tool_in_progress
-    return None
+    if run is None:
+        return None
+    if not run.get("startedAt"):
+        raise ValueError("running run missing startedAt")
+    started = parse_time(run["startedAt"])
+    last_item_at, tool_in_progress = latest_item_state(data.get("items"), run["runId"], started)
+    return run["runId"], run.get("ordinal") or 0, started, last_item_at, tool_in_progress
 
 
 def log_hit(harness, thread, run_id, minutes, dry_run, kind="hit", detail=None):
