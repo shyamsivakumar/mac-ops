@@ -163,6 +163,9 @@ const msg = [
   "- threads-558 (Close [alpha-agent#558](https://github.com/shyamsivakumar/alpha-agent/pull/558) (review threads)): yes",
   "- close-link-559 (Close [alpha-agent#559](https://github.com/shyamsivakumar/alpha-agent/pull/559)): yes",
   "- conflict-560 (Merge [alpha-agent#560](https://github.com/shyamsivakumar/alpha-agent/pull/560) conflicts): yes",
+  "- close-links-batch (Close [alpha-agent#561](https://github.com/shyamsivakumar/alpha-agent/pull/561) and [alpha-agent#562](https://github.com/shyamsivakumar/alpha-agent/pull/562); [scripture-scroll#89](https://github.com/shyamsivakumar/scripture-scroll/pull/89)): yes",
+  "- close-links-mismatch (Close [alpha-agent#565](https://github.com/shyamsivakumar/alpha-agent/pull/565) and [alpha-agent#566](https://github.com/other-org/alpha-agent/pull/566)): yes",
+  "- close-link-frag (Close [alpha-agent#567](https://github.com/shyamsivakumar/alpha-agent/pull/567#discussion_r99)): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -176,6 +179,9 @@ const allowed = [
   "gh pr edit 542 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 544 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr close 559 -R shyamsivakumar/alpha-agent",
+  "gh pr close 561 -R shyamsivakumar/alpha-agent",
+  "gh pr close 562 -R shyamsivakumar/alpha-agent",
+  "gh pr close 89 -R shyamsivakumar/scripture-scroll",
 ];
 const blocked = [
   "gh pr close 476 -R shyamsivakumar/alpha-agent",
@@ -234,6 +240,10 @@ const blocked = [
   "gh pr close 557 -R shyamsivakumar/alpha-agent",
   "gh pr close 558 -R shyamsivakumar/alpha-agent",
   "gh pr edit 560 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 565 -R shyamsivakumar/alpha-agent",
+  "gh pr close 566 -R shyamsivakumar/alpha-agent",
+  "gh pr close 566 -R other-org/alpha-agent",
+  "gh pr close 567 -R shyamsivakumar/alpha-agent",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),

@@ -105,9 +105,9 @@ const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|
 const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i, CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i, LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
 const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:(?:please|then)\s+)?(?:close|closing|merge|land|remove|unlabel|keep|leave|hold|don['’]?t|do\s+not)\b)/i;
 const LEAD = "(?:(?:please|then|ok\\s+to|ready\\s+to|go\\s+ahead\\s+and|approve(?:\\s+to)?|can\\s+we|should\\s+we)\\s+)?", SAFE_AFTER = /^(?:\s*\((?:(?:superseded|replaced)\s+by\s+[^)]+|duplicate\s+of\s+[^)]+|[A-Z]+-\d+)\)|\s*,\s*(?:replacing|superseding)\s+\S+(?:\s*#\d+)?)?\s*[.!?]?\s*$/i;
-const GRANT_CLOSE = new RegExp(`^\\s*${LEAD}(?:close|drop)(?:\\s+(?:the|this|these|two|three|\\d+|superseded|stale|duplicate|obsolete|old|open|remaining|product|pull\\s+requests?|prs?))*\\s*:?\\s*\\[?$`, "i"), GRANT_UNLABEL = new RegExp(`^\\s*${LEAD}(?:(?:merge|land|unlabel)(?:\\s+(?:the|this|these|two|three|\\d+|ready|passing|approved|product|pull\\s+requests?|prs?))*|remove(?:\\s+the)?\\s+(?:merge:shyam-review|shyam-review|review)(?:\\s+label)?(?:\\s+(?:from|on|off))?(?:\\s+(?:the|this|these|pull\\s+requests?|prs?))*)\\s*:?\\s*\\[?$`, "i");
+const GRANT_CLOSE = new RegExp(`^\\s*${LEAD}(?:close|drop)(?:\\s+(?:the|this|these|two|three|\\d+|superseded|stale|duplicate|obsolete|old|open|remaining|product|pull\\s+requests?|prs?))*\\s*:?\\s*$`, "i"), GRANT_UNLABEL = new RegExp(`^\\s*${LEAD}(?:(?:merge|land|unlabel)(?:\\s+(?:the|this|these|two|three|\\d+|ready|passing|approved|product|pull\\s+requests?|prs?))*|remove(?:\\s+the)?\\s+(?:merge:shyam-review|shyam-review|review)(?:\\s+label)?(?:\\s+(?:from|on|off))?(?:\\s+(?:the|this|these|pull\\s+requests?|prs?))*)\\s*:?\\s*$`, "i");
 const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; }, grantPreActs = (s: string) => [...(GRANT_CLOSE.test(s) ? ["close"] : []), ...(GRANT_UNLABEL.test(s) ? ["unlabel"] : [])];
-const stripLink = (gm: RegExpMatchArray, tail: string) => { const full = gm[1].includes("/") ? gm[1].toLowerCase() : `shyamsivakumar/${gm[1].toLowerCase()}`, n = gm[2].match(/^#(\d+)$/)?.[1]; return n ? tail.replace(/^\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#][^)]*)?\)/i, (s, r, p) => r.toLowerCase() === full && p === n ? "" : s) : tail; };
+const normMd = (t: string) => t.replace(/\[([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*#(\d+)\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\/?\)/gi, (s, ref, n, r, p) => (ref.includes("/") ? ref : `shyamsivakumar/${ref}`).toLowerCase() === r.toLowerCase() && p === n ? `${ref}#${n}` : s);
 
 function applyDecisionApprovals(text: string, approved: Set<string>): void {
   const trimmed = (text || "").replace(/\r\n?/g, "\n").trimStart();
@@ -115,7 +115,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
   for (const line of trimmed.split("\n").slice(1)) {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
-    const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title), clauses = title.split(CLAUSE_SPLIT);
+    const [, cardId, rawTitle, answer] = m, title = normMd(rawTitle), grant = PURE_YES.test(answer) && !COND_WORD.test(title), clauses = title.split(CLAUSE_SPLIT);
     let prevActs: string[] = [], cardNum = cardId.match(/-(\d+)$/)?.[1], ansActs = decisionActions(answer), fallbackActs = decisionActions(title).length || clauses.length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
     for (const clause of clauses) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
@@ -132,8 +132,8 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
           if (LIST_SEP.test(gap)) targets.push(matches[k]); else break;
         }
         const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
-        const rest = stripLink(m0, clause.slice(endOf(m0))), last = targets[targets.length - 1], after = stripLink(last, clause.slice(endOf(last)));
-        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && (fallbackActs[0] === "unlabel" ? /^(?:\s*passed(?:\s+(?:its|the)\s+gate|\s+(?:all\s+)?(?:\d+\s+)?(?:(?:pr|ci)\s+)?checks?)(?:\s+(?:on|at)\s+[0-9a-f]{7,40})?)?\s*[.!?]?\s*$/i : /^\s*[.!?]?\s*$/).test(rest);
+        const rest = clause.slice(endOf(m0)), after = clause.slice(endOf(targets[targets.length - 1]));
+        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:(?:pr|pull\s+request)\s+)?$/i.test(pre0) && (fallbackActs[0] === "unlabel" ? /^(?:\s*passed(?:\s+(?:its|the)\s+gate|\s+(?:all\s+)?(?:\d+\s+)?(?:(?:pr|ci)\s+)?checks?)(?:\s+(?:on|at)\s+[0-9a-f]{7,40})?)?\s*[.!?]?\s*$/i : /^\s*[.!?]?\s*$/).test(rest);
         const gPre = grantPreActs(pre0), useActs = acts.length === 1 ? (gPre.length === 1 && gPre[0] === acts[0] && SAFE_AFTER.test(after) ? (prevActs = gPre) : []) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
         if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(after)) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
