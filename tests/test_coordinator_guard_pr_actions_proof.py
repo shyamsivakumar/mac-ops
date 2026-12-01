@@ -128,6 +128,7 @@ const msg = [
   "Decisions:",
   "- close-after (Close alpha-agent#476 after alpha-agent#519 merges): yes",
   "- after-first (After alpha-agent#520 merges, close alpha-agent#477): yes",
+  "- cond-answer (Close alpha-agent#487): yes, once alpha-agent#525 lands",
   "- close-sup (Close alpha-agent#478 (superseded by alpha-agent#521)): yes",
   "- close-prose-semi (Close alpha-agent#479; alpha-agent#522 is still open): yes",
   "- neg-clause (Do not close alpha-agent#480; merge alpha-agent#523): yes",
@@ -138,18 +139,20 @@ const msg = [
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
-  "gh pr close 476 -R shyamsivakumar/alpha-agent",
-  "gh pr close 477 -R shyamsivakumar/alpha-agent",
   "gh pr close 478 -R shyamsivakumar/alpha-agent",
   "gh pr close 479 -R shyamsivakumar/alpha-agent",
   "gh pr edit 523 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 524 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 const blocked = [
+  "gh pr close 476 -R shyamsivakumar/alpha-agent",
+  "gh pr close 477 -R shyamsivakumar/alpha-agent",
+  "gh pr close 487 -R shyamsivakumar/alpha-agent",
   "gh pr close 519 -R shyamsivakumar/alpha-agent",
   "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr close 520 -R shyamsivakumar/alpha-agent",
   "gh pr edit 520 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 525 -R shyamsivakumar/alpha-agent",
   "gh pr close 521 -R shyamsivakumar/alpha-agent",
   "gh pr close 522 -R shyamsivakumar/alpha-agent",
   "gh pr close 480 -R shyamsivakumar/alpha-agent",

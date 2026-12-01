@@ -103,7 +103,8 @@ const CLOSE_ACT = /\b(?:close|closing|superseded|drop)\b/i;
 const UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
 const NEGATE_ANS = /\b(?:no|not|don'?t|never|cancel|hold|holding|skip|stop|reject|revoke)\b/i;
 const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke)\b/i;
-const SUBORD_PRE = /\b(?:after|before|once|until|unless|when|while|if|because|since|instead\s+of|rather\s+than|via|waiting\s+on|depends?\s+on|blocked\s+by|replaced\s+by|superseded\s+by)\b/i;
+const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on))\b/i;
+const CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i;
 const LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
 const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:close|closing|merge|land|remove|unlabel)\b)/i;
 const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; };
@@ -117,6 +118,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const [, cardId, title, answer] = m;
     const grant = /^yes(?=$|[\s,.;!])/i.test(answer) && !NEGATE_ANS.test(answer);
     if (!grant && !NEGATE_ANS.test(answer)) continue;
+    if (grant && (COND_WORD.test(title) || COND_WORD.test(answer))) continue;
     const fallbackActs = decisionActions(`${cardId} ${title} ${answer}`);
     let prevActs: string[] = [];
     for (const clause of title.split(CLAUSE_SPLIT)) {
@@ -132,7 +134,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
         if (acts.length === 1) { prevActs = acts; useActs = acts; }
         else if (prevActs.length === 1) useActs = (matches.every((g, i) => i === 0 ? !clause.slice(0, g.index!).trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!))) && !clause.slice(endOf(matches[matches.length - 1])).trim()) ? prevActs : [];
         else if (fallbackActs.length === 1 && !prevActs.length) useActs = fallbackActs;
-        if (useActs.length !== 1 || SUBORD_PRE.test(clause.slice(0, matches[0].index!))) continue;
+        if (useActs.length !== 1 || CTX_PRE.test(clause.slice(0, matches[0].index!))) continue;
         targets = [matches[0]];
         let ambig = false;
         for (let k = 1; k < matches.length; k++) {
