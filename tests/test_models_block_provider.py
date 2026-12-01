@@ -164,20 +164,25 @@ class RiskyRoutingOrderTest(unittest.TestCase):
     def test_risky_rca_design_hard_builds_lead_with_sol_max_then_neon(self):
         for task_type in ("risky", "rca", "design", "hard"):
             ordered = models.in_order("build", task_type=task_type)
-            self.assertEqual([e["id"] for e in ordered], ["sol", "neon", "router", "cursor"])
+            self.assertEqual([e["id"] for e in ordered], ["sol", "neon", "opus", "router", "cursor"])
             self.assertEqual(
                 ordered[0]["selection"],
                 {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]},
             )
             self.assertEqual(ordered[1]["selection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
             self.assertEqual(ordered[1]["vendor"], "google")
+            self.assertEqual(ordered[2]["selection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+            self.assertEqual(ordered[2]["vendor"], "anthropic")
 
     def test_standard_types_and_fixes_and_reviews_and_no_kimi(self):
         for task_type in ("standard", "chore", "quick", "ui", "research"):
-            self.assertEqual([e["id"] for e in models.in_order("build", task_type=task_type)], ["router", "cursor", "terra"])
+            self.assertEqual(
+                [e["id"] for e in models.in_order("build", task_type=task_type)],
+                ["router", "cursor", "terra", "sonnet", "carbon"],
+            )
         for task_type in (None, "standard", "risky", "rca", "design", "hard", "fix"):
             ordered = models.in_order("fix", task_type=task_type)
-            self.assertEqual([e["id"] for e in ordered], ["sol-max", "router", "cursor"])
+            self.assertEqual([e["id"] for e in ordered], ["sol-max", "router", "cursor", "sonnet", "carbon"])
             self.assertEqual(ordered[0]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
         # Reviews run on Astra only (2026-11-30); Opus is the fallback.
         self.assertEqual(
@@ -190,10 +195,13 @@ class RiskyRoutingOrderTest(unittest.TestCase):
         )
         for builder in ("gemini-4-neon", "morph/morph-kimik31", "grok-4.7"):
             self.assertEqual(models.reviewers([builder], blocked=set())[0]["id"], "astra-api")
-        # Kimi K3.1 stays out of build and fix chains, and out of reviews.
+        # Kimi K3.1 is third in Morph build/fix chains and stays out of reviews.
         for list_name in ("build", "fix"):
-            for entry in models.entries(list_name):
-                self.assertNotIn("kimik31", str(entry).lower())
+            router = models.router_entry(list_name)
+            for chain in router["chains"].values():
+                self.assertEqual(chain, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31"])
+        for entry in models.entries("review"):
+            self.assertNotIn("kimik31", str(entry).lower())
         # No per-key rotation: every key gets Astra first, so Opus runs only as a fallback.
         seen_vendors = {
             models.reviewers([], blocked=set(), key=f"gate:o/r#{i}:head{i}")[0]["vendor"]

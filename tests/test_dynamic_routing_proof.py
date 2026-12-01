@@ -52,13 +52,17 @@ class DynamicRoutingTest(unittest.TestCase):
         self.assertEqual(models.first_available("build", task_type="standard")["id"], "router")
         self.assertEqual(models.first_available("build", task_type="standard", active_counts={})["id"], "router")
 
-        # Wave 1: 1 active on router (1/3) spills next launch to idle cursor (0/2), then terra (0/2).
+        # Wave 1: 1 active on router (1/3) spills across idle cursor, terra, sonnet, carbon (0/2 each).
         counts = {"router:standard": 1}
         self.assertEqual(models.first_available("build", task_type="standard", active_counts=counts)["id"], "cursor")
         counts["cursor:default"] = 1
         self.assertEqual(models.first_available("build", task_type="standard", active_counts=counts)["id"], "terra")
         counts["codex:gpt-6.1-terra"] = 1
-        # Wave 2: router is at 1/3 (0.33) vs cursor 1/2 (0.5) and terra 1/2 (0.5) -> router wins next.
+        self.assertEqual(models.first_available("build", task_type="standard", active_counts=counts)["id"], "sonnet")
+        counts["claudeAgent:claude-sonnet-5-5"] = 1
+        self.assertEqual(models.first_available("build", task_type="standard", active_counts=counts)["id"], "carbon")
+        counts["antigravity:gemini-4-carbon"] = 1
+        # Wave 2: router is at 1/3 (0.33) vs 1/2 (0.5) on all other subscriptions -> router wins next.
         self.assertEqual(models.first_available("build", task_type="standard", active_counts=counts)["id"], "router")
 
         # Explicit preferred pin is always honored when unblocked, even if busy.
@@ -80,11 +84,24 @@ class DynamicRoutingTest(unittest.TestCase):
         )
 
     def test_first_available_counts_direct_pi_and_all_router_routes_against_router(self):
-        counts = {"router:rca": 1, "pi:morph-dsv41flash": 1, "cursor:default": 1, "codex:gpt-6.1-terra": 1}
+        counts = {
+            "router:rca": 1,
+            "pi:morph-dsv41flash": 1,
+            "cursor:default": 1,
+            "codex:gpt-6.1-terra": 1,
+            "claudeAgent:claude-sonnet-5-5": 1,
+            "antigravity:gemini-4-carbon": 1,
+        }
         # router load = 2/3 (0.67) > cursor 1/2 (0.5) -> cursor wins.
         self.assertEqual(models.first_available("build", task_type="standard", active_counts=counts)["id"], "cursor")
         # Even when all entries are at/above cap, least-utilized unblocked entry wins instead of stalling.
-        overloaded = {"router:standard": 4, "cursor:default": 2, "codex:gpt-6.1-terra": 3}
+        overloaded = {
+            "router:standard": 4,
+            "cursor:default": 2,
+            "codex:gpt-6.1-terra": 3,
+            "claudeAgent:claude-sonnet-5-5": 3,
+            "antigravity:gemini-4-carbon": 3,
+        }
         self.assertEqual(models.first_available("build", task_type="standard", active_counts=overloaded)["id"], "cursor")
 
     def test_selection_of_preserves_morph_prefix_for_router_chain_identities(self):
