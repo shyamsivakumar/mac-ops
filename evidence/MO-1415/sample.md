@@ -9,9 +9,9 @@ Command:
 python3 coordinator/bin/status_line.py
 ```
 
-Output (wall time: `0.192s`, well under the 2 s bar):
+Output (wall time: `0.188s`, well under the 2 s bar):
 ```text
-merges=77 gate=2 round_cap=14 stalled=31 blocked=5 waiting_shyam=closed-not-planned-AT-637(31m) unreadable=0
+merges=77 gate=1 round_cap=14 stalled=31 blocked=5 waiting_shyam=closed-not-planned-AT-637(37m) unreadable=0
 ```
 
 Command (`--json`):
@@ -19,9 +19,9 @@ Command (`--json`):
 python3 coordinator/bin/status_line.py --json
 ```
 
-Output (wall time: `0.193s`):
+Output (wall time: `0.187s`):
 ```json
-{"blocked_providers": 5, "merges": 77, "oldest_waiting_on_shyam": {"age_minutes": 31, "id": "closed-not-planned-AT-637"}, "open_prs_at_gate": 2, "round_cap_prs": 14, "stalled_attempts": 31, "unreadable_lines": 0}
+{"blocked_providers": 5, "merges": 77, "oldest_waiting_on_shyam": {"age_minutes": 37, "id": "closed-not-planned-AT-637"}, "open_prs_at_gate": 1, "round_cap_prs": 14, "stalled_attempts": 31, "unreadable_lines": 0}
 ```
 
 ## Red / Green proof (`python3 -m unittest tests.test_status_line_proof`)
@@ -43,6 +43,6 @@ test_mid_wait_state_changes (tests.test_status_line_proof.StatusLineProofTest) .
 test_no_writes_no_gh_no_model_and_fast_on_large_journal (tests.test_status_line_proof.StatusLineProofTest) ... ok
 test_partial_failure_unreadable_file_and_multi_month_span (tests.test_status_line_proof.StatusLineProofTest) ... ok
 
-Ran 6 tests in 0.279s
+Ran 6 tests in 0.278s
 OK
 ```

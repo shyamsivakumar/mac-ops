@@ -37,7 +37,7 @@ def count_blocked_providers(blocked_file, now):
     try:
         with open(blocked_file) as fh:
             data = json.load(fh, parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(tok)))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         print(f"status_line: provider block file unreadable: {exc}", file=sys.stderr)
         return 0
     blocked = data.get("blocked") if isinstance(data, dict) else None
@@ -62,7 +62,7 @@ def read_journal(journal_dir, cutoff, now):
                         continue
                     try:
                         row = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError):
+                    except (UnicodeDecodeError, ValueError, RecursionError):
                         unreadable += 1; continue
                     ts = _finite(row.get("ts")) if isinstance(row, dict) else None
                     if ts is None or not isinstance(row.get("event"), str) or not row["event"]:
@@ -77,24 +77,26 @@ def read_journal(journal_dir, cutoff, now):
 def summarize(journal_dir, blocked_file, now=None, hours=24.0, stall_minutes=120.0):
     now = time.time() if now is None else now
     rows, unreadable = read_journal(journal_dir, now - hours * 3600.0, now)
-    merges, at_gate, round_cap, open_att, stalled, app_w, dec_w = set(), {}, set(), {}, set(), {}, {}
+    merges, at_gate, round_cap, open_att, stalled, app_w, dec_w = set(), {}, {}, {}, set(), {}, {}
     for idx, row in enumerate(rows):
         ev, ts = row["event"], float(row["ts"])
         data = row.get("data") if isinstance(row.get("data"), dict) else {}
         repo = row.get("repo") if isinstance(row.get("repo"), str) and row.get("repo") else None
         pr, tk = _scalar(row.get("pr")), _scalar(row.get("ticket"))
         pr_key, tk_key = ((repo, pr) if repo and pr else None), ((repo, tk) if repo and tk else None)
-        if ev in ("merged", "merged_outside_lane"):
+        if ev in ("merged", "merged_outside_lane", "partial_merged"):
             merges.add(pr_key if pr_key is not None else ("row", idx))
         if pr_key:
-            if ev == "gate_queued": at_gate[pr_key] = _scalar(row.get("head"))
+            head = _scalar(row.get("head"))
+            if ev == "gate_queued": at_gate[pr_key] = head
             elif ev == "gate_verdict":
-                head, qhead = _scalar(row.get("head")), at_gate.get(pr_key)
+                qhead, rhead = at_gate.get(pr_key), round_cap.get(pr_key)
                 if pr_key in at_gate and (not head or not qhead or head == qhead): at_gate.pop(pr_key, None)
-                if str(data.get("verdict") or "").upper() == "PASS": round_cap.discard(pr_key)
+                if str(data.get("verdict") or "").upper() == "PASS" and pr_key in round_cap and (not head or not rhead or head == rhead):
+                    round_cap.pop(pr_key, None)
             elif ev in GATE_CLEARS: at_gate.pop(pr_key, None)
-            if ev == "round_cap": round_cap.add(pr_key)
-            elif ev in CAP_CLEARS: round_cap.discard(pr_key)
+            if ev == "round_cap": round_cap[pr_key] = head
+            elif ev in CAP_CLEARS: round_cap.pop(pr_key, None)
         if tk_key:
             if ev == "ticket_started": open_att[tk_key] = ts; stalled.discard(tk_key)
             elif ev in ("attempt_ended", "card_stopped"):

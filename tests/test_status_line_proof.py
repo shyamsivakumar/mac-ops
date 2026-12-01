@@ -162,6 +162,15 @@ class StatusLineProofTest(unittest.TestCase):
             {"ts": now - 1000, "event": "gate_queued", "repo": "o/r", "pr": 50, "head": "h1"},
             {"ts": now - 900, "event": "gate_queued", "repo": "o/r", "pr": 50, "head": "h2"},
             {"ts": now - 800, "event": "gate_verdict", "repo": "o/r", "pr": 50, "head": "h1", "data": {"verdict": "FAIL"}},
+            # Stale gate_verdict(PASS) on head a1 must not clear round_cap on head b2; matching PASS clears PR 52
+            {"ts": now - 1000, "event": "round_cap", "repo": "o/r", "pr": 51, "head": "b2"},
+            {"ts": now - 800, "event": "gate_verdict", "repo": "o/r", "pr": 51, "head": "a1", "data": {"verdict": "PASS"}},
+            {"ts": now - 1000, "event": "round_cap", "repo": "o/r", "pr": 52, "head": "c1"},
+            {"ts": now - 800, "event": "gate_verdict", "repo": "o/r", "pr": 52, "head": "c1", "data": {"verdict": "PASS"}},
+            # partial_merged alone counts once; merged + partial_merged on same PR still counts once
+            {"ts": now - 700, "event": "partial_merged", "repo": "o/r", "pr": 60},
+            {"ts": now - 690, "event": "merged", "repo": "o/r", "pr": 61},
+            {"ts": now - 680, "event": "partial_merged", "repo": "o/r", "pr": 61},
             # Stalled attempt restarted by fresh ticket_started clears stall
             {"ts": now - 4000, "event": "card_stopped", "repo": "o/r", "ticket": 200, "data": {"reason": "stall: 125m"}},
             {"ts": now - 300, "event": "ticket_started", "repo": "o/r", "ticket": 200},
@@ -176,6 +185,8 @@ class StatusLineProofTest(unittest.TestCase):
             write_jsonl(jdir / "events-2026-12.jsonl", rows)
             got = self.mod.summarize(str(jdir), str(Path(tmp) / "none.json"), now=now)
             self.assertEqual(got["open_prs_at_gate"], 1)
+            self.assertEqual(got["round_cap_prs"], 1)
+            self.assertEqual(got["merges"], 2)
             self.assertEqual(got["stalled_attempts"], 0)
             self.assertEqual(got["oldest_waiting_on_shyam"], {"id": "second", "age_minutes": 30})
 
@@ -187,6 +198,7 @@ class StatusLineProofTest(unittest.TestCase):
             write_jsonl(jdir / "events-2026-12.jsonl", [
                 b"{not-json",
                 b"\xff\xfe invalid utf8",
+                b"[" * 3000 + b"]" * 3000,
                 "[1, 2, 3]",
                 {"ts": True, "event": "merged"},
                 {"ts": "bad", "event": "merged"},
@@ -201,9 +213,9 @@ class StatusLineProofTest(unittest.TestCase):
                 got = self.mod.summarize(str(jdir), str(bad_blocked), now=now)
             self.assertEqual(got["merges"], 1)
             self.assertEqual(got["blocked_providers"], 0)
-            self.assertEqual(got["unreadable_lines"], 6)
+            self.assertEqual(got["unreadable_lines"], 7)
             self.assertIn("provider block file unreadable", err.getvalue())
-            self.assertIn("unreadable=6", self.mod.format_line(got))
+            self.assertIn("unreadable=7", self.mod.format_line(got))
 
             # Bad CLI numeric options exit 2 with one stderr line, no traceback
             for bad_args in (["--hours", "0"], ["--hours", "-1"], ["--stall-minutes", "-5"], ["--now", "nan"]):
