@@ -251,17 +251,22 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
             ("Out: `[id].tsx`", "[id].tsx"),
             ("Out: `web/src/pages/[id].tsx`", "web/src/pages/[id].tsx"),
             ("Out: `web/src/pages/[id]/`", "web/src/pages/[id]/page.tsx"),
+            ("Out: Cargo.lock", "Cargo.lock"),
+            ("Out: README", "README"),
+            ("Out: custom_tool", "custom_tool"),
+            ("Out: src/*.py", "src/extra.py"),
         ]:
             body = f"## Scope\nIn: `src/main.py`\n{excluded_spec}\n"
             res = close_check.item_scope(body, ["src/main.py", changed], strict=False)
             self.assertEqual(res["status"], close_check.FAIL, f"{excluded_spec} allowed {changed}")
             self.assertIn(changed, res["detail"])
-        sibling = close_check.item_scope(
-            "## Scope\nIn: `src/main.py`\nOut: `web/src/pages/[id].tsx`\n",
-            ["src/main.py", "web/src/pages/home.tsx"],
-            strict=False,
-        )
-        self.assertEqual(sibling["status"], close_check.PASS, sibling)
+        for sibling_path in ("web/src/pages/home.tsx", "web/src/pages/i.tsx", "web/src/pages/d.tsx"):
+            sibling = close_check.item_scope(
+                "## Scope\nIn: `src/main.py`\nOut: `web/src/pages/[id].tsx`\n",
+                ["src/main.py", sibling_path],
+                strict=False,
+            )
+            self.assertEqual(sibling["status"], close_check.PASS, f"blocked sibling {sibling_path}: {sibling}")
 
         # 2. Mixed-case shyamsivakumar/Mac-Ops keeps strict mac-ops scope, proof, and cost checks
         head = "e" * 40

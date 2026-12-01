@@ -229,10 +229,24 @@ def scope_tokens(body):
     return {token for token in tokens if not token_matches_any(token, excluded)}
 
 
+class LiteralPath(str):
+    """A path or file name matched literally, never as a glob pattern."""
+
+
 DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
+EXT_EXCLUSION = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.[A-Za-z][A-Za-z0-9_-]{0,15}" + _FILE_END)
 BACKTICK_TOKEN = re.compile(r"`([^`\r\n]+)`")
 BARE_EXCLUSION_FILE = re.compile(
-    _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|LICENSE|NOTICE|CNAME)\b")
+    _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|README|LICENSE|CHANGELOG|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|NOTICE|CNAME)\b")
+STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
+EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "n/a", "e.g", "i.e"})
+
+
+def _exclusion_token(raw):
+    token = raw.strip().removeprefix("./")
+    if not token or "://" in token or token.lower() in EXCLUSION_NOOPS:
+        return None
+    return token if any(c in token for c in "*?") else LiteralPath(token)
 
 
 def exclusion_tokens(text):
@@ -240,14 +254,36 @@ def exclusion_tokens(text):
     tokens = set()
     text = token_text(text)
     for match in BACKTICK_TOKEN.finditer(text):
-        token = match.group(1).strip().removeprefix("./")
-        if token and "://" not in token:
+        token = _exclusion_token(match.group(1))
+        if token:
             tokens.add(token)
-    unquoted = BACKTICK_TOKEN.sub(" ", text)
-    for pattern in (PATH_TOKEN, FILE_TOKEN, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
-        for match in pattern.finditer(unquoted):
-            token = strip_token(match.group(0))
-            if token and "://" not in token:
+    prose_lines = []
+    for raw_line in BACKTICK_TOKEN.sub(" ", text).splitlines():
+        line = re.sub(r"^\s*(?:[-*+]\s+)?", "", raw_line).strip()
+        if not line:
+            continue
+        remainder = []
+        for part in line.split(","):
+            piece = part.strip()
+            for wrap in ("**", "__"):
+                if piece.startswith(wrap) and piece.endswith(wrap) and len(piece) > 4:
+                    piece = piece[2:-2].strip()
+            piece = piece.rstrip(".,;:")
+            if piece.startswith("(") and piece.endswith(")") and len(piece) > 2:
+                piece = piece[1:-1].strip()
+            if piece and STANDALONE_EXCLUSION.fullmatch(piece):
+                token = _exclusion_token(piece)
+                if token:
+                    tokens.add(token)
+            elif part.strip():
+                remainder.append(part)
+        if remainder:
+            prose_lines.append(",".join(remainder))
+    prose = "\n".join(prose_lines)
+    for pattern in (PATH_TOKEN, EXT_EXCLUSION, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
+        for match in pattern.finditer(prose):
+            token = _exclusion_token(strip_token(match.group(0)))
+            if token:
                 tokens.add(token)
     return tokens
 
@@ -361,7 +397,7 @@ def token_matches(path, token):
         return True
     if "/" in token and path.startswith(token.rstrip("/") + "/"):
         return True
-    if any(char in token for char in "*?["):
+    if not isinstance(token, LiteralPath) and any(char in token for char in "*?["):
         return fnmatch.fnmatch(path, token) or ("/" not in token and fnmatch.fnmatch(base, token))
     return False
 
