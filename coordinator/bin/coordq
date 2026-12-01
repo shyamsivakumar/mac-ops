@@ -16,7 +16,8 @@ if _OVERNIGHT_DIR not in sys.path:
 
 from gate_bar import GATE_BAR
 from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, code_size,
-                         has_shyam_review_label, is_deletion_only, merge_mode, parse_verdict, partial_state, verdict)
+                         has_shyam_review_label, is_deletion_only, is_new_web_only, merge_mode,
+                         minor_only_pass, parse_verdict, partial_state, verdict)
 import close_check
 import lane_briefs
 from pr_refs import pr_ticket_refs
@@ -3348,16 +3349,18 @@ def _gh_files_checked(files):
     return out
 
 
-def size_class(files, whole=False):
-    if is_deletion_only(_gh_files_checked(files), OVER_CAP_LINES):
+def size_class(files, whole=False, strict=True):
+    checked = _gh_files_checked(files)
+    if is_deletion_only(checked, OVER_CAP_LINES) or (not strict and is_new_web_only(checked)):
         return "ok"
     lines, count = code_size(files)
-    return size_class_counts(lines, count, whole)
+    return size_class_counts(lines, count, whole, strict=strict)
 
 
 def gate_sizes(repo, number):
     from gate_policy import size_text
-    return size_text(_gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")), OVER_CAP_LINES, OVER_CAP_FILES)
+    return size_text(_gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")),
+                     OVER_CAP_LINES, OVER_CAP_FILES, guidance=(repo not in SIZE_STATUS_REPOS))
 
 
 SIZE_STATUS_REPOS = {"shyamsivakumar/mac-ops"}
@@ -3410,11 +3413,11 @@ def post_size_status(repo, head, event):
     return state
 
 
-def size_class_counts(lines, files, whole=False, deletion_only=False):
-    if deletion_only:
+def size_class_counts(lines, files, whole=False, deletion_only=False, new_web_only=False, strict=True):
+    if deletion_only or (not strict and new_web_only):
         return "ok"
     if lines > RECUT_LINES:
-        return "over_cap" if whole else "recut"
+        return "over_cap" if (whole or not strict) else "recut"
     return "over_cap" if lines > OVER_CAP_LINES or files > OVER_CAP_FILES else "ok"
 
 
@@ -3422,9 +3425,11 @@ def pr_size(repo, number, pr):
     files = _gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"))
     lines, count = code_size(files)
     whole = gate_whole(pr)
+    strict = repo in SIZE_STATUS_REPOS
     del_only = is_deletion_only(files, OVER_CAP_LINES)
-    return {"size": size_class_counts(lines, count, whole, del_only), "lines": lines, "files": count,
-            "whole": whole, "deletionOnly": del_only, "number": number,
+    web_only = (not strict) and is_new_web_only(files)
+    return {"size": size_class_counts(lines, count, whole, del_only, web_only, strict=strict), "lines": lines, "files": count,
+            "whole": whole, "deletionOnly": del_only, "newWebOnly": web_only, "number": number,
             "paths": [f["filename"] for f in files]}
 
 
@@ -4030,7 +4035,7 @@ def gate_candidates(config, rounds=None):
         if gate_rounds_used(repo, number, rounds):
             return False
         key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
-        if queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
+        if repo in SIZE_STATUS_REPOS and queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
             return False
         return not ((key in queue.get("gatedHeads", {}) or lane_gated(receipts, key))
                     and gate_thread_to_judge(queue, key, receipts) is None)
@@ -4066,7 +4071,8 @@ def gate_candidates(config, rounds=None):
                        "reason": "at the gate round cap"}
                 continue
             gated_key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
-            if (queue.get("recutHeads", {}).get(gated_key, {}).get("rule", 0) >= RECUT_RULE
+            if (repo in SIZE_STATUS_REPOS
+                    and queue.get("recutHeads", {}).get(gated_key, {}).get("rule", 0) >= RECUT_RULE
                     and not gate_whole(pr)):
                 continue
             judging = gated_key in queue.get("gatedHeads", {}) or lane_gated(receipts, gated_key)
@@ -4578,8 +4584,8 @@ def cmd_fix(a):
     texts = [i.get("text") or "" for i in (data.get("items") or [])
              if i.get("type") == "assistant_message"]
     report = texts[-1] if texts else ""
-    if verdict(report) != "FAIL":
-        die(f"refused: the gate of {repo}#{number} did not end VERDICT: FAIL")
+    if verdict(report) != "FAIL" or minor_only_pass(report, head, provides=False):
+        die(f"refused: the gate of {repo}#{number} has no critical or major findings to fix")
     issue = 0
     for line in (pr.get("body") or "").splitlines():
         match = re.search(r"\bRefs?\s+#(\d+)", line)
@@ -4588,9 +4594,9 @@ def cmd_fix(a):
             break
     builder = record_builder(repo, issue) if issue else None
     message = (
-        f"The Opus gate on PR #{number} at {head} returned VERDICT: FAIL. "
-        "Fix every critical and major finding below (minors if small), run "
-        "the check, push, update the PR body's Builder check line to the new "
+        f"The gate on PR #{number} at {head} returned VERDICT: FAIL. "
+        "Fix every critical and major finding below (skip minors — a gate round with only minors passes). "
+        "Push fixes in this single round, run the check, update the PR body's Builder check line to the new "
         "head, and report.\n\n" + report[-6000:]
     )
     args, title = _fresh_fix_args(repo, number, head, pr, builder, message, key)
