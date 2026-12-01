@@ -181,6 +181,9 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         if isinstance(info, dict) and info.get("state") in {"completed", "failed"}:
             continue
         jobs.append((title, thread, info))
+    for thread, info in projects.items():
+        if isinstance(thread, str) and thread.startswith("T-") and thread not in seen and isinstance(info, dict) and info.get("state") not in {"completed", "failed"}:
+            seen.add(thread); jobs.append((info.get("title") or thread, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
         responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1], "head": gate_head(job[0])})), jobs)
     live = {"running", "starting", "preparing", "queued", "waiting"}
@@ -195,8 +198,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         if isinstance(info, dict):
             inst = info.get("providerInstanceId")
             sel_model = info.get("selectionModel") or ("task/standard" if inst == "router" else info.get("model"))
-            if inst: row["providerInstanceId"] = inst
-            if sel_model: row["model"] = sel_model
+            row.update({k: v for k, v in (("providerInstanceId", inst), ("model", sel_model)) if v})
         if not project_id and all_projects or project_id and project == project_id:
             rows.append(row)
     return rows
@@ -215,17 +217,14 @@ def with_orbs(text, receipts, args):
 def _router_amp_model(route, gate=False, list_name="build", ignore_blocked=False):
     if gate: return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-astra", None
     if os.environ.get("ORB_BUILDER_MODEL"): return os.environ["ORB_BUILDER_MODEL"], None
-    try:
-        import models as model_list
-        entry = model_list.router_entry(list_name)
-        if entry:
-            blocked = set() if ignore_blocked else model_list.blocked_identities()
-            chain = (entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()
-            for step in chain:
-                if model_list.pi_identity(step) not in blocked: return step, None
-            if chain: return None, f"all Morph models for {list_name}:{route} are blocked"
-    except (ImportError, OSError, ValueError):
-        pass
+    try: import models as model_list
+    except ImportError: return "morph/morph-dsv41flash", None
+    entry = model_list.router_entry(list_name)
+    if entry:
+        blocked = set() if ignore_blocked else model_list.blocked_identities()
+        chain = (entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()
+        step = next((s for s in chain if model_list.pi_identity(s) not in blocked), None)
+        if step or chain: return (step, None) if step else (None, f"all Morph models for {list_name}:{route} are blocked")
     return "morph/morph-dsv41flash", None
 
 

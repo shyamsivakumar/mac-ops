@@ -440,26 +440,20 @@ def task_list(task_type):
 
 def project_for_orb(project_id, *, allow_config_fallback=True):
     project = orb_project(project_id) if project_id else {}
-    if project or not project_id or not allow_config_fallback or not os.path.exists(TICKETS_CONFIG):
-        return project
+    if project or not project_id or not allow_config_fallback or not os.path.exists(TICKETS_CONFIG): return project
     try:
         data = json.loads(Path(TICKETS_CONFIG).read_text())
         repos = data.get("repos") if isinstance(data, dict) else None
-        if isinstance(repos, dict):
-            for repo, s in repos.items():
-                if isinstance(s, dict) and s.get("projectId") == project_id:
-                    return {"id": project_id, "repositoryIdentity": {"displayName": repo}}
-    except (OSError, ValueError):
-        pass
+        if isinstance(repos, dict): return next(({"id": project_id, "repositoryIdentity": {"displayName": r}} for r, s in repos.items() if isinstance(s, dict) and s.get("projectId") == project_id), {})
+    except (OSError, ValueError): pass
     return {}
 
 
 def amp_allow(args, task_type, *, project=None, ignore_blocked=False):
-    if not orb_bridge.on() or args.get("scratch") is True:
-        return None
-    proj = project_for_orb(args.get("projectId")) if project is None else project
-    if not (proj and orb_bridge.eligible(proj)):
-        return None
+    if not orb_bridge.on() or args.get("scratch") is True: return None
+    proj = args.get("_orbProject") if project is None else project
+    proj = project_for_orb(args.get("projectId")) if proj is None else proj
+    if not (proj and orb_bridge.eligible(proj)): return None
     gate, ln = str(args.get("title", "")).lower().startswith(("gate:", "prereview:")), task_list(task_type)
     return lambda e: orb_bridge.supports_selection(model_list.selection_for(e, task_type), gate=gate, list_name=ln, ignore_blocked=ignore_blocked)
 
@@ -469,15 +463,15 @@ def with_model(args, active_counts=None, *, require_unblocked=False):
     if task_type not in TASK_TYPES:
         return None, f"refused: a launch needs a taskType, got {task_type!r}. Accepted taskTypes: {', '.join(sorted(TASK_TYPES))}"
     resolved = dict(args)
-    allow, defer = amp_allow(resolved, task_type), not require_unblocked and task_type in BUILD_TASK_TYPES + ("fix",)
+    allow = amp_allow(resolved, task_type)
+    defer = allow is not None and not require_unblocked and task_type in BUILD_TASK_TYPES + ("fix",)
     if not resolved.get("modelSelection"):
         if task_type == "panel":
             return None, "refused: a panel launch names its model from the panel list"
         ln = task_list(task_type)
-        entry = model_list.first_available(ln, task_type=task_type, active_counts=active_counts, allow=allow)
-        if entry is None and defer:
-            entry = model_list.first_available(ln, blocked=set(), task_type=task_type, allow=amp_allow(resolved, task_type, ignore_blocked=True))
-        if entry is None:
+        entry = (model_list.first_available(ln, task_type=task_type, active_counts=active_counts, allow=allow)
+                 or (defer and model_list.first_available(ln, blocked=set(), task_type=task_type, allow=amp_allow(resolved, task_type, ignore_blocked=True))))
+        if not entry:
             return None, f"refused: every model for taskType {task_type!r} is blocked"
         resolved["modelSelection"] = model_list.selection_for(entry, task_type)
     else:
@@ -491,12 +485,10 @@ def with_model(args, active_counts=None, *, require_unblocked=False):
             return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
                           f"but the payload names {resolved['modelSelection']!r}")
         if allow is not None and not allow(allowed):
-            if task_type == "panel":
-                return None, f"refused: {model_list.identity(allowed['selection'])} is not available on Amp"
+            if task_type == "panel": return None, f"refused: {model_list.identity(allowed['selection'])} is not available on Amp"
             allowed = (model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
                        or (defer and model_list.first_available(list_name, blocked=set(), task_type=task_type, allow=amp_allow(resolved, task_type, ignore_blocked=True))))
-            if not allowed:
-                return None, f"refused: every Amp-compatible model for taskType {task_type!r} is blocked"
+            if not allowed: return None, f"refused: every Amp-compatible model for taskType {task_type!r} is blocked"
         elif model_list.entry_blocked(allowed) and not defer:
             return None, (f"refused: {model_list.identity(allowed['selection'])} is blocked, "
                           f"so taskType {task_type!r} cannot run on it")
@@ -517,24 +509,22 @@ def rebalance_launch_args(args, active_counts):
     list_name, selection, project = task_list(task_type), args.get("modelSelection"), None
     if orb_bridge.on() and args.get("scratch") is not True and args.get("projectId") and args.get("projectId") != "mac-ops":
         project = project_for_orb(args.get("projectId"), allow_config_fallback=False)
-        if not project:
-            log(f"cannot resolve orb project {args.get('projectId')}, keeping launch queued")
-            return None
-    allow = amp_allow(args, task_type, project=project)
+        if not project: log(f"cannot resolve orb project {args.get('projectId')}, keeping launch queued"); return None
+    base, allow = ({**args, "_orbProject": project} if project is not None else args), amp_allow(args, task_type, project=project)
     allowed = (model_list.find(selection, (list_name,)) or model_list.router_covers(list_name, selection)) if selection else None
     unsupported = allow is not None and selection is not None and (not allow(allowed) if allowed is not None else not orb_bridge.supports_selection(selection, list_name=list_name))
     if selection and not unsupported and (allowed is None or (not model_list.entry_blocked(allowed) and not entry_at_cap(allowed, active_counts))):
-        return args
+        return base
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
     if alt is None or entry_at_cap(alt, active_counts):
         return None
     if allowed and alt["id"] == allowed["id"]:
-        return args
+        return base
     if allowed or unsupported:
         src = allowed["id"] if allowed else (model_list.identity(selection) or selection)
         reason = "not available on Amp" if unsupported else ("blocked" if model_list.entry_blocked(allowed) else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}")
         log(f"rerouted {task_type} launch from {src} ({reason}) to {alt['id']}")
-    return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
+    return {**base, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
 LEGACY_ROUTE_TASK_TYPES = {f"task/{name}": name for name in ("standard", "ui", "research", "rca", "chore")}
@@ -751,7 +741,7 @@ def unsettle_before_send(thread_id):
 
 def call(tool, args, rules=None):
     args = coerce_launch_args(tool, args)
-    list_name = "build"
+    list_name, orb_proj = "build", args.get("_orbProject")
     if tool == "t3_thread_launch":
         task_type = args.get("taskType")
         list_name = task_list(task_type)
@@ -764,20 +754,21 @@ def call(tool, args, rules=None):
                 return 1, "agent rules were not loaded"
             args = with_rules(args, rules)
     args = worktree_base(tool, args)
-    args = {key: value for key, value in args.items() if key != "taskType"}
+    args = {key: value for key, value in args.items() if key not in ("taskType", "_orbProject")}
     if tool == "t3_thread_send" and args.get("threadId"):
         unsettle_before_send(args["threadId"])
-    return t3_call(tool, args, list_name=list_name)
+    return t3_call(tool, args, list_name=list_name, project=orb_proj)
 
 
-def t3_call(tool, args, timeout=None, list_name="build"):
+def t3_call(tool, args, timeout=None, list_name="build", project=None):
     timeout = T3MCP_TIMEOUT if timeout is None else timeout
     refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
     if refusal:
         return 1, refusal
     if orb_bridge.on():
         extra = {"list_name": list_name} if tool == "t3_thread_launch" and list_name != "build" else {}
-        routed = orb_bridge.call(tool, args, orb_project(args.get("projectId")) if tool == "t3_thread_launch" else None, **extra)
+        proj = (project if project is not None else orb_project(args.get("projectId"))) if tool == "t3_thread_launch" else None
+        routed = orb_bridge.call(tool, args, proj, **extra)
         if routed is not None:
             return routed if isinstance(routed, tuple) else (0, json.dumps(routed))
     try:
@@ -1641,9 +1632,11 @@ def harness_only_refusal(args):
     if not os.path.exists(TICKETS_CONFIG):
         return None
     with open(TICKETS_CONFIG) as f:
-        repos = json.load(f).get("repos", {})
+        data = json.load(f)
+    repos = data.get("repos", {}) if isinstance(data, dict) else None
+    if not isinstance(repos, dict): return f"refused: {TICKETS_CONFIG} has an invalid repos mapping"
     for repo, settings in repos.items():
-        if settings.get("builtBy") == "harness" and settings.get("projectId") == args.get("projectId"):
+        if isinstance(settings, dict) and settings.get("builtBy") == "harness" and settings.get("projectId") == args.get("projectId"):
             return (f"refused: {repo} is built only by the Harness tab (Shyam, 2026-11-30); "
                     "send the ticket or bug to the Harness tab instead of launching a builder")
     return None

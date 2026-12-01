@@ -286,6 +286,60 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         _, live_refusal = self.q.with_model({"projectId": "mcp:sts", "taskType": "standard"}, require_unblocked=True)
         self.assertIsNotNone(live_refusal)
 
+    def test_round2_astra_probes(self):
+        # 1. Resolved project carried from rebalance -> call -> t3_call (no second orb_project read).
+        calls = []
+        def one_shot(pid):
+            calls.append(pid)
+            return self.projects[pid] if len(calls) == 1 else {}
+
+        with patch.object(self.q, "orb_project", side_effect=one_shot), \
+             patch.object(self.q.orb_bridge, "call", return_value={"thread": {"threadId": "T-1"}}) as bridge_call:
+            step_args = self.q.rebalance_launch_args(
+                {"projectId": "mcp:alpha", "taskType": "standard", "title": "AT-1", "message": "go",
+                 "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}},
+                {},
+            )
+            self.assertIsNotNone(step_args)
+            code, _ = self.q.call("t3_thread_launch", step_args, rules="rules")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(bridge_call.call_args.args[2], self.projects["mcp:alpha"])
+        self.assertNotIn("_orbProject", bridge_call.call_args.args[1])
+
+        # 2. Unreceipted live orb threads in registry still count toward maxConcurrent.
+        for i in range(3):
+            orb_bridge.remember(f"T-noreceipt-{i}", "mcp:alpha", f"AT-nr-{i}", "running",
+                                model="morph/morph-dsv41flash", instance="router", selection_model="task/standard")
+        running = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
+        with patch.object(orb_bridge, "call", side_effect=running):
+            merged = orb_bridge.with_orbs('{"total":0,"threads":[]}', {}, {"allProjects": True})
+        with patch.object(self.q, "call", return_value=(0, merged)):
+            ids = self.q.active_thread_ids()
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(self.q.LAST_ACTIVE_COUNTS["router:standard"], 3)
+
+        # 3. Malformed cooldown store propagates ModelsError instead of returning morph-dsv41flash.
+        (self.dir / models.BLOCKED_FILE).write_text(json.dumps({"blocked": []}))
+        with self.assertRaises(models.ModelsError):
+            orb_bridge.amp_model({"instanceId": "router", "model": "task/standard"}, explicit=True)
+        (self.dir / models.BLOCKED_FILE).unlink()
+
+        # 4. With ORB_DISPATCH=0, explicitly cooled Cursor selection is still refused by with_model.
+        models.cool_provider({"instanceId": "cursor", "model": "default"}, reason="service_overloaded")
+        with patch.dict(os.environ, {"ORB_DISPATCH": "0"}):
+            _, refusal = self.q.with_model(
+                {"projectId": "mcp:alpha", "taskType": "standard", "modelSelection": {"instanceId": "cursor", "model": "default"}}
+            )
+            self.assertIsNotNone(refusal)
+            self.assertIn("blocked", refusal)
+
+        # 5. Malformed tickets.json in harness_only_refusal returns a clean refusal instead of AttributeError.
+        self.tickets_file.write_text(json.dumps({"repos": ["repo"]}))
+        ref = self.q.harness_only_refusal({"projectId": "mcp:alpha", "taskType": "standard"})
+        self.assertIsNotNone(ref)
+        self.assertIn("invalid repos mapping", ref)
+
 
 if __name__ == "__main__":
     unittest.main()
