@@ -30,6 +30,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -78,10 +79,14 @@ DEFAULT_PROMPT = (
     "needs. Do not start tickets: the shift and `coordq`'s refill own board "
     "intake, so the tick decides, gates, routes failures and reports "
     "drift. Keep it cheap: filter command output, act only on what changed, "
-    "reply NOOP or ALERT lines only. The coordinator's own calls are "
-    "bounded, and a call of yours that hangs is bounded by the 120 seconds "
-    "your shell gives it: skip it, name it in the reply and do not retry "
-    "it, so the tick finishes its other work."
+    "reply NOOP, ALERT, or HARNESS lines only. Never raise an ALERT asking "
+    "Shyam to merge a gate-PASS PR (Shyam standing rule 2026-12-01: 'dont "
+    "ask me for merges'): PASS PRs merge through the lane, and if a gate-PASS "
+    "PR is held or stuck unmerged (including merge:shyam-review or "
+    "merge-pass-stuck), emit a HARNESS: line instead so Harness investigates. "
+    "The coordinator's own calls are bounded, and a call of yours that hangs "
+    "is bounded by the 120 seconds your shell gives it: skip it, name it in "
+    "the reply and do not retry it, so the tick finishes its other work."
 )
 LOCK_NAME = "coord-tick.lock"
 CHILD_PATH = ":".join(
@@ -251,60 +256,94 @@ def model_available(env: dict, model: str | None = None) -> bool:
     return any(model_listed(output, target) for target in targets)
 
 
+_HARNESS_WHERE_RE = re.compile(r"\bharness\b", re.IGNORECASE)
+_PASS_GATE_RE = re.compile(r"\b(?:passed\s+(?:its\s+|the\s+)?gate|gate[\s-]+pass(?:ed)?(?:-unmerged)?)\b", re.IGNORECASE)
+_MERGE_ASK_RE = re.compile(
+    r"\b(?:merge\s+it|merge\s+pr\b|merge\s+#\d+|merge\s+[a-z]{2,5}[#-]\d+|merge:shyam-review"
+    r"|manual[- ]merge|merge-pass-stuck|(?:should\s+we|ready\s+to|ok(?:ay)?\s+to)\s+merge\b)|\bmerge\?",
+    re.IGNORECASE,
+)
+_PASS_MERGE_EXCLUDE_RE = re.compile(
+    r"\b(?:zero\s+merges|without\s+(?:a\s+)?gate[\s-]+pass|no\s+gate[\s-]+pass|merged\s+without)\b", re.IGNORECASE
+)
+
+
+def _hc_terminals() -> list[dict]:
+    try:
+        result = subprocess.run(["hc", "ls"], capture_output=True, text=True, timeout=30)
+        data = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    terminals = data.get("terminals") if isinstance(data, dict) else None
+    return [t for t in terminals if isinstance(t, dict)] if isinstance(terminals, list) else []
+
+
+def _is_coordinator_term(term: dict) -> bool:
+    return str(term.get("cwd", "")).endswith("/Code/coordinator") or "Pi - Coordinator" in str(term.get("where") or "")
+
+
 def coordinator_terminal() -> str | None:
     """The live pi coordinator terminal, the same lookup coord-ask uses."""
-    try:
-        result = subprocess.run(
-            ["hc", "ls"], capture_output=True, text=True, timeout=30
-        )
-        terminals = json.loads(result.stdout)["terminals"]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
-        return None
-    terms = [
-        t
-        for t in terminals
-        if t.get("agent") == "pi"
-        and str(t.get("cwd", "")).endswith("/Code/coordinator")
-        and t.get("state") == "live"
-    ]
-    named = [t for t in terms if "Pi - Coordinator" in (t.get("where") or "")]
-    pick = named or terms
+    terms = [t for t in _hc_terminals() if t.get("agent") == "pi" and t.get("state") == "live"
+             and str(t.get("cwd", "")).endswith("/Code/coordinator") and isinstance(t.get("address"), str) and t["address"]]
+    pick = [t for t in terms if "Pi - Coordinator" in (t.get("where") or "")] or terms
     return pick[0]["address"] if pick else None
+
+
+def harness_terminal() -> str | None:
+    """The live pi Harness terminal (never the Coordinator terminal)."""
+    terms = [t for t in _hc_terminals() if t.get("agent") == "pi" and t.get("state") == "live"
+             and not _is_coordinator_term(t) and isinstance(t.get("address"), str) and t["address"]]
+    named = [t for t in terms if _HARNESS_WHERE_RE.search(str(t.get("where") or ""))]
+    pick = named or [t for t in terms if str(t.get("cwd", "")).endswith("/Code/mac-ops")]
+    return pick[0]["address"] if pick else None
+
+
+def _tagged_lines(reply: str, tag: str) -> list[str]:
+    return [s for line in reply.splitlines() for s in (line.strip(),) if s.lstrip("-*•# \t").strip("*_` ").startswith(tag)]
 
 
 def alert_lines(reply: str) -> list[str]:
     """The ALERT lines of a tick reply, in order. A line counts when it says
     ALERT: after a list marker or markdown emphasis; the line that is
     delivered is the one as it was written."""
-    found = []
-    for line in reply.splitlines():
-        stripped = line.strip()
-        normalised = stripped.lstrip("-*•# \t").strip("*_` ")
-        if normalised.startswith("ALERT:"):
-            found.append(stripped)
-    return found
+    return _tagged_lines(reply, "ALERT:")
 
 
-def deliver(alerts: list[str]) -> None:
-    """Send the alerts to the live coordinator terminal. No terminal, no
-    message: the alerts stay in the tick log."""
-    if not alerts:
+def harness_lines(reply: str) -> list[str]:
+    """The HARNESS lines of a tick reply, in order."""
+    return _tagged_lines(reply, "HARNESS:")
+
+
+def is_pass_merge_ask(line: str) -> bool:
+    """True when an ALERT line asks to merge a gate-PASS PR instead of reporting a stall."""
+    text = str(line or "")
+    return not _PASS_MERGE_EXCLUDE_RE.search(text) and bool(_PASS_GATE_RE.search(text) and _MERGE_ASK_RE.search(text))
+
+
+def _send_batch(lines: list[str], address: str | None, *, label: str, target: str, prefix: str) -> None:
+    if not lines:
         return
-    address = coordinator_terminal()
     if not address:
-        log(f"alert not delivered, no live coordinator terminal: {alerts[0]}")
+        log(f"{label} not delivered, no live {target} terminal: {lines[0]}")
         return
-    for alert in alerts:
+    for line in lines:
         try:
-            subprocess.run(
-                ["hc", "send", address, f"Tick alert: {alert}"],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
-            log(f"alert sent to {address}: {alert}")
+            subprocess.run(["hc", "send", address, f"{prefix}{line}"], check=True, capture_output=True, timeout=30)
+            log(f"{label} sent to {address}: {line}")
         except (OSError, subprocess.SubprocessError) as exc:
-            log(f"alert not sent to {address}: {exc}: {alert}")
+            log(f"{label} not sent to {address}: {exc}: {line}")
+
+
+def deliver(alerts: list[str], harness: list[str] | None = None) -> None:
+    """Send operational alerts to Coordinator and PASS-PR merge alerts to Harness.
+    No terminal, no message: undelivered lines stay in the tick log."""
+    coord_alerts = [a for a in (alerts or ()) if not is_pass_merge_ask(a)]
+    harness_alerts = list(dict.fromkeys([*(a for a in (alerts or ()) if is_pass_merge_ask(a)), *(harness or ())]))
+    if coord_alerts:
+        _send_batch(coord_alerts, coordinator_terminal(), label="alert", target="coordinator", prefix="Tick alert: ")
+    if harness_alerts:
+        _send_batch(harness_alerts, harness_terminal(), label="harness alert", target="harness", prefix="Tick harness alert: ")
 
 
 def kill_group(process, sig: int) -> None:
@@ -383,7 +422,7 @@ def _run_once(env: dict, lock_fd: int, model: str) -> tuple[int, str, str]:
         except subprocess.TimeoutExpired:
             stdout, stderr = end_group(process, 10)
             log(f"tick killed after {TIMEOUT_S}s (model={model})")
-            deliver(alert_lines(stdout or ""))
+            deliver(alert_lines(stdout or ""), harness_lines(stdout or ""))
             return 124, stdout or "", stderr or ""
         return process.returncode, stdout or "", stderr or ""
     finally:
@@ -416,7 +455,7 @@ def run_tick(env: dict, lock_fd: int) -> int:
                 log(f"pi exited {code} on {model}: {detail}")
         if reply:
             print(reply)
-        deliver(alert_lines(reply))
+        deliver(alert_lines(reply), harness_lines(reply))
         log(f"exit={code} model={model} reply={reply[:200] or '(empty)'}")
         return code
     log(f"exit={last_code} reply=(all tick models failed on provider limits)")
