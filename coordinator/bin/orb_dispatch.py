@@ -54,7 +54,7 @@ def _run(args, cwd=None, timeout=300):
             if re.search(r"too many full reads", err, re.I):
                 raise ReadThrottled("amp threads export read-throttled")
             tid = re.escape(args[2]) if len(args) > 2 else ""
-            if tid and re.search(rf"(?im)^(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?\s*$", err):
+            if tid and any(re.fullmatch(rf"(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?", line.strip(), re.I) for line in err.splitlines()):
                 raise ThreadNotFound("thread not found")
         raise OrbError(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
