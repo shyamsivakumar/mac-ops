@@ -191,6 +191,88 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
                 self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo="shyamsivakumar/mac-ops", issue=1378))
         self.assertEqual(ctx_mo.exception.code, 1)
 
+        # F1: omitting --repo infers target repo from git origin remote (product passes with TNR key; mac-ops fails)
+        cfg_tnr = {**cfg, "repos": {**cfg["repos"], "shyamsivakumar/tunerise": {"key": "TNR"}}}
+        buf = io.StringIO()
+        with patch.object(self.ticket, "load_config", return_value=cfg_tnr), \
+             patch.object(self.ticket.subprocess, "check_output", return_value="https://github.com/shyamsivakumar/tunerise.git\n"), \
+             patch.object(self.ticket, "diff_files", return_value=new_web), \
+             redirect_stdout(buf):
+            self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo=None, issue=42))
+        self.assertIn("new-web-only exemption", buf.getvalue())
+        self.assertIn("evidence/TNR-42/check-proof.md", buf.getvalue())
+
+        with patch.object(self.ticket, "load_config", return_value=cfg_tnr), \
+             patch.object(self.ticket.subprocess, "check_output", return_value="git@github.com:shyamsivakumar/mac-ops.git\n"), \
+             patch.object(self.ticket, "diff_files", return_value=new_web), \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx_infer_mo:
+                self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo=None, issue=42))
+        self.assertEqual(ctx_infer_mo.exception.code, 1)
+
+        # F1: generated builder brief carries the repo in Size check and documents product size guidance
+        t_prod = {
+            "repo": "shyamsivakumar/tunerise", "number": 42, "url": "https://github.com/shyamsivakumar/tunerise/issues/42",
+            "body": "Body", "type": "feature", "key": "TNR-42", "title": "TNR-42 · ui", "priority": None,
+            "builderSelection": {"instanceId": "codex", "model": "gpt-5.4"}, "labels": [],
+        }
+        with patch.object(self.ticket, "brief_reviewer", return_value="codex/gpt-6.2-astra"), \
+             patch.object(self.ticket, "bar_visible", return_value=False), \
+             patch.object(self.ticket, "coordinator_decisions", return_value=[]), \
+             patch.object(self.ticket, "short_context_active", return_value=False):
+            brief = self.ticket.assemble_brief(cfg_tnr, t_prod, "ticket:shyamsivakumar/tunerise#42:a1", {})
+        self.assertIn("`ticket size --repo shyamsivakumar/tunerise --issue 42`", brief)
+        self.assertIn("For product repositories, 150 lines / 3 files is guidance", brief)
+
+        # F3: oversized product ticket emits advisory size guidance note
+        note = self.ticket.size_guidance_note(cfg, large_body, [], repo="shyamsivakumar/alpha-agent")
+        self.assertIsNotNone(note)
+        self.assertIn("size guidance (shyamsivakumar/alpha-agent)", note)
+        self.assertIsNone(self.ticket.size_guidance_note(cfg, large_body, [], repo="shyamsivakumar/mac-ops"))
+
+    def test_ticket_cmd_gate_paginates_files_before_web_exemption(self):
+        # F2: page 1 has 100 new web/ files, page 2 modifies src/worker.py -> must NOT claim web/ exemption
+        page1 = [{"filename": f"web/src/C{i}.tsx", "status": "added", "additions": 5, "deletions": 0} for i in range(100)]
+        page2 = [{"filename": "src/worker.py", "status": "modified", "additions": 3, "deletions": 1}]
+        cfg = {
+            "limits": {"maxCodeLines": 150, "maxCodeFiles": 3},
+            "repos": {"shyamsivakumar/tunerise": {"key": "TNR", "projectId": "proj-tnr"}},
+        }
+        pull = {
+            "number": 9, "state": "OPEN", "isDraft": False, "baseRefName": "main",
+            "headRefOid": HEAD, "body": f"Refs #42\nBuilder check: PASS {HEAD}",
+            "changedFiles": 101,
+        }
+        issue = {"number": 42, "title": "TNR-42 · ui", "body": "Body", "labels": []}
+        gh_calls = []
+
+        def fake_gh_json(args, **_kw):
+            gh_calls.append(args)
+            if args and "pulls/9/files" in args[-1]:
+                return [page1, page2]
+            return []
+
+        buf = io.StringIO()
+        with patch.object(self.ticket, "load_config", return_value=cfg), \
+             patch.object(self.ticket, "fetch_pull", return_value=pull), \
+             patch.object(self.ticket, "refs_issue", return_value=42), \
+             patch.object(self.ticket, "fetch_issue", return_value=issue), \
+             patch.object(self.ticket, "builder_models", return_value=([], False)), \
+             patch.object(self.ticket, "authed_login", return_value="bot"), \
+             patch.object(self.ticket, "gate_reviewer", return_value={"selection": {"instanceId": "codex", "model": "gpt-6.2-astra"}}), \
+             patch.object(self.ticket, "check_publisher", return_value="builder"), \
+             patch.object(self.ticket, "ascend_repo", return_value=False), \
+             patch.object(self.ticket, "prompt_hold", return_value=False), \
+             patch.object(self.ticket, "gh_json", side_effect=fake_gh_json), \
+             patch("proof_file.fetch", return_value=("missing", None)), \
+             redirect_stdout(buf):
+            self.ticket.cmd_gate(SimpleNamespace(ref="shyamsivakumar/tunerise#9", pre_pr=False, print_model=False, print_brief=True, dry_run=False))
+        files_call = next(c for c in gh_calls if "pulls/9/files" in c[-1])
+        self.assertIn("--paginate", files_call)
+        self.assertIn("--slurp", files_call)
+        self.assertIn("runtime 504 code lines in 101 code files", buf.getvalue())
+        self.assertNotIn("New files under web/ (no existing behavior changed): never re-cut for size.", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

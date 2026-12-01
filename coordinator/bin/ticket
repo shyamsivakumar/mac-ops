@@ -59,10 +59,12 @@ DECISIONS_HEADING = "## Coordinator decisions (override the body)"
 SIZE_RULE = ("Size rule: count code lines as the gate does, added plus deleted, leaving out evidence, docs, Markdown, "
              "fixtures, proof scripts and edits to existing tests. The cap counts runtime code lines only; proof scripts "
              "and `evidence/**` have their own budget. Paste both counts in the PR body as `Runtime code lines: <n>` and "
-             "`Proof lines: <n>`. Aim for this ticket's own cap. If the work would pass "
-             "300, stop before 300 at a point that works on its own and open the PR with `Refs #n` (never Closes or "
-             "Fixes), the line `Partial: yes` outside a code block, and the rest under `## Left for later`. Open no "
-             "issue for it; the Coordinator cuts the rest.\n\n"
+             "`Proof lines: <n>`. For product repositories, 150 lines / 3 files is guidance: you may exceed it when "
+             "splitting would only create a dependent chain of PRs, and new files under `web/` (no existing behavior "
+             "changed) are never re-cut for size. For `mac-ops`, the 150-line / 3-file cap remains strict (if work "
+             "would pass 300, stop before 300 at a point that works on its own and open the PR with `Refs #n`, "
+             "`Partial: yes` outside a code block, and the rest under `## Left for later`). Open no issue for it; the "
+             "Coordinator cuts the rest.\n\n"
              "Failure rule: the ticket's Failure behavior section lists the failure cases (missing data, unreadable "
              "input, a stalled dependency, a malformed reply; the default is fail-safe). Prove each listed case and "
              "name that proof in the PR.")
@@ -628,9 +630,13 @@ def cmd_open(a):
     if a.body_file:
         with open(a.body_file) as handle:
             body = handle.read()
-    refusal = check_body(cfg, body, [n.strip() for n in (a.label or "").split(",")], repo=repo)
+    open_labels = [n.strip() for n in (a.label or "").split(",")]
+    refusal = check_body(cfg, body, open_labels, repo=repo)
     if refusal:
         die(f"refused: {refusal}", 2)
+    note = size_guidance_note(cfg, body, open_labels, repo)
+    if note:
+        print(note, file=sys.stderr)
     allowed = {name for _, name in label_names(cfg)}
     labels = [name.strip() for name in (a.label or "").split(",") if name.strip()]
     unknown = [name for name in labels if name not in allowed]
@@ -972,6 +978,23 @@ def check_body(cfg, body, labels, repo=None):
     if not proofs:
         return ("a behavior ticket needs a `Proof command:` block "
                 "(docs and config tickets say `Proof command: none (prose)`)")
+    return None
+
+
+def size_guidance_note(cfg, body, labels, repo=None):
+    """Advisory guidance string when a product ticket exceeds the 150-line/3-file guidance."""
+    if not repo or repo in STRICT_SIZE_REPOS or "type:large" in labels:
+        return None
+    size = next((line for line in body.splitlines() if line.startswith("Size:")), None)
+    if size and re.search(r"\bdeletion-only\b", size, re.I) and not re.search(r"(?i)\b(?:not|non)[-\s]+deletion-only\b", size):
+        return None
+    cap_lines, cap_files = size_caps(cfg)
+    files = scope_files(body)
+    match = re.search(r"(\d[\d,]*) code lines", size or "")
+    code_lines = int(match.group(1).replace(",", "")) if match else 0
+    if len(files) > cap_files or code_lines > cap_lines:
+        return (f"size guidance ({repo}): {code_lines or '?'} code lines in {len(files)} scoped files "
+                f"(guidance {cap_lines}/{cap_files}; may exceed when splitting would only create a dependent chain of PRs)")
     return None
 
 
@@ -1712,8 +1735,9 @@ def _slice_short_context(body, decisions, request_id):
     return ("\n\n".join(kept) if kept else "(See history file below.)"), hist_path
 
 
-PREGATE_RULE = ("Before you open the PR, run `ticket size --issue <n>`. It prints runtime lines, proof lines, code files and "
-                "whether the proof file exists, and exits non-zero over the caps or on an edit to an existing proof or test.")
+PREGATE_RULE = ("Before you open the PR, run `ticket size --repo <owner/repo> --issue <n>` (or `ticket size --issue <n>` inside "
+                "the target checkout). It prints runtime lines, proof lines, code files and whether the proof file exists, and "
+                "exits non-zero on `mac-ops` cap violations or on an edit to an existing proof or test.")
 SELF_GATE_RULE = (
     "Self-gate: once the repo check and proof pass on your local HEAD (never on a failing check), "
     "push the branch and open the READY PR (`Refs #<n>`, `Builder check: PASS <full sha>`) before starting "
@@ -1752,6 +1776,8 @@ def assemble_brief(cfg, t, request_id, issue):
     body = fill_run_ids(t["body"], request_id)
     filled = request_id in body
     head = [f"Ticket: {t['url']}", f"Reviewer for the gate: {brief_reviewer(cfg, t)}"]
+    if t.get("repo") and t.get("number") is not None:
+        head.insert(1, f"Size check: `ticket size --repo {t['repo']} --issue {t['number']}`")
     if not filled:
         head.append(f"Run id: `{request_id}`")
     if t.get("type") == "research":
@@ -2312,13 +2338,16 @@ def cmd_gate(a):
         title = f"{rcfg['key']}-{issue_number} review #{number} {head[:8]}"
         proof_path = proof_file.path_for(rcfg.get("key"), issue_number)
         proof_state, proof = proof_file.fetch(repo, proof_path, head)
-        files = gh_json(["api", f"repos/{repo}/pulls/{number}/files?per_page=100"])
+        raw_files = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"])
+        files = [f for page in raw_files for f in page] if raw_files and isinstance(raw_files[0], list) else (raw_files or [])
+        changed = pull.get("changedFiles")
+        incomplete = isinstance(changed, int) and len(files) < changed
         brief = gate_brief(repo, rcfg, issue_number, number, head, base, publisher, ascend,
                            proof=proof, proof_path=proof_path, proof_state=proof_state,
-                           prompt=prompt_hold(repo, number, pull.get("changedFiles"),
-                                              base, head),
+                           prompt=prompt_hold(repo, number, changed, base, head),
                            partial=partial_state(pull.get("body"), lambda: files),
-                           sizes=size_text(files, *size_caps(cfg), guidance=(repo not in STRICT_SIZE_REPOS)))
+                           sizes=size_text(files, *size_caps(cfg),
+                                           guidance=(repo not in STRICT_SIZE_REPOS and not incomplete)))
         gate_id = f"gate:{repo}#{number}:{head}"
         payload = {"projectId": rcfg["projectId"], "title": title, "taskType": "review", "modelSelection": model,
                    "runtimeMode": "full-access", "workspaceStrategy": {"type": "root"},
@@ -2645,9 +2674,21 @@ def size_caps(cfg):
     return limits.get("maxCodeLines", MAX_CODE_LINES), limits.get("maxCodeFiles", MAX_CODE_FILES)
 
 
+def _infer_size_repo(cfg):
+    try:
+        url = subprocess.check_output(["git", "remote", "get-url", "origin"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=5).strip()
+    except (subprocess.SubprocessError, OSError):
+        return "shyamsivakumar/mac-ops"
+    match = re.search(r"[:/]([^/:\s]+/[^/:\s]+?)(?:\.git)?$", url)
+    repo = match.group(1) if match else ""
+    return repo if repo in (cfg.get("repos") or {}) else "shyamsivakumar/mac-ops"
+
+
 def cmd_size(a):
     import proof_file
     cfg = load_config()
+    repo = a.repo or _infer_size_repo(cfg)
     cap_lines, cap_files = size_caps(cfg)
     try:
         files = diff_files(a.base)
@@ -2660,9 +2701,9 @@ def cmd_size(a):
         die(f"unreadable diff line: {e}", 2)
     numbers = size_numbers(files)
     summary = deletion_only_summary(files, cap_lines)
-    strict = a.repo in STRICT_SIZE_REPOS
+    strict = repo in STRICT_SIZE_REPOS
     web_only = (not strict) and is_new_web_only(files)
-    proof_path = proof_file.path_for(cfg["repos"][a.repo]["key"], a.issue)
+    proof_path = proof_file.path_for(cfg["repos"][repo]["key"], a.issue)
     label = "cap" if strict else "guidance"
     print(f"runtime lines: {numbers['runtime']} ({label} {cap_lines})")
     print(f"proof lines: {numbers['proof']}")
@@ -2903,7 +2944,7 @@ def main():
     s.set_defaults(fn=cmd_set)
     s = sub.add_parser("size", help="print the runtime and proof line counts of this branch against the caps")
     s.add_argument("--issue", type=int)
-    s.add_argument("--repo", default="shyamsivakumar/mac-ops")
+    s.add_argument("--repo", default=None)
     s.add_argument("--base", default="origin/main")
     s.set_defaults(fn=cmd_size)
     s = sub.add_parser("preflight", help="run scope, proof and merge checks locally")
