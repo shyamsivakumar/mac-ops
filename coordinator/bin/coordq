@@ -3009,7 +3009,7 @@ def quota_failure(value):
     return failure_word(value, (
         "spend limit", "usage limit", "quota exhausted", "quota exceeded",
         "insufficient_quota", "exceeded your current quota",
-        "no credits remaining", "credit balance"))
+        "no credits remaining", "credit balance", "insufficient balance"))
 
 
 def rate_limit_failure(value):
