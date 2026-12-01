@@ -156,7 +156,8 @@ def _cached_read(info):
         return state, text, True
     if state == "running" and type(at) in (int, float):
         ttl = _read_ttl()
-        if ttl > 0 and 0 <= (time.time() - at) < ttl:
+        delta = time.time() - at
+        if ttl > 0 and -1.0 <= delta < ttl:
             return "running", "", True
     return None, "", False
 
@@ -185,7 +186,7 @@ def _remember_read(thread, status, text):
             if prior.get("state") in {"completed", "failed"} and isinstance(prior.get("readText"), str):
                 return
             updated = dict(prior)
-            updated["readAt"] = round(time.time(), 3)
+            updated["readAt"] = time.time()
             if status in {"completed", "failed"}:
                 updated["state"] = status
                 updated["readText"] = redact(text)[:20000]
