@@ -153,6 +153,9 @@ const msg = [
   "- manual-merge-AT-544 (alpha-agent#544 passed all PR checks): yes",
   "- manual-merge-AT-546 (alpha-agent#546 failed its gate, pull request 547 passed): yes",
   "- manual-merge-AT-548 (alpha-agent#548 passed its gate and pull request 549 passed): yes",
+  "- manual-merge-AT-550 (alpha-agent#550 is red and pull request number 551 passed): yes",
+  "- close-552 (alpha-agent#552 should stay open for review): yes",
+  "- close-553 (Close alpha-agent#553): yes, merge it",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -212,6 +215,11 @@ const blocked = [
   "gh pr edit 547 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 548 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 549 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 550 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 551 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 552 -R shyamsivakumar/alpha-agent",
+  "gh pr close 553 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 553 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),
@@ -332,6 +340,8 @@ const afterHoldOpenYesRevoke = await emit("tool_call", { toolName: "bash", input
 await emit("input", { text: "Decisions:\\n- keep-close (Keep alpha-agent#499 open and close alpha-agent#476): yes" });
 const afterKeepRevokes499 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
 const afterKeepGrants476 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (alpha-agent#476 should stay open for review): yes" });
+const afterStayOpenRevokes476 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -365,6 +375,7 @@ console.log(JSON.stringify({
   afterHoldOpenYesRevokeBlocked: Boolean(afterHoldOpenYesRevoke?.block),
   afterKeepRevokes499Blocked: Boolean(afterKeepRevokes499?.block),
   afterKeepGrants476Blocked: Boolean(afterKeepGrants476?.block),
+  afterStayOpenRevokes476Blocked: Boolean(afterStayOpenRevokes476?.block),
 }));
 """
         )
@@ -400,6 +411,7 @@ console.log(JSON.stringify({
         self.assertTrue(result["afterHoldOpenYesRevokeBlocked"])
         self.assertTrue(result["afterKeepRevokes499Blocked"])
         self.assertFalse(result["afterKeepGrants476Blocked"])
+        self.assertTrue(result["afterStayOpenRevokes476Blocked"])
 
 
 if __name__ == "__main__":
