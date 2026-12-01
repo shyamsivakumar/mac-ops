@@ -116,10 +116,10 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
   for (const line of trimmed.split("\n").slice(1)) {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
-    const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title);
-    const fallbackActs = decisionActions(title).length || [...title.matchAll(/#\d+/g)].length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
+    const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title), clauses = title.split(CLAUSE_SPLIT);
+    const fallbackActs = decisionActions(title).length || clauses.length !== 1 || [...title.matchAll(/#\d+|\/pulls?\/\d+|\b(?:pr|pull(?:\s+request)?)\s*#?\d+/gi)].length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
     let prevActs: string[] = [];
-    for (const clause of title.split(CLAUSE_SPLIT)) {
+    for (const clause of clauses) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
       if (!matches.length) { if (acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = acts; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
       const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [], doGrant = grant && !NEGATE_CLS.test(clause);

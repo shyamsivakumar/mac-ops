@@ -140,6 +140,8 @@ const msg = [
   "- keep-and-close (Keep alpha-agent#526 open and close alpha-agent#490): yes",
   "- close-491 (alpha-agent#527 is unrelated; close alpha-agent#491): yes",
   "- manual-merge-AT-528 (alpha-agent#528 passed its gate; alpha-agent#529 is still in review): yes",
+  "- manual-merge-AT-530 (https://github.com/shyamsivakumar/alpha-agent/pull/530 passed its gate; alpha-agent#531 is still in review): yes",
+  "- manual-merge-AT-532 (PR 532 passed its gate and alpha-agent#533 is still in review): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -178,6 +180,10 @@ const blocked = [
   "gh pr close 527 -R shyamsivakumar/alpha-agent",
   "gh pr edit 528 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 529 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 530 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 531 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 532 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 533 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),
