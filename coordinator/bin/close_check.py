@@ -230,7 +230,7 @@ def scope_tokens(body):
 
 
 DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
-BACKTICK_TOKEN = re.compile(r"`([A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*/?)`")
+BACKTICK_TOKEN = re.compile(r"`([^`\r\n]+)`")
 BARE_EXCLUSION_FILE = re.compile(
     _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|LICENSE|NOTICE|CNAME)\b")
 
@@ -245,7 +245,7 @@ def exclusion_tokens(text):
             if token and "://" not in token:
                 tokens.add(token)
     for match in BACKTICK_TOKEN.finditer(text):
-        token = strip_token(match.group(1))
+        token = strip_token(match.group(1).strip())
         if token and "://" not in token:
             tokens.add(token)
     return tokens
@@ -556,8 +556,11 @@ def proof_rows(text):
 def item_checks(state, text):
     """Item 3: every check the proof file lists passed."""
     if state != proof_file.FOUND:
-        return {"item": "checks", "status": SKIPPED, "required": True,
+        item = {"item": "checks", "status": SKIPPED, "required": True,
                 "detail": "there is no proof file to read"}
+        if state != proof_file.MISSING:
+            item["unknown"] = True
+        return item
     rows = proof_rows(text)
     if not rows:
         return {"item": "checks", "status": FAIL, "required": True,
@@ -583,7 +586,7 @@ def item_cost(body, report_state, detail=""):
         return {"item": "cost note", "status": SKIPPED, "required": False,
                 "detail": f"the MO-1068 cost report ({COST_REPORT}) does not exist yet"}
     if report_state == "unknown":
-        return {"item": "cost note", "status": FAIL, "required": True,
+        return {"item": "cost note", "status": FAIL, "required": True, "unknown": True,
                 "detail": (f"the lookup of the cost report did not answer, so the cost note "
                            f"cannot be confirmed: {detail}")}
     if COST_NOTE.search(body or ""):
@@ -785,7 +788,7 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
                       strict_scope=is_mac_ops)
     if proof_unknown:
         for item in items:
-            if item["item"] == "proof file":
+            if item["item"] in ("proof file", "checks"):
                 item["unknown"] = True
     return {"repo": repo, "pr": pr, "issue": number, "merge": merge, "files": files, "items": items}
 

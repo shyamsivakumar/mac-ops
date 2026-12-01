@@ -247,6 +247,7 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
             ("Out: Makefile", "Makefile"),
             ("Out: CODEOWNERS", "CODEOWNERS"),
             ("Out: `custom_bin`", "custom_bin"),
+            ("Out: `bin/my file`", "bin/my file"),
         ]:
             body = f"## Scope\nIn: `src/main.py`\n{excluded_spec}\n"
             res = close_check.item_scope(body, ["src/main.py", changed], strict=False)
@@ -282,7 +283,11 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
         self.assertIn("scope", blocked_items)
         self.assertIn("proof file", blocked_items)
 
-        # 3. Unknown-only close check (e.g. GitHub 502 on PR files) exits 1 without comment/card so lane retries
+        # 3. Unknown-only close check (e.g. GitHub 502 on PR files or cost report) exits 1 without comment/card
+        cost_unknown = close_check.item_cost("", "unknown", "502 Bad Gateway")
+        self.assertTrue(cost_unknown.get("unknown"))
+        checks_unknown = close_check.item_checks(close_check.proof_file.UNREADABLE, None)
+        self.assertTrue(checks_unknown.get("unknown"))
         args = type("Args", (), {
             "ref": "shyamsivakumar/alpha-agent#530",
             "pr": 602,
@@ -291,29 +296,37 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
             "dry_run": False,
         })()
         passing_reply = f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"
-        unknown_items = [
-            {"item": "scope", "status": close_check.FAIL, "required": True, "unknown": True,
-             "detail": "the pull request files could not be read: 502"},
-            {"item": "proof file", "status": close_check.PASS, "required": True, "detail": "ok"},
-            {"item": "checks", "status": close_check.SKIPPED, "required": False, "detail": "ok"},
-            {"item": "cost note", "status": close_check.SKIPPED, "required": False, "detail": "ok"},
-        ]
-        with patch.object(ticket_mod, "gh_json", return_value={
-                "state": "MERGED", "headRefOid": head, "body": "Refs #530\n",
-                "mergeCommit": {"oid": merge}, "baseRefName": "main",
-             }), \
-             patch.object(ticket_mod, "t3_call", return_value={"items": [{"type": "assistant_message", "text": passing_reply}]}), \
-             patch.object(ticket_mod, "close_check_module", return_value=type("CC", (), {
-                 "run_check": staticmethod(lambda *a, **k: {"items": unknown_items}),
-                 "blocking": staticmethod(close_check.blocking),
-             })()), \
-             patch.object(ticket_mod.alarms, "route_update") as route_update, \
-             patch.object(ticket_mod, "gh") as gh_call:
-            with self.assertRaises(SystemExit) as cm:
-                ticket_mod.cmd_close(args)
-            self.assertEqual(cm.exception.code, 1)
-            route_update.assert_not_called()
-            gh_call.assert_not_called()
+        for unknown_items in (
+            [
+                {"item": "scope", "status": close_check.FAIL, "required": True, "unknown": True,
+                 "detail": "the pull request files could not be read: 502"},
+                {"item": "proof file", "status": close_check.PASS, "required": True, "detail": "ok"},
+                {"item": "checks", "status": close_check.SKIPPED, "required": False, "detail": "ok"},
+                {"item": "cost note", "status": close_check.SKIPPED, "required": False, "detail": "ok"},
+            ],
+            [
+                {"item": "scope", "status": close_check.PASS, "required": True, "detail": "ok"},
+                {"item": "proof file", "status": close_check.PASS, "required": True, "detail": "ok"},
+                {"item": "checks", "status": close_check.PASS, "required": True, "detail": "ok"},
+                cost_unknown,
+            ],
+        ):
+            with patch.object(ticket_mod, "gh_json", return_value={
+                    "state": "MERGED", "headRefOid": head, "body": "Refs #530\n",
+                    "mergeCommit": {"oid": merge}, "baseRefName": "main",
+                 }), \
+                 patch.object(ticket_mod, "t3_call", return_value={"items": [{"type": "assistant_message", "text": passing_reply}]}), \
+                 patch.object(ticket_mod, "close_check_module", return_value=type("CC", (), {
+                     "run_check": staticmethod(lambda *a, _u=unknown_items, **k: {"items": _u}),
+                     "blocking": staticmethod(close_check.blocking),
+                 })()), \
+                 patch.object(ticket_mod.alarms, "route_update") as route_update, \
+                 patch.object(ticket_mod, "gh") as gh_call:
+                with self.assertRaises(SystemExit) as cm:
+                    ticket_mod.cmd_close(args)
+                self.assertEqual(cm.exception.code, 1)
+                route_update.assert_not_called()
+                gh_call.assert_not_called()
 
 
 if __name__ == "__main__":
