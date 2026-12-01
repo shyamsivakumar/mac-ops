@@ -53,7 +53,7 @@ class OrbReadCacheProofTests(unittest.TestCase):
             self.assertNotIn(secret, str(ctx.exception))
 
         missing_amp = self._fake_amp(
-            f'echo "Thread https://ampcode.com/threads/T-gone does not exist. {secret}" >&2; exit 1'
+            f'printf "Thread https://ampcode.com/threads/T-gone does not exist.\\n%s\\n" "{secret}" >&2; exit 1'
         )
         with patch.dict(os.environ, {"AMP_BIN": missing_amp}):
             with self.assertRaises(od.ThreadNotFound) as ctx:
@@ -183,18 +183,26 @@ class OrbReadCacheProofTests(unittest.TestCase):
             bridge.read_thread("T-big-token")
         self.assertIsNone(bridge._cache_get("T-big-token"))
 
-        # F2: Unrelated stderr, stdout-only match, and suffix match ('unrelated-<tid>') stay retryable OrbError.
+        # F2: Unrelated stderr, stdout-only match, local-file path, and suffix match stay retryable OrbError.
         for body, tid in (
             ('echo "Failed to export thread: configuration file not found" >&2; exit 1', "T-cfg"),
             ('echo "T-out not found"; echo "configuration file not found" >&2; exit 1', "T-out"),
             ('echo "Thread unrelated-T-suf does not exist." >&2; exit 1', "T-suf"),
             ('echo "Thread https://ampcode.com/threads/T-other does not exist." >&2; exit 1', "T-req"),
+            ('echo "Local export file /tmp/amp-mirror/T-local not found" >&2; exit 1', "T-local"),
         ):
             amp = self._fake_amp(body)
             with patch.dict(os.environ, {"AMP_BIN": amp}):
                 with self.assertRaises(od.OrbError) as ctx:
                     od.transcript(tid)
                 self.assertNotIsInstance(ctx.exception, od.ThreadNotFound)
+        ov = load_overnight()
+        local_amp = self._fake_amp('echo "Local export file /tmp/amp-mirror/T-local not found" >&2; exit 1')
+        with patch.dict(os.environ, {"AMP_BIN": local_amp}):
+            rec, err = ov.read_thread_record("T-local", time.monotonic() + 30)
+        self.assertEqual(rec, {})
+        self.assertNotEqual(err, ov.THREAD_MISSING)
+        self.assertIn("T-local", err)
 
         # F3: Four immediate reads of a registered throttled thread only invoke export once (bounded orb-read-cache.json).
         bridge.remember("T-throttle-burst", "p1", "ticket:o/r#9")
