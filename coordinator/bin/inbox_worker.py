@@ -221,9 +221,8 @@ def shadow_pass(*, now, runner=shadow_runner, retry_delay=0.2, alarm_seconds=PAS
         rows = inbox.claim(SESSION, worker=f"shadow-{os.getpid()}", now=now, pid=os.getpid())
         if not rows:
             return dict(ZEROS)
+        lines = coalesce(rows)
         try:
-            # Inside the try: the pass alarm can fire here on a loaded machine, and the rows must go back.
-            lines = coalesce(rows)
             reply = runner(lines)
         except ModelUnavailable:
             inbox.release(rows, count_attempt=False)
