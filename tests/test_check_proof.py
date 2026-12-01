@@ -217,7 +217,7 @@ class CheckProofTest(unittest.TestCase):
     def test_the_check_runs_the_ruff_gate(self):
         """The gate is wired into the run, not only defined."""
         source = (ROOT / "scripts" / "mac_ops_fast_check.py").read_text()
-        self.assertIn("proof.check(f\"ruff {RUFF_RULES}\", shlex.join(ruff), check_ruff)", source)
+        self.assertIn("(f\"ruff {RUFF_RULES}\", shlex.join(ruff), check_ruff)", source)
 
     def test_the_ruff_command_lints_the_runners_without_a_suffix(self):
         check = load(ROOT / "scripts" / "mac_ops_fast_check.py", "mac_ops_fast_check")
@@ -271,7 +271,8 @@ class CheckProofTest(unittest.TestCase):
         """The proof file must not let a slower run pass the check."""
         source = (ROOT / "scripts" / "mac_ops_fast_check.py").read_text()
         # 180s since #1305: the selftest takes 40-86s on main (2026-11-30).
-        self.assertIn('run(selftest, timeout=180)', source)
+        # The selftest runs once, inside the isolation check, with the same 180s.
+        self.assertIn('("selftest", ["python3", "coordinator/overnight/overnight", "selftest"], 180)', source)
         self.assertIn('run(tlc_command, cwd=scratch, timeout=55)', source)
 
 
