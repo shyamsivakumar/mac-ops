@@ -178,6 +178,79 @@ class BuilderBranchMatchProofTest(unittest.TestCase):
         self.assertEqual(len(state["threads"]), 1)
         self.assertEqual(state["threads"][0]["threadId"], "t-1")
 
+    def test_project_isolation_and_unified_review_subagent_exclusions(self):
+        repo = "shyamsivakumar/scripture-scroll"
+        pr = {"number": 91, "headRefName": "t3/shared-branch"}
+        # Unset project_id must NOT claim a thread from another project by branch alone.
+        other_proj = [{"threadId": "t-other", "projectId": "p-other", "title": "Build", "branch": "t3/shared-branch"}]
+        self.assertEqual(lane.find_builder_by_branch(repo, pr, other_proj, project_id="", live_ids={"t-other"}), "")
+        # Exact linkedPullRequest (repo, number) establishes ownership even when project_id is unset.
+        linked = [{"threadId": "t-linked", "projectId": "p-sts", "title": "Build", "linkedPullRequest": {"repository": repo, "number": 91}}]
+        self.assertEqual(lane.find_builder_by_branch(repo, pr, linked, project_id="", live_ids={"t-linked"}), "t-linked")
+        # taskType="review" with an innocent title is excluded on branch lookup.
+        review_by_type = [{"threadId": "t-rev", "projectId": "p-sts", "taskType": "review", "title": "Inspect changes", "branch": "t3/shared-branch"}]
+        self.assertEqual(lane.find_builder_by_branch(repo, pr, review_by_type, project_id="p-sts", live_ids={"t-rev"}), "")
+        # Title fallback excludes subagent IDs, prereview titles, and taskType="review".
+        fallback_threads = [
+            {"threadId": "thread:subagent:1", "projectId": "p-mo", "title": "MO-1383 worker", "updatedAt": "2026-12-01T16:03:00Z"},
+            {"threadId": "t-pre", "projectId": "p-mo", "title": "MO-1383 prereview", "updatedAt": "2026-12-01T16:02:00Z"},
+            {"threadId": "t-type", "projectId": "p-mo", "taskType": "review", "title": "MO-1383 inspect", "updatedAt": "2026-12-01T16:01:00Z"},
+            {"threadId": "t-ok", "projectId": "p-mo", "title": "MO-1383 build", "updatedAt": "2026-12-01T16:00:00Z"},
+        ]
+        with patch.object(overnight, "run", return_value=json.dumps({"threads": fallback_threads})), \
+             patch.object(lane, "CFG", {"shyamsivakumar/mac-ops": {"key": "MO", "projectId": "p-mo"}}):
+            tid, _ = overnight.resolve_pr_builder(
+                "shyamsivakumar/mac-ops", {"number": 1385, "headRefName": "t3/no-branch-match"}, 1383,
+                {}, {"ids": set(), "keys": set(), "threads": []}, {"shyamsivakumar/mac-ops": "MO"},
+                9999999999.0, {"p-mo": []}, {}, lane,
+            )
+            self.assertEqual(tid, "t-ok")
+
+    def test_collect_items_loads_config_for_build_here_and_rejects_cross_project_live_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "repos.json"
+            cfg_file.write_text(json.dumps({
+                "repos": {
+                    "shyamsivakumar/mac-ops": {"key": "MO", "build": "here", "projectId": "p-mo"},
+                    "shyamsivakumar/scripture-scroll": {"key": "STS"},
+                }
+            }))
+            head = "a" * 40
+            mo_pr = {
+                "number": 1379, "title": "MO-1377 speed rules", "url": "https://example/1379",
+                "headRefOid": head, "headRefName": "t3/speed-1377", "isDraft": False,
+                "mergeable": "MERGEABLE", "body": "Refs #1377", "updatedAt": "2026-12-01T16:00:00Z",
+            }
+            sts_pr = {
+                "number": 91, "title": "STS-90 scroll", "url": "https://example/91",
+                "headRefOid": head, "headRefName": "t3/shared", "isDraft": False,
+                "mergeable": "MERGEABLE", "body": "Refs #90", "updatedAt": "2026-12-01T16:00:00Z",
+            }
+            live = {
+                "ids": {"t-foreign"}, "keys": set(), "error": "",
+                "threads": [{"threadId": "t-foreign", "projectId": "p-other", "title": "Other", "branch": "t3/shared"}],
+            }
+            with patch.object(lane, "CFG", {}), \
+                 patch.object(overnight, "config_path", return_value=cfg_file), \
+                 patch.object(overnight, "read_pull_requests", side_effect=lambda r, _d: ([mo_pr] if r.endswith("mac-ops") else [sts_pr], False)), \
+                 patch.object(overnight, "read_all_checks", return_value={("shyamsivakumar/mac-ops", 1379): ([], ""), ("shyamsivakumar/scripture-scroll", 91): ([], "")}), \
+                 patch.object(overnight, "read_queue_state", return_value={"gatedHeads": set(), "queuedTickets": set(), "items": []}), \
+                 patch.object(overnight, "read_live_threads", return_value=live), \
+                 patch.object(overnight, "run", return_value=json.dumps({"threads": []})):
+                res = overnight.collect_items(
+                    issues=[], drops=[], bodies={}, open_numbers={},
+                    repos=[("shyamsivakumar/mac-ops", "MO"), ("shyamsivakumar/scripture-scroll", "STS")],
+                    receipts={}, deadline=9999999999.0,
+                    budget={"retry_cap": 2},
+                )
+            items = {(it["repo"], it["number"]): it for it in res["failing"] + res["gate_pass"] + res["in_flight"]}
+            # mac-ops (build: here) loaded from config_path in fresh process -> check-missing/none, NOT needs-you
+            self.assertEqual(items[("shyamsivakumar/mac-ops", 1379)]["state"], "check-missing")
+            self.assertEqual(items[("shyamsivakumar/mac-ops", 1379)]["action"], "none")
+            # scripture-scroll (no projectId in config) does NOT accept foreign-project live branch thread
+            self.assertFalse(items[("shyamsivakumar/scripture-scroll", 91)]["builderLive"])
+            self.assertEqual(items[("shyamsivakumar/scripture-scroll", 91)]["action"], "needs-you")
+
 
 if __name__ == "__main__":
     unittest.main()

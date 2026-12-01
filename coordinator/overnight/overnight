@@ -3752,7 +3752,7 @@ def resolve_pr_builder(repo, pull, issue, receipts, live, keys, deadline, projec
     if not builder and issue:
         try:
             threads = json.loads(run([T3MCP, "call", "t3_thread_list", json.dumps({"allProjects": True, "titleContains": f"{keys.get(repo, '')}-{issue}", "limit": 100})], T3_TIMEOUT, deadline)).get("threads") or []
-            cands = [t for t in threads if re.match(rf"{re.escape(keys.get(repo, ''))}[- #]+{issue}\b", t.get("title") or "") and not re.search(r"\b(review|gate)\b", t.get("title") or "", re.I)]
+            cands = [t for t in threads if lane_driver.is_builder_thread_candidate(t) and (not pid or not t.get("projectId") or t["projectId"] == pid) and re.match(rf"{re.escape(keys.get(repo, ''))}[- #]+{issue}\b", t.get("title") or "")]
             if cands: builder = max(cands, key=lambda t: t.get("updatedAt") or "")["threadId"]
         except (RepoError, ValueError, KeyError): builder = ""
     return builder, attempt
@@ -4077,6 +4077,10 @@ def collect_items(
         )
 
     import lane_driver
+    if not lane_driver.CFG:
+        try:
+            with open(config_path()) as _cf: lane_driver.CFG = json.load(_cf).get("repos") or {}
+        except (OSError, ValueError): pass
     project_cache: dict[str, list[dict]] = {}
     detail_cache: dict[str, dict] = {}
     for repo in sorted(allowed):

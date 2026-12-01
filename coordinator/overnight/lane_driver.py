@@ -537,6 +537,15 @@ def builder_thread(repo, body):
 
 
 _NON_BUILDER_TITLE = re.compile(r"\b(?:review|gate|prereview|pre-review|self-review)\b", re.I)
+_NON_BUILDER_TYPES = frozenset({"review", "gate", "prereview", "pre-review", "self-review", "panel", "vote", "audit"})
+
+
+def is_builder_thread_candidate(thread):
+    if not isinstance(thread, dict): return False
+    tid = str(thread.get("threadId") or "")
+    if not tid or tid.startswith(("thread:subagent:", "thread:delegated-task:")): return False
+    if str(thread.get("taskType") or "").strip().lower() in _NON_BUILDER_TYPES: return False
+    return not _NON_BUILDER_TITLE.search(str(thread.get("title") or ""))
 
 
 def worktree_branch(path):
@@ -557,10 +566,10 @@ def worktree_branch(path):
     return head[16:].strip() if head.startswith("ref: refs/heads/") else ""
 
 
-def _thread_matches_pr(info, repo, number, head_ref):
+def _thread_matches_pr(info, repo, number, head_ref, *, allow_branch=True):
     if not isinstance(info, dict): return False
-    if head_ref and ((isinstance(info.get("branch"), str) and info["branch"].strip() == head_ref)
-                     or worktree_branch(info.get("worktreePath")) == head_ref):
+    if allow_branch and head_ref and ((isinstance(info.get("branch"), str) and info["branch"].strip() == head_ref)
+                                      or worktree_branch(info.get("worktreePath")) == head_ref):
         return True
     refs = list(info.get("pullRequests") or []) + ([info["linkedPullRequest"]] if isinstance(info.get("linkedPullRequest"), dict) else [])
     return bool(repo and number is not None and any(isinstance(r, dict) and r.get("repository") == repo and r.get("number") == number for r in refs))
@@ -574,26 +583,29 @@ def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id
     if not head_ref and not (repo and number is not None): return ""
     live_set = set(live_ids or ())
     cands = sorted(
-        [t for t in (threads or []) if isinstance(t, dict) and str(t.get("threadId") or "")
-         and not str(t["threadId"]).startswith(("thread:subagent:", "thread:delegated-task:"))
-         and not _NON_BUILDER_TITLE.search(str(t.get("title") or ""))
+        [t for t in (threads or []) if is_builder_thread_candidate(t)
          and not (project_id and t.get("projectId") and t["projectId"] != project_id)],
         key=lambda t: (str(t["threadId"]) in live_set, str(t.get("updatedAt") or "")), reverse=True,
     )
     direct = ""
     for t in cands:
         tid = str(t["threadId"])
-        if _thread_matches_pr(t, repo, number, head_ref):
+        if _thread_matches_pr(t, repo, number, head_ref, allow_branch=bool(project_id and t.get("projectId") == project_id)):
             if tid in live_set: return tid
             direct = direct or tid
-    if read_thread_fn and head_ref:
+    if read_thread_fn and (head_ref or (repo and number is not None)):
         reads = 0
         for t in cands:
             tid = str(t["threadId"])
             if (direct and tid not in live_set) or "worktreePath" in t or "branch" in t: continue
             if reads >= max_reads: break
             reads += 1
-            if _thread_matches_pr(read_thread_fn(tid), repo, number, head_ref): return tid
+            info = read_thread_fn(tid)
+            merged = {**t, **(info if isinstance(info, dict) else {})}
+            if is_builder_thread_candidate(merged) and _thread_matches_pr(
+                merged, repo, number, head_ref, allow_branch=bool(project_id and merged.get("projectId") == project_id)
+            ):
+                return tid
     return direct
 
 

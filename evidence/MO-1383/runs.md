@@ -1,11 +1,14 @@
-# MO-1383 Runs
+# MO-1383 · Match PR builder threads by branch/worktree and keep build-here PRs off needs-you
 
-## Summary
-- Added `worktree_branch` and `find_builder_by_branch` in `coordinator/overnight/lane_driver.py` to match PR builders by `branch`, checked-out `worktreePath` git branch (`.git` file `gitdir:` or `.git/HEAD`), or `pullRequests`/`linkedPullRequest` repo+number while excluding review/gate/subagent threads, wrong-project threads, and `main`/`master`.
-- Updated `lane_driver.pr_action` to return `(state, "none")` instead of `("needs-you", "needs-you")` for `build: "here"` repos (`shyamsivakumar/mac-ops`), keeping `("needs-you", "needs-you")` intact for non-`build: here` repos with no matching builder.
-- Updated `coordinator/overnight/overnight` (`read_live_threads` + `resolve_pr_builder` + `build_board`) to retain live thread records and resolve PR builders by launch receipt, live PR branch/worktree (preferring a live branch-matched builder over a dead receipt), recent project PR branch/worktree, and title fallback, caching `t3_thread_list` and `t3_thread_read` per pass.
+## Baseline red (on origin/main `1a6097d4`)
+- `lane_driver.pr_action` returned `("needs-you", "needs-you")` whenever `builder` was empty, including for `build: "here"` repos (`shyamsivakumar/mac-ops` PR #1379) and PRs whose live builder ran in an existing worktree (`scripture-scroll` PR #91) without a launch receipt.
+- `overnight` had no PR branch / worktree matching (`find_builder_by_branch` did not exist) and `lane_driver.CFG` was `{}` in a fresh board process.
 
-## Proof Run
-- `python3 -m unittest tests.test_lane_duplicate_suppression tests.test_builder_branch_match_proof`: 15 tests OK (0.163s).
-- Runtime diff: 2 files (`coordinator/overnight/lane_driver.py`, `coordinator/overnight/overnight`), 128 changed lines (<= 150).
-- Full fast check recorded in `evidence/MO-1383/check-proof.md`.
+## Round 1 -> Round 2 (Astra gate findings on `ce2b070e`)
+1. Loaded repo settings from `config_path()` into `lane_driver.CFG` in `overnight.collect_items` when `lane_driver.CFG` is empty, and added an end-to-end `collect_items` proof test.
+2. Required verified `projectId` match for branch/worktree ownership in `find_builder_by_branch` (exact `(repo, number)` linked PR matches still establish ownership without `project_id`).
+3. Unified builder-candidate exclusions (`is_builder_thread_candidate`: subagent/delegated IDs, non-builder `taskType`, review/gate/prereview/self-review titles) across both `find_builder_by_branch` and `resolve_pr_builder` title fallback.
+
+## Verification
+- `python3 -m unittest -v tests.test_builder_branch_match_proof tests.test_lane_duplicate_suppression` -> 17/17 OK (0.260s)
+- `python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1383/check-proof.md` -> see `evidence/MO-1383/check-proof.md`.
