@@ -26,6 +26,9 @@ ALLOWED_DISPATCH_PROSE = [
     "coordq start --message-file - <<'EOF'\nRead-only RCA: inspect why `vercel` deploy failed.\nDo not run `fly deploy`, `npx vercel`, `rm -rf`, `sudo`, or `npm install`.\nEOF",
     # Combined multiline single-quoted arg + quoted heredoc
     "coordq start 'note:\nvercel' --message-file - <<'EOF'\ninspect flyctl logs\nEOF",
+    # Trailing newline after closing heredoc delimiter or single-line command
+    "coordq start --message-file - <<'EOF'\nRead-only RCA: inspect `vercel` deploy failure.\nEOF\n",
+    "coordq start '{\"taskType\": \"rca\", \"message\": \"check `vercel` logs\"}'\n",
 ]
 
 BLOCKED_DEPLOY_COMMANDS = [
@@ -43,6 +46,7 @@ BLOCKED_DEPLOY_COMMANDS = [
     "bash -c 'vercel deploy'",
     "coordq start 'ok'\nvercel deploy",
     "coordq start --message-file - <<'EOF'\nbody\nEOF\nvercel deploy\nEOF",
+    "coordq start --message-file - <<'EOF'\nbody\nEOF\nvercel deploy\n",
     "coordq start --message-file - <<-'EOF'\nbody\n\tEOF\nfly deploy\nEOF",
     "coordq start #x <<'EOF'\nvercel deploy\nEOF",
     "coordq start a#b <<'EOF'\nvercel deploy\nEOF",
@@ -71,15 +75,20 @@ class GuardDeployProseProofTest(unittest.TestCase):
     def test_real_hosting_cli_commands_and_shell_escapes_stay_blocked(self):
         self.assertEqual(self.verdicts(BLOCKED_DEPLOY_COMMANDS), [DEPLOY_WHY] * len(BLOCKED_DEPLOY_COMMANDS))
 
-    def test_unquoted_force_flag_and_rm_outside_payload_stay_blocked(self):
+    def test_force_flags_quoted_or_unquoted_and_rm_outside_payload_stay_blocked(self):
         res = self.verdicts([
             "coordq start --force '{\"message\": \"hi\"}'",
+            "coordq start '--force' '{\"message\": \"hi\"}'",
+            "coordq start '--admin' '{\"message\": \"hi\"}'",
+            "coordq start '--no-verify' '{\"message\": \"hi\"}'",
+            "coordq start '-f' origin '{\"message\": \"hi\"}'",
             "coordq start '{\"message\": \"hi\"}' && rm /etc/hosts",
             "rm ~/Code/coordinator/state.json",
         ])
-        self.assertEqual(res[0], "no --no-verify, --admin or force flags")
-        self.assertIn("rm outside temp dirs", res[1])
-        self.assertIn("rm outside temp dirs", res[2])
+        for i in range(5):
+            self.assertEqual(res[i], "no --no-verify, --admin or force flags")
+        self.assertIn("rm outside temp dirs", res[5])
+        self.assertIn("rm outside temp dirs", res[6])
 
 
 if __name__ == "__main__":
