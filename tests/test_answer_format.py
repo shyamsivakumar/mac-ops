@@ -74,7 +74,8 @@ class AnswerFormatTests(unittest.TestCase):
         self.assertIn("Task: https://github.com/shyamsivakumar/mac-ops/issues/1", res.stdout)
         self.assertNotIn("0000000000000000000000000000000000000000", res.stdout)
         lane_txt = (ROOT / "coordinator/overnight/lane_driver.py").read_text()
-        self.assertEqual(lane_txt.count("--pre-pr --print-brief"), 2)
+        self.assertEqual(lane_txt.count("--pre-pr --print-brief"), 0)
+        self.assertIn("Push fixes in this single round", lane_txt)
         bad = subprocess.run([sys.executable, str(BIN / "ticket"), "gate", "shyamsivakumar/mac-ops#1",
                               "--pre-pr"], capture_output=True, text=True, check=False)
         self.assertNotEqual(bad.returncode, 0)
