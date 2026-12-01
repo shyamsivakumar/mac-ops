@@ -12,6 +12,7 @@ running when the journal cannot be written, and the scorecard's reconcile
 against GitHub catches the missing line.
 """
 
+import calendar
 import fcntl
 import functools
 import glob
@@ -287,7 +288,10 @@ def emit(event, actor, **fields):
 def recent_rows(now=None):
     """Rows from this month's and last month's journal, oldest first."""
     now = time.time() if now is None else now
-    for path in sorted({journal_path(now - 32 * 86400), journal_path(now)}):
+    # The previous calendar month (UTC, as journal_path names files): the day before the first.
+    year, month = time.gmtime(now)[:2]
+    first = calendar.timegm((year, month, 1, 0, 0, 0))
+    for path in sorted({journal_path(first - 86400), journal_path(now)}):
         if not os.path.exists(path):
             continue
         try:

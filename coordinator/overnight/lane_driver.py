@@ -710,14 +710,12 @@ def journal_has_merged(repo, number):
 
 
 def journal_merged(repo, number, head, ledger, **fields):
-    # Every merge, by any path, is one `merged` row with its ticket key; `via` says how it landed.
-    if fields.pop("event", "merged") == "merged_outside_lane":
-        fields["via"] = "outside_lane"
+    event = fields.pop("event", "merged")
     key = f"journal-merged:{repo}#{number}"
     if DRY or key in ledger or journal_has_merged(repo, number):
         return
-    ledger[key] = "merged"
-    journal_event("merged", repo, number, head, **fields)
+    ledger[key] = event
+    journal_event(event, repo, number, head, **fields)
 
 
 def classify_failure(report, size, prev_lines):
