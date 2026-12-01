@@ -121,6 +121,58 @@ console.log(JSON.stringify({
         self.assertEqual(result["allowed"], [None] * len(result["allowed"]))
         self.assertEqual(result["blocked"], [PR_WHY] * len(result["blocked"]))
 
+    def test_prerequisite_and_ambiguous_references_are_not_granted(self):
+        result = self._eval(
+            """
+const msg = [
+  "Decisions:",
+  "- close-after (Close alpha-agent#476 after alpha-agent#519 merges): yes",
+  "- after-first (After alpha-agent#520 merges, close alpha-agent#477): yes",
+  "- close-sup (Close alpha-agent#478 (superseded by alpha-agent#521)): yes",
+  "- close-prose-semi (Close alpha-agent#479; alpha-agent#522 is still open): yes",
+  "- neg-clause (Do not close alpha-agent#480; merge alpha-agent#523): yes",
+  "- ambig-or-two (Close alpha-agent#481 or alpha-agent#482): yes",
+  "- ambig-or-short (Close alpha-agent #483 or #484): yes",
+  "- ambig-acts (Close or merge alpha-agent#485): yes",
+  "- merge-replaces (Merge alpha-agent#524, replacing alpha-agent#486): yes",
+].join("\\n");
+const ok = parseDecisionApprovals(msg);
+const allowed = [
+  "gh pr close 476 -R shyamsivakumar/alpha-agent",
+  "gh pr close 477 -R shyamsivakumar/alpha-agent",
+  "gh pr close 478 -R shyamsivakumar/alpha-agent",
+  "gh pr close 479 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 523 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 524 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+];
+const blocked = [
+  "gh pr close 519 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 519 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 520 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 520 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 521 -R shyamsivakumar/alpha-agent",
+  "gh pr close 522 -R shyamsivakumar/alpha-agent",
+  "gh pr close 480 -R shyamsivakumar/alpha-agent",
+  "gh pr close 523 -R shyamsivakumar/alpha-agent",
+  "gh pr close 481 -R shyamsivakumar/alpha-agent",
+  "gh pr close 482 -R shyamsivakumar/alpha-agent",
+  "gh pr close 483 -R shyamsivakumar/alpha-agent",
+  "gh pr close 484 -R shyamsivakumar/alpha-agent",
+  "gh pr close 485 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 485 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 486 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 486 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 524 -R shyamsivakumar/alpha-agent",
+];
+console.log(JSON.stringify({
+  allowed: allowed.map((c) => checkBash(c, ok) ?? null),
+  blocked: blocked.map((c) => checkBash(c, ok) ?? null),
+}));
+"""
+        )
+        self.assertEqual(result["allowed"], [None] * len(result["allowed"]))
+        self.assertEqual(result["blocked"], [PR_WHY] * len(result["blocked"]))
+
     def test_coordq_and_hc_send_payload_mentions_pass_while_shell_injection_stays_blocked(self):
         result = self._eval(
             """

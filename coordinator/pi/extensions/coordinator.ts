@@ -98,17 +98,15 @@ function dispatchText(cmd: string): string {
 // ---------- approved Decisions-board product-PR actions ----------
 const NOT_A_REPO = /^(?:pr|prs|issue|issues|ticket|tickets|pull|pulls|merge|close|closed|open|edit|remove|label|approve|approved|yes|no|and|or|the|for|on|in|of|with|from|to|by|as|at|re|see|via|head|gate|pass|fail|card|item)$/i;
 const PR_GROUP = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)\s*(#\d+(?:(?:\s*,\s*|\s+and\s+|\s+)#\d+)*)/g;
-const isMacOpsRepo = (repo: string) => { const r = repo.toLowerCase(); return r === "mac-ops" || r.endsWith("/mac-ops"); };
+const isMacOpsRepo = (r: string) => { const l = r.toLowerCase(); return l === "mac-ops" || l.endsWith("/mac-ops"); };
 const CLOSE_ACT = /\b(?:close|closing|superseded|drop)\b/i;
 const UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
 const NEGATE_ANS = /\b(?:no|not|don'?t|never|cancel|hold|holding|skip|stop|reject|revoke)\b/i;
 const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke)\b/i;
+const SUBORD_PRE = /\b(?:after|before|once|until|unless|when|while|if|because|since|instead\s+of|rather\s+than|via|waiting\s+on|depends?\s+on|blocked\s+by|replaced\s+by|superseded\s+by)\b/i;
+const LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
 const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:close|closing|merge|land|remove|unlabel)\b)/i;
-
-function decisionActions(text: string): string[] {
-  const s = text.replace(/_/g, " ");
-  return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])];
-}
+const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; };
 
 function applyDecisionApprovals(text: string, approved: Set<string>): void {
   const trimmed = (text || "").replace(/\r\n?/g, "\n").trimStart();
@@ -122,37 +120,47 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const fallbackActs = decisionActions(`${cardId} ${title} ${answer}`);
     let prevActs: string[] = [];
     for (const clause of title.split(CLAUSE_SPLIT)) {
-      const acts = decisionActions(clause);
-      if (acts.length) prevActs = acts;
-      const useActs = acts.length ? acts : (prevActs.length ? prevActs : fallbackActs);
-      const revActs = HOLD_ANS.test(answer) || !useActs.length ? ["close", "unlabel"] : useActs;
-      for (const gm of clause.matchAll(PR_GROUP)) {
-        const repo = gm[1].toLowerCase();
-        if (isMacOpsRepo(repo) || (!repo.includes("/") && NOT_A_REPO.test(repo))) continue;
-        const hasSlash = repo.includes("/");
+      const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
+      if (!matches.length) { if (acts.length === 1) prevActs = acts; continue; }
+      let useActs: string[] = [], targets = matches;
+      if (!grant) {
+        const base = acts.length ? acts : (prevActs.length ? prevActs : fallbackActs);
+        useActs = HOLD_ANS.test(answer) || !base.length ? ["close", "unlabel"] : base;
+      } else {
+        if (acts.length > 1 || NEGATE_ANS.test(clause)) { prevActs = []; continue; }
+        const endOf = (g: RegExpMatchArray) => g.index! + g[0].length;
+        if (acts.length === 1) { prevActs = acts; useActs = acts; }
+        else if (prevActs.length === 1) useActs = (matches.every((g, i) => i === 0 ? !clause.slice(0, g.index!).trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!))) && !clause.slice(endOf(matches[matches.length - 1])).trim()) ? prevActs : [];
+        else if (fallbackActs.length === 1 && !prevActs.length) useActs = fallbackActs;
+        if (useActs.length !== 1 || SUBORD_PRE.test(clause.slice(0, matches[0].index!))) continue;
+        targets = [matches[0]];
+        let ambig = false;
+        for (let k = 1; k < matches.length; k++) {
+          const gap = clause.slice(endOf(matches[k - 1]), matches[k].index!);
+          if (/^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; break; }
+          if (!LIST_SEP.test(gap)) break;
+          targets.push(matches[k]);
+        }
+        if (ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
+      }
+      for (const gm of targets) {
+        const repo = gm[1].toLowerCase(), hasSlash = repo.includes("/");
+        if (isMacOpsRepo(repo) || (!hasSlash && NOT_A_REPO.test(repo))) continue;
         const prefix = hasSlash ? `full:${repo}` : `short:${repo}`;
         const alt = hasSlash && repo.startsWith("shyamsivakumar/") ? `short:${repo.slice(15)}` : (!hasSlash ? `full:shyamsivakumar/${repo}` : "");
-        for (const nm of gm[2].matchAll(/#(\d+)/g)) {
-          if (grant) for (const act of useActs) approved.add(`${act}:${prefix}#${nm[1]}`);
-          else for (const act of revActs) { approved.delete(`${act}:${prefix}#${nm[1]}`); if (alt) approved.delete(`${act}:${alt}#${nm[1]}`); }
+        for (const nm of gm[2].matchAll(/#(\d+)/g)) for (const act of useActs) {
+          if (grant) approved.add(`${act}:${prefix}#${nm[1]}`);
+          else { approved.delete(`${act}:${prefix}#${nm[1]}`); if (alt) approved.delete(`${act}:${alt}#${nm[1]}`); }
         }
       }
     }
   }
 }
-
-function parseDecisionApprovals(text: string): Set<string> {
-  const approved = new Set<string>();
-  applyDecisionApprovals(text, approved);
-  return approved;
-}
-
+const parseDecisionApprovals = (text: string) => { const a = new Set<string>(); applyDecisionApprovals(text, a); return a; };
 function splitSimpleArgs(cmd: string): string[] | undefined {
-  if (/[\r\n]/.test(cmd)) return undefined;
-  const pipes = listPipelines(cmd);
+  const pipes = /[\r\n]/.test(cmd) ? undefined : listPipelines(cmd);
   if (!pipes || pipes.length !== 1 || pipes[0].stages.length !== 1) return undefined;
-  const s = pipes[0].stages[0].trim();
-  const args: string[] = [];
+  const s = pipes[0].stages[0].trim(), args: string[] = [];
   for (let i = 0; i < s.length; ) {
     while (i < s.length && (s[i] === " " || s[i] === "\t")) i++;
     if (i >= s.length) break;
@@ -160,26 +168,23 @@ function splitSimpleArgs(cmd: string): string[] | undefined {
     while (i < s.length && s[i] !== " " && s[i] !== "\t") {
       const c = s[i];
       if (/[<>;&|()`{}]/.test(c)) return undefined;
-      if (c === "'") { const end = s.indexOf("'", i + 1); if (end < 0) return undefined; tok += s.slice(i + 1, end); i = end + 1; }
+      if (c === "'") { const e = s.indexOf("'", i + 1); if (e < 0) return undefined; tok += s.slice(i + 1, e); i = e + 1; }
       else if (c === '"') {
         for (i++; i < s.length && s[i] !== '"'; ) {
           if (s[i] === "$" || s[i] === "`") return undefined;
-          if (s[i] === "\\") { if (i + 1 >= s.length) return undefined; tok += s[i + 1]; i += 2; }
-          else tok += s[i++];
+          if (s[i] === "\\" && ++i >= s.length) return undefined;
+          tok += s[i++];
         }
-        if (i >= s.length) return undefined;
-        i++;
-      } else if (c === "\\") { if (i + 1 >= s.length) return undefined; tok += s[i + 1]; i += 2; }
-      else { if (/[$*?[\]~]/.test(c)) return undefined; tok += c; i++; }
+        if (i++ >= s.length) return undefined;
+      } else if (c === "\\") { if (++i >= s.length) return undefined; tok += s[i++]; }
+      else { if (/[$*?[\]~]/.test(c)) return undefined; tok += s[i++]; }
     }
     args.push(tok);
   }
   return args;
 }
-
 function isApprovedProductPrCmd(cmd: string, approved?: ReadonlySet<string>): boolean {
-  if (!approved || approved.size === 0) return false;
-  const argv = splitSimpleArgs(cmd);
+  const argv = approved?.size ? splitSimpleArgs(cmd) : undefined;
   if (!argv || argv.length < 5 || argv[0] !== "gh" || argv[1] !== "pr") return false;
   const sub = argv[2];
   if (sub !== "close" && sub !== "edit") return false;
@@ -189,18 +194,15 @@ function isApprovedProductPrCmd(cmd: string, approved?: ReadonlySet<string>): bo
     if (a === "-R" || a === "--repo") { if (repo || i + 1 >= argv.length) return false; repo = argv[++i]; }
     else if (a.startsWith("--repo=")) { if (repo) return false; repo = a.slice(7); }
     else if (sub === "close" && (a === "-c" || a === "--comment")) { if (i + 1 >= argv.length) return false; i++; }
-    else if (sub === "close" && a.startsWith("--comment=")) { /* allowed */ }
+    else if (sub === "close" && a.startsWith("--comment=")) continue;
     else if (sub === "edit" && a === "--remove-label") { if (removed || i + 1 >= argv.length) return false; removed = argv[++i]; }
     else if (sub === "edit" && a.startsWith("--remove-label=")) { if (removed) return false; removed = a.slice(15); }
     else if (/^\d+$/.test(a)) { if (num) return false; num = a; }
     else return false;
   }
-  if (!num || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || isMacOpsRepo(repo)) return false;
-  if (sub === "edit" && removed !== "merge:shyam-review") return false;
-  const act = sub === "close" ? "close" : "unlabel";
-  const lower = repo.toLowerCase();
-  const slash = lower.indexOf("/");
-  return approved.has(`${act}:full:${lower}#${num}`) || (lower.slice(0, slash) === "shyamsivakumar" && approved.has(`${act}:short:${lower.slice(slash + 1)}#${num}`));
+  if (!num || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || isMacOpsRepo(repo) || (sub === "edit" && removed !== "merge:shyam-review")) return false;
+  const act = sub === "close" ? "close" : "unlabel", lower = repo.toLowerCase(), slash = lower.indexOf("/");
+  return approved!.has(`${act}:full:${lower}#${num}`) || (lower.slice(0, slash) === "shyamsivakumar" && approved!.has(`${act}:short:${lower.slice(slash + 1)}#${num}`));
 }
 
 // Sensitive-file rule scans paths commands open, not quoted-heredoc/prose payloads.
