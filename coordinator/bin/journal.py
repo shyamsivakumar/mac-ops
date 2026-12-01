@@ -294,6 +294,18 @@ def _nonempty_text(value):
     return text if text else None
 
 
+def _valid_subject(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_ts(value):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= 10**18
+    return isinstance(value, float) and math.isfinite(value)
+
+
 def _decision_months(now=None):
     at = time.time() if now is None else now
     prev = at - time.gmtime(at).tm_mday * 86400
@@ -302,7 +314,7 @@ def _decision_months(now=None):
 
 def record_decision(subject, answer, by, source):
     values = {
-        "subject": _nonempty_text(subject),
+        "subject": subject if _valid_subject(subject) else None,
         "answer": _nonempty_text(answer),
         "by": _nonempty_text(by),
         "source": _nonempty_text(source),
@@ -318,8 +330,7 @@ def record_decision(subject, answer, by, source):
 
 
 def latest_decision(subject, now=None):
-    key = _nonempty_text(subject)
-    if key is None:
+    if not _valid_subject(subject):
         return None
     for path in _decision_months(now):
         try:
@@ -341,9 +352,9 @@ def latest_decision(subject, now=None):
                 continue
             ts = row.get("ts")
             data = row.get("data")
-            if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts) or not isinstance(data, dict):
+            if not _valid_ts(ts) or not isinstance(data, dict):
                 continue
-            if _nonempty_text(data.get("subject")) != key:
+            if data.get("subject") != subject:
                 continue
             answer = _nonempty_text(data.get("answer"))
             by = _nonempty_text(data.get("by"))
@@ -351,7 +362,7 @@ def latest_decision(subject, now=None):
             if answer is None or by is None or source is None:
                 continue
             return {
-                "subject": key,
+                "subject": subject,
                 "answer": answer,
                 "by": by,
                 "source": source,

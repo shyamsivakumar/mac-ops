@@ -4993,11 +4993,13 @@ def cmd_decision(a):
                 shown = rows[item].get("data") or {}
                 options = shown.get("options") or []
                 mapped = choice in options
-                journal.emit("decision_answered", "coordq", item=item, kind=states[item][1],
-                             title=shown.get("title"), options=options, recommended=shown.get("recommended"),
-                             answer=choice or None, mapped=mapped)
+                emitted = journal.emit("decision_answered", "coordq", item=item, kind=states[item][1],
+                                       title=shown.get("title"), options=options, recommended=shown.get("recommended"),
+                                       answer=choice or None, mapped=mapped)
                 if choice.strip():
                     journal.record_decision(item, choice, by, "coordq")
+                if emitted:
+                    states[item] = ("decision_answered", states[item][1])
         return
     with open(DECISIONS_PATH) as f:
         live = {str(i["id"]): i for i in json.load(f)["items"]}

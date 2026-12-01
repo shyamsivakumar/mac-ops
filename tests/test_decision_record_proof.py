@@ -257,7 +257,7 @@ class DecisionRecordProofTest(unittest.TestCase):
             {"id": "once-card", "group": "ops", "title": "Once", "options": [{"label": "yes"}, {"label": "no"}]},
         ])
         self.assertEqual(self._run_coordq_cli("decision", "sync").returncode, 0)
-        self.assertEqual(self._run_coordq_cli("decision", "answered", "exp-card=yes", "once-card=yes").returncode, 0)
+        self.assertEqual(self._run_coordq_cli("decision", "answered", "exp-card=yes", "once-card=yes", "once-card=no").returncode, 0)
         # Stale second answer without re-showing must not overwrite.
         self.assertEqual(self._run_coordq_cli("decision", "answered", "once-card=no").returncode, 0)
 
@@ -266,6 +266,14 @@ class DecisionRecordProofTest(unittest.TestCase):
             once = self.journal.latest_decision("once-card")
             self.assertIsNotNone(once)
             self.assertEqual(once["answer"], "yes")
+
+    def test_exact_subject_whitespace_does_not_collide(self):
+        with mock.patch.dict(os.environ, self.env):
+            self.journal.record_decision("card", "no", "shyam", "coordq")
+            self.journal.record_decision(" card", "yes", "shyam", "coordq")
+            self.assertEqual(self.journal.latest_decision("card")["answer"], "no")
+            self.assertEqual(self.journal.latest_decision(" card")["answer"], "yes")
+            self.assertIsNone(self.journal.latest_decision("card "))
 
     def test_bad_inputs_and_malformed_journal_lines(self):
         self._write_board([
@@ -303,6 +311,7 @@ class DecisionRecordProofTest(unittest.TestCase):
                 fh.write('["list-not-dict"]\n')
                 fh.write('{"event":"decision","ts":true,"data":{"subject":"clean-sub","answer":"bad","by":"x","source":"y"}}\n')
                 fh.write('{"event":"decision","ts":NaN,"data":{"subject":"clean-sub","answer":"bad","by":"x","source":"y"}}\n')
+                fh.write(f'{{"event":"decision","ts":{10**400},"data":{{"subject":"other-sub","answer":"bad","by":"x","source":"y"}}}}\n')
                 fh.write('{"event":"decision","ts":9999999999,"data":{"subject":"clean-sub","answer":"","by":"x","source":"y"}}\n')
             got = self.journal.latest_decision("clean-sub")
             self.assertIsNotNone(got)
