@@ -159,6 +159,10 @@ const msg = [
   "- conflict-554 (Resolve merge conflicts on alpha-agent#554): yes",
   "- conflict-555 (Resolve merge conflicts; alpha-agent#555): yes",
   "- conflict-556 (Merge alpha-agent#556 conflicts): yes",
+  "- threads-557 (Close [alpha-agent#557](https://github.com/shyamsivakumar/alpha-agent/pull/557) review threads): yes",
+  "- threads-558 (Close [alpha-agent#558](https://github.com/shyamsivakumar/alpha-agent/pull/558) (review threads)): yes",
+  "- close-link-559 (Close [alpha-agent#559](https://github.com/shyamsivakumar/alpha-agent/pull/559)): yes",
+  "- conflict-560 (Merge [alpha-agent#560](https://github.com/shyamsivakumar/alpha-agent/pull/560) conflicts): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -171,6 +175,7 @@ const allowed = [
   "gh pr edit 534 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 542 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 544 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 559 -R shyamsivakumar/alpha-agent",
 ];
 const blocked = [
   "gh pr close 476 -R shyamsivakumar/alpha-agent",
@@ -226,6 +231,9 @@ const blocked = [
   "gh pr edit 554 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 555 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 556 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 557 -R shyamsivakumar/alpha-agent",
+  "gh pr close 558 -R shyamsivakumar/alpha-agent",
+  "gh pr edit 560 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),
