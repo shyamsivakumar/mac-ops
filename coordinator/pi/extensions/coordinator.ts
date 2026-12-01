@@ -117,8 +117,8 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
     const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title), clauses = title.split(CLAUSE_SPLIT);
-    const fallbackActs = decisionActions(title).length || clauses.length !== 1 || [...title.matchAll(/#\d+|\/pulls?\/\d+|\b(?:pr|pull(?:\s+request)?)\s*#?\d+/gi)].length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
-    let prevActs: string[] = [];
+    const nums = [...new Set(title.replace(/\bon\s+[0-9a-f]{7,40}\b/gi, "").match(/\b\d+\b/g) || [])], cardNum = cardId.match(/-(\d+)$/)?.[1];
+    let prevActs: string[] = [], fallbackActs = decisionActions(title).length || clauses.length !== 1 || nums.length !== 1 || (cardNum && cardNum !== nums[0]) ? [] : decisionActions(`${cardId} ${answer}`);
     for (const clause of clauses) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
       if (!matches.length) { if (acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = acts; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
@@ -135,7 +135,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
           if (LIST_SEP.test(gap)) targets.push(matches[k]); else break;
         }
         const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
-        const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fallbackActs.length === 1 && !prevActs.length ? fallbackActs : []));
+        const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fallbackActs.length === 1 && !prevActs.length && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) ? fallbackActs : []));
         if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
       } else {
