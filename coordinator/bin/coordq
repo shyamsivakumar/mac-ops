@@ -3333,7 +3333,7 @@ def round_cap_report():
 KEEP_FIXING_LABEL = "gate:keep-fixing"
 ESCALATION_DECISION_RE = re.compile(r"^[ ]{0,3}(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?(?:\s*\([^)\n]*\))?\s*:", re.IGNORECASE)
 ESCALATION_GRANT_RE = re.compile(r"\b(?:no\s+re-?cut|one\s+more\s+gate|extra\s+gate|additional\s+gate|keep\s+fixing)\b", re.IGNORECASE)
-ESCALATION_DENY_RE = re.compile(r"\b(?:do\s+not\s+gate|no\s+(?:more|extra|further)\s+gates?|gate\s+(?:denied|refused))\b", re.IGNORECASE)
+ESCALATION_DENY_RE = re.compile(r"\b(?:do\s+not|don't|stop|never|cannot|can't|won't|no\s+(?:more|extra|further)|denied|refused|reject(?:ed)?|if|unless|pending)\b", re.IGNORECASE)
 
 
 def _valid_comment_id(value):
@@ -3384,7 +3384,7 @@ def read_pr_comments(repo, number):
         raise ValueError("PR comments response is not a non-empty list of pages")
     rows = [row for page in pages for row in page]
     if any(not isinstance(r, dict) or not _valid_comment_id(r.get("id")) or not isinstance(r.get("user"), dict)
-           or not isinstance(r["user"].get("login"), str) or not isinstance(r.get("body"), str) for r in rows):
+           or not (isinstance(r["user"].get("login"), str) and r["user"]["login"].strip()) or not isinstance(r.get("body"), str) for r in rows):
         raise ValueError("PR comments response contains a malformed row")
     return rows
 
