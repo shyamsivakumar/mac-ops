@@ -133,8 +133,8 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
           if (LIST_SEP.test(gap)) targets.push(matches[k]); else break;
         }
         const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
-        const rest = clause.slice(endOf(m0)).replace(/^\]\(https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\)/i, (s, r, n) => r.toLowerCase() === m0[1].toLowerCase().split("/").pop() && n === prN ? "" : s);
-        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && !/#\d+|\/pulls?\/\d+|\b(?:prs?|pulls?|but|however|in\s+review)\b/i.test(rest);
+        const full0 = m0[1].includes("/") ? m0[1].toLowerCase() : `shyamsivakumar/${m0[1].toLowerCase()}`, rest = clause.slice(endOf(m0)).replace(/^\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#][^)]*)?\)/i, (s, r, n) => r.toLowerCase() === full0 && n === prN ? "" : s);
+        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && !/#\d+|\/pulls?\/\d+|\b(?:prs?\s*#?\d|pulls?\s*#?\d|but|however|in\s+review)\b/i.test(rest);
         const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
         if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
@@ -152,8 +152,8 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
         }
       }
       for (const [gm, useActs] of chosen) {
-        const repo = gm[1].toLowerCase(), hasSlash = repo.includes("/");
-        if (isMacOpsRepo(repo) || (!hasSlash && NOT_A_REPO.test(repo))) continue;
+        const repo = gm[1].toLowerCase(), hasSlash = repo.includes("/"), link = clause.slice(endOf(gm)).match(/^\]\(https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#][^)]*)?\)/i);
+        if (isMacOpsRepo(repo) || (!hasSlash && NOT_A_REPO.test(repo)) || (doGrant && link && (link[1].toLowerCase() !== (hasSlash ? repo : `shyamsivakumar/${repo}`) || link[2] !== gm[2].slice(1)))) continue;
         const prefix = hasSlash ? `full:${repo}` : `short:${repo}`, alt = hasSlash && repo.startsWith("shyamsivakumar/") ? `short:${repo.slice(15)}` : (!hasSlash ? `full:shyamsivakumar/${repo}` : "");
         for (const nm of gm[2].matchAll(/#(\d+)/g)) for (const act of useActs) {
           if (doGrant) approved.add(`${act}:${prefix}#${nm[1]}`);
