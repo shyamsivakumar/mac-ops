@@ -51,7 +51,8 @@ LANE_STATUSES = LIVE_STATUSES + ["waiting"]
 MAX_ATTEMPTS = 3
 PROVIDER_BLOCK_SECONDS = 3600
 RATE_LIMIT_COOLDOWN_SECONDS = 120
-RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "rate-limit", "rate limited", "too many requests")
+RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "rate-limit", "rate limited", "too many requests",
+                    "service_overloaded", "overloaded")
 PROBE_INTERVAL = float(os.environ.get("COORDQ_PROBE_MINUTES", "30")) * 60
 PROBE_WAIT = 90
 PROBE_POLL = 5
@@ -437,7 +438,7 @@ def task_list(task_type):
     return {"fix": "fix", "review": "review", "panel": "panel"}.get(task_type, "build")
 
 
-def with_model(args):
+def with_model(args, active_counts=None):
     task_type = args.get("taskType")
     if task_type not in TASK_TYPES:
         return None, f"refused: a launch needs a taskType, got {task_type!r}. Accepted taskTypes: {', '.join(sorted(TASK_TYPES))}"
@@ -445,7 +446,7 @@ def with_model(args):
     if not resolved.get("modelSelection"):
         if task_type == "panel":
             return None, "refused: a panel launch names its model from the panel list"
-        entry = model_list.first_available(task_list(task_type), task_type=task_type)
+        entry = model_list.first_available(task_list(task_type), task_type=task_type, active_counts=active_counts)
         if entry is None:
             return None, f"refused: every model for taskType {task_type!r} is blocked"
         resolved["modelSelection"] = model_list.selection_for(entry, task_type)
@@ -464,6 +465,31 @@ def with_model(args):
                           f"so taskType {task_type!r} cannot run on it")
         resolved["modelSelection"] = model_list.selection_for(allowed, task_type)
     return resolved, None
+
+
+def rebalance_launch_args(args, active_counts):
+    """Spread unpinned build/fix launches across healthy subscriptions and reroute blocked or at-cap selections."""
+    task_type = args.get("taskType")
+    if task_type not in BUILD_TASK_TYPES and task_type != "fix":
+        return args
+    list_name = task_list(task_type)
+    selection = args.get("modelSelection")
+    if not selection:
+        entry = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
+        return {**args, "modelSelection": model_list.selection_for(entry, task_type)} if entry else args
+    allowed = model_list.find(selection, (list_name,)) or model_list.router_covers(list_name, selection)
+    if allowed is None:
+        return args
+    cap_limit = allowed.get("maxConcurrent")
+    overloaded = cap_limit is not None and model_list.load_of(allowed, active_counts) >= cap_limit
+    if not model_list.entry_blocked(allowed) and not overloaded:
+        return args
+    alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
+    if alt is None or alt["id"] == allowed["id"]:
+        return args
+    reason = "blocked" if model_list.entry_blocked(allowed) else f"at cap {model_list.load_of(allowed, active_counts)}/{cap_limit}"
+    log(f"rerouted {task_type} launch from {allowed['id']} ({reason}) to {alt['id']}")
+    return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
 LEGACY_ROUTE_TASK_TYPES = {f"task/{name}": name for name in ("standard", "ui", "research", "rca", "chore")}
@@ -755,8 +781,12 @@ class Lock:
             self.f.close()
 
 
+LAST_ACTIVE_COUNTS = collections.Counter()
+
+
 def active_thread_ids():
     ids = set()
+    counts = collections.Counter()
     cursor = None
     while True:
         args = {"allProjects": True, "limit": 100, "statuses": LIVE_STATUSES,
@@ -767,9 +797,15 @@ def active_thread_ids():
         if code:
             raise RuntimeError("cannot read active thread IDs")
         result = json.loads(out)
-        ids.update(row["threadId"] for row in result["threads"])
+        for row in result["threads"]:
+            ids.add(row["threadId"])
+            ident = model_list.identity({"instanceId": row.get("providerInstanceId"), "model": row.get("model")})
+            if ident:
+                counts[ident] += 1
         next_cursor = result.get("nextCursor")
         if next_cursor is None:
+            LAST_ACTIVE_COUNTS.clear()
+            LAST_ACTIVE_COUNTS.update(counts)
             return ids
         if cursor is not None and next_cursor <= cursor:
             raise RuntimeError("active thread pagination did not advance")
@@ -1063,8 +1099,45 @@ def reviewer_cooling(selection):
             and not model_list.ended_cooldown(entry, time.time()))
 
 
+def handle_build_launch_failure(item, failed_selection, failure, active_counts):
+    """Cool or block a build/fix provider on launch rate-limit/overload/quota failure and pick the next healthy subscription."""
+    task_type = item["args"].get("taskType")
+    if task_type not in BUILD_TASK_TYPES and task_type != "fix":
+        return
+    if not isinstance(failed_selection, dict):
+        return
+    payload = {"error": failure} if isinstance(failure, str) else failure
+    q_word = quota_failure(payload)
+    r_word = None if q_word else rate_limit_failure(payload)
+    if not q_word and not r_word:
+        return
+    list_name = task_list(task_type)
+    identities = sorted(model_list.selection_identities(failed_selection, list_name))
+    key = item["args"].get("clientRequestId") or f"item:{item['id']}"
+    for ident in identities:
+        sel = model_list.selection_of(ident)
+        if q_word:
+            model_list.block_provider(sel, time.time() + PROVIDER_BLOCK_SECONDS)
+            log(f"blocked provider {ident} for 1h: {q_word}")
+            journal.emit("provider_blocked", "coordq", provider=ident, reason=q_word,
+                         seconds=PROVIDER_BLOCK_SECONDS, **journal.parse_request_id(key))
+        else:
+            delay = model_list.cool_provider(sel, reason=r_word)
+            log(f"cooled provider {ident} for {int(delay or 0)}s: {r_word}")
+            journal.emit("provider_rate_limited", "coordq", provider=ident, reason=r_word,
+                         seconds=int(delay or 0), **journal.parse_request_id(key))
+    nxt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
+    if nxt is None:
+        return
+    next_sel = model_list.selection_for(nxt, task_type)
+    if not model_list.same_selection(next_sel, failed_selection):
+        item["args"]["modelSelection"] = next_sel
+        log(f"build retry #{item['id']}: switched from {model_list.identity(failed_selection)} to {nxt['id']}")
+
+
 def drain():
     statuses = {}
+    launched_models = {}
     while True:
         queue = load()
         if dispatch_stopped() or kill_switch_on():
@@ -1096,11 +1169,18 @@ def drain():
         if n is None:
             log("cannot read thread count, nothing started")
             return
+        LAST_ACTIVE_COUNTS.clear()
         try:
             active = active_thread_ids()
         except (RuntimeError, ValueError, KeyError, TypeError) as e:
             log(f"{e}, nothing started")
             return
+        active_counts = collections.Counter(LAST_ACTIVE_COUNTS)
+        for tid, ident in list(launched_models.items()):
+            if tid in active:
+                launched_models.pop(tid, None)
+            else:
+                active_counts[ident] += 1
         reconcile_reservations(queue, active, statuses)
         if prune_messages(queue, active):
             save(queue)
@@ -1129,6 +1209,9 @@ def drain():
         try:
             steps = [{"tool": step["tool"], "args": queued_launch_args(step["tool"], step["args"])}
                      for step in item.get("pre", []) + [{"tool": item["tool"], "args": item["args"]}]]
+            for step in steps:
+                if step["tool"] == "t3_thread_launch":
+                    step["args"] = rebalance_launch_args(step["args"], active_counts)
             needs_rules = any(step["tool"] == "t3_thread_launch" and wants_rules(step["args"]) for step in steps)
         except model_list.ModelsError as e:
             log(f"#{item['id']} not started, the model files cannot be read: {e}")
@@ -1151,6 +1234,7 @@ def drain():
             set_action_key_state(queue, item["actionKey"], "reserved")
         save(queue)
         code, out = 0, ""
+        failed_selection = None
         for index, (key, step) in enumerate(zip(keys, steps)):
             try:
                 code, out = call(step["tool"], step["args"], rules)
@@ -1168,6 +1252,7 @@ def drain():
             except (OSError, subprocess.SubprocessError, ValueError) as e:
                 code, out = 1, str(e)
             if code != 0:
+                failed_selection = step["args"].get("modelSelection") if step["tool"] == "t3_thread_launch" else None
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
                     queue["reservedThreads"].pop(unused, None)
@@ -1204,6 +1289,11 @@ def drain():
             except (ValueError, TypeError, AttributeError) as e:
                 log(f"reservation #{reservation} retained: {e}")
         if code == 0:
+            if item["tool"] == "t3_thread_launch":
+                ident = model_list.identity(steps[-1]["args"].get("modelSelection"))
+                started_id = started_thread(queue, item, reservation)
+                if ident and started_id:
+                    launched_models[started_id] = ident
             if request_id and item["tool"] == "t3_thread_launch":
                 receipts_path = path("dispatch-receipts.json")
                 receipts = {}
@@ -1259,6 +1349,8 @@ def drain():
                     log(f"gate retry {key}: {model['model']}")
                 else:
                     item["attempts"] = MAX_ATTEMPTS
+            else:
+                handle_build_launch_failure(item, failed_selection or item["args"].get("modelSelection"), out, active_counts)
             save(queue)
             log(f"FAILED #{item['id']} attempt {item['attempts']}: {out[:200]}")
             journal_item("launch_failed", item, tries=item["attempts"], error=out[:200])
@@ -2883,21 +2975,25 @@ def probe_reply(thread_id, deadline):
 
 
 def probe_one_block():
-    """Probe the first blocked provider not set or probed in the last PROBE_INTERVAL.
+    """Probe the first due cooldown or stale blocked provider.
 
-    The probe launches a scratch thread named `probe <identity>` on that
-    provider and succeeds only when its run completes with a reply containing
-    "ok" inside PROBE_WAIT seconds in all: one deadline covers the launch and
-    every read, and the archive call keeps the last PROBE_ARCHIVE_WAIT. The
-    thread is archived either way. The check time is written before the launch, so a second run skips the
-    provider while this one waits. At most one provider is probed per run."""
-    due = model_list.stale_blocks(PROBE_INTERVAL)
+    Probeable cooldowns (`due_cooldown_probes`) run ahead of 30-minute quota
+    blocks (`stale_blocks`) and extend their exponential backoff before launch
+    so concurrent dispatch ticks never double-probe and failed probes back off
+    cleanly. A probe succeeds only when its scratch run replies with "ok"
+    inside PROBE_WAIT seconds. At most one provider is probed per run."""
+    due_cooldown = model_list.due_cooldown_probes()
+    is_cooldown = bool(due_cooldown)
+    due = due_cooldown if is_cooldown else model_list.stale_blocks(PROBE_INTERVAL)
     if not due:
         return
     deadline = time.monotonic() + PROBE_WAIT - PROBE_ARCHIVE_WAIT
     provider = due[0]
     selection = model_list.selection_of(provider)
-    model_list.probe_started(selection)
+    if is_cooldown:
+        model_list.extend_cooldown(selection)
+    else:
+        model_list.probe_started(selection)
     code, out = t3_call("t3_thread_launch", {"modelSelection": selection, "scratch": True,
                                              "title": f"probe {provider}", "message": "Reply with the word ok."},
                         min(T3MCP_TIMEOUT, time_left(deadline)))
@@ -2913,7 +3009,8 @@ def probe_one_block():
         log(f"unblocked provider {provider}: probe succeeded")
         journal.emit("provider_unblocked", "coordq", provider=provider)
     else:
-        log(f"provider {provider} stays blocked: probe failed ({reason})")
+        state = "cooled" if is_cooldown else "blocked"
+        log(f"provider {provider} stays {state}: probe failed ({reason})")
         journal.emit("provider_probe_failed", "coordq", provider=provider, error=reason[:200])
 
 
