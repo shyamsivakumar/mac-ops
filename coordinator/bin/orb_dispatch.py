@@ -26,6 +26,8 @@ DEFAULT_STATE = Path(os.path.expanduser("~")) / "Code" / "coordinator" / "queue"
 
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
+class ReadThrottled(OrbError): """Amp throttled repeated exports of this thread."""
+class ThreadNotFound(OrbError): """Amp confirmed the thread does not exist."""
 
 def enabled(env=None):
     """Whether orb dispatch is on. Unset means off, so dispatch is unchanged."""
@@ -47,6 +49,12 @@ def _run(args, cwd=None, timeout=300):
     except OSError as exc:
         raise OrbError(f"amp {args[0]} could not run: {type(exc).__name__}") from None
     if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
+        if args[:2] == ["threads", "export"]:
+            out = (done.stderr or "") + "\n" + (done.stdout or "")
+            if re.search(r"too many full reads", out, re.I):
+                raise ReadThrottled("amp threads export read-throttled")
+            if re.search(r"thread\b[^\n]*\b(?:does not exist|not found)|thread_not_found", out, re.I):
+                raise ThreadNotFound("thread not found")
         raise OrbError(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
 

@@ -135,6 +135,70 @@ def thread_result(thread, status, text="", **fields):
             "items": [{"type": "assistant_message", "text": text}] if text else []}
 
 
+def _read_ttl():
+    try:
+        value = float(os.environ.get("ORB_READ_TTL", "25"))
+        return value if value == value and value != float("inf") and value >= 0 else 25.0
+    except ValueError:
+        return 25.0
+
+
+def _validated_cached(thread, status, text, head, known):
+    if head and any(line.strip().startswith("VERDICT: ") for line in text.splitlines()[-3:]):
+        if not verdict_checks_head(text, head):
+            return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head", **known)
+    return thread_result(thread, status, text, **known)
+
+
+def _cached_read(info):
+    state, text, at = info.get("state"), info.get("readText"), info.get("readAt")
+    if state in {"completed", "failed"} and isinstance(text, str):
+        return state, text, True
+    if state == "running" and type(at) in (int, float):
+        ttl = _read_ttl()
+        if ttl > 0 and 0 <= (time.time() - at) < ttl:
+            return "running", "", True
+    return None, "", False
+
+
+def _remember_read(thread, status, text):
+    if not WRITE_LOCK.acquire(timeout=0.2):
+        return
+    try:
+        path, _ = registry()
+        if not path.exists():
+            return
+        end = time.monotonic() + 0.2
+        with open(str(path) + ".lock", "a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        return
+                    time.sleep(0.02)
+            path, rows = registry()
+            prior = rows.get(thread)
+            if not isinstance(prior, dict) or prior.get("gateReport"):
+                return
+            if prior.get("state") in {"completed", "failed"} and isinstance(prior.get("readText"), str):
+                return
+            updated = dict(prior)
+            updated["readAt"] = round(time.time(), 3)
+            if status in {"completed", "failed"}:
+                updated["state"] = status
+                updated["readText"] = redact(text)[:20000]
+            rows[thread] = updated
+            temp = Path(f"{path}.{os.getpid()}.{threading.get_ident()}.tmp")
+            temp.write_text(json.dumps(rows))
+            os.replace(temp, path)
+    except OSError:
+        return
+    finally:
+        WRITE_LOCK.release()
+
+
 def read_thread(thread, head="", *, persist=True, timeout=120):
     """An Amp thread's read, with the head from the caller or from the gate key
     the row remembers. A validated report is stored so it outlives the thread."""
@@ -147,6 +211,9 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
             return thread_result(thread, "completed", saved)
         return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
     known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
+    cached_status, cached_text, hit = _cached_read(info)
+    if hit:
+        return _validated_cached(thread, cached_status, cached_text, head, known)
     start = time.monotonic()
     try:
         result = orb.transcript(thread, timeout=timeout)
@@ -155,6 +222,10 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
     except orb.RateLimited as error:
         # coordq reads `thread.error`, so the cooldown can name this reviewer.
         return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
+    except orb.ReadThrottled:
+        return thread_result(thread, "running", "", **known)
+    except orb.ThreadNotFound as error:
+        return thread_result(thread, "preparing", json.dumps({"code": "thread_not_found", "message": str(error)}), **known)
     except orb.OrbError as error:
         return thread_result(thread, "preparing", str(error), **known)
     except (AttributeError, KeyError, TypeError):
@@ -168,6 +239,8 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
                          wait=max(0.0, timeout - (time.monotonic() - start)))
             except orb.OrbError as error:
                 return thread_result(thread, "preparing", str(error), **known)
+    if persist and info:
+        _remember_read(thread, status, text)
     return thread_result(thread, status, text, **known)
 
 
