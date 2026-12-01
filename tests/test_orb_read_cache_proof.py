@@ -86,10 +86,11 @@ class OrbReadCacheProofTests(unittest.TestCase):
             r2 = bridge.read_thread("T-run-1")
         self.assertEqual((r1["thread"]["status"], r2["thread"]["status"], mock_run.call_count), ("running", "running", 1))
 
-        # Expire readAt in orb-projects.json and simulate Amp read-throttling on refresh.
-        reg_path, rows = bridge.registry()
-        rows["T-run-1"]["readAt"] = time.time() - 60
-        reg_path.write_text(json.dumps(rows))
+        # Expire cache timestamp in orb-read-cache.json and simulate Amp read-throttling on refresh.
+        cache_path = Path(self.tmp.name, "orb-read-cache.json")
+        rows = json.loads(cache_path.read_text())
+        rows["T-run-1"]["at"] = time.time() - 60
+        cache_path.write_text(json.dumps(rows))
 
         with patch.object(bridge.orb, "transcript", side_effect=od.ReadThrottled("amp threads export read-throttled")) as mock_th:
             r3 = bridge.read_thread("T-run-1")
@@ -108,9 +109,10 @@ class OrbReadCacheProofTests(unittest.TestCase):
         head_b = "b" * 40
         report_a = f"All good\nCHECK: PASS {head_a}\nVERDICT: PASS"
         bridge.remember("T-gate-cache", "p1", "AT-1 review #1")
-        # First read without head caches the completed transcript in orb-projects.json.
+        # First read without head caches the completed transcript in orb-read-cache.json (leaving orb-projects.json unchanged).
         with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": report_a}):
             bridge.read_thread("T-gate-cache")
+        self.assertNotIn("readText", bridge.registry()[1]["T-gate-cache"])
         # Reading with matching head passes from cache; wrong head refuses with preparing.
         with patch.object(bridge.orb, "transcript", side_effect=AssertionError("should use cache")):
             ok = bridge.read_thread("T-gate-cache", head_a)
@@ -119,12 +121,12 @@ class OrbReadCacheProofTests(unittest.TestCase):
         self.assertEqual(bad["thread"]["status"], "preparing")
         self.assertIn("requested head", bad["items"][0]["text"])
 
-        # persist=False does not populate readText/readAt.
+        # persist=False does not populate orb-read-cache.json.
         bridge.remember("T-dry", "p1", "ticket:o/r#3")
         with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": "dry"}):
             dry = bridge.read_thread("T-dry", persist=False)
         self.assertEqual(dry["thread"]["status"], "completed")
-        self.assertNotIn("readText", bridge.registry()[1]["T-dry"])
+        self.assertIsNone(bridge._cache_get("T-dry"))
 
     def test_overnight_park_succeeds_on_throttled_amp_thread_and_skips_missing_amp_thread(self):
         ov = load_overnight()
@@ -162,8 +164,8 @@ class OrbReadCacheProofTests(unittest.TestCase):
         with patch.dict(os.environ, {"ORB_READ_TTL": "inf"}):
             self.assertEqual(bridge._read_ttl(), 25.0)
 
-    def test_round1_astra_probes(self):
-        # F1: Oversized (>20000 chars) verdict report is never truncated in cache and still enforces head check.
+    def test_round1_and_round2_astra_probes(self):
+        # F1: Oversized (>20000 chars) transcript is skipped before redaction, even if redaction would shrink it.
         head_a, head_b = "a" * 40, "b" * 40
         big_report = ("x" * 21000) + f"\nCHECK: PASS {head_a}\nVERDICT: PASS"
         bridge.remember("T-big-verdict", "p1", "AT-9 review #9")
@@ -171,29 +173,46 @@ class OrbReadCacheProofTests(unittest.TestCase):
             first = bridge.read_thread("T-big-verdict")
             second = bridge.read_thread("T-big-verdict", head_b)
         self.assertEqual(first["thread"]["status"], "completed")
-        self.assertNotIn("readText", bridge.registry()[1]["T-big-verdict"])
+        self.assertIsNone(bridge._cache_get("T-big-verdict"))
         self.assertEqual(second["thread"]["status"], "preparing")
-        self.assertIn("requested head", second["items"][0]["text"])
 
-        # F2: Unrelated export error containing 'thread' and 'not found' stays retryable OrbError (not ThreadNotFound).
-        cfg_err_amp = self._fake_amp('echo "Failed to export thread: configuration file not found" >&2; exit 1')
-        with patch.dict(os.environ, {"AMP_BIN": cfg_err_amp}):
-            with self.assertRaises(od.OrbError) as ctx:
-                od.transcript("T-cfg")
-            self.assertNotIsInstance(ctx.exception, od.ThreadNotFound)
-        other_tid_amp = self._fake_amp('echo "Thread https://ampcode.com/threads/T-other does not exist." >&2; exit 1')
-        with patch.dict(os.environ, {"AMP_BIN": other_tid_amp}):
-            with self.assertRaises(od.OrbError) as ctx:
-                od.transcript("T-requested")
-            self.assertNotIsInstance(ctx.exception, od.ThreadNotFound)
+        # Pre-redaction size check: 20,074-char synthetic token shrinks under redact() but must still skip cache.
+        token_report = "sk-" + ("a" * 20050) + f"\nCHECK: PASS {head_a}\nVERDICT: PASS"
+        bridge.remember("T-big-token", "p1", "AT-10 review #10")
+        with patch.object(bridge.orb, "transcript", return_value={"state": "done", "text": token_report}):
+            bridge.read_thread("T-big-token")
+        self.assertIsNone(bridge._cache_get("T-big-token"))
 
-        # F3: Four immediate reads of a registered, uncached throttled thread only invoke export once (readAt TTL).
+        # F2: Unrelated stderr, stdout-only match, and suffix match ('unrelated-<tid>') stay retryable OrbError.
+        for body, tid in (
+            ('echo "Failed to export thread: configuration file not found" >&2; exit 1', "T-cfg"),
+            ('echo "T-out not found"; echo "configuration file not found" >&2; exit 1', "T-out"),
+            ('echo "Thread unrelated-T-suf does not exist." >&2; exit 1', "T-suf"),
+            ('echo "Thread https://ampcode.com/threads/T-other does not exist." >&2; exit 1', "T-req"),
+        ):
+            amp = self._fake_amp(body)
+            with patch.dict(os.environ, {"AMP_BIN": amp}):
+                with self.assertRaises(od.OrbError) as ctx:
+                    od.transcript(tid)
+                self.assertNotIsInstance(ctx.exception, od.ThreadNotFound)
+
+        # F3: Four immediate reads of a registered throttled thread only invoke export once (bounded orb-read-cache.json).
         bridge.remember("T-throttle-burst", "p1", "ticket:o/r#9")
         with patch.object(bridge.orb, "transcript", side_effect=od.ReadThrottled("amp threads export read-throttled")) as mock_tx:
             statuses = [bridge.read_thread("T-throttle-burst")["thread"]["status"] for _ in range(4)]
         self.assertEqual(statuses, ["running", "running", "running", "running"])
         self.assertEqual(mock_tx.call_count, 1)
-        self.assertIn("readAt", bridge.registry()[1]["T-throttle-burst"])
+        self.assertEqual(bridge._cache_get("T-throttle-burst")["status"], "running")
+
+        # Concurrent terminal result cached while an export was in flight is returned on ReadThrottled.
+        bridge.remember("T-race", "p1", "ticket:o/r#10")
+        def race_throttle(tid, timeout=120):
+            bridge._cache_put(tid, "completed", "finished concurrently")
+            raise od.ReadThrottled("amp threads export read-throttled")
+        with patch.object(bridge.orb, "transcript", side_effect=race_throttle):
+            raced = bridge.read_thread("T-race")
+        self.assertEqual(raced["thread"]["status"], "completed")
+        self.assertEqual(raced["items"][0]["text"], "finished concurrently")
 
 
 if __name__ == "__main__":

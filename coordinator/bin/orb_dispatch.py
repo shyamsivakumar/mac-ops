@@ -50,11 +50,11 @@ def _run(args, cwd=None, timeout=300):
         raise OrbError(f"amp {args[0]} could not run: {type(exc).__name__}") from None
     if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
         if args[:2] == ["threads", "export"]:
-            out = (done.stderr or "") + "\n" + (done.stdout or "")
-            if re.search(r"too many full reads", out, re.I):
+            err = done.stderr or ""
+            if re.search(r"too many full reads", err, re.I):
                 raise ReadThrottled("amp threads export read-throttled")
             tid = re.escape(args[2]) if len(args) > 2 else ""
-            if tid and re.search(rf"(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\b", out, re.I):
+            if tid and re.search(rf"(?:^|(?<=[\s/]))(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\b", err, re.I):
                 raise ThreadNotFound("thread not found")
         raise OrbError(f"amp {args[0]} exited {done.returncode}")
     return done.stdout

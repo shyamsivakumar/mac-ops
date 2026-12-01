@@ -135,6 +135,10 @@ def thread_result(thread, status, text="", **fields):
             "items": [{"type": "assistant_message", "text": text}] if text else []}
 
 
+CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 500
+
+
 def _read_ttl():
     try:
         value = float(os.environ.get("ORB_READ_TTL", "25"))
@@ -150,25 +154,25 @@ def _validated_cached(thread, status, text, head, known):
     return thread_result(thread, status, text, **known)
 
 
-def _cached_read(info):
-    state, text, at = info.get("state"), info.get("readText"), info.get("readAt")
-    if state in {"completed", "failed"} and isinstance(text, str):
-        return state, text, True
-    if type(at) in (int, float):
-        ttl = _read_ttl()
-        delta = time.time() - at
-        if ttl > 0 and -1.0 <= delta < ttl:
-            return "running", "", True
-    return None, "", False
+def _cache_get(thread):
+    entry = read_rows("orb-read-cache.json")[1].get(thread)
+    if (isinstance(entry, dict) and entry.get("status") in {"running", "completed", "failed"}
+            and isinstance(entry.get("text"), str) and type(entry.get("at")) in (int, float)):
+        return entry
+    return None
 
 
-def _remember_read(thread, status, text):
-    if not WRITE_LOCK.acquire(timeout=0.2):
+def _cache_put(thread, status, text):
+    if status in {"completed", "failed"} and len(text) > 20000:
+        return
+    redacted = redact(text) if status in {"completed", "failed"} else ""
+    if status in {"completed", "failed"} and len(redacted) > 20000:
+        return
+    if not CACHE_LOCK.acquire(timeout=0.2):
         return
     try:
-        path, _ = registry()
-        if not path.exists():
-            return
+        path, _ = read_rows("orb-read-cache.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
         end = time.monotonic() + 0.2
         with open(str(path) + ".lock", "a") as lock:
             while True:
@@ -179,28 +183,20 @@ def _remember_read(thread, status, text):
                     if time.monotonic() >= end:
                         return
                     time.sleep(0.02)
-            path, rows = registry()
+            _, rows = read_rows("orb-read-cache.json")
             prior = rows.get(thread)
-            if not isinstance(prior, dict) or prior.get("gateReport"):
+            if isinstance(prior, dict) and prior.get("status") in {"completed", "failed"} and status == "running":
                 return
-            if prior.get("state") in {"completed", "failed"} and isinstance(prior.get("readText"), str):
-                return
-            updated = dict(prior)
-            if status in {"completed", "failed"}:
-                redacted = redact(text)
-                if len(redacted) > 20000:
-                    return
-                updated["state"] = status
-                updated["readText"] = redacted
-            updated["readAt"] = time.time()
-            rows[thread] = updated
+            rows[thread] = {"status": status, "text": redacted, "at": time.time()}
+            if len(rows) > _CACHE_MAX:
+                rows = dict(sorted(rows.items(), key=lambda kv: kv[1].get("at", 0) if isinstance(kv[1], dict) else 0)[-_CACHE_MAX:])
             temp = Path(f"{path}.{os.getpid()}.{threading.get_ident()}.tmp")
             temp.write_text(json.dumps(rows))
             os.replace(temp, path)
     except OSError:
         return
     finally:
-        WRITE_LOCK.release()
+        CACHE_LOCK.release()
 
 
 def read_thread(thread, head="", *, persist=True, timeout=120):
@@ -215,9 +211,10 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
             return thread_result(thread, "completed", saved)
         return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
     known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
-    cached_status, cached_text, hit = _cached_read(info)
-    if hit:
-        return _validated_cached(thread, cached_status, cached_text, head, known)
+    cached = _cache_get(thread) if info else None
+    ttl = _read_ttl()
+    if cached and (cached["status"] in {"completed", "failed"} or (ttl > 0 and -1.0 <= (time.time() - cached["at"]) < ttl)):
+        return _validated_cached(thread, cached["status"], cached["text"], head, known)
     start = time.monotonic()
     try:
         result = orb.transcript(thread, timeout=timeout)
@@ -227,8 +224,17 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
         # coordq reads `thread.error`, so the cooldown can name this reviewer.
         return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
     except orb.ReadThrottled:
+        fresh_info = registry()[1].get(thread)
+        fresh_saved = fresh_info.get("gateReport") if isinstance(fresh_info, dict) else None
+        if isinstance(fresh_saved, str) and fresh_saved:
+            if not head or verdict_checks_head(fresh_saved, head):
+                return thread_result(thread, "completed", fresh_saved)
+            return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
+        fresh_cached = _cache_get(thread) if info else None
+        if fresh_cached and fresh_cached["status"] in {"completed", "failed"}:
+            return _validated_cached(thread, fresh_cached["status"], fresh_cached["text"], head, known)
         if persist and info:
-            _remember_read(thread, "running", "")
+            _cache_put(thread, "running", "")
         return thread_result(thread, "running", "", **known)
     except orb.ThreadNotFound as error:
         return thread_result(thread, "preparing", json.dumps({"code": "thread_not_found", "message": str(error)}), **known)
@@ -236,6 +242,7 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
         return thread_result(thread, "preparing", str(error), **known)
     except (AttributeError, KeyError, TypeError):
         return thread_result(thread, "preparing", "invalid Amp transcript", **known)
+    saved_gate = False
     if head and any(line.strip().startswith("VERDICT: ") for line in text.splitlines()[-3:]):
         if not verdict_checks_head(text, head):
             return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
@@ -243,10 +250,11 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
             try:
                 remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text,
                          wait=max(0.0, timeout - (time.monotonic() - start)))
+                saved_gate = True
             except orb.OrbError as error:
                 return thread_result(thread, "preparing", str(error), **known)
-    if persist and info:
-        _remember_read(thread, status, text)
+    if persist and info and not saved_gate:
+        _cache_put(thread, status, text)
     return thread_result(thread, status, text, **known)
 
 
