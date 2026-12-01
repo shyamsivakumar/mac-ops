@@ -137,6 +137,8 @@ const msg = [
   "- ambig-acts (Close or merge alpha-agent#485): yes",
   "- merge-replaces (Merge alpha-agent#524, replacing alpha-agent#486): yes",
   "- avoid-second (Close alpha-agent#488 to avoid having to close alpha-agent#489): yes",
+  "- keep-and-close (Keep alpha-agent#526 open and close alpha-agent#490): yes",
+  "- close-491 (alpha-agent#527 is unrelated; close alpha-agent#491): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -144,6 +146,8 @@ const allowed = [
   "gh pr close 479 -R shyamsivakumar/alpha-agent",
   "gh pr edit 523 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 524 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr close 490 -R shyamsivakumar/alpha-agent",
+  "gh pr close 491 -R shyamsivakumar/alpha-agent",
 ];
 const blocked = [
   "gh pr close 476 -R shyamsivakumar/alpha-agent",
@@ -169,6 +173,8 @@ const blocked = [
   "gh pr close 524 -R shyamsivakumar/alpha-agent",
   "gh pr close 488 -R shyamsivakumar/alpha-agent",
   "gh pr close 489 -R shyamsivakumar/alpha-agent",
+  "gh pr close 526 -R shyamsivakumar/alpha-agent",
+  "gh pr close 527 -R shyamsivakumar/alpha-agent",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),
@@ -283,6 +289,12 @@ await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alph
 await emit("input", { text: "Decisions:\\n- close-476 (Close alpha-agent#476 after merge of alpha-agent#499): yes" });
 const afterMergeOfRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
 const afterMergeOfPrereqPreserved = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- close-476 (Close shyamsivakumar/alpha-agent#476): yes" });
+await emit("input", { text: "Decisions:\\n- hold-476 (Hold alpha-agent#476 open): yes" });
+const afterHoldOpenYesRevoke = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
+await emit("input", { text: "Decisions:\\n- keep-close (Keep alpha-agent#499 open and close alpha-agent#476): yes" });
+const afterKeepRevokes499 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 499 -R shyamsivakumar/alpha-agent" } });
+const afterKeepGrants476 = await emit("tool_call", { toolName: "bash", input: { command: "gh pr close 476 -R shyamsivakumar/alpha-agent" } });
 console.log(JSON.stringify({
   beforeBlocked: Boolean(beforeUser?.block),
   afterCloseBlocked: Boolean(afterUserClose?.block),
@@ -313,6 +325,9 @@ console.log(JSON.stringify({
   afterNoCommaPassiveRevokeBlocked: Boolean(afterNoCommaPassiveRevoke?.block),
   afterMergeOfRevokeBlocked: Boolean(afterMergeOfRevoke?.block),
   afterMergeOfPrereqPreservedBlocked: Boolean(afterMergeOfPrereqPreserved?.block),
+  afterHoldOpenYesRevokeBlocked: Boolean(afterHoldOpenYesRevoke?.block),
+  afterKeepRevokes499Blocked: Boolean(afterKeepRevokes499?.block),
+  afterKeepGrants476Blocked: Boolean(afterKeepGrants476?.block),
 }));
 """
         )
@@ -345,6 +360,9 @@ console.log(JSON.stringify({
         self.assertTrue(result["afterNoCommaPassiveRevokeBlocked"])
         self.assertTrue(result["afterMergeOfRevokeBlocked"])
         self.assertFalse(result["afterMergeOfPrereqPreservedBlocked"])
+        self.assertTrue(result["afterHoldOpenYesRevokeBlocked"])
+        self.assertTrue(result["afterKeepRevokes499Blocked"])
+        self.assertFalse(result["afterKeepGrants476Blocked"])
 
 
 if __name__ == "__main__":

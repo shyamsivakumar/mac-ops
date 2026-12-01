@@ -102,12 +102,12 @@ const isMacOpsRepo = (r: string) => { const l = r.toLowerCase(); return l === "m
 const CLOSE_ACT = /\b(?:close|closing|superseded|drop)\b/i;
 const UNLABEL_ACT = /\b(?:merge|land|unlabel|remove(?:\s+the)?\s+(?:review\s+)?label|merge:shyam-review|shyam-review)\b/i;
 const PURE_YES = /^(?:yes|approved|approve)(?:[\s,.!]*(?:close(?:\s+(?:it|them))?|merge(?:\s+(?:it|them))?|land(?:\s+(?:it|them))?|unlabel(?:\s+(?:it|them))?|remove(?:\s+the)?\s+label|proceed|go\s+ahead))?[.!]*$/i;
-const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|reject|revoke|avoid|prevent|without)\b/i;
-const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke)\b/i;
+const NEGATE_CLS = /\b(?:no|not|don['’]?t|never|cancel|hold|holding|skip|stop|reject|revoke|avoid|prevent|without|keep|leave|wait|defer|pause|postpone)\b/i;
+const HOLD_ANS = /\b(?:hold|holding|cancel|stop|revoke|keep|leave|wait|defer|pause|postpone)\b/i;
 const COND_WORD = /\b(?:after|before|once|until|unless|when|while|if|pending|waiting\s+on|depends?\s+on|blocked\s+(?:by|on)|subject\s+to|provided|assuming|except)\b/i;
 const CTX_PRE = /\b(?:instead\s+of|rather\s+than|via|replaced\s+by|superseded\s+by)\b/i;
 const LIST_SEP = /^\s*(?:,|&|,?\s+and)\s*$/i;
-const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:(?:please|then)\s+)?(?:close|closing|merge|land|remove|unlabel)\b)/i;
+const CLAUSE_SPLIT = /;|(?:,\s*|\s+[—-]\s+|\band\s+)(?=(?:(?:please|then)\s+)?(?:close|closing|merge|land|remove|unlabel|keep|leave|hold|don['’]?t|do\s+not)\b)/i;
 const decisionActions = (t: string) => { const s = t.replace(/_/g, " "); return [...(CLOSE_ACT.test(s) ? ["close"] : []), ...(UNLABEL_ACT.test(s) ? ["unlabel"] : [])]; };
 
 function applyDecisionApprovals(text: string, approved: Set<string>): void {
@@ -117,14 +117,14 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
     const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title);
-    const fallbackActs = decisionActions(`${cardId} ${title} ${answer}`);
+    const fallbackActs = decisionActions(title).length ? [] : decisionActions(`${cardId} ${answer}`);
     let prevActs: string[] = [];
     for (const clause of title.split(CLAUSE_SPLIT)) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
-      if (!matches.length) { if (acts.length === 1) prevActs = acts; continue; }
-      const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [];
-      if (grant) {
-        if (acts.length > 1 || NEGATE_CLS.test(clause)) { prevActs = []; continue; }
+      if (!matches.length) { if (acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = acts; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
+      const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [], doGrant = grant && !NEGATE_CLS.test(clause);
+      if (doGrant) {
+        if (acts.length > 1) { prevActs = []; continue; }
         const pre0 = clause.slice(0, matches[0].index!);
         if (CTX_PRE.test(pre0) || COND_WORD.test(pre0)) continue;
         const targets = [matches[0]];
@@ -139,6 +139,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
         if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
       } else {
+        if (NEGATE_CLS.test(clause)) prevActs = [];
         let prevOk = false, curActs: string[] = [];
         for (let k = 0; k < matches.length; k++) {
           const gm = matches[k], gap = clause.slice(k === 0 ? 0 : endOf(matches[k - 1]), gm.index!);
@@ -146,7 +147,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
           const seg = gap.split(",").pop()!, tail = seg.split(COND_WORD).pop()!, tActs = decisionActions(tail);
           if (CTX_PRE.test(seg) || (COND_WORD.test(seg) && (k > 0 || /^\s*(?:(?:the|pr|pull\s+request|merge|merging|land|landing|close|closing|of)\s+)*$/i.test(tail)))) { prevOk = false; continue; }
           const base = tActs.length ? tActs : (k === 0 && acts.length ? acts : []);
-          curActs = HOLD_ANS.test(answer) || !base.length ? ["close", "unlabel"] : base;
+          curActs = HOLD_ANS.test(answer) || HOLD_ANS.test(clause) || !base.length ? ["close", "unlabel"] : base;
           prevOk = true; chosen.push([gm, curActs]);
         }
       }
@@ -155,7 +156,7 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
         if (isMacOpsRepo(repo) || (!hasSlash && NOT_A_REPO.test(repo))) continue;
         const prefix = hasSlash ? `full:${repo}` : `short:${repo}`, alt = hasSlash && repo.startsWith("shyamsivakumar/") ? `short:${repo.slice(15)}` : (!hasSlash ? `full:shyamsivakumar/${repo}` : "");
         for (const nm of gm[2].matchAll(/#(\d+)/g)) for (const act of useActs) {
-          if (grant) approved.add(`${act}:${prefix}#${nm[1]}`);
+          if (doGrant) approved.add(`${act}:${prefix}#${nm[1]}`);
           else { approved.delete(`${act}:${prefix}#${nm[1]}`); if (alt) approved.delete(`${act}:${alt}#${nm[1]}`); }
         }
       }
