@@ -3698,7 +3698,7 @@ def read_live_threads(deadline: float) -> dict:
 
     A live builder owns its ticket, so the coordinator must not start it a
     second time. The keys come from the threads' own titles."""
-    state: dict = {"keys": set(), "ids": set(), "error": ""}
+    state: dict = {"keys": set(), "ids": set(), "threads": [], "error": ""}
     payload = json.dumps(
         {
             "allProjects": True,
@@ -3717,6 +3717,8 @@ def read_live_threads(deadline: float) -> dict:
         state["error"] = "the live threads could not be read"
         return state
     for thread in data.get("threads") or []:
+        if isinstance(thread, dict):
+            state["threads"].append(thread)
         thread_id = str(thread.get("threadId") or "")
         if thread_id:
             state["ids"].add(thread_id)
@@ -3725,6 +3727,36 @@ def read_live_threads(deadline: float) -> dict:
         if match:
             state["keys"].add(match.group(1).upper())
     return state
+
+
+def resolve_pr_builder(repo, pull, issue, receipts, live, keys, deadline, project_cache, detail_cache, lane_driver) -> tuple[str, int]:
+    """Find a PR's builder thread by receipt, then live/recent PR branch or linked PR, then title."""
+    builder, attempt = builder_thread(receipts, repo, int(issue)) if issue else ("", 0)
+    pid = (lane_driver.CFG.get(repo, {}) if hasattr(lane_driver, "CFG") else {}).get("projectId") or ""
+    excl = {v for k, v in (receipts or {}).items() if isinstance(v, str) and k.startswith(("gate:", "vote:", "regate:", "prereview:"))}
+    def read_detail(tid: str) -> dict:
+        if tid not in detail_cache:
+            try: detail_cache[tid] = json.loads(run([T3MCP, "call", "t3_thread_read", json.dumps({"threadId": tid, "limit": 1})], T3_TIMEOUT, deadline)).get("thread") or {}
+            except (RepoError, ValueError, KeyError): detail_cache[tid] = {}
+        return detail_cache[tid]
+    if not builder or builder not in live["ids"]:
+        hit = lane_driver.find_builder_by_branch(repo, pull, live.get("threads") or [], read_thread_fn=read_detail, project_id=pid, live_ids=live["ids"], exclude_ids=excl)
+        if hit: return hit, attempt
+    if not builder:
+        key = pid or "*"
+        if key not in project_cache:
+            payload = json.dumps({"projectId": pid, "limit": 50} if pid else {"allProjects": True, "limit": 50})
+            try: project_cache[key] = json.loads(run([T3MCP, "call", "t3_thread_list", payload], T3_TIMEOUT, deadline)).get("threads") or []
+            except (RepoError, ValueError, KeyError): project_cache[key] = []
+        hit = lane_driver.find_builder_by_branch(repo, pull, project_cache[key], read_thread_fn=read_detail, project_id=pid, live_ids=live["ids"], exclude_ids=excl)
+        if hit: return hit, attempt
+    if not builder and issue:
+        try:
+            threads = json.loads(run([T3MCP, "call", "t3_thread_list", json.dumps({"allProjects": True, "titleContains": f"{keys.get(repo, '')}-{issue}", "limit": 100})], T3_TIMEOUT, deadline)).get("threads") or []
+            cands = [t for t in threads if lane_driver.is_builder_thread_candidate(t) and str(t.get("threadId") or "") not in excl and (not pid or not t.get("projectId") or t["projectId"] == pid) and re.match(rf"{re.escape(keys.get(repo, ''))}[- #]+{issue}\b", t.get("title") or "")]
+            if cands: builder = max(cands, key=lambda t: t.get("updatedAt") or "")["threadId"]
+        except (RepoError, ValueError, KeyError): builder = ""
+    return builder, attempt
 
 
 def read_thread_messages(
@@ -4045,6 +4077,13 @@ def collect_items(
             },
         )
 
+    import lane_driver
+    if not lane_driver.CFG:
+        try:
+            with open(config_path()) as _cf: lane_driver.CFG = json.load(_cf).get("repos") or {}
+        except (OSError, ValueError): pass
+    project_cache: dict[str, list[dict]] = {}
+    detail_cache: dict[str, dict] = {}
     for repo in sorted(allowed):
         bucket = records.get(repo, [])
         for record in bucket:
@@ -4121,10 +4160,9 @@ def collect_items(
                     if status == "none" and request_id in gated_heads:
                         status = "queued"
                     issue_number = refs_issue(pull.get("body") or "")
-                    builder, attempt = (
-                        builder_thread(receipts, repo, issue_number)
-                        if issue_number
-                        else ("", 0)
+                    builder, attempt = resolve_pr_builder(
+                        repo, pull, issue_number, receipts, live, keys,
+                        deadline, project_cache, detail_cache, lane_driver,
                     )
                     item["gate"] = {
                         "status": status,
@@ -4275,7 +4313,6 @@ def collect_items(
                     f"ticket start {repo}#{record.get('number')} --dry-run"
                 )
 
-    import lane_driver
     pulls = {(repo, pull["number"]): pull for repo, prs in pull_requests.items() for pull in prs}
     for item in failing + gate_pass + in_flight:
         if item.get("kind") != "pull-request":
@@ -4290,17 +4327,10 @@ def collect_items(
         if not issue:
             match = re.match(rf"{re.escape(keys.get(repo, ''))}[- #]+(\d+)", pull.get("title") or "")
             issue = int(match.group(1)) if match else 0
-        builder, attempt = builder_thread(receipts, repo, int(issue)) if issue else ("", 0)
-        if not builder and issue:
-            payload = json.dumps({"allProjects": True, "titleContains": f"{keys.get(repo, '')}-{issue}", "limit": 100})
-            try:
-                threads = json.loads(run([T3MCP, "call", "t3_thread_list", payload], T3_TIMEOUT, deadline)).get("threads") or []
-                candidates = [t for t in threads if re.match(rf"{re.escape(keys.get(repo, ''))}[- #]+{issue}\b", t.get("title") or "")
-                              and not re.search(r"\b(review|gate)\b", t.get("title") or "", re.I)]
-                if candidates:
-                    builder = max(candidates, key=lambda t: t.get("updatedAt") or "")["threadId"]
-            except (RepoError, ValueError, KeyError):
-                builder = ""
+        builder, attempt = resolve_pr_builder(
+            repo, pull, int(issue) if issue else 0, receipts, live, keys,
+            deadline, project_cache, detail_cache, lane_driver,
+        )
         gate = item.get("gate") or {}
         if not gate:
             thread = receipts.get(f"gate:{repo}#{number}:{item['head']}", "")
@@ -4316,13 +4346,15 @@ def collect_items(
         if unread:
             pull["body"] = re.sub(r"(?m)^Builder check: PASS .*?$", "", pull.get("body") or "")
             pull["statusCheckRollup"] = []
+        build_here = lane_driver.CFG.get(repo, {}).get("build") == "here"
         state, action = lane_driver.pr_action(pull, builder, verdict,
             gate_live=gate.get("threadId") in live["ids"], builder_live=builder in live["ids"],
-            repo=None if unread else repo,
+            repo=repo if (not unread or build_here) else None,
             scope_failed=lane_driver.scope_refused(repo, number, item["head"], queue_state))
         if verdict == "FAIL" and action == "fix":
             item.update(state=state, updatedAt=pull.get("updatedAt") or "",
-                        builderLive=builder in live["ids"], gateThreadLive=gate.get("threadId") in live["ids"])
+                        builderLive=builder in live["ids"], gateThreadLive=gate.get("threadId") in live["ids"],
+                        builder={"threadId": builder, "attempt": attempt, "live": builder in live["ids"]})
             continue
         item.update(state=state, action=action, actionReason=state.replace("-", " "), updatedAt=pull.get("updatedAt") or "",
                     builderLive=builder in live["ids"], gateThreadLive=gate.get("threadId") in live["ids"], issue=issue, builder={"threadId": builder, "attempt": attempt, "live": builder in live["ids"]}, gate=gate)
