@@ -111,6 +111,52 @@ SCOPE_HEADING = re.compile(r"(?i)^[*_ ]*scope\b")
 # A heading that names only exclusions excludes what its section names.
 EXCLUSION_HEADING = re.compile(
     r"(?i)^[*_ ]*(out|out of scope|not in scope|excludes?|non-goals?|except(?: for)?)[*_ :]*$")
+CODE_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _inline_code_spans(text):
+    """CommonMark backtick code spans as half-open (start, end) offsets."""
+    spans, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        run, end, closed = j - i, j, None
+        while end < n:
+            pos = text.find("`", end)
+            if pos < 0:
+                break
+            k = pos
+            while k < n and text[k] == "`":
+                k += 1
+            if k - pos == run:
+                closed = k
+                break
+            end = k
+        if closed is not None:
+            spans.append((i, closed))
+            i = closed
+        else:
+            i = j
+    return spans
+
+
+def _in_spans(start, end, spans):
+    return any(s < end and start < e for s, e in spans)
+
+
+def _split_sentences(line):
+    spans = _inline_code_spans(line)
+    parts, pos = [], 0
+    for m in SENTENCE.finditer(line):
+        if not _in_spans(m.start(), m.end(), spans):
+            parts.append(line[pos:m.start()])
+            pos = m.end()
+    parts.append(line[pos:])
+    return parts
 
 
 def scope_texts(body):
@@ -130,24 +176,29 @@ def scope_texts(body):
     exclusion = []
     kind = "plain"
 
-    def record(text, kind):
-        """File one piece of text, and answer the kind it leaves behind."""
-        if not text.strip():
-            return kind
-        if PROHIBITION.search(text):
-            exclusion.append(text)
-            return kind
-        clause = None if kind == "exclusion" else WITHOUT_CLAUSE.search(text)
-        if clause:
-            record(text[:clause.start()], kind)
-            exclusion.append(text[clause.start():])
-            return kind
+    def append_raw(text, kind):
         if kind == "exclusion":
             exclusion.append(text)
         elif kind == "declared":
             declared.append(text)
         else:
             plain.append(text)
+
+    def record(text, kind):
+        """File one piece of text, and answer the kind it leaves behind."""
+        if not text.strip():
+            return kind
+        spans = _inline_code_spans(text)
+        if any(not _in_spans(m.start(), m.end(), spans) for m in PROHIBITION.finditer(text)):
+            exclusion.append(text)
+            return kind
+        clause = None if kind == "exclusion" else next(
+            (m for m in WITHOUT_CLAUSE.finditer(text) if not _in_spans(m.start(), m.end(), spans)), None)
+        if clause:
+            record(text[:clause.start()], kind)
+            exclusion.append(text[clause.start():])
+            return kind
+        append_raw(text, kind)
         return kind
 
     # The sections that are open, each with the intent it carries. A
@@ -157,7 +208,19 @@ def scope_texts(body):
     # "## Out of scope" section around it, and a sibling heading restores
     # that section's intent rather than dropping it.
     sections = []
+    fence = None
     for line in (body or "").splitlines():
+        if fence is not None:
+            close = CODE_FENCE.match(line)
+            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= fence[1] and not close.group(2).strip():
+                fence = None
+            else:
+                append_raw(line, kind)
+            continue
+        opened = CODE_FENCE.match(line)
+        if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
+            fence = (opened.group(1)[0], len(opened.group(1)))
+            continue
         heading = HEADING.match(line)
         if heading:
             named = (heading.group(2) or "").strip()
@@ -175,9 +238,12 @@ def scope_texts(body):
             else:
                 kind = enclosing
             sections.append((depth, kind))
-        for sentence in SENTENCE.split(line):
+        for sentence in _split_sentences(line):
+            spans = _inline_code_spans(sentence)
             position = 0
             for match in SEGMENT.finditer(sentence):
+                if _in_spans(match.start(), match.end(), spans):
+                    continue
                 kind = record(sentence[position:match.start()], kind)
                 marker = match.group(1).lower()
                 if marker in OUT_MARKERS:
@@ -235,7 +301,7 @@ BACKTICK_TOKEN = re.compile(r"`([^`\r\n]+)`")
 BARE_EXCLUSION_FILE = re.compile(
     _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|README|LICENSE|CHANGELOG|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|NOTICE|CNAME)\b")
 STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
-EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e"})
+EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e", "and", "or", "/"})
 
 
 def exclusion_tokens(text):
