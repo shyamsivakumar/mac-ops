@@ -1912,6 +1912,10 @@ def cmd_start(a):
         if refusal is not None:
             raise refusal
         assert_not_active(cfg, t, ledger)
+        prior = journal.open_attempt(repo, n)
+        if prior and time.time() - prior["ts"] < journal.SIDE_EFFECT_WINDOW:
+            raise Refuse(f"attempt {prior.get('attempt')} started "
+                         f"{int(time.time() - prior['ts'])}s ago and has not ended; a second start inside 10 minutes is a duplicate")
         request_id, command, payload = build_start(cfg, t, attempt, issue)
         stamp = now()
         body_hash = hashlib.sha256(t["body"].encode()).hexdigest()[:16]
@@ -1945,6 +1949,7 @@ def cmd_start(a):
         die(f"coordq start failed: {result.stderr.strip()}; intent attempt {attempt} is on the issue, stage label kept")
     output = result.stdout.strip()
     print(output)
+    journal.end_attempt(repo, n, "superseded")
     journal.emit("ticket_started", "ticket", builder=t["builderAlias"], reviewer=t["reviewerAlias"],
                  taskType=payload.get("taskType"), coordq=output, promptPrefixSha=brief_prefix_sha(), **arms, **journal.parse_request_id(request_id))
     receipt = {"kind": "receipt", "attempt": attempt, "requestId": request_id, "coordq": output}
@@ -2536,6 +2541,7 @@ def cmd_close(a):
         raise Refuse("the close checklist failed; the ticket stays open")
     gh(["issue", "close", str(number), "-R", repo, "--comment",
         f"Provides verified by gate {a.gate_thread} on {a.head}; merged via #{a.pr} ({merge})."])
+    journal.end_attempt(repo, number, "completed", pr=a.pr, head=a.head)
     journal.emit("ticket_closed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
                  thread=a.gate_thread, merge=merge)
     print(f"closed {repo}#{number} via {merge}")
@@ -2562,6 +2568,7 @@ def cmd_abandon(a):
         die(f"refused: {e}", 2)
     except GhError as e:
         die(f"gh failed ({e.kind}): {e}")
+    journal.end_attempt(repo, n, "cut")
     journal.emit("ticket_abandoned", "ticket", repo=repo, ticket=n)
     print(f"closed {repo}#{n} as not planned")
     for thread in live_threads.values():

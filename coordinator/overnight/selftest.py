@@ -148,6 +148,7 @@ def start_routing():
                                 "post_comment": None, "gh": ""}.items():
                 stack.enter_context(patch.object(ticket, name, return_value=value))
             stack.enter_context(patch.object(ticket, "run", launch))
+            stack.enter_context(patch.dict(os.environ, {"COORD_JOURNAL_DIR": stack.enter_context(tempfile.TemporaryDirectory())}))
             ticket.cmd_start(Namespace(ref=f"{item['repo']}#{item['number']}", force_text_blockers=False,
                                        print_brief=False, dry_run=False, alongside=False))
         exact(len(commands), 1)
@@ -6754,7 +6755,7 @@ def liveness_cases():
                                  "COORD_JOURNAL_DIR": tempfile.mkdtemp(prefix="selftest-liveness-j-")}):
         seed()
         before = (signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL))
-        exact(w.shadow_pass(now=100.0, runner=lambda lines: time.sleep(1.5), alarm_seconds=0.3, beat_seconds=0.05, clock=lambda: 555.0), {"batches": 0, "lines": 0})
+        exact(w.shadow_pass(now=100.0, runner=lambda lines: time.sleep(2.5), alarm_seconds=1.0, beat_seconds=0.05, clock=lambda: 555.0), {"batches": 0, "lines": 0})
         exact((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)
         probe_lock = open(os.path.join(os.environ["COORD_INBOX_DIR"], w.LOCK), "w")
         fcntl.flock(probe_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

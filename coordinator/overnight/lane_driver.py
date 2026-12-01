@@ -705,27 +705,19 @@ def journal_once(event, repo, number, head, ledger, key, **fields):
 
 
 def journal_has_merged(repo, number):
-    path = journal.journal_path(time.time())
-    if not os.path.exists(path):
-        return False
-    with open(path) as handle:
-        for line in handle:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if row.get("event") in ("merged", "merged_outside_lane") and row.get("repo") == repo and row.get("pr") == number:
-                return True
-    return False
+    return any(row.get("event") in ("merged", "merged_outside_lane") and row.get("repo") == repo
+               and row.get("pr") == number for row in journal.recent_rows())
 
 
 def journal_merged(repo, number, head, ledger, **fields):
-    event = fields.pop("event", "merged")
+    # Every merge, by any path, is one `merged` row with its ticket key; `via` says how it landed.
+    if fields.pop("event", "merged") == "merged_outside_lane":
+        fields["via"] = "outside_lane"
     key = f"journal-merged:{repo}#{number}"
     if DRY or key in ledger or journal_has_merged(repo, number):
         return
-    ledger[key] = event
-    journal_event(event, repo, number, head, **fields)
+    ledger[key] = "merged"
+    journal_event("merged", repo, number, head, **fields)
 
 
 def classify_failure(report, size, prev_lines):
