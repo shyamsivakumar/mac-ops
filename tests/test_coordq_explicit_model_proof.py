@@ -150,6 +150,13 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                 res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": sneaky}, project=orb_proj)
                 self.assertIsNone(res)
                 self.assertIn("runs on a model from the", ref)
+                # 4. Empty or blank path components (e.g. morph/) are refused before dispatch
+                for bad_model in ("morph/", "/morph", "morph/ ", "morph//x"):
+                    res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at",
+                                                  "modelSelection": {"instanceId": "morph", "model": bad_model}},
+                                                 project=orb_proj)
+                    self.assertIsNone(res, f"{bad_model!r} unexpectedly accepted")
+                    self.assertIn("runs on a model from the", ref)
 
 
 if __name__ == "__main__":

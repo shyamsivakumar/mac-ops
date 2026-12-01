@@ -467,6 +467,7 @@ def explicit_model_ok(selection):
             and model_list.nonempty_string(selection.get("model"))
             and selection["instanceId"] == selection["instanceId"].strip()
             and selection["model"] == selection["model"].strip()
+            and all(part and part == part.strip() for part in selection["model"].split("/"))
             and not selection["model"].startswith("task/")
             and selection["instanceId"] not in (model_list.ROUTER_INSTANCE, "openai-api"))
 
