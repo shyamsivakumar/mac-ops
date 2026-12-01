@@ -248,11 +248,20 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
             ("Out: CODEOWNERS", "CODEOWNERS"),
             ("Out: `custom_bin`", "custom_bin"),
             ("Out: `bin/my file`", "bin/my file"),
+            ("Out: `[id].tsx`", "[id].tsx"),
+            ("Out: `web/src/pages/[id].tsx`", "web/src/pages/[id].tsx"),
+            ("Out: `web/src/pages/[id]/`", "web/src/pages/[id]/page.tsx"),
         ]:
             body = f"## Scope\nIn: `src/main.py`\n{excluded_spec}\n"
             res = close_check.item_scope(body, ["src/main.py", changed], strict=False)
             self.assertEqual(res["status"], close_check.FAIL, f"{excluded_spec} allowed {changed}")
             self.assertIn(changed, res["detail"])
+        sibling = close_check.item_scope(
+            "## Scope\nIn: `src/main.py`\nOut: `web/src/pages/[id].tsx`\n",
+            ["src/main.py", "web/src/pages/home.tsx"],
+            strict=False,
+        )
+        self.assertEqual(sibling["status"], close_check.PASS, sibling)
 
         # 2. Mixed-case shyamsivakumar/Mac-Ops keeps strict mac-ops scope, proof, and cost checks
         head = "e" * 40

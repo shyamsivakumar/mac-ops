@@ -239,15 +239,16 @@ def exclusion_tokens(text):
     """The files and paths the ticket excludes."""
     tokens = set()
     text = token_text(text)
+    for match in BACKTICK_TOKEN.finditer(text):
+        token = match.group(1).strip().removeprefix("./")
+        if token and "://" not in token:
+            tokens.add(token)
+    unquoted = BACKTICK_TOKEN.sub(" ", text)
     for pattern in (PATH_TOKEN, FILE_TOKEN, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(unquoted):
             token = strip_token(match.group(0))
             if token and "://" not in token:
                 tokens.add(token)
-    for match in BACKTICK_TOKEN.finditer(text):
-        token = strip_token(match.group(1).strip())
-        if token and "://" not in token:
-            tokens.add(token)
     return tokens
 
 
@@ -356,11 +357,13 @@ def token_matches(path, token):
     a glob that matches it, or the file's own name.
     """
     base = os.path.basename(path)
+    if path == token or ("/" not in token and base == token):
+        return True
+    if "/" in token and path.startswith(token.rstrip("/") + "/"):
+        return True
     if any(char in token for char in "*?["):
-        return fnmatch.fnmatch(path, token) or fnmatch.fnmatch(base, token)
-    if "/" in token:
-        return path == token or path.startswith(token.rstrip("/") + "/")
-    return base == token
+        return fnmatch.fnmatch(path, token) or ("/" not in token and fnmatch.fnmatch(base, token))
+    return False
 
 
 def names_a_scope(tokens):
