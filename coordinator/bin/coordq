@@ -461,14 +461,19 @@ def amp_allow(args, task_type, *, project=None, ignore_blocked=False):
 EXPLICIT_MODEL_TASK_TYPES = ("rca", "research", "chore")
 
 
-def explicit_model_ok(selection):
+def model_shape_ok(selection):
     return (isinstance(selection, dict)
             and model_list.nonempty_string(selection.get("instanceId"))
             and model_list.nonempty_string(selection.get("model"))
             and selection["instanceId"] == selection["instanceId"].strip()
             and selection["model"] == selection["model"].strip()
             and all(part and part == part.strip() for part in selection["model"].split("/"))
-            and not selection["model"].startswith("task/")
+            and (selection["instanceId"] == model_list.ROUTER_INSTANCE
+                 or not selection["model"].startswith("task/")))
+
+
+def explicit_model_ok(selection):
+    return (model_shape_ok(selection)
             and selection["instanceId"] not in (model_list.ROUTER_INSTANCE, "openai-api"))
 
 
@@ -491,8 +496,7 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
     else:
         list_name = task_list(task_type)
         sel = resolved["modelSelection"]
-        if (isinstance(sel, dict) and sel.get("instanceId") != model_list.ROUTER_INSTANCE
-                and isinstance(sel.get("model"), str) and sel["model"].strip().startswith("task/")):
+        if not model_shape_ok(sel):
             return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
                           f"but the payload names {sel!r}")
         allowed = model_list.find(sel, (list_name,))

@@ -157,6 +157,26 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                                                  project=orb_proj)
                     self.assertIsNone(res, f"{bad_model!r} unexpectedly accepted")
                     self.assertIn("runs on a model from the", ref)
+                # 5. Malformed slash path matching a configured list model tail is refused before find AND never launches
+                bad_list_path = {"instanceId": "codex", "model": "openai//gpt-6.2-sol"}
+                res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at",
+                                              "modelSelection": bad_list_path}, project=orb_proj)
+                self.assertIsNone(res)
+                self.assertIn("runs on a model from the", ref)
+                with patch.object(coordq.orb_bridge, "call") as orb_call, \
+                     patch.object(coordq, "call") as t3_call, \
+                     patch.object(coordq, "project_for_orb", return_value=orb_proj), \
+                     patch.object(coordq.journal, "emit"):
+                    with self.assertRaises(SystemExit) as cm:
+                        coordq.cmd_start(type("Args", (), {
+                            "args": json.dumps({"taskType": "rca", "projectId": "mcp:at",
+                                                "title": "RCA", "message": "investigate",
+                                                "modelSelection": bad_list_path}),
+                            "tool": None, "title": None, "action_key": None,
+                        })())
+                    self.assertNotEqual(cm.exception.code, 0)
+                    orb_call.assert_not_called()
+                    t3_call.assert_not_called()
 
 
 if __name__ == "__main__":
