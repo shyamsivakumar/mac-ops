@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -34,22 +35,23 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
         self.coordq = load_coordq()
         self.repo = "shyamsivakumar/alpha-agent"
         self.head = "3fdf9ac0" + "0" * 32
+        self.head_b = "47773103" + "0" * 32
         self.config = {"repos": {self.repo: {"key": "AT", "projectId": "fixture"}}}
 
-    def _pr(self, number=590, labels=()):
+    def _pr(self, number=590, labels=(), head=None):
         return {
             "draft": False,
             "state": "open",
             "number": number,
-            "head": {"sha": self.head},
+            "head": {"sha": head or self.head},
             "base": {"ref": "main"},
             "title": "AT-139 account hold fix",
-            "body": f"Builder check: PASS {self.head}\n",
+            "body": f"Builder check: PASS {head or self.head}\n",
             "changed_files": 1,
             "labels": [{"name": name} for name in labels],
         }
 
-    def _run_candidates(self, pr, ledger, run_stub, *, only=None):
+    def _run_candidates(self, pr, ledger, run_stub, *, only=None, queue_data=None, cached_login=None):
         cfg = {**self.config, "only": only} if only is not None else self.config
         with tempfile.TemporaryDirectory() as scratch, \
              patch.object(self.coordq, "DIR", scratch), \
@@ -59,6 +61,10 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
              patch.object(self.coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}), \
              patch.object(self.coordq, "gate_args", return_value={}), \
              contextlib.redirect_stderr(io.StringIO()) as errors:
+            if queue_data is not None:
+                pathlib.Path(scratch, "queue.json").write_text(json.dumps(queue_data))
+            if cached_login is not None:
+                pathlib.Path(scratch, "gh-login").write_text(cached_login)
             found = list(self.coordq.gate_candidates(cfg, ledger))
         return found, errors.getvalue()
 
@@ -116,27 +122,29 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
         self.assertEqual([e["reason"] for e in found], ["at the gate round cap", "at the gate round cap"])
         self.assertIn("at the gate round cap, no gate queued", errors)
 
-    def test_targeted_pr_accepts_one_extra_round_per_escalation_comment(self):
-        pr = self._pr(590)
+    def test_targeted_pr_accepts_one_extra_round_per_escalation_comment_and_binds_head(self):
+        pr_a = self._pr(590, head=self.head)
+        pr_b = self._pr(590, head=self.head_b)
         one_comment = [{
+            "id": 101,
             "user": {"login": "shyamsivakumar"},
             "body": (
                 "Coordinator escalation decision (2026-12-01): no re-cut. "
-                "One more gate on the current head is approved.\n"
-                "Coordinator escalation decision: duplicate line in same comment still counts once."
+                "One more gate on the current head is approved."
             ),
         }]
         two_comments = one_comment + [{
+            "id": 202,
             "user": {"login": "shyamsivakumar"},
-            "body": "\n\n**Coordinator escalation decision** (2026-12-01): second extra gate approved.",
+            "body": "\n\n**Coordinator escalation decision** (2026-12-01): extra gate approved.",
         }]
 
-        for rounds, comments, expected_kind in (
-            (3, one_comment, "candidate"),
-            (4, one_comment, "skip"),
-            (10, one_comment, "skip"),
-            (4, two_comments, "candidate"),
-            (5, two_comments, "skip"),
+        for rounds, comments, expected_kind, expected_grant in (
+            (3, one_comment, "candidate", f"{self.repo}#590:101"),
+            (4, one_comment, "skip", None),
+            (10, one_comment, "skip", None),
+            (4, two_comments, "candidate", f"{self.repo}#590:101"),
+            (5, two_comments, "skip", None),
         ):
             comment_reads = []
 
@@ -145,7 +153,7 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
                     return _Run("shyamsivakumar\n")
                 ep = argv[-1]
                 if ep == f"repos/{self.repo}/pulls/590":
-                    return _Run(json.dumps(pr))
+                    return _Run(json.dumps(pr_a))
                 if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
                     _reads.append(ep)
                     return _Run(json.dumps([_comments]))
@@ -154,60 +162,152 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
                 raise AssertionError(f"unexpected endpoint: {ep}")
 
             ledger = {f"rounds:{self.repo}#590": {"count": rounds, "head": "a" * 40}}
-            found, _ = self._run_candidates(pr, ledger, run_stub, only=(self.repo, 590))
-            self.assertEqual([e["kind"] for e in found], [expected_kind], f"rounds={rounds}, comments={len(comments)}")
-            # active_pr and main loop must share one comment read (no duplicate read).
-            self.assertEqual(len(comment_reads), 1, f"expected 1 comment read, got {len(comment_reads)}")
+            found, _ = self._run_candidates(pr_a, ledger, run_stub, only=(self.repo, 590))
+            self.assertEqual([e["kind"] for e in found], [expected_kind], f"rounds={rounds}")
+            self.assertEqual(found[0].get("escalationGrant"), expected_grant)
+            self.assertEqual(len(comment_reads), 1)
 
-    def test_escalation_decisions_bad_input_fenced_code_and_untrusted_author_fail_closed(self):
-        bad_comments = [
-            {"user": {"login": "someone-else"}, "body": "Coordinator escalation decision (2026-12-01): untrusted"},
-            {"user": {"login": "shyamsivakumar"}, "body": "> Coordinator escalation decision (2026-12-01): quoted"},
-            {"user": {"login": "shyamsivakumar"}, "body": "Note: see Coordinator escalation decision policy"},
-            {
-                "user": {"login": "shyamsivakumar"},
-                "body": "Example template:\n```\nCoordinator escalation decision (2026-12-01): template\n```",
-            },
-            {"user": None, "body": "Coordinator escalation decision: null user"},
-            {"user": {"login": "shyamsivakumar"}, "body": None},
-            "not-a-dict",
-        ]
-        self.assertEqual(self.coordq.escalation_decisions(bad_comments, "shyamsivakumar"), 0)
-        self.assertEqual(self.coordq.escalation_decisions("not-a-list", "shyamsivakumar"), 0)
-        self.assertEqual(self.coordq.escalation_decisions(bad_comments, ""), 0)
+        # Once comment 101 is bound to head A, head B pushed before the lane records failure is blocked,
+        # while a retry of head A reuses its own reservation.
+        grants_q = {"next": 1, "items": [], "gatedHeads": {}, "escalationGrants": {f"{self.repo}#590:101": self.head}}
 
-        pr = self._pr(590)
+        def run_head(pr_obj):
+            def _stub(argv, **kwargs):
+                if argv[:3] == ["gh", "api", "user"]:
+                    return _Run("shyamsivakumar\n")
+                ep = argv[-1]
+                if ep == f"repos/{self.repo}/pulls/590":
+                    return _Run(json.dumps(pr_obj))
+                if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
+                    return _Run(json.dumps([one_comment]))
+                if ep.endswith("/files?per_page=100") or ep.endswith("/statuses?per_page=100"):
+                    return _Run("[[]]")
+                raise AssertionError(f"unexpected endpoint: {ep}")
+            return _stub
 
-        def run_bad(argv, **kwargs):
+        ledger3 = {f"rounds:{self.repo}#590": {"count": 3, "head": "a" * 40}}
+        found_b, _ = self._run_candidates(pr_b, ledger3, run_head(pr_b), only=(self.repo, 590), queue_data=grants_q)
+        self.assertEqual([e["kind"] for e in found_b], ["skip"])
+        self.assertEqual(found_b[0]["reason"], "at the gate round cap")
+
+        found_a_retry, _ = self._run_candidates(pr_a, ledger3, run_head(pr_a), only=(self.repo, 590), queue_data=grants_q)
+        self.assertEqual([e["kind"] for e in found_a_retry], ["candidate"])
+        self.assertEqual(found_a_retry[0].get("escalationGrant"), f"{self.repo}#590:101")
+
+    def test_cmd_gatekeep_records_escalation_grant_and_blocks_second_head(self):
+        pr_a = self._pr(590, head=self.head)
+        pr_b = self._pr(590, head=self.head_b)
+        comment = [{"id": 777, "user": {"login": "shyamsivakumar"},
+                    "body": "Coordinator escalation decision (2026-12-01): one more gate approved."}]
+        active_pr = [pr_a]
+
+        def run_stub(argv, **kwargs):
             if argv[:3] == ["gh", "api", "user"]:
                 return _Run("shyamsivakumar\n")
             ep = argv[-1]
             if ep == f"repos/{self.repo}/pulls/590":
-                return _Run(json.dumps(pr))
+                return _Run(json.dumps(active_pr[0]))
             if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
-                return _Run(json.dumps([bad_comments]))
+                return _Run(json.dumps([comment]))
+            if ep.endswith("/files?per_page=100") or ep.endswith("/statuses?per_page=100"):
+                return _Run("[[]]")
             raise AssertionError(f"unexpected endpoint: {ep}")
 
-        ledger = {f"rounds:{self.repo}#590": {"count": 3, "head": "a" * 40}}
-        found, _ = self._run_candidates(pr, ledger, run_bad, only=(self.repo, 590))
-        self.assertEqual([e["kind"] for e in found], ["skip"])
-        self.assertEqual(found[0]["reason"], "at the gate round cap")
+        with tempfile.TemporaryDirectory() as scratch, \
+             patch.object(self.coordq, "DIR", scratch), \
+             patch.object(self.coordq, "LANE_LEDGER", str(pathlib.Path(scratch) / "lanes-ledger.json")), \
+             patch.object(self.coordq.gh_gateway, "run", run_stub), \
+             patch.object(self.coordq.gh_gateway, "remaining_or_none", return_value=None), \
+             patch.object(self.coordq, "gate_proof", return_value=("none", "", "path")), \
+             patch.object(self.coordq, "gate_prompt_state", return_value=self.coordq.prompt_paths.CLEAR), \
+             patch.object(self.coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}), \
+             patch.object(self.coordq, "gate_args", return_value={"title": "gate", "modelSelection": {"instanceId": "fixture", "model": "m"}, "message": "m"}), \
+             patch.object(self.coordq, "post_size_status", return_value=None), \
+             patch.object(self.coordq, "prereview_gate", return_value=True), \
+             patch.object(self.coordq.journal, "emit", return_value=None), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            pathlib.Path(scratch, "lanes-ledger.json").write_text(json.dumps({f"rounds:{self.repo}#590": {"count": 3}}))
+            cfg_path = pathlib.Path(scratch, "cfg.json")
+            cfg_path.write_text(json.dumps(self.config))
+            self.coordq.cmd_gatekeep(argparse.Namespace(config=str(cfg_path), dry_run=False, pr=f"{self.repo}#590"))
+            q1 = json.loads(pathlib.Path(scratch, "queue.json").read_text())
+            self.assertEqual(len(q1["items"]), 1)
+            self.assertEqual(q1["escalationGrants"][f"{self.repo}#590:777"], self.head)
 
-    def test_comment_read_and_envelope_failures_report_reason_and_budget_propagates(self):
+            # Head B pushed before the lane records failure must not reuse comment 777.
+            active_pr[0] = pr_b
+            self.coordq.cmd_gatekeep(argparse.Namespace(config=str(cfg_path), dry_run=False, pr=f"{self.repo}#590"))
+            q2 = json.loads(pathlib.Path(scratch, "queue.json").read_text())
+            self.assertEqual(len(q2["items"]), 1)
+
+    def test_stale_cached_login_cannot_authorize_after_account_switch(self):
         pr = self._pr(590)
+        old_owner_comment = [{"id": 101, "user": {"login": "old-account"},
+                              "body": "Coordinator escalation decision (2026-12-01): one more gate."}]
+        new_owner_comment = [{"id": 102, "user": {"login": "new-account"},
+                              "body": "Coordinator escalation decision (2026-12-01): one more gate."}]
+        ledger = {f"rounds:{self.repo}#590": {"count": 3, "head": "a" * 40}}
+
+        for comments, expected in ((old_owner_comment, "skip"), (new_owner_comment, "candidate")):
+            def run_stub(argv, _comments=comments, **kwargs):
+                if argv[:3] == ["gh", "api", "user"]:
+                    return _Run("new-account\n")
+                ep = argv[-1]
+                if ep == f"repos/{self.repo}/pulls/590":
+                    return _Run(json.dumps(pr))
+                if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
+                    return _Run(json.dumps([_comments]))
+                if ep.endswith("/files?per_page=100") or ep.endswith("/statuses?per_page=100"):
+                    return _Run("[[]]")
+                raise AssertionError(f"unexpected endpoint: {ep}")
+
+            found, _ = self._run_candidates(pr, ledger, run_stub, only=(self.repo, 590), cached_login="old-account\n")
+            self.assertEqual([e["kind"] for e in found], [expected])
+
+    def test_escalation_matcher_rejects_headings_questions_denials_indented_and_fenced_code(self):
+        bad_comments = [
+            {"id": 1, "user": {"login": "someone-else"}, "body": "Coordinator escalation decision (2026-12-01): one more gate."},
+            {"id": 2, "user": {"login": "shyamsivakumar"}, "body": "> Coordinator escalation decision (2026-12-01): one more gate."},
+            {"id": 3, "user": {"login": "shyamsivakumar"}, "body": "Note: see Coordinator escalation decision: one more gate."},
+            {"id": 4, "user": {"login": "shyamsivakumar"}, "body": "Example:\n```\nCoordinator escalation decision (2026-12-01): one more gate\n```"},
+            {"id": 5, "user": {"login": "shyamsivakumar"}, "body": "    Coordinator escalation decision (2026-12-01): one more gate"},
+            {"id": 6, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision? one more gate"},
+            {"id": 7, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): re-cut, do not gate again."},
+            {"id": 8, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): no more gates; re-cut."},
+            {"id": 9, "user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision (2026-12-01): logged for audit only."},
+        ]
+        self.assertEqual(self.coordq.escalation_decision_ids(bad_comments, "shyamsivakumar"), [])
+        self.assertEqual(self.coordq.escalation_decision_ids("not-a-list", "shyamsivakumar"), [])
+        self.assertEqual(self.coordq.escalation_decision_ids(bad_comments, ""), [])
+
+    def test_damaged_ledger_row_and_read_or_login_failures_fail_closed_with_reasons(self):
+        pr = self._pr(590)
+
+        # Damaged rounds: row fails closed with distinct reason on both full and targeted scans.
+        for bad_row in ("bad", {}, {"count": "3"}, {"count": -1}, {"count": True}):
+            def run_full(argv, **kwargs):
+                if argv[:3] == ["gh", "api", "user"]:
+                    return _Run("shyamsivakumar\n")
+                if argv[-1] == f"repos/{self.repo}/pulls?state=open&per_page=100":
+                    return _Run(json.dumps([[pr]]))
+                raise AssertionError(f"unexpected endpoint: {argv[-1]}")
+
+            found, _ = self._run_candidates(pr, {f"rounds:{self.repo}#590": bad_row}, run_full, only=None)
+            self.assertEqual([e["kind"] for e in found], ["skip"])
+            self.assertEqual(found[0]["reason"], "at the gate round cap (round count unreadable)")
+
         ledger = {f"rounds:{self.repo}#590": {"count": 3, "head": "a" * 40}}
         read_reason = "at the gate round cap (PR comments could not be read)"
-
-        # Single-object JSON envelope (not a list of pages) must not grant a round.
-        single_obj = json.dumps({
-            "user": {"login": "shyamsivakumar"},
-            "body": "Coordinator escalation decision (2026-12-01): non-array envelope",
-        })
+        valid_grant = {"id": 101, "user": {"login": "shyamsivakumar"},
+                       "body": "Coordinator escalation decision (2026-12-01): one more gate."}
         for mode, response in (
             ("http_500", _Run("", "gh: Internal Server Error (HTTP 500)", 1)),
             ("bad_json", _Run("{not json")),
-            ("single_object", _Run(single_obj)),
-            ("non_array_page", _Run(json.dumps([{"user": {"login": "shyamsivakumar"}, "body": "Coordinator escalation decision: flat"}]))),
+            ("empty_outer", _Run("[]")),
+            ("single_object", _Run(json.dumps(valid_grant))),
+            ("non_array_page", _Run(json.dumps([valid_grant]))),
+            ("malformed_row_mixed", _Run(json.dumps([[valid_grant, {"id": 102, "user": None, "body": "x"}]]))),
             ("timeout", subprocess.TimeoutExpired(["gh"], 40)),
             ("oserror", OSError("gh missing")),
         ):
@@ -228,32 +328,44 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
             self.assertEqual(found[0]["reason"], read_reason, mode)
             self.assertIn(read_reason, errors, mode)
 
-        # Empty authenticated login reports its distinct reason without reading comments.
-        def run_empty_login(argv, **kwargs):
-            if argv[:3] == ["gh", "api", "user"]:
-                return _Run("\n")
-            ep = argv[-1]
-            if ep == f"repos/{self.repo}/pulls/590":
-                return _Run(json.dumps(pr))
-            raise AssertionError(f"empty login must not read {ep}")
+        # Live login lookup failures (empty, nonzero, timeout, OSError) report distinct reason;
+        # cached gh-login allows gate_candidates to reach round_cap_check cleanly.
+        for mode, login_resp in (
+            ("empty", _Run("\n")),
+            ("nonzero", _Run("", "auth failed", 1)),
+            ("timeout", subprocess.TimeoutExpired(["gh"], 40)),
+            ("oserror", OSError("gh missing")),
+        ):
+            def run_login_fail(argv, _resp=login_resp, **kwargs):
+                if argv[:3] == ["gh", "api", "user"]:
+                    if isinstance(_resp, Exception):
+                        raise _resp
+                    return _resp
+                if argv[-1] == f"repos/{self.repo}/pulls/590":
+                    return _Run(json.dumps(pr))
+                raise AssertionError(f"failed login must not read {argv[-1]}")
 
-        found, errors = self._run_candidates(pr, ledger, run_empty_login, only=(self.repo, 590))
-        self.assertEqual([e["kind"] for e in found], ["skip"])
-        self.assertEqual(found[0]["reason"], "at the gate round cap (authenticated login unavailable)")
-        self.assertIn("authenticated login unavailable", errors)
+            found, errors = self._run_candidates(pr, ledger, run_login_fail, only=(self.repo, 590), cached_login="shyamsivakumar\n")
+            self.assertEqual([e["kind"] for e in found], ["skip"], mode)
+            self.assertEqual(found[0]["reason"], "at the gate round cap (authenticated login unavailable)", mode)
+            self.assertIn("authenticated login unavailable", errors, mode)
 
-        def run_exhausted(argv, **kwargs):
-            if argv[:3] == ["gh", "api", "user"]:
-                return _Run("shyamsivakumar\n")
-            ep = argv[-1]
-            if ep == f"repos/{self.repo}/pulls/590":
-                return _Run(json.dumps(pr))
-            if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
-                raise self.coordq.gh_gateway.ApiBudgetExhausted("quota could not be read")
-            raise AssertionError(f"unexpected endpoint: {ep}")
+        # ApiBudgetExhausted propagates from both live login and comments reads.
+        for fail_ep in ("user", "comments"):
+            def run_exhausted(argv, _ep=fail_ep, **kwargs):
+                if argv[:3] == ["gh", "api", "user"]:
+                    if _ep == "user":
+                        raise self.coordq.gh_gateway.ApiBudgetExhausted("quota")
+                    return _Run("shyamsivakumar\n")
+                ep = argv[-1]
+                if ep == f"repos/{self.repo}/pulls/590":
+                    return _Run(json.dumps(pr))
+                if ep == f"repos/{self.repo}/issues/590/comments?per_page=100":
+                    raise self.coordq.gh_gateway.ApiBudgetExhausted("quota")
+                raise AssertionError(f"unexpected endpoint: {ep}")
 
-        with self.assertRaises(self.coordq.gh_gateway.ApiBudgetExhausted):
-            self._run_candidates(pr, ledger, run_exhausted, only=(self.repo, 590))
+            with self.assertRaises(self.coordq.gh_gateway.ApiBudgetExhausted):
+                self._run_candidates(pr, ledger, run_exhausted, only=(self.repo, 590), cached_login="shyamsivakumar\n")
 
     def test_agent_rules_forbids_builders_posting_escalation_decision(self):
         text = AGENT_RULES_PATH.read_text(encoding="utf-8")
