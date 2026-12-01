@@ -200,6 +200,41 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertEqual(stored["strikes"], 2)
         self.assertEqual(stored["probe_after"], 2200 + 360)
 
+    def test_all_subscriptions_at_cap_defers_launch_instead_of_exceeding_cap(self):
+        # Fill every eligible standard build subscription to its exact maxConcurrent cap.
+        active = {
+            models.identity(entry["selection"]): entry["maxConcurrent"]
+            for entry in models.in_order("build", task_type="standard")
+        }
+        pinned_args = {"taskType": "standard", "modelSelection": {"instanceId": "pi", "model": "task/standard"}}
+        unpinned_args = {"taskType": "standard"}
+        self.assertIsNone(self.q.rebalance_launch_args(pinned_args, active))
+        self.assertIsNone(self.q.rebalance_launch_args(unpinned_args, active))
+
+        # Verify drain() leaves the queued build item deferred without launching over cap.
+        (self.dir / "config.json").write_text(json.dumps({"cap": 20}))
+        queue = self.q.load()
+        queue["items"] = [{
+            "id": 1, "priority": 10, "tool": "t3_thread_launch",
+            "args": {**pinned_args, "title": "MO-sat", "message": "build"},
+            "attempts": 0, "pre": [],
+        }]
+        self.q.save(queue)
+        launched = []
+
+        def fake_active():
+            self.q.LAST_ACTIVE_COUNTS.update(active)
+            return {f"t-{i}" for i in range(sum(active.values()))}
+
+        with patch.object(self.q, "live", return_value=sum(active.values())), \
+             patch.object(self.q, "active_thread_ids", side_effect=fake_active), \
+             patch.object(self.q, "review_threads", return_value=set()), \
+             patch.object(self.q, "call", side_effect=lambda *a, **k: launched.append(a) or (0, "{}")):
+            self.q.drain()
+        self.assertEqual(launched, [])
+        self.assertEqual(len(self.q.load()["items"]), 1)
+        self.assertIn("all eligible subscriptions at maxConcurrent cap", (self.dir / "dispatch.log").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

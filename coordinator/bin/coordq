@@ -467,8 +467,15 @@ def with_model(args, active_counts=None):
     return resolved, None
 
 
-def rebalance_launch_args(args, active_counts):
-    """Spread unpinned build/fix launches across healthy subscriptions and reroute blocked or at-cap selections."""
+def entry_at_cap(entry, active_counts):
+    cap_limit = entry.get("maxConcurrent")
+    return cap_limit is not None and model_list.load_of(entry, active_counts) >= cap_limit
+
+
+def rebalance_launch_args(args, active_counts, log_reroute=True):
+    """Spread unpinned build/fix launches across healthy subscriptions and reroute blocked or at-cap selections.
+
+    Returns None when every eligible subscription is at its maxConcurrent cap so drain defers the item."""
     task_type = args.get("taskType")
     if task_type not in BUILD_TASK_TYPES and task_type != "fix":
         return args
@@ -476,19 +483,27 @@ def rebalance_launch_args(args, active_counts):
     selection = args.get("modelSelection")
     if not selection:
         entry = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
-        return {**args, "modelSelection": model_list.selection_for(entry, task_type)} if entry else args
+        if entry is None:
+            return args
+        if entry_at_cap(entry, active_counts):
+            return None
+        return {**args, "modelSelection": model_list.selection_for(entry, task_type)}
     allowed = model_list.find(selection, (list_name,)) or model_list.router_covers(list_name, selection)
     if allowed is None:
         return args
-    cap_limit = allowed.get("maxConcurrent")
-    overloaded = cap_limit is not None and model_list.load_of(allowed, active_counts) >= cap_limit
+    overloaded = entry_at_cap(allowed, active_counts)
     if not model_list.entry_blocked(allowed) and not overloaded:
         return args
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts)
-    if alt is None or alt["id"] == allowed["id"]:
+    if alt is None:
         return args
-    reason = "blocked" if model_list.entry_blocked(allowed) else f"at cap {model_list.load_of(allowed, active_counts)}/{cap_limit}"
-    log(f"rerouted {task_type} launch from {allowed['id']} ({reason}) to {alt['id']}")
+    if entry_at_cap(alt, active_counts):
+        return None
+    if alt["id"] == allowed["id"]:
+        return args
+    if log_reroute:
+        reason = "blocked" if model_list.entry_blocked(allowed) else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}"
+        log(f"rerouted {task_type} launch from {allowed['id']} ({reason}) to {alt['id']}")
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
@@ -1202,16 +1217,38 @@ def drain():
         if not eligible:
             log(f"{len(ready)} gates waiting for reviewer cooldown")
             return
-        item = next((i for i in eligible if fits(i)), None)
+        item, steps, saturated = None, None, 0
+        for candidate in eligible:
+            if not fits(candidate):
+                continue
+            try:
+                raw_steps = [{"tool": step["tool"], "args": queued_launch_args(step["tool"], step["args"])}
+                             for step in candidate.get("pre", []) + [{"tool": candidate["tool"], "args": candidate["args"]}]]
+                resolved_steps = []
+                for step in raw_steps:
+                    if step["tool"] == "t3_thread_launch":
+                        rebalanced = rebalance_launch_args(step["args"], active_counts, log_reroute=False)
+                        if rebalanced is None:
+                            resolved_steps = None
+                            break
+                        resolved_steps.append({**step, "args": rebalanced})
+                    else:
+                        resolved_steps.append(step)
+            except model_list.ModelsError as e:
+                log(f"#{candidate['id']} not started, the model files cannot be read: {e}")
+                return
+            if resolved_steps is None:
+                saturated += 1
+                continue
+            item, steps = candidate, resolved_steps
+            break
         if item is None:
-            log(f"at cap {sum(used.values())}/{cap()} (builds {used['build']}, reviews {used['review']}), {len(ready)} waiting")
+            if saturated:
+                log(f"all eligible subscriptions at maxConcurrent cap, {saturated} waiting")
+            else:
+                log(f"at cap {sum(used.values())}/{cap()} (builds {used['build']}, reviews {used['review']}), {len(ready)} waiting")
             return
         try:
-            steps = [{"tool": step["tool"], "args": queued_launch_args(step["tool"], step["args"])}
-                     for step in item.get("pre", []) + [{"tool": item["tool"], "args": item["args"]}]]
-            for step in steps:
-                if step["tool"] == "t3_thread_launch":
-                    step["args"] = rebalance_launch_args(step["args"], active_counts)
             needs_rules = any(step["tool"] == "t3_thread_launch" and wants_rules(step["args"]) for step in steps)
         except model_list.ModelsError as e:
             log(f"#{item['id']} not started, the model files cannot be read: {e}")
