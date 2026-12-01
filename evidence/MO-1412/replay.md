@@ -33,19 +33,19 @@
 ## Standalone CLI Runs (verbatim)
 ```
 $ python3 coordinator/bin/verify_fix.py --ticket 950 --merged-at 2026-11-24T19:19:53Z --signature "round_cap" --source ~/.local/state/coordinator/journal --now 2026-12-01T23:13:04Z
-#950 not fixed before=37(12.333/d) after=30(10.0/d) elapsed=171.89h bad_lines=0
+#950 not fixed before=37(12.333/d) after=30(10.0/d) after_h=72.0h bad_lines=0
 
 $ python3 coordinator/bin/verify_fix.py --ticket 1262 --merged-at 2026-11-30T02:54:27Z --signature "MODEL_UNAVAILABLE" --source ~/Code/coordinator/five-pass/tests/results/incidents.jsonl --now 2026-12-01T14:57:00Z
-#1262 not fixed before=17(5.667/d) after=24(15.981/d) elapsed=36.04h bad_lines=0
+#1262 not fixed before=17(5.667/d) after=24(15.981/d) after_h=36.04h bad_lines=0
 
 $ python3 coordinator/bin/verify_fix.py --ticket 1266 --merged-at 2026-11-30T05:45:11Z --signature "launch_failed error~=thread_not_found" --source ~/.local/state/coordinator/journal --now 2026-12-01T23:13:04Z
-#1266 fixed before=3(1.0/d) after=0(0.0/d) elapsed=41.46h bad_lines=0
+#1266 fixed before=3(1.0/d) after=0(0.0/d) after_h=41.46h bad_lines=0
 
 $ python3 coordinator/bin/verify_fix.py --ticket 1375 --merged-at 2026-12-01T13:52:20Z --signature "launch_failed \"error~=not available on Amp\"" --source ~/.local/state/coordinator/journal --now 2026-12-01T23:13:04Z
-#1375 too early before=31(10.333/d) after=0(0.0/d) elapsed=9.35h bad_lines=0
+#1375 too early before=31(10.333/d) after=0(0.0/d) after_h=9.35h bad_lines=0
 ```
 
 ## Red-then-Green Proof Command
 Command: `python3 -m unittest tests.test_verify_fix_proof`
 - **On `origin/main` (`02310d6a`)**: FAILED (`ModuleNotFoundError: No module named 'tests.test_verify_fix_proof'`).
-- **On branch `mo1412-verify-fix`**: PASSED (`Ran 11 tests in 0.010s — OK`).
+- **On branch `mo1412-verify-fix`**: PASSED (`Ran 13 tests in 0.358s — OK`).
