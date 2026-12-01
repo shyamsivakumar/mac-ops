@@ -536,6 +536,67 @@ def builder_thread(repo, body):
     return (refs[0] if refs else None), None
 
 
+_NON_BUILDER_TITLE = re.compile(r"\b(?:review|gate|prereview|pre-review|self-review)\b", re.I)
+
+
+def worktree_branch(path):
+    """Return the checked-out branch name for a git worktree/repo directory, or ''."""
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return ""
+    dotgit = os.path.join(path, ".git")
+    try:
+        if os.path.isfile(dotgit):
+            with open(dotgit, encoding="utf-8", errors="replace") as fh: first = fh.readline().strip()
+            if not first.startswith("gitdir:"): return ""
+            gd = first[7:].strip()
+            head_path = os.path.join(gd if os.path.isabs(gd) else os.path.normpath(os.path.join(path, gd)), "HEAD")
+        elif os.path.isdir(dotgit): head_path = os.path.join(dotgit, "HEAD")
+        else: return ""
+        with open(head_path, encoding="utf-8", errors="replace") as fh: head = fh.readline().strip()
+    except OSError: return ""
+    return head[16:].strip() if head.startswith("ref: refs/heads/") else ""
+
+
+def _thread_matches_pr(info, repo, number, head_ref):
+    if not isinstance(info, dict): return False
+    if head_ref and ((isinstance(info.get("branch"), str) and info["branch"].strip() == head_ref)
+                     or worktree_branch(info.get("worktreePath")) == head_ref):
+        return True
+    refs = list(info.get("pullRequests") or []) + ([info["linkedPullRequest"]] if isinstance(info.get("linkedPullRequest"), dict) else [])
+    return bool(repo and number is not None and any(isinstance(r, dict) and r.get("repository") == repo and r.get("number") == number for r in refs))
+
+
+def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id=None, live_ids=(), max_reads=20):
+    """Match a builder thread for a PR by its branch, worktree branch, or linked PR."""
+    head_ref = (pr.get("headRefName") or "").strip() if isinstance(pr, dict) else ""
+    head_ref = "" if head_ref in ("main", "master") else head_ref
+    number = pr.get("number") if isinstance(pr, dict) else None
+    if not head_ref and not (repo and number is not None): return ""
+    live_set = set(live_ids or ())
+    cands = sorted(
+        [t for t in (threads or []) if isinstance(t, dict) and str(t.get("threadId") or "")
+         and not str(t["threadId"]).startswith(("thread:subagent:", "thread:delegated-task:"))
+         and not _NON_BUILDER_TITLE.search(str(t.get("title") or ""))
+         and not (project_id and t.get("projectId") and t["projectId"] != project_id)],
+        key=lambda t: (str(t["threadId"]) in live_set, str(t.get("updatedAt") or "")), reverse=True,
+    )
+    direct = ""
+    for t in cands:
+        tid = str(t["threadId"])
+        if _thread_matches_pr(t, repo, number, head_ref):
+            if tid in live_set: return tid
+            direct = direct or tid
+    if read_thread_fn and head_ref:
+        reads = 0
+        for t in cands:
+            tid = str(t["threadId"])
+            if (direct and tid not in live_set) or "worktreePath" in t or "branch" in t: continue
+            if reads >= max_reads: break
+            reads += 1
+            if _thread_matches_pr(read_thread_fn(tid), repo, number, head_ref): return tid
+    return direct
+
+
 def publisher_status(repo, pr):
     settings = CFG.get(repo, {})
     checks = [c for c in pr.get("statusCheckRollup") or []
@@ -585,6 +646,8 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
     else:
         return "ready-for-gate", "gate"
     if builder_live:
+        return state, "none"
+    if repo and CFG.get(repo, {}).get("build") == "here":
         return state, "none"
     return (state, action) if builder else ("needs-you", "needs-you")
 
