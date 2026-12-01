@@ -25,9 +25,17 @@ class Quick(unittest.TestCase):
         self.assertIn("quick: failed", result.stdout)
 
     def test_quick_writes_no_proof_file(self):
-        before = set(ROOT.glob("evidence/**/check-proof.md"))
-        self.run_quick("/usr/bin:/bin")
-        self.assertEqual(set(ROOT.glob("evidence/**/check-proof.md")), before)
+        """Neither a failing nor a passing --quick run changes any proof file's bytes."""
+        def proofs():
+            return {p: p.read_bytes() for p in ROOT.glob("evidence/**/check-proof.md")}
+        before = proofs()
+        failing, _ = self.run_quick("/usr/bin:/bin")
+        passing, seconds = self.run_quick(os.environ["PATH"])
+        self.assertEqual(failing.returncode, 1)
+        self.assertEqual(passing.returncode, 0, passing.stdout[-400:])
+        self.assertIn("quick: passed", passing.stdout)
+        self.assertLess(seconds, 60)
+        self.assertEqual(proofs(), before)
 
 
 if __name__ == "__main__":
