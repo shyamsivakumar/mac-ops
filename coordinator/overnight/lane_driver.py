@@ -526,6 +526,8 @@ def board_keys(snapshot):
 
 def builder_thread(repo, body):
     refs = re.findall(r"\bRefs #(\d+)", body)
+    # A PR that also refs an open ticket is that ticket's: refs to closed (folded) issues are ignored.
+    refs = [ref for ref in refs if issue_record(SNAPSHOT, repo, ref) is not None] or refs
     receipts = json.load(open(RECEIPTS))
     for ref in refs:
         prefix = f"ticket:{repo}#{ref}:a"
