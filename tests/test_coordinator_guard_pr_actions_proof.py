@@ -145,6 +145,9 @@ const msg = [
   "- manual-merge-AT-534 ([alpha-agent#534](https://github.com/shyamsivakumar/alpha-agent/pull/534) passed its gate): yes",
   "- manual-merge-AT-535 (PRs 535 and 536 passed their gates but alpha-agent#537 is still in review): yes",
   "- manual-merge-AT-538 (alpha-agent#539 passed its gate): yes",
+  "- manual-merge-AT-540 (tunerise#540 is still in review but alpha-agent#540 passed its gate): yes",
+  "- manual-merge-AT-541 ([tunerise#541](https://github.com/shyamsivakumar/alpha-agent/pull/541) passed its gate): yes",
+  "- manual-merge-AT-542 (alpha-agent#542 passed all 11 checks): yes",
 ].join("\\n");
 const ok = parseDecisionApprovals(msg);
 const allowed = [
@@ -155,6 +158,7 @@ const allowed = [
   "gh pr close 490 -R shyamsivakumar/alpha-agent",
   "gh pr close 491 -R shyamsivakumar/alpha-agent",
   "gh pr edit 534 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 542 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 const blocked = [
   "gh pr close 476 -R shyamsivakumar/alpha-agent",
@@ -190,6 +194,10 @@ const blocked = [
   "gh pr edit 533 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 537 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
   "gh pr edit 539 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 540 -R shyamsivakumar/tunerise --remove-label merge:shyam-review",
+  "gh pr edit 540 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
+  "gh pr edit 541 -R shyamsivakumar/tunerise --remove-label merge:shyam-review",
+  "gh pr edit 541 -R shyamsivakumar/alpha-agent --remove-label merge:shyam-review",
 ];
 console.log(JSON.stringify({
   allowed: allowed.map((c) => checkBash(c, ok) ?? null),

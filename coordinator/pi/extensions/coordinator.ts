@@ -117,25 +117,25 @@ function applyDecisionApprovals(text: string, approved: Set<string>): void {
     const m = line.match(/^\s*-\s+(\S+)\s+\((.+)\):\s*(.+?)\s*$/);
     if (!m) continue;
     const [, cardId, title, answer] = m, grant = PURE_YES.test(answer) && !COND_WORD.test(title), clauses = title.split(CLAUSE_SPLIT);
-    const nums = [...new Set(title.replace(/\bon\s+[0-9a-f]{7,40}\b/gi, "").match(/\b\d+\b/g) || [])], cardNum = cardId.match(/-(\d+)$/)?.[1];
-    let prevActs: string[] = [], fallbackActs = decisionActions(title).length || clauses.length !== 1 || nums.length !== 1 || (cardNum && cardNum !== nums[0]) ? [] : decisionActions(`${cardId} ${answer}`);
+    let prevActs: string[] = [], cardNum = cardId.match(/-(\d+)$/)?.[1], fallbackActs = decisionActions(title).length || clauses.length !== 1 ? [] : decisionActions(`${cardId} ${answer}`);
     for (const clause of clauses) {
       const acts = decisionActions(clause), matches = [...clause.matchAll(PR_GROUP)];
       if (!matches.length) { if (acts.length === 1 && !NEGATE_CLS.test(clause)) prevActs = acts; else if (NEGATE_CLS.test(clause)) prevActs = []; continue; }
       const endOf = (g: RegExpMatchArray) => g.index! + g[0].length, chosen: Array<[RegExpMatchArray, string[]]> = [], doGrant = grant && !NEGATE_CLS.test(clause);
       if (doGrant) {
         if (acts.length > 1) { prevActs = []; continue; }
-        const pre0 = clause.slice(0, matches[0].index!);
+        const pre0 = clause.slice(0, matches[0].index!), m0 = matches[0], prN = m0[2].match(/^#(\d+)$/)?.[1];
         if (CTX_PRE.test(pre0) || COND_WORD.test(pre0)) continue;
-        const targets = [matches[0]];
-        let ambig = false;
+        let ambig = false, targets = [m0];
         for (let k = 1; k < matches.length; k++) {
           const gap = clause.slice(endOf(matches[k - 1]), matches[k].index!);
           if (/^\s*,?\s*or\s*$/i.test(gap)) { ambig = true; break; }
           if (LIST_SEP.test(gap)) targets.push(matches[k]); else break;
         }
         const pure = !clause.slice(endOf(matches[matches.length - 1])).trim() && matches.every((g, i) => i === 0 ? !pre0.trim() : LIST_SEP.test(clause.slice(endOf(matches[i - 1]), g.index!)));
-        const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fallbackActs.length === 1 && !prevActs.length && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) ? fallbackActs : []));
+        const rest = clause.slice(endOf(m0)).replace(/^\]\(https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\)/i, (s, r, n) => r.toLowerCase() === m0[1].toLowerCase().split("/").pop() && n === prN ? "" : s);
+        const fbOk = fallbackActs.length === 1 && !prevActs.length && matches.length === 1 && !!prN && (!cardNum || cardNum === prN) && /^\s*(?:\[|(?:pr|pull\s+request)\s+)?$/i.test(pre0) && !/#\d+|\/pulls?\/\d+|\b(?:prs?|pulls?|but|however|in\s+review)\b/i.test(rest);
+        const useActs = acts.length === 1 ? (prevActs = acts) : (prevActs.length === 1 ? (pure ? prevActs : []) : (fbOk ? fallbackActs : []));
         if (useActs.length !== 1 || ambig || /^\s*,?\s*or\s+#\d+/i.test(clause.slice(endOf(targets[targets.length - 1])))) continue;
         for (const gm of targets) chosen.push([gm, useActs]);
       } else {
