@@ -3330,24 +3330,82 @@ def round_cap_report():
     return round_caps(ledger) if isinstance(ledger, dict) else None
 
 
-def gate_rounds_used(repo, number, ledger):
-    """True when the lane's ledger says a pull request used its rounds.
+KEEP_FIXING_LABEL = "gate:keep-fixing"
+ESCALATION_DECISION_RE = re.compile(
+    r"^[ ]{0,3}(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?(?:\s*\([^)\n]*\))?\s*:\s*"
+    r"(?:no\s+re-?cut|keep\s+fixing|(?:allow\s+)?(?:one\s+more|an?\s+(?:extra|additional)|extra|additional)\s+gate(?:\s+approved)?)"
+    r"\s*(?:\.(?:\s|$)|$)",
+    re.IGNORECASE,
+)
 
-    The count is the lane's: the failed reviews it recorded for the pull
-    request, and the fix rounds it already sent, whichever is larger. A
-    pull request at or over the cap is re-cut into smaller pull requests
-    or taken over by Shyam, so gatekeep queues no gate for it.
-    """
-    state = ledger.get(f"rounds:{repo}#{number}")
-    if not isinstance(state, dict):
-        state = {}
+
+def _valid_comment_id(value):
+    return is_int(value) and value > 0
+
+
+def cap_waived(pr):
+    labels = pr.get("labels") if isinstance(pr, dict) else None
+    return isinstance(labels, list) and any(isinstance(l, dict) and l.get("name") == KEEP_FIXING_LABEL for l in labels)
+
+
+def escalation_decision_ids(comments, login):
+    """Unique comment IDs for owner-authored unambiguous escalation grants."""
+    if not login or not isinstance(comments, list):
+        return []
+    ids = []
+    for c in comments:
+        if not isinstance(c, dict):
+            continue
+        cid, user, body = c.get("id"), c.get("user"), c.get("body")
+        if not (_valid_comment_id(cid) and isinstance(user, dict) and user.get("login") == login and isinstance(body, str)):
+            continue
+        first_line = next((line for line in body.splitlines() if line.strip()), "")
+        if ESCALATION_DECISION_RE.match(first_line) and cid not in ids:
+            ids.append(cid)
+    return ids
+
+
+def read_live_login():
+    """Verify the current authenticated GitHub login without using the disk cache."""
     try:
-        count = int(state.get("count", 0))
-    except (TypeError, ValueError):
-        count = 0
-    prefix = f"fix:{repo}#{number}:"
-    count = max(count, sum(1 for key in ledger if key.startswith(prefix)))
-    return count >= GATE_ROUND_CAP
+        run = gh_gateway.run(["gh", "api", "user", "--jq", ".login"], timeout=40, limit=FLOOR, fresh=True)
+    except (GhReadError, subprocess.TimeoutExpired, OSError):
+        return None
+    return (run.stdout or "").strip() or None if not run.returncode else None
+
+
+def read_pr_comments(repo, number):
+    """Read paginated PR comments strictly, rejecting empty envelopes or malformed rows."""
+    endpoint = f"repos/{repo}/issues/{number}/comments?per_page=100"
+    run = gh_gateway.run(["gh", "api", "--paginate", "--slurp", endpoint], timeout=40, limit=FLOOR, fresh=True)
+    if run.returncode:
+        raise GhReadError(endpoint, run.stderr)
+    pages = json.loads(run.stdout)
+    if not isinstance(pages, list) or not pages or not all(isinstance(p, list) for p in pages):
+        raise ValueError("PR comments response is not a non-empty list of pages")
+    rows = [row for page in pages for row in page]
+    if any(not isinstance(r, dict) or not _valid_comment_id(r.get("id")) or not isinstance(r.get("user"), dict)
+           or not (isinstance(r["user"].get("login"), str) and r["user"]["login"].strip()) or not isinstance(r.get("body"), str) for r in rows):
+        raise ValueError("PR comments response contains a malformed row")
+    return rows
+
+
+def gate_rounds_count(repo, number, ledger):
+    """Failed review rounds for a PR, or None if a present rounds row is damaged."""
+    key, count = f"rounds:{repo}#{number}", 0
+    if key in ledger:
+        state = ledger[key]
+        if not isinstance(state, dict) or not is_int(state.get("count")) or state["count"] < 0:
+            return None
+        count = state["count"]
+    return max(count, sum(1 for k in ledger if k.startswith(f"fix:{repo}#{number}:")))
+
+
+def gate_rounds_used(repo, number, ledger, extra=0):
+    count = gate_rounds_count(repo, number, ledger)
+    if count is None:
+        return True
+    return count >= GATE_ROUND_CAP + (extra if is_int(extra) and extra > 0 else 0)
 
 
 def unreadable_ticket_reason(error, issue, body, title):
@@ -4060,11 +4118,54 @@ def gate_candidates(config, rounds=None):
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
+    cap_decisions = {}
+
+    def _eval_round_cap(repo, pr):
+        number, head = pr["number"], pr["head"]["sha"]
+        if cap_waived(pr):
+            return None, None
+        count = gate_rounds_count(repo, number, rounds)
+        if count is None:
+            return "at the gate round cap (round count unreadable)", None
+        if count < GATE_ROUND_CAP:
+            return None, None
+        if only is None:
+            return "at the gate round cap", None
+        with timed("pr_reads"):
+            live_login = read_live_login()
+        if not live_login:
+            return "at the gate round cap (authenticated login unavailable)", None
+        try:
+            with timed("pr_reads"):
+                comments = read_pr_comments(repo, number)
+        except (GhReadError, ValueError, subprocess.TimeoutExpired, OSError):
+            return "at the gate round cap (PR comments could not be read)", None
+        ids = escalation_decision_ids(comments, live_login)
+        grants = queue.get("escalationGrants")
+        if grants is not None and not isinstance(grants, dict):
+            return "at the gate round cap (escalation grants unreadable)", None
+        grants = grants or {}
+        gkeys = [f"{repo}#{number}:{cid}" for cid in ids]
+        bound = next((k for k in gkeys if grants.get(k) == head), None)
+        if bound:
+            return None, bound
+        if count < GATE_ROUND_CAP + len(ids):
+            free = next((k for k in gkeys if k not in grants), None)
+            if free:
+                return None, free
+        return "at the gate round cap", None
+
+    def round_cap_check(repo, pr):
+        cache_key = (repo, pr["number"], pr["head"]["sha"])
+        if cache_key not in cap_decisions:
+            cap_decisions[cache_key] = _eval_round_cap(repo, pr)
+        return cap_decisions[cache_key]
+
     def active_pr(repo, pr):
         if pr["draft"] or pr.get("state", "open") != "open":
             return False
         head, number = pr["head"]["sha"], pr["number"]
-        if gate_rounds_used(repo, number, rounds):
+        if round_cap_check(repo, pr)[0]:
             return False
         key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
         if repo in SIZE_STATUS_REPOS and queue.get("recutHeads", {}).get(key, {}).get("rule", 0) >= RECUT_RULE and not gate_whole(pr):
@@ -4096,11 +4197,12 @@ def gate_candidates(config, rounds=None):
             # The lane's round count is read before anything else, so a
             # pull request that used its reviews is skipped instead of
             # gated again on every new head (SRW#1338 was gated ten times).
-            if gate_rounds_used(repo, number, rounds):
-                print(stamped(f"skip {repo}#{number}: at the gate round cap, no gate queued"),
+            cap_reason, cap_grant = round_cap_check(repo, pr)
+            if cap_reason:
+                print(stamped(f"skip {repo}#{number}: {cap_reason}, no gate queued"),
                       file=sys.stderr)
                 yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
-                       "reason": "at the gate round cap"}
+                       "reason": cap_reason}
                 continue
             gated_key = retarget_key(f"gate:{repo}#{number}:{head}", pr, receipts)
             if (repo in SIZE_STATUS_REPOS
@@ -4214,6 +4316,7 @@ def gate_candidates(config, rounds=None):
                        "issue": issue, "scopeIssue": scope_issue(issue, body),
                        "builderModels": models, "login": login,
                        "prAuthor": (pr.get("user") or {}).get("login"), **pr_size(repo, number, pr),
+                       **({"escalationGrant": cap_grant} if cap_grant else {}),
                        "args": gate_args(settings, repo, issue, number, head, publisher, model,
                                          proof=proof, proof_path=proof_path, proof_state=proof_state,
                                          prompt=prompt == prompt_paths.HOLD,
@@ -4244,6 +4347,7 @@ def gate_candidates(config, rounds=None):
                            "head": head, "key": key, "builderModels": models, "args": args,
                            "scopeIssue": scope_issue(None, pr.get("body")), "login": login,
                            "prAuthor": (pr.get("user") or {}).get("login"),
+                           **({"escalationGrant": cap_grant} if cap_grant else {}),
                            **pr_size(repo, number, pr)}
 
 
@@ -4473,6 +4577,10 @@ def cmd_gatekeep(a):
                     if journal.treatment_names(gate_arm, "gate", "vote3") and not retry_of
                     else [with_json_ask(args, gate_arm)]
                 )
+                grant_key, grants = event.get("escalationGrant"), queue.get("escalationGrants")
+                if grant_key and ((grants is not None and not isinstance(grants, dict))
+                                  or (isinstance(grants, dict) and grant_key in grants and grants[grant_key] != event["head"])):
+                    continue
                 for ballot in ballots:
                     print(stamped(("would queue " if a.dry_run else "queued ") + (key if ballot is ballots[0] else ballot["clientRequestId"])
                                   + " reviewer " + ballot["modelSelection"]["instanceId"] + " " + ballot["modelSelection"]["model"]),
@@ -4493,6 +4601,8 @@ def cmd_gatekeep(a):
                               "at": time.time() if retry_of else None, "givenUp": False}
                 if retry_of:
                     heads[key]["retryOf"] = retry_of
+                if grant_key:
+                    queue["escalationGrants"] = {**(grants or {}), grant_key: event["head"]}
                 save(queue)
                 journal.emit("gate_queued", "gatekeep", item=item["id"],
                              reviewer=args["modelSelection"]["model"],
