@@ -229,24 +229,20 @@ def scope_tokens(body):
     return {token for token in tokens if not token_matches_any(token, excluded)}
 
 
-class LiteralPath(str):
-    """A path or file name matched literally, never as a glob pattern."""
-
-
 DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
 EXT_EXCLUSION = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.[A-Za-z][A-Za-z0-9_-]{0,15}" + _FILE_END)
 BACKTICK_TOKEN = re.compile(r"`([^`\r\n]+)`")
 BARE_EXCLUSION_FILE = re.compile(
     _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|README|LICENSE|CHANGELOG|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|NOTICE|CNAME)\b")
 STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
-EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "n/a", "e.g", "i.e"})
+EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e"})
 
 
-def _exclusion_token(raw):
+def _exclusion_token(raw, *, quoted=False):
     token = raw.strip().removeprefix("./")
-    if not token or "://" in token or token.lower() in EXCLUSION_NOOPS:
+    if not token or "://" in token or (not quoted and token.lower() in EXCLUSION_NOOPS):
         return None
-    return token if any(c in token for c in "*?") else LiteralPath(token)
+    return token
 
 
 def exclusion_tokens(text):
@@ -254,7 +250,7 @@ def exclusion_tokens(text):
     tokens = set()
     text = token_text(text)
     for match in BACKTICK_TOKEN.finditer(text):
-        token = _exclusion_token(match.group(1))
+        token = _exclusion_token(match.group(1), quoted=True)
         if token:
             tokens.add(token)
     prose_lines = []
@@ -397,8 +393,9 @@ def token_matches(path, token):
         return True
     if "/" in token and path.startswith(token.rstrip("/") + "/"):
         return True
-    if not isinstance(token, LiteralPath) and any(char in token for char in "*?["):
-        return fnmatch.fnmatch(path, token) or ("/" not in token and fnmatch.fnmatch(base, token))
+    if "*" in token or "?" in token:
+        pattern = token.replace("[", "[[]")
+        return fnmatch.fnmatchcase(path, pattern) or ("/" not in token and fnmatch.fnmatchcase(base, pattern))
     return False
 
 

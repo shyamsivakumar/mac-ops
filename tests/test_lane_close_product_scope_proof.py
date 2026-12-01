@@ -255,6 +255,8 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
             ("Out: README", "README"),
             ("Out: custom_tool", "custom_tool"),
             ("Out: src/*.py", "src/extra.py"),
+            ("Out: `web/pages/[id]/*.tsx`", "web/pages/[id]/profile.tsx"),
+            ("Out: `none`", "none"),
         ]:
             body = f"## Scope\nIn: `src/main.py`\n{excluded_spec}\n"
             res = close_check.item_scope(body, ["src/main.py", changed], strict=False)
@@ -267,6 +269,12 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
                 strict=False,
             )
             self.assertEqual(sibling["status"], close_check.PASS, f"blocked sibling {sibling_path}: {sibling}")
+        for strict_mode in (True, False):
+            in_dir = "In: web/pages/\nOut: `web/pages/[id]/*.tsx`\n"
+            self.assertEqual(close_check.item_scope(in_dir, ["web/pages/[id]/profile.tsx"], strict=strict_mode)["status"], close_check.FAIL)
+            self.assertEqual(close_check.item_scope(in_dir, ["web/pages/i/profile.tsx"], strict=strict_mode)["status"], close_check.PASS)
+        self.assertEqual(close_check.item_scope("In: n/\nOut: `n/a`\n", ["n/a"], strict=True)["status"], close_check.FAIL)
+        self.assertEqual(close_check.item_scope("In: n/\nOut: `n/a`\n", ["n/b"], strict=True)["status"], close_check.PASS)
 
         # 2. Mixed-case shyamsivakumar/Mac-Ops keeps strict mac-ops scope, proof, and cost checks
         head = "e" * 40
