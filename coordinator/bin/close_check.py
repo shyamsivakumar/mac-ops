@@ -229,18 +229,25 @@ def scope_tokens(body):
     return {token for token in tokens if not token_matches_any(token, excluded)}
 
 
+DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
+BACKTICK_TOKEN = re.compile(r"`([A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*/?)`")
+BARE_EXCLUSION_FILE = re.compile(
+    _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|LICENSE|NOTICE|CNAME)\b")
+
+
 def exclusion_tokens(text):
     """The files and paths the ticket excludes."""
     tokens = set()
     text = token_text(text)
-    for match in PATH_TOKEN.finditer(text):
-        token = strip_token(match.group(0))
+    for pattern in (PATH_TOKEN, FILE_TOKEN, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
+        for match in pattern.finditer(text):
+            token = strip_token(match.group(0))
+            if token and "://" not in token:
+                tokens.add(token)
+    for match in BACKTICK_TOKEN.finditer(text):
+        token = strip_token(match.group(1))
         if token and "://" not in token:
             tokens.add(token)
-    for match in FILE_TOKEN.finditer(text):
-        tokens.add(strip_token(match.group(0)))
-    for match in DOCKERFILE_TOKEN.finditer(text):
-        tokens.add(strip_token(match.group(0)))
     return tokens
 
 
@@ -451,7 +458,7 @@ def latest_status(statuses, context):
 
 
 def item_agent_check(repo, head, pr_body, statuses):
-    if repo == SRW_REPO:
+    if (repo or "").lower() == SRW_REPO.lower():
         status = latest_status(statuses, SRW_CHECK_CONTEXT)
         state = status.get("state") if status else "missing"
         return {"item": "proof file", "status": PASS if state == "success" else FAIL, "required": True,
@@ -746,14 +753,16 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     proof_path = proof_file.path_for(ticket_key(title), number)
     repo_items = None
     state, text, proof_detail = proof_file.MISSING, None, ""
-    if repo == MAC_OPS_REPO:
+    is_mac_ops = (repo or "").lower() == MAC_OPS_REPO.lower()
+    is_srw = (repo or "").lower() == SRW_REPO.lower()
+    if is_mac_ops:
         if reader is None:
             state, text = proof_file.fetch(repo, proof_path, merge)
         else:
             state, text = reader(proof_path, merge)
     else:
         head = pull["headRefOid"]
-        statuses = (status_reader or fetch_statuses)(repo, head) if repo == SRW_REPO else []
+        statuses = (status_reader or fetch_statuses)(repo, head) if is_srw else []
         repo_items = (item_agent_check(repo, head, pull.get("body"), statuses),
                       item_checks_skipped(repo))
     proof_unknown = False
@@ -763,7 +772,6 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
         proof_detail = (f"the proof file at {proof_path} is not part of this change: the pull "
                         "request does not change it, so it is an earlier run's proof")
         proof_unknown = bool(files_error)
-    is_mac_ops = (repo == MAC_OPS_REPO)
     if not is_mac_ops:
         report, report_detail = "absent", ""
     elif reader is None:

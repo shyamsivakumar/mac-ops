@@ -240,6 +240,81 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
                 self.assertEqual(ledger_t3[tkey], 1)
                 pub.assert_not_called()
 
+    def test_round1_exclusions_case_and_unknown_retry(self):
+        # 1. Explicit Out: exclusions for dotfiles, extensionless repo files, and backticked bare names fail closed
+        for excluded_spec, changed in [
+            ("Out: `.gitignore`", ".gitignore"),
+            ("Out: Makefile", "Makefile"),
+            ("Out: CODEOWNERS", "CODEOWNERS"),
+            ("Out: `custom_bin`", "custom_bin"),
+        ]:
+            body = f"## Scope\nIn: `src/main.py`\n{excluded_spec}\n"
+            res = close_check.item_scope(body, ["src/main.py", changed], strict=False)
+            self.assertEqual(res["status"], close_check.FAIL, f"{excluded_spec} allowed {changed}")
+            self.assertIn(changed, res["detail"])
+
+        # 2. Mixed-case shyamsivakumar/Mac-Ops keeps strict mac-ops scope, proof, and cost checks
+        head = "e" * 40
+        merge = "f" * 40
+        pull = {
+            "state": "MERGED",
+            "headRefOid": head,
+            "body": f"Refs #1388\nBuilder check: PASS {head}\n",
+            "mergeCommit": {"oid": merge},
+            "title": "MO-1388 · case check",
+            "changedFiles": 2,
+        }
+        issue_doc = {"title": "MO-1388 · case check", "body": "## Scope\nIn: `coordinator/bin/close_check.py`\n"}
+
+        def fake_gh(args, timeout=close_check.GH_TIMEOUT):
+            if args[:2] == ["pr", "view"]:
+                return pull
+            if args[:2] == ["issue", "view"]:
+                return issue_doc
+            return [{"filename": "coordinator/bin/close_check.py"}, {"filename": "coordinator/bin/unlisted.py"}]
+
+        def fake_reader(path, ref):
+            return ("missing", None) if path == close_check.COST_REPORT else (close_check.proof_file.MISSING, None)
+
+        with patch.object(close_check, "gh_json", side_effect=fake_gh):
+            res = close_check.run_check("shyamsivakumar/Mac-Ops", 1399, 1388, reader=fake_reader)
+        blocked_items = [b["item"] for b in close_check.blocking(res["items"])]
+        self.assertIn("scope", blocked_items)
+        self.assertIn("proof file", blocked_items)
+
+        # 3. Unknown-only close check (e.g. GitHub 502 on PR files) exits 1 without comment/card so lane retries
+        args = type("Args", (), {
+            "ref": "shyamsivakumar/alpha-agent#530",
+            "pr": 602,
+            "head": head,
+            "gate_thread": "mcp:g1",
+            "dry_run": False,
+        })()
+        passing_reply = f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"
+        unknown_items = [
+            {"item": "scope", "status": close_check.FAIL, "required": True, "unknown": True,
+             "detail": "the pull request files could not be read: 502"},
+            {"item": "proof file", "status": close_check.PASS, "required": True, "detail": "ok"},
+            {"item": "checks", "status": close_check.SKIPPED, "required": False, "detail": "ok"},
+            {"item": "cost note", "status": close_check.SKIPPED, "required": False, "detail": "ok"},
+        ]
+        with patch.object(ticket_mod, "gh_json", return_value={
+                "state": "MERGED", "headRefOid": head, "body": "Refs #530\n",
+                "mergeCommit": {"oid": merge}, "baseRefName": "main",
+             }), \
+             patch.object(ticket_mod, "t3_call", return_value={"items": [{"type": "assistant_message", "text": passing_reply}]}), \
+             patch.object(ticket_mod, "close_check_module", return_value=type("CC", (), {
+                 "run_check": staticmethod(lambda *a, **k: {"items": unknown_items}),
+                 "blocking": staticmethod(close_check.blocking),
+             })()), \
+             patch.object(ticket_mod.alarms, "route_update") as route_update, \
+             patch.object(ticket_mod, "gh") as gh_call:
+            with self.assertRaises(SystemExit) as cm:
+                ticket_mod.cmd_close(args)
+            self.assertEqual(cm.exception.code, 1)
+            route_update.assert_not_called()
+            gh_call.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
