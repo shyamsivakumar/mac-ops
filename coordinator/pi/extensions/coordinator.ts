@@ -82,25 +82,37 @@ function checkClobber(cmd: string): string | undefined {
 // exact shapes are treated as payload: plain words plus single-quoted strings
 // (bash expands nothing inside '...'), optionally ending in a quoted-delimiter
 // heredoc whose first closing line is the last line. Anything else is checked in full.
-const SQ = "'[^']*'(?:\\\\''[^']*')*";
-const PLAIN = "(?:[A-Za-z0-9_./:=@,+%-]+(?:" + SQ + ")?|" + SQ + ")";
+const WORD = "(?:[A-Za-z0-9_./:=@,+%-]+|'[^']*'|\\\\')+";
 const BIN = "(?:" + H + "\\/\\.local\\/bin\\/)?";
-const CALL = new RegExp("^\\s*" + BIN + "(?:coordq|t3mcp|hc[ \\t]+send)(?:[ \\t]+" + PLAIN + ")*[ \\t]*");
+const CALL = new RegExp("^\\s*" + BIN + "(?:coordq|t3mcp|hc[ \\t]+send)(?:[ \\t]+" + WORD + ")*[ \\t]*");
+const unqWord = (tok: string) => tok.replace(/'([^']*)'|\\'/g, (_, q) => (q !== undefined ? q : "'"));
 function dispatchText(cmd: string): string {
   const m = cmd.match(new RegExp(CALL.source + "(?:<<[ \\t]*'(\\w+)'[ \\t]*)?(?:\\n([\\s\\S]*))?$"));
   if (!m) return cmd;
   const delim = m[1], rest = m[2];
-  const head = rest === undefined ? cmd : cmd.slice(0, cmd.length - rest.length - 1);
-  const words = head.replace(new RegExp(PLAIN, "g"), (tok) => {
-    if (!tok.includes("'")) return tok;
-    const unq = tok.replace(/'[^']*'(?:\\''[^']*')*/g, (q) => q.slice(1, -1).replace(/'\\''/g, "'"));
-    return /^(?:--(?:no-verify|admin|force)(?:=.*)?|-f|origin|\+refs\/\S*)$/.test(unq) ? unq : "''";
-  });
-  if (!delim) return rest === undefined || /^\n*$/.test(rest) ? words : cmd;
-  if (rest === undefined) return cmd;
-  const bodyLines = rest.replace(/\n+$/, "").split("\n");
-  const close = bodyLines.findIndex((line) => line === delim);
-  return close === bodyLines.length - 1 ? words : cmd;
+  const head = (rest === undefined ? cmd : cmd.slice(0, cmd.length - rest.length - 1))
+    .replace(/<<[ \t]*'\w+'[ \t]*$/, "");
+  if (!delim ? rest !== undefined && !/^\n*$/.test(rest) : rest === undefined) return cmd;
+  if (delim) {
+    const bodyLines = rest.replace(/\n+$/, "").split("\n");
+    if (bodyLines.findIndex((line) => line === delim) !== bodyLines.length - 1) return cmd;
+  }
+  const raw = head.match(new RegExp(WORD, "g")) || [];
+  const args = raw.map(unqWord);
+  const bin = path.basename(args[0] || "");
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i], prev = i > 0 ? args[i - 1] : "";
+    const msgEq = /^--(?:message|msg)=/.test(a);
+    const isPayload =
+      i > 0 && raw[i].includes("'") && (
+        msgEq || prev === "--message" || prev === "-m" ||
+        (a.trimStart().startsWith("{") && a.trimEnd().endsWith("}")) ||
+        (bin === "hc" && i >= 3 && prev !== "-f" && !a.startsWith("-") && !a.startsWith("+refs/"))
+      );
+    out.push(isPayload ? (msgEq ? a.slice(0, a.indexOf("=") + 1) + "''" : "''") : a);
+  }
+  return out.join(" ");
 }
 
 // ---------- approved Decisions-board product-PR actions ----------

@@ -24,8 +24,10 @@ ALLOWED_DISPATCH_PROSE = [
     "coordq start '{\"taskType\": \"rca\", \"message\": \"line 1: check `vercel` logs\nline 2: do not run fly deploy\"}'",
     # Quoted heredoc dispatch payload
     "coordq start --message-file - <<'EOF'\nRead-only RCA: inspect why `vercel` deploy failed.\nDo not run `fly deploy`, `npx vercel`, `rm -rf`, `sudo`, or `npm install`.\nEOF",
-    # Combined multiline single-quoted arg + quoted heredoc
-    "coordq start 'note:\nvercel' --message-file - <<'EOF'\ninspect flyctl logs\nEOF",
+    # Combined multiline --message= arg + quoted heredoc
+    "coordq start --message='note:\nvercel' --message-file - <<'EOF'\ninspect flyctl logs\nEOF",
+    "coordq start --message 'Read-only RCA: inspect `vercel` and `fly` logs'",
+    "hc send t56 'do not use --force or -f origin or vercel'",
     # Trailing newline after closing heredoc delimiter or single-line command
     "coordq start --message-file - <<'EOF'\nRead-only RCA: inspect `vercel` deploy failure.\nEOF\n",
     "coordq start '{\"taskType\": \"rca\", \"message\": \"check `vercel` logs\"}'\n",
@@ -76,24 +78,35 @@ class GuardDeployProseProofTest(unittest.TestCase):
         self.assertEqual(self.verdicts(BLOCKED_DEPLOY_COMMANDS), [DEPLOY_WHY] * len(BLOCKED_DEPLOY_COMMANDS))
 
     def test_force_flags_quoted_or_unquoted_and_rm_outside_payload_stay_blocked(self):
-        res = self.verdicts([
+        force_cmds = [
             "coordq start --force '{\"message\": \"hi\"}'",
             "coordq start '--force' '{\"message\": \"hi\"}'",
             "coordq start --'force' '{\"message\": \"hi\"}'",
+            "coordq start '--for'ce '{\"message\": \"hi\"}'",
+            "coordq start ''--force '{\"message\": \"hi\"}'",
             "coordq start '--admin' '{\"message\": \"hi\"}'",
             "coordq start '--no-verify' '{\"message\": \"hi\"}'",
+            "coordq start '--no-verify=1' '{\"message\": \"hi\"}'",
             "coordq start '-f' origin '{\"message\": \"hi\"}'",
             "coordq start -f 'origin' '{\"message\": \"hi\"}'",
             "coordq start '-f' 'origin' '{\"message\": \"hi\"}'",
             "coordq start -f o'rigin' '{\"message\": \"hi\"}'",
+            "coordq start -f 'ori'gin '{\"message\": \"hi\"}'",
+            "coordq start -f 'origin/main' '{\"message\": \"hi\"}'",
             "coordq start '+refs/heads/main' '{\"message\": \"hi\"}'",
+            "coordq start 'x+refs/heads/main' '{\"message\": \"hi\"}'",
+            "hc send t56 '-f' 'origin'",
+            "hc send t56 '--force'",
+            "hc send t56 '+refs/heads/main'",
+        ]
+        res = self.verdicts(force_cmds + [
             "coordq start '{\"message\": \"hi\"}' && rm /etc/hosts",
             "rm ~/Code/coordinator/state.json",
         ])
-        for i in range(10):
-            self.assertEqual(res[i], "no --no-verify, --admin or force flags")
-        self.assertIn("rm outside temp dirs", res[10])
-        self.assertIn("rm outside temp dirs", res[11])
+        for i, cmd in enumerate(force_cmds):
+            self.assertEqual(res[i], "no --no-verify, --admin or force flags", f"failed on: {cmd}")
+        self.assertIn("rm outside temp dirs", res[-2])
+        self.assertIn("rm outside temp dirs", res[-1])
 
 
 if __name__ == "__main__":
