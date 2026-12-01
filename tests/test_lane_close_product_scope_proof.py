@@ -279,6 +279,9 @@ class LaneCloseProductScopeProofTest(unittest.TestCase):
         self.assertEqual(close_check.item_scope("In: src/\nOut: `./docs`\n", ["web/docs/deploy.md"], strict=False)["status"], close_check.PASS)
         self.assertEqual(close_check.item_scope("In: src/\nOut: `./README.md`\n", ["README.md"], strict=False)["status"], close_check.FAIL)
         self.assertEqual(close_check.item_scope("In: src/\nOut: `./README.md`\n", ["web/README.md"], strict=False)["status"], close_check.PASS)
+        self.assertEqual(close_check.item_scope("In: `src/main.py`\nOut: the `docs` directory\n", ["src/main.py", "docs/deploy.md"], strict=False)["status"], close_check.FAIL)
+        self.assertEqual(close_check.item_scope("In: `src/main.py`\nOut: the `docs` directory\n", ["src/main.py", "docs-old/deploy.md"], strict=False)["status"], close_check.PASS)
+        self.assertEqual(close_check.item_scope("In: `src/main.py`\nOut: .github\n", ["src/main.py", ".github/workflows/ci.yml"], strict=False)["status"], close_check.FAIL)
 
         # 2. Mixed-case shyamsivakumar/Mac-Ops keeps strict mac-ops scope, proof, and cost checks
         head = "e" * 40

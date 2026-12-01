@@ -372,7 +372,7 @@ def named_sources(changed, tokens=None):
             if not path.startswith("evidence/") and not path.startswith("tests/")]
 
 
-def token_matches(path, token):
+def token_matches(path, token, *, match_dir=False):
     """Does a token name this file?
 
     A token names a file when it is the file, a directory that holds it,
@@ -385,7 +385,7 @@ def token_matches(path, token):
     base = os.path.basename(path)
     if path == target or (not qualified and base == target):
         return True
-    if qualified and target and path.startswith(target.rstrip("/") + "/"):
+    if (qualified or match_dir) and target and path.startswith(target.rstrip("/") + "/"):
         return True
     if "*" in target or "?" in target:
         pattern = target.replace("[", "[[]")
@@ -430,7 +430,7 @@ def item_scope(body, files, evidence="", error="", *, strict=True):
                            f"cannot be judged: {error}")}
     permission, exclusion = scope_texts(body)
     excluded = exclusion_tokens(exclusion)
-    blocked = [path for path in files if any(token_matches(path, token) for token in excluded)]
+    blocked = [path for path in files if any(token_matches(path, token, match_dir=True) for token in excluded)]
     if blocked:
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": "the ticket excludes it: " + ", ".join(sorted(blocked))}
