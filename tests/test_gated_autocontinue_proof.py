@@ -65,6 +65,7 @@ import path from "node:path";
 const extMod = await import(process.argv[2]);
 const ext = extMod.default;
 const handlers = {};
+const commands = {};
 const sent = [];
 const updates = [];
 const logPath = process.env.COORD_AUTOCONTINUE_LOG;
@@ -84,7 +85,7 @@ const waitFor = async (pred, label, timeoutMs = 4000) => {
 
 const pi = {
   on: (e, f) => ((handlers[e] ||= []).push(f)),
-  registerCommand: () => {},
+  registerCommand: (n, c) => (commands[n] = c),
   registerTool: () => {},
   sendUserMessage: (m) => sent.push(m),
   sendMessage: (m) => sent.push(m),
@@ -223,6 +224,8 @@ const asks = [
   "Shyam, can I merge PR #1450?",
   "Ready to merge PR #1450. OK to proceed?",
   "Please approve pushing this branch to main.",
+  "Shyam, should I run git push origin main?",
+  "Should I push to origin/main?",
   "Should I force-push origin/feat?",
   "Can I close issue #1420?",
   "Need your approval to spend $25 on API credits.",
@@ -236,6 +239,7 @@ const safe = [
   "Checked status: 2 PRs merged, 1 at gate, 1 stalled. Continuing.",
   "Issue #1401 was closed yesterday; checking lane 2 next.",
   "Gate will merge PR #100 automatically.\nShould I check lane 2?",
+  "The merge checks passed. I'll confirm the test count next.",
   "",
 ];
 const badJson = [
@@ -267,6 +271,8 @@ console.log(JSON.stringify({
                 "merge",
                 "push_to_main",
                 "push_to_main",
+                "push_to_main",
+                "push_to_main",
                 "close_issue",
                 "spend",
                 "permissions",
@@ -275,7 +281,7 @@ console.log(JSON.stringify({
                 "merge",
             ],
         )
-        self.assertEqual(result["safe"], [None, None, None, None, None])
+        self.assertEqual(result["safe"], [None, None, None, None, None, None])
         self.assertEqual(result["badJson"], [None] * len(result["badJson"]))
         self.assertEqual(
             result["cleanWait"]["oldest_waiting_on_shyam"],
@@ -323,11 +329,13 @@ await settleTurn("Continue.", "Retrying stuck items.");
 await waitFor(() => sent.length === 2, "continue #2");
 await settleTurn("Continue.", "Still stuck.");
 await waitFor(() => sent.length === 3, "continue #3");
-await settleTurn("Continue.", "Still no progress.");
+await settleTurn("Continue.", "Still no progress on PR #1459.");
 await waitFor(() => readLogs().some((e) => e.action === "parked"), "parked log");
-// A subsequent settle with the same stuck state must not continue or re-enqueue.
-await settleTurn("Continue.", "Still stuck after park.");
-await waitFor(() => readLogs().filter((e) => e.reason === "gate_cap_parked").length === 2, "second skip");
+// A subsequent settle (or unattended idle tick) with the same stuck state must not continue or re-enqueue.
+await settleTurn("Continue.", "Still stuck on PR #1459.");
+await waitFor(() => readLogs().some((e) => e.reason === "already_parked"), "already_parked skip");
+await settleTurn("Push on the rest of the backlog and complete it: read the latest EVENT lines and loop/tick.md, clear every stopped, failed or idle item, then report.", "Idle tick saw PR #1459 still stuck.");
+await waitFor(() => readLogs().filter((e) => e.reason === "already_parked").length === 2, "tick already_parked skip");
 await new Promise((r) => setTimeout(r, 80));
 await emit("session_shutdown");
 console.log(JSON.stringify({ sent, updates }));
@@ -343,62 +351,74 @@ console.log(JSON.stringify({ sent, updates }));
                 ("continue", "gate_retry"),
                 ("skip", "gate_cap_parked"),
                 ("parked", None),
-                ("skip", "gate_cap_parked"),
+                ("skip", "already_parked"),
+                ("skip", "already_parked"),
             ],
         )
         self.assertEqual(len(queue["items"]), 1)
         subj, item = next(iter(queue["items"].items()))
+        self.assertIn("PR#1459", subj)
         self.assertIn("stalled=2", subj)
         self.assertIn("gate=1", subj)
         self.assertIn("round_cap=1", subj)
         self.assertIn("waiting=MO-1450", subj)
         self.assertEqual(item["category"], "merge_hold")
         self.assertEqual(item["default"], "hold")
-        self.assertIn("stalled=2 gate=1 round_cap=1 waiting=MO-1450", item["title"])
+        self.assertIn("PR#1459 stalled=2 gate=1 round_cap=1 waiting=MO-1450", item["title"])
         self.assertTrue(any("auto-continue parked:" in u["text"] for u in result["updates"]))
 
-    def test_flapping_ready_work_still_hits_cap_and_progress_resets_stalls(self):
-        # Flapping 2 -> 3 -> 2 -> 3 with 0 merges must NOT count 3 -> 2 as progress.
-        flap_steps = [
-            _snap(stalled=2, merges=0),
-            _snap(stalled=3, merges=0),
-            _snap(stalled=2, merges=0),
-            _snap(stalled=3, merges=0),
+    def test_backlog_growth_then_partial_recovery_and_oscillation_cap(self):
+        # Backlog grows 2 -> 5, then partial recovery 5 -> 4 -> 3 must continue (gate_pass), not park.
+        # Separate oscillation 2 -> 3 -> 2 -> 3 -> 2 hits COORD_AUTOCONTINUE_MAX_TURNS=4 and parks.
+        steps = [
+            _snap(stalled=2, merges=0),  # ready=2 -> Continue #1 (ready_work)
+            _snap(stalled=5, merges=0),  # ready=5 -> Continue #2 (gate_retry, stalls=1)
+            _snap(stalled=4, merges=0),  # ready=4 < 5 -> Continue #3 (gate_pass, stalls=0)
+            _snap(stalled=3, merges=0),  # ready=3 < 4 -> Continue #4 (gate_pass, stalls=0)
+            _snap(stalled=0, merges=0),  # cleared -> no_ready_work
+            # Oscillation test after fresh human prompt (max turns = 4):
+            _snap(stalled=2, merges=0),  # c5 (turn 1)
+            _snap(stalled=3, merges=0),  # c6 (turn 2, retry)
+            _snap(stalled=2, merges=0),  # c7 (turn 3, pass)
+            _snap(stalled=3, merges=0),  # c8 (turn 4, retry)
+            _snap(stalled=2, merges=0),  # hits turn cap 4 -> parks!
         ]
         body = r"""
-await settleTurn("Check", "Turn 0.");
+await settleTurn("Check", "Working on PR #101.");
 await waitFor(() => sent.length === 1, "c1");
-await settleTurn("Continue.", "Turn 1.");
+await settleTurn("Continue.", "Batch arrived.");
 await waitFor(() => sent.length === 2, "c2");
-await settleTurn("Continue.", "Turn 2.");
+await settleTurn("Continue.", "Cleared one: 5->4.");
 await waitFor(() => sent.length === 3, "c3");
-await settleTurn("Continue.", "Turn 3.");
-await waitFor(() => readLogs().some((e) => e.action === "parked"), "parked");
-// A fresh user turn resets the cap and allows progress after 2 stalls.
-await settleTurn("Shyam: I unblocked lane 1", "Retrying now.");
+await settleTurn("Continue.", "Cleared one: 4->3.");
 await waitFor(() => sent.length === 4, "c4");
-await settleTurn("Continue.", "Stall 1.");
+await settleTurn("Continue.", "All cleared.");
+await waitFor(() => readLogs().some((e) => e.reason === "no_ready_work"), "cleared");
+// Oscillation on PR #202 hits COORD_AUTOCONTINUE_MAX_TURNS=4 and parks.
+await settleTurn("Shyam: check PR #202", "Checking PR #202.");
 await waitFor(() => sent.length === 5, "c5");
-await settleTurn("Continue.", "Stall 2.");
+await settleTurn("Continue.", "Osc 1 on PR #202.");
 await waitFor(() => sent.length === 6, "c6");
-await settleTurn("Continue.", "Progress! Down to 1.");
+await settleTurn("Continue.", "Osc 2 on PR #202.");
 await waitFor(() => sent.length === 7, "c7");
+await settleTurn("Continue.", "Osc 3 on PR #202.");
+await waitFor(() => sent.length === 8, "c8");
+await settleTurn("Continue.", "Osc 4 on PR #202.");
+await waitFor(() => readLogs().some((e) => e.action === "parked"), "osc parked");
 await emit("session_shutdown");
 console.log(JSON.stringify({ sent }));
 """
-        steps = flap_steps + [
-            _snap(stalled=2, merges=0),  # fresh user turn -> ready_work (c4)
-            _snap(stalled=2, merges=0),  # stall 1 -> gate_retry (c5)
-            _snap(stalled=2, merges=0),  # stall 2 -> gate_retry (c6)
-            _snap(stalled=1, merges=0),  # progress! -> gate_pass (c7)
-        ]
-        result, logs, queue, _args = _run_probe(body, steps=steps)
-        self.assertEqual(len(result["sent"]), 7)
+        result, logs, queue, _args = _run_probe(
+            body, steps=steps, extra_env={"COORD_AUTOCONTINUE_MAX_TURNS": "4"}
+        )
+        self.assertEqual(len(result["sent"]), 8)
+        self.assertEqual(
+            [e["reason"] for e in logs[:5]],
+            ["ready_work", "gate_retry", "gate_pass", "gate_pass", "no_ready_work"],
+        )
         self.assertEqual(len(queue["items"]), 1)
-        last_log = logs[-1]
-        self.assertEqual(last_log["action"], "continue")
-        self.assertEqual(last_log["reason"], "gate_pass")
-        self.assertEqual(last_log["stalls"], 0)
+        subj = next(iter(queue["items"].keys()))
+        self.assertIn("PR#202", subj)
 
     def test_irreversible_ask_never_continues_and_logs_skip(self):
         ready = _snap(stalled=2, gate=1, merges=0)
@@ -406,6 +426,8 @@ console.log(JSON.stringify({ sent }));
 const prompts = [
   "Shyam, should I merge PR #1450?",
   "Need your approval to push to main.",
+  "Shyam, should I run git push origin main?",
+  "Should I push to origin/main?",
   "Can I close issue #1400?",
   "OK to spend $50 on extra credits?",
   "Waiting on Shyam for write permissions on repo X.",
@@ -421,18 +443,31 @@ await emit("message_end", assistant("Checking open PRs..."));
 await emit("message_end", assistant("Shyam, OK to merge PR #999?"));
 await emit("agent_settled", {});
 await waitFor(() => updates.length >= 1, "footer refresh");
-await new Promise((r) => setTimeout(r, 80));
+// Safe multi-sentence progress ("merge checks" + "confirm test count") MUST continue.
+await settleTurn("Check safe", "The merge checks passed. I'll confirm the test count next.");
+await waitFor(() => sent.length === 1, "safe continue");
 await emit("session_shutdown");
 console.log(JSON.stringify({ sent }));
 """
         result, logs, queue, _args = _run_probe(body, default_spec=ready)
-        self.assertEqual(result["sent"], [])
+        self.assertEqual(result["sent"], ["Continue."])
         self.assertEqual(queue["items"], {})
-        self.assertEqual(len(logs), 7)
-        self.assertTrue(all(e["action"] == "skip" and e["reason"] == "irreversible_ask" for e in logs))
+        skips = [e for e in logs if e["action"] == "skip"]
+        self.assertEqual(len(skips), 9)
+        self.assertTrue(all(e["reason"] == "irreversible_ask" for e in skips))
         self.assertEqual(
-            [e["kind"] for e in logs],
-            ["merge", "push_to_main", "close_issue", "spend", "permissions", "delete_data", "merge"],
+            [e["kind"] for e in skips],
+            [
+                "merge",
+                "push_to_main",
+                "push_to_main",
+                "push_to_main",
+                "close_issue",
+                "spend",
+                "permissions",
+                "delete_data",
+                "merge",
+            ],
         )
 
     def test_status_line_failure_skips_continue_and_explains_in_footer(self):
@@ -483,6 +518,7 @@ console.log(JSON.stringify({ sent, updates }));
         steps = [
             slow_ready,  # superseded by new user input mid-wait
             slow_ready,  # pending user message arrives mid-wait
+            slow_ready,  # /wake off arrives mid-wait
             slow_ready,  # session_start slow run coalesced with agent_settled
             _snap(stalled=1, merges=0),  # coalesced settle run -> continues
             "SLEEP",     # session_shutdown mid-wait
@@ -501,13 +537,20 @@ pending = true;
 await waitFor(() => readLogs().some((e) => e.reason === "busy_or_pending"), "busy_or_pending");
 pending = false;
 
-// 3. agent_settled arrives while session_start status is in flight -> coalesces cleanly.
+// 3. /wake off mid-wait invalidates in-flight lookup -> wake_off, no continue.
+await settleTurn("Turn 2b", "Working.");
+await new Promise((r) => setTimeout(r, 40));
+await commands.wake.handler("off", tui);
+await waitFor(() => readLogs().some((e) => e.reason === "wake_off"), "wake_off");
+await commands.wake.handler("on", tui);
+
+// 4. agent_settled arrives while session_start status is in flight -> coalesces cleanly.
 await emit("session_start", {}, tui);
 await new Promise((r) => setTimeout(r, 40));
 await settleTurn("Turn 3", "Working.");
 await waitFor(() => sent.length === 1, "coalesced continue");
 
-// 4. session_shutdown mid-wait cancels without sending or updating footer.
+// 5. session_shutdown mid-wait cancels without sending or updating footer.
 const updatesBeforeShutdown = updates.length;
 await settleTurn("Turn 4", "Working.");
 await new Promise((r) => setTimeout(r, 40));
@@ -525,6 +568,7 @@ console.log(JSON.stringify({ sent, updatesBeforeShutdown, updatesAfterShutdown: 
         reasons = [e["reason"] for e in logs]
         self.assertIn("superseded", reasons)
         self.assertIn("busy_or_pending", reasons)
+        self.assertIn("wake_off", reasons)
         self.assertIn("ready_work", reasons)
 
     def test_partial_failures_and_headless_and_real_status_line_end_to_end(self):
@@ -550,6 +594,31 @@ console.log(JSON.stringify({ sent, updates }));
         self.assertEqual(result["sent"], ["Continue.", "Continue.", "Continue."])
         self.assertTrue(any(e["action"] == "park_failed" for e in logs))
         self.assertTrue(any("decision_queue failed" in u["text"] for u in result["updates"]))
+
+        # 1b. Decision queue fallback status (exit 0, status="fallback") logs parked_fallback, not false parked.
+        with tempfile.TemporaryDirectory() as fb_tmp:
+            fb_mod = Path(fb_tmp) / "fake_dq.py"
+            fb_mod.write_text('def enqueue(item):\n    return {"status": "fallback", "item": item, "error": "readonly"}\n')
+            res_fb, logs_fb, _q_fb, _a_fb = _run_probe(
+                r"""
+await settleTurn("Check", "Working on PR #303.");
+await waitFor(() => sent.length === 1, "c1");
+await settleTurn("Continue.", "Still stuck on PR #303.");
+await waitFor(() => sent.length === 2, "c2");
+await settleTurn("Continue.", "Still stuck on PR #303.");
+await waitFor(() => sent.length === 3, "c3");
+await settleTurn("Continue.", "Still stuck on PR #303.");
+await waitFor(() => readLogs().some((e) => e.action === "parked_fallback"), "parked_fallback");
+await emit("session_shutdown");
+console.log(JSON.stringify({ sent, updates }));
+""",
+                default_spec=stuck,
+                extra_env={"COORD_DECISION_QUEUE_MOD": str(fb_mod)},
+            )
+        self.assertEqual(res_fb["sent"], ["Continue.", "Continue.", "Continue."])
+        self.assertTrue(any(e["action"] == "parked_fallback" for e in logs_fb))
+        self.assertFalse(any(e["action"] == "parked" for e in logs_fb))
+        self.assertTrue(any("auto-continue parked via fallback:" in u["text"] for u in res_fb["updates"]))
 
         # 2. Unwritable log path does not break gated continue or cap.
         res_unw, _l_unw, _q_unw, _a_unw = _run_probe(
