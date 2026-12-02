@@ -311,6 +311,24 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
         self.assertIsNone(fix_err)
         self.assertEqual(fix_res["modelSelection"], fable)
 
+    def test_gate_model_excludes_builder_executed_vendor(self):
+        # Provides 3: a Sol/OpenAI-built PR never gets a Sol/OpenAI gate; it gets Anthropic (Opus) instead,
+        # and if Anthropic is also blocked, gate_model returns None instead of self-reviewing.
+        sol_dict = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
+        picked = coordq.gate_model(sol_dict)
+        self.assertIsNotNone(picked)
+        self.assertEqual(models.vendor_of(picked), "anthropic")
+        self.assertEqual(models.vendor_of(coordq.gate_model(["gpt-6.2-sol"])), "anthropic")
+        # Non-OpenAI builder (e.g. Neon or Morph) still gets OpenAI first.
+        self.assertEqual(models.vendor_of(coordq.gate_model(["gemini-4-neon"])), "openai")
+        # Anthropic builder excludes Anthropic and gets OpenAI.
+        self.assertEqual(models.vendor_of(coordq.gate_model(["claude-opus-5-5"])), "openai")
+        # If all non-builder reviewers are blocked, Sol-built PR returns None (never falls back to OpenAI).
+        for entry in models.entries("review"):
+            if entry["vendor"] == "anthropic":
+                models.block_provider(entry["selection"], time.time() + 3600)
+        self.assertIsNone(coordq.gate_model(sol_dict))
+
 
 if __name__ == "__main__":
     unittest.main()

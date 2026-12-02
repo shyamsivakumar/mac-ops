@@ -489,11 +489,9 @@ def selection_from_model(value, task_type="fix"):
 def _usable_builder_selection(sel, task_type, allow=None):
     if not model_shape_ok(sel): return None
     ln, blk, allowed = task_list(task_type), model_list.blocked_identities(table=None), model_list.find(sel, (task_list(task_type),))
-    if (allowed is None and not explicit_model_ok(sel, task_type)) or (allow is not None and not orb_bridge.supports_selection(sel, list_name=ln)): return None
-    return None if model_list.identity(sel) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)) else sel
+    return None if (allowed is None and not explicit_model_ok(sel, task_type)) or (allow is not None and not orb_bridge.supports_selection(sel, list_name=ln)) or model_list.identity(sel) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)) else sel
 def pr_builder_selection(args, task_type, allow=None):
-    match = FIX_CHECK_REQUEST.match(str(args.get("clientRequestId") or ""))
-    if not match: return None
+    if not (match := FIX_CHECK_REQUEST.match(str(args.get("clientRequestId") or ""))): return None
     repo, pr_num, head, r = (*match.groups(), load_receipts()); gt = r.get(f"gate:{repo}#{pr_num}:{head}") if head else next((r[k] for k in reversed(list(r)) if k.startswith(f"gate:{repo}#{pr_num}:")), None)
     found = r.get(f"builder_selection:{repo}#{pr_num}") or r.get(f"builder_model:{repo}#{pr_num}") or next((r["model:" + tid] for i in pr_ticket_refs(args.get("title") or "", args.get("message") or "", repo) for tid in (recorded_builder(r, repo, int(i)),) if tid and r.get("model:" + tid)), None) or (gt and (r.get("builder_model:" + gt) or (r.get("builder_models:" + gt) or [None])[0]))
     return _usable_builder_selection(selection_from_model(found, task_type), task_type, allow=allow)
@@ -509,8 +507,7 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
     if "modelSelection" not in resolved or resolved["modelSelection"] is None:
         if task_type == "panel":
             return None, "refused: a panel launch names its model from the panel list"
-        reused = pr_builder_selection(resolved, task_type, allow=allow)
-        if reused is not None: return {**resolved, "modelSelection": reused}, None
+        if (reused := pr_builder_selection(resolved, task_type, allow=allow)): return {**resolved, "modelSelection": reused}, None
         ln = task_list(task_type)
         entry = (model_list.first_available(ln, task_type=task_type, active_counts=active_counts, allow=allow)
                  or (defer and model_list.first_available(ln, blocked=set(), task_type=task_type, allow=amp_allow(resolved, task_type, project=project, ignore_blocked=True))))
@@ -560,8 +557,7 @@ def rebalance_launch_args(args, active_counts, *, project_out=None):
     allowed = model_list.find(selection, (list_name,)) if selection else None
     unsupported = allow is not None and selection is not None and not orb_bridge.supports_selection(selection, list_name=list_name)
     blk = model_list.blocked_identities(table=None) if selection else set(); sel_blocked = bool(selection) and (model_list.identity(selection) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)))
-    reused = None if selection else pr_builder_selection(args, task_type, allow=allow)
-    if reused is not None: return {**args, "modelSelection": reused}
+    if not selection and (reused := pr_builder_selection(args, task_type, allow=allow)): return {**args, "modelSelection": reused}
     if selection and (sel_blocked or unsupported): log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp"); return None
     if selection: return None if allowed is not None and entry_at_cap(allowed, active_counts) else args
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
@@ -2955,9 +2951,11 @@ def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
     review = LAST_REVIEW_MODELS or ()
     if not review:
         return None
+    named = {e["selection"]["model"].rsplit("/", 1)[-1]: e["vendor"] for g in model_list.LISTS for e in (LAST_MODEL_TABLE or {}).get(g, ())}
+    bvendors = {named.get(n) or next((v for p, v in model_list.VENDOR_PREFIXES if n.lower().startswith(p)), None) for m in (models or ()) for n in (str((m.get("model") if isinstance(m, dict) else m) or "").rsplit("/", 1)[-1].split(":")[0],)} - {None}
     for vendor in GATE_ORDER:
         for entry in review:
-            if entry["vendor"] == vendor and not model_list.entry_blocked(entry, blocked):
+            if entry["vendor"] == vendor and vendor not in bvendors and not model_list.entry_blocked(entry, blocked):
                 return entry["selection"]
     return cached_gate_reviewer(models or [], blocked, key, exclude_vendors)
 
@@ -4796,8 +4794,7 @@ def _fresh_fix_args(repo, number, head, pr, builder, message, key):
                 pass
     title = f"{settings.get('key', repo)}#{number} gate findings {head}"
     launch = {"projectId": settings["projectId"], "title": title, "taskType": "fix", "runtimeMode": "full-access", "workspaceStrategy": ws, "message": message, "clientRequestId": key}
-    sel = _usable_builder_selection(builder if isinstance(builder, dict) else None, "fix", allow=amp_allow(launch, "fix"))
-    resolved, err = with_model({**launch, **({"modelSelection": sel} if sel else {})})
+    resolved, err = with_model({**launch, **({"modelSelection": sel} if (sel := _usable_builder_selection(builder if isinstance(builder, dict) else None, "fix", allow=amp_allow(launch, "fix"))) else {})})
     return (resolved, title) if not err else die(f"refused: cannot launch fresh fixer for {repo}#{number}")
 
 
