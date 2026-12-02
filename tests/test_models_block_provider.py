@@ -204,11 +204,10 @@ class RiskyRoutingOrderTest(unittest.TestCase):
         )
         for builder in ("gemini-4-neon", "morph/morph-kimik31", "grok-4.7"):
             self.assertEqual(models.reviewers([builder], blocked=set())[0]["id"], "astra-api")
-        # Kimi K3.1 is third in Morph build/fix chains and stays out of reviews.
         for list_name in ("build", "fix"):
             router = models.router_entry(list_name)
             for chain in router["chains"].values():
-                self.assertEqual(chain, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31"])
+                self.assertEqual(chain, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
         for entry in models.entries("review"):
             self.assertNotIn("kimik31", str(entry).lower())
         # No per-key rotation: every key gets Astra first, so Opus runs only as a fallback.
