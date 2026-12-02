@@ -264,6 +264,7 @@ class AttemptEveryLaunchProof(unittest.TestCase):
                 patch.object(self.q, "orb_project", side_effect=project), \
                 patch.object(bridge, "amp_model", return_value=(MODEL["model"], None)), \
                 patch.object(bridge, "remember"), \
+                patch.object(bridge, "eligible", side_effect=lambda project, *a, **k: bridge.place(project, 10 ** 6, 0.0) == "amp"), \
                 patch.object(bridge.orb, "launch", side_effect=amp_launch) as remote, \
                 patch.object(bridge, "call", wraps=bridge.call) as adapter, \
                 patch.object(self.q.subprocess, "run", side_effect=local_run) as local:
