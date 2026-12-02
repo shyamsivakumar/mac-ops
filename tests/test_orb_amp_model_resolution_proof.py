@@ -234,29 +234,28 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertEqual(orb_bridge.registry()[1]["T-m2"]["selectionModel"], "task/standard")
 
         models.cool_provider(models.selection_of("pi:morph-dsv41flash-1017"), reason="service_overloaded")
-        with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-m3"}) as picked:
-            orb_bridge.call(
+        with patch.object(orb_bridge.orb, "launch") as picked:
+            code, message = orb_bridge.call(
                 "t3_thread_launch",
                 {"projectId": "mcp:alpha", "title": "AT#590 fix", "message": "fix",
                  "modelSelection": {"instanceId": "router", "model": "task/standard"}},
                 project,
             )
-        self.assertEqual(picked.call_args.args[1], "morph/morph-kimik31")
+        self.assertEqual(code, 1)
+        self.assertIn("all Morph models for build:standard are blocked", message)
+        picked.assert_not_called()
 
-        # Finding 3a: cooling all 3 Morph models makes amp_model & supports_selection return unavailable.
-        models.cool_provider(models.selection_of("pi:morph-kimik31"), reason="service_overloaded")
         resolved_model, err = orb_bridge.amp_model({"instanceId": "router", "model": "task/standard"}, explicit=True)
         self.assertIsNone(resolved_model)
         self.assertIn("blocked", err)
         self.assertFalse(orb_bridge.supports_selection({"instanceId": "router", "model": "task/standard"}))
 
-        # Finding 3b: fix list chain is resolved against "fix", not "build".
         data = json.loads(SEED.read_text())
-        for e in data["fix"]:
-            if e["id"] == "router":
-                e["chains"]["standard"] = ["morph/morph-kimik31"]
+        for entry in data["build"]:
+            if entry["id"] == "router":
+                entry["chains"]["standard"] = ["morph/morph-dsv41flash"]
         self.models_file.write_text(json.dumps(data))
-        models.unblock(models.selection_of("pi:morph-kimik31"))
+        models.unblock(models.selection_of("pi:morph-dsv41flash-1017"))
         with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-fix"}) as picked:
             orb_bridge.call(
                 "t3_thread_launch",
@@ -264,7 +263,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                  "modelSelection": {"instanceId": "router", "model": "task/standard"}},
                 project,
             )
-        self.assertEqual(picked.call_args.args[1], "morph/morph-kimik31")
+        self.assertEqual(picked.call_args.args[1], "morph/morph-dsv41flash-1017")
 
         # Explicit ORB_BUILDER_MODEL env override still wins.
         with patch.dict(os.environ, {"ORB_BUILDER_MODEL": "anthropic/claude-sonnet-5-5"}):

@@ -177,7 +177,8 @@ class RouterFailFastProofTests(unittest.TestCase):
         self.assertIn("LIMIT.test(errorMessage) || OVERLOADED.test(errorMessage)", once)
         self.assertIn("\tconst entry = picked?.entry;\n", once)
         self.assertNotIn("soonestRateLimited(name, ctx)", once)
-        self.assertIn("morph/morph-kimik31:medium", once)
+        self.assertIn("morph/morph-dsv41flash-1017:medium", once)
+        self.assertNotIn("morph/morph-kimik31", once)
 
     def test_generated_router_cools_morph_chain_and_fails_fast_under_bun(self):
         bun = _find_bun()
@@ -204,25 +205,24 @@ const ctx = {
 const err429 = '429: {"message":"Service temporarily overloaded","type":"rate_limit_error","code":"service_overloaded"}';
 const r0 = virtual.standard.route({ model: { id: "standard" }, reason: "initial" }, ctx);
 const r1 = virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r0.model, message: { errorMessage: err429 } } }, ctx);
-const r2 = virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r1.model, message: { errorMessage: err429 } } }, ctx);
 let exhaustedError = "";
 try {
-	virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r2.model, message: { errorMessage: err429 } } }, ctx);
+	virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r1.model, message: { errorMessage: err429 } } }, ctx);
 } catch (err: any) {
 	exhaustedError = String(err?.message ?? err);
 }
-console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id, r2.model.id], exhaustedError }));
+console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id], exhaustedError }));
 """
             )
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             proc = subprocess.run([bun, "run", str(harness)], capture_output=True, text=True, env=env, check=True)
             result = json.loads(proc.stdout.strip())
-            self.assertEqual(result["picked"], ["morph-dsv41flash", "morph-dsv41flash-1017", "morph-kimik31"])
+            self.assertEqual(result["picked"], ["morph-dsv41flash", "morph-dsv41flash-1017"])
             self.assertIn("task/standard has no usable model left", result["exhaustedError"])
 
             blocked_file = queue / "providers-blocked.json"
             data = json.loads(blocked_file.read_text())
-            for ident in ("pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"):
+            for ident in ("pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"):
                 entry = data["blocked"][ident]
                 self.assertIs(entry["cooldown"], True)
                 self.assertEqual(entry["strikes"], 1)
@@ -233,12 +233,12 @@ console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id, r2.model.id], ex
             with patch.dict(os.environ, {"COORDQ_DIR": str(queue), "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
                 self.assertEqual(
                     models.blocked_identities(),
-                    {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"},
+                    {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"},
                 )
                 future_due = models.due_cooldown_probes(now=time.time() + 200)
                 self.assertEqual(
                     future_due,
-                    ["pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"],
+                    ["pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"],
                 )
 
     def test_shared_blocks_preserves_manual_quota_and_corrupt_files(self):
@@ -264,12 +264,17 @@ const ctx = {
 	},
 };
 const err429 = '429: {"code":"service_overloaded"}';
-const r = virtual.standard.route({
-	model: { id: "standard" },
-	reason: "retry",
-	failed: { model: { provider: "morph", id: "morph-dsv41flash" }, message: { errorMessage: err429 } },
-}, ctx);
-console.log(JSON.stringify({ next: r.model.id }));
+let exhaustedError = "";
+try {
+	virtual.standard.route({
+		model: { id: "standard" },
+		reason: "retry",
+		failed: { model: { provider: "morph", id: "morph-dsv41flash" }, message: { errorMessage: err429 } },
+	}, ctx);
+} catch (err: any) {
+	exhaustedError = String(err?.message ?? err);
+}
+console.log(JSON.stringify({ exhaustedError }));
 """
             )
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
@@ -285,9 +290,9 @@ console.log(JSON.stringify({ next: r.model.id }));
             }
             blocked_file.write_text(json.dumps(seed))
             proc = subprocess.run([bun, "run", str(harness)], capture_output=True, text=True, env=env, check=True)
-            self.assertEqual(json.loads(proc.stdout.strip())["next"], "morph-kimik31")
+            self.assertIn("task/standard has no usable model left", json.loads(proc.stdout.strip())["exhaustedError"])
             after = json.loads(blocked_file.read_text())
-            self.assertEqual(after["blocked"]["pi:morph-dsv41flash"], {"reason": "manual hold"})
+            self.assertEqual(after["blocked"], seed["blocked"])
 
             # Corrupt file is never clobbered.
             blocked_file.write_text("{corrupt")
@@ -329,7 +334,7 @@ try {
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             procs = [
                 subprocess.Popen([bun, "run", str(worker), model_id], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                for model_id in ("morph-dsv41flash", "morph-dsv41flash-1017", "morph-kimik31")
+                for model_id in ("morph-dsv41flash", "morph-dsv41flash-1017")
             ]
             for proc in procs:
                 proc.wait(timeout=15)
@@ -337,7 +342,7 @@ try {
             data = json.loads((queue / "providers-blocked.json").read_text())
             self.assertEqual(
                 set(data["blocked"]),
-                {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"},
+                {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"},
             )
 
     def test_router_quota_block_expires_on_clock_and_allows_reselection(self):
