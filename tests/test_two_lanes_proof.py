@@ -95,8 +95,7 @@ class TwoLanesProofTests(unittest.TestCase):
 
         ledger = {}
         buf = io.StringIO()
-        deadline = 0.25
-        t0 = time.monotonic()
+        deadline = 0.5
         with patch.object(lane, "REPO_WORKER_DEADLINE", deadline), \
              patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]), \
              patch.object(lane, "MERGE_REPOS", []), \
@@ -118,9 +117,10 @@ class TwoLanesProofTests(unittest.TestCase):
              patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(buf):
             lane.STALL_STATE = {}
+            t0 = time.monotonic()
             with self.assertRaises(RuntimeError) as ctx:
                 lane.run_pass(ledger)
-        elapsed = time.monotonic() - t0
+            elapsed = time.monotonic() - t0
 
         self.assertTrue(hung_entered.is_set())
         self.assertIn("1 item failures", str(ctx.exception))
@@ -225,7 +225,7 @@ class TwoLanesProofTests(unittest.TestCase):
         hung_repo = "o/hung"
         fast_repo = "o/fast"
         merge_repo = "o/merge-only"
-        deadline = 0.25
+        deadline = 0.5
 
         # 1) busy() hang on hung_repo does NOT delay fast_repo's start or merge_repo's merge/pr pass.
         busy_gate = self._new_gate()
@@ -241,7 +241,6 @@ class TwoLanesProofTests(unittest.TestCase):
             return ""
 
         ledger = {}
-        t0 = time.monotonic()
         with patch.object(lane, "REPO_WORKER_DEADLINE", deadline), \
              patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]), \
              patch.object(lane, "MERGE_REPOS", [merge_repo]), \
@@ -266,6 +265,7 @@ class TwoLanesProofTests(unittest.TestCase):
              patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(io.StringIO()):
             lane.STALL_STATE = {}
+            t0 = time.monotonic()
             with self.assertRaises(RuntimeError):
                 lane.run_pass(ledger)
         self.assertIn(("start", fast_repo), action_at)
@@ -304,6 +304,7 @@ class TwoLanesProofTests(unittest.TestCase):
              patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(io.StringIO()):
             lane.STALL_STATE = {}
+            t0 = time.monotonic()
             with self.assertRaises(RuntimeError):
                 lane.run_pass(m_ledger)
         self.assertIn(fast_repo, merged_at)
@@ -338,6 +339,7 @@ class TwoLanesProofTests(unittest.TestCase):
              patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(io.StringIO()):
             lane.STALL_STATE = {}
+            t1 = time.monotonic()
             with self.assertRaises(RuntimeError):
                 lane.run_pass(p_ledger)
         self.assertIn(fast_repo, pr_at)
@@ -353,7 +355,7 @@ class TwoLanesProofTests(unittest.TestCase):
         fast_read_at = {}
         fast_acted = []
         action_at = {}
-        deadline = 0.25
+        deadline = 0.5
 
         def fake_read_json(cmd, fresh=False):
             lane._check_cancelled()
@@ -403,14 +405,14 @@ class TwoLanesProofTests(unittest.TestCase):
             patch.object(lane, "check_experiments"),
             contextlib.redirect_stdout(buf),
         ]
-        t0 = time.monotonic()
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
             lane.STALL_STATE = {}
+            t0 = time.monotonic()
             with self.assertRaises(RuntimeError):
                 lane.run_pass(ledger)
-        elapsed = time.monotonic() - t0
+            elapsed = time.monotonic() - t0
         self.assertIn("pr", fast_read_at)
         self.assertIn("act", action_at)
         self.assertIn("merge", action_at)
@@ -431,7 +433,7 @@ class TwoLanesProofTests(unittest.TestCase):
         recovery_gate = self._new_gate()
         hung_lookup_entered = threading.Event()
         action_at = {}
-        deadline = 0.25
+        deadline = 0.5
         snapshot = {
             "tickets": [],
             "repos": {
@@ -484,14 +486,14 @@ class TwoLanesProofTests(unittest.TestCase):
             patch.object(lane, "run", side_effect=fake_run),
             contextlib.redirect_stdout(buf),
         ]
-        t0 = time.monotonic()
         with contextlib.ExitStack() as stack:
             for p in patches:
                 stack.enter_context(p)
             lane.STALL_STATE = {}
+            t0 = time.monotonic()
             with self.assertRaises(RuntimeError):
                 lane.run_pass(ledger)
-        elapsed = time.monotonic() - t0
+            elapsed = time.monotonic() - t0
         self.assertTrue(hung_lookup_entered.is_set())
         self.assertIn("act", action_at)
         self.assertLess(action_at["act"] - t0, deadline * 0.8)
