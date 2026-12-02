@@ -1272,6 +1272,15 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     closed = False
     if (issue and superseded_by(repo, number, int(issue))
             and (conflict or gate_verdict(repo, number, head, pr.get("baseRefName") or "main", ledger)[0] != "PASS")):
+        if conflict and not DRY:
+            key = f"check:{repo}#{number}:{head}:conflict"
+            try:
+                pending = next((item for item in read_queue()["items"] if item.get("actionKey") == key), None)
+                if pending:
+                    run([COORDQ, "drop", str(pending["id"])])
+                    ledger.pop(key, None)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                return f"skip #{number}: superseded by a newer PR for #{issue}, pending conflict item could not be cancelled"
         return f"skip #{number}: superseded by a newer pull request for #{issue}"
     proof_path = f"evidence/{CFG[repo]['key']}-{issue}/check-proof.md" if issue else "evidence/check-proof.md"
     if issue:
@@ -1297,12 +1306,10 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     check_ok = status == "success" if status else f"Builder check: PASS {head}" in body
     if closed and (pr.get("mergeable") == "CONFLICTING" or not check_ok):
         return None
-    if conflict:
-        return resolve_conflict(repo, pr, head, ledger)
     if (status in ("missing", "pending", "error") and pr.get("mergeable") != "CONFLICTING"
             and getattr(_WORKER_CANCEL, "floor_fixes", None) is None):
         return f"#{number}: srw/agent-check is {status} on head {head}, waiting, no merge until it is success"
-    if pr.get("mergeable") == "CONFLICTING" or not check_ok:
+    if not conflict and (pr.get("mergeable") == "CONFLICTING" or not check_ok):
         why = "it conflicts with main" if pr.get("mergeable") == "CONFLICTING" else f"it has no passing check on head {head}"
         if CFG[repo].get("build") == "here":
             return owned_by_live_builder(repo, number, head, body, builder, ledger) or herdr_build_card(repo, number, head, why)
@@ -1310,8 +1317,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                f"{check_step(repo, proof_path)}, push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the head. 45 minutes at most; every command under `timeout 300` (full repo check up to `timeout 900`).")
         return f"#{number} fix-check: " + send(builder or "", msg, message_title(repo, number, "check", head), ledger, f"check:{repo}#{number}:{head}", pr_number=number, worktree_only=True)
-    findings = prereview_findings(repo, number, head, body, builder, proof_path, ledger)
-    if findings:
+    if not conflict and (findings := prereview_findings(repo, number, head, body, builder, proof_path, ledger)):
         return findings
     base = pr.get("baseRefName") or "main"
     verdict, gate, reply = gate_verdict(repo, number, head, base, ledger)
@@ -1326,7 +1332,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:split", reason="split")
         return gate_split_decision(repo, number, head)
-    if verdict == "PASS":
+    if verdict == "PASS" and not conflict:
         clear_gate_round_decision(repo, number, ledger)
         return merge_passed_pr(repo, number, head, pr, "" if closed else issue, gate, ledger)
     extension_key = f"round-cap-extension:{repo}#{number}"
@@ -1334,14 +1340,14 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if verdict == "FAIL":
         reviews = record_failed_review(repo, number, head, ledger)
         if reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger):
-            if extension_key not in ledger and no_open_findings(reply, head):
+            if not conflict and extension_key not in ledger and no_open_findings(reply, head):
                 prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
                 if prompt == prompt_paths.UNKNOWN:
                     return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
                             f"head {head[:8]}, next run retries")
                 if prompt != prompt_paths.HOLD:
                     return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
-            if (reviews == GATE_ROUND_CAP and CFG[repo].get("builtBy") != "harness"
+            if (not conflict and reviews == GATE_ROUND_CAP and CFG[repo].get("builtBy") != "harness"
                     and merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend"):
                 extra_fixer = ledger.get(extension_key) == {"from": head, "base": base}
                 if extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
@@ -1357,6 +1363,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                 and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
                 and gate_policy.partial_claim(body) is None):
             return park(repo, number, issue, head, reply, ledger, f"is over the {OVER_CAP_LINES} code line cap")
+    if conflict:
+        return resolve_conflict(repo, pr, head, ledger, verdict_report=(verdict, reply))
     if verdict == "FAIL" and CFG[repo].get("build") == "here" and not extra_fixer:
         return (owned_by_live_builder(repo, number, head, body, builder, ledger)
                 or herdr_build_card(repo, number, head, "the gate returned FAIL findings"))

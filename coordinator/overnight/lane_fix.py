@@ -252,22 +252,26 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     return out
 
 
-def resolve_conflict(repo, pr, head, ledger):
+def resolve_conflict(repo, pr, head, ledger, *, verdict_report=None):
     number = pr["number"]
-    verdict, _, reply = gate_verdict(repo, number, head, "main", ledger)
-    if verdict == "running":
-        return f"skip #{number}: gate running on the conflicting head"
+    if verdict_report is None:
+        verdict, _, reply = gate_verdict(repo, number, head, "main", ledger)
+    else:
+        verdict, reply = verdict_report
+    if verdict in ("running", "SPLIT"):
+        return f"skip #{number}: gate {verdict} on the conflicting head"
     issue, builder = builder_thread(repo, pr.get("body") or "")
     proof_path = f"evidence/{CFG[repo]['key']}-{issue}/check-proof.md" if issue else "evidence/check-proof.md"
+    latest = f"Verify it is still the latest open PR for ticket #{issue}. " if issue else ""
     message = (f"Coordinator: PR #{number} in {repo} conflicts with main at {head}. Fetch origin and verify the PR branch and head. "
-               f"On that branch, merge origin/main and resolve the conflicts keeping both intents. "
+               f"{latest}On that branch, merge origin/main and resolve the conflicts keeping both intents. "
                f"Then {check_step(repo, proof_path)}, push the branch, and set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body. Report the new head. "
                "Do not force push or merge the PR. 45 minutes at most. "
                "Run each command under `timeout 300` and allow `timeout 900` for the full check.")
     if verdict == "FAIL":
         message += "\n\nFix the critical and major findings from the gate on this head in the same round:\n" + report_for_builder(reply)[-6000:]
-    result = send(builder or "", message, message_title(repo, number, "fix conflict", head), ledger,
+    result = send(builder or "", message, message_title(repo, number, "check", head), ledger,
                   f"check:{repo}#{number}:{head}", repo=repo, pr_number=number, worktree_only=True,
                   expected_head=head, merge_conflict=True)
     return result if result.startswith("skip ") else f"#{number} fix-conflict: {result}"

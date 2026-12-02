@@ -38,6 +38,9 @@ class ConflictResolverProof(unittest.TestCase):
             "branch_on_origin": {"return_value": True},
             "dropped_ledger_item": {"return_value": None},
             "journal_event": {},
+            "clear_gate_round_decision": {"return_value": True},
+            "publish_decision": {"return_value": "wrote"},
+            "read_queue": {"return_value": {"items": []}},
             "t3": {"return_value": {"thread": {"status": "completed", "model": MODEL["model"],
                                               "providerInstanceId": MODEL["instanceId"]}}},
             "run": {"side_effect": self.dispatch},
@@ -68,6 +71,8 @@ class ConflictResolverProof(unittest.TestCase):
             self.assertIn(f"{REPO}#667:{head}", options[options.index("--action-key") + 1])
             self.assertIn("merge origin/main", args["message"])
             self.assertIn("both intents", args["message"])
+            self.assertIn("latest open PR for ticket #468", args["message"])
+            self.assertEqual(options[options.index("--title") + 1], f"AT#667 check {head}")
             self.assertIn("timeout 900 bash scripts/check.sh", args["message"])
             self.assertIn("push", args["message"])
             self.assertIn("Builder check: PASS <full new head sha>", args["message"])
@@ -90,6 +95,30 @@ class ConflictResolverProof(unittest.TestCase):
     def test_newer_open_pr_supersedes_even_a_conflicting_pass(self):
         self.lane.SNAPSHOT["repos"][REPO]["prs"].append(dict(self.pr, number=668))
         self.assertIn("superseded", self.act())
+        self.assertEqual(self.dispatches, [])
+
+    def test_supersession_cancels_only_the_pending_conflict_item(self):
+        self.act()
+        _, options = self.dispatches[0]
+        key = options[options.index("--action-key") + 1]
+        self.read_queue.return_value = {"items": [{"id": 1, "actionKey": key}, {"id": 2, "actionKey": "other"}]}
+        self.run.side_effect = None
+        self.lane.SNAPSHOT["repos"][REPO]["prs"].append(dict(self.pr, number=668))
+        self.assertIn("superseded", self.act())
+        self.run.assert_called_with([self.lane.COORDQ, "drop", "1"])
+        self.assertNotIn(key, self.ledger)
+
+    def test_conflicting_fail_at_the_round_cap_uses_the_existing_hold(self):
+        self.ledger[f"rounds:{REPO}#667"] = {"count": self.lane.GATE_ROUND_CAP - 1, "head": NEW_HEAD}
+        self.gate_verdict.return_value = ("FAIL", None, "[major] one.py:12 Fix the issue.\nVERDICT: FAIL")
+        self.assertIn("no fix round", self.act())
+        self.assertEqual(self.ledger[f"roundcap:{REPO}#667"]["head"], HEAD)
+        self.assertEqual(self.dispatches, [])
+
+    def test_split_gate_raises_its_decision_without_conflict_dispatch(self):
+        self.gate_verdict.return_value = ("SPLIT", None, "")
+        self.assertIn("gate PASS and FAIL", self.act())
+        self.publish_decision.assert_called_once()
         self.assertEqual(self.dispatches, [])
 
     def test_unreadable_thread_skips_then_retries_next_pass(self):
