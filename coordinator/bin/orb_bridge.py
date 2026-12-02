@@ -105,10 +105,80 @@ def on():
     return os.environ.get("ORB_DISPATCH", "").lower() in {"1", "true", "yes"}
 
 
-def eligible(project):
-    repos = {x.strip() for x in os.environ.get("ORB_REPOS", "").split(",") if x.strip()}
-    name = ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
-    return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
+LAST_PLACEMENT = ""
+
+
+def _project_name(project):
+    return ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
+
+
+def local_slots():
+    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), "config.json")
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return 4
+    except OSError:
+        return None
+    try:
+        cfg = json.loads(text)
+        if not isinstance(cfg, dict):
+            return None
+        slots = int(cfg.get("localSlots", 4))
+        return slots if slots > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_live_local():
+    try:
+        import coordq as cq
+        return cq.live()
+    except Exception:
+        return None
+
+
+def _read_load():
+    try:
+        return os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return None
+
+
+def _log_placement(where, reason):
+    global LAST_PLACEMENT
+    LAST_PLACEMENT = f"placed {where}: {reason}"
+    try:
+        import journal
+        journal.emit("placement", "orb_bridge", where=where, reason=reason)
+    except Exception:
+        pass
+    return where
+
+
+def place(project, live_local, load):
+    """Return local or amp. Unreadable load/slots stay local; unread live counts as full."""
+    name = _project_name(project) or project.get("id") or "?"
+    if project.get("id") in LOCAL or _project_name(project) in LOCAL:
+        return _log_placement("local", f"LOCAL {name}")
+    slots = local_slots()
+    if slots is None:
+        return _log_placement("local", "slots unread")
+    if load is None:
+        return _log_placement("local", "load unread")
+    live = slots if live_local is None else live_local
+    limit = 0.75 * (os.cpu_count() or 1)
+    if live < slots and load < limit:
+        return _log_placement("local", f"{live}/{slots} slots, load {load:.1f}")
+    if load >= limit:
+        return _log_placement("amp", f"load {load:.1f}")
+    return _log_placement("amp", f"{live}/{slots} slots, load {load:.1f}")
+
+
+def eligible(project, live_local=None, load=None):
+    live = _read_live_local() if live_local is None else live_local
+    load_v = _read_load() if load is None else load
+    return place(project, live, load_v) == "amp"
 
 
 def is_amp_thread(thread):
@@ -347,7 +417,7 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
         return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
     if not eligible(project or {}):
-        return None if any(str(value).lower().split("/")[-1] == "mac-ops" for value in values if value) else (1, "project is not orb-enabled; local start refused")
+        return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
     if not root:
         return 1, "the orb project has no workspace root"
