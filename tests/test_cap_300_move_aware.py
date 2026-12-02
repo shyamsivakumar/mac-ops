@@ -18,10 +18,21 @@ def f(name, plus, minus, status="modified"):
 
 
 class Cap300(unittest.TestCase):
-    def test_cap_is_300(self):
-        self.assertEqual(coordq.OVER_CAP_LINES, 300)
+    def test_cap_is_300_for_mac_ops_and_150_guidance_for_products(self):
+        self.assertEqual((coordq.STRICT_CAP_LINES, coordq.OVER_CAP_LINES), (300, 150))
         self.assertEqual(coordq.size_class_counts(290, 3), "ok")
-        self.assertEqual(coordq.size_class_counts(310, 3, whole=True), "over_cap")
+        self.assertEqual(coordq.size_class_counts(290, 4), "over_cap")
+        self.assertEqual(coordq.size_class_counts(200, 3, strict=False), "over_cap")
+
+    def test_replacing_lines_counts_only_the_new_ones(self):
+        files = [f("coordinator/bin/x.py", [f"new {i}" for i in range(160)], [f"old {i}" for i in range(160)])]
+        self.assertEqual(gate_policy.code_size(files), (160, 1))
+
+    def test_blank_lines_in_a_moved_module_are_free(self):
+        body = [f"line {i}" if i % 3 else "" for i in range(453)]
+        files = [f("coordinator/overnight/lane_driver.py", ["from lane_x import *"], body),
+                 f("coordinator/overnight/lane_x.py", body, [], status="added")]
+        self.assertEqual(gate_policy.code_size(files), (1, 2))
 
     def test_pure_move_counts_only_new_lines(self):
         body = [f"line {i} = {i}" for i in range(400)]

@@ -3644,7 +3644,8 @@ def unreadable_ticket_reason(error, issue, body, title):
     return reason
 
 
-OVER_CAP_LINES = 300  # Shyam 2026-12-02: rebuild PRs up to 300 counted (new) lines
+OVER_CAP_LINES = 150
+STRICT_CAP_LINES = 300  # mac-ops (strict size repos), Shyam 2026-12-02; counted lines are new lines only
 OVER_CAP_FILES = 3
 RECUT_RULE = 2
 GATE_WHOLE_LABEL = "gate:whole"
@@ -3677,7 +3678,8 @@ def size_class(files, whole=False, strict=True):
 def gate_sizes(repo, number):
     from gate_policy import size_text
     return size_text(_gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")),
-                     OVER_CAP_LINES, OVER_CAP_FILES, guidance=(repo not in SIZE_STATUS_REPOS))
+                     STRICT_CAP_LINES if repo in SIZE_STATUS_REPOS else OVER_CAP_LINES, OVER_CAP_FILES,
+                     guidance=(repo not in SIZE_STATUS_REPOS))
 
 
 SIZE_STATUS_REPOS = {"shyamsivakumar/mac-ops"}
@@ -3706,7 +3708,7 @@ def post_size_status(repo, head, event):
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: size class disagrees with counts"), file=sys.stderr)
         return None
     state = "success" if size == "ok" or whole else "failure"
-    note = f"PR #{number}: {lines} code lines in {files} code files (cap {OVER_CAP_LINES}/{OVER_CAP_FILES})"
+    note = f"PR #{number}: {lines} code lines in {files} code files (cap {STRICT_CAP_LINES}/{OVER_CAP_FILES})"
     if deletion_only and (lines > OVER_CAP_LINES or files > OVER_CAP_FILES):
         note += "; deletion-only exception"
     elif whole and size != "ok":
@@ -3735,7 +3737,7 @@ def size_class_counts(lines, files, whole=False, deletion_only=False, new_web_on
         return "ok"
     if lines > RECUT_LINES:
         return "over_cap" if (whole or not strict) else "recut"
-    return "over_cap" if lines > OVER_CAP_LINES or files > OVER_CAP_FILES else "ok"
+    return "over_cap" if lines > (STRICT_CAP_LINES if strict else OVER_CAP_LINES) or files > OVER_CAP_FILES else "ok"
 
 
 def pr_size(repo, number, pr):
