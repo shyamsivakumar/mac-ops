@@ -2,21 +2,21 @@
 
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
-Checked commit: `3394c78e52648ada29ed593287da54f70dbfacf5`
+Checked commit: `8e1596dd35eb7f93fe18997197f409811eacf8a4`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 83
+Wall seconds: 80
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 23176 -> 23415; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1141 tests ran (unittest exited 0, selftest exited 0) | 83.1 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 24054 -> 24446; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1141 tests ran (unittest exited 0, selftest exited 0) | 80.3 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 38.7 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 40.3 |
 | ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 72 findings, all in the baseline | 0.2 |
 | mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.6 |
 | finding rules | `check_finding_rules(changed files)` | passed |  | 0.0 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-F6VIip/mac-ops-test/heavy-queue-tlc-6zuq61in -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-F6VIip/mac-ops-test/heavy-queue-tlc-6zuq61in/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-F6VIip/mac-ops-test/heavy-queue-tlc-dicbp6e0 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-F6VIip/mac-ops-test/heavy-queue-tlc-dicbp6e0/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 1.0 |
 | heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
 | python syntax: tests/test_invariant_check_cli.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_invariant_check_cli.py` | passed |  | 0.0 |
 
