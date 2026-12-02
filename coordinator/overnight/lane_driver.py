@@ -103,6 +103,8 @@ from lane_fix import (  # noqa: E402
     gate_round_item as gate_round_item,
     cap_waived as cap_waived,
     waive_round_cap as waive_round_cap,
+    extend_round_cap as extend_round_cap,
+    bind_round_cap_head as bind_round_cap_head,
     record_round_cap as record_round_cap,
     gate_rounds_used as gate_rounds_used,
     prune_round_caps as prune_round_caps,
@@ -1319,26 +1321,35 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if verdict == "PASS":
         clear_gate_round_decision(repo, number, ledger)
         return merge_passed_pr(repo, number, head, pr, "" if closed else issue, gate, ledger)
+    extension_key = f"round-cap-extension:{repo}#{number}"
+    extra_fixer = False
     if verdict == "FAIL":
-        # The failed review in hand is one after the reviews the pull
-        # request already had. The convergence rule gives it three
-        # reviews: the first review and the two fix rounds it can answer.
-        # The cap is asked before the same-head retry, so a pull request
-        # at the cap is never sent "Continue fixing".
         reviews = record_failed_review(repo, number, head, ledger)
         if reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger):
-            if no_open_findings(reply, head):
+            if extension_key not in ledger and no_open_findings(reply, head):
                 prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
                 if prompt == prompt_paths.UNKNOWN:
                     return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
                             f"head {head[:8]}, next run retries")
                 if prompt != prompt_paths.HOLD:
                     return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
-            return gate_round_decision(repo, number, head, ledger, gate)
-        if (issue and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
+            if (reviews == GATE_ROUND_CAP and CFG[repo].get("builtBy") != "harness"
+                    and merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend"):
+                extra_fixer = ledger.get(extension_key) == {"from": head, "base": base}
+                if extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
+                    return f"#{number}: round cap extended, fresh fixer pending"
+            if not extra_fixer:
+                result = gate_round_decision(repo, number, head, ledger, gate)
+                if any(f["severity"] in ("critical", "major")
+                       and re.match(r"(?:the |this )?design is wrong\b", f["text"], re.I)
+                       and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
+                    return result + ". Re-cut proposal: at most two ordered tickets."
+                return result
+        if (reviews < GATE_ROUND_CAP and repo in gate_policy.STRICT_SIZE_REPOS and issue
+                and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
                 and gate_policy.partial_claim(body) is None):
             return park(repo, number, issue, head, reply, ledger, f"is over the {OVER_CAP_LINES} code line cap")
-    if verdict == "FAIL" and CFG[repo].get("build") == "here":
+    if verdict == "FAIL" and CFG[repo].get("build") == "here" and not extra_fixer:
         return (owned_by_live_builder(repo, number, head, body, builder, ledger)
                 or herdr_build_card(repo, number, head, "the gate returned FAIL findings"))
     fix_key = f"fix:{repo}#{number}:{head}"
@@ -1366,11 +1377,12 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         if ((fix_key in ledger or receipts.get(f"model:{recorded}")) and not dropped_ledger_item(ledger.get(fix_key))
                 or receipts.get(f"continue:{repo}#{number}:{head}:resend")):
             return retry_idle_fixer(repo, number, head, msg, ledger, fix_key, receipts)
-        return f"#{number} fix: " + send(builder or "", msg, message_title(repo, number, "gate findings", head), ledger, fix_key, pr_number=number, force_fresh=True)
-    if gate_rounds_used(repo, number, ledger) and not waive_round_cap(repo, number, head, pr, ledger):
-        # The pull request has used the three reviews the rule gives it.
-        # It is re-cut into smaller pull requests, or Shyam takes it
-        # over, and it is not reviewed a 4th time as it is.
+        return f"#{number} fix: " + send("" if extra_fixer else builder or "", msg,
+                                        message_title(repo, number, "gate findings", head), ledger, fix_key,
+                                        pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
+    if gate_rounds_used(repo, number, ledger) and not (
+            waive_round_cap(repo, number, head, pr, ledger)
+            or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):
         return gate_round_decision(repo, number, head, ledger, gate)
     if verdict == "none" and gatekeep_gave_up(repo, number, head):
         ledger[f"needs-you:{repo}#{number}:{head}"] = "gate ended without verdict after gatekeep retries"

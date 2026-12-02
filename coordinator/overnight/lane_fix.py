@@ -10,7 +10,7 @@ if TYPE_CHECKING:
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
         json, last_reply, math, message_title, model_list, orb_bridge,
         os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
-        re, read_json, run, stall_receipts, subprocess, t3,
+        re, read_json, read_verdict, run, stall_receipts, subprocess, t3,
         time,
     )
 
@@ -303,15 +303,12 @@ def gate_round_item(repo, number, head):
         "id": f"lane-gate-rounds-{repo.replace('/', '-')}-{number}",
         "group": "Coordinator",
         "kind": "ask",
-        "title": (f"Shyam, PR #{number} in {repo} failed {GATE_ROUND_CAP} gate rounds without PASS. "
-                  "Re-cut it into smaller pull requests, or take it over yourself."),
-        "cause": f"{repo}#{number} head {head[:8]}: {GATE_ROUND_CAP} review rounds without PASS",
-        "why": ("The gate failed three review rounds without PASS, so the lane stopped sending fix "
-                "rounds: this pull request is not reviewed a 4th time as it is. It is re-cut into "
-                "smaller pull requests, or Shyam takes it over."),
+        "title": f"Shyam, PR #{number} in {repo} reached its gate round cap without PASS.",
+        "cause": f"{repo}#{number} head {head[:8]}: gate round cap reached without PASS",
+        "why": "The lane stopped sending fix rounds. Read the last gate report before deciding what to do.",
         "options": [
-            {"label": "Re-cut it into smaller pull requests",
-             "detail": "The coordinator re-cuts the remaining work into at most two ordered tickets.",
+            {"label": "Leave it at the cap",
+             "detail": "The pull request waits for a decision on the last gate findings.",
              "recommended": True},
             {"label": "Take it over",
              "detail": "Shyam reads the pull request and the last gate report and decides what happens to it.",
@@ -342,6 +339,36 @@ def waive_round_cap(repo, number, head, pr, ledger):
     return True
 
 
+def extend_round_cap(repo, number, head, base, ledger, key, reply):
+    if DRY or key in ledger or f"fix:{repo}#{number}:{head}" in ledger:
+        return False
+    if not any(f["severity"] in ("critical", "major") for f in read_verdict(reply)[1]):
+        return False
+    if not journal.emit("round_cap_extended", "lane", repo=repo, pr=number, head=head, base=base):
+        return False
+    ledger[key] = {"from": head, "base": base}
+    clear_gate_round_decision(repo, number, ledger)
+    return True
+
+
+def bind_round_cap_head(repo, number, head, base, ledger, key):
+    grant = ledger.get(key)
+    count, failed_head = failed_reviews(repo, number, ledger)
+    if (not isinstance(grant, dict) or count != GATE_ROUND_CAP or grant.get("base") != base
+            or not failed_head or grant.get("from") != failed_head or head == failed_head):
+        return False
+    if "head" in grant:
+        return grant["head"] == head
+    if DRY or not latest_fixer(stall_receipts(), f"fix:{repo}#{number}:{failed_head}"):
+        return False
+    pr, skip = pr_action_skip(repo, number, fresh=True)
+    if skip or pr.get("headRefOid") != head or (pr.get("baseRefName") or "main") != base:
+        return False
+    ledger[key] = {**grant, "head": head}
+    clear_gate_round_decision(repo, number, ledger)
+    return True
+
+
 def record_round_cap(repo, number, head, ledger, gate):
     """The clear runs first because it pops the key this write puts back."""
     key = f"roundcap:{repo}#{number}"
@@ -352,14 +379,15 @@ def record_round_cap(repo, number, head, ledger, gate):
     removed = clear_gate_round_decision(repo, number, ledger)
     pr = next((p for p in SNAPSHOT["repos"][repo]["prs"] if p["number"] == number), {})
     lines = pr["additions"] + pr["deletions"] if "additions" in pr and "deletions" in pr else None
+    count, _ = failed_reviews(repo, number, ledger)
     ledger[key] = {"repo": repo, "pr": number, "head": head,
-                   "rounds": failed_reviews(repo, number, ledger)[0],
+                   "rounds": count,
                    "gate": (gate or {}).get("threadId") or (prior.get("gate") if same else None),
                    "lines": lines, "at": prior["at"] if same else time.time()}
     if not removed:
         return (f"#{number}: no fix round, the round cap is on coordq status, "
                 "the old decisions item could not be taken off the board")
-    return (f"#{number}: no fix round after {GATE_ROUND_CAP} failed reviews, "
+    return (f"#{number}: no fix round after {count} failed reviews, "
             "the round cap is on coordq status")
 
 
