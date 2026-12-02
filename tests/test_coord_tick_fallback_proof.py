@@ -68,12 +68,12 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             }
             with patch.dict(os.environ, env):
                 models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded")
-                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash-1017"}, reason="service_overloaded")
                 self.assertEqual(
                     tick.candidate_models(),
-                    ["claude-team/claude-sonnet-5-5"],
+                    ["morph/morph-dsv41flash-1017", "claude-team/claude-sonnet-5-5"],
                 )
                 # When every candidate is cooled, fall back to the full list rather than returning empty.
+                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash-1017"}, reason="service_overloaded")
                 models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="rate_limit")
                 self.assertEqual(
                     tick.candidate_models(),
