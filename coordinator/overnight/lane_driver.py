@@ -3615,7 +3615,7 @@ def check_experiments(ledger, state_dir=None):
 
 
 VERIFY_FIX_WINDOW_HOURS = 72.0
-VERIFY_FAULT_RE = re.compile(r"(?im)^\s*fault(?:\s+signature)?\s*:\s*(.*?)\s*$")
+VERIFY_FAULT_RE = re.compile(r"(?im)^[ \t]*fault(?:[ \t]+signature)?[ \t]*:[ \t]*([^\r\n]*)$")
 _VERIFY_FIELDS = ("before_count", "before_rate", "after_count", "after_rate", "after_hours", "window_hours", "reason")
 
 
@@ -3653,9 +3653,11 @@ def _verify_journal_state(repo, ticket, head):
     except (OSError, UnicodeDecodeError):
         rows = []
     for row in rows:
-        if row.get("event") != "verify_fix_result" or row.get("repo") != repo or row.get("ticket") != ticket:
+        if not isinstance(row, dict) or row.get("event") != "verify_fix_result" or row.get("repo") != repo or row.get("ticket") != ticket:
             continue
-        data = row.get("data") or {}
+        data = row.get("data")
+        if not isinstance(data, dict):
+            continue
         reopened = reopened or data.get("reopened") is True
         if row.get("head") == head and data.get("verdict") in (verify_fix.FIXED, verify_fix.NOT_FIXED):
             done = data["verdict"]
@@ -3683,6 +3685,7 @@ def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
     win_h = VERIFY_FIX_WINDOW_HOURS if window_hours is None else window_hours
     if isinstance(win_h, bool) or not isinstance(win_h, (int, float)) or not math.isfinite(win_h) or win_h <= 0:
         raise ValueError(f"invalid verify_fix window_hours: {win_h!r}")
+    active_repos = {r for r in (*LANE_REPOS, *MERGE_REPOS) if merge_mode(r, CFG.get(r) or {}) != "ascend"}
     for key in sorted(k for k in ledger if isinstance(k, str) and k.startswith("verify-fix:")):
         entry = ledger.get(key)
         if not isinstance(entry, dict) or entry.get("status") != "pending":
@@ -3690,8 +3693,10 @@ def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
         repo, raw_ticket, pr, head = entry.get("repo"), entry.get("ticket"), entry.get("pr"), entry.get("head")
         try:
             ticket = verify_fix.parse_ticket(raw_ticket)
-            if not isinstance(repo, str) or not verify_fix.REPO_RE.match(repo) or ticket is None:
+            if not isinstance(repo, str) or not verify_fix.REPO_RE.match(repo) or ticket is None or not isinstance(head, str) or not head:
                 raise ValueError(f"invalid verify-fix entry: {repo!r} #{raw_ticket!r}")
+            if key != f"verify-fix:{repo}#{ticket}:{head}":
+                raise ValueError(f"mismatched verify-fix key: {key!r}")
             merged_at = verify_fix.parse_ts(entry.get("merged_at"))
         except ValueError as exc:
             if not DRY:
@@ -3699,6 +3704,8 @@ def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
                              ticket=raw_ticket if isinstance(raw_ticket, int) and not isinstance(raw_ticket, bool) else None,
                              pr=pr, head=head, verdict="error", reopened=False, error=str(exc))
                 ledger[key] = {**entry, "status": "error", "error": str(exc)}
+            continue
+        if repo not in active_repos:
             continue
         if now_ts - merged_at < win_h * 3600.0:
             continue

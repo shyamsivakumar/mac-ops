@@ -31,13 +31,14 @@ EXIT=1
 test_fixed_ticket_journaled_and_left_closed_once ... ok
 test_not_fixed_reopened_once_with_numbers_no_reopen_loop ... ok
 test_run_pass_multi_repo_tickets_and_dry_run_writes_nothing ... ok
+test_self_review_guards_empty_fault_non_dict_journal_key_and_repo_scope ... ok
 test_settle_merged_prs_records_merged_at_for_verify_fix ... ok
 test_ticket_without_fault_line_is_skipped ... ok
 test_too_early_never_reopens_and_retries_on_mid_wait_state_change ... ok
 test_verify_fix_error_journaled_and_partial_failure_isolates_tickets ... ok
 
 ----------------------------------------------------------------------
-Ran 7 tests in 1.474s
+Ran 8 tests in 3.149s
 
 OK
 ```

@@ -348,11 +348,15 @@ class VerifyFixWiredProofTest(unittest.TestCase):
         self.assertEqual([r for r in _journal_rows(self.jdir) if r.get("event") == "verify_fix_result"], [])
         self.assertEqual(_read_gh_calls(self.gh_log), [])
 
-        # Live run_pass invokes check_verify_fixes across all repos
-        snapshot = {"tickets": [], "repos": {}}
-        with patch.object(lane, "LANE_REPOS", []), patch.object(lane, "MERGE_REPOS", []), \
+        # Live run_pass invokes check_verify_fixes across active repos
+        snapshot = {"tickets": [], "repos": {REPO: {"prs": [], "issues": []}, REPO2: {"prs": [], "issues": []}}}
+        cfg = {REPO: {"key": "MO", "build": "here"}, REPO2: {"key": "SRW", "build": "here"}}
+        with patch.object(lane, "LANE_REPOS", [REPO, REPO2]), patch.object(lane, "MERGE_REPOS", []), \
+             patch.object(lane, "CFG", cfg), \
              patch.object(lane, "watchdog"), patch.object(lane, "drift_ff"), \
              patch.object(lane, "board_snapshot", return_value=snapshot), \
+             patch.object(lane, "busy", return_value=""), \
+             patch.object(lane, "settle_merged_prs"), \
              patch.object(lane, "recover_dead_runs"), patch.object(lane, "settle_idle_completed"), \
              patch.object(lane, "stall_receipts", return_value={}), \
              patch.object(lane, "check_experiments"), \
@@ -390,6 +394,51 @@ class VerifyFixWiredProofTest(unittest.TestCase):
         self.assertEqual(ledger[vkey]["status"], "pending")
         self.assertEqual(ledger[vkey]["merged_at"], merged_ts)
         self.assertEqual(ledger[vkey]["ticket"], 300)
+
+    def test_self_review_guards_empty_fault_non_dict_journal_key_and_repo_scope(self):
+        # 1) Empty Fault: followed by another line must not consume the next line
+        self.assertIsNone(lane.parse_fault_signature("Fault:\nmerge_failed\n"))
+        self.assertIsNone(lane.parse_fault_signature("Fault:   \t\nround_cap\n"))
+        self.assertEqual(lane.parse_fault_signature("  Fault:\tround_cap  \nother"), "round_cap")
+
+        # 2) Non-dict JSON lines (null, []) and non-dict data in journal must not abort verification
+        head = "4" * 40
+        _write_jsonl(self.jdir / "events-2026-12.jsonl", [
+            "null",
+            "[]",
+            json.dumps({"v": 1, "ts": BASE_TS, "event": "verify_fix_result", "repo": REPO, "ticket": 401, "head": head, "data": []}),
+            _row(BASE_TS - 24 * 3600, "round_cap"),
+        ])
+
+        # 3) Mismatched ledger key vs entry is journaled as error; out-of-scope/Ascend repos are skipped without gh calls
+        ledger = {
+            f"verify-fix:{REPO}#400:{head}": {
+                "repo": REPO, "pr": 400, "head": head, "ticket": 999,
+                "merged_at": BASE_TS, "status": "pending",
+            },
+            f"verify-fix:other/unrelated-repo#402:{head}": {
+                "repo": "other/unrelated-repo", "pr": 402, "head": head, "ticket": 402,
+                "merged_at": BASE_TS, "status": "pending",
+            },
+            f"verify-fix:ascend/action-underwriting-hub#403:{head}": {
+                "repo": "ascend/action-underwriting-hub", "pr": 403, "head": head, "ticket": 403,
+                "merged_at": BASE_TS, "status": "pending",
+            },
+        }
+        lane.record_verify_fix(REPO, 401, head, "401", ledger, merged_at=BASE_TS)
+        reader, view_calls = self._issue_reader({
+            (REPO, 401): {"body": "Fault: round_cap\n", "state": "CLOSED"},
+        })
+        with patch.object(lane, "read_json", side_effect=reader):
+            lane.check_verify_fixes(ledger, now=BASE_TS + 72 * 3600)
+
+        self.assertEqual(ledger[f"verify-fix:{REPO}#400:{head}"]["status"], "error")
+        self.assertEqual(ledger[f"verify-fix:other/unrelated-repo#402:{head}"]["status"], "pending")
+        self.assertEqual(ledger[f"verify-fix:ascend/action-underwriting-hub#403:{head}"]["status"], "pending")
+        self.assertEqual(ledger[f"verify-fix:{REPO}#401:{head}"]["status"], vf.FIXED)
+        self.assertEqual(len(view_calls), 1)
+        self.assertEqual(view_calls[0][0][3], "401")
+        self.assertEqual(_read_gh_calls(self.gh_log), [])
 
 
 if __name__ == "__main__":
