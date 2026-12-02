@@ -524,7 +524,9 @@ def reconcile(decisions, active, managed=None):
 
 def write_board(path, board):
     """Replace the board from a temporary file of this writer's own."""
-    temporary = Path(f"{path}.{os.getpid()}.tmp")
+    # One temporary file per write: lane workers are threads of one process (MO-1469),
+    # so a pid-only name let two writers share and clobber one file and drop a card.
+    temporary = Path(f"{path}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp")
     try:
         temporary.write_text(json.dumps(board, indent=1))
         os.replace(temporary, path)

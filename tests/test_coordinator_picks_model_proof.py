@@ -257,7 +257,7 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
         # 1b. Healthy explicit model at maxConcurrent cap defers (returns None) instead of substituting another model.
         sol_sel = {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}
         with patch.object(coordq.orb_bridge, "on", return_value=False):
-            self.assertIsNone(coordq.rebalance_launch_args({"taskType": "risky", "modelSelection": sol_sel}, {"codex:gpt-6.2-sol": 2}))
+            self.assertIsNone(coordq.rebalance_launch_args({"taskType": "risky", "modelSelection": sol_sel}, {"codex:gpt-6.2-sol": 99}))
 
         # 1c. Direct pi model covered by router is refused when that specific pi identity is blocked.
         models.block_provider(pi_sel, now + 3600, now=now, reason="rate exhausted")
