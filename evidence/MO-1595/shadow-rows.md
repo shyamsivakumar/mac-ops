@@ -23,10 +23,12 @@ the journal did not record those values for each launch. The chooser selected th
 `python3 -m unittest tests.test_router_shadow_default_proof` runs the final
 `coordq.call` path with a stubbed launcher. On origin/main
 `c434b2662987fdf451c44499baa17d7409fca9b9`, it reached the transport with
-`default` and failed to find `router-shadow.jsonl`. On the branch, all 11
-tests pass. The launch test checks one row each for explicit and automatic
-selection, ticket attribution, the learned alternative and its active load,
-and the exact model sent to the transport.
+`default` and failed to find `router-shadow.jsonl`. On the branch, all 15
+tests pass. They check one row each for explicit and automatic selection,
+ticket attribution, the learned alternative and its active load, and the
+exact model sent to the transport. They also cover local refusal before
+transport, provider refusal after an outbound attempt, a fresh start missing
+from the active census, and a full disk that rejects both output writes.
 
 ## Live collection
 

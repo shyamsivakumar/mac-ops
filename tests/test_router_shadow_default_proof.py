@@ -4,6 +4,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,7 +29,7 @@ class RouterShadowDefaultProof(unittest.TestCase):
         self.shadow = self.home / ".local/state/coordinator/router-shadow.jsonl"
         environment = patch.dict(os.environ, {
             "COORDQ_TICKETS_CONFIG": str(self.config), "COORDQ_DIR": str(self.home),
-            "COORD_JOURNAL_DIR": str(self.shadow.parent),
+            "COORD_JOURNAL_DIR": str(self.shadow.parent / "journal"),
             "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
         })
         environment.start()
@@ -50,20 +51,26 @@ class RouterShadowDefaultProof(unittest.TestCase):
     def read_rows(self):
         return [json.loads(line) for line in self.shadow.read_text().splitlines()]
 
-    def launch(self, ticket, selection, active_counts=None):
+    def launch(self, ticket, selection, active_counts=None, *, transport_rc=0, project=None):
         args = {"taskType": "standard", "clientRequestId": f"ticket:example/repo#{ticket}:a1"}
         if selection is not None:
             args["modelSelection"] = selection
-        with patch.object(coordq.orb_bridge, "on", return_value=False), \
+        completed = subprocess.CompletedProcess([], transport_rc, "{}", "provider refused")
+        with patch.object(coordq.orb_bridge, "on", return_value=project is not None), \
                 patch.object(coordq.model_list, "blocked_identities", return_value=set()), \
                 patch.object(coordq, "TICKETS_CONFIG", str(self.config)), \
                 patch.object(coordq, "LAST_ACTIVE_COUNTS", active_counts), \
                 patch.object(route.models, "in_order", return_value=self.candidates), \
                 patch.object(route, "signals", return_value=self.results), \
-                patch.object(coordq, "t3_call", return_value=(0, "{}")) as send:
-            self.assertEqual(coordq.call("t3_thread_launch", args), (0, "{}"))
+                patch.object(coordq.subprocess, "run", return_value=completed) as send:
+            result = coordq.call("t3_thread_launch", args, project=project)
+        if project == {}:
+            self.assertEqual(result, (1, "orb dispatch cannot resolve the project identity; local start refused"))
+            send.assert_not_called()
+            return None
+        self.assertEqual(result, (transport_rc, "provider refused" if transport_rc else "{}"))
         send.assert_called_once()
-        return send.call_args.args[1]["modelSelection"]
+        return json.loads(send.call_args.kwargs["input"])["modelSelection"]
 
     def test_explicit_and_automatic_launch_each_write_one_row(self):
         default = {"instanceId": "cursor", "model": "default"}
@@ -90,6 +97,68 @@ class RouterShadowDefaultProof(unittest.TestCase):
         self.config.write_text('{"routerShadow":"off"}')
         self.assertEqual(self.launch(2, default), default)
         self.assertFalse(self.shadow.exists())
+
+    def test_orb_local_refusal_skips_shadow(self):
+        default = {"instanceId": "cursor", "model": "default"}
+        self.assertIsNone(self.launch(1, default, project={}))
+        self.assertEqual(list(self.shadow.parent.rglob("router-shadow.jsonl")), [])
+
+    def test_provider_refusal_records_the_outbound_attempt(self):
+        default = {"instanceId": "cursor", "model": "default"}
+        self.assertEqual(self.launch(1, default, transport_rc=1), default)
+        row, = self.read_rows()
+        self.assertEqual((row["ticket"], row["chosen"]), ("example/repo#1", "default"))
+
+    def test_dispatch_counts_starts_missing_from_the_census(self):
+        terra = {"instanceId": "codex", "model": "gpt-6.1-terra"}
+        default = {"instanceId": "cursor", "model": "default"}
+        self.results[-1]["data"]["cost_usd"] = 2
+        alternatives = [entry for entry in self.candidates if entry["id"] != "cursor"]
+        self.assertEqual(route.choose("standard", alternatives, self.results)["id"], "terra")
+        items = [
+            {"id": number, "tool": "t3_thread_launch", "title": f"Ticket {number}", "priority": 0,
+             "attempts": 0, "args": {
+                 "taskType": "standard", "clientRequestId": f"ticket:example/repo#{number}:a1",
+                 "modelSelection": selection,
+             }}
+            for number, selection in enumerate((terra, default), 1)
+        ]
+        sent = []
+
+        def transport(command, *, input, **_kwargs):
+            self.assertEqual(command[2], "t3_thread_launch")
+            sent.append(json.loads(input)["modelSelection"])
+            return subprocess.CompletedProcess(command, 0, json.dumps({"threadId": f"T-{len(sent)}"}), "")
+
+        with patch.object(coordq, "DIR", str(self.home)), \
+                patch.object(coordq, "TICKETS_CONFIG", str(self.config)), \
+                patch.object(coordq, "kill_switch_on", return_value=False), \
+                patch.object(coordq, "cap", return_value=6), \
+                patch.object(coordq, "live", return_value=0), \
+                patch.object(coordq, "active_thread_ids", return_value=set()), \
+                patch.object(coordq, "launch_statuses", return_value={}), \
+                patch.object(coordq, "log"), \
+                patch.object(coordq.journal, "emit", return_value=True), \
+                patch.object(coordq.orb_bridge, "on", return_value=False), \
+                patch.object(route.models, "in_order", return_value=self.candidates), \
+                patch.object(route, "signals", return_value=self.results), \
+                patch.object(coordq.subprocess, "run", side_effect=transport):
+            coordq.save({"items": items, "reserved": {}, "reservedThreads": {}})
+            coordq.drain()
+        self.assertEqual(sent, [terra, default])
+        written, = self.shadow.parent.rglob("router-shadow.jsonl")
+        row, = map(json.loads, written.read_text().splitlines())
+        self.assertEqual((row["ticket"], row["would_pick"]), ("example/repo#2", "claude-sonnet-5-5"))
+
+    def test_disk_full_in_both_shadow_and_diagnostic_still_sends_default(self):
+        default = {"instanceId": "cursor", "model": "default"}
+        stderr = io.StringIO()
+        with patch.object(route.os, "write", side_effect=OSError(28, "disk full")), \
+                patch.object(stderr, "write", side_effect=OSError(28, "disk full")) as diagnostic, \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(self.launch(1, default), default)
+        diagnostic.assert_called_once()
+        self.assertEqual(self.shadow.read_text(), "")
 
     def test_one_row_uses_learned_rank_and_returns_default(self):
         self.assertEqual(route.choose("standard", self.candidates, self.results, now=100)["id"], "cursor")

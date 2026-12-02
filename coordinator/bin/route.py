@@ -188,9 +188,8 @@ def shadow_default(task_type, chosen, rows, *, ticket=None, request_id=None, can
         line = (json.dumps({"ts": now, "ticket": ticket, "task_type": task_type, "chosen": chosen,
                             "would_pick": would_pick, "why": why or {"outcome": "no eligible non-default model"}},
                            allow_nan=False) + "\n").encode("utf-8")
-        state_dir = os.environ.get("COORD_JOURNAL_DIR")
-        state = Path(state_dir) if state_dir else Path(journal.DEFAULT_DIR).expanduser().parent
-        path = state / "router-shadow.jsonl"
+        journal_dir = Path(os.environ.get("COORD_JOURNAL_DIR") or journal.DEFAULT_DIR).expanduser()
+        path = journal_dir.with_name("router-shadow.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW
         fd = os.open(path, flags, 0o600)
@@ -205,7 +204,10 @@ def shadow_default(task_type, chosen, rows, *, ticket=None, request_id=None, can
         finally:
             os.close(fd)
     except (OSError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
-        print(f"router-shadow: could not record launch ({type(exc).__name__})", file=sys.stderr)
+        try:
+            print(f"router-shadow: could not record launch ({type(exc).__name__})", file=sys.stderr)
+        except (OSError, ValueError):
+            pass
     return chosen
 
 
