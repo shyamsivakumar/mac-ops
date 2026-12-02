@@ -1027,9 +1027,14 @@ def start(args, prio, ledger, lkey):
     return out
 
 
-def pr_action_skip(repo, number):
-    pr = open_prs(repo).get(number) or read_json(
-        ["gh", "pr", "view", str(number), "-R", repo, "--json", PR_FIELDS], fresh=True)
+def pr_action_skip(repo, number, fresh=False):
+    try:
+        pr = (None if fresh else open_prs(repo).get(number)) or read_json(
+            ["gh", "pr", "view", str(number), "-R", repo, "--json", PR_FIELDS], fresh=True)
+    except ApiBudgetExhausted:
+        raise
+    except (RuntimeError, ValueError, subprocess.SubprocessError, OSError):
+        pr = {}
     pr = pr if isinstance(pr, dict) else {}
     branches = [pr.get(field) for field in ("headRefName", "baseRefName")]
     if any(not isinstance(branch, str) or not branch for branch in branches):
@@ -1459,11 +1464,13 @@ def clear_gate_round_decision(repo, number, ledger):
     """
     ledger.pop(f"roundcap:{repo}#{number}", None)
     lkey = f"rounds-decision:{repo}#{number}"
-    alarm_id = gate_round_item(repo, number, "")["id"]
-    if lkey not in ledger and (DRY or not (card_on_board(alarm_id) or alarms._has_alarm(DECISIONS_PATH, alarm_id))):
-        return True
-    if not DRY and alarms.route_update(DECISIONS_PATH, alarm_id, "remove") != "wrote":
-        return lkey not in ledger
+    if lkey not in ledger:
+        alarm_id = gate_round_item(repo, number, "")["id"]
+        if DRY or not (card_on_board(alarm_id) or alarms._has_alarm(DECISIONS_PATH, alarm_id)):
+            return True
+    item = gate_round_item(repo, number, "")
+    if not DRY and alarms.route_update(DECISIONS_PATH, item["id"], "remove") != "wrote":
+        return False
     ledger.pop(lkey, None)
     return True
 
@@ -2105,22 +2112,26 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     pr = next((p for p in SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", []) if p["number"] == number), {})
     if pr.get("state") != "OPEN":
         return None
-    current_pr, skip = pr_action_skip(repo, number)
-    if current_pr.get("state") in ("MERGED", "CLOSED"):
-        if DRY:
-            return None
-        withdraw_decision(f"prompt-merge-{CFG[repo]['key']}-{number}")
-        _, builder = builder_thread(repo, current_pr.get("body") or pr.get("body") or "")
-        if not builder or f"ticket-settled:{builder}" in ledger:
-            return None
-        thread = (read_thread({"threadId": builder, "limit": 1}, {}) or {}).get("thread") or {}
-        if (not thread.get("settled") and thread.get("status") in {"completed", "failed", "interrupted"}
-                and _thread_matches_pr(thread, repo, number, pr.get("headRefName"))
-                and all(p.get("repository") == repo and p.get("number") == number
-                        for p in thread.get("pullRequests") or [])):
-            settle_dead_run(builder, ledger)
-        return None
+    current_pr, skip = pr_action_skip(repo, number, fresh=True)
     if skip:
+        if current_pr.get("state") in ("MERGED", "CLOSED"):
+            if DRY:
+                return None
+            # The pull request says it is settled, so its merge ask is
+            # answered by whoever settled it. A state that did not come back
+            # says nothing, so the card stays: an unread state is not a
+            # closed pull request.
+            withdraw_decision(f"prompt-merge-{CFG[repo]['key']}-{number}")
+            _, builder = builder_thread(repo, current_pr.get("body") or pr.get("body") or "")
+            if not builder or f"ticket-settled:{builder}" in ledger:
+                return None
+            thread = (read_thread({"threadId": builder, "limit": 1}, {}) or {}).get("thread") or {}
+            if (not thread.get("settled") and thread.get("status") in {"completed", "failed", "interrupted"}
+                    and _thread_matches_pr(thread, repo, number, pr.get("headRefName"))
+                    and all(p.get("repository") == repo and p.get("number") == number
+                            for p in thread.get("pullRequests") or [])):
+                settle_dead_run(builder, ledger)
+            return None
         return skip
     pr = {**pr, **current_pr}
     head, body = pr["headRefOid"], pr.get("body") or ""
@@ -2181,6 +2192,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                      f"journal-held:{repo}#{number}:{head}:split", reason="split")
         return gate_split_decision(repo, number, head)
     if verdict == "PASS":
+        clear_gate_round_decision(repo, number, ledger)
         return merge_passed_pr(repo, number, head, pr, "" if closed else issue, gate, ledger)
     if verdict == "FAIL":
         # The failed review in hand is one after the reviews the pull

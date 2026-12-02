@@ -6,6 +6,8 @@ The December 2 lanes log contained 68 copies of `DEAD …97d0d35b…: coordinato
 
 `python3 -m unittest tests.test_dead_run_settles_proof` ran with the same fixture on detached `origin/main` at `28bacb5f572b857850392f24fe612d786dcac204` and on the fix.
 
-- Main exited 1 with `Ran 9 tests` and `FAILED (failures=7, errors=2)`. The three-pass case printed the `DEAD` line on the second and third passes, a closed PR returned `skip #20: PR is merged or closed`, and both alarm cards stayed on the board after recovery.
-- The fix exited 0 with `Ran 9 tests` and `OK`. Three passes produced one warning, one owner card and one journal raise. The closed and merged cases settled the builder. The 24-hour test kept the thread while a second comparable PR was open and settled it once the second PR merged.
+- Main exited 1 with `Ran 16 tests` and `FAILED (failures=13, errors=3)`. The three-pass case printed the `DEAD` line on the second and third passes, a closed PR still returned `#20: waiting for gatekeep to gate head aaaaaaaa` from a stale open list, and both alarm cards stayed on the board after recovery.
+- The fix exited 0 with `Ran 16 tests` and `OK`. Three passes produced one warning, one owner card and one journal raise. The closed and merged cases settled the builder. The 24-hour test kept the thread while a second comparable PR was open and settled it once the second PR merged.
 - The fixtures exercise the production lane recovery, per-PR action, gate-round withdrawal, and overnight stall writer. They use temporary board and journal files and simulate GitHub and T3 responses.
+
+The same fixture covers the fixes from the builder review. It checks an empty T3 settlement response, a second PR visible only in the detailed thread, an unread PR whose expiry has not started, and a gate PASS that still needs human merge approval. When the board cannot publish before closure, the independent journal report is retained.

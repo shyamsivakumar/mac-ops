@@ -32,7 +32,9 @@ class DeadRunSettlesProof(unittest.TestCase):
         self.thread = {"threadId": THREAD, "title": "fixture", "worktreePath": "/fixture",
                        "status": "failed", "pullRequests": [{"repository": REPO, "number": PR}]}
         self.prs = {PR: self.pr("OPEN")}
+        self.detail = self.thread
         self.settled = []
+        self.settle_reply = {"sequence": 1}
         self.ledger = {}
         patches = ExitStack()
         self.addCleanup(patches.close)
@@ -61,11 +63,12 @@ class DeadRunSettlesProof(unittest.TestCase):
             statuses = args.get("statuses")
             return {"threads": [self.thread] if statuses is None or self.thread["status"] in statuses else []}
         if tool == "t3_thread_read":
-            return {"thread": self.thread}
+            return {"thread": self.detail}
         if tool == "t3_thread_organize":
             self.assertEqual(args, {"threadId": THREAD, "action": "settle"})
-            self.settled.append(args["threadId"])
-            return {"sequence": 1}
+            if "sequence" in self.settle_reply:
+                self.settled.append(args["threadId"])
+            return self.settle_reply
         self.fail(f"unexpected T3 call {tool}")
 
     def pr(self, state, number=PR):
@@ -116,7 +119,7 @@ class DeadRunSettlesProof(unittest.TestCase):
     def test_failed_and_malformed_pr_reads_retry_without_printing_again(self):
         self.prs[PR] = subprocess.TimeoutExpired(["gh", "pr", "view"], 1)
         self.assertIn("state unread", self.pass_once())
-        self.prs[PR] = {"state": None}
+        self.prs[PR] = {"state": "OPEN"}
         self.assertEqual(self.pass_once(), "")
         self.assertEqual(len(self.events("alarm_raised")), 1)
         self.assertFalse(self.settled)
@@ -172,9 +175,91 @@ class DeadRunSettlesProof(unittest.TestCase):
         snapshot = {"repos": {REPO: {"prs": [self.pr("OPEN")], "issues": []}}}
         with patch.object(lane, "SNAPSHOT", snapshot), patch.object(
             lane, "builder_thread", return_value=(None, THREAD),
+        ), patch.object(lane, "open_prs", return_value={PR: self.pr("OPEN")}), patch.multiple(
+            lane, prereview_findings=lambda *_: None, gate_verdict=lambda *_: ("absent", None, ""),
+            scope_refused=lambda *_: False,
         ):
             self.assertIsNone(lane.act_on_pr(REPO, PR, self.ledger))
         self.assertEqual(self.settled, [THREAD])
+
+    def test_unread_time_does_not_count_towards_expiry(self):
+        with patch.object(lane.time, "time", return_value=1000) as clock:
+            self.prs[PR] = []
+            self.assertIn("state unread", self.pass_once())
+            clock.return_value += 24 * 3600
+            self.prs[PR] = self.pr("OPEN")
+            self.assertEqual(self.pass_once(), "")
+            self.assertFalse(self.settled)
+            clock.return_value += 24 * 3600
+            self.assertEqual(self.pass_once(), "")
+            self.assertEqual(self.settled, [THREAD])
+
+    def test_malformed_settlement_receipt_leaves_alarm_for_retry(self):
+        self.pass_once()
+        self.prs[PR] = self.pr("CLOSED")
+        self.settle_reply = {}
+        self.assertEqual(self.pass_once(), "")
+        self.assertFalse(self.settled)
+        self.assertEqual(len(self.items()), 1)
+        self.settle_reply = {"sequence": 1}
+        self.assertEqual(self.pass_once(), "")
+        self.assertEqual(self.settled, [THREAD])
+        self.assertEqual(self.items(), [])
+
+    def test_detail_link_keeps_builder_with_another_open_pr(self):
+        self.prs[PR] = self.pr("MERGED")
+        self.prs[PR + 1] = self.pr("OPEN", PR + 1)
+        self.detail = {**self.thread, "status": "completed", "linkedPullRequest": {
+            "repository": REPO, "number": PR + 1, "headSha": HEAD,
+        }}
+        self.thread["status"] = "completed"
+        self.assertEqual(self.pass_once(), "")
+        self.assertFalse(self.settled)
+        self.prs[PR + 1] = self.pr("CLOSED", PR + 1)
+        self.assertEqual(self.pass_once(), "")
+        self.assertEqual(self.settled, [THREAD])
+
+    def test_idle_sweep_leaves_open_builder_to_pr_recovery(self):
+        self.thread["status"] = "completed"
+        with patch.object(lane, "idle_completed_threads", return_value=[self.thread]):
+            lane.settle_idle_completed(self.ledger)
+        self.assertFalse(self.settled)
+
+    def test_initial_publication_failure_still_journals_before_closure(self):
+        self.owner.write_text("broken board")
+        self.pass_once()
+        self.prs[PR] = self.pr("CLOSED")
+        self.assertEqual(self.pass_once(), "")
+        self.assertEqual(self.settled, [THREAD])
+        self.assertEqual(len(self.events("dead_run_reported")), 1)
+
+    def test_manual_thread_with_terminal_link_is_rechecked(self):
+        with patch.object(lane, "stall_receipts", return_value={}), patch.object(
+            lane, "dead_reference", return_value={"kind": "pr", "state": "open"},
+        ) as read:
+            self.assertIn("flagged once", self.pass_once())
+            self.thread["pullRequests"][0]["state"] = "closed"
+            read.return_value = {"kind": "pr", "state": "closed", "merged": False}
+            self.assertEqual(self.pass_once(), "")
+            self.assertEqual(self.settled, [THREAD])
+
+    def test_gate_pass_withdraws_alarm_before_human_merge_hold(self):
+        lane.publish_decision(lane.gate_round_item(REPO, PR, HEAD))
+        with patch.object(lane.alarms, "route_update", return_value="failed"):
+            self.assertFalse(lane.clear_gate_round_decision(REPO, PR, self.ledger))
+        self.assertEqual(len(self.items()), 1)
+
+        def hold_merge(*_):
+            self.assertEqual(self.items(), [])
+            return "wait for human approval"
+
+        snapshot = {"repos": {REPO: {"prs": [self.pr("OPEN")], "issues": []}}}
+        with patch.multiple(
+            lane, SNAPSHOT=snapshot, builder_thread=lambda *_: (None, THREAD),
+            prereview_findings=lambda *_: None, gate_verdict=lambda *_: ("PASS", None, ""),
+            merge_passed_pr=hold_merge,
+        ):
+            self.assertEqual(lane.act_on_pr(REPO, PR, self.ledger), "wait for human approval")
 
     def test_ledgerless_gate_round_withdraws_and_can_raise_again(self):
         item = lane.gate_round_item(REPO, PR, HEAD)
