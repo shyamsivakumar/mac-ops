@@ -5087,14 +5087,14 @@ def router_build():
         resolved, refusal = queue.with_model({"taskType": task_type})
         exact(refusal, None)
         exact(resolved["modelSelection"], expected)
-    # A payload that still names a direct `pi` Morph model is mapped, not refused.
-    for task_type, model, expected in [("standard", "morph/morph-dsv41flash", "task/standard"),
-                                       ("rca", "morph/morph-dsv41flash-1017", "task/rca"),
-                                       ("fix", "morph/morph-dsv41flash", "task/standard")]:
+    # MO-1447: an explicit direct `pi` Morph model is kept as given, not rewritten to the router.
+    for task_type, model in [("standard", "morph/morph-dsv41flash"),
+                             ("rca", "morph/morph-dsv41flash-1017"),
+                             ("fix", "morph/morph-dsv41flash")]:
         resolved, refusal = queue.with_model({"taskType": task_type,
                                               "modelSelection": {"instanceId": "pi", "model": model}})
         exact(refusal, None)
-        exact(resolved["modelSelection"], {"instanceId": "router", "model": expected})
+        exact(resolved["modelSelection"], {"instanceId": "pi", "model": model})
     # A router selection is accepted and resolved for the task type.
     resolved, refusal = queue.with_model({"taskType": "rca",
                                           "modelSelection": {"instanceId": "router", "model": "task/standard"}})

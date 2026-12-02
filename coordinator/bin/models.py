@@ -327,15 +327,14 @@ def _raw_expiry(entry):
     return math.inf if until is None else until
 
 def _norm_blocked(blocked, now, a):
-    for k, v in sorted(blocked.items()):
-        if expiry(v, a) <= now: print(f"models: dropped expired block {k}", file=sys.stderr)
+    [print(f"models: dropped expired block {k}", file=sys.stderr) for k, v in sorted(blocked.items()) if expiry(v, a) <= now]
     return {k: ({**(v if isinstance(v, dict) else {}), "expires_at": expiry(v, a)} if _raw_expiry(v) == math.inf else v) for k, v in blocked.items() if expiry(v, a) > now}
 def _file_anchor(path, now):
     try: return min(os.path.getmtime(path), now)
     except OSError: return now
 def expiry(entry, now=None):
-    exp, started = _raw_expiry(entry), _finite_number(entry.get("blocked_at")) if isinstance(entry, dict) else None
-    return exp if exp != math.inf else (started if started and started > 0 else (time.time() if now is None else now)) + MANUAL_BLOCK_SECONDS
+    exp, s = _raw_expiry(entry), _finite_number(entry.get("blocked_at")) if isinstance(entry, dict) else None
+    return exp if exp != math.inf else (s if s and s > 0 else (time.time() if now is None else now)) + MANUAL_BLOCK_SECONDS
 
 
 def known_identities(table=None):
@@ -369,21 +368,15 @@ def blocked_identities(table=False):
     unreadable list must never free a provider that was blocked on purpose."""
     return set(active_blocks(table=table))
 def active_blocks(table=False, now=None):
-    now, fp = time.time() if now is None else now, blocked_path()
-    blocked, a = read_blocked_file(fp)["blocked"], _file_anchor(fp, now)
+    now, fp = time.time() if now is None else now, blocked_path(); blocked, a = read_blocked_file(fp)["blocked"], _file_anchor(fp, now)
     if any(expiry(v, a) <= now for v in blocked.values()):
         try:
             with open(fp + ".lock", "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                data = read_blocked_file(fp)
-                kept = _norm_blocked(data["blocked"], now, _file_anchor(fp, now))
-                if len(kept) != len(data["blocked"]): data["blocked"] = kept; write_blocked(fp, data, now)
-                blocked = kept
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); data = read_blocked_file(fp); blocked = _norm_blocked(data["blocked"], now, _file_anchor(fp, now))
+                if len(blocked) != len(data["blocked"]): data["blocked"] = blocked; write_blocked(fp, data, now)
         except (OSError, ModelsError): blocked = _norm_blocked(blocked, now, a)
-    keys = set(blocked) if table is None else set(blocked) & known_identities(table or None)
-    return {k: blocked[k] for k in keys}
-def block_reason(selection, table=None):
-    e = active_blocks(table=table).get(identity(selection)); return e["reason"] if isinstance(e, dict) and nonempty_string(e.get("reason")) else None
+    return {k: blocked[k] for k in (set(blocked) if table is None else set(blocked) & known_identities(table or None))}
+def block_reason(selection, table=None): e = active_blocks(table=table).get(identity(selection)); return e["reason"] if isinstance(e, dict) and nonempty_string(e.get("reason")) else None
 
 
 def blocked_at(entry):
@@ -545,9 +538,7 @@ def due_cooldown_probes(now=None):
 
 
 def write_blocked(file_path, data, now=None):
-    if isinstance(data, dict) and isinstance(data.get("blocked"), dict):
-        a = _file_anchor(file_path, time.time() if now is None else now)
-        data = {**data, "blocked": {k: ({**(v if isinstance(v, dict) else {}), "expires_at": expiry(v, a)} if _raw_expiry(v) == math.inf else v) for k, v in data["blocked"].items()}}
+    if isinstance(data, dict) and isinstance(data.get("blocked"), dict): a = _file_anchor(file_path, time.time() if now is None else now); data = {**data, "blocked": {k: ({**(v if isinstance(v, dict) else {}), "expires_at": expiry(v, a)} if _raw_expiry(v) == math.inf else v) for k, v in data["blocked"].items()}}
     try:
         text = json.dumps(data, allow_nan=False)
     except ValueError as e:

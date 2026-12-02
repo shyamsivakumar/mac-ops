@@ -473,8 +473,7 @@ def model_shape_ok(selection):
                  or not selection["model"].startswith("task/")))
 
 
-def explicit_model_ok(selection, task_type=None):
-    return model_shape_ok(selection) and selection["instanceId"] != model_list.ROUTER_INSTANCE and (selection["instanceId"] != "openai-api" or task_type == "review")
+def explicit_model_ok(selection, task_type=None): return model_shape_ok(selection) and selection["instanceId"] != model_list.ROUTER_INSTANCE and (selection["instanceId"] != "openai-api" or task_type == "review")
 def blocked_refusal(ident, task_type, selection=None):
     reason = model_list.block_reason(selection or model_list.selection_of(ident)) or (selection and next((r for s in sorted(model_list.selection_identities(selection, task_list(task_type))) for r in (model_list.block_reason(model_list.selection_of(s)),) if r), None))
     return f"refused: {ident} is blocked{f' ({reason})' if reason else ''}, so taskType {task_type!r} cannot run on it"
@@ -482,27 +481,21 @@ def selection_from_model(value, task_type="fix"):
     if isinstance(value, dict): return value if model_shape_ok(value) else None
     raw = value.strip() if isinstance(value, str) else ""
     if not raw or (":" in raw and "/" not in raw.split(":", 1)[0]): return model_list.selection_of(raw) if raw else None
-    tail = raw.rsplit("/", 1)[-1]
     for ln in ("build", "fix", "panel", "review"):
         for e in model_list.entries(ln):
             if ln == "review" and e["selection"]["instanceId"] == "openai-api": continue
-            if model_list.is_router(e) and any(m == raw or m.rsplit("/", 1)[-1] == tail for m in model_list.chain_models(e)): return model_list.selection_for(e, task_type)
-            if e["selection"]["model"] == raw or e["selection"]["model"].rsplit("/", 1)[-1] == tail: return e["selection"]
+            if model_list.is_router(e) and any(m == raw or m.rsplit("/", 1)[-1] == raw.rsplit("/", 1)[-1] for m in model_list.chain_models(e)): return model_list.selection_for(e, task_type)
+            if e["selection"]["model"] == raw or e["selection"]["model"].rsplit("/", 1)[-1] == raw.rsplit("/", 1)[-1]: return e["selection"]
 def _usable_builder_selection(sel, task_type, allow=None):
     if not model_shape_ok(sel): return None
-    ln, blk = task_list(task_type), model_list.blocked_identities(table=None)
-    allowed = model_list.find(sel, (ln,)) or model_list.router_covers(ln, sel)
+    ln, blk, allowed = task_list(task_type), model_list.blocked_identities(table=None), model_list.find(sel, (task_list(task_type),))
     if (allowed is None and not explicit_model_ok(sel, task_type)) or (allow is not None and not (allow(allowed) if allowed is not None else orb_bridge.supports_selection(sel, list_name=ln))): return None
-    final = model_list.selection_for(allowed, task_type) if allowed is not None and model_list.is_router(allowed) else sel
-    return None if model_list.identity(sel) in blk or model_list.identity(final) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)) else final
+    final = model_list.selection_for(allowed, task_type) if allowed is not None and model_list.is_router(allowed) else sel; return None if model_list.identity(sel) in blk or model_list.identity(final) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)) else final
 def pr_builder_selection(args, task_type, allow=None):
     match = FIX_CHECK_REQUEST.match(str(args.get("clientRequestId") or ""))
     if not match: return None
-    repo, pr_num, head, receipts = (*match.groups(), load_receipts())
-    gt = receipts.get(f"gate:{repo}#{pr_num}:{head}") if head else next((receipts[k] for k in reversed(list(receipts)) if k.startswith(f"gate:{repo}#{pr_num}:")), None)
-    found = (receipts.get(f"builder_selection:{repo}#{pr_num}") or receipts.get(f"builder_model:{repo}#{pr_num}")
-             or next((receipts["model:" + tid] for i in pr_ticket_refs(args.get("title") or "", args.get("message") or "", repo) for tid in (recorded_builder(receipts, repo, int(i)),) if tid and receipts.get("model:" + tid)), None)
-             or (gt and (receipts.get("builder_model:" + gt) or (receipts.get("builder_models:" + gt) or [None])[0])))
+    repo, pr_num, head, r = (*match.groups(), load_receipts()); gt = r.get(f"gate:{repo}#{pr_num}:{head}") if head else next((r[k] for k in reversed(list(r)) if k.startswith(f"gate:{repo}#{pr_num}:")), None)
+    found = r.get(f"builder_selection:{repo}#{pr_num}") or r.get(f"builder_model:{repo}#{pr_num}") or next((r["model:" + tid] for i in pr_ticket_refs(args.get("title") or "", args.get("message") or "", repo) for tid in (recorded_builder(r, repo, int(i)),) if tid and r.get("model:" + tid)), None) or (gt and (r.get("builder_model:" + gt) or (r.get("builder_models:" + gt) or [None])[0]))
     return _usable_builder_selection(selection_from_model(found, task_type), task_type, allow=allow)
 
 
@@ -531,10 +524,7 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
             return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
                           f"but the payload names {sel!r}")
         allowed = model_list.find(sel, (list_name,))
-        if allowed is None:
-            # A caller that still names a direct `pi` Morph model goes through
-            # the router entry, so its launch keeps the in-thread fallback.
-            allowed = model_list.router_covers(list_name, sel)
+
         if allowed is None:
             if explicit_model_ok(sel, task_type):
                 gate = task_type == "review" or str(resolved.get("title", "")).lower().startswith(("gate:", "prereview:"))
@@ -546,15 +536,9 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
             return None, (f"refused: taskType {task_type!r} runs on a model from the {list_name} list, "
                           f"but the payload names {sel!r}")
         final, blk = model_list.selection_for(allowed, task_type) if model_list.is_router(allowed) else sel, model_list.blocked_identities(table=None)
-        if model_list.identity(sel) in blk: return None, blocked_refusal(model_list.identity(sel), task_type, sel)
-        if model_list.entry_blocked(allowed, blk) or model_list.identity(final) in blk: return None, blocked_refusal(model_list.identity(final), task_type, final)
-        if allow is not None and not allow(allowed):
-            if task_type == "panel": return None, f"refused: {model_list.identity(allowed['selection'])} is not available on Amp"
-            allowed = (model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
-                       or (defer and model_list.first_available(list_name, blocked=set(), task_type=task_type, allow=amp_allow(resolved, task_type, project=project, ignore_blocked=True))))
-            if not allowed: return None, f"refused: every Amp-compatible model for taskType {task_type!r} is blocked"
-            resolved["modelSelection"] = model_list.selection_for(allowed, task_type)
-        elif model_list.is_router(allowed): resolved["modelSelection"] = final
+        if model_list.identity(sel) in blk or model_list.entry_blocked(allowed, blk) or model_list.identity(final) in blk: bad = sel if model_list.identity(sel) in blk else final; return None, blocked_refusal(model_list.identity(bad), task_type, bad)
+        if allow is not None and not allow(allowed): return None, f"refused: {model_list.identity(sel)} is not available on Amp"
+        if model_list.is_router(allowed): resolved["modelSelection"] = final
     return resolved, None
 
 
@@ -574,13 +558,13 @@ def rebalance_launch_args(args, active_counts, *, project_out=None):
         if not project: log(f"cannot resolve orb project {args.get('projectId')}, keeping launch queued"); return None
         if project_out is not None: project_out.append(project)
     allow = amp_allow(args, task_type, project=project)
-    allowed = (model_list.find(selection, (list_name,)) or model_list.router_covers(list_name, selection)) if selection else None
+    allowed = model_list.find(selection, (list_name,)) if selection else None
     unsupported = allow is not None and selection is not None and (not allow(allowed) if allowed is not None else not orb_bridge.supports_selection(selection, list_name=list_name))
     blk = model_list.blocked_identities(table=None) if selection else set(); sel_blocked = bool(selection) and (model_list.identity(selection) in blk or (allowed is not None and (model_list.entry_blocked(allowed, blk) or model_list.identity(model_list.selection_for(allowed, task_type)) in blk)))
     reused = None if selection else pr_builder_selection(args, task_type, allow=allow)
     if reused is not None: return {**args, "modelSelection": reused}
-    if selection and not unsupported and not sel_blocked and (allowed is None or not entry_at_cap(allowed, active_counts)):
-        return args
+    if selection and (sel_blocked or unsupported): log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp"); return None
+    if selection: return None if allowed is not None and entry_at_cap(allowed, active_counts) else args
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
     if alt is None or entry_at_cap(alt, active_counts):
         return None

@@ -101,10 +101,12 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
                 self.assertIn("is blocked", ref)
                 self.assertIn(expected_reason, ref)
 
-            # Mid-wait state change: an already-queued explicit selection that becomes blocked reroutes at rebalance.
-            rerouted = coordq.rebalance_launch_args({"taskType": "standard", "modelSelection": neon}, {})
-            self.assertIsNotNone(rerouted)
-            self.assertNotEqual(rerouted["modelSelection"], neon)
+            # Mid-wait state change: an already-queued explicit selection that becomes blocked is refused (not substituted) at rebalance.
+            logged = []
+            with patch.object(coordq, "log", side_effect=logged.append):
+                refused_rb = coordq.rebalance_launch_args({"taskType": "standard", "modelSelection": neon}, {})
+            self.assertIsNone(refused_rb)
+            self.assertTrue(any("quota exhausted" in msg for msg in logged), logged)
 
         # After expiry, blocks are dropped on read, logged to stderr, pruned on disk, and model is accepted again.
         stderr = io.StringIO()
@@ -228,8 +230,21 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
 
     def test_self_review_regressions_pi_block_router_route_legacy_mtime_and_nonfinite(self):
         now = 1_800_000_000.0
-        # 1. Direct pi model covered by router is refused when that specific pi identity is blocked.
+        # 1a. Healthy direct pi model covered by router is kept as direct pi through with_model and rebalance (never rewritten to router).
         pi_sel = {"instanceId": "pi", "model": "morph/morph-dsv41flash"}
+        with patch.object(coordq.orb_bridge, "on", return_value=False):
+            kept_wm, kept_ref = coordq.with_model({"taskType": "standard", "modelSelection": pi_sel})
+            self.assertIsNone(kept_ref)
+            self.assertEqual(kept_wm["modelSelection"], pi_sel)
+            kept_rb = coordq.rebalance_launch_args(kept_wm, {})
+            self.assertEqual(kept_rb["modelSelection"], pi_sel)
+
+        # 1b. Healthy explicit model at maxConcurrent cap defers (returns None) instead of substituting another model.
+        sol_sel = {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}
+        with patch.object(coordq.orb_bridge, "on", return_value=False):
+            self.assertIsNone(coordq.rebalance_launch_args({"taskType": "risky", "modelSelection": sol_sel}, {"codex:gpt-6.2-sol": 2}))
+
+        # 1c. Direct pi model covered by router is refused when that specific pi identity is blocked.
         models.block_provider(pi_sel, now + 3600, now=now, reason="rate exhausted")
         with patch.object(models.time, "time", return_value=now + 10),              patch.object(coordq.orb_bridge, "on", return_value=False):
             res, ref = coordq.with_model({"taskType": "standard", "modelSelection": pi_sel}, require_unblocked=True)

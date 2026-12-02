@@ -76,8 +76,8 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
             self.assertIsNone(res)
             self.assertIn("is blocked", ref)
-            rerouted = coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {})
-            self.assertNotEqual(rerouted["modelSelection"], sel)
+            # MO-1447: blocked explicit selection is refused (returns None), not substituted.
+            self.assertIsNone(coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {}))
 
     def test_amp_compatibility_enforced_for_orb_repos(self):
         orb_proj = {"id": "mcp:at", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-agent"}}
@@ -115,9 +115,8 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                 res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
                 self.assertIsNone(res)
                 self.assertIn("is blocked", ref)
-                # Rebalance also sees the unconfigured active block and reroutes away
-                rerouted = coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {})
-                self.assertNotEqual(rerouted["modelSelection"], sel)
+                # MO-1447: rebalance refuses (returns None) instead of substituting a blocked explicit selection.
+                self.assertIsNone(coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {}))
                 # Empty dict modelSelection: {} is refused as malformed rather than treated as omitted
                 for bad in ({}, "", []):
                     res, ref = coordq.with_model({"taskType": "rca", "modelSelection": bad})
