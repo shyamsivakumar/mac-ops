@@ -253,7 +253,7 @@ class LaneJournalSwitchProof(unittest.TestCase):
             with self.subTest(fail=fail):
                 calls = []
 
-                def read(cmd, *, fresh=False):
+                def read(cmd, *, fresh=False, fail=fail, calls=calls):
                     value = self.read_json(cmd, fresh=fresh)
                     calls.append(cmd)
                     if "--paginate" in cmd:
