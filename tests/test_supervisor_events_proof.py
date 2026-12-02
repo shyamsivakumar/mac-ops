@@ -56,6 +56,9 @@ class SupervisorEventsProof(unittest.TestCase):
         self.enqueued = []
 
     def enqueue(self, item, **kwargs):
+        subj = item.get("subject")
+        if any(e.get("subject") == subj for e in self.enqueued):
+            return {"status": "duplicate", "item": dict(item)}
         self.enqueued.append(item)
         return {"status": "queued", "item": dict(item)}
 
@@ -198,6 +201,55 @@ class SupervisorEventsProof(unittest.TestCase):
         self.assertEqual(len(decided), 1, texts)
         self.assertEqual(json.loads(decided[0])["decisions"], [{"subject": "pr:o/r#12", "decision": "done"}])
         self.assertEqual(sum(1 for t in texts if not t.strip()), 1)
+
+    def test_partial_merged_alone_is_not_done(self):
+        got = self.sup.next_steps(
+            [row(10, "partial_merged", repo="o/r", pr=7, head="a" * 40)],
+            now=11, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        self.assertEqual(got, [{"subject": "pr:o/r#7", "decision": "nothing"}])
+
+    def test_intervening_progress_resets_fix_streak(self):
+        head = "b" * 40
+        rows = [
+            row(20, "fix_sent", repo="o/r", pr=8, head=head),
+            row(21, "fix_sent", repo="o/r", pr=8, head=head),
+            row(22, "attempt_started", repo="o/r", pr=8, head=head),
+            row(23, "fix_sent", repo="o/r", pr=8, head=head),
+        ]
+        got = self.sup.next_steps(rows, now=24, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        self.assertEqual(got, [{"subject": "pr:o/r#8", "decision": "nothing"}])
+
+    def test_overflow_timestamp_is_skipped_and_counted(self):
+        huge = json.dumps({"ts": 10 ** 400, "event": "fix_sent", "repo": "o/r", "pr": 1, "head": "c" * 40}, separators=(",", ":"))
+        good = json.dumps(row(NOW, "merged", repo="o/r", pr=13, head="d" * 40), separators=(",", ":"))
+        close = json.dumps(row(NOW + 1, "ticket_closed", repo="o/r", pr=13, ticket=7), separators=(",", ":"))
+        self.write_journal([huge, good, close])
+        with mock.patch.dict(os.environ, self.env):
+            rows, unreadable, state = self.sup.read_since({"files": {}, "unreadable": 0}, now=NOW)
+        self.assertEqual(unreadable, 1)
+        self.assertEqual([r["event"] for r in rows], ["merged", "ticket_closed"])
+        # Cursor advanced past the huge row so retries continue.
+        self.assertGreater(state["files"]["events-2026-12.jsonl"], 0)
+
+    def test_corrupt_cursor_errors_without_reset(self):
+        self.cursor.write_text("{not-json", encoding="utf-8")
+        before = self.cursor.read_text(encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env),                 mock.patch.object(subprocess, "run", side_effect=AssertionError("no shell")),                 mock.patch.object(self.sup.journal, "recent_rows", return_value=[]),                 redirect_stdout(out), redirect_stderr(err):
+            code = self.sup.main(["--once", "--cursor", str(self.cursor), "--now", str(NOW)])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.cursor.read_text(encoding="utf-8"), before)
+        self.assertIn("cursor unreadable", err.getvalue())
+
+    def test_duplicate_enqueue_is_idempotent(self):
+        rows = [row(30, "merge_held", repo="o/r", pr=9, data={"reason": "prompt hold"})]
+        first = self.sup.next_steps(rows, now=31, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        second = self.sup.next_steps(rows, now=32, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        self.assertEqual(first, [{"subject": "pr:o/r#9", "decision": "blocked_on_shyam"}])
+        self.assertEqual(second, [{"subject": "pr:o/r#9", "decision": "nothing"}])
+        self.assertEqual(len(self.enqueued), 1)
+
 
 
 if __name__ == "__main__":

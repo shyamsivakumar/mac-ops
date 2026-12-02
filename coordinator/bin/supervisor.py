@@ -4,7 +4,7 @@ _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import decision_queue, journal
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
-DEFAULT_STUCK, REPEAT_STUCK = 7200.0, 3
+DEFAULT_STUCK, REPEAT_STUCK, TS_MAX = 7200.0, 3, 10 ** 18
 MERGED = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 CLOSED, ASK = frozenset(("ticket_closed",)), frozenset(("merge_held", "approval_wait_started"))
 PROGRESS = frozenset(("attempt_started", "ticket_started", "fix_sent", "launched", "gate_verdict", "pr_new_head", "attempt_ended"))
@@ -12,16 +12,17 @@ READY, START = frozenset(("ticket_opened", "assigned", "attempt_ended")), frozen
 MONTH = re.compile(r"^events-\d{4}-\d{2}\.jsonl$")
 def cursor_path(path=None):
     return str(path) if path is not None else (os.environ.get("COORD_SUPERVISOR_CURSOR") or os.path.expanduser(DEFAULT_CURSOR))
-def _finite(v): return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+def _finite(v):
+    try: return (not isinstance(v, bool)) and isinstance(v, (int, float)) and abs(v) <= TS_MAX and math.isfinite(float(v))
+    except (OverflowError, ValueError): return False
 def _valid(row): return isinstance(row, dict) and _finite(row.get("ts")) and isinstance(row.get("event"), str) and bool(row["event"])
-def _data(row):
-    data = row.get("data"); return data if isinstance(data, dict) else {}
 def subject(row):
     repo = row.get("repo") if isinstance(row.get("repo"), str) and row.get("repo") else None
     pr, ticket = row.get("pr"), row.get("ticket")
     if repo is not None and pr is not None and not isinstance(pr, bool): return f"pr:{repo}#{pr}"
     if repo is not None and ticket is not None and not isinstance(ticket, bool): return f"ticket:{repo}#{ticket}"
-    wait = _data(row).get("wait_id") or row.get("item")
+    data = row.get("data") if isinstance(row.get("data"), dict) else {}
+    wait = data.get("wait_id") or row.get("item")
     return f"item:{wait.strip()}" if isinstance(wait, str) and wait.strip() else None
 def learned_stuck_limit(rows, floor=DEFAULT_STUCK):
     starts, durs = {}, []
@@ -32,12 +33,10 @@ def learned_stuck_limit(rows, floor=DEFAULT_STUCK):
         elif row["event"] == "attempt_ended" and key in starts: durs.append(float(row["ts"]) - float(starts.pop(key)))
     return float(floor) if len(durs) < 3 else max(float(floor), sorted(durs)[len(durs) // 2] * 2.0)
 def _ask_item(row, now):
-    data, ev = _data(row), row["event"]
-    if ev == "merge_held":
-        repo, pr = row.get("repo"), row.get("pr")
-        return {"subject": f"merge_hold:{repo}#{pr}", "category": "merge_hold", "title": f"Merge hold for {repo}#{pr}: {data.get('reason') or 'held'}",
-                "default": "hold", "deadline": now + 86400, "options": ["merge", "hold", "close"]}
-    return None
+    if row["event"] != "merge_held": return None
+    data, repo, pr = (row.get("data") if isinstance(row.get("data"), dict) else {}), row.get("repo"), row.get("pr")
+    return {"subject": f"merge_hold:{repo}#{pr}", "category": "merge_hold", "title": f"Merge hold for {repo}#{pr}: {data.get('reason') or 'held'}",
+            "default": "hold", "deadline": now + 86400, "options": ["merge", "hold", "close"]}
 def _blank(): return {"merged": False, "closed": False, "ready": False, "fix_head": None, "fix_count": 0, "last_progress": None}
 def _apply(mem, row):
     ev = row["event"]
@@ -50,6 +49,7 @@ def _apply(mem, row):
         head = row.get("head") if isinstance(row.get("head"), str) else None
         if head and head == mem.get("fix_head"): mem["fix_count"] = int(mem.get("fix_count") or 0) + 1
         else: mem["fix_head"], mem["fix_count"] = head, (1 if head else 0)
+    elif ev in PROGRESS: mem["fix_head"], mem["fix_count"] = None, 0
 def next_steps(rows, *, now=None, enqueue=None, stuck_limit=None, free_capacity=0, history=None, memory=None):
     now = time.time() if now is None else float(now)
     enqueue = decision_queue.enqueue if enqueue is None else enqueue
@@ -74,7 +74,8 @@ def next_steps(rows, *, now=None, enqueue=None, stuck_limit=None, free_capacity=
         else:
             for r in by.get(key, []):
                 if r["event"] in ASK and (ask := _ask_item(r, now)): break
-            if ask is not None: enqueue(ask, now=now); decision = "blocked_on_shyam"
+            if ask is not None:
+                if enqueue(ask, now=now).get("status") != "duplicate": decision = "blocked_on_shyam"
             elif int(cur.get("fix_count") or 0) >= REPEAT_STUCK or (
                 cur.get("last_progress") is not None and now - float(cur["last_progress"]) >= limit
                 and not (cur.get("merged") or cur.get("closed"))): decision = "stuck"
@@ -105,12 +106,11 @@ def read_since(state=None, now=None):
     return rows, unreadable, {"files": files, "unreadable": int(state.get("unreadable") or 0) + unreadable, "subjects": subjects}
 def load_state(path=None):
     path, empty = cursor_path(path), {"files": {}, "unreadable": 0, "subjects": {}}
+    if not os.path.exists(path): return empty
     try:
         with open(path, encoding="utf-8") as fh: data = json.load(fh)
-    except (OSError, ValueError, FileNotFoundError) as exc:
-        if not isinstance(exc, FileNotFoundError): print(f"supervisor: cursor unreadable: {exc}", file=sys.stderr)
-        return empty
-    if not isinstance(data, dict): return empty
+        if not isinstance(data, dict): raise ValueError("not an object")
+    except (OSError, ValueError) as exc: raise RuntimeError(f"supervisor: cursor unreadable: {exc}") from None
     files = data.get("files") if isinstance(data.get("files"), dict) else {}
     subjects = {str(k): dict(v) for k, v in (data.get("subjects") or {}).items() if isinstance(v, dict)}
     return {"files": {str(k): int(v) for k, v in files.items() if _finite(v) and int(v) >= 0},
@@ -136,15 +136,15 @@ def run_once(*, path=None, now=None, free_capacity=0, stuck_limit=None):
     finally: os.close(fd)
     return decisions, unreadable
 def main(argv=None):
-    p = argparse.ArgumentParser()
-    p.add_argument("--once", action="store_true"); p.add_argument("--cursor", default=None)
+    p = argparse.ArgumentParser(); p.add_argument("--once", action="store_true"); p.add_argument("--cursor", default=None)
     p.add_argument("--now", type=float, default=None); p.add_argument("--capacity", type=int, default=0); p.add_argument("--stuck-limit", type=float, default=None)
     a = p.parse_args(argv)
     if not a.once: p.error("only --once is supported in this step")
     if a.capacity < 0 or (a.now is not None and not _finite(a.now)) or (
         a.stuck_limit is not None and (not _finite(a.stuck_limit) or a.stuck_limit < 0)):
         print("supervisor: invalid numeric option", file=sys.stderr); return 2
-    decisions, unreadable = run_once(path=a.cursor, now=a.now, free_capacity=a.capacity, stuck_limit=a.stuck_limit)
+    try: decisions, unreadable = run_once(path=a.cursor, now=a.now, free_capacity=a.capacity, stuck_limit=a.stuck_limit)
+    except RuntimeError as exc: print(exc, file=sys.stderr); return 1
     if not (actionable := [d for d in decisions if d["decision"] != "nothing"]): return 0
     print(json.dumps({"decisions": actionable, "unreadable": unreadable}, sort_keys=True)); return 0
 if __name__ == "__main__": sys.exit(main())
