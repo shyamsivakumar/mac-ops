@@ -1,0 +1,177 @@
+"""Proof for MO-1507: decisions board as a journal read view."""
+
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "coordinator" / "bin"
+VIEWS_PATH = BIN / "views.py"
+
+
+def load_views():
+    sys.path.insert(0, str(BIN))
+    spec = importlib.util.spec_from_file_location("views_mo1507", VIEWS_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class BoardViewProof(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.views = load_views()
+
+    def ids(self, result):
+        return [item["id"] for item in result["items"]]
+
+    def test_raise_then_withdraw_leaves_no_item(self):
+        rows = [
+            {
+                "event": "alarm_raised",
+                "data": {
+                    "alarm": "a-1",
+                    "group": "Coordinator",
+                    "board": "/tmp/d.json",
+                },
+            },
+            {
+                "event": "alarm_withdrawn",
+                "data": {
+                    "alarm": "a-1",
+                    "group": "Coordinator",
+                    "board": "/tmp/d.json",
+                },
+            },
+        ]
+        result = self.views.board_view(rows)
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["unreadable"], 0)
+
+    def test_raise_twice_leaves_one_item(self):
+        rows = [
+            {
+                "event": "alarm_raised",
+                "data": {
+                    "alarm": "a-1",
+                    "group": "Coordinator",
+                    "board": "/tmp/d.json",
+                },
+            },
+            {
+                "event": "alarm_raised",
+                "data": {
+                    "alarm": "a-1",
+                    "group": "Coordinator",
+                    "board": "/tmp/d.json",
+                },
+            },
+        ]
+        result = self.views.board_view(rows)
+        self.assertEqual(self.ids(result), ["a-1"])
+        self.assertEqual(result["items"][0]["board"], "/tmp/d.json")
+        self.assertEqual(result["items"][0]["kind"], "Coordinator")
+        self.assertEqual(result["unreadable"], 0)
+
+    def test_answered_decision_is_not_open(self):
+        rows = [
+            {
+                "event": "decision_shown",
+                "item": "dec-1",
+                "kind": "ops",
+                "data": {"title": "Ship it?"},
+            },
+            {
+                "event": "decision_answered",
+                "item": "dec-1",
+                "kind": "ops",
+                "data": {"answer": "yes"},
+            },
+        ]
+        result = self.views.board_view(rows)
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["unreadable"], 0)
+
+    def test_unreadable_rows_are_counted_not_fatal(self):
+        rows = [
+            "not-a-row",
+            {"event": "alarm_raised", "data": ["bad"]},
+            {"event": "alarm_raised", "data": {"alarm": 9}},
+            {"event": "decision_shown", "item": None, "data": {}},
+            {"event": "board_cli", "data": {"verb": "raise"}},
+            {
+                "event": "alarm_raised",
+                "data": {"alarm": "keep", "group": "G", "board": "/b.json"},
+            },
+            {"event": "merged", "repo": "x/y", "pr": 1},
+        ]
+        result = self.views.board_view(rows)
+        self.assertEqual(self.ids(result), ["keep"])
+        self.assertEqual(result["unreadable"], 5)
+
+    def test_diff_cli_prints_view_and_file_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            decisions = Path(tmp) / "decisions.json"
+            decisions.write_text(
+                json.dumps({"items": [{"id": "on-file"}, {"id": "both"}]})
+            )
+            rows = [
+                {
+                    "event": "alarm_raised",
+                    "data": {"alarm": "in-view", "group": "G", "board": str(decisions)},
+                },
+                {
+                    "event": "alarm_raised",
+                    "data": {"alarm": "both", "group": "G", "board": str(decisions)},
+                },
+            ]
+            with mock.patch.object(
+                self.views.journal, "recent_rows", return_value=rows
+            ):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = self.views.main(["--diff", "--decisions", str(decisions)])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("view not in decisions.json:", text)
+            self.assertIn("  in-view", text)
+            self.assertIn("decisions.json not in view:", text)
+            self.assertIn("  on-file", text)
+            self.assertNotIn(
+                "  both\n", text.split("decisions.json not in view:")[0] + "\n"
+            )
+
+    def test_module_does_not_write_decisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            decisions = Path(tmp) / "decisions.json"
+            before = json.dumps({"items": [{"id": "stay"}]})
+            decisions.write_text(before)
+            env = {**os.environ, "COORDINATOR_DECISIONS": str(decisions)}
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(VIEWS_PATH),
+                    "--diff",
+                    "--decisions",
+                    str(decisions),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+                cwd=str(ROOT),
+            )
+            self.assertEqual(decisions.read_text(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
