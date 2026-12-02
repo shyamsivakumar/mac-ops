@@ -601,6 +601,35 @@ class PolicyGymProofTest(unittest.TestCase):
             self.assertEqual(len(err.strip().splitlines()), 1)
             self.assertNotIn("Traceback", err)
 
+            mixed_hist = Path(tmp) / "mixed_history.jsonl"
+            rc, out, err = _run_cli([
+                "--candidate", good, "--candidate", bad,
+                "--data", data_dir, "--gate", "--history", str(mixed_hist),
+            ])
+            self.assertEqual(rc, 1, err)
+            self.assertIn("ACCEPT", out)
+            self.assertIn("REJECT", out)
+            mrows = [json.loads(line) for line in mixed_hist.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(mrows), 2)
+            # Both candidates retain their individual metrics, neither is accepted, version stays at 0
+            self.assertLess(mrows[0]["after_metric"], mrows[0]["before_metric"])
+            self.assertGreater(mrows[1]["after_metric"], mrows[1]["before_metric"])
+            self.assertFalse(mrows[0]["accepted"])
+            self.assertFalse(mrows[1]["accepted"])
+            self.assertEqual(mrows[0]["version"], 0)
+            self.assertEqual(mrows[1]["version"], 0)
+            self.assertEqual(mrows[0]["rollback_id"], "turn_cap-v0")
+            self.assertEqual(mrows[1]["rollback_id"], "turn_cap-v0")
+
+            # A subsequent winning run must advance to version 1 and point rollback_id to turn_cap-v0, not the refused batch
+            rc, _out, err = _run_cli(["--candidate", good, "--data", data_dir, "--gate", "--history", str(mixed_hist)])
+            self.assertEqual(rc, 0, err)
+            mrows = [json.loads(line) for line in mixed_hist.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(mrows), 3)
+            self.assertTrue(mrows[2]["accepted"])
+            self.assertEqual(mrows[2]["version"], 1)
+            self.assertEqual(mrows[2]["rollback_id"], "turn_cap-v0")
+
 
 if __name__ == "__main__":
     unittest.main()

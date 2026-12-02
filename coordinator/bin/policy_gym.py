@@ -132,11 +132,12 @@ def main(argv=None):
         if not cands: raise ValueError("pass --candidate or --pick-dev")
         held, restart = replay["held"], replay["restart"]
         inc_h, results = hours_lost(held, incumbent, restart), [(l, p, hours_lost(held, p, restart)) for l, p in cands]
+        batch_ok = all(ch < inc_h for _, _, ch in results)
         if args.gate:
-            for l, _, ch in results: record_history(args.history, args.trigger or l, args.expected_outcome or f"held-out < {inc_h:.1f} h", inc_h, ch, ch < inc_h)
+            for l, _, ch in results: record_history(args.history, args.trigger or l, args.expected_outcome or f"held-out < {inc_h:.1f} h", inc_h, ch, batch_ok)
     except (OSError, EOFError, ValueError, csv.Error, tarfile.TarError, zlib.error) as exc:
         print(f"policy_gym: {exc}", file=sys.stderr); return 1
     print(f"replay: dev={len(replay['dev'])} held={len(held)} restart={restart:.1f} min\nincumbent {args.incumbent}: held-out {inc_h:.1f} h lost")
     for l, p, ch in results: print(f"candidate {l} {p}: held-out {ch:.1f} h lost ({ch - inc_h:+.1f} h) -> {'ACCEPT' if ch < inc_h else 'REJECT'}")
-    return 0 if (not args.gate or all(h < inc_h for _, _, h in results)) else 1
+    return 0 if (not args.gate or batch_ok) else 1
 if __name__ == "__main__": sys.exit(main())
