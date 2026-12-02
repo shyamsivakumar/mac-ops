@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = str(ROOT / "coordinator" / "bin")
@@ -54,18 +55,30 @@ def _naive_silence_minutes(case, policy):
     return total
 
 
+BASELINE = ROOT / "tests" / "fixtures" / "turn_cap_baseline.json"
+
+
 class PolicyGymProofTest(unittest.TestCase):
+    def setUp(self):
+        # The replay cases score against the pre-MO-1463 45-min baseline, pinned as a fixture;
+        # the live policy/turn_cap.json moves with accepted rule changes.
+        patcher = mock.patch.object(policy_gym, "DEFAULT_POLICY", BASELINE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_policy_file_matches_incumbent_constants(self):
         policy_path = ROOT / "policy" / "turn_cap.json"
         raw = json.loads(policy_path.read_text())
         self.assertEqual(
             policy_gym.load_policy(policy_path),
-            (None, None, 2700.0),
+            (600.0, 3000.0, 8100.0),
         )
         self.assertEqual(raw["warn_seconds"], 600)
         self.assertEqual(raw["resume_gap_seconds"], 60)
         turn_cap_src = (ROOT / "coordinator" / "overnight" / "turn_cap.py").read_text()
-        self.assertIn("CAP_SECONDS = 2700", turn_cap_src)
+        self.assertIn("MODEL_SILENCE_SECONDS = 600", turn_cap_src)
+        self.assertIn("TOOL_SILENCE_SECONDS = 3000", turn_cap_src)
+        self.assertIn("BACKSTOP_SECONDS = 8100", turn_cap_src)
         self.assertIn("WARN_SECONDS = 600", turn_cap_src)
         self.assertIn("RESUME_GAP_SECONDS = 60", turn_cap_src)
 
