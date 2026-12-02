@@ -1102,8 +1102,7 @@ def converge_jobs(
     home: Path, holds: dict, jobs: dict[str, Path], changed: set[Path],
     *, dry_run: bool = False, revive_disabled: str | None = None,
 ) -> dict[str, list[str]] | None:
-    uid = os.getuid()
-    if home.resolve() != Path(pwd.getpwuid(uid).pw_dir).resolve():
+    if home.resolve() != Path(pwd.getpwuid(uid := os.getuid()).pw_dir).resolve():
         return None
     require_real_home()
     domain = f"gui/{uid}"
@@ -1112,17 +1111,14 @@ def converge_jobs(
         try:
             return subprocess.run(["launchctl", *args], check=True, capture_output=True,
                                   text=True, timeout=15).stdout
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or exc.stdout or str(exc)).strip()
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            detail = str(exc)
-        raise RuntimeError(f"launchctl {args[0]} for {labels}: {detail}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = (exc.stderr or exc.stdout) if isinstance(exc, subprocess.CalledProcessError) else None
+            raise RuntimeError(f"launchctl {args[0]} for {labels}: {(detail or str(exc)).strip()}") from exc
 
-    protected = {label for label in jobs if label in RETIRED_JOBS or label in holds}
-    for label in sorted(protected):
+    active = {label: plist for label, plist in jobs.items() if label not in RETIRED_JOBS and label not in holds}
+    for label in sorted(jobs.keys() - active.keys()):
         reason = holds[label]["reason"] if label in holds else "retired"
         print(f"held: {label} ({reason})", file=sys.stderr if dry_run else sys.stdout)
-    active = {label: plist for label, plist in jobs.items() if label not in protected}
     loaded, disabled = set(), set()
     if active:
         labels = ", ".join(active)
@@ -1149,8 +1145,10 @@ def converge_jobs(
             continue
         revive = label in disabled
         service = f"{domain}/{label}"
+        note = ""
         if revive:
             launchctl(label, "enable", service)
+            note = f"Enabled the loaded launchd job {label}."
         try:
             if label in loads:
                 launchctl(label, "bootstrap", domain, str(plist))
@@ -1159,10 +1157,6 @@ def converge_jobs(
                 note = reload_job(label, plist, uid)
                 if note.startswith("Refused to reload"):
                     raise RuntimeError(note)
-            elif revive:
-                note = f"Enabled the loaded launchd job {label}."
-            else:
-                continue
         except RuntimeError as exc:
             if revive:
                 try:
@@ -1170,8 +1164,10 @@ def converge_jobs(
                 except RuntimeError as rollback:
                     raise RuntimeError(f"{exc}. Could not restore disabled state: {rollback}") from rollback
             raise
-        print(note)
-        actions += 1
+        if note:
+            changed.discard(plist)
+            print(note)
+            actions += 1
     print(f"{actions} job actions")
     return plan
 
@@ -1192,8 +1188,8 @@ def install(
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
     # Validate the receipt before any installation writes, even on a no-op.
-    read_regular(receipt_target)
-    recorded = recorded_mod_hashes(home)
+    receipt = json.loads(saved_receipt[0]) if (saved_receipt := read_regular(receipt_target)) else {}
+    recorded = receipt.get("mod_hashes", {})
     kept: list[Path] = []
     if not overwrite_local_mods:
         pending, kept = split_local_mods(pending, home, recorded)
@@ -1206,26 +1202,32 @@ def install(
         },
     }
     rendered = render_plists(checkout, home)
-    jobs = {label: target for data, target in rendered
-            if (label := plist_label(data)) and label.startswith("dev.coordinator.")}
+    rendered_jobs = [(plist_label(data), target) for data, target in rendered]
+    jobs = {label: target for label, target in rendered_jobs if label and label.startswith("dev.coordinator.")}
     if revive_disabled is not None and revive_disabled not in jobs:
         raise RuntimeError(f"Unknown coordinator job for --revive-disabled: {revive_disabled}")
-    holds_path = home / ".coordinator/job-holds.json"
-    saved_holds = read_regular(holds_path)
+    saved_holds = read_regular(home / ".coordinator/job-holds.json")
     holds = json.loads(saved_holds[0]) if saved_holds else {}
     if not isinstance(holds, dict) or any(not isinstance(entry, dict) or not isinstance(entry.get("reason"), str)
                                           for entry in holds.values()):
-        raise RuntimeError(f"Invalid job holds: {holds_path}")
-    changed_jobs = changed_launchd_jobs(pending)
-    changed_plists = {target for _, target in changed_jobs}
+        raise RuntimeError("Invalid coordinator job-holds.json")
+    changed_plists = {target for _, target in changed_launchd_jobs(pending)}
+    changed_plists.update(target for _, target in rendered_jobs if str(target) in receipt.get("launchd_pending", []))
+    changed_jobs = [(label, target) for label, target in rendered_jobs if target in changed_plists]
 
     def finish_jobs() -> None:
-        job_plan = converge_jobs(home, holds, jobs, changed_plists, revive_disabled=revive_disabled)
-        for note in reload_jobs(home, [(label, target) for label, target in changed_jobs
-                                       if job_plan is None or label not in jobs]):
-            print(note)
-        if job_plan and job_plan["would_flag"]:
-            raise RuntimeError("Disabled coordinator jobs require --revive-disabled")
+        try:
+            job_plan = converge_jobs(home, holds, jobs, changed_plists, revive_disabled=revive_disabled)
+            legacy = [(label, path) for label, path in changed_jobs if job_plan is None or label not in jobs]
+            for note in reload_jobs(home, legacy):
+                print(note)
+            changed_plists.difference_update(path for _, path in legacy)
+            if job_plan and job_plan["would_flag"]:
+                raise RuntimeError("Disabled coordinator jobs require --revive-disabled")
+        finally:
+            remaining = sorted(map(str, changed_plists))
+            if remaining != receipt.get("launchd_pending", []):
+                atomic_write(receipt_target, json.dumps({**receipt, "launchd_pending": remaining}).encode(), 0o600)
 
     if dry_run:
         job_plan = converge_jobs(home, holds, jobs, changed_plists, dry_run=True, revive_disabled=revive_disabled)
@@ -1257,7 +1259,7 @@ def install(
         print(note)
     for path in archive_model_lists(home):
         print(f"Archived model list: {path}")
-    created, _refused = ensure_log_dirs(log_dirs(rendered), home)
+    created, _refused = ensure_log_dirs(log_dirs(render_plists(checkout, home)), home)
     for directory in created:
         print(f"Created log directory: {directory}")
     for directory in ensure_overnight_dirs(coordinator, home):
@@ -1294,6 +1296,7 @@ def install(
             "source_sha": source_sha,
             "installed_at": time.time(),
             "written": [str(t) for t, _, _ in pending],
+            "launchd_pending": sorted(map(str, changed_plists)),
             "mod_hashes": mod_hashes,
             "manifest": manifest_hashes(checkout),
             "backups": str(backups),
@@ -1498,8 +1501,6 @@ def main() -> None:
         help="Coordinator runtime folder that holds the overnight layout",
     )
     args = parser.parse_args()
-    if args.revive_disabled is not None and args.action != "install":
-        parser.error("--revive-disabled requires install")
     checkout = Path(__file__).resolve().parent
     coordinator = coordinator_dir(Path.home(), args.coordinator_dir)
     if args.action == "status":
@@ -1513,7 +1514,8 @@ def main() -> None:
         raise RuntimeError("Coordinator install requires macOS")
     install(
         checkout, args.dry_run, coordinator=coordinator,
-        overwrite_local_mods=args.overwrite_local_mods, revive_disabled=args.revive_disabled,
+        overwrite_local_mods=args.overwrite_local_mods,
+        revive_disabled=args.revive_disabled,
     )
 
 

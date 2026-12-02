@@ -1382,6 +1382,64 @@ class ConvergeJobs(unittest.TestCase):
             ("bootstrap", self.domain, str(self.jobs[self.label])),
         ])
 
+    def test_retry_reloads_unapplied_plists_after_bootstrap_failure(self):
+        self.assertEqual(self.install()[0], 0)
+        self.loaded.remove(self.label)
+        unapplied = {self.jobs[self.other], self.jobs[self.scanner]}
+        self.rendered = [
+            (plistlib.dumps({**plistlib.loads(data), "StartInterval": 60}), target)
+            if target in unapplied else (data, target)
+            for data, target in self.rendered
+        ]
+        self.calls.clear()
+        self.failures["bootstrap"] = subprocess.CalledProcessError(5, [], stderr="Input/output error")
+        code, _, stderr = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn(f"launchctl bootstrap for {self.label}: Input/output error", stderr)
+        self.assertEqual(self.writes(), [("bootstrap", self.domain, str(self.jobs[self.label]))])
+        receipt = self.home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+        self.assertEqual(json.loads(receipt.read_text())["launchd_pending"], sorted(map(str, unapplied)))
+        self.failures.clear()
+        self.calls.clear()
+        code, stdout, stderr = self.install()
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("Already in sync", stdout)
+        self.assertEqual(
+            {call[2] for call in self.writes() if call[0] == "bootstrap"},
+            set(map(str, self.jobs.values())),
+        )
+        self.assertEqual(json.loads(receipt.read_text())["launchd_pending"], [])
+
+    def test_released_loaded_job_reloads_its_deferred_plist(self):
+        self.assertEqual(self.install()[0], 0)
+        self.holds_path.parent.mkdir()
+        for interval, protection in ((60, "hold"), (120, "disabled")):
+            with self.subTest(protection=protection):
+                self.rendered = [
+                    (plistlib.dumps({**plistlib.loads(data), "StartInterval": interval}), target)
+                    if target == self.jobs[self.other] else (data, target)
+                    for data, target in self.rendered
+                ]
+                if protection == "hold":
+                    self.holds_path.write_text(json.dumps({self.other: self.hold}))
+                else:
+                    self.disabled.add(self.other)
+                self.calls.clear()
+                code, _, _ = self.install()
+                self.assertEqual(code, int(protection == "disabled"))
+                self.assertEqual(self.writes(), [])
+                if protection == "hold":
+                    self.holds_path.unlink()
+                enable = [("enable", f"{self.domain}/{self.other}")] if protection == "disabled" else []
+                args = ("--revive-disabled", self.other) if protection == "disabled" else ()
+                code, stdout, stderr = self.install(*args)
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("Already in sync", stdout)
+                self.assertEqual(self.writes(), enable + [
+                    ("bootout", f"{self.domain}/{self.other}"),
+                    ("bootstrap", self.domain, str(self.jobs[self.other])),
+                ])
+
 
 if __name__ == "__main__":
     unittest.main()
