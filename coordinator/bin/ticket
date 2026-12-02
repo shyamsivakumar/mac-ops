@@ -1845,6 +1845,11 @@ def brief_prefix(t=None):
     parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE]
     if BUILDER_STANDING_INSTRUCTION:
         parts.insert(0, BUILDER_STANDING_INSTRUCTION)
+    if (t.get("repo") if isinstance(t, dict) else None) in (None, "shyamsivakumar/mac-ops"):
+        parts.append("Before pushing, add a 'Failure paths tested' section to the PR body. List each failure path "
+                     "and edge input you tested and name the test, selftest case or fixture that covers it. Include "
+                     "a state change during a wait, bad input, a partial failure and multiple inputs. Say when a "
+                     "case does not apply or lacks a test.")
     if isinstance(t, dict):
         if t.get("type") == "research":
             parts.append(RESEARCH_SKILL_LINE)
