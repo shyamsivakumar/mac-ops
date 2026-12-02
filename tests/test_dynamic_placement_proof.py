@@ -67,6 +67,8 @@ class DynamicPlacementProofTests(unittest.TestCase):
     def test_unread_load_or_slots_place_locally_and_log_why(self):
         self.assertEqual(bridge.place(self.remote, 0, None), "local")
         self.assertEqual(bridge.LAST_PLACEMENT, "placed local: load unread")
+        self.assertEqual(bridge.place(self.remote, None, 0.0), "local")
+        self.assertEqual(bridge.LAST_PLACEMENT, "placed local: live unread")
         Path(self.tmp.name, "config.json").write_text("{not-json")
         self.assertEqual(bridge.place(self.remote, 0, 0.0), "local")
         self.assertEqual(bridge.LAST_PLACEMENT, "placed local: slots unread")
@@ -87,6 +89,18 @@ class DynamicPlacementProofTests(unittest.TestCase):
         self.assertIn(where, ("local", "amp"))
         self.assertTrue(bridge.LAST_PLACEMENT.startswith(f"placed {where}:"))
         print(bridge.LAST_PLACEMENT, flush=True)
+
+    def test_call_routes_local_ios_and_room_without_amp(self):
+        ios = {"id": "openscan", "repositoryIdentity": {"displayName": "shyamsivakumar/openscan"},
+               "workspaceRoot": self.tmp.name}
+        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "ios"}, ios))
+        remote = dict(self.remote, workspaceRoot=self.tmp.name)
+        with patch.object(bridge, "_read_live_local", return_value=None), patch.object(bridge, "_read_load", return_value=0.0):
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "room"}, remote))
+            self.assertEqual(bridge.LAST_PLACEMENT, "placed local: live unread")
+        with patch.object(bridge, "_read_live_local", return_value=0), patch.object(bridge, "_read_load", return_value=0.0):
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "room"}, remote))
+            self.assertRegex(bridge.LAST_PLACEMENT, r"placed local: 0/4 slots, load ")
 
 
 if __name__ == "__main__":

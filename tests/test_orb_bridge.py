@@ -33,12 +33,11 @@ class OrbBridgeTests(unittest.TestCase):
         with patch.dict(os.environ, {"ORB_DISPATCH": "0"}): self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, self.project))
         for name in ("mac-ops", "openscan", "CineJar", "recoup", "tunerise", "catalouge"):
             p = dict(self.project, repositoryIdentity={"displayName": "shyamsivakumar/" + name})
-            if name == "mac-ops":
-                self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
-            else:
-                self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
+            # LOCAL repos stay on the M4 (None → local handoff); never Amp (Refs #1451).
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
         self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops", "repositoryIdentity": None}))
-        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in (None, {}, {"id": "openscan", "title": "iOS workspace"})))
+        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, {"id": "openscan", "title": "iOS workspace"}))
+        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in (None, {})))
         with patch.dict(os.environ, {"ORB_REPOS": "other"}): self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
         self.assertIsNone(bridge.call("t3_thread_launch", {"scratch": True, "modelSelection": {"model": "gpt-6.2-astra"}}, {}))
 

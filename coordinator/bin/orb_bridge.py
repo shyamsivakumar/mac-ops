@@ -1,5 +1,5 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl, json, os, re, threading, time
+import fcntl, json, os, re, sys, threading, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
@@ -106,6 +106,7 @@ def on():
 
 
 LAST_PLACEMENT = ""
+_LOCAL_COUNTING = threading.local()
 
 
 def _project_name(project):
@@ -130,11 +131,39 @@ def local_slots():
         return None
 
 
+def _coordq():
+    """Load the extensionless coordq executable as a module."""
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    path = Path(__file__).resolve().parent / "coordq"
+    name = "coordq_placement"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(path)))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _read_live_local():
+    """Local (non-Amp) live thread count, or None when unreadable.
+
+    Sets a thread-local so with_orbs skips Amp merges/transcript reads while
+    counting local slots (coordq.live() otherwise includes Amp threads).
+    """
     try:
-        import coordq as cq
-        return cq.live()
+        cq = _coordq()
+        _LOCAL_COUNTING.active = True
+        try:
+            total = cq.live()
+        finally:
+            _LOCAL_COUNTING.active = False
+        if total is None:
+            return None
+        return max(0, int(total))
     except Exception:
+        _LOCAL_COUNTING.active = False
         return None
 
 
@@ -157,7 +186,7 @@ def _log_placement(where, reason):
 
 
 def place(project, live_local, load):
-    """Return local or amp. Unreadable load/slots stay local; unread live counts as full."""
+    """Return local or amp. Unreadable live/load/slots stay local and log why."""
     name = _project_name(project) or project.get("id") or "?"
     if project.get("id") in LOCAL or _project_name(project) in LOCAL:
         return _log_placement("local", f"LOCAL {name}")
@@ -166,13 +195,14 @@ def place(project, live_local, load):
         return _log_placement("local", "slots unread")
     if load is None:
         return _log_placement("local", "load unread")
-    live = slots if live_local is None else live_local
+    if live_local is None:
+        return _log_placement("local", "live unread")
     limit = 0.75 * (os.cpu_count() or 1)
-    if live < slots and load < limit:
-        return _log_placement("local", f"{live}/{slots} slots, load {load:.1f}")
+    if live_local < slots and load < limit:
+        return _log_placement("local", f"{live_local}/{slots} slots, load {load:.1f}")
     if load >= limit:
         return _log_placement("amp", f"load {load:.1f}")
-    return _log_placement("amp", f"{live}/{slots} slots, load {load:.1f}")
+    return _log_placement("amp", f"{live_local}/{slots} slots, load {load:.1f}")
 
 
 def eligible(project, live_local=None, load=None):
@@ -362,6 +392,8 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
 
 
 def with_orbs(text, receipts, args):
+    if getattr(_LOCAL_COUNTING, "active", False):
+        return text
     data = json.loads(text)
     rows = [] if args.get("cursor") else thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
     needle = args.get("titleContains", "").lower()
@@ -415,7 +447,8 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
-        return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
+        # iOS LOCAL repos stay on the M4; never Amp (Refs #1451).
+        return None
     if not eligible(project or {}):
         return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
