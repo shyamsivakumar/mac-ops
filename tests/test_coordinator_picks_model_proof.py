@@ -226,6 +226,61 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
         with self.assertRaises(models.ModelsError):
             models.blocked_identities()
 
+    def test_self_review_regressions_pi_block_router_route_legacy_mtime_and_nonfinite(self):
+        now = 1_800_000_000.0
+        # 1. Direct pi model covered by router is refused when that specific pi identity is blocked.
+        pi_sel = {"instanceId": "pi", "model": "morph/morph-dsv41flash"}
+        models.block_provider(pi_sel, now + 3600, now=now, reason="rate exhausted")
+        with patch.object(models.time, "time", return_value=now + 10),              patch.object(coordq.orb_bridge, "on", return_value=False):
+            res, ref = coordq.with_model({"taskType": "standard", "modelSelection": pi_sel}, require_unblocked=True)
+        self.assertIsNone(res)
+        self.assertIn("rate exhausted", ref)
+
+        # 2. Router route block on router:rca refuses taskType=rca resolving to task/rca.
+        self.blocked_file.write_text(json.dumps({"blocked": {"router:rca": {"expires_at": now + 3600, "reason": "rca outage"}}}))
+        with patch.object(models.time, "time", return_value=now + 10),              patch.object(coordq.orb_bridge, "on", return_value=False):
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "router", "model": "task/rca"}})
+        self.assertIsNone(res)
+        self.assertIn("rca outage", ref)
+
+        # 3. Non-finite blocked_at (1e309) cannot create an infinite deadline.
+        self.assertTrue(math.isfinite(models.expiry({"blocked_at": float("inf")}, now=now)))
+        self.assertEqual(models.expiry({"blocked_at": float("inf")}, now=now), now + 6 * 3600)
+
+        # 4. Pruning expired sibling or unblocking a sibling materializes surviving legacy manual deadline (no mtime slide).
+        self.blocked_file.write_text(json.dumps({"blocked": {
+            "antigravity:gemini-4-neon": {"reason": "manual hold"},
+            "cursor:default": {"expires_at": now + 100, "blocked_at": now, "reason": "temp"},
+        }}))
+        os.utime(self.blocked_file, (now, now))
+        with patch.object(models.time, "time", return_value=now + 200), redirect_stderr(io.StringIO()):
+            self.assertEqual(models.blocked_identities(), {"antigravity:gemini-4-neon"})
+        materialized = json.loads(self.blocked_file.read_text())["blocked"]["antigravity:gemini-4-neon"]["expires_at"]
+        self.assertEqual(materialized, now + 6 * 3600)
+        # Subsequent sibling unblock keeps original deadline fixed.
+        models.block_provider({"instanceId": "cursor", "model": "default"}, now + 5000, now=now + 1000)
+        with patch.object(models.time, "time", return_value=now + 2000):
+            models.unblock({"instanceId": "cursor", "model": "default"})
+        self.assertEqual(json.loads(self.blocked_file.read_text())["blocked"]["antigravity:gemini-4-neon"]["expires_at"], now + 6 * 3600)
+
+        # 5. Stale head gate receipt does not override newer ticket builder receipt.
+        old_head, new_head = "a" * 40, "b" * 40
+        fable = {"instanceId": "claudeAgent", "model": "claude-fable-5-2"}
+        self.receipts_file.write_text(json.dumps({
+            f"gate:shyamsivakumar/mac-ops#77:{old_head}": "gate-old",
+            "builder_model:gate-old": "cursor:default",
+            "ticket:shyamsivakumar/mac-ops#1447:a2": "build-new",
+            "model:build-new": fable,
+        }))
+        with patch.object(models.time, "time", return_value=now + 10),              patch.object(coordq.orb_bridge, "on", return_value=False):
+            fix_res, fix_err = coordq.with_model({
+                "taskType": "fix",
+                "clientRequestId": f"fix:shyamsivakumar/mac-ops#77:{new_head}",
+                "message": "Refs #1447 fix findings",
+            })
+        self.assertIsNone(fix_err)
+        self.assertEqual(fix_res["modelSelection"], fable)
+
 
 if __name__ == "__main__":
     unittest.main()

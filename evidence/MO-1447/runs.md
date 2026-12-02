@@ -43,7 +43,10 @@ test_manual_block_defaults_to_6h_and_partial_expiry_keeps_active (tests.test_coo
 test_modelless_fix_and_check_reuse_pr_builder_model_and_fallback_when_blocked (tests.test_coordinator_picks_model_proof.CoordinatorPicksModelProofTest) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 0.094s
+test_self_review_regressions_pi_block_router_route_legacy_mtime_and_nonfinite (tests.test_coordinator_picks_model_proof.CoordinatorPicksModelProofTest) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.284s
 
 OK
 ```
