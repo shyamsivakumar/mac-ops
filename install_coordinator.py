@@ -1037,7 +1037,9 @@ def restore_files(backups: Path) -> None:
         raise RuntimeError("Rollback incomplete: " + "; ".join(failures))
 
 
-def require_main_source(checkout: Path) -> str:
+def require_main_source(checkout: Path, *, dry_run: bool = False) -> str:
+    refusal = "Cannot verify installer source against origin/main"
+
     def git(*args: str) -> str:
         try:
             return subprocess.check_output(
@@ -1045,7 +1047,7 @@ def require_main_source(checkout: Path) -> str:
                 stderr=subprocess.PIPE, text=True, timeout=60,
             ).strip()
         except (subprocess.SubprocessError, OSError) as exc:
-            raise RuntimeError("Cannot verify installer source against origin/main") from exc
+            raise RuntimeError(refusal) from exc
 
     top = Path(git("rev-parse", "--show-toplevel")).resolve()
     common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
@@ -1056,10 +1058,33 @@ def require_main_source(checkout: Path) -> str:
     if git("status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError("Installation requires a clean checkout")
     git("fetch", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    upstream = "refs/remotes/origin/main"
     head = git("rev-parse", "HEAD")
-    if head != git("rev-parse", "refs/remotes/origin/main"):
-        raise RuntimeError("Installation requires HEAD matching fetched origin/main")
-    return head
+    target = git("rev-parse", upstream)
+    if head == target:
+        return head
+    refusal = "Installation requires HEAD matching fetched origin/main"
+    git("merge-base", "--is-ancestor", head, target)
+    if git("symbolic-ref", "--short", "HEAD") != "main":
+        raise RuntimeError("Installation requires branch main")
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeError("Installation requires a clean checkout")
+    if dry_run:
+        print(f"Would fast-forward main to {target}.", file=sys.stderr)
+        return head
+    require_real_home()
+    try:
+        git("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", upstream)
+    except RuntimeError:
+        # A failed Git ref update can leave the target tree checked out.
+        if (git("rev-parse", "HEAD") == head
+                and not git("diff", "--cached", "--name-only", target, "--")):
+            git("read-tree", "-m", "-u", target, head)
+        raise
+    if git("rev-parse", "HEAD") != target:
+        raise RuntimeError(refusal)
+    print(f"Fast-forwarded main to {target}.")
+    return target
 
 
 def manifest_hashes(checkout: Path) -> dict[str, str]:
@@ -1078,7 +1103,7 @@ def install(
     coordinator: Path | None = None,
     overwrite_local_mods: bool = False,
 ) -> None:
-    source_sha = require_main_source(checkout)
+    source_sha = require_main_source(checkout, dry_run=dry_run)
     require_real_home()
     home = home or Path.home()
     coordinator = coordinator or coordinator_dir(home)
