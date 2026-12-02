@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
 from answer_format import ANSWER_FORMAT
+from close_check import STANDING_INSTRUCTION, markdown_section
 from gate_bar import GATE_BAR, SEVERITY_BAR
 from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
                          edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
@@ -617,6 +618,21 @@ def parity_title_ok(title):
     return not title.startswith("Parity ") or PARITY_TITLE.match(title) is not None
 
 
+def fill_standing_instruction(cfg, body):
+    text = cfg.get("templateDefaults", {}).get(STANDING_INSTRUCTION)
+    if not text:
+        return body
+    section = markdown_section(body, STANDING_INSTRUCTION)
+    if section is None:
+        return f"{body.rstrip()}\n\n## {STANDING_INSTRUCTION}\n\n{text}\n"
+    index, content = section
+    if text in content:
+        return body
+    lines = body.splitlines(keepends=True)
+    lines[index] = lines[index].rstrip("\r\n") + f"\n\n{text}\n\n"
+    return "".join(lines)
+
+
 def cmd_open(a):
     """Open a ticket. The key is minted here, so a ticket is born startable."""
     cfg = load_config()
@@ -636,6 +652,7 @@ def cmd_open(a):
     if a.body_file:
         with open(a.body_file) as handle:
             body = handle.read()
+    body = fill_standing_instruction(cfg, body)
     open_labels = [n.strip() for n in (a.label or "").split(",")]
     refusal = check_body(cfg, body, open_labels, repo=repo)
     if refusal:
@@ -853,8 +870,12 @@ def section_texts(cfg, body):
 
 
 def template_status(cfg, body):
+    texts = section_texts(cfg, body)
+    if STANDING_INSTRUCTION in cfg.get("templateDefaults", {}):
+        section = markdown_section(body, STANDING_INSTRUCTION)
+        texts[STANDING_INSTRUCTION] = None if section is None else section[1]
     return {section: "missing" if text is None else "ok" if text else "empty"
-            for section, text in section_texts(cfg, body).items()}
+            for section, text in texts.items()}
 
 
 def blocker_repo(node):
@@ -1817,10 +1838,13 @@ BEST_OF_25_SKILL_LINE = (
     f"Planning skill: for this non-trivial ticket, read and follow `{BEST_OF_25_SKILL_PATH}` before building."
 )
 BEST_OF_25_TYPES = frozenset(("design", "large"))
+BUILDER_STANDING_INSTRUCTION = load_config().get("templateDefaults", {}).get(STANDING_INSTRUCTION)
 
 
 def brief_prefix(t=None):
     parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE]
+    if BUILDER_STANDING_INSTRUCTION:
+        parts.insert(0, BUILDER_STANDING_INSTRUCTION)
     if isinstance(t, dict):
         if t.get("type") == "research":
             parts.append(RESEARCH_SKILL_LINE)
@@ -2863,7 +2887,7 @@ def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
     grun = lambda args, cwd=repo_dir: subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=60)
     cc = close_check_module()
     pr, number, issue, issue_err = ticket_of_ref(repo, number, pr)
-    pr_body, pr_err, base_ref = "", "", base
+    pr_body, pr_err, base_ref = None, "", base
     if pr is not None:
         try:
             pull = cc.gh_json(["pr", "view", str(pr), "-R", repo, "--json", "baseRefName,body"])
