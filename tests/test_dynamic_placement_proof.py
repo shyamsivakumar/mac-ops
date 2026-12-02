@@ -91,9 +91,16 @@ class DynamicPlacementProofTests(unittest.TestCase):
         print(bridge.LAST_PLACEMENT, flush=True)
 
     def test_call_routes_local_ios_and_room_without_amp(self):
+        import types
         ios = {"id": "openscan", "repositoryIdentity": {"displayName": "shyamsivakumar/openscan"},
                "workspaceRoot": self.tmp.name}
-        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "ios"}, ios))
+        fake = types.ModuleType("journal")
+        seen = []
+        fake.emit = lambda event, actor, **fields: seen.append((event, actor, fields))
+        with patch.dict(sys.modules, {"journal": fake}):
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "ios"}, ios))
+        self.assertEqual(bridge.LAST_PLACEMENT, "placed local: LOCAL openscan")
+        self.assertEqual(seen, [("placement", "orb_bridge", {"where": "local", "reason": "LOCAL openscan"})])
         remote = dict(self.remote, workspaceRoot=self.tmp.name)
         with patch.object(bridge, "_read_live_local", return_value=None), patch.object(bridge, "_read_load", return_value=0.0):
             self.assertIsNone(bridge.call("t3_thread_launch", {"message": "room"}, remote))
@@ -101,6 +108,38 @@ class DynamicPlacementProofTests(unittest.TestCase):
         with patch.object(bridge, "_read_live_local", return_value=0), patch.object(bridge, "_read_load", return_value=0.0):
             self.assertIsNone(bridge.call("t3_thread_launch", {"message": "room"}, remote))
             self.assertRegex(bridge.LAST_PLACEMENT, r"placed local: 0/4 slots, load ")
+
+    def test_read_live_local_counts_local_and_excludes_amp(self):
+        """Real slot reader: local total only; Amp threads in receipts are not counted."""
+        import json as _json
+        cq = bridge._coordq()
+        local_total = 2
+        amp_receipts = {"ticket:a#1": "T-amp1", "ticket:a#2": "T-amp2", "ticket:a#3": "T-amp3"}
+        Path(self.tmp.name, "orb-projects.json").write_text(_json.dumps({
+            "T-amp1": {"projectId": "p1", "title": "ticket:a#1", "state": "running"},
+            "T-amp2": {"projectId": "p1", "title": "ticket:a#2", "state": "running"},
+            "T-amp3": {"projectId": "p1", "title": "ticket:a#3", "state": "running"},
+        }))
+        local_payload = _json.dumps({"total": local_total, "threads": [
+            {"threadId": "local-1", "status": "running"},
+            {"threadId": "local-2", "status": "running"},
+        ]})
+
+        def fake_call(tool, args, timeout=None):
+            self.assertEqual(tool, "t3_thread_list")
+            # Simulate coordq.call: when ORB is on, with_orbs would raise total by Amp count.
+            out = local_payload
+            if bridge.on() and not getattr(bridge._LOCAL_COUNTING, "active", False):
+                out = bridge.with_orbs(out, amp_receipts, args)
+            return 0, out
+
+        with patch.object(cq, "call", side_effect=fake_call), patch.object(cq, "load_receipts", return_value=amp_receipts):
+            # Without the local-counting flag, merging Amp would yield 5.
+            merged = _json.loads(bridge.with_orbs(local_payload, amp_receipts, {"allProjects": True}))
+            self.assertEqual(merged["total"], local_total + 3)
+            # The real reader must return local-only.
+            self.assertEqual(bridge._read_live_local(), local_total)
+            self.assertTrue(getattr(bridge._LOCAL_COUNTING, "active", False) is False)
 
 
 if __name__ == "__main__":

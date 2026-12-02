@@ -447,7 +447,8 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
-        # iOS LOCAL repos stay on the M4; never Amp (Refs #1451).
+        # iOS LOCAL repos stay on the M4; never Amp (Refs #1451). Log the decision.
+        place(project, None, None)
         return None
     if not eligible(project or {}):
         return None

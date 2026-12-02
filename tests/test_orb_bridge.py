@@ -28,6 +28,10 @@ class OrbBridgeTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {"ORB_DISPATCH": "1", "COORDQ_DIR": self.queue.name}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop); self.project = {"id": "p1", "title": "repo", "workspaceRoot": str(Path.home())}
+        # Dynamic placement uses live load; pin high load so non-LOCAL Amp launch cases stay Amp.
+        self.load = patch.object(bridge, "_read_load", return_value=100.0)
+        self.load.start()
+        self.addCleanup(self.load.stop)
 
     def test_off_and_local_repos_never_start_orbs(self):
         with patch.dict(os.environ, {"ORB_DISPATCH": "0"}): self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, self.project))
