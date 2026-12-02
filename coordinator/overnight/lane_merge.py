@@ -178,11 +178,11 @@ def settle_ticket_threads(repo, number, issue, ledger):
                 or orb_bridge.is_amp_thread(thread) or receipts.get(f"model:{thread}")):
             continue
         try:
-            run = t3("t3_thread_read", {"threadId": thread, "limit": 1}).get("thread") or {}
+            status = (t3("t3_thread_read", {"threadId": thread, "limit": 1}).get("thread") or {}).get("status")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             print(f"CLOSE {thread}: thread unread ({exc}); left for the next pass")
             continue
-        if run.get("status") in {"completed", "failed", "interrupted"} and not run.get("activeRunId") and settle_dead_run(thread):
+        if status in ("completed", "failed", "interrupted") and settle_dead_run(thread):
             ledger[lkey] = "settled"
 
 

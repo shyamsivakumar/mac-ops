@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -47,6 +48,8 @@ class ArchiveFinishedThreadsProof(unittest.TestCase):
         if tool == "t3_thread_list":
             rows = [row for row in self.native.values() if row["listed"] in args["statuses"]]
             cursor = args.get("cursor", 0)
+            for row in rows:
+                row.setdefault("updatedAt", "2026-01-01T00:00:00Z")
             page = {"threads": rows[cursor:cursor + 1], "nextCursor": cursor + 1 if cursor + 1 < len(rows) else None}
             return json.loads(BRIDGE.with_orbs(json.dumps(page), self.receipts, args)) if self.list_orbs else page
         thread = args["threadId"]
@@ -88,7 +91,7 @@ class ArchiveFinishedThreadsProof(unittest.TestCase):
     def t3_thread(self, thread, role, number, *, listed="completed", status="completed", text=None, **fields):
         self.receipts[f"{role}:{REPO}#{number}:{HEAD}"] = thread
         self.receipts[f"model:{thread}"] = {"instanceId": "codex", "model": "sol"}
-        self.native[thread] = {"threadId": thread, "listed": listed, "status": status, "text": text, **fields}
+        self.native[thread] = {"threadId": thread, "listed": listed, "status": status, "text": text, "title": thread, **fields}
 
     def test_archive_recorded_gate_and_settle_owned_t3_in_same_pass(self):
         self.orb("T-read", "gate", 1, VERDICT)
@@ -98,7 +101,8 @@ class ArchiveFinishedThreadsProof(unittest.TestCase):
         self.t3_thread("local-build", "ticket", 2, pullRequests=[{"number": 2}])
         self.t3_thread("local-review", "review", 5, listed="failed", status="failed")
         self.t3_thread("local-herdr", "check", 8, text="done", branch="herdr/owner")
-        self.native["coordinator"] = {"threadId": "coordinator", "listed": "completed", "status": "completed"}
+        self.native["coordinator"] = {"threadId": "coordinator", "listed": "completed", "status": "completed",
+                                      "title": "Coordinator", "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1200))}
         lane.journal_verdict(REPO, 1, HEAD, "PASS", {"threadId": "T-read"}, self.ledger, report=VERDICT)
         lane.settle_idle_completed(self.ledger)
         lane.settle_idle_completed(self.ledger)
