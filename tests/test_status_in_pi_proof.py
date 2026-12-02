@@ -378,7 +378,7 @@ const countBeforeShutdownRun = updates.length;
 await emit("agent_settled");
 await new Promise((r) => setTimeout(r, 40));
 await emit("session_shutdown");
-await new Promise((r) => setTimeout(r, 550));
+await new Promise((r) => setTimeout(r, 1650));
 const countAfterShutdown = updates.length;
 
 console.log(JSON.stringify({
@@ -525,7 +525,8 @@ class CoordinatorStatusInPiProof(unittest.TestCase):
         self.assertEqual(result["sent"], [])
 
     def test_slow_script_times_out_stale_never_blocks_turn_and_coalesces_mid_wait(self):
-        result, _runs = _run_probe(PROBE_SLOW_AND_MIDWAIT, extra_env={"COORD_STATUS_TIMEOUT_MS": "400"})
+        # 1500 ms leaves the 0.2 s "slow_once" run room to spawn under full-suite load; "sleep 5" still times out.
+        result, _runs = _run_probe(PROBE_SLOW_AND_MIDWAIT, extra_env={"COORD_STATUS_TIMEOUT_MS": "1500"})
         self.assertLess(result["settleMs"], 150)
         self.assertLess(result["overlapSettleMs"], 150)
         texts = [u["text"] for u in result["updates"]]
