@@ -84,11 +84,14 @@ class FailLedgerAtVerdictProof(unittest.TestCase):
             read.assert_not_called()
 
     def test_prose_keeps_paragraphs_and_paths(self):
-        text = "[coordinator/bin/coordq:10](/checkout/coordinator/bin/coordq:10) drops the receipt.\n\nRetry uses docs/recovery.md."
+        text = ("[coordinator/bin/coordq:10](/checkout/coordinator/bin/coordq:10) drops the receipt.\n\n"
+                "### Why this fails\n\n`bin/coordq` calls `queue.pop()` and `journal.emit`. "
+                "See [driver.py](src/driver.py) and docs/recovery.md.")
         self.record(f"Major: {text}\n\nCHECK: FAIL {FIRST}\nVERDICT: FAIL")
         row, = self.rows()
         self.assertEqual(row["data"]["text"], text)
-        self.assertEqual(row["data"].get("paths"), ["coordinator/bin/coordq", "docs/recovery.md"])
+        self.assertEqual(row["data"].get("paths"),
+                         ["coordinator/bin/coordq", "bin/coordq", "src/driver.py", "docs/recovery.md"])
         self.assertEqual(row["data"]["fingerprint"], "drops the receipt")
 
     def test_malformed_or_empty_fail_still_records_raw_report(self):
@@ -115,15 +118,23 @@ class FailLedgerAtVerdictProof(unittest.TestCase):
                 return None
             return emit(event, actor, **fields)
 
-        with patch.object(journal, "emit", side_effect=partial), redirect_stdout(io.StringIO()) as output:
-            self.record(REPORT, ledger=ledger)
+        with patch.object(journal, "emit", side_effect=partial), redirect_stdout(io.StringIO()) as output, \
+                patch.object(lane, "merge_candidates", return_value=[(7, FIRST, THREAD, "main")]), \
+                patch.object(lane, "gate_verdict", return_value=("FAIL", {"threadId": THREAD}, REPORT)):
+            lane.merge_pass(REPO, ledger)
+        self.assertEqual(ledger[f"merge-pass:{REPO}#7:{FIRST}:{THREAD}"], "FAIL")
         self.settle.assert_not_called()
         self.assertIn("skipped=1", output.getvalue())
         before = self.journal_file().read_bytes()
         self.assertEqual([r["data"]["finding_index"] for r in self.rows()], [1])
-        self.record(REPORT, ledger=ledger)
+        ledger = json.loads(json.dumps(ledger))
+        with patch.object(lane, "read_thread", side_effect=OSError("prior gate was archived")) as read:
+            lane.journal_verdict(REPO, 7, NEXT, "PASS", {"threadId": "later-pass"}, ledger)
+            read.assert_not_called()
         self.assertTrue(self.journal_file().read_bytes().startswith(before))
-        self.assertEqual([r["data"]["finding_index"] for r in self.rows()], [1, 2])
+        self.assertEqual([(r["head"], r["data"]["text"], r["data"]["builder_model"]) for r in self.rows()],
+                         [(FIRST, f["text"], MODEL) for f in STRUCTURED])
         events = [r["event"] for r in fail_ledger.read_rows(self.journal_file())]
-        self.assertEqual(events, ["gate_finding", "gate_verdict", "gate_finding"])
-        self.settle.assert_called_once_with(THREAD)
+        self.assertEqual(events, ["gate_finding", "gate_verdict", "gate_finding", "gate_verdict"])
+        self.assertNotIn(f"pending-gate-findings:{REPO}", ledger)
+        self.settle.assert_called_once_with("later-pass")

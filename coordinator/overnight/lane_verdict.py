@@ -131,14 +131,16 @@ def verdict_builder_models(thread_id):
 
 FINDING = _re.compile(r"^\s*(?:[-*>] +|\d+[.)] +)?(?:#{1,6} +)?\**\[?(critical|major|minor)\b"
                      r"(?:\]|\*+|[ \t]*(?:\d+[.:)]|[:.,—–·-]|(?=\()))[ \t]*\**[ \t]*", _re.I | _re.M)
-END = _re.compile(r"\n[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|VERDICT):|```json\b)", _re.I)
+END = _re.compile(r"\n[ \t]*(?:(?:CHECK|PROVIDES|VERDICT):|```json\b)", _re.I)
 LOCATION = _re.compile(r"[\w./-]+:\d+(?::\d+)?(?:[,–-]\d+)*")
 LINK = _re.compile(r"\[([^\]\n]+)\]\(([^)\n]+)\)")
 FINDING_PATH = _re.compile(
     r"(?<![\w./:@-])(?:[.~]?/)?(?:"
-    r"(?:[\w.-]+/){2,}[\w-]+|"
-    r"(?:[\w.-]+/)*(?:[\w.-]*\.[A-Za-z][\w-]*|[\w-]+(?=:\d)|Makefile|Dockerfile|README|LICENSE))"
-    r"(?![\w/-]|\.[\w-])"
+    r"(?:[\w.-]+/)+[\w.-]*[\w-]|[\w.-]+(?=:\d)|\.[\w-]+|"
+    r"[\w.-]+\.(?:py[iw]?|[cm]?[jt]sx?|sh|bash|zsh|fish|swift|go|rs|rb|sql|mdx?|txt|jsonl?|ya?ml|toml|"
+    r"ini|cfg|conf|lock|plist|xml|html?|css|scss|csv|tsv|log|tla|proto|c|h|cc|cpp|hpp|java|kt|vue|svelte)|"
+    r"Makefile|Dockerfile|README|LICENSE|Brewfile|Gemfile|Procfile)"
+    r"(?![\w/(-]|\.[\w-])"
 )
 REFUSALS = {
     "SIZE_CAP": r"\bover (?:the )?(?:size|line|file) cap\b|\b(?:exceeds?|against) (?:the )?(?:strict )?(?:\d+[- ](?:runtime |code )?(?:lines?|files?)|size) (?:cap|limit)\b",
@@ -169,14 +171,17 @@ def findings(source, report, *, at_verdict=False):
         parsed = [(1, None, "", report)]
 
     for index, severity, path, text in parsed:
-        lead = _re.split(r"\n[ \t]*\n", text, maxsplit=1)[0] if severity and not structured else text
+        lead = (_re.split(r"\n(?:[ \t]*\n|[ \t]*#{1,6} )", text, maxsplit=1)[0]
+                if severity and not structured else text)
         plain = LOCATION.sub(" ", LINK.sub(r"\1", lead))
         fingerprint = " ".join(_re.findall(r"\w+", plain.casefold()))
         mode = (next((name for name, pattern in REFUSALS.items() if _re.search(pattern, plain, _re.I)), "unlabeled")
                 if severity else "unparsed")
-        refs = LINK.sub(lambda match: match[1] if FINDING_PATH.search(match[1]) else match[2], text)
+        refs = LINK.sub(lambda match: match[1] if match[2].startswith(("/", "http://", "https://"))
+                        and FINDING_PATH.search(match[1]) else match[2], text)
         paths = [path] if path and path.casefold() != "n/a" else []
-        paths.extend(FINDING_PATH.findall(_re.sub(r"https?://\S+", "", refs)))
+        paths.extend(ref for ref in FINDING_PATH.findall(_re.sub(r"https?://\S+", "", refs))
+                     if ref.casefold() not in {"n/a", "and/or", "pass/fail", "fail/pass"})
         yield {**{k: source.get(k) for k in ("repo", "pr", "head", "thread", "ticket")}, "finding_index": index,
                "severity": severity, "text": text, "fingerprint": fingerprint, "paths": list(dict.fromkeys(paths)),
                "builder_model": source["data"].get("builder_model"), "mode": mode,
@@ -225,21 +230,31 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
             extra["builder_models"] = models
         thread = gate["threadId"]
         capture_key = f"gate-findings:{repo}#{number}:{head}:{thread}"
-        if verdict == "FAIL" and not DRY and capture_key not in ledger:
+        if not DRY:
             from lane_verdict import append_findings, findings
-            prs = SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", [])
-            ref = next((re.search(r"\bRefs #(\d+)", pr.get("body") or "") for pr in prs if pr["number"] == number), None)
-            source = dict(repo=repo, pr=number, head=head, thread=thread,
-                          ticket=int(ref[1]) if ref else None, ts=time.time(), data=extra)
-            try:
-                _, missed = append_findings(findings(source, report, at_verdict=True))
-            except OSError:
-                print(f"fail ledger: {repo}#{number} {head} journal unavailable")
-            else:
-                if missed:
-                    print(f"fail ledger: {repo}#{number} {head} skipped={missed}")
-                else:
-                    ledger[capture_key] = "recorded"
+            pending_key = f"pending-gate-findings:{repo}"
+            pending = dict(ledger.get(pending_key, {}))
+            if verdict == "FAIL" and capture_key not in ledger and capture_key not in pending:
+                prs = SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", [])
+                ref = next((re.search(r"\bRefs #(\d+)", pr.get("body") or "") for pr in prs if pr["number"] == number), None)
+                source = dict(repo=repo, pr=number, head=head, thread=thread,
+                              ticket=int(ref[1]) if ref else None, ts=time.time(), data=extra)
+                pending[capture_key] = list(findings(source, report, at_verdict=True))
+            if pending:
+                ledger[pending_key] = pending
+                for receipt, rows in list(pending.items()):
+                    try:
+                        _, missed = append_findings(rows)
+                    except OSError:
+                        print(f"fail ledger: {receipt} journal unavailable, kept pending")
+                        break
+                    if missed:
+                        print(f"fail ledger: {receipt} skipped={missed}, kept pending")
+                        continue
+                    ledger[receipt] = "recorded"
+                    del pending[receipt]
+                if not pending:
+                    del ledger[pending_key]
         key = f"journal-verdict:{thread}:{head}:{verdict}"
         journal_once("gate_verdict", repo, number, head, ledger, key,
                      thread=thread, kind="gate", verdict=verdict, **extra)

@@ -28,7 +28,7 @@ shadow_proposal_source=gate_finding heads=2 includes_probe=yes
 
 ## Regression command
 
-`python3 -m unittest tests.test_fail_ledger_at_verdict_proof` ran with the new proof module over `origin/main` at `a6b0bc52b829599cb8d33d089f193fb2b2515f73`. It failed on missing paths, missing rows, truncated prose and a partial write that settled the gate. The same command passed on the implementation.
+`python3 -m unittest tests.test_fail_ledger_at_verdict_proof` ran with the new proof module over `origin/main` at `a6b0bc52b829599cb8d33d089f193fb2b2515f73`. It failed on missing paths, missing rows, truncated prose and a partial write that settled the gate. The same command passed on the implementation. The partial-write case completes the original merge-pass candidate, serializes the lane ledger, and recovers the missing row from that ledger when a later verdict arrives. The old thread is unavailable during recovery.
 
 ```text
 origin/main: AssertionError: Lists differ: [None, None] != [['src/worker.py', 'src/retry.py'], []]
