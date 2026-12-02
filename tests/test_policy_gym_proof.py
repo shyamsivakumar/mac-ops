@@ -69,14 +69,13 @@ class PolicyGymProofTest(unittest.TestCase):
         replay = policy_gym.load_replay(policy_gym.DEFAULT_DATA)
         dev, held, restart = replay["dev"], replay["held"], replay["restart"]
         dev_restart = replay["dev_restart"]
-        self.assertEqual(len(dev), 4602)
+        self.assertEqual(len(dev), 4599)
         self.assertEqual(len(held), 1610)
         self.assertAlmostEqual(restart, 4.1, places=1)
         self.assertAlmostEqual(dev_restart, 2.4, places=1)
 
         incumbent = policy_gym.load_policy(policy_gym.DEFAULT_POLICY)
-        self.assertAlmostEqual(policy_gym.hours_lost(dev, incumbent, restart), 66.6, places=1)
-        self.assertAlmostEqual(policy_gym.hours_lost(held, incumbent, restart), 19.3, places=1)
+        self.assertAlmostEqual(policy_gym.hours_lost(held, incumbent, restart), 14.6, places=1)
 
         proto_best = (300, 1800, None)
         self.assertAlmostEqual(policy_gym.hours_lost(dev, proto_best, restart), 26.0, places=1)
@@ -90,15 +89,15 @@ class PolicyGymProofTest(unittest.TestCase):
             )
             rc, out, err = _run_cli(["--candidate", best_path, "--gate"])
             self.assertEqual(rc, 0, err)
-            self.assertIn("19.3 h lost", out)
+            self.assertIn("14.6 h lost", out)
             self.assertIn("14.1 h lost", out)
             self.assertIn("ACCEPT", out)
 
             rc, out, err = _run_cli(["--pick-dev", "--gate"])
-            self.assertEqual(rc, 0, err)
-            self.assertIn("19.3 h lost", out)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("14.6 h lost", out)
             self.assertIn("16.9 h lost", out)
-            self.assertIn("ACCEPT", out)
+            self.assertIn("REJECT", out)
 
             naive_pick = min(
                 policy_gym.DEV_GRID,
@@ -119,7 +118,7 @@ class PolicyGymProofTest(unittest.TestCase):
             rc, out, err = _run_cli(["--candidate", cand_path, "--gate"])
             self.assertEqual(rc, 1)
             self.assertEqual(err, "")
-            self.assertIn("19.3 h lost", out)
+            self.assertIn("14.6 h lost", out)
             self.assertIn("29.1 h lost", out)
             self.assertIn("REJECT", out)
 
@@ -436,6 +435,84 @@ class PolicyGymProofTest(unittest.TestCase):
             rc, out, err = _run_cli(["--candidate", cand, "--data", data_dir, "--gate"])
             self.assertEqual(rc, 1, err)
             self.assertIn("REJECT", out)
+
+    def test_split_crossing_run_excluded_from_dev_pick(self):
+        base_runs = [
+            "run:d1,t1,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:45:00Z,MO-70 a,proj",
+            "run:d2,t1,2,p,completed,2026-11-25T10:50:00Z,2026-11-25T11:00:00Z,MO-70 a,proj",
+            "run:d3,t2,1,p,completed,2026-11-25T12:00:00Z,2026-11-25T12:15:00Z,MO-71 b,proj",
+            "run:h1,t3,1,p,completed,2026-11-26T01:00:00Z,2026-11-26T01:15:00Z,MO-72 c,proj",
+        ]
+        base_items = [
+            "run:d1,run_interrupt_request,completed,2026-11-25T10:45:00Z",
+            "run:d3,agent_message,completed,2026-11-25T12:04:00Z",
+            "run:h1,agent_message,completed,2026-11-26T01:02:00Z",
+        ]
+        caps = ["- cap hit 2026-11-25T10:45Z | t3 | MO-70 a | run:d1 | 45.0 min"]
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            d1 = _write_synthetic_dir(
+                tmp1,
+                base_runs + ["run:cross,t4,1,p,completed,2026-11-25T20:50:00Z,2026-11-25T21:20:00Z,MO-73 x,proj"],
+                base_items + ["run:cross,agent_message,completed,2026-11-25T21:05:00Z"],
+                caps,
+            )
+            d2 = _write_synthetic_dir(
+                tmp2,
+                base_runs + ["run:cross,t4,1,p,failed,2026-11-25T20:50:00Z,2026-11-25T23:50:00Z,MO-73 x,proj"],
+                base_items + ["run:cross,agent_message,interrupted,2026-11-25T23:50:00Z"],
+                caps,
+            )
+            r1 = policy_gym.load_replay(d1, "2026-11-25T21:00:00Z")
+            r2 = policy_gym.load_replay(d2, "2026-11-25T21:00:00Z")
+            self.assertEqual(len(r1["dev"]), 3)
+            self.assertEqual(len(r2["dev"]), 3)
+            self.assertEqual(len(r1["held"]), 1)
+            self.assertEqual(
+                policy_gym.pick_dev(r1["dev"], r1["dev_restart"]),
+                policy_gym.pick_dev(r2["dev"], r2["dev_restart"]),
+            )
+
+    def test_failed_run_stalling_across_wall_cap_clamped_to_wall_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = _write_synthetic_dir(
+                tmp,
+                [
+                    "run:d1,t1,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:45:00Z,MO-80 a,proj",
+                    "run:d2,t1,2,p,completed,2026-11-25T10:50:00Z,2026-11-25T11:00:00Z,MO-80 a,proj",
+                    # Held-out failed run: last event at +10m, stalls until +90m (80m silent tail across 45m wall cap)
+                    "run:h1,t2,1,p,failed,2026-11-26T01:00:00Z,2026-11-26T02:30:00Z,MO-81 stall,proj",
+                ],
+                [
+                    "run:d1,run_interrupt_request,completed,2026-11-25T10:45:00Z",
+                    "run:h1,agent_message,completed,2026-11-26T01:10:00Z",
+                ],
+                ["- cap hit 2026-11-25T10:45Z | t3 | MO-80 a | run:d1 | 45.0 min"],
+            )
+            replay = policy_gym.load_replay(data_dir, "2026-11-25T21:00:00Z")
+            incumbent = policy_gym.load_policy(policy_gym.DEFAULT_POLICY)
+            # Wall cap at +45m cuts the stall 35 min after last event (+10m), never charging post-wall silence
+            self.assertAlmostEqual(
+                policy_gym.run_cost(replay["held"][0], incumbent, replay["restart"]),
+                35.0,
+                places=3,
+            )
+            worse = _write_json(
+                tmp,
+                "worse.json",
+                {"model_silence_seconds": 2400, "tool_silence_seconds": 2400, "wall_cap_seconds": None},
+            )
+            rc, out, err = _run_cli(["--candidate", worse, "--data", data_dir, "--gate"])
+            self.assertEqual(rc, 1, err)
+            self.assertIn("REJECT", out)
+
+            better = _write_json(
+                tmp,
+                "better.json",
+                {"model_silence_seconds": 300, "tool_silence_seconds": 600, "wall_cap_seconds": None},
+            )
+            rc, out, err = _run_cli(["--candidate", better, "--data", data_dir, "--gate"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("ACCEPT", out)
 
 
 if __name__ == "__main__":

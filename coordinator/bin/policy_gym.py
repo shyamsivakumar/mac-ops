@@ -69,7 +69,7 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT):
         if up is not None: items.setdefault(row[0], []).append((up, row[1], row[2]))
     for seq in (*items.values(), *bykey.values()): seq.sort()
     hits = [m.group(1) for line in cap_lines for m in (HIT_RE.match(line),) if m]
-    waits = [(tcut, nxt, (nxt - tcut) / 60.0) for rid in hits if rid in runs and runs[rid][4]
+    waits = [(max(tcut, runs[rid][3] or tcut), nxt, (nxt - tcut) / 60.0) for rid in hits if rid in runs and runs[rid][4]
              for tcut in (next((e[0] for e in items.get(rid, ()) if e[1] == "run_interrupt_request"), runs[rid][3]),)
              for nxt in (next((t for t in bykey.get(runs[rid][4], ()) if tcut is not None and t > tcut), None),)
              if nxt is not None]
@@ -80,8 +80,9 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT):
     for rid, st, t0, t1, _ in runs.values():
         if t0 is None or t1 is None or t1 - t0 < 120: continue
         ev_all = items.get(rid, ())
-        ev = [e for e in ev_all if e[1] not in SKIP]
         end = next((e[0] for e in ev_all if e[1] == "run_interrupt_request"), t1)
+        if t0 < split_ts <= max(t1, end, ev_all[-1][0] if ev_all else t1): continue
+        ev = [e for e in ev_all if e[1] not in SKIP]
         done = [e for e in ev if e[2] != "interrupted" and e[0] < end - 1]
         ts = [t0] + [e[0] for e in done]
         gaps = [(ts[i], ts[i + 1] - ts[i], done[i][1] in TOOLS) for i in range(len(done))]
@@ -89,13 +90,13 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT):
             tail = (ts[-1], end - ts[-1], bool({e[1] for e in ev if e[2] == "interrupted"} & TOOLS))
             if t0 >= split_ts and ev_all: held_ev = True
             (dev if t0 < split_ts else held).append((t0, st == "completed", end, rid in hitset, gaps, tail))
-    if {dt.datetime.fromtimestamp(c[0], TRT).date() for c in dev} & {dt.datetime.fromtimestamp(c[0], TRT).date() for c in held}:
+    if {dt.datetime.fromtimestamp(t, TRT).date() for c in dev for t in (c[0], c[2])} & {dt.datetime.fromtimestamp(c[0], TRT).date() for c in held}:
         raise ValueError("dev and held-out splits share calendar days")
     if not held or not held_ev: raise ValueError("no held-out runs with item events in replay data")
     return {"dev": dev, "held": held, "restart": restart, "dev_restart": dev_restart}
 
 def run_cost(case, policy, restart):
-    t0, ok, end, capped, gaps, tail = case
+    t0, ok, end, _, gaps, tail = case
     ml, ul, w = (float("inf") if policy[0] is None else policy[0]), (float("inf") if policy[1] is None else policy[1]), policy[2]
     for start, gap, tool in gaps:
         lim = ul if tool else ml
@@ -105,7 +106,7 @@ def run_cost(case, policy, restart):
     if w is not None and end - t0 > w and (any(s + g > t0 + w for s, g, _ in gaps) or ok): return restart
     if not ok and tail[1] >= 120:
         lim = ul if tail[2] else ml
-        return (tail[1] / 60.0) if (capped and w is None and tail[1] < lim) else min(tail[1], lim) / 60.0
+        return min(tail[1], lim if w is None else min(lim, max(0.0, t0 + w - tail[0]))) / 60.0
     return 0.0
 
 def hours_lost(cases, policy, restart):
