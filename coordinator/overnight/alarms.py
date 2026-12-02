@@ -295,13 +295,16 @@ def _has_alarm(path, alarm_id):
 
 
 @contextlib.contextmanager
-def _suppress(actions):
-    prev = getattr(_STATE, "suppress_actions", frozenset())
-    _STATE.suppress_actions = prev | frozenset(actions)
+def _track(suppress=(), **attrs):
+    saved = {k: getattr(_STATE, k, None) for k in ("suppress_actions", *attrs)}
+    _STATE.suppress_actions = (saved["suppress_actions"] or frozenset()) | frozenset(suppress)
+    for k, v in attrs.items():
+        setattr(_STATE, k, v)
     try:
         yield
     finally:
-        _STATE.suppress_actions = prev
+        for k, v in saved.items():
+            setattr(_STATE, k, v)
 
 
 def route_update(decisions, alarm_id, action, item=None):
@@ -316,7 +319,7 @@ def route_update(decisions, alarm_id, action, item=None):
         return board_update(decisions, alarm_id, action, item)
     owned = {"owner": OWNER_SESSION, **item} if item else item
     on_target = action != "raise" and _has_alarm(target, alarm_id)
-    with _suppress(("raise",) if action == "raise" and _has_alarm(decisions, alarm_id) else ()):
+    with _track(("raise",) if action == "raise" and _has_alarm(decisions, alarm_id) else ()):
         if board_update(target, alarm_id, action, owned, create=True) != "wrote":
             return "failed"
     return clear_stale(decisions, alarm_id, action="migrate" if action == "raise" or on_target else "remove")
@@ -413,7 +416,7 @@ def _alarm_causes(entry):
 
 
 def alarm_event(board, alarm_id, action, item):
-    suppressed = getattr(_STATE, "suppress_actions", frozenset())
+    suppressed = getattr(_STATE, "suppress_actions", None) or frozenset()
     held = next((e for e in board["items"]
                  if isinstance(e, dict) and e.get("id") == alarm_id), None)
     if action == "raise" and item is not None:
@@ -690,6 +693,13 @@ USAGE = """usage: alarms ack <alarm-id> <cause>   quiet that cause of that alarm
 """
 
 
+def _is_paged(state, alarm_id, cause):
+    paged = [r for k, r in state.items() if k.startswith(f"{alarm_id}|") and isinstance(r, dict) and r.get("paged")]
+    if not paged or alarm_id != "factory-watchdog":
+        return bool(paged)
+    return not (_alarm_causes({"cause": cause}) - set().union(*(_alarm_causes(r) for r in paged)))
+
+
 def decide_and_publish(alarm_id, cause, publish):
     """Decide what to do with one alarm and publish it, under the lock.
 
@@ -716,7 +726,7 @@ def decide_and_publish(alarm_id, cause, publish):
         try:
             state = load_state()
             action = decide(state, alarm_id, cause)
-            already_paged = bool(entry(state, key).get("paged"))
+            already_paged = _is_paged(state, alarm_id, cause)
             if action == "raise":
                 raised(state, alarm_id, cause)
                 if not write_state(merge(load_state(), state)):
@@ -731,17 +741,17 @@ def decide_and_publish(alarm_id, cause, publish):
         except (OSError, ValueError):
             action = "unchecked"
         suppress = ("remove",) if action == "quiet" else (("raise",) if action == "raise" and already_paged else ())
-        prev_raised, raised_ids = getattr(_STATE, "raised_ids", None), set()
-        _STATE.raised_ids = raised_ids
-        with _suppress(suppress):
+        raised_ids, healed_ids = set(), set()
+        with _track(suppress, raised_ids=raised_ids, healed_ids=healed_ids):
             try:
                 result = publish(action) or action
             except OSError:
                 return "failed"
-            finally:
-                _STATE.raised_ids = prev_raised
-        if alarm_id in raised_ids and isinstance(state, dict) and key in state:
-            state[key]["paged"] = stamp()
+        if isinstance(state, dict) and (alarm_id in healed_ids or (alarm_id in raised_ids and key in state)):
+            if alarm_id in healed_ids:
+                gone(state, alarm_id)
+            else:
+                state[key]["paged"] = stamp()
             write_state(merge(load_state(), state))
         return result
     finally:
@@ -765,8 +775,7 @@ def forget_and_save(alarm_id, publish=None):
     try:
         with locked():
             state = load_state()
-            was_open = any(isinstance(r, dict) and r.get("paged")
-                           for k, r in state.items() if k.startswith(f"{alarm_id}|"))
+            was_open = _is_paged(state, alarm_id, "")
             gone(state, alarm_id)
             written = write_state(merge(load_state(), state))
     except (OSError, ValueError):
@@ -776,12 +785,8 @@ def forget_and_save(alarm_id, publish=None):
         # The board is cleaned whether the state was written or not: a
         # mute state that could not be read or locked must not leave a
         # stale alarm on the board.
-        prev = (getattr(_STATE, "healed_ids", None), getattr(_STATE, "failed_ids", None))
-        _STATE.healed_ids, _STATE.failed_ids = healed_ids, failed_ids
-        try:
+        with _track(healed_ids=healed_ids, failed_ids=failed_ids):
             publish()
-        finally:
-            _STATE.healed_ids, _STATE.failed_ids = prev
     if was_open and alarm_id not in healed_ids and alarm_id not in failed_ids:
         journal_alarm(board_for(DECISIONS_PATH, alarm_id), alarm_id,
                       ("alarm_withdrawn", "Coordinator", "healed"))

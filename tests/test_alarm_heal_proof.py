@@ -288,6 +288,79 @@ class AlarmHealProofTest(unittest.TestCase):
         self.assertEqual([r["event"] for r in rows], ["alarm_raised", "alarm_withdrawn"])
         self.assertTrue(rows[1]["data"].get("healed"))
 
+    def test_cause_drift_across_ack_mute_does_not_repage_and_direct_heal_resets(self):
+        """Round 2 Major: cause drift across ack mute does not re-page one continuous outage; heal resets paged state."""
+        aid = "factory-overnight-stall"
+        cause_a = "no board progress for 3 ticks | stalled: repo#1"
+        cause_b = "no board progress for 4 ticks | stalled: repo#1, repo#2"
+        cause_c = "no board progress for 3 ticks | stalled: repo#3"
+
+        def publish_stall(cause):
+            return alarms.decide_and_publish(
+                aid,
+                cause,
+                lambda a: None
+                if alarms.route_update(
+                    self.board,
+                    aid,
+                    "raise" if a in ("raise", "unchecked") else "remove",
+                    self._item(aid, cause) if a in ("raise", "unchecked") else None,
+                )
+                == "wrote"
+                else "failed",
+            )
+
+        # 1. Cause A pages once.
+        self.assertEqual(publish_stall(cause_a), "raise")
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 2. Ack cause A -> quiet pass removes card without emitting alarm_withdrawn.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(alarms.main(["ack", aid, cause_a]), 0)
+        self.assertEqual(publish_stall(cause_a), "quiet")
+        self.assertEqual(json.loads(self.owner.read_text())["items"], [])
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 3. Same continuous outage displays cause B while unhealed -> card updates on board, NO second alarm_raised.
+        self.assertEqual(publish_stall(cause_b), "raise")
+        self.assertEqual([i["id"] for i in json.loads(self.owner.read_text())["items"]], [aid])
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 4. Heal via forget_and_save -> 1 heal; then recurrence with cause C -> 2nd raise!
+        alarms.forget_and_save(aid, lambda: alarms.route_update(self.board, aid, "remove"))
+        self.assertEqual(publish_stall(cause_c), "raise")
+        rows = alarm_rows(self.jdir)
+        self.assertEqual(
+            [r["event"] for r in rows],
+            ["alarm_raised", "alarm_withdrawn", "alarm_raised"],
+        )
+        self.assertTrue(rows[1]["data"].get("healed"))
+
+        # 5. Direct heal via decide_and_publish (zero_merge pattern) clears paged so recurrence still pages.
+        zm = "factory-zero-merge"
+        zm_a = "No merge in 60 minutes with open PRs: repo/a"
+        zm_b = "No merge in 60 minutes with open PRs: repo/b"
+        self.assertEqual(
+            alarms.decide_and_publish(
+                zm, zm_a, lambda a: None if alarms.route_update(self.board, zm, "raise", self._item(zm, zm_a)) == "wrote" else "failed"
+            ),
+            "raise",
+        )
+        self.assertEqual(
+            alarms.decide_and_publish(
+                zm, zm_a, lambda a: None if alarms.route_update(self.board, zm, "remove", None) == "wrote" else "failed"
+            ),
+            "raise",
+        )
+        self.assertEqual(
+            alarms.decide_and_publish(
+                zm, zm_b, lambda a: None if alarms.route_update(self.board, zm, "raise", self._item(zm, zm_b)) == "wrote" else "failed"
+            ),
+            "raise",
+        )
+        zm_rows = [r for r in alarm_rows(self.jdir) if r["data"]["alarm"] == zm]
+        self.assertEqual([r["event"] for r in zm_rows], ["alarm_raised", "alarm_withdrawn", "alarm_raised"])
+
     def test_reconcile_raise_hold_heal_come_back(self):
         """Pass-level reconcile withdraws healed alarms on first clear pass."""
         aid = "lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-1867"
