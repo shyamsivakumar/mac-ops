@@ -59,13 +59,12 @@ PROBE_WAIT = 90
 PROBE_POLL = 5
 PROBE_ARCHIVE_WAIT = 5
 JOURNAL_TITLE_LIMIT = 120
-TERMINAL_STATUSES = ["completed", "interrupted", "failed", "cancelled", "rolled_back"]
+TERMINAL_STATUSES = ["completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"]
 # A launch learns its thread only after the call, so its reservedThreads record
 # carries this prefix and reconcile knows the thread may not be listed live yet.
 LAUNCH_RECORD = "launch:"
-LAUNCH_END_STATUSES = {*TERMINAL_STATUSES, "archived"}
 LAUNCH_ATTEMPTS = "launchAttempts"
-ATTEMPT_PR = re.compile(r"^(check|review|prereview|vote):([^#:\s]+)#(\d+)(?::([0-9a-f]{7,40}))?(?::|$)")
+ATTEMPT_PR = re.compile(r"^(check|fix|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::([0-9a-f]{7,40}))?(?::|$)")
 REVIEW_PREFIXES = ("gate:", "prereview:")
 REVIEW_RESERVE = 1
 # One message is one item. A started item is recorded for this long, so the
@@ -170,53 +169,62 @@ def journal_item(event, item, **fields):
     journal.emit(event, "coordq", **row)
 
 
-def start_launch_attempt(item, args, request, launch, started):
+def launch_fields(item, args, request):
     fields = journal.parse_request_id(request)
     if match := ATTEMPT_PR.match(request):
         kind, repo, pr, head = match.groups()
-        fields.update(kind={"prereview": "review", "vote": "gate"}.get(kind, kind),
+        fields.update(kind={"prereview-fix": "fix", "prereview": "review", "vote": "gate"}.get(kind, kind),
                       repo=repo, pr=int(pr), head=head)
     if fields["kind"] in {"other", "continue"}:
-        task_type = args.get("taskType")
-        fields["kind"] = task_type if task_type in {"fix", "review", "check"} else "build"
-    selection = args.get("modelSelection") or {}
-    fields.update(item=item, attempt=request, launch=launch, started=started,
-                  model=selection.get("model"), provider=selection.get("instanceId"))
-    return fields, journal.emit("attempt_started", "coordq", **fields) is not None
+        task = args.get("taskType")
+        fields["kind"] = task if task in {"fix", "review", "check"} else "build"
+    workspace = args.get("workspaceStrategy")
+    base = workspace.get("baseRef") if isinstance(workspace, dict) else None
+    fields["head"] = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
+    model = args.get("modelSelection") or {}
+    return {**fields, "attempt": request, "item": item, "started": time.time(),
+            "model": model.get("model"), "provider": model.get("instanceId")}
+
+
+def launch_events(requests):
+    return {(row["attempt"], row["event"]) for row in journal.recent_rows()
+            if isinstance(row, dict) and row.get("actor") == "coordq"
+            and isinstance(row.get("attempt"), str) and row["attempt"] in requests}
 
 
 def reconcile_launch_attempts(queue, active, statuses, snapshot):
     attempts = queue.get(LAUNCH_ATTEMPTS) or {}
-    retry = {key for key, record in attempts.items() if "outcome" in record}
-    finished = set()
+    if not attempts:
+        return False
+    queued = {step["args"].get("clientRequestId") or f"coordq:{item['id']}:{remaining}" for item in queue["items"]
+              for remaining, step in enumerate(reversed([*item.get("pre", []), item]))
+              if step["tool"] == "t3_thread_launch"}
+    retry = {key for key, record in attempts.items() if record.get("outcome")}
+    finished, changed = set(), False
     for key, record in attempts.items():
         if key in retry or (snapshot is not None and snapshot.get(key) != record):
             continue
-        thread = record["thread"]
-        outcome = statuses.get(thread) if thread else "failed"
-        if thread in active or outcome not in LAUNCH_END_STATUSES:
+        thread = record.get("thread") or LAST_ACTIVE_REQUESTS.get(key)
+        if thread in active or thread in statuses:
+            record.update(thread=thread, checked=time.time_ns())
+            changed = True
+        outcome = statuses.get(thread) if thread else ("failed" if record.get("rejected") and key not in queued else None)
+        if thread in active or outcome not in TERMINAL_STATUSES:
             continue
-        record.update(outcome=outcome, seconds=max(0, time.time() - record["started"]))
+        record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
         finished.add(key)
     if finished:
         save(queue)
-    receipts = set()
-    if retry:
-        for row in journal.recent_rows():
-            data = row.get("data") if isinstance(row, dict) else None
-            launch = data.get("launch") if isinstance(data, dict) else None
-            if isinstance(launch, str) and launch in retry and row.get("actor") == "coordq":
-                receipts.add((launch, row["event"]))
-    changed = False
-    for key in sorted(retry | finished):
+    review = retry | {key for key in finished if not attempts[key].get("logged")}
+    receipts = launch_events(review) if review else set()
+    for key in retry | finished:
         record = attempts[key]
         if (key, "attempt_ended") not in receipts:
-            if not (record["logged"] or (key, "attempt_started") in receipts):
+            if not (record.get("logged") or (key, "attempt_started") in receipts):
                 if not journal.emit("attempt_started", "coordq", **record["fields"]):
                     continue
-            if not journal.emit("attempt_ended", "coordq", attempt=record["fields"]["attempt"],
-                                item=record["fields"]["item"], thread=record["thread"], launch=key,
-                                outcome=record["outcome"], seconds=record["seconds"]):
+            if not journal.emit("attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
+                                thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
                 continue
         del attempts[key]
         changed = True
@@ -940,11 +948,13 @@ def _kick_dispatch():
 
 
 LAST_ACTIVE_COUNTS = collections.Counter()
+LAST_ACTIVE_REQUESTS = {}
 
 
 def active_thread_ids():
     ids = set()
     counts = collections.Counter()
+    LAST_ACTIVE_REQUESTS.clear()
     cursor = None
     while True:
         args = {"allProjects": True, "limit": 100, "statuses": LIVE_STATUSES,
@@ -957,6 +967,8 @@ def active_thread_ids():
         result = json.loads(out)
         for row in result["threads"]:
             ids.add(row["threadId"])
+            if isinstance(row.get("clientRequestId"), str):
+                LAST_ACTIVE_REQUESTS[row["clientRequestId"]] = row["threadId"]
             ident = model_list.identity({"instanceId": row.get("providerInstanceId"), "model": row.get("model")})
             if ident:
                 counts[ident] += 1
@@ -970,11 +982,13 @@ def active_thread_ids():
         cursor = next_cursor
 
 
-def thread_status(thread_id):
-    if orb_bridge.is_amp_thread(thread_id) and not orb_bridge.on():
-        result = orb_bridge.read_thread(thread_id, timeout=T3MCP_TIMEOUT)
+def thread_status(thread_id, timeout=None):
+    args = {"threadId": thread_id, "limit": 1}
+    if orb_bridge.is_amp_thread(thread_id):
+        result = orb_bridge.read_thread(thread_id, timeout=timeout or T3MCP_TIMEOUT)
     else:
-        code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1})
+        code, out = (call("t3_thread_read", args) if timeout is None
+                     else t3_call("t3_thread_read", args, timeout=timeout))
         if code:
             raise RuntimeError(f"cannot read thread {thread_id}")
         result = json.loads(out)
@@ -1161,26 +1175,45 @@ def reservation_snapshot(queue):
             for key, at in (queue.get("reserved") or {}).items()}
 
 
-def thread_status_or_none(thread):
-    """The status of `thread`, or None when it cannot be read."""
+def thread_status_or_none(thread, timeout=None):
     try:
-        return thread_status(thread)
+        return thread_status(thread) if timeout is None else thread_status(thread, timeout)
     except (RuntimeError, ValueError, TypeError, AttributeError, OSError):
         return None
 
 
 def launch_statuses(queue, live_ids, known=()):
-    pending = {record["thread"] for record in (queue.get(LAUNCH_ATTEMPTS) or {}).values()
-               if record["thread"] and "outcome" not in record}
+    """The status of every launch the snapshot holds that is not live.
+
+    The lookups happen before the writer lock is taken, so a slow t3 call
+    never blocks a start. A launch thread can finish before any pass lists it
+    live, so its status is what says whether its slot is still in use.
+    """
+    statuses = {}
+    reserved = queue.get("reserved") or {}
     threads = queue.get("reservedThreads") or {}
     now = time.time()
-    for key, at in (queue.get("reserved") or {}).items():
+    for key, at in reserved.items():
         record = threads.get(key)
-        if isinstance(record, str) and record.startswith(LAUNCH_RECORD) and now - float(at) < RESERVATION_TIMEOUT:
-            thread = record[len(LAUNCH_RECORD):]
-            if thread:
-                pending.add(thread)
-    return {thread: thread_status_or_none(thread) for thread in sorted(pending.difference(live_ids, known))}
+        if not (isinstance(record, str) and record.startswith(LAUNCH_RECORD)):
+            continue
+        if now - float(at) >= RESERVATION_TIMEOUT:
+            continue
+        thread = record[len(LAUNCH_RECORD):]
+        if not thread or thread in live_ids:
+            continue
+        statuses[thread] = thread_status_or_none(thread)
+    deadline = time.monotonic() + 3
+    pending = sorted((queue.get(LAUNCH_ATTEMPTS) or {}).values(), key=lambda record: record.get("checked", 0))
+    for record in pending:
+        thread = record.get("thread")
+        if not thread or record.get("outcome") or thread in live_ids or thread in known or thread in statuses:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        statuses[thread] = thread_status_or_none(thread, remaining)
+    return statuses
 
 
 def reconcile_reservations(queue, active, statuses=None, snapshot=None, attempt_snapshot=None):
@@ -1226,8 +1259,7 @@ def reconcile_reservations(queue, active, statuses=None, snapshot=None, attempt_
         threads.pop(key, None)
         queue.get("reservedClass", {}).pop(key, None)
         released += 1
-    attempts_changed = reconcile_launch_attempts(queue, active, known, attempt_snapshot)
-    if released or attempts_changed:
+    if reconcile_launch_attempts(queue, active, known, attempt_snapshot) or released:
         save(queue)
 
 
@@ -1328,7 +1360,11 @@ def _drain_loop(q_lock):
             queue["items"] = [i for i in queue["items"] if i["id"] not in dropped]
             save(queue)
         snapshot = reservation_snapshot(queue)
-        before = queue
+        pending_res = {"reserved": dict(queue.get("reserved") or {}),
+                       "reservedThreads": {k: v for k, v in (queue.get("reservedThreads") or {}).items() if not (isinstance(v, str) and v.startswith(LAUNCH_RECORD) and v[len(LAUNCH_RECORD):] in statuses)}}
+        pending_res[LAUNCH_ATTEMPTS] = queue.get(LAUNCH_ATTEMPTS) or {}
+        for record in pending_res[LAUNCH_ATTEMPTS].values():
+            statuses.pop(record.get("thread"), None)
         q_lock.__exit__(None, None, None)
         n = live()
         if n is None:
@@ -1346,10 +1382,10 @@ def _drain_loop(q_lock):
                 launched_models.pop(tid, None)
             else:
                 active_counts[ident] += 1
-        statuses.update(launch_statuses(before, active, statuses))
+        statuses.update(launch_statuses(pending_res, active, statuses))
         q_lock.__enter__()
         queue = load()
-        reconcile_reservations(queue, active, statuses, snapshot, before.get(LAUNCH_ATTEMPTS) or {})
+        reconcile_reservations(queue, active, statuses, snapshot, pending_res[LAUNCH_ATTEMPTS])
         if prune_messages(queue, active):
             save(queue)
         note_slots(queue, max(n, len(active)))
@@ -1433,25 +1469,37 @@ def _drain_loop(q_lock):
                 if item.get("actionKey"): set_action_key_state(queue, item["actionKey"], "queued", item_id)
                 save(queue)
                 return
-            call_err, attempt = None, None
+            call_err, attempt, uncertain = None, None, False
+            if step["tool"] == "t3_thread_launch":
+                args = step["args"]
+                request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+                step["args"] = {**args, "clientRequestId": request}
+                attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
+                attempt = attempts.get(request)
+                uncertain = attempt is not None and not attempt.pop("rejected", False)
+                if attempt is None:
+                    attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
+                save(queue)
             with _unlocked(q_lock):
-                if step["tool"] == "t3_thread_launch":
-                    started, launch = time.time(), f"{key}:{time.time_ns()}"
-                    request = step["args"].get("clientRequestId") or f"coordq:{launch}"
-                    step["args"] = {**step["args"], "clientRequestId": request}
-                    fields, logged = start_launch_attempt(item_id, step["args"], request, launch, started)
-                    attempt = {"fields": fields, "started": started, "logged": logged, "thread": None}
+                if attempt is not None and not attempt.get("logged"):
+                    attempt["logged"] = ((uncertain and (request, "attempt_started") in launch_events({request}))
+                                         or journal.emit("attempt_started", "coordq", **attempt["fields"]) is not None)
                 try:
                     code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
                 except model_list.ModelsError as e:
                     call_err = e
                 except (OSError, subprocess.SubprocessError, ValueError) as e:
-                    code, out = 1, str(e)
+                    code, out, uncertain = 1, str(e), True
             queue = load()
             live_item = next((i for i in queue["items"] if i["id"] == item_id), None)
             item = live_item if live_item is not None else item
             if attempt is not None:
-                queue.setdefault(LAUNCH_ATTEMPTS, {})[launch] = attempt
+                logged = attempt.get("logged", False)
+                attempt = queue.get(LAUNCH_ATTEMPTS, {}).get(request)
+                if attempt is not None:
+                    rejected = code != 0 and not uncertain and not re.search(
+                        r"timed? out|connection (?:closed|reset)|broken pipe|unexpected eof", out, re.I)
+                    attempt.update(logged=logged, rejected=rejected)
             if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
@@ -1478,8 +1526,8 @@ def _drain_loop(q_lock):
                     thread = result.get("thread", result).get("threadId")
                     if isinstance(thread, str) and thread:
                         queue["reservedThreads"][key] = LAUNCH_RECORD + thread
-                        attempt["thread"] = thread
-                        statuses.pop(thread, None)
+                        if attempt is not None:
+                            attempt["thread"] = thread
                 except (ValueError, TypeError, AttributeError):
                     log(f"reservation #{key} retained: launch reply has no thread ID")
             if live_item is None and index + 1 < len(keys):

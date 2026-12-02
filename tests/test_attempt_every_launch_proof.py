@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -37,6 +38,7 @@ class AttemptEveryLaunchProof(unittest.TestCase):
         self.use(patch.object(self.q.journal, "installation_receipt", return_value={}))
         self.active = set()
         self.use(patch.object(self.q, "live", side_effect=lambda: len(self.active)))
+        self.read_active = self.q.active_thread_ids
         self.use(patch.object(self.q, "active_thread_ids", side_effect=lambda: self.active.copy()))
 
     def use(self, patcher):
@@ -83,7 +85,7 @@ class AttemptEveryLaunchProof(unittest.TestCase):
         self.assertEqual(self.rows("attempt_ended"), [])
 
         self.active.clear()
-        with patch.object(self.q, "call", return_value=(0, '{"thread":{"status":"completed"}}')):
+        with patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"completed"}}')):
             self.release()
             self.release()
         ends = self.rows("attempt_ended")
@@ -106,7 +108,7 @@ class AttemptEveryLaunchProof(unittest.TestCase):
                 raise OSError("queue cleanup interrupted")
             save(queue)
 
-        with patch.object(self.q, "call", return_value=(0, '{"thread":{"status":"completed"}}')):
+        with patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"completed"}}')):
             with patch.object(self.q, "save", side_effect=interrupt_cleanup):
                 self.release()
             self.assertEqual(len(self.rows("attempt_ended")), 1, "attempt_ended must be appended before cleanup")
@@ -115,14 +117,66 @@ class AttemptEveryLaunchProof(unittest.TestCase):
         self.assertEqual(len(self.rows("attempt_ended")), 1)
         self.assertEqual(self.q.load()["launchAttempts"], {})
 
-    def test_malformed_launch_reply_ends_as_failure(self):
-        self.enqueue(self.step("gate"))
-        with patch.object(self.q, "call", return_value=(0, "{}")), \
-                patch.object(self.q, "failed_gate_reviewer", return_value=None):
+    def test_ambiguous_launch_recovers_its_request_from_the_census(self):
+        for reply in [(0, "{}"), (1, "t3 call t3_thread_launch timed out after 60s")]:
+            with self.subTest(reply=reply):
+                thread = f"mcp:launch:{reply[0]}"
+                step = self.step("gate", request=f"gate:{REPO}#{10 + reply[0]}:{HEAD}")
+                request = step["args"]["clientRequestId"]
+                self.enqueue(step)
+                with patch.object(self.q, "call", return_value=reply), \
+                        patch.object(self.q, "failed_gate_reviewer", return_value=None):
+                    self.q.drain()
+                self.assertFalse(any(e["attempt"] == request for e in self.rows("attempt_ended")))
+                row = {"threadId": thread, "clientRequestId": request}
+                census = {"threads": [row]}
+                with patch.object(self.q, "active_thread_ids", side_effect=self.read_active), \
+                        patch.object(self.q, "call", side_effect=lambda *_a: (0, json.dumps(census))), \
+                        patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"completed"}}')):
+                    self.release()
+                    self.assertFalse(any(e["attempt"] == request for e in self.rows("attempt_ended")))
+                    census["threads"] = []
+                    self.release()
+                self.assertEqual([e["data"]["outcome"] for e in self.rows("attempt_ended") if e["attempt"] == request],
+                                 ["completed"])
+
+    def test_transport_retry_keeps_one_durable_attempt(self):
+        thread = "mcp:launch:retried"
+        step = self.step("build", request=f"ticket:{REPO}#6:a2")
+        self.enqueue(step)
+        with patch.object(self.q, "call", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.q.drain()
+        request = step["args"]["clientRequestId"]
+        self.assertIn(request, self.q.load()["launchAttempts"])
+        self.active.add(thread)
+        with patch.object(self.q, "call", side_effect=[(1, "launch refused"), (0, json.dumps({"threadId": thread}))]) as launch:
             self.q.drain()
-        self.assertEqual(len(self.rows("attempt_started")), 1)
-        self.assertEqual([(r["thread"], r["data"]["outcome"]) for r in self.rows("attempt_ended")],
-                         [(None, "failed")])
+        self.assertEqual([args[1]["clientRequestId"] for args, _ in launch.call_args_list], [request, request])
+        self.assertEqual([r["attempt"] for r in self.rows("attempt_started")], [request])
+        self.active.clear()
+        with patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"completed"}}')):
+            self.release()
+        self.assertEqual([r["data"]["outcome"] for r in self.rows("attempt_ended")], ["completed"])
+
+    def test_older_terminal_read_cannot_override_newer_active_read(self):
+        thread = "mcp:launch:ordered"
+        self.enqueue(self.step("gate"))
+        self.active.add(thread)
+        with patch.object(self.q, "call", return_value=(0, json.dumps({"threadId": thread}))):
+            self.q.drain()
+        older = self.q.load()["launchAttempts"]
+        self.release()
+        queue = self.q.load()
+        self.q.reconcile_reservations(queue, set(), {thread: "completed"}, attempt_snapshot=older)
+        self.assertEqual(self.rows("attempt_ended"), [])
+
+    def test_retained_status_reads_share_a_deadline(self):
+        queue = {"launchAttempts": {key: {"thread": key} for key in ("one", "two", "three")}}
+        with patch.object(self.q.time, "monotonic", side_effect=[10, 10.5, 13.5]), \
+                patch.object(self.q, "thread_status", return_value=None) as read:
+            self.assertEqual(self.q.launch_statuses(queue, set()), {"one": None})
+        read.assert_called_once_with("one", 2.5)
 
     def test_unreadable_status_is_retried_after_reservation_expiry(self):
         step = self.step("gate")
@@ -136,12 +190,14 @@ class AttemptEveryLaunchProof(unittest.TestCase):
         queue["reserved"]["1"] -= self.q.RESERVATION_TIMEOUT + 1
         self.q.save(queue)
         for reply in [(0, '{"thread":{"status":"waiting"}}'), (0, 'bad JSON'), (1, "unavailable")]:
-            with patch.object(self.q, "call", return_value=reply) as read:
+            with patch.object(self.q, "t3_call", return_value=reply) as read:
                 self.release()
-            read.assert_called_once_with("t3_thread_read", {"threadId": thread, "limit": 1})
+            self.assertEqual(read.call_args.args, ("t3_thread_read", {"threadId": thread, "limit": 1}))
+            self.assertGreater(read.call_args.kwargs["timeout"], 0)
+            self.assertLessEqual(read.call_args.kwargs["timeout"], 3)
             self.assertEqual(self.rows("attempt_ended"), [])
         self.assertEqual(self.q.load()["reserved"], {})
-        with patch.object(self.q, "call", return_value=(0, '{"thread":{"status":"archived"}}')):
+        with patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"archived"}}')):
             self.release()
         self.assertEqual([r["data"]["outcome"] for r in self.rows("attempt_ended")], ["archived"])
 
@@ -157,44 +213,75 @@ class AttemptEveryLaunchProof(unittest.TestCase):
         self.assertEqual([(r["attempt"], r["data"]["outcome"]) for r in self.rows("attempt_ended")],
                          [(gate["args"]["clientRequestId"], "failed")])
         self.active.clear()
-        with patch.object(self.q, "call", return_value=(0, '{"thread":{"status":"interrupted"}}')):
+        with patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"interrupted"}}')):
             self.q.drain()
         self.assertEqual([(r["attempt"], r["data"]["outcome"]) for r in self.rows("attempt_ended")],
                          [(gate["args"]["clientRequestId"], "failed"),
                           (pre["args"]["clientRequestId"], "interrupted")])
 
+    def test_archived_thread_frees_its_reservation(self):
+        self.enqueue(self.step("gate"))
+        thread = "mcp:archived:gate"
+        with patch.object(self.q, "call", side_effect=[
+            (0, json.dumps({"threadId": thread})),
+            (0, '{"thread":{"status":"completed","archived":true}}'),
+        ]):
+            self.q.drain()
+        self.assertEqual(self.q.load()["reserved"], {})
+        self.assertEqual([r["data"]["outcome"] for r in self.rows("attempt_ended")], ["archived"])
+
     def test_amp_and_t3_launch_kinds(self):
         requests = {
             "build": f"ticket:{REPO}#6:a2",
-            "fix": f"fix:{REPO}#7:{HEAD}",
+            "fix": f"prereview-fix:{REPO}#7:{HEAD}",
             "review": f"prereview:{REPO}#7:{HEAD}",
         }
+        root = self.scratch.name
         for kind, request in requests.items():
-            self.enqueue(self.step(kind, request=request))
+            step = self.step(kind, request=request)
+            step["args"].update(projectId="mac-ops" if kind == "fix" else "orb-fixture",
+                                workspaceStrategy={"type": "worktree", "baseRef": HEAD},
+                                message=kind)
+            self.enqueue(step)
         thread_ids = {"build": "T-build", "fix": "mcp:launch:fix", "review": "T-review"}
         self.active.update(thread_ids.values())
 
-        def launch(_tool, args, _rules):
-            kind = next(k for k, request in requests.items() if request == args["clientRequestId"])
-            return 0, json.dumps({"thread": {"threadId": thread_ids[kind]}})
+        def amp_launch(message, model, _root):
+            return {"threadId": thread_ids[message], "model": model}
 
-        with patch.object(self.q, "call", side_effect=launch):
+        def local_run(command, **kwargs):
+            self.assertEqual(command[2], "t3_thread_launch")
+            self.assertEqual(json.loads(kwargs["input"])["clientRequestId"], requests["fix"])
+            return subprocess.CompletedProcess(command, 0, json.dumps({"threadId": thread_ids["fix"]}), "")
+
+        def project(project_id):
+            return {"id": project_id, "workspaceRoot": root}
+
+        bridge = self.q.orb_bridge
+        with patch.dict(os.environ, {"ORB_DISPATCH": "1", "ORB_REPOS": ""}), \
+                patch.object(self.q, "with_model", side_effect=lambda args, **_kw: (args, None)), \
+                patch.object(self.q, "harness_only_refusal", return_value=None), \
+                patch.object(self.q, "orb_project", side_effect=project), \
+                patch.object(bridge, "amp_model", return_value=(MODEL["model"], None)), \
+                patch.object(bridge, "remember"), \
+                patch.object(bridge.orb, "launch", side_effect=amp_launch) as remote, \
+                patch.object(bridge, "call", wraps=bridge.call) as adapter, \
+                patch.object(self.q.subprocess, "run", side_effect=local_run) as local:
             self.q.drain()
+        self.assertEqual(remote.call_count, 2)
+        self.assertEqual(local.call_count, 1)
+        self.assertEqual({args[1]["clientRequestId"] for args, _ in adapter.call_args_list}, set(requests.values()))
         rows = {r["kind"]: r for r in self.rows("attempt_started")}
         self.assertEqual({k: v["attempt"] for k, v in rows.items()}, requests)
-        self.assertEqual((rows["build"]["repo"], rows["build"]["ticket"]), (REPO, 6))
-        self.assertEqual((rows["review"]["repo"], rows["review"]["pr"], rows["review"]["head"]), (REPO, 7, HEAD))
+        self.assertEqual((rows["build"]["repo"], rows["build"]["ticket"], rows["build"]["head"]), (REPO, 6, HEAD))
+        for kind in ("fix", "review"):
+            self.assertEqual((rows[kind]["repo"], rows[kind]["pr"], rows[kind]["head"]), (REPO, 7, HEAD))
 
         self.active.clear()
-        with patch.dict(os.environ, {"ORB_DISPATCH": "1"}), \
-                patch.object(self.q.orb_bridge, "read_thread", side_effect=lambda thread, *_a, **_kw:
-                             {"thread": {"threadId": thread, "status": "failed"}}) as orb_read, \
-                patch.object(self.q, "t3_call", wraps=self.q.t3_call) as transport, \
-                patch.object(self.q.subprocess, "run", return_value=type("Reply", (), {
-                    "returncode": 0, "stdout": '{"thread":{"status":"completed"}}', "stderr": "",
-                })()):
+        with patch.object(bridge, "read_thread", return_value={"thread": {"status": "failed"}}) as orb_read, \
+                patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"completed"}}')) as transport:
             self.release()
         self.assertEqual(orb_read.call_count, 2)
-        self.assertEqual(transport.call_count, 3)
+        self.assertEqual(transport.call_count, 1)
         self.assertEqual({r["attempt"]: r["data"]["outcome"] for r in self.rows("attempt_ended")},
                          {requests["build"]: "failed", requests["fix"]: "completed", requests["review"]: "failed"})
