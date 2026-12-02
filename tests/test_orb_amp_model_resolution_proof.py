@@ -82,24 +82,17 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
 
     def test_orb_fix_rebalance_skips_cursor_and_carbon(self):
         self._cool_router()
-        args = {
-            "projectId": "mcp:alpha",
-            "taskType": "fix",
-            "title": "AT#590 gate findings",
-            "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]},
-        }
+        # MO-1447: model-less fix skips non-Amp entries; explicit sol-max at cap waits (never substituted).
+        args = {"projectId": "mcp:alpha", "taskType": "fix", "title": "AT#590 gate findings"}
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertIsNotNone(rebalanced)
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
         self.assertTrue(orb_bridge.supports_selection(rebalanced["modelSelection"], list_name="fix"))
+        explicit = {**args, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}}
+        self.assertIsNone(self.q.rebalance_launch_args(explicit, {"codex:gpt-6.2-sol": 2}))
 
     def test_orb_risky_rebalance_skips_neon_and_cursor(self):
-        args = {
-            "projectId": "mcp:alpha",
-            "taskType": "risky",
-            "title": "SRW-2006 build",
-            "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]},
-        }
+        args = {"projectId": "mcp:alpha", "taskType": "risky", "title": "SRW-2006 build"}
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
         rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2})
@@ -118,6 +111,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(resolved["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
 
+        # MO-1447: explicit non-Amp models are refused on Orb repos instead of silently substituted.
         for bad in (
             {"instanceId": "cursor", "model": "default"},
             {"instanceId": "codex", "model": "gpt-6.1-terra"},
@@ -128,15 +122,12 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                     {"projectId": "mcp:sts", "taskType": "standard", "modelSelection": bad},
                     active_counts={},
                 )
-                self.assertIsNone(err)
-                self.assertTrue(orb_bridge.supports_selection(out_wm["modelSelection"]))
-
-                out_rb = self.q.rebalance_launch_args(
+                self.assertIsNone(out_wm)
+                self.assertIn("is not available on Amp", err)
+                self.assertIsNone(self.q.rebalance_launch_args(
                     {"projectId": "mcp:sts", "taskType": "standard", "modelSelection": bad},
                     {},
-                )
-                self.assertIsNotNone(out_rb)
-                self.assertTrue(orb_bridge.supports_selection(out_rb["modelSelection"]))
+                ))
 
     def test_non_orb_and_scratch_keep_all_five_subscriptions(self):
         resolved_local, refusal = self.q.with_model(
@@ -180,12 +171,14 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         # Finding 1: tickets.json has old name, live T3 project has renamed repo listed in ORB_REPOS.
         self.projects["mcp:alpha"] = {"id": "mcp:alpha", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-renamed"}}
         with patch.dict(os.environ, {"ORB_REPOS": "alpha-renamed"}):
-            out = self.q.rebalance_launch_args(
-                {"projectId": "mcp:alpha", "taskType": "standard", "modelSelection": {"instanceId": "cursor", "model": "default"}},
-                {},
-            )
+            # MO-1447: model-less picks Amp-compatible on renamed Orb repo; explicit non-Amp cursor is refused (None).
+            out = self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, {})
             self.assertIsNotNone(out)
             self.assertTrue(orb_bridge.supports_selection(out["modelSelection"]))
+            self.assertIsNone(self.q.rebalance_launch_args(
+                {"projectId": "mcp:alpha", "taskType": "standard", "modelSelection": {"instanceId": "cursor", "model": "default"}},
+                {},
+            ))
 
         # When live project lookup fails, rebalance returns None so drain keeps the item queued.
         self.projects.pop("mcp:alpha", None)

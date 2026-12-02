@@ -5093,27 +5093,27 @@ def router_build():
         resolved, refusal = queue.with_model({"taskType": task_type})
         exact(refusal, None)
         exact(resolved["modelSelection"], expected)
-    # A payload that still names a direct `pi` Morph model is mapped, not refused.
-    for task_type, model, expected in [("standard", "morph/morph-dsv41flash", "task/standard"),
-                                       ("rca", "morph/morph-dsv41flash-1017", "task/rca"),
-                                       ("fix", "morph/morph-dsv41flash", "task/standard")]:
+    # MO-1447: an explicit direct `pi` Morph model is kept as given, not rewritten to the router.
+    for task_type, model in [("standard", "morph/morph-dsv41flash"),
+                             ("rca", "morph/morph-dsv41flash-1017"),
+                             ("fix", "morph/morph-dsv41flash")]:
         resolved, refusal = queue.with_model({"taskType": task_type,
                                               "modelSelection": {"instanceId": "pi", "model": model}})
         exact(refusal, None)
-        exact(resolved["modelSelection"], {"instanceId": "router", "model": expected})
-    # A router selection is accepted and resolved for the task type.
+        exact(resolved["modelSelection"], {"instanceId": "pi", "model": model})
+    # MO-1447: an explicit configured router route is preserved as supplied, not overwritten with the task default.
     resolved, refusal = queue.with_model({"taskType": "rca",
                                           "modelSelection": {"instanceId": "router", "model": "task/standard"}})
     exact(refusal, None)
-    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/rca"})
+    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/standard"})
     # A route the entry does not configure is refused, not silently defaulted.
     _, refusal = queue.with_model({"taskType": "standard",
                                    "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
     exact(refusal is not None, True)
-    # A model of another instance is not mapped to the router.
-    _, refusal = queue.with_model({"taskType": "standard",
-                                   "modelSelection": {"instanceId": "cursor", "model": "morph/morph-kimik31"}})
-    exact(refusal is not None, True)
+    # A model of another instance is kept as explicit selection, not mapped to the router (MO-1447).
+    resolved, refusal = queue.with_model({"taskType": "standard",
+                                          "modelSelection": {"instanceId": "cursor", "model": "morph/morph-kimik31"}})
+    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "cursor", "model": "morph/morph-kimik31"}))
     # The router entry is blocked only when every Morph identity it covers is.
     router = lane.model_list.router_entry("build")
     exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
@@ -5122,10 +5122,10 @@ def router_build():
           {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"})
     # The installer builds the hard route with both DeepSeek models then Kimi.
     exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31"])
-    # A review launch still refuses a builder model.
-    _, refusal = queue.with_model({"taskType": "review",
-                                   "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
-    exact(refusal is not None, True)
+    # MO-1447: an explicit model is kept for review launches too unless blocked or refused by guards.
+    resolved, refusal = queue.with_model({"taskType": "review",
+                                          "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
+    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "pi", "model": "morph/morph-dsv41flash"}))
 
 
 def router_blocked():
@@ -5846,8 +5846,9 @@ def provider_until():
             Path(scratch, model_list.BLOCKED_FILE).write_text(json.dumps({"blocked": {name: entry}}))
             return model_list.blocked_identities()
 
-    exact(key in blocked(key, {"by": "provider_block", "until": "2001-09-08T00:00:00Z"}), True)
-    exact(key in blocked(key, {"by": "provider_block", "until": "2001-09-10T00:00:00Z"}), True)
+    # MO-1447: expired blocks are dropped on read; active future blocks and recent manual blocks still block.
+    exact(key in blocked(key, {"by": "provider_block", "until": "2001-09-08T00:00:00Z"}), False)
+    exact(key in blocked(key, {"by": "provider_block", "until": "2099-09-10T00:00:00Z"}), True)
     exact(key in blocked(key, {"by": "manual"}), True)
     exact("gone:retired-model" in blocked("gone:retired-model", {"expires_at": 4102444800}), False)
 
@@ -5889,7 +5890,7 @@ def provider_until():
             probe.timeouts = timeouts
             return [name for name, _ in calls], stored.get(key, {}).get("blocked_at"), [label for name, label in calls if name != "t3_thread_read"]
 
-    lapsed = {"by": "provider_block", "until": "2001-09-08T00:00:00Z"}
+    lapsed = {"by": "provider_block", "until": "2099-09-08T00:00:00Z"}
     started = (0, json.dumps({"thread": {"threadId": "probe-1"}}))
     archived = ["t3_thread_launch", "t3_thread_read", "t3_thread_organize"]
     names, at, labels = probe(lapsed, started, ("completed", "ok"))

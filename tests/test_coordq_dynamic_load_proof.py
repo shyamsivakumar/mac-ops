@@ -63,21 +63,23 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(resolved["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
-        # Explicit selection at cap spills to least-loaded healthy subscription.
-        rebalanced = self.q.rebalance_launch_args(
+        # MO-1447: explicit selection at cap waits (returns None) instead of substituting; model-less spills to least-loaded.
+        self.assertIsNone(self.q.rebalance_launch_args(
             {"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}},
             {"router:standard": 3, "cursor:default": 0},
-        )
+        ))
+        rebalanced = self.q.rebalance_launch_args({"taskType": "standard"}, {"router:standard": 3, "cursor:default": 0})
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
-        # Explicit selection blocked in providers-blocked.json reroutes instead of refusing.
+        # MO-1447: explicit selection blocked in providers-blocked.json is refused (returns None), while model-less picks healthy.
         for ident in models.selection_identities({"instanceId": "router", "model": "task/standard"}, "build"):
             models.cool_provider(models.selection_of(ident), reason="service_overloaded")
-        rerouted = self.q.rebalance_launch_args(
+        self.assertIsNone(self.q.rebalance_launch_args(
             {"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}},
             {},
-        )
-        self.assertEqual(rerouted["modelSelection"], {"instanceId": "cursor", "model": "default"})
+        ))
+        self.assertEqual(self.q.rebalance_launch_args({"taskType": "standard"}, {})["modelSelection"],
+                         {"instanceId": "cursor", "model": "default"})
 
         # Review launches are never rebalanced by build load logic.
         rev = {"taskType": "review", "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-astra"}}

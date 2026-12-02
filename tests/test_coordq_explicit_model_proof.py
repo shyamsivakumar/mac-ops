@@ -47,21 +47,23 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                     self.assertEqual(kept["modelSelection"], sel)
 
     def test_strict_task_types_still_refuse_out_of_list_models(self):
+        # MO-1447: explicit models are accepted for all task types while guards still apply.
         sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
         with patch.object(coordq.orb_bridge, "on", return_value=False), \
              patch.object(coordq.model_list, "blocked_identities", return_value=set()):
             for task_type in ("standard", "fix", "review", "panel", "ui", "risky", "design"):
                 resolved, refusal = coordq.with_model({"taskType": task_type, "modelSelection": sel})
-                self.assertIsNone(resolved)
-                self.assertIn("runs on a model from the", refusal)
+                self.assertIsNone(refusal)
+                self.assertEqual(resolved["modelSelection"], sel)
 
     def test_safety_and_block_and_amp_guards_still_enforced(self):
         with patch.object(coordq.orb_bridge, "on", return_value=False), \
              patch.object(coordq.model_list, "blocked_identities", return_value={"morph:morph-dsv41flash"}):
-            # openai-api never allowed as builder/rca
-            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}})
-            self.assertIsNone(res)
-            self.assertIsNotNone(ref)
+            # MO-1447: any healthy explicit non-router model (including openai-api) is accepted unless blocked or refused by guards.
+            oa = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": oa})
+            self.assertIsNone(ref)
+            self.assertEqual(res["modelSelection"], oa)
             # bogus router route still refused
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
             self.assertIsNone(res)
@@ -75,8 +77,8 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
             self.assertIsNone(res)
             self.assertIn("is blocked", ref)
-            rerouted = coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {})
-            self.assertNotEqual(rerouted["modelSelection"], sel)
+            # MO-1447: blocked explicit selection is refused (returns None), not substituted.
+            self.assertIsNone(coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {}))
 
     def test_amp_compatibility_enforced_for_orb_repos(self):
         orb_proj = {"id": "mcp:at", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-agent"}}
@@ -114,9 +116,8 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                 res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
                 self.assertIsNone(res)
                 self.assertIn("is blocked", ref)
-                # Rebalance also sees the unconfigured active block and reroutes away
-                rerouted = coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {})
-                self.assertNotEqual(rerouted["modelSelection"], sel)
+                # MO-1447: rebalance refuses (returns None) instead of substituting a blocked explicit selection.
+                self.assertIsNone(coordq.rebalance_launch_args({"taskType": "rca", "modelSelection": sel}, {}))
                 # Empty dict modelSelection: {} is refused as malformed rather than treated as omitted
                 for bad in ({}, "", []):
                     res, ref = coordq.with_model({"taskType": "rca", "modelSelection": bad})
