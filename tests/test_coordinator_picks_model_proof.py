@@ -66,15 +66,16 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
                     kept = coordq.rebalance_launch_args(resolved, {})
                     self.assertEqual(kept["modelSelection"], sel)
 
-            # Shape guard & openai-api builder guard still refuse bad inputs.
+            # Shape guard still refuses bad inputs, while any healthy explicit non-router provider (including openai-api) is kept.
             for bad in ({}, "", [], {"instanceId": "morph", "model": " "}, {"instanceId": "codex", "model": "task/gpt-6.2-sol"},
                         {"instanceId": "router", "model": "task/bogus"}, {"instanceId": "codex", "model": "openai//gpt-6.2-sol"}):
                 res, ref = coordq.with_model({"taskType": "standard", "modelSelection": bad})
                 self.assertIsNone(res)
                 self.assertIsNotNone(ref)
-            res, ref = coordq.with_model({"taskType": "standard", "modelSelection": {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}})
-            self.assertIsNone(res)
-            self.assertIsNotNone(ref)
+            oa = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+            res, ref = coordq.with_model({"taskType": "standard", "modelSelection": oa})
+            self.assertIsNone(ref)
+            self.assertEqual(res["modelSelection"], oa)
 
         # Amp guard on Orb repo still refuses Amp-incompatible explicit models.
         orb_proj = {"id": "mcp:at", "repositoryIdentity": {"displayName": "shyamsivakumar/alpha-agent"}}

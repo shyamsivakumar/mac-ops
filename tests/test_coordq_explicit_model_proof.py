@@ -59,10 +59,11 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
     def test_safety_and_block_and_amp_guards_still_enforced(self):
         with patch.object(coordq.orb_bridge, "on", return_value=False), \
              patch.object(coordq.model_list, "blocked_identities", return_value={"morph:morph-dsv41flash"}):
-            # openai-api never allowed as builder/rca
-            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}})
-            self.assertIsNone(res)
-            self.assertIsNotNone(ref)
+            # MO-1447: any healthy explicit non-router model (including openai-api) is accepted unless blocked or refused by guards.
+            oa = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+            res, ref = coordq.with_model({"taskType": "rca", "modelSelection": oa})
+            self.assertIsNone(ref)
+            self.assertEqual(res["modelSelection"], oa)
             # bogus router route still refused
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
             self.assertIsNone(res)

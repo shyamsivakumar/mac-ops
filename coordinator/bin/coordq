@@ -473,7 +473,7 @@ def model_shape_ok(selection):
                  or not selection["model"].startswith("task/")))
 
 
-def explicit_model_ok(selection, task_type=None): return model_shape_ok(selection) and selection["instanceId"] != model_list.ROUTER_INSTANCE and (selection["instanceId"] != "openai-api" or task_type == "review")
+def explicit_model_ok(selection, task_type=None): return model_shape_ok(selection) and selection["instanceId"] != model_list.ROUTER_INSTANCE
 def blocked_refusal(ident, task_type, selection=None):
     reason = model_list.block_reason(selection or model_list.selection_of(ident)) or (selection and next((r for s in sorted(model_list.selection_identities(selection, task_list(task_type))) for r in (model_list.block_reason(model_list.selection_of(s)),) if r), None))
     return f"refused: {ident} is blocked{f' ({reason})' if reason else ''}, so taskType {task_type!r} cannot run on it"
