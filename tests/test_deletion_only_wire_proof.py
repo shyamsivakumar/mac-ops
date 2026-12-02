@@ -55,7 +55,7 @@ class DeletionOnlyWireTests(unittest.TestCase):
             ev = self.q.pr_size("shyamsivakumar/mac-ops", 77, {"labels": []})
         self.assertEqual(ev["size"], "ok")
         self.assertTrue(ev["deletionOnly"])
-        self.assertGreater(ev["lines"], 4000)
+        self.assertEqual(ev["lines"], 0)  # counted lines are new lines only (Shyam, 2026-12-02): deletions are not charged
 
         done = subprocess.CompletedProcess([], 0, json.dumps({"state": "success", "context": "mac-ops/size"}), "")
         with patch.object(self.q.gh_gateway, "run", return_value=done) as run:
@@ -73,7 +73,8 @@ class DeletionOnlyWireTests(unittest.TestCase):
 
         # Modified binary file (no patch, 0 additions/deletions) disqualifies deletion-only
         with_bin = [*files, {"filename": "assets/blob.bin", "status": "modified", "additions": 0, "deletions": 0}]
-        self.assertEqual(self.q.size_class(with_bin, whole=False), "recut")
+        # Not deletion-only any more; with new-lines-only counting it is over the 3-file cap rather than the line re-cut.
+        self.assertEqual(self.q.size_class(with_bin, whole=False), "over_cap")
 
     def test_lane_driver_fail_size_paginates_over_100_files_and_exempts_deletion_only(self):
         page1 = [{"filename": f"old/a_{i}.py", "status": "removed", "additions": 0, "deletions": 50} for i in range(100)]
