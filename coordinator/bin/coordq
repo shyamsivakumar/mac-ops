@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, threading, time
+import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -3123,17 +3123,42 @@ def block_quota_provider(selection, failure, key):
 
 
 def minute_limited(selection):
-    """True for Morph models and the router: they only rate-limit per minute."""
+    """True for Morph models and the router: their normal limits are per minute."""
     instance = (selection or {}).get("instanceId")
     model = str((selection or {}).get("model") or "")
     return instance in ("morph", "router") or "morph-" in model
 
 
-def block_failed_provider(selection, failure, key):
-    """Block a spent quota for 1h, and a per-minute rate limit for the short cooldown.
+def reported_reset(failure, now=None):
+    """The reset time a refusal reports about itself, or None.
 
-    Morph (and the router that runs it) only has per-minute limits (Shyam, 2026-12-02),
-    so any Morph failure, whatever its message says, gets only the short cooldown."""
+    Learned from the response, never a fixed number: 'Server requested 63718s retry delay'
+    or 'It resets at 00:00 UTC' (Morph's daily spend limit, 2026-12-02)."""
+    now = time.time() if now is None else now
+    text = json.dumps(failure) if not isinstance(failure, str) else failure
+    m = re.search(r"requested\s+(\d+)\s*s\s+retry delay", text)
+    if m and int(m.group(1)) > RATE_LIMIT_COOLDOWN_SECONDS:
+        return now + int(m.group(1))
+    m = re.search(r"resets at\s+(\d{1,2}):(\d{2})\s*UTC", text)
+    if m:
+        g = time.gmtime(now)
+        at = calendar.timegm((g.tm_year, g.tm_mon, g.tm_mday, int(m.group(1)), int(m.group(2)), 0))
+        return at if at > now else at + 86400
+    return None
+
+
+def block_failed_provider(selection, failure, key):
+    """Block until the reset a refusal reports; else a spent quota for 1h and a per-minute
+    rate limit for the short cooldown. Morph's per-minute 429s only cool down; its daily
+    spend refusal blocks it until the reset it names, and the blocked-provider probe
+    confirms it is back before work shifts to it again."""
+    reset = reported_reset(failure)
+    if reset is not None:
+        model_list.block_provider(selection, reset, reason="reported reset")
+        provider = model_list.identity(selection)
+        log(f"provider {provider} exhausted until {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(reset))} (reported by the refusal)")
+        journal.emit("provider_exhausted", "coordq", provider=provider, reset_at=reset, **journal.parse_request_id(key))
+        return
     morph = minute_limited(selection)
     if quota_failure(failure) and not morph:
         return block_quota_provider(selection, failure, key)
