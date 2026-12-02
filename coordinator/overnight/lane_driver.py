@@ -2,7 +2,7 @@ from contextlib import contextmanager
 import argparse
 import contextlib
 import io
-import math
+import math, threading
 import runpy
 import shlex
 import json
@@ -12,7 +12,6 @@ import re
 import signal
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime as local_datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -180,8 +179,7 @@ def board_snapshot(ledger, force=False, _pipeline=None):
             except (RuntimeError, ValueError, subprocess.SubprocessError):
                 if isinstance(k := previous.get(repo), dict) and isinstance(k.get("prs"), list) and isinstance(k.get("issues"), list): snapshot["repos"][repo] = {**k, "stale": True}
         return after(repo, wl) if after else None
-    results = run_repo_workers(list(LANE_REPOS) + list(extra), "lane" if after else "snapshot", _read_repo, ledger)
-    if busy_out is not None: busy_out.update(results, _ran=True)
+    if (res := run_repo_workers(list(LANE_REPOS) + list(extra), "lane" if after else "snapshot", _read_repo, ledger)) is not None and busy_out is not None: busy_out.update(res, _ran=True)
     for repo in LANE_REPOS:
         if repo not in fresh_done:
             # One unreadable repository never stops the pass. Its last good
@@ -201,7 +199,6 @@ def board_snapshot(ledger, force=False, _pipeline=None):
     snapshot["refreshed_pass"] = current_pass
     ledger["_board_snapshot"] = snapshot
     return snapshot
-_BOARD_SNAPSHOT = board_snapshot
 
 
 READ_BACKOFF_SECONDS = 60
@@ -283,13 +280,12 @@ def run_repo_workers(repos, phase, worker, ledger, deadline=None):
     [t.start() for _, t in threads]; [t.join(max(0.0, end - time.monotonic())) for _, t in threads]
     for repo, t in threads:
         if t.is_alive():
-            cancels[repo].set(); ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1; print(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout output='worker exceeded {limit:g}s deadline; abandoned for this pass'")
-            if not DRY: journal.emit("worker_timeout", "lane", repo=repo, item=phase, deadline=limit)
-            continue
-        if f := (wl := wls[repo]).pop("_item_failures", 0): ledger["_item_failures"] = ledger.get("_item_failures", 0) + f
-        ledger.update({k: v for k, v in wl.items() if k not in base or (v is not base[k] and base[k] != v)}); [ledger.pop(k, None) for k in set(base) - set(wl)]
-        if repo in errors: raised = errors[repo] if (raised is None or isinstance(errors[repo], ApiBudgetExhausted)) else raised
-        elif repo in results: completed[repo] = results[repo]
+            cancels[repo].set(); ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1; print(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout output='worker exceeded {limit:g}s deadline; abandoned for this pass'"); (not DRY and journal.emit("worker_timeout", "lane", repo=repo, item=phase, deadline=limit))
+        else:
+            wl = wls[repo]; ledger.update({k: v for k, v in wl.items() if k != "_item_failures" and (k not in base or (v is not base[k] and base[k] != v))}); [ledger.pop(k, None) for k in set(base) - set(wl)]
+            if f := wl.get("_item_failures", 0): ledger["_item_failures"] = ledger.get("_item_failures", 0) + f
+            if repo in errors: raised = errors[repo] if (raised is None or isinstance(errors[repo], ApiBudgetExhausted)) else raised
+            elif repo in results: completed[repo] = results[repo]
     if raised is not None: raise raised
     return completed
 def t3(tool, args):
@@ -3242,11 +3238,11 @@ def strip_continue_prefix(title):
         cleaned = updated.strip()
 
 
-def recover_dead_runs(ledger):
-    settle_idle_completed(ledger)
+def recover_dead_runs(ledger, repos=None):
+    if repos is None: settle_idle_completed(ledger)
     receipts = stall_receipts()
     relaunched_paths = set()
-    repos = [r for r in dict.fromkeys(list(LANE_REPOS) + list(MERGE_REPOS)) if r in CFG and r in PATHS]
+    repos = [r for r in (dict.fromkeys(list(LANE_REPOS) + list(MERGE_REPOS)) if repos is None else repos) if r in CFG and r in PATHS]
     for repo in repos:
         project_id = CFG[repo]["projectId"]
         threads = []
@@ -3499,6 +3495,7 @@ def recover_dead_runs(ledger):
                 ledger[count_key] = count + 1
                 ledger[f"dead-relaunch-thread:{thread_id}"] = result.splitlines()[-1]
                 settle_dead_run(thread_id)
+_BOARD_SNAPSHOT, _RECOVER_DEAD_RUNS = board_snapshot, recover_dead_runs
 
 
 def write_factory_state(state, state_dir):
@@ -3634,7 +3631,7 @@ def run_pass(ledger):
         STALL_STATE = {}
     state = STALL_STATE
     swept = False
-    recover_dead_runs(ledger)
+    if recover_dead_runs is not _RECOVER_DEAD_RUNS: recover_dead_runs(ledger)
     def _lane_repo(repo, b, ledger):
         with item_boundary(repo, "lane", ledger):
             tickets = SNAPSHOT["tickets"]
@@ -3680,14 +3677,13 @@ def run_pass(ledger):
             elif not done and not b:
                 print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger))
 
-    lane_set, merge_set, busy_results = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}
-    extra = [r for r in MERGE_REPOS if r in merge_set and r not in lane_set]
+    lane_set, merge_set, busy_results, extra = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in LANE_REPOS]
     def _run_one_repo(repo, wl):
+        if recover_dead_runs is _RECOVER_DEAD_RUNS: recover_dead_runs(wl, [repo])
         got = []
         if repo in lane_set:
             with item_boundary(repo, "busy", wl): got.append(busy(repo))
-            _check_cancelled()
-            if got and repo in SNAPSHOT["repos"]: _lane_repo(repo, got[0], wl)
+            _check_cancelled(); got and repo in SNAPSHOT["repos"] and _lane_repo(repo, got[0], wl)
         if repo in merge_set:
             with item_boundary(repo, "merge-pass", wl): _check_cancelled(); merge_pass(repo, wl)
             if repo not in lane_set:
@@ -3695,16 +3691,13 @@ def run_pass(ledger):
         return got[0] if got else ""
     pending = lambda s: isinstance(s, dict) and (stall.board_pending(state) or any(stall.pending(state, k, it["marker"]) for k, it in stall_markers(s, stall_receipts()).items()))
     if board_snapshot is _BOARD_SNAPSHOT: swept = pending(ledger.get("_board_snapshot")); SNAPSHOT = board_snapshot(ledger, force=swept, _pipeline=(_run_one_repo, extra, busy_results))
-    else:
-        SNAPSHOT = board_snapshot(ledger)
-        if pending(SNAPSHOT): SNAPSHOT = board_snapshot(ledger, force=True); swept = True
+    else: SNAPSHOT = board_snapshot(ledger)
+    if board_snapshot is not _BOARD_SNAPSHOT and pending(SNAPSHOT): SNAPSHOT = board_snapshot(ledger, force=True); swept = True
     if not busy_results.pop("_ran", False): SNAPSHOT.setdefault("repos", {}); busy_results = run_repo_workers(list(LANE_REPOS) + extra, "lane", _run_one_repo, ledger)
+    if recover_dead_runs is _RECOVER_DEAD_RUNS: run_repo_workers(["t3"], "idle-settle", lambda _, wl: settle_idle_completed(wl), ledger)
     markers = stall_markers(SNAPSHOT, stall_receipts()); progressed = any(stall.moved(state, k, it["marker"]) for k, it in markers.items()) or bool(stall.arrived(state, board_keys(SNAPSHOT)))
-    [STALL_EVENTS.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]
-    stall.prune(state, set(markers))
-    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)):
-        print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev)
-        if not swept: SNAPSHOT = board_snapshot(ledger, force=True)
+    [STALL_EVENTS.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]; stall.prune(state, set(markers))
+    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)): print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev); SNAPSHOT = SNAPSHOT if swept else board_snapshot(ledger, force=True)
     check_experiments(ledger)
 
     if item_failure_summary(ledger):

@@ -425,6 +425,81 @@ class TwoLanesProofTests(unittest.TestCase):
         self.assertEqual(ledger.get("_item_failures"), 1)
         self.assertIn(f"ITEM ERROR repo={hung_repo} item=lane", buf.getvalue())
 
+    def test_recover_dead_runs_t3_lookup_hang_does_not_delay_other_repo(self):
+        hung_repo = "o/rec-hung"
+        fast_repo = "o/rec-fast"
+        recovery_gate = self._new_gate()
+        hung_lookup_entered = threading.Event()
+        action_at = {}
+        deadline = 0.25
+        snapshot = {
+            "tickets": [],
+            "repos": {
+                hung_repo: {"prs": [], "issues": []},
+                fast_repo: {
+                    "prs": [{"number": 8, "state": "OPEN", "isDraft": False, "headRefOid": "d" * 40, "body": "Refs #8"}],
+                    "issues": [],
+                },
+            },
+        }
+
+        def fake_run(cmd, timeout=150):
+            lane._check_cancelled()
+            if cmd[:3] == ["t3mcp", "call", "t3_thread_list"]:
+                args = json.loads(cmd[3])
+                if args.get("projectId") == "p-hung" and args.get("statuses") == ["failed", "interrupted"]:
+                    hung_lookup_entered.set()
+                    recovery_gate.wait()
+                    return '{"threads": []}'
+                return '{"threads": []}'
+            return "{}"
+
+        def fake_act(repo, number, wl):
+            action_at["act"] = time.monotonic()
+            wl[f"merged:{repo}#{number}"] = "ok"
+            return f"#{number}: merged"
+
+        ledger = {}
+        buf = io.StringIO()
+        patches = [
+            patch.object(lane, "REPO_WORKER_DEADLINE", deadline),
+            patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]),
+            patch.object(lane, "MERGE_REPOS", []),
+            patch.object(lane, "ORDER", {}),
+            patch.object(lane, "CFG", {
+                hung_repo: {"key": "RH", "projectId": "p-hung"},
+                fast_repo: {"key": "RF", "projectId": "p-fast"},
+            }),
+            patch.object(lane, "PATHS", {hung_repo: "rec-hung", fast_repo: "rec-fast"}),
+            patch.object(lane, "DRY", False),
+            patch.object(lane, "watchdog"),
+            patch.object(lane, "drift_ff"),
+            patch.object(lane, "board_snapshot", return_value=snapshot),
+            patch.object(lane, "stall_receipts", return_value={}),
+            patch.object(lane, "settle_merged_prs"),
+            patch.object(lane, "act_on_pr", side_effect=fake_act),
+            patch.object(lane, "unstick", return_value="nothing ready"),
+            patch.object(lane, "check_experiments"),
+            patch.object(lane.orb_bridge, "on", return_value=False),
+            patch.object(lane, "run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ]
+        t0 = time.monotonic()
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            lane.STALL_STATE = {}
+            with self.assertRaises(RuntimeError):
+                lane.run_pass(ledger)
+        elapsed = time.monotonic() - t0
+        self.assertTrue(hung_lookup_entered.is_set())
+        self.assertIn("act", action_at)
+        self.assertLess(action_at["act"] - t0, deadline * 0.8)
+        self.assertLess(elapsed, deadline + 1.0)
+        self.assertEqual(ledger.get(f"merged:{fast_repo}#8"), "ok")
+        self.assertEqual(ledger.get("_item_failures"), 1)
+        self.assertIn(f"ITEM ERROR repo={hung_repo} item=lane", buf.getvalue())
+
     def test_bad_deadline_falls_back_safely_and_dry_run_writes_no_journal(self):
         for bad in (None, 0, -5, True, False, "bad", float("inf"), float("nan")):
             self.assertEqual(lane._parse_deadline(bad), lane.DEFAULT_REPO_DEADLINE, repr(bad))
