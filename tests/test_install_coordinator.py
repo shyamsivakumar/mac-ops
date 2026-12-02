@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -1111,6 +1112,276 @@ require_real_home = require_healthy = lambda *_: None
                     self.assertEqual((self.checkout / "payload").read_text(), "before")
                 finally:
                     lock.unlink()
+
+
+class ConvergeJobs(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.domain = f"gui/{os.getuid()}"
+        self.label = "dev.coordinator.alpha"
+        self.other = "dev.coordinator.beta"
+        self.scanner = "com.shyam.worktree-scan"
+        self.holds_path = self.home / ".coordinator/job-holds.json"
+        self.hold = {"reason": "maintenance", "since": "2026-12-02T09:10:00Z"}
+        self.jobs = {}
+        self.rendered = []
+        for label in (self.label, self.other, self.scanner):
+            target = self.home / "Library/LaunchAgents" / f"{label}.plist"
+            data = plistlib.dumps({"Label": label, "ProgramArguments": ["/usr/bin/true"]})
+            self.rendered.append((data, target))
+            self.jobs[label] = target
+        self.loaded = set()
+        self.disabled = set()
+        self.calls = []
+        self.failures = {}
+        self.release_codes = []
+        stack.enter_context(mock.patch.object(install_coordinator, "require_real_home"))
+        stack.enter_context(mock.patch.object(install_coordinator.pwd, "getpwuid",
+                                             return_value=mock.Mock(pw_dir=str(self.home))))
+        stack.enter_context(mock.patch.object(subprocess, "run", side_effect=self.launchctl))
+
+    def launchctl(self, argv, **_kwargs):
+        self.assertEqual(argv[0], "launchctl")
+        command, *args = argv[1:]
+        self.calls.append(tuple(argv[1:]))
+        failure = self.failures.get(command)
+        if failure:
+            raise failure
+        if command == "list":
+            stdout = "PID\tStatus\tLabel\n" + "".join(f"-\t0\t{label}\n" for label in sorted(self.loaded))
+        elif command == "print-disabled":
+            stdout = "disabled services = {\n" + "".join(
+                f'\t"{label}" => disabled\n' for label in sorted(self.disabled)
+            ) + "}\n"
+        elif command == "print":
+            code = self.release_codes.pop(0) if self.release_codes else 113
+            return subprocess.CompletedProcess(argv, code, "", "")
+        else:
+            label = Path(args[-1]).stem if command == "bootstrap" else args[-1].rsplit("/", 1)[-1]
+            if command == "bootstrap":
+                self.assertNotIn(label, self.loaded | self.disabled)
+                self.loaded.add(label)
+            elif command == "bootout":
+                self.loaded.discard(label)
+            elif command == "enable":
+                self.disabled.remove(label)
+            else:
+                self.assertEqual(command, "disable")
+                self.disabled.add(label)
+            stdout = ""
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    def writes(self):
+        return [call for call in self.calls if call[0] in {"bootstrap", "bootout", "enable", "disable"}]
+
+    def converge(self, *, held=False, retired=False, revive_disabled=None):
+        holds = {self.label: self.hold} if held else {}
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            redirect_stdout(stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            mock.patch.object(install_coordinator, "RETIRED_JOBS", (self.label,) if retired else ()),
+        ):
+            install_coordinator.converge_jobs(
+                self.home, holds, {self.label: self.jobs[self.label]}, set(), revive_disabled=revive_disabled,
+            )
+        return stdout.getvalue(), stderr.getvalue()
+
+    def install(self, *args):
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            redirect_stdout(stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            mock.patch.object(sys, "argv", [
+                "install_coordinator.py", "install", "--coordinator-dir", str(self.home / "runtime"), *args,
+            ]),
+            mock.patch.object(Path, "home", return_value=self.home),
+            mock.patch.object(install_coordinator, "require_main_source", return_value="a" * 40),
+            mock.patch.object(install_coordinator, "require_healthy"),
+            mock.patch.object(install_coordinator, "manual_monitors", return_value=[]),
+            mock.patch.object(install_coordinator, "plan", return_value=[]),
+            mock.patch.object(install_coordinator, "render_plists", return_value=self.rendered),
+            mock.patch.object(install_coordinator, "shim_item", return_value=None),
+            mock.patch.object(install_coordinator, "gitignore_item", return_value=None),
+            mock.patch.object(install_coordinator, "manifest_hashes", return_value={}),
+        ):
+            try:
+                install_coordinator.main()
+            except (OSError, ValueError, RuntimeError) as exc:
+                return 1, stdout.getvalue(), stderr.getvalue() + f"mac-ops: {exc}\n"
+        return 0, stdout.getvalue(), stderr.getvalue()
+
+    def test_loaded_disabled_hold_retirement_matrix(self):
+        for loaded in (False, True):
+            for disabled in (False, True):
+                for held in (False, True):
+                    for retired in (False, True):
+                        with self.subTest(loaded=loaded, disabled=disabled, held=held, retired=retired):
+                            self.loaded = {self.label} if loaded else set()
+                            self.disabled = {self.label} if disabled else set()
+                            self.calls.clear()
+                            stdout, stderr = self.converge(held=held, retired=retired)
+                            may_load = not any((loaded, disabled, held, retired))
+                            self.assertEqual(self.writes(), [
+                                ("bootstrap", self.domain, str(self.jobs[self.label])),
+                            ] if may_load else [])
+                            if held or retired:
+                                reason = self.hold["reason"] if held else "retired"
+                                self.assertIn(f"held: {self.label} ({reason})", stdout)
+                            self.assertEqual(
+                                stderr, f"DISABLED WITHOUT HOLD: {self.label}\n" if disabled and not (held or retired) else "",
+                            )
+                            self.assertIn(f"{int(may_load)} job actions\n", stdout)
+
+    def test_recovery_after_write_and_already_in_sync(self):
+        code, stdout, stderr = self.install()
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("Wrote 3 coordinator files.", stdout)
+        self.assertIn("2 job actions", stdout)
+        self.assertEqual(self.loaded, set(self.jobs))
+        self.loaded.clear()
+        self.calls.clear()
+        code, stdout, stderr = self.install()
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("Already in sync", stdout)
+        self.assertEqual(
+            self.writes(),
+            [("bootstrap", self.domain, str(self.jobs[label])) for label in (self.label, self.other)],
+        )
+        self.calls.clear()
+        code, stdout, stderr = self.install()
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("0 job actions", stdout)
+        self.assertEqual(self.writes(), [])
+
+    def test_dry_run_hold_file_and_disabled_exit_after_other_work(self):
+        self.holds_path.parent.mkdir()
+        self.holds_path.write_text(json.dumps({self.other: self.hold}))
+        before = self.holds_path.read_bytes()
+        self.disabled.add(self.other)
+        self.disabled.add(self.label)
+        code, stdout, stderr = self.install("--dry-run")
+        self.assertEqual(code, 0, stderr)
+        plan = json.loads(stdout)
+        self.assertEqual(plan["would_load"], [])
+        self.assertEqual(plan["would_flag"], [self.label])
+        self.assertEqual(plan["would_reload"], [self.scanner])
+        self.assertIn(f"held: {self.other} (maintenance)", stderr)
+        self.assertEqual(self.writes(), [])
+        self.assertFalse(self.jobs[self.label].exists())
+        code, stdout, stderr = self.install("--dry-run", "--revive-disabled", self.label)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)["would_load"], [self.label])
+        self.assertEqual(json.loads(stdout)["would_flag"], [])
+        self.assertEqual(self.writes(), [])
+        code, stdout, stderr = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn(f"held: {self.other} (maintenance)", stdout)
+        self.assertIn(f"DISABLED WITHOUT HOLD: {self.label}", stderr)
+        self.assertEqual(self.holds_path.read_bytes(), before)
+        self.assertEqual(self.loaded, {self.scanner})
+        self.assertEqual(self.disabled, {self.label, self.other})
+        self.holds_path.write_text("{}")
+        self.disabled.remove(self.other)
+        code, stdout, stderr = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn(f"DISABLED WITHOUT HOLD: {self.label}", stderr)
+        self.assertIn(f"Loaded the launchd job {self.other}.", stdout)
+        self.assertEqual(self.loaded, {self.other, self.scanner})
+        self.assertEqual(self.disabled, {self.label})
+
+    def test_revive_one_name_and_skip_held_and_retired(self):
+        self.disabled.update((self.label, self.other))
+        code, stdout, stderr = self.install("--revive-disabled", self.label)
+        self.assertEqual(code, 1)
+        self.assertIn(f"DISABLED WITHOUT HOLD: {self.other}", stderr)
+        self.assertIn(f"Loaded the launchd job {self.label}.", stdout)
+        self.assertEqual(self.writes()[:2], [
+            ("enable", f"{self.domain}/{self.label}"),
+            ("bootstrap", self.domain, str(self.jobs[self.label])),
+        ])
+        self.assertEqual(self.disabled, {self.other})
+        self.calls.clear()
+        self.loaded.discard(self.label)
+        self.disabled.add(self.label)
+        for held, retired in ((True, False), (False, True)):
+            with self.subTest(held=held, retired=retired):
+                stdout, _ = self.converge(held=held, retired=retired, revive_disabled=self.label)
+                self.assertIn("0 job actions", stdout)
+                self.assertEqual(self.writes(), [])
+
+    def test_revive_loaded_job_keeps_the_existing_process(self):
+        self.loaded.add(self.label)
+        self.disabled.add(self.label)
+        stdout, stderr = self.converge(revive_disabled=self.label)
+        self.assertEqual(stderr, "")
+        self.assertIn("1 job actions", stdout)
+        self.assertEqual(self.writes(), [("enable", f"{self.domain}/{self.label}")])
+
+    def test_bad_hold_file_and_non_coordinator_override_are_refused(self):
+        code, _, stderr = self.install("--revive-disabled", self.scanner)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Unknown coordinator job for --revive-disabled: {self.scanner}", stderr)
+        self.holds_path.parent.mkdir()
+        for contents in ("{", "[]", json.dumps({self.label: {"reason": False}})):
+            with self.subTest(contents=contents):
+                self.holds_path.write_text(contents)
+                code, _, stderr = self.install()
+                self.assertEqual(code, 1)
+                self.assertTrue(stderr)
+                self.assertEqual(self.calls, [])
+                self.assertFalse(self.jobs[self.label].exists())
+
+    def test_temporary_home_never_calls_launchctl(self):
+        result = install_coordinator.converge_jobs(
+            self.home / "other-home", {}, self.jobs, set(), revive_disabled=self.label,
+        )
+        self.assertIsNone(result)
+        self.assertEqual(self.calls, [])
+
+    def test_launchctl_read_failure_refuses_before_job_writes(self):
+        for command, error, message in (
+            ("list", FileNotFoundError("launchctl missing"), "launchctl missing"),
+            ("list", subprocess.TimeoutExpired(["launchctl", "list"], 15), "timed out"),
+            ("print-disabled", subprocess.CalledProcessError(1, [], stderr="cannot read domain"), "cannot read domain"),
+        ):
+            with self.subTest(command=command, error=error):
+                self.failures = {command: error}
+                with self.assertRaisesRegex(RuntimeError, rf"launchctl {command} for {self.label}: .*{message}"):
+                    self.converge()
+                self.assertEqual(self.writes(), [])
+
+    def test_bootstrap_failure_restores_disabled_state_and_stops(self):
+        self.disabled.add(self.label)
+        self.failures["bootstrap"] = subprocess.CalledProcessError(5, [], stderr="Input/output error")
+        code, _, stderr = self.install("--revive-disabled", self.label)
+        self.assertEqual(code, 1)
+        self.assertIn(f"launchctl bootstrap for {self.label}: Input/output error", stderr)
+        self.assertEqual(self.writes(), [
+            ("enable", f"{self.domain}/{self.label}"),
+            ("bootstrap", self.domain, str(self.jobs[self.label])),
+            ("disable", f"{self.domain}/{self.label}"),
+        ])
+        self.assertEqual(self.disabled, {self.label})
+        self.assertEqual(self.loaded, set())
+
+    def test_changed_loaded_job_waits_for_release_before_bootstrap(self):
+        self.loaded.add(self.label)
+        self.release_codes = [0, 113]
+        with mock.patch.object(install_coordinator.time, "sleep") as wait, redirect_stdout(StringIO()):
+            install_coordinator.converge_jobs(
+                self.home, {}, {self.label: self.jobs[self.label]}, {self.jobs[self.label]},
+            )
+        wait.assert_called_once_with(0.2)
+        self.assertEqual(self.calls[2:], [
+            ("bootout", f"{self.domain}/{self.label}"),
+            ("print", f"{self.domain}/{self.label}"),
+            ("print", f"{self.domain}/{self.label}"),
+            ("bootstrap", self.domain, str(self.jobs[self.label])),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
