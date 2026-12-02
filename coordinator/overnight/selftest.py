@@ -7241,14 +7241,17 @@ def close_check_card():
                     pass
                 else:
                     raise AssertionError("failed close check did not refuse")
-            exact((len(json.loads(board.read_text())["items"]), len(sends), len(comments)), (1, 0, 2))
+            # A mac-ops close-check card goes to the harness owner board, not Shyam's decisions board.
+            owner = Path(scratch, "mac-ops-owner.json")
+            exact((len(json.loads(owner.read_text())["items"]), len(json.loads(board.read_text())["items"]),
+                   len(sends), len(comments)), (1, 0, 0, 2))
             dry = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1", dry_run=True)
-            before = board.read_text()
+            before = owner.read_text()
             try:
                 ticket.cmd_close(dry)
             except ticket.Refuse:
                 pass
-            exact((board.read_text(), len(comments)), (before, 2))
+            exact((owner.read_text(), len(comments)), (before, 2))
             with patch.object(ticket.alarms, "route_update", return_value="failed"), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     ticket.cmd_close(args)
