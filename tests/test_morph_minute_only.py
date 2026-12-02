@@ -19,12 +19,13 @@ class MorphMinuteOnly(unittest.TestCase):
             coordq.block_failed_provider(selection, failure, "fix:o/r#1:h")
         return calls
 
-    def test_morph_daily_message_only_cools_down(self):
+    def test_morph_daily_message_blocks_until_its_reported_reset(self):
+        # Replaced rule (Coder/Shyam, 2026-12-02): Morph now has a daily spend limit, learned from the refusal.
         for sel in ({"instanceId": "morph", "model": "morph/morph-kimik31"}, {"instanceId": "router", "model": "task/standard"},
                     {"instanceId": "pi", "model": "morph-dsv41flash"}):
             secs = self.blocked_for(sel, DAILY)
             self.assertEqual(len(secs), 1, sel)
-            self.assertLessEqual(secs[0], coordq.RATE_LIMIT_COOLDOWN_SECONDS + 1, sel)
+            self.assertGreater(secs[0], coordq.RATE_LIMIT_COOLDOWN_SECONDS + 1, sel)
 
     def test_other_providers_still_get_the_quota_block(self):
         secs = self.blocked_for({"instanceId": "openai-api", "model": "openai/gpt-6.2-sol"}, DAILY)

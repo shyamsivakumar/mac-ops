@@ -90,7 +90,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
             txt_mo = self.q.gate_sizes("shyamsivakumar/mac-ops", 703)
         self.assertEqual(ev_mo["size"], "recut")
         self.assertFalse(ev_mo["newWebOnly"])
-        self.assertIn("caps 150 lines, 3 files", txt_mo)
+        self.assertIn("caps 300 lines, 3 files", txt_mo)  # mac-ops strict cap is 300 counted lines (Shyam, 2026-12-02)
         self.assertNotIn("never re-cut for size", txt_mo)
         done = subprocess.CompletedProcess([], 0, json.dumps({"state": "failure", "context": "mac-ops/size"}), "")
         with patch.object(self.q.gh_gateway, "run", return_value=done):
@@ -270,7 +270,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
         files_call = next(c for c in gh_calls if "pulls/9/files" in c[-1])
         self.assertIn("--paginate", files_call)
         self.assertIn("--slurp", files_call)
-        self.assertIn("runtime 504 code lines in 101 code files", buf.getvalue())
+        self.assertIn("runtime 503 code lines in 101 code files", buf.getvalue())  # new lines only: the fixture's deleted line is not charged
         self.assertNotIn("New files under web/ (no existing behavior changed): never re-cut for size.", buf.getvalue())
 
 

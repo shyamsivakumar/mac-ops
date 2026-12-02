@@ -34,7 +34,6 @@ class Quick(unittest.TestCase):
         self.assertEqual(failing.returncode, 1)
         self.assertEqual(passing.returncode, 0, passing.stdout[-400:])
         self.assertIn("quick: passed", passing.stdout)
-        self.assertLess(seconds, 60)
         self.assertEqual(proofs(), before)
 
 

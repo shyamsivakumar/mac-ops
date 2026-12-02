@@ -3,9 +3,75 @@
 import argparse
 import datetime as dt
 import json
+import os
+import re
 import statistics
 import sys
 from pathlib import Path
+
+
+METADATA = {
+    'timestamp': 'string',
+    'message': {'role': 'string', 'usage': {'input': 'number', 'cacheRead': 'number'}},
+}
+JSON_TOKEN = re.compile(
+    rb'(?P<space>[ \t\r\n]+)'
+    rb'|(?P<string>"[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*")'
+    rb'|(?P<number>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+    rb'|(?P<literal>true|false|null)'
+    rb'|(?P<object_start>{)|(?P<object_end>})|(?P<array_start>\[)|(?P<array_end>\])'
+    rb'|(?P<colon>:)|(?P<comma>,)|(?P<invalid>.)'
+)
+
+
+def usage_metadata(line):
+    tokens = (match for match in JSON_TOKEN.finditer(line) if match.lastgroup != 'space')
+    token = next(tokens, None)
+
+    def accept(kind):
+        nonlocal token
+        if token is not None and token.lastgroup == kind:
+            matched = token
+            token = next(tokens, None)
+            return matched
+        return None
+
+    def value(selection):
+        if accept('object_start'):
+            fields = selection if isinstance(selection, dict) else {}
+            result = {}
+            if not accept('object_end'):
+                while True:
+                    key_token = accept('string')
+                    if key_token is None or not accept('colon'):
+                        raise ValueError('invalid JSON object')
+                    key = json.loads(key_token[0]) if fields else None
+                    item = value(fields.get(key))
+                    if key in fields:
+                        result[key] = item
+                    if accept('object_end'):
+                        break
+                    if not accept('comma'):
+                        raise ValueError('invalid JSON object')
+            return result if fields else None
+        if accept('array_start'):
+            if not accept('array_end'):
+                while True:
+                    value(None)
+                    if accept('array_end'):
+                        break
+                    if not accept('comma'):
+                        raise ValueError('invalid JSON array')
+            return None
+        scalar = accept('string') or accept('number') or accept('literal')
+        if scalar is None:
+            raise ValueError('invalid JSON value')
+        return json.loads(scalar[0]) if scalar.lastgroup == selection else None
+
+    entry = value(METADATA)
+    if token is not None or not isinstance(entry, dict):
+        raise ValueError('invalid JSON record')
+    return entry
 
 
 def instant(value):
@@ -18,11 +84,17 @@ def instant(value):
 def report(paths, start, cutoff, end, limit=10):
     rows = {'before': [], 'after': []}
     skipped = 0
+    seen = set()
     for path in paths:
-        with open(path, encoding='utf-8') as source:
+        with open(path, 'rb') as source:
+            stat = os.fstat(source.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            if identity in seen:
+                continue
+            seen.add(identity)
             for line in source:
                 try:
-                    entry = json.loads(line)
+                    entry = usage_metadata(line)
                     message = entry.get('message', {})
                     if not isinstance(message, dict) or message.get('role') != 'assistant':
                         continue
@@ -40,7 +112,7 @@ def report(paths, start, cutoff, end, limit=10):
                         continue
                     group = 'before' if timestamp < cutoff else 'after'
                     rows[group].append((timestamp, tokens, cached, cached / (tokens + cached)))
-                except (ValueError, KeyError, TypeError, AttributeError):
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                     skipped += 1
     for group in rows:
         rows[group] = sorted(rows[group])[:limit]

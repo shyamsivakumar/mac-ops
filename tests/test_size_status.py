@@ -59,12 +59,13 @@ class SizeStatusTests(unittest.TestCase):
         self.assertIn("if not a.dry_run:\n                post_size_status(", (ROOT / "coordinator/bin/coordq").read_text())
 
     def test_over_cap_posts_failure(self):
-        result, run = self.post({"size": "over_cap", "lines": 183, "files": 3, "whole": False})
+        # With the 300-line cap equal to the re-cut line (Shyam 2026-12-02), over_cap without whole means too many files.
+        result, run = self.post({"size": "over_cap", "lines": 183, "files": 4, "whole": False})
         self.assertEqual(result, "failure")
         self.assertIn("183 code lines", self.fields(run)["description"])
 
     def test_gate_whole_overrides_including_recut_sized_prs(self):
-        for n, event in enumerate(({"size": "over_cap", "lines": 183, "files": 3, "whole": True},
+        for n, event in enumerate(({"size": "over_cap", "lines": 383, "files": 3, "whole": True},
                                    {"size": "over_cap", "lines": 400, "files": 5, "whole": True})):
             event = {**event, "number": 20 + n}
             result, run = self.post(event)
@@ -80,8 +81,8 @@ class SizeStatusTests(unittest.TestCase):
     def test_refused_events_post_nothing(self):
         refused = ({"size": "ok", "lines": None}, {"size": "ok", "lines": True, "files": 1, "whole": False},
                    {"size": "huge", "lines": 1, "files": 1, "whole": False},
-                   {"size": "over_cap", "lines": 183, "files": 3, "whole": "false"},
-                   {"size": "ok", "lines": 183, "files": 3, "whole": False},
+                   {"size": "over_cap", "lines": 383, "files": 3, "whole": "false"},
+                   {"size": "ok", "lines": 383, "files": 3, "whole": False},
                    {"size": "recut", "lines": 40, "files": 2, "whole": False}, {"number": None})
         for event in refused:
             with self.subTest(event=event):
