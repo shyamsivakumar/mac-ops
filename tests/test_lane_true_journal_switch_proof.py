@@ -168,7 +168,7 @@ class LaneLaunchClaimProof(unittest.TestCase):
                             active_thread_ids=Mock(return_value=set()), review_threads=Mock(return_value=[]),
                             thread_status_or_none=status, call=dispatch, log=Mock(),
                             queued_launch_args=lambda tool, args: args,
-                            rebalance_launch_args=lambda args, counts, project_out: args,
+                            rebalance_launch_args=lambda args, counts, project_out, **_route: args,
                             slot_limit=Mock(return_value=8), kill_switch_on=Mock(return_value=False),
                             gh_json=Mock(return_value=[{"state": "open", "head": {"sha": head},
                                                        "base": {"ref": "main", "sha": base}}])):
