@@ -350,6 +350,26 @@ STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
 EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e", "and", "or", "/"})
 
 
+def _provided_paths(body):
+    section = markdown_section(body, "Provides")
+    if section is None:
+        return set()
+    text = section[1]
+    paths = set()
+    for start, end in _inline_code_spans(text):
+        token = text[start:end].strip("`").strip()
+        path = token.removeprefix("./")
+        if not re.fullmatch(r"[\w.@+()\[\]-]+(?:/[\w.@+()\[\] -]+)*", token):
+            continue
+        if any(part in (".", "..") for part in path.split("/")):
+            continue
+        if "/" in token or any(pattern.fullmatch(path) for pattern in (
+            FILE_TOKEN, DOTFILE_TOKEN, DOCKERFILE_TOKEN, BARE_EXCLUSION_FILE,
+        )):
+            paths.add(path)
+    return paths
+
+
 def exclusion_tokens(text):
     """The files and paths the ticket excludes."""
     tokens, prose_lines = set(), []
@@ -986,6 +1006,42 @@ def _revert_proof(repo, head, path, state, change, status_reader):
             item_checks(state, None))
 
 
+def _check_provided_files(scope, body, repo, head):
+    provided = _provided_paths(body)
+    if not provided:
+        return
+
+    def fetch(endpoint):
+        listing = gh_json(["api", endpoint])
+        if not isinstance(listing, dict) or not isinstance(listing.get("truncated"), bool):
+            raise ValueError("invalid Git tree response")
+        if not listing["truncated"]:
+            entries = listing.get("tree")
+            if not isinstance(entries, list) or any(
+                not isinstance(row, dict) or row.get("type") not in ("blob", "commit", "tree")
+                or not isinstance(row.get("path"), str) or not row["path"]
+                for row in entries
+            ):
+                raise ValueError("invalid Git tree entries")
+        return listing
+
+    try:
+        tree = prompt_paths.tree_paths(fetch, repo, head) if FULL_SHA.fullmatch(head or "") else None
+    except (OSError, RuntimeError, ValueError):
+        tree = None
+    if tree is None:
+        if scope["status"] == PASS:
+            scope.update(status=FAIL, unknown=True,
+                         detail="could not read the PR head tree to check Provides files")
+        return
+    missing = sorted(provided.difference(tree))
+    if missing:
+        detail = "missing Provides files at the PR head: " + ", ".join(missing)
+        if scope["status"] == FAIL:
+            detail = f'{scope["detail"]}. {detail}'
+        scope.update(status=FAIL, unknown=False, detail=detail)
+
+
 def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     """Run the checklist on a merged pull request.
 
@@ -1059,6 +1115,8 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
                       strict_scope=is_mac_ops, scope_override=scope_override)
+    if is_mac_ops:
+        _check_provided_files(items[0], body, repo, head)
     if proof_unknown:
         for item in items:
             if item["item"] in ("proof file", "checks"):
