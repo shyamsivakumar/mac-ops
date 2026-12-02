@@ -147,7 +147,9 @@ def publish_decision(item, *, queue=None, legacy=False):
         return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
     route = decision_route(item)
     if route is None:
-        if subject.startswith(("lane-gate-rounds-", "herdr-build-", "lane-fix-idle-", "promoted-", "promote-click-")):
+        if subject.startswith("promoted-"):
+            return "wrote"
+        if subject.startswith(("lane-gate-rounds-", "herdr-build-", "lane-fix-idle-", "promote-click-")):
             if journal.latest_decision(subject) is None:
                 return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
             return "wrote"
@@ -155,7 +157,7 @@ def publish_decision(item, *, queue=None, legacy=False):
 
     if queue is None:
         raise RuntimeError("lane: decision queue is not configured")
-    if queue.was_answered(subject):
+    if journal.latest_decision(subject) is not None:
         return withdraw_decision(subject, queue=queue)
     category, default = route
     title = " ".join(part for part in (item.get("title"), item.get("why")) if part)
@@ -198,11 +200,9 @@ def herdr_build_card(repo, number, head, need, detail=""):
 
 
 def withdraw_decision(item_id, *, queue=None):
-    from lane_cards import decision_route
-
     if DRY:
         return "dry"
-    if queue is not None and decision_route({"id": item_id}):
+    if queue is not None:
         try:
             queue.withdraw(item_id)
         except (OSError, ValueError) as exc:
@@ -239,7 +239,7 @@ def card_candidate(item, lane_by_key, all_by_key, repos_by_dashed, open_prs):
     those cards is not limited to the lane's repositories.
     """
     item_id = str(item.get("id") or "")
-    match = re.fullmatch(r"prompt-merge-([A-Za-z0-9]+)-(\d+)", item_id)
+    match = re.fullmatch(r"(?:prompt-merge|manual-merge|closed-not-planned|lane-gate-split)-([A-Za-z0-9]+)-(\d+)", item_id)
     if match and match.group(1) in lane_by_key:
         repo, number = lane_by_key[match.group(1)], int(match.group(2))
         return None if (repo, number) in open_prs else ("pull", repo, number)
@@ -260,6 +260,24 @@ def card_candidate(item, lane_by_key, all_by_key, repos_by_dashed, open_prs):
         ticket = unreviewed_ticket(item, match.group(1))
         return None if ticket is None else ("ticket", all_by_key[match.group(1)], ticket)
     return None
+
+
+def reconcile_queued_decisions(lane, queue):
+    all_by_key = {settings["key"]: repo for repo, settings in lane.CFG.items() if settings.get("key")}
+    lane_by_key = {key: repo for key, repo in all_by_key.items() if repo in lane.LANE_REPOS}
+    open_repos = lane.SNAPSHOT.get("repos")
+    if not open_repos:
+        return
+    open_pulls = {(repo, pr["number"]) for repo, data in open_repos.items() for pr in data["prs"]}
+    for subject, entry in queue.pending().items():
+        if not isinstance(entry, dict):
+            continue
+        candidate = lane.card_candidate({"id": subject, "title": entry.get("title")}, lane_by_key, all_by_key, {}, open_pulls)
+        if candidate:
+            kind, repo, number = candidate
+            settled = lane.pull_settled(repo, number) if kind == "pull" else lane.ticket_closed(repo, number)
+            if settled:
+                lane.withdraw_decision(subject)
 
 
 def message_title(repo, number, action, head):

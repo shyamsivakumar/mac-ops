@@ -133,6 +133,14 @@ def withdraw(subject, *, path=None):
             _save(qpath, state)
 
 
+def pending(*, path=None):
+    try:
+        return _load(queue_path(path))["items"]
+    except (OSError, ValueError) as exc:
+        _log(f"pending decisions could not be read: {exc}")
+        return {}
+
+
 def enqueue(item, *, path=None, now=None, fallback=None, once=False):
     now_ts, qpath = _now(now), queue_path(path); rec = _validate(item, now_ts)
     try:
@@ -142,6 +150,9 @@ def enqueue(item, *, path=None, now=None, fallback=None, once=False):
                 return {"status": "answered", "item": rec}
             if rec["subject"] in state["items"]:
                 if not isinstance(existing := state["items"][rec["subject"]], dict): raise ValueError(f"corrupt entry for {rec['subject']}")
+                if once and existing.get("title") != rec["title"]:
+                    existing["title"] = rec["title"]
+                    _save(qpath, state)
                 return {"status": "duplicate", "item": dict(existing)}
             if not once and (prior := journal.latest_decision(rec["subject"], now=now_ts)) is not None:
                 rec["prior_ts"] = prior["ts"]
@@ -152,14 +163,23 @@ def enqueue(item, *, path=None, now=None, fallback=None, once=False):
         return _fallback(rec, exc, fallback=fallback)
     journal.emit("decision_queued", "decision_queue", item=rec["subject"], kind=rec["category"], default=rec["default"], deadline=rec["deadline"])
     return {"status": "queued", "item": dict(rec)}
-def answer(subject, *, path=None, now=None):
+def answer(subject, *, path=None, now=None, choice=None):
     if not isinstance(subject, str) or not subject.strip(): return None
     now_ts, qpath = _now(now), queue_path(path); rec = journal.latest_decision(subject, now=now_ts)
-    if rec is None or not os.path.exists(qpath): return rec
+    if (rec is None and choice is None) or not os.path.exists(qpath):
+        return rec if choice is None else None
     try:
         with _locked(qpath):
             state = _load(qpath)
-            if (entry := state["items"].get(subject)) is None: return rec
+            if (entry := state["items"].get(subject)) is None:
+                return rec if choice is None else None
+            if choice is not None and isinstance(entry, dict):
+                rec = journal.latest_decision(subject, now=now_ts)
+                if not _is_fresh(rec, entry):
+                    options, deadline = entry.get("options"), entry.get("deadline")
+                    if not _nonempty(choice) or (options and choice not in options) or not _finite_pos(deadline) or _now(now) >= deadline:
+                        return None
+                    rec = journal.record_decision(subject, choice, "shyam", "decision_queue")
             if not _is_fresh(rec, entry): return None
             state["items"].pop(subject)
             try: _save(qpath, state)
@@ -198,3 +218,13 @@ def batch_message(*, path=None, now=None):
         f"{i}. [{_clean(e.get('category', ''))}] {_clean(e.get('subject', ''))} — {_clean(e.get('title') or e.get('subject', ''))} "
         f"(default: {_clean(e.get('default', ''))}, deadline: {_fmt_utc(e.get('deadline'))}"
         + (f", options: {' / '.join(_clean(o) for o in (e.get('options') or []))})" if e.get("options") else ")") for i, e in enumerate(rows, 1)])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "answer":
+        sys.exit("Usage: decision_queue.py answer SUBJECT CHOICE")
+    subject, choice = sys.argv[2:]
+    record = answer(subject, choice=choice)
+    if record is None or record["answer"] != choice.strip():
+        sys.exit("Decision not recorded. Check the subject, choices, and deadline.")
+    print(f"Decision recorded for {record['subject']}.")
