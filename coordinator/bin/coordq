@@ -3020,14 +3020,20 @@ def cmd_spend(a):
             break
     stopped = load().get("cardStops") or {}
     now = time.time()
+    missing_updated_at = 0
     for row in rows:
+        updated_at = row.get("updatedAt")
+        if updated_at is None:
+            missing_updated_at += 1
         thread = row["threadId"]
         if thread not in cards or thread in stopped:
             continue
         repo, number = cards[thread]
         tokens = scorecard.ticket_costs([(repo, number)], receipts, [], db_path)["tokens"]["total"] or 0
-        idle = now - datetime.fromisoformat(row["updatedAt"].replace("Z", "+00:00")).timestamp()
-        reason = card_stop_reason(tokens, idle, token_cap, stall_minutes)
+        idle = None
+        if updated_at is not None:
+            idle = now - datetime.fromisoformat(updated_at.replace("Z", "+00:00")).timestamp()
+        reason = card_stop_reason(tokens, idle, token_cap, stall_minutes if idle is not None else None)
         if reason is None:
             continue
         print(stamped(f"stop {repo}#{number} {thread}: {reason}"), file=sys.stderr)
@@ -3042,6 +3048,8 @@ def cmd_spend(a):
             queue.setdefault("cardStops", {})[thread] = {"ticket": f"{repo}#{number}", "reason": reason, "at": now}
             save(queue)
         journal.emit("card_stopped", "coordq", repo=repo, ticket=number, reason=reason)
+    if missing_updated_at:
+        print(stamped(f"spend: {missing_updated_at} rows had no updatedAt (not judged idle)"), file=sys.stderr)
 
 
 OPEN_PULLS = re.compile(r"repos/[^/]+/[^/]+/pulls\?state=open")
