@@ -44,13 +44,14 @@ case "$spec" in
     printf 'status boom\\n' >&2
     exit 1
     ;;
-  SLEEP)
-    sleep 5
-    printf '{"merges":0,"open_prs_at_gate":1,"round_cap_prs":0,"stalled_attempts":0,"blocked_providers":0,"oldest_waiting_on_shyam":null,"unreadable_lines":0}\\n'
+  HANG)
+    printf '%s\n' "$$" > "$state_dir/ready_${n}"
+    read _ < "$state_dir/gate_${n}"
     ;;
-  SLOW:*)
-    sleep 0.25
-    printf '%s\\n' "${spec#SLOW:}"
+  GATE:*)
+    printf '%s\n' "$$" > "$state_dir/ready_${n}"
+    read _ < "$state_dir/gate_${n}"
+    printf '%s\\n' "${spec#GATE:}"
     ;;
   *)
     printf '%s\\n' "$spec"
@@ -68,27 +69,65 @@ const handlers = {};
 const commands = {};
 const sent = [];
 const updates = [];
+const stateDir = process.env.STATUS_TEST_DIR;
 const logPath = process.env.COORD_AUTOCONTINUE_LOG;
 
 const readLogs = () => {
   if (!logPath || !fs.existsSync(logPath)) return [];
   return fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 };
-const waitFor = async (pred, label, timeoutMs = 4000) => {
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
+const waiters = [];
+const notify = () => {
+  for (let i = waiters.length - 1; i >= 0; i--) {
+    if (waiters[i].pred()) waiters.splice(i, 1)[0].resolve();
   }
-  throw new Error(`timed out waiting for ${label}; sent=${JSON.stringify(sent)} updates=${JSON.stringify(updates)} logs=${JSON.stringify(readLogs())}`);
 };
+const scheduleNotify = () => queueMicrotask(notify);
+const watchers = [];
+const watchDir = (dir) => {
+  try {
+    if (dir && fs.existsSync(dir)) {
+      const w = fs.watch(dir, () => scheduleNotify());
+      w.unref?.();
+      watchers.push(w);
+    }
+  } catch {}
+};
+watchDir(stateDir);
+if (logPath) watchDir(path.dirname(logPath));
+
+const waitFor = (pred, label, timeoutMs = 15000) => {
+  if (pred()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const entry = {
+      pred,
+      resolve: () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        resolve();
+      },
+    };
+    const t = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const idx = waiters.indexOf(entry);
+      if (idx >= 0) waiters.splice(idx, 1);
+      reject(new Error(`timed out waiting for ${label}; sent=${JSON.stringify(sent)} updates=${JSON.stringify(updates)} logs=${JSON.stringify(readLogs())}`));
+    }, timeoutMs);
+    waiters.push(entry);
+  });
+};
+const waitStarted = (n) => fs.promises.readFile(path.join(stateDir, `ready_${n}`), "utf8");
+const release = (n) => fs.promises.writeFile(path.join(stateDir, `gate_${n}`), "go\n");
 
 const pi = {
   on: (e, f) => ((handlers[e] ||= []).push(f)),
   registerCommand: (n, c) => (commands[n] = c),
   registerTool: () => {},
-  sendUserMessage: (m) => sent.push(m),
-  sendMessage: (m) => sent.push(m),
+  sendUserMessage: (m) => { sent.push(m); scheduleNotify(); },
+  sendMessage: (m) => { sent.push(m); scheduleNotify(); },
   getSessionName: () => "Pi - Coordinator",
   setSessionName: () => {},
 };
@@ -103,7 +142,7 @@ const tui = {
   hasPendingMessages: () => pending,
   ui: {
     notify() {},
-    setStatus(key, text) { updates.push({ key, text }); },
+    setStatus(key, text) { updates.push({ key, text }); scheduleNotify(); },
   },
 };
 const emit = async (name, ev = {}, ctx = tui) => {
@@ -155,6 +194,9 @@ def _run_probe(
         if steps:
             for i, spec in enumerate(steps, 1):
                 (state_dir / f"step_{i}.txt").write_text(spec)
+                if spec == "HANG" or spec.startswith("GATE:"):
+                    os.mkfifo(state_dir / f"ready_{i}")
+                    os.mkfifo(state_dir / f"gate_{i}")
         if default_spec is not None:
             (state_dir / "default.txt").write_text(default_spec)
 
@@ -479,7 +521,7 @@ console.log(JSON.stringify({ sent }));
             _snap(stalled=0, gate=0, merges=1),  # session_start baseline
             "FAIL",                               # agent_settled exit 1
             "not valid json at all",              # agent_settled bad json
-            "SLEEP",                              # agent_settled timeout
+            "HANG",                               # agent_settled timeout
             _snap(stalled=1, gate=0, merges=1),  # recovery -> continues!
         ]
         body = r"""
@@ -493,6 +535,7 @@ await settleTurn("Turn 2", "Checking status again.");
 await waitFor(() => updates.length === 3, "invalid json footer");
 
 await settleTurn("Turn 3", "Checking slow status.");
+await waitStarted(4);
 await waitFor(() => updates.length === 4, "timeout footer");
 
 await settleTurn("Turn 4", "Recovered status.");
@@ -503,7 +546,7 @@ console.log(JSON.stringify({ sent, updates }));
         result, logs, _queue, _args = _run_probe(
             body,
             steps=steps,
-            extra_env={"COORD_STATUS_TIMEOUT_MS": "300"},
+            extra_env={"COORD_STATUS_TIMEOUT_MS": "800"},
         )
         self.assertEqual(result["sent"], ["Continue."])
         texts = [u["text"] for u in result["updates"]]
@@ -518,54 +561,63 @@ console.log(JSON.stringify({ sent, updates }));
         self.assertEqual(logs[3]["action"], "continue")
 
     def test_mid_wait_state_changes_prevent_stale_continue(self):
-        slow_ready = "SLOW:" + _snap(stalled=2, merges=0)
+        gated_ready = "GATE:" + _snap(stalled=2, merges=0)
         steps = [
-            slow_ready,  # superseded by new user input mid-wait
-            slow_ready,  # pending user message arrives mid-wait
-            slow_ready,  # /wake off arrives mid-wait
-            slow_ready,  # session_start slow run coalesced with agent_settled
-            _snap(stalled=1, merges=0),  # coalesced settle run -> continues
-            "SLEEP",     # session_shutdown mid-wait
+            gated_ready,  # 1: superseded by new user input mid-wait
+            gated_ready,  # 2: pending user message arrives mid-wait
+            gated_ready,  # 3: /wake off arrives mid-wait
+            gated_ready,  # 4: session_start run coalesced with agent_settled
+            _snap(stalled=1, merges=0),  # 5: coalesced settle run -> continues
+            "HANG",       # 6: session_shutdown mid-wait
         ]
         body = r"""
 // 1. User input arrives mid-wait -> supersedes settle, no continue.
 await settleTurn("Turn 1", "Working.");
-await new Promise((r) => setTimeout(r, 40));
+await waitStarted(1);
 await emit("input", { text: "Shyam interrupts" });
+await release(1);
 await waitFor(() => readLogs().some((e) => e.reason === "superseded"), "superseded");
 
 // 2. Pending message flag flips true mid-wait -> busy_or_pending, no continue.
 await settleTurn("Turn 2", "Working.");
-await new Promise((r) => setTimeout(r, 40));
+await waitStarted(2);
 pending = true;
+await release(2);
 await waitFor(() => readLogs().some((e) => e.reason === "busy_or_pending"), "busy_or_pending");
 pending = false;
 
 // 3. /wake off mid-wait invalidates in-flight lookup -> wake_off, no continue.
 await settleTurn("Turn 2b", "Working.");
-await new Promise((r) => setTimeout(r, 40));
+await waitStarted(3);
 await commands.wake.handler("off", tui);
+await release(3);
 await waitFor(() => readLogs().some((e) => e.reason === "wake_off"), "wake_off");
 await commands.wake.handler("on", tui);
 
 // 4. agent_settled arrives while session_start status is in flight -> coalesces cleanly.
 await emit("session_start", {}, tui);
-await new Promise((r) => setTimeout(r, 40));
+await waitStarted(4);
 await settleTurn("Turn 3", "Working.");
+await release(4);
 await waitFor(() => sent.length === 1, "coalesced continue");
 
-// 5. session_shutdown mid-wait cancels without sending or updating footer.
+// 5. session_shutdown mid-wait kills child and suppresses any late send or footer update.
 const updatesBeforeShutdown = updates.length;
 await settleTurn("Turn 4", "Working.");
-await new Promise((r) => setTimeout(r, 40));
+const childPid = Number((await waitStarted(6)).trim());
 await emit("session_shutdown");
-await new Promise((r) => setTimeout(r, 350));
-console.log(JSON.stringify({ sent, updatesBeforeShutdown, updatesAfterShutdown: updates.length }));
+// Wait until the killed child is gone (or verify it already exited) without real-time sleep races.
+let alive = true;
+for (let i = 0; i < 100 && alive; i++) {
+  try { process.kill(childPid, 0); await new Promise((r) => setImmediate(r)); }
+  catch { alive = false; }
+}
+console.log(JSON.stringify({ sent, updatesBeforeShutdown, updatesAfterShutdown: updates.length, alive }));
 """
         result, logs, _queue, _args = _run_probe(
             body,
             steps=steps,
-            extra_env={"COORD_STATUS_TIMEOUT_MS": "600"},
+            extra_env={"COORD_STATUS_TIMEOUT_MS": "10000"},
         )
         self.assertEqual(result["sent"], ["Continue."])
         self.assertEqual(result["updatesAfterShutdown"], result["updatesBeforeShutdown"])
