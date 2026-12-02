@@ -38,7 +38,7 @@ def audit(ticket=None):
         return [r for r in rows if ticket is None or f"{r['repo']}#{r['ticket']}" == ticket.lower()]
 
 def live(rows=None):
-    latest = {r["data"]["claim_id"]: r for r in (audit() if rows is None else rows)}
+    latest = {(r["repo"], r["ticket"]): r for r in (audit() if rows is None else rows)}
     now = time.time()
     return [r for r in latest.values() if r["data"]["action"] != "release" and r["data"]["expires_at"] > now]
 
@@ -65,7 +65,7 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
     repo = ref["repo"]
     with _board(not preview) as rows:
         history = [r for r in rows if r["repo"] == repo]
-        for row in live(history):
+        for row in (r for r in live(history) if r["ticket"] != ref["ticket"]):
             data = row["data"]
             for held in data["files"]:
                 if any(matches(path, held) or matches(held, path) for path in paths):

@@ -254,6 +254,50 @@ class TicketClaimsProof(unittest.TestCase):
         self.assertIn("timed out", self.log.getvalue())
         self.assertEqual([row["ticket"] for row in claims.live()], [2])
 
+    def test_retry_after_submit_timeout_replaces_its_own_live_claim(self):
+        self.prepare_ticket_commands()
+        self.launch.side_effect = subprocess.TimeoutExpired("fixture", 1)
+        with self.assertRaises(SystemExit):
+            self.start(FIRST)
+        original = claims.live()[0]["data"]
+        self.issues[1]["comments"] = [{"author": {"login": "fixture"}, "id": "intent",
+                                      "body": self.post.call_args.args[2]}]
+        with patch.object(ticket, "queue_items", return_value=[{"id": 7}]):
+            with self.assertRaises(SystemExit):
+                self.start(FIRST)
+        self.assertIn("already started: queued as coordq #7", self.log.getvalue())
+        self.assertEqual(self.launch.call_count, 1)
+        self.assertEqual(claims.live()[0]["data"]["claim_id"], original["claim_id"])
+
+        self.launch.side_effect = None
+        self.launch.return_value = SimpleNamespace(returncode=0, stdout="queued #2", stderr="")
+        self.start(FIRST)
+        current, = claims.live()
+        self.assertEqual(current["data"]["owner"], f"ticket:{FIRST}:a2")
+        self.assertNotEqual(current["data"]["claim_id"], original["claim_id"])
+        self.assertEqual([r["data"]["action"] for r in claims.audit(FIRST)], ["acquire", "acquire"])
+        with self.assertRaisesRegex(claims.Refused, "no live claim"):
+            claims.release(original["claim_id"])
+        with self.assertRaisesRegex(claims.Refused, f"held by ticket:{FIRST}:a2"):
+            self.start(SECOND)
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_restart_after_dead_builder_does_not_wait_for_lease_expiry(self):
+        self.prepare_ticket_commands()
+        with patch.object(claims.time, "time", return_value=1767225599) as clock:
+            self.start(FIRST)
+            original = claims.live()[0]["data"]
+            self.issues[1]["comments"] = [{"author": {"login": "fixture"}, "id": "intent",
+                                          "body": self.post.call_args_list[0].args[2]}]
+            clock.return_value += journal.SIDE_EFFECT_WINDOW + 1
+            self.assertLess(clock.return_value, original["expires_at"])
+            with patch.object(ticket, "thread_for_attempt", return_value={"threadId": "fixture", "status": "failed"}):
+                self.start(FIRST)
+            current, = claims.live()
+            self.assertEqual(current["data"]["owner"], f"ticket:{FIRST}:a2")
+            self.assertGreater(current["data"]["expires_at"], original["expires_at"])
+            self.assertEqual(self.launch.call_count, 2)
+
     def test_terminal_commands_release_exact_ticket(self):
         self.prepare_ticket_commands()
         self.start(FIRST)
