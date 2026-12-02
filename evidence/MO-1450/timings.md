@@ -49,13 +49,15 @@ test_every_save_holds_queue_lock_and_no_lost_concurrent_start ... FAIL
   AssertionError: False is not true : second coordq start blocked on queue.lock while drain() was in call()
 test_failure_paths_drop_mid_wait_bad_read_partial_failure_multi_value ... FAIL
   AssertionError: Lists differ: [('t3_thread_send', {'threadId': 't-drop', 'message': 'drop me'}, None)] != [] : dropped item must not be launched after mid-wait drop
+test_self_review_regressions_reserved_drop_budget_and_dropped_start_output ... FAIL
+  AssertionError: SystemExit not raised
 test_start_not_blocked_behind_slow_drain_launch ... FAIL
   AssertionError: True is not false : coordq start blocked on queue.lock while drain() ran a slow launch
 test_start_not_blocked_behind_slow_gatekeep_reads_and_arm_lookup ... FAIL
   AssertionError: Lists differ: [True] != [False] : journal.assigned_arm ran while queue.lock was held
 
-Ran 5 tests in 6.135s
-FAILED (failures=4)
+Ran 6 tests in 6.137s
+FAILED (failures=5)
 ```
 
 ### Green on HEAD
@@ -69,9 +71,10 @@ Output (`exit 0`):
 test_concurrent_gatekeep_passes_queue_same_gate_once ... ok
 test_every_save_holds_queue_lock_and_no_lost_concurrent_start ... ok
 test_failure_paths_drop_mid_wait_bad_read_partial_failure_multi_value ... ok
+test_self_review_regressions_reserved_drop_budget_and_dropped_start_output ... ok
 test_start_not_blocked_behind_slow_drain_launch ... ok
 test_start_not_blocked_behind_slow_gatekeep_reads_and_arm_lookup ... ok
 
-Ran 5 tests in 0.109s
+Ran 6 tests in 0.183s
 OK
 ```

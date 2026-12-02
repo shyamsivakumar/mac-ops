@@ -259,19 +259,19 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
         read_entered = threading.Event()
         release_read = threading.Event()
         arm_lock_held = []
-        queue_lock_depth = [0]
+        tls = threading.local()
         real_lock = coordq.Lock
 
         class TrackingLock(real_lock):
             def __enter__(self):
                 res = super().__enter__()
                 if res is not None and self.name == "queue.lock":
-                    queue_lock_depth[0] += 1
+                    tls.depth = getattr(tls, "depth", 0) + 1
                 return res
 
             def __exit__(self, *exc):
                 if getattr(self, "f", None) and not self.f.closed and self.name == "queue.lock":
-                    queue_lock_depth[0] -= 1
+                    tls.depth = getattr(tls, "depth", 0) - 1
                 return super().__exit__(*exc)
 
         def slow_gh(endpoint, **kwargs):
@@ -289,7 +289,7 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
 
         def slow_arm(*a, **k):
             if k.get("gate"):
-                arm_lock_held.append(queue_lock_depth[0] > 0)
+                arm_lock_held.append(getattr(tls, "depth", 0) > 0)
             return None
 
         gk_errors = []
@@ -384,8 +384,8 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
         self.assertEqual(len(gate_items), 1)
 
     def test_every_save_holds_queue_lock_and_no_lost_concurrent_start(self):
-        """Every queue write holds queue.lock, and a start during drain() is never overwritten."""
-        queue_lock_depth = [0]
+        """Every queue write holds queue.lock on the writing thread, and a start during drain() is never overwritten."""
+        tls = threading.local()
         save_without_lock = []
         call_with_lock = []
         real_lock = coordq.Lock
@@ -395,17 +395,17 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
             def __enter__(self):
                 res = super().__enter__()
                 if res is not None and self.name == "queue.lock":
-                    queue_lock_depth[0] += 1
+                    tls.depth = getattr(tls, "depth", 0) + 1
                 return res
 
             def __exit__(self, *exc):
                 if getattr(self, "f", None) and not self.f.closed and self.name == "queue.lock":
-                    queue_lock_depth[0] -= 1
+                    tls.depth = getattr(tls, "depth", 0) - 1
                 return super().__exit__(*exc)
 
         def checked_save(q):
-            if queue_lock_depth[0] <= 0:
-                save_without_lock.append(True)
+            if getattr(tls, "depth", 0) <= 0:
+                save_without_lock.append(threading.current_thread().name)
             return real_save(q)
 
         q0 = coordq.load()
@@ -425,7 +425,7 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
         release_call = threading.Event()
 
         def tracked_call(tool, args, rules=None, project=None):
-            call_with_lock.append((tool, queue_lock_depth[0] > 0))
+            call_with_lock.append((tool, getattr(tls, "depth", 0) > 0))
             if args.get("threadId") == "t-1":
                 in_call.set()
                 release_call.wait(10.0)
@@ -473,6 +473,8 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
                 release_call.set()
                 dispatcher.join(5.0)
                 st.join(5.0)
+            self.assertFalse(dispatcher.is_alive(), "dispatcher thread did not finish")
+            self.assertFalse(st.is_alive(), "starter thread did not finish")
             self.assertEqual(start_err, [])
 
         self.assertEqual(save_without_lock, [], "save() ran without queue.lock")
@@ -594,6 +596,76 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
             all(":pre:" in k for k in after["reserved"]),
             f"main step reservation leaked: {after['reserved']}",
         )
+
+    def test_self_review_regressions_reserved_drop_budget_and_dropped_start_output(self):
+        """Covers self-review findings: reserved drop refusal, drain budget pre-launch cutoff, and dropped start output."""
+        # 1. cmd_drop refuses an already-reserved item in flight; action key ownership stays intact.
+        coordq.save(
+            {
+                "next": 2,
+                "items": [
+                    {
+                        "id": 1,
+                        "tool": "t3_thread_send",
+                        "args": {"threadId": "t-1", "message": "go"},
+                        "title": "in flight",
+                        "priority": 500,
+                        "actionKey": "fix:o/r#1:aaa",
+                    }
+                ],
+                "reserved": {"1": time.time()},
+                "reservedThreads": {"1": "t-1"},
+                "actionKeys": {"fix:o/r#1:aaa": {"id": 1, "state": "reserved"}},
+            }
+        )
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            coordq.cmd_drop(argparse.Namespace(id=1))
+        self.assertNotEqual(ctx.exception.code, 0)
+        self.assertIn("already launching", err.getvalue())
+        # set_action_key_state with mismatched item_id must not clobber the current owner.
+        q = coordq.load()
+        q["actionKeys"]["fix:o/r#1:aaa"] = {"id": 99, "state": "queued"}
+        coordq.set_action_key_state(q, "fix:o/r#1:aaa", "dispatched", 1)
+        self.assertEqual(q["actionKeys"]["fix:o/r#1:aaa"], {"id": 99, "state": "queued"})
+
+        # 2. A start that wins drain.lock skips launching if START_DRAIN_BUDGET expires during live().
+        coordq.save({"next": 1, "items": [], "reserved": {}, "reservedThreads": {}})
+        launched = []
+
+        def slow_live():
+            time.sleep(0.08)
+            return 0
+
+        out = io.StringIO()
+        with patch.object(coordq, "START_DRAIN_BUDGET", 0.02), \
+                patch.object(coordq, "live", side_effect=slow_live), \
+                patch.object(coordq, "active_thread_ids", return_value=set()), \
+                patch.object(coordq, "call", side_effect=lambda *a, **k: launched.append(a) or (0, "{}")), \
+                patch.object(coordq, "flush_provider_blocks"), \
+                patch.object(coordq.journal, "emit"), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            coordq.cmd_start(start_ns(title="budgeted", thread_id="t-b", req_id="check:o/r#10:ccc"))
+        self.assertEqual(launched, [], "expired start drain budget must not launch after slow live()")
+        self.assertEqual(out.getvalue().strip(), "queued #1")
+
+        # 3. If an item is dropped before drain() selects it, cmd_start prints 'dropped #' not 'started #'.
+        coordq.save({"next": 1, "items": [], "reserved": {}, "reservedThreads": {}})
+        drop_out = io.StringIO()
+
+        def drop_during_live():
+            with redirect_stdout(io.StringIO()):
+                coordq.cmd_drop(argparse.Namespace(id=1))
+            return 0
+
+        with patch.object(coordq, "live", side_effect=drop_during_live), \
+                patch.object(coordq, "active_thread_ids", return_value=set()), \
+                patch.object(coordq, "call", side_effect=AssertionError("must not launch dropped item")), \
+                patch.object(coordq, "flush_provider_blocks"), \
+                patch.object(coordq.journal, "emit"), \
+                redirect_stdout(drop_out), redirect_stderr(io.StringIO()):
+            coordq.cmd_start(start_ns(title="dropped-early", thread_id="t-d", req_id="check:o/r#11:ddd"))
+        self.assertEqual(drop_out.getvalue().strip(), "dropped #1")
 
 
 if __name__ == "__main__":

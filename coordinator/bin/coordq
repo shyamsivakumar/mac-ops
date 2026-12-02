@@ -878,6 +878,11 @@ def _unlocked(lock):
         lock.__enter__()
 
 
+def _drain_expired():
+    deadline = getattr(_DRAIN_LOCAL, "deadline", None)
+    return deadline is not None and time.monotonic() >= deadline
+
+
 LAST_ACTIVE_COUNTS = collections.Counter()
 
 
@@ -1298,7 +1303,7 @@ def _drain_loop(q_lock):
             save(queue)
         note_slots(queue, max(n, len(active)))
         ready = sorted((i for i in queue["items"] if i.get("attempts", 0) < MAX_ATTEMPTS and undispatchable_tool(i) is None), key=lambda i: (-i["priority"], i["id"]))
-        if not ready:
+        if not ready or _drain_expired():
             return
         n = max(n, len(active))
         rev = review_threads(active)
@@ -1352,6 +1357,8 @@ def _drain_loop(q_lock):
                 return
         q_lock.__enter__()
         queue = load()
+        if dispatch_stopped() or kill_switch_on() or _drain_expired():
+            return
         item = next((i for i in queue["items"] if i["id"] == item["id"]), None)
         if item is None:
             continue
@@ -1363,7 +1370,7 @@ def _drain_loop(q_lock):
             if step["tool"] == "t3_thread_send":
                 queue["reservedThreads"][key] = step["args"]["threadId"]
         if item.get("actionKey"):
-            set_action_key_state(queue, item["actionKey"], "reserved")
+            set_action_key_state(queue, item["actionKey"], "reserved", item["id"])
         save(queue)
         code, out = 0, ""
         failed_selection = None
@@ -1378,7 +1385,8 @@ def _drain_loop(q_lock):
                 except (OSError, subprocess.SubprocessError, ValueError) as e:
                     code, out = 1, str(e)
             queue = load()
-            item = next((i for i in queue["items"] if i["id"] == item_id), item)
+            live_item = next((i for i in queue["items"] if i["id"] == item_id), None)
+            item = live_item if live_item is not None else item
             if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
@@ -1386,7 +1394,7 @@ def _drain_loop(q_lock):
                     queue.get("reservedClass", {}).pop(unused, None)
                 item["pre"] = item.get("pre", [])[index:]
                 if item.get("actionKey"):
-                    set_action_key_state(queue, item["actionKey"], "queued")
+                    set_action_key_state(queue, item["actionKey"], "queued", item_id)
                 save(queue)
                 log(f"#{item['id']} not started, the model files cannot be read: {call_err}")
                 return
@@ -1407,6 +1415,14 @@ def _drain_loop(q_lock):
                         queue["reservedThreads"][key] = LAUNCH_RECORD + thread
                 except (ValueError, TypeError, AttributeError):
                     log(f"reservation #{key} retained: launch reply has no thread ID")
+            if live_item is None and index + 1 < len(keys):
+                for unused in keys[index + 1:]:
+                    queue["reserved"].pop(unused, None)
+                    queue["reservedThreads"].pop(unused, None)
+                    queue.get("reservedClass", {}).pop(unused, None)
+                save(queue)
+                code, out = 1, "queue item was removed mid-launch"
+                break
             save(queue)
         request_id = item["args"].get("clientRequestId")
         if code == 0 and request_id and item["tool"] == "t3_thread_launch":
@@ -1460,7 +1476,7 @@ def _drain_loop(q_lock):
             queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
             record_started(queue, item, started_thread(queue, item, reservation))
             if item.get("actionKey"):
-                set_action_key_state(queue, item["actionKey"], "dispatched")
+                set_action_key_state(queue, item["actionKey"], "dispatched", item_id)
             save(queue)
             log(f"started #{item['id']} {item['tool']} {item['title']!r} (was {n}/{cap()})"
                 + (f" key {item['actionKey']}" if item.get("actionKey") else ""))
@@ -1471,7 +1487,7 @@ def _drain_loop(q_lock):
             queue["reservedThreads"].pop(reservation, None)
             queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
-                set_action_key_state(queue, item["actionKey"], "queued")
+                set_action_key_state(queue, item["actionKey"], "queued", item_id)
             if request_id and request_id.startswith("gate:") and reviewer_cooling(item["args"]["modelSelection"]):
                 save(queue)
                 log(f"gate #{item['id']}: waiting for reviewer cooldown")
@@ -1494,8 +1510,7 @@ def _drain_loop(q_lock):
             save(queue)
             log(f"FAILED #{item['id']} attempt {item['attempts']}: {out[:200]}")
             journal_item("launch_failed", item, tries=item["attempts"], error=out[:200])
-        deadline = getattr(_DRAIN_LOCAL, "deadline", None)
-        if deadline is not None and time.monotonic() >= deadline:
+        if _drain_expired():
             return
 
 
@@ -1521,14 +1536,14 @@ def action_key_record(queue, key):
     return {"id": item_id, "state": action_key_state(queue, item_id, state)}
 
 
-def set_action_key_state(queue, key, state):
+def set_action_key_state(queue, key, state, item_id=None):
     """Record what the queue did with the item that holds an action key.
 
     The record is written back into the queue, so a record that carried
     only an item id keeps the state from now on.
     """
     record = action_key_record(queue, key)
-    if record is None:
+    if record is None or (item_id is not None and record["id"] != item_id):
         return
     queue.setdefault(ACTION_KEYS, {})[key] = {"id": record["id"], "state": state}
 
@@ -1542,7 +1557,9 @@ def release_action_key(queue, item):
     """
     key = item.get("actionKey")
     if key:
-        (queue.get(ACTION_KEYS) or {}).pop(key, None)
+        record = action_key_record(queue, key)
+        if record is None or record["id"] == item.get("id"):
+            (queue.get(ACTION_KEYS) or {}).pop(key, None)
 
 
 def action_key_state(queue, item_id, state=None):
@@ -1939,10 +1956,13 @@ def cmd_start(a):
                 drain()
             finally:
                 _DRAIN_LOCAL.deadline = None
-    if any(i["id"] == item["id"] for i in load()["items"]):
+    after = load()
+    if any(i["id"] == item["id"] for i in after["items"]):
         print(f"queued #{item['id']}")
-    else:
+    elif any(isinstance(r, dict) and r.get("id") == item["id"] for r in after.get("started") or []):
         print(f"started #{item['id']}")
+    else:
+        print(f"dropped #{item['id']}")
     flush_provider_blocks()
 
 
@@ -2594,6 +2614,9 @@ def cmd_list(a):
 def cmd_drop(a):
     with Lock(True):
         queue = load()
+        reserved = [str(key) for key in queue.get("reserved") or {}]
+        if str(a.id) in reserved or any(key.startswith(f"{a.id}:") for key in reserved):
+            die(f"refused: queue item #{a.id} is already launching")
         kept = [i for i in queue["items"] if i["id"] != a.id]
         if len(kept) == len(queue["items"]):
             die(f"no queue item #{a.id}")
