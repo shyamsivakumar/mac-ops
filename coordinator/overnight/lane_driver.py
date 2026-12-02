@@ -284,6 +284,8 @@ ORDER = {
 
 def run(cmd, timeout=150):
     _check_cancelled()
+    if cmd[:2] == [COORDQ, "start"] and (scope := getattr(_WORKER_CANCEL, "launch_scope", None)):
+        cmd = [*cmd, *claim_options(*scope)]
     if cmd[0] == "gh" or (cmd[0] == "ticket" and cmd[1] in ("start", "gate", "list")):
         require_api_budget()
     p = gh_gateway.run(cmd, timeout=timeout, caller_name=LANE_CALLER)
@@ -1102,6 +1104,19 @@ def branch_on_origin(repo, branch):
     return bool(listing.strip())
 
 
+def claim_options(repo, number, pr, owner):
+    query = ["gh", "pr", "view", str(number), "-R", repo, "--json", "headRefOid,baseRefName,baseRefOid,state"]
+    current = read_json(query, fresh=True)
+    pages = read_json(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"], fresh=True)
+    entries = prompt_paths.page_entries(pages)
+    head, base, base_sha = current["headRefOid"], current["baseRefName"], current["baseRefOid"]
+    if (not head or not base_sha or current["state"] != "OPEN" or (head, base) != (pr["headRefOid"], pr["baseRefName"])
+            or entries is None or not prompt_paths.list_is_complete(entries, pr.get("changedFiles"))
+            or current != read_json(query, fresh=True)):
+        raise ValueError("PR head, base or files could not be verified")
+    return ["--claim", json.dumps([repo, number, prompt_paths.entries_paths(entries), owner, head, base, base_sha])]
+
+
 def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
          worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None):
     """Send work to a thread, or start a fresh one when it cannot take it.
@@ -1198,12 +1213,21 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         options = ["--priority", str(priority)]
     if DRY:
         return f"DRY {lkey}: {json.dumps(workspace) if workspace else 'send existing thread'}"
+    _WORKER_CANCEL.launch_scope = (repo, pr_number, pr, lkey) if pr is not None else None
     try:
         receipt = run([COORDQ, "start", json.dumps(args), *options]).strip()
     except subprocess.CalledProcessError as exc:
         if duplicate_refusal(exc):
             return f"skip {lkey}: the queue already holds this message"
+        if (detail := (exc.stderr or "").strip()).startswith("claims:"):
+            return f"skip {lkey}: {detail}"
         raise
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        if pr is None:
+            raise
+        return f"skip {lkey}: claims or dispatch unavailable: {exc}"
+    finally:
+        _WORKER_CANCEL.launch_scope = None
     if not receipt:
         raise RuntimeError(f"Empty dispatch receipt for {lkey}")
     out = receipt.splitlines()[-1]
