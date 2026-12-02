@@ -42,14 +42,14 @@ view: 22. Owner-board ids still absent from the view:
 lane-print-flush-crash — raise missing
 from the recent journal window, or never journaled on the live owner path.
 
-## Title gap (Provides)
+## Title reconstruction (Provides)
 
-`alarm_raised` journals group and board, not title. Title is filled only from
-`decision_shown` or `board_cli` raise/patch. Across the full view:
-titled=6, title=None=299. On the live owner board path, view
-items with a titled file card but `title=None` in the view:
-21 (close-check-mac-ops-1465-1467, factory-overnight-stall, herdr-build-MO-1477, herdr-build-MO-1480, herdr-build-MO-1486, proof-MO-1486, prompt-merge-MO-1477, close-check-mac-ops-1478-1480, lane-close-failed-MO-1480, herdr-build-MO-1470, prompt-merge-MO-1495, herdr-build-MO-1496…).
-Provides claim narrowed: title is present when the journal recorded one.
+Title prefers a journaled `decision_shown` / `board_cli` title for the id;
+otherwise the card on the journaled board path (read-only); otherwise
+`kind` or `id`. Live view: titled=310,
+title empty=0, scoped decisions opens=229, view-only=225,
+file-only=0.
+
 
 ## Acceptance (unit)
 
