@@ -361,6 +361,46 @@ class AlarmHealProofTest(unittest.TestCase):
         zm_rows = [r for r in alarm_rows(self.jdir) if r["data"]["alarm"] == zm]
         self.assertEqual([r["event"] for r in zm_rows], ["alarm_raised", "alarm_withdrawn", "alarm_raised"])
 
+    def test_watchdog_partial_recovery_and_recurrence_pages_again(self):
+        """Round 3 Major: if two watchdog jobs fail, one recovers, then that job recurs while the other stays down, it pages again."""
+        aid = "factory-watchdog"
+        both = "gatekeep failing (last exit code 1); lanes failing (last exit code 2)"
+        only_lanes = "lanes failing (last exit code 2)"
+
+        def publish_wd(cause):
+            return alarms.decide_and_publish(
+                aid,
+                cause,
+                lambda a: None
+                if alarms.board_update(
+                    self.board,
+                    aid,
+                    "raise" if a in ("raise", "unchecked") else "remove",
+                    self._item(aid, cause) if a in ("raise", "unchecked") else None,
+                )
+                == "wrote"
+                else "failed",
+            )
+
+        # 1. Both jobs fail -> Raise #1.
+        self.assertEqual(publish_wd(both), "raise")
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 2. gatekeep recovers while lanes stays down -> no duplicate raise, active paged set narrows to lanes.
+        self.assertEqual(publish_wd(only_lanes), "raise")
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised"])
+
+        # 3. gatekeep fails AGAIN while lanes is still down -> MUST emit Raise #2 for recurring gatekeep failure!
+        self.assertEqual(publish_wd(both), "raise")
+        self.assertEqual([r["event"] for r in alarm_rows(self.jdir)], ["alarm_raised", "alarm_raised"])
+
+        # 4. Holding on both does not re-page; full heal emits 1 heal.
+        self.assertEqual(publish_wd(both), "raise")
+        alarms.forget_and_save(aid, lambda: alarms.board_update(self.board, aid, "remove"))
+        rows = alarm_rows(self.jdir)
+        self.assertEqual([r["event"] for r in rows], ["alarm_raised", "alarm_raised", "alarm_withdrawn"])
+        self.assertTrue(rows[-1]["data"].get("healed"))
+
     def test_reconcile_raise_hold_heal_come_back(self):
         """Pass-level reconcile withdraws healed alarms on first clear pass."""
         aid = "lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-1867"

@@ -340,10 +340,7 @@ def clear_stale(decisions, alarm_id, attempts=5, action="remove"):
         for _ in range(attempts):
             _, board = read_board(path)
             if board is None:
-                if not path.exists():
-                    return "wrote"
-                _log_unreadable(path)
-                return "failed"
+                return "wrote" if not path.exists() else (_log_unreadable(path) or "failed")
             if not any(
                     isinstance(e, dict) and e.get("id") == alarm_id for e in board["items"]):
                 return "wrote"
@@ -520,10 +517,8 @@ def reconcile(decisions, active, managed=None):
                            if isinstance(e, dict) and e.get("id") and managed(e["id"]) and e["id"] not in to_raise)
     elif managed is not None:
         to_heal.update(aid for aid in managed if aid not in to_raise)
-    for aid in sorted(to_heal):
-        ok = (route_update(decisions, aid, "remove") == "wrote") and ok
-    for aid, item in to_raise.items():
-        ok = (route_update(decisions, aid, "raise", item) == "wrote") and ok
+    for aid, act, item in [(a, "remove", None) for a in sorted(to_heal)] + [(a, "raise", i) for a, i in to_raise.items()]:
+        ok = (route_update(decisions, aid, act, item) == "wrote") and ok
     return "wrote" if ok else "failed"
 
 
@@ -747,11 +742,14 @@ def decide_and_publish(alarm_id, cause, publish):
                 result = publish(action) or action
             except OSError:
                 return "failed"
-        if isinstance(state, dict) and (alarm_id in healed_ids or (alarm_id in raised_ids and key in state)):
+        if isinstance(state, dict) and result != "failed" and (alarm_id in healed_ids or (key in state and (alarm_id in raised_ids or (alarm_id == "factory-watchdog" and already_paged and action == "raise")))):
             if alarm_id in healed_ids:
                 gone(state, alarm_id)
             else:
-                state[key]["paged"] = stamp()
+                for k, r in state.items():
+                    if alarm_id == "factory-watchdog" and k != key and k.startswith("factory-watchdog|") and isinstance(r, dict):
+                        r.pop("paged", None)
+                state[key]["paged"] = state[key].get("paged") or stamp()
             write_state(merge(load_state(), state))
         return result
     finally:
@@ -787,9 +785,8 @@ def forget_and_save(alarm_id, publish=None):
         # stale alarm on the board.
         with _track(healed_ids=healed_ids, failed_ids=failed_ids):
             publish()
-    if was_open and alarm_id not in healed_ids and alarm_id not in failed_ids:
-        journal_alarm(board_for(DECISIONS_PATH, alarm_id), alarm_id,
-                      ("alarm_withdrawn", "Coordinator", "healed"))
+    if was_open and alarm_id not in (healed_ids | failed_ids):
+        journal_alarm(board_for(DECISIONS_PATH, alarm_id), alarm_id, ("alarm_withdrawn", "Coordinator", "healed"))
     return written
 
 
