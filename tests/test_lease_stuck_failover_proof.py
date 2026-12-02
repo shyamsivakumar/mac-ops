@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,6 +48,11 @@ class LeaseStuckFailoverProof(unittest.TestCase):
         self.assertEqual([(r["action"], r.get("reason")) for r in self.board_actions()],
                          [("acquire", None), ("release", "lease_expired")])
         claims.stuck(expired_id, REASON, HINT)
+        result = subprocess.run([sys.executable, str(BIN / "claims.py"), "audit", FIRST],
+                                check=True, capture_output=True, text=True, timeout=10)
+        history = [row["data"] for row in json.loads(result.stdout)]
+        self.assertEqual([row["action"] for row in history], ["acquire", "release", "stuck"])
+        self.assertEqual(history[-1]["hint"], HINT)
         successor = self.acquire(owner="replacement")
         active, = claims.live()
         self.assertEqual(active["data"]["claim_id"], successor["claim_id"])
@@ -97,3 +103,10 @@ class LeaseStuckFailoverProof(unittest.TestCase):
         self.assertEqual([r["action"] for r in self.board_actions()], ["acquire"])
         self.acquire(SECOND)
         self.assertEqual([r["action"] for r in self.board_actions()], ["acquire", "release", "acquire"])
+
+    def test_audit_records_expiry_without_changing_explicit_history(self):
+        first = self.acquire()
+        self.clock.return_value = first["expires_at"]
+        self.assertEqual([row["data"]["action"] for row in claims.audit(FIRST)], ["acquire"])
+        self.assertEqual([(row["action"], row.get("reason")) for row in self.board_actions()],
+                         [("acquire", None), ("release", "lease_expired")])

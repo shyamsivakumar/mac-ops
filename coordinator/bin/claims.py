@@ -55,7 +55,7 @@ def _board(write=False, *, expire=False):
 
 def audit(ticket=None, *, include_expiry=False):
     """Return explicit board actions by default. Include lease releases for a full audit."""
-    with _board(expire=include_expiry) as rows:
+    with _board(expire=True) as rows:
         return [r for r in rows
                 if (ticket is None or f"{r['repo']}#{r['ticket']}" == ticket.lower())
                 and (include_expiry or r["data"]["action"] != "release" or r["data"].get("reason") != "lease_expired")]
