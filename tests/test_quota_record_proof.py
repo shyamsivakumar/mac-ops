@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -141,6 +143,20 @@ class QuotaRecordProofTest(unittest.TestCase):
         self.mod.report(path=self.quota, now=self.noon, file=buf)
         self.assertIn("morph-kimik31", buf.getvalue())
         self.assertIn("limit=16.7500", buf.getvalue())
+
+
+    def test_cli_report_prints_today_table(self):
+        self.write_session("cli.jsonl", [turn("2026-12-02T01:00:00Z", "morph", "cli-model", 2.5, 3, 1, 0)])
+        self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon, journal_dir=self.journal)
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--path", str(self.quota), "report"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("quota day 2026-12-02 (UTC)", proc.stdout)
+        self.assertIn("cli-model", proc.stdout)
+        self.assertIn("spend=2.5000", proc.stdout)
+        self.assertGreater(len(proc.stdout), 0)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Quota record from pi usage, refusals and resets. No fixed caps."""
 import fcntl, glob, json, os, sys, time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
-def quota_path(path=None): return Path(path or os.environ.get("COORD_QUOTA_PATH") or (ROOT / "policy/quota.jsonl"))
+def quota_path(path=None): return Path(path or os.environ.get("COORD_QUOTA_PATH") or ROOT / "policy/quota.jsonl")
 def day_of(ts): return time.strftime("%Y-%m-%d", time.gmtime(ts))
 def parse_iso(text): return float(text) if isinstance(text, (int, float)) and not isinstance(text, bool) else datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
 def _num(v, cast=float):
@@ -23,8 +22,7 @@ def _load(text):
 def read_rows(path): return _load(Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else "")
 def _cursor(rows):
     for row in reversed(rows):
-        if row.get("kind") == "cursor" and isinstance(row.get("files"), dict):
-            return dict(row["files"]), float(row.get("journal_ts") or 0)
+        if row.get("kind") == "cursor" and isinstance(row.get("files"), dict): return dict(row["files"]), float(row.get("journal_ts") or 0)
     return {}, 0.0
 def spend_through(rows, provider, day, until=None):
     total = 0.0
@@ -55,8 +53,7 @@ def _turn(rec):
         ts = parse_iso(rec["timestamp"])
         return (ts, msg.get("provider") or "unknown", msg.get("model") or "unknown", _num(cost.get("total") or 0),
                 _num(usage.get("input") or 0, int), _num(usage.get("output") or 0, int), _num(usage.get("cacheRead") or 0, int))
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return "bad"
+    except (KeyError, TypeError, ValueError, AttributeError): return "bad"
 def sample(pi_root=None, path=None, now=None, journal_dir=None):
     root, path, now = Path(pi_root or os.environ.get("COORD_PI_ROOT", Path.home() / ".pi")), quota_path(path), time.time() if now is None else float(now)
     jdir = Path(journal_dir or os.environ.get("COORD_JOURNAL_DIR", Path.home() / ".local/state/coordinator/journal"))
@@ -81,9 +78,7 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
                 ts, p, m, spend, i, o, c = turn; b = buckets[(day_of(ts), p, m, ts)]
                 b[0] += spend; b[1] += i; b[2] += o; b[3] += c
             files[session] = end
-        new = [{"kind": "usage", "day": d, "provider": p, "model": m, "spend": v[0], "input": v[1],
-                "output": v[2], "cacheRead": v[3], "at": at, "ts": now}
-               for (d, p, m, at), v in sorted(buckets.items())]
+        new = [{"kind": "usage", "day": d, "provider": p, "model": m, "spend": v[0], "input": v[1], "output": v[2], "cacheRead": v[3], "at": at, "ts": now} for (d, p, m, at), v in sorted(buckets.items())]
         merged, newest = rows + new, jts
         if jdir.is_dir():
             for jpath in sorted(jdir.glob("events-*.jsonl")):
@@ -99,12 +94,10 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
                     prov = data.get("provider") or ev.get("provider")
                     if ev.get("event") == "provider_exhausted" and prov:
                         at = float(ev["ts"]); day = day_of(at)
-                        new += [{"kind": "limit", "provider": prov, "day": day, "spend": spend_through(merged, prov, day, at),
-                                 "at": at, "source": "journal", "ts": now}]
+                        new += [{"kind": "limit", "provider": prov, "day": day, "spend": spend_through(merged, prov, day, at), "at": at, "source": "journal", "ts": now}]
                         if isinstance(data.get("reset_at"), (int, float)):
                             new += [{"kind": "reset", "provider": prov, "at": float(data["reset_at"]), "source": "journal", "ts": now}]
-        new.append({"kind": "cursor", "files": files, "journal_ts": newest, "skipped": skipped,
-                    "malformed": malformed + bad, "sampled_at": now})
+        new.append({"kind": "cursor", "files": files, "journal_ts": newest, "skipped": skipped, "malformed": malformed + bad, "sampled_at": now})
         return new, {"rows": len(buckets), "skipped": skipped, "malformed": malformed + bad, "journal_ts": newest}
     return _locked(path, build)
 def refusal(provider, at=None, spend=None, path=None, source="refusal"):
@@ -126,8 +119,7 @@ def state(provider, path=None, now=None):
     spend = spend_through(rows, provider, day, None)
     limits = [r for r in rows if r.get("kind") == "limit" and r.get("provider") == provider and r.get("day") == day]
     limit = float(limits[-1]["spend"]) if limits else None
-    future = [float(r["at"]) for r in rows if r.get("kind") == "reset" and r.get("provider") == provider
-              and isinstance(r.get("at"), (int, float)) and float(r["at"]) >= now]
+    future = [float(r["at"]) for r in rows if r.get("kind") == "reset" and r.get("provider") == provider and isinstance(r.get("at"), (int, float)) and float(r["at"]) >= now]
     models = defaultdict(lambda: {"spend": 0.0, "input": 0, "output": 0, "cacheRead": 0})
     for r in rows:
         if r.get("kind") == "usage" and r.get("provider") == provider and r.get("day") == day:
@@ -135,8 +127,7 @@ def state(provider, path=None, now=None):
             try: m["spend"] += _num(r.get("spend") or 0); m["input"] += _num(r.get("input") or 0, int); m["output"] += _num(r.get("output") or 0, int); m["cacheRead"] += _num(r.get("cacheRead") or 0, int)
             except ValueError: pass
     remaining = None if not limit else max(0.0, (limit - spend) / limit)
-    return {"provider": provider, "day": day, "spend": spend, "limit": limit, "remaining": remaining,
-            "next_reset": (future[-1] if future else None), "models": dict(models), "malformed": malformed}
+    return {"provider": provider, "day": day, "spend": spend, "limit": limit, "remaining": remaining, "next_reset": (future[-1] if future else None), "models": dict(models), "malformed": malformed}
 def report(path=None, now=None, file=None):
     path, now, out = quota_path(path), time.time() if now is None else float(now), file or sys.stdout
     day, rows, malformed = day_of(now), *read_rows(path)
@@ -147,3 +138,13 @@ def report(path=None, now=None, file=None):
             print("%s %s spend=%.4f in=%d out=%d cache=%d" % (provider, model, v["spend"], v["input"], v["output"], v["cacheRead"]), file=out)
         print("  state spend=%.4f limit=%s remaining=%s next_reset=%s" % (st["spend"], "none" if st["limit"] is None else "%.4f" % st["limit"], "n/a" if st["remaining"] is None else "%.2f%%" % (100 * st["remaining"]), "none" if st["next_reset"] is None else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(st["next_reset"]))), file=out)
     print("malformed_lines=%d" % malformed, file=out)
+if __name__ == "__main__":
+    a = sys.argv[1:]; p = None
+    if a[:1] == ["--path"]: p, a = a[1], a[2:]
+    c = a[0] if a else "report"
+    if c == "report": report(path=p)
+    elif c == "sample": print(json.dumps(sample(path=p)))
+    elif c == "state": print(json.dumps(state(a[1], path=p)))
+    elif c == "refusal": print(json.dumps(refusal(a[1], path=p)))
+    elif c == "reset": print(json.dumps(reset_event(a[1], a[2], a[3], path=p)))
+    else: raise SystemExit("usage: quota.py [--path FILE] sample|refusal|reset|state|report")
