@@ -95,6 +95,7 @@ from lane_fix import (  # noqa: E402
     dropped_ledger_item as dropped_ledger_item,
     branch_on_origin as branch_on_origin,
     send as send,
+    resolve_conflict as resolve_conflict,
     park as park,
     fix_rounds_sent as fix_rounds_sent,
     failed_reviews as failed_reviews,
@@ -1261,11 +1262,16 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
             return None
         return skip
     pr = {**pr, **current_pr}
-    head, body = pr["headRefOid"], pr.get("body") or ""
+    head, body = pr.get("headRefOid"), pr.get("body") or ""
+    if not isinstance(head, str) or not head:
+        return f"skip #{number}: PR head could not be read"
     issue, builder = builder_thread(repo, body)
+    conflict = (pr.get("mergeable") == "CONFLICTING" and not pr.get("isDraft") and pr.get("baseRefName") == "main"
+                and CFG[repo].get("build") != "here"
+                and merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend")
     closed = False
     if (issue and superseded_by(repo, number, int(issue))
-            and gate_verdict(repo, number, head, pr.get("baseRefName") or "main", ledger)[0] != "PASS"):
+            and (conflict or gate_verdict(repo, number, head, pr.get("baseRefName") or "main", ledger)[0] != "PASS")):
         return f"skip #{number}: superseded by a newer pull request for #{issue}"
     proof_path = f"evidence/{CFG[repo]['key']}-{issue}/check-proof.md" if issue else "evidence/check-proof.md"
     if issue:
@@ -1291,6 +1297,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     check_ok = status == "success" if status else f"Builder check: PASS {head}" in body
     if closed and (pr.get("mergeable") == "CONFLICTING" or not check_ok):
         return None
+    if conflict:
+        return resolve_conflict(repo, pr, head, ledger)
     if (status in ("missing", "pending", "error") and pr.get("mergeable") != "CONFLICTING"
             and getattr(_WORKER_CANCEL, "floor_fixes", None) is None):
         return f"#{number}: srw/agent-check is {status} on head {head}, waiting, no merge until it is success"
