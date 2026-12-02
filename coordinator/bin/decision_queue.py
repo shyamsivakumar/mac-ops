@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Batched decision queue for irreversible asks with defaults and deadlines."""
 import contextlib, datetime as dt, fcntl, json, math, os, re, sys, time
+from functools import lru_cache
+from pathlib import Path
 _BIN = os.path.dirname(os.path.realpath(__file__))
 for _d in (_BIN, os.path.join(_BIN, "..", "overnight")):
     if _d not in sys.path: sys.path.insert(0, _d)
@@ -88,27 +90,96 @@ def _record_default(subj, dval, entry, now_ts):
         if fd is not None: os.close(fd)
     if os.environ.get("COORD_INBOX_HOOK") == "on": journal._record_inbox(row)
     return "default", {"subject": subj, "answer": dval, "by": "default", "source": "decision_queue", "time": w_ts, "ts": w_ts}
-def enqueue(item, *, path=None, now=None, fallback=None):
+@lru_cache(maxsize=32)
+def _archived_answers(path, version):
+    subjects = set()
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if '"decision"' not in line and '"decision_answered"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("event") == "decision_answered" and row.get("actor") == "coordq":
+                subject = row.get("item")
+            elif row.get("event") == "decision" and isinstance(data := row.get("data"), dict) and all(
+                    _nonempty(data.get(field)) for field in ("answer", "by", "source")):
+                subject = data.get("subject")
+            else:
+                continue
+            if _nonempty(subject):
+                subjects.add(subject)
+    return subjects
+
+
+def was_answered(subject, now=None):
+    if journal.latest_decision(subject, now=now) is not None:
+        return True
+    return any(subject in _archived_answers(path, path.stat())
+               for path in Path(journal.journal_dir()).glob("events-*.jsonl"))
+
+
+def withdraw(subject, *, path=None):
+    qpath = queue_path(path)
+    if not os.path.exists(qpath):
+        return
+    with _locked(qpath):
+        state = _load(qpath)
+        if subject in state["items"]:
+            del state["items"][subject]
+            _save(qpath, state)
+
+
+def pending(*, path=None):
+    try:
+        return _load(queue_path(path))["items"]
+    except (OSError, ValueError) as exc:
+        _log(f"pending decisions could not be read: {exc}")
+        return {}
+
+
+def enqueue(item, *, path=None, now=None, fallback=None, once=False):
     now_ts, qpath = _now(now), queue_path(path); rec = _validate(item, now_ts)
     try:
         with _locked(qpath):
             state = _load(qpath)
+            if once and was_answered(rec["subject"], now_ts):
+                return {"status": "answered", "item": rec}
             if rec["subject"] in state["items"]:
                 if not isinstance(existing := state["items"][rec["subject"]], dict): raise ValueError(f"corrupt entry for {rec['subject']}")
+                if once and existing.get("title") != rec["title"]:
+                    existing["title"] = rec["title"]
+                    _save(qpath, state)
                 return {"status": "duplicate", "item": dict(existing)}
-            if (prior := journal.latest_decision(rec["subject"], now=now_ts)) is not None: rec["prior_ts"] = prior["ts"]
+            if not once and (prior := journal.latest_decision(rec["subject"], now=now_ts)) is not None:
+                rec["prior_ts"] = prior["ts"]
             state["items"][rec["subject"]] = rec; _save(qpath, state)
-    except (OSError, ValueError) as exc: return _fallback(rec, exc, fallback=fallback)
+    except (OSError, ValueError) as exc:
+        if once and was_answered(rec["subject"], now_ts):
+            return {"status": "answered", "item": rec}
+        return _fallback(rec, exc, fallback=fallback)
     journal.emit("decision_queued", "decision_queue", item=rec["subject"], kind=rec["category"], default=rec["default"], deadline=rec["deadline"])
     return {"status": "queued", "item": dict(rec)}
-def answer(subject, *, path=None, now=None):
+def answer(subject, *, path=None, now=None, choice=None):
     if not isinstance(subject, str) or not subject.strip(): return None
     now_ts, qpath = _now(now), queue_path(path); rec = journal.latest_decision(subject, now=now_ts)
-    if rec is None or not os.path.exists(qpath): return rec
+    if (rec is None and choice is None) or not os.path.exists(qpath):
+        return rec if choice is None else None
     try:
         with _locked(qpath):
             state = _load(qpath)
-            if (entry := state["items"].get(subject)) is None: return rec
+            if (entry := state["items"].get(subject)) is None:
+                return rec if choice is None else None
+            if choice is not None and isinstance(entry, dict):
+                rec = journal.latest_decision(subject, now=now_ts)
+                if not _is_fresh(rec, entry):
+                    options, deadline = entry.get("options"), entry.get("deadline")
+                    if not _nonempty(choice) or (options and choice not in options) or not _finite_pos(deadline) or _now(now) >= deadline:
+                        return None
+                    rec = journal.record_decision(subject, choice, "shyam", "decision_queue")
             if not _is_fresh(rec, entry): return None
             state["items"].pop(subject)
             try: _save(qpath, state)
@@ -147,3 +218,13 @@ def batch_message(*, path=None, now=None):
         f"{i}. [{_clean(e.get('category', ''))}] {_clean(e.get('subject', ''))} — {_clean(e.get('title') or e.get('subject', ''))} "
         f"(default: {_clean(e.get('default', ''))}, deadline: {_fmt_utc(e.get('deadline'))}"
         + (f", options: {' / '.join(_clean(o) for o in (e.get('options') or []))})" if e.get("options") else ")") for i, e in enumerate(rows, 1)])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "answer":
+        sys.exit("Usage: decision_queue.py answer SUBJECT CHOICE")
+    subject, choice = sys.argv[2:]
+    record = answer(subject, choice=choice)
+    if record is None or record["answer"] != choice.strip():
+        sys.exit("Decision not recorded. Check the subject, choices, and deadline.")
+    print(f"Decision recorded for {record['subject']}.")

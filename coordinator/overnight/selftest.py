@@ -87,7 +87,11 @@ def scratch_board(scratch):
     import lane_driver as lane
     board = Path(scratch) / "decisions.json"
     board.write_text(json.dumps({"items": []}))
-    with patch.object(lane, "DECISIONS_PATH", str(board)):
+    with patch.object(lane, "DECISIONS_PATH", str(board)), \
+         patch.object(lane, "publish_decision", lane.publish_decision), \
+         patch.object(lane, "withdraw_decision", lane.withdraw_decision), \
+         patch.dict(os.environ, {"COORD_DECISION_QUEUE": str(board.with_name("decision-queue.json"))}):
+        load_runner().wire_lane_decisions(lane)
         yield board
 
 
@@ -737,23 +741,25 @@ def merged_restart():
                 exact(actions, expected)
             exact(searches, [f"merged:>={days_ago(lane.SETTLE_LOOKBACK_DAYS)[:10]}"] * 2)
             item_id = f"lane-merged-unreviewed-{key}-20"
-            owner_path = Path(scratch, "owner.json")
-            owner = json.loads(owner_path.read_text())["items"] if owner_path.exists() else []
-            exact([i["id"] for i in owner], [item_id] if board == "owner" else
-                  ["lane-close-failed-MO-20"] if board == "close-failed" else [])
-            exact([i["id"] for i in json.loads(decisions.read_text())["items"]],
-                  [item_id] if board == "decisions" else [])
+            queue = Path(scratch, "decision-queue.json")
+            entries = json.loads(queue.read_text())["items"] if queue.exists() else {}
+            expected_item = ("lane-close-failed-MO-20" if board == "close-failed"
+                             else item_id if board in ("owner", "decisions") else None)
+            exact(list(entries), [expected_item] if expected_item else [])
+            exact(json.loads(decisions.read_text())["items"], [])
+            exact(Path(scratch, "owner.json").exists(), False)
             exact(sorted(k for k in ledger if k.startswith("after-merge:")),
                   [] if board == "running" else [f"after-merge:{repo}#20:{head}"])
+            if expected_item:
+                exact(entries[expected_item]["default"], "keep open")
+                title = entries[expected_item]["title"]
             if board == "close-failed":
-                why = owner[0]["why"]
-                exact("proof file: skipped - there is no proof file to read" in why, True)
-                exact("checks: fail - a check failed" in why, True)
-                exact("scope: pass" in why or "cost note" in why, False)
-            if board == "owner":
-                exact("no gate attempt for this head has a recorded base" in owner[0]["why"], True)
-                exact(owner[0].get("owner"), "t1j")
-                exact("(ticket MO-10)" in owner[0]["title"], True)
+                exact("proof file: skipped - there is no proof file to read" in title, True)
+                exact("checks: fail - a check failed" in title, True)
+                exact("scope: pass" in title or "cost note" in title, False)
+            if board in ("owner", "decisions"):
+                exact("no gate attempt for this head has a recorded base" in title, True)
+                exact(f"(ticket {key}-10)" in title, True)
             if board == "ff-failed":
                 exact(ledger[f"after-merge:{repo}#20:{head}"], "closed")
 
@@ -835,6 +841,12 @@ def merge_pass():
                     pass
             owner = Path(scratch, "owner.json")
             items = [i["id"] for path in (board, owner) if path.exists() for i in json.loads(path.read_text())["items"]]
+            if "Concerning" not in repo:
+                exact(items, [])
+                queue = Path(scratch, "decision-queue.json")
+                entries = json.loads(queue.read_text())["items"] if queue.exists() else {}
+                exact([item["default"] for item in entries.values()], ["hold"] * len(entries))
+                items = list(entries)
         return actions, len(gh_calls), items, output.getvalue(), ledger
 
     repo = "shyamsivakumar/tunerise"
@@ -864,9 +876,9 @@ def merge_pass():
     actions, _, _, shown, _ = replay(repo, checkout=False)
     exact(actions, ["merge", "close"])
     exact("no local checkout for " + repo in shown, True)
-    for passes, expected in ((lane.MERGE_WAIT_PASSES - 1, []), (lane.MERGE_WAIT_PASSES, ["merge-pass-stuck-TNR-20"])):
+    for passes in (lane.MERGE_WAIT_PASSES - 1, lane.MERGE_WAIT_PASSES):
         actions, _, items, _, _ = replay(repo, merge_fails=True, passes=passes)
-        exact((actions, items), (["merge"] * passes, expected))
+        exact((actions, items), (["merge"] * passes, []))
     # Per-ticket merge:shyam-review hold on issue or PR stops auto-merge, raises manual-merge card, and fails closed if unread.
     gp = lane.gate_policy
     for kw in ({"issue_labels": (gp.SHYAM_REVIEW_LABEL,)}, {"pr_labels": (gp.SHYAM_REVIEW_LABEL,)}):

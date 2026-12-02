@@ -1416,9 +1416,10 @@ def write_morning_report(root: Path) -> int:
     if out.exists():
         emit(f"overnight: today's morning report {out} is already written")
         return 0
-    return cmd_report(
-        argparse.Namespace(root=str(root), date=day, dry_run=False)
-    )
+    import decision_queue
+
+    return cmd_report(argparse.Namespace(root=str(root), date=day, dry_run=False,
+                                         decision_batch=decision_queue.batch_message()))
 
 
 def shift_lock_path() -> Path:
@@ -1493,6 +1494,16 @@ def cmd_shift(args: argparse.Namespace) -> int:
         release_shift_lock(lock_fd)
 
 
+def wire_lane_decisions(lane):
+    from functools import partial
+
+    import decision_queue
+
+    lane.publish_decision = partial(lane.publish_decision, queue=decision_queue)
+    lane.withdraw_decision = partial(lane.withdraw_decision, queue=decision_queue)
+    return decision_queue
+
+
 def cmd_act(args: argparse.Namespace) -> int:
     """Run the lane's check on one pull request now, under the shift's own lock.
 
@@ -1518,6 +1529,7 @@ def cmd_act(args: argparse.Namespace) -> int:
         return 0
     import lane_driver
 
+    wire_lane_decisions(lane_driver)
     give_up = time.monotonic() + args.wait
     while args.after and lane_driver.t3("t3_thread_read", {"threadId": args.after, "limit": 1}).get(
             "thread", {}).get("status") not in ("completed", "failed", "interrupted"):
@@ -1733,12 +1745,17 @@ def shift_cycle(args: argparse.Namespace) -> int:
                 allowed=allowed,
             )
         )
+    from lane_cards import reconcile_queued_decisions
+
+    decision_queue = wire_lane_decisions(lane_driver)
     lane_driver.print = emit
     # The shift measures the items against the state it kept, so
     # the pass knows how long each item has been idle.
     lane_driver.STALL_STATE = load_stall_state(root)
     try:
         lane_driver.main()
+        reconcile_queued_decisions(lane_driver, decision_queue)
+        decision_queue.expire()
     finally:
         # The stall records of this pass are written even when the
         # pass failed an item: a reported stall and a stalled board
@@ -2611,6 +2628,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         "ended": how_it_ended(root, log, receipts, log["planned"]),
     }
     report = render_report(snapshot)
+    if batch := getattr(args, "decision_batch", ""):
+        report += f"\n\n{batch}\n\nAnswer with `python3 ~/.local/bin/decision_queue.py answer SUBJECT CHOICE`.\n"
     if args.dry_run:
         emit(report)
         return 0
