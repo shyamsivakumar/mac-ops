@@ -14,7 +14,7 @@ def summarize(days=3.0, now=None, run=subprocess.run, repos=None):
     rows = [r for r in journal.recent_rows(now) if isinstance(r, dict) and isinstance(r.get("ts"), (int, float)) and not isinstance(r.get("ts"), bool) and cutoff <= r["ts"] <= now]
     exact, any_m, launches, ends, claims = set(), set(), [], set(), set()
     for r in rows:
-        repo, pr, ticket, thread, item, ev = r.get("repo"), r.get("pr"), r.get("ticket"), r.get("thread"), r.get("item"), r.get("event")
+        repo, pr, thread, item, ev = r.get("repo"), r.get("pr"), r.get("thread"), r.get("item"), r.get("event")
         if ev in MERGE_EV and isinstance(repo, str) and pr is not None:
             key = (repo, int(pr) if str(pr).isdigit() else pr); any_m.add(key)
             if ev == "merged": exact.add(key)
