@@ -1,9 +1,14 @@
+import fcntl
 import json
+import os
 import re
+import stat
+import sys
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 import journal
 import models
@@ -121,23 +126,87 @@ def evidence(task_type, rows, now):
     return capacity, resets, stats
 
 
-def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=None):
+def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=None, why=None):
     capacity, resets, stats = evidence(task_type, rows, time.time() if now is None else now)
     blocked = set(blocked) | resets
 
-    def score(entry):
+    def score(entry, explanation=None):
         selection = models.selection_for(entry, task_type)
         provider, model = selection["instanceId"], selection["model"].rsplit("/", 1)[-1]
         count, passed, succeeded, cost, seconds = stats.get((provider, model), stats.get((None, model), (0, 0, 0, 0, 0)))
         pressure = provider_load(provider, active_counts) / capacity[provider] if provider in capacity else 0
+        load = models.load_of(entry, active_counts)
+        if explanation is not None:
+            explanation.update(provider=provider, observations=count, verified=passed, completed=succeeded,
+                               cost_usd=cost, seconds=seconds, capacity=capacity.get(provider),
+                               provider_pressure=pressure, active_on_route=load)
         return (pressure >= 1, -(passed / cost if cost else 0), -(succeeded / count if count else 0),
-                seconds / count if seconds else float("inf"), pressure, models.load_of(entry, active_counts))
+                seconds / count if seconds else float("inf"), pressure, load)
 
     available = (entry for entry in candidates
                  if not models.entry_blocked(entry, blocked)
                  and models.identity(models.selection_for(entry, task_type)) not in blocked
                  and entry["vendor"] not in resets and entry["selection"]["instanceId"] not in resets)
-    return min(available, key=score, default=None)
+    selected = min(available, key=score, default=None)
+    if selected is not None and why is not None:
+        score(selected, why)
+    return selected
+
+
+def shadow_default(task_type, chosen, rows, *, ticket=None, request_id=None, candidates=None,
+                   blocked=None, active_counts=None, now=None):
+    if chosen != "default":
+        return chosen
+    try:
+        config = os.environ.get("COORDQ_TICKETS_CONFIG") or Path.home() / ".coordinator/tickets.json"
+        try:
+            settings = models.read_json(config)
+        except FileNotFoundError:
+            settings = {}
+        if not isinstance(settings, dict) or settings.get("routerShadow", "on") not in ("on", "off"):
+            raise ValueError("routerShadow must be on or off")
+        if settings.get("routerShadow") == "off":
+            return chosen
+        if ticket is None and request_id:
+            request = journal.parse_request_id(request_id)
+            if request["ticket"] is not None:
+                ticket = f"{request['repo']}#{request['ticket']}"
+        now = time.time() if now is None else now
+        if candidates is None:
+            candidates = models.in_order("fix" if task_type == "fix" else "build", task_type=task_type)
+        alternatives = (entry for entry in candidates if models.selection_for(entry, task_type)["model"] != chosen)
+        if blocked is None:
+            blocked_path = models.blocked_path()
+            provider_blocks = models.read_blocked_file(blocked_path)["blocked"]
+            anchor = models._file_anchor(blocked_path, now)
+            blocked = {key for key, data in provider_blocks.items() if models.expiry(data, anchor) > now}
+        why = {}
+        alternative = choose(task_type, alternatives, signals() if rows is None else rows,
+                             blocked=blocked, active_counts=active_counts,
+                             now=now, why=why)
+        would_pick = models.selection_for(alternative, task_type)["model"] if alternative else None
+        line = (json.dumps({"ts": now, "ticket": ticket, "task_type": task_type, "chosen": chosen,
+                            "would_pick": would_pick, "why": why or {"outcome": "no eligible non-default model"}},
+                           allow_nan=False) + "\n").encode("utf-8")
+        state_dir = os.environ.get("COORD_JOURNAL_DIR")
+        state = Path(state_dir) if state_dir else Path(journal.DEFAULT_DIR).expanduser().parent
+        path = state / "router-shadow.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW
+        fd = os.open(path, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("shadow target must be a regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            size = os.fstat(fd).st_size
+            if os.write(fd, line) != len(line):
+                os.ftruncate(fd, size)
+                raise OSError("incomplete shadow write")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+        print(f"router-shadow: could not record launch ({type(exc).__name__})", file=sys.stderr)
+    return chosen
 
 
 def reviewer(builder_vendor, rows, *, candidates=None, blocked=(), now=None):

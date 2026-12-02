@@ -885,6 +885,10 @@ def call(tool, args, rules=None, project=None):
                 return 1, "agent rules were not loaded"
             args = with_rules(args, rules)
     args = worktree_base(tool, args)
+    if (tool == "t3_thread_launch" and task_type in BUILD_TASK_TYPES + ("fix",)
+            and args["modelSelection"]["model"] == "default"):
+        route.shadow_default(task_type, "default", None, request_id=args.get("clientRequestId"),
+                             active_counts=LAST_ACTIVE_COUNTS)
     args = {key: value for key, value in args.items() if key != "taskType"}
     if tool == "t3_thread_send" and args.get("threadId"):
         unsettle_before_send(args["threadId"])
