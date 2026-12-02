@@ -11,7 +11,7 @@ TIERS = (
     "journal merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs",
     "route models executor coordq turn_cap orb_bridge orb_dispatch handoff_check",
     "gate gate_policy gate_bar gate_score gate_vote gate_reviewers lane_gate ticket ticket_spec proof_file proof_run verify_fix close_check",
-    "lane_driver lane_fix lane_merge lane_dead lane_briefs",
+    "lane_driver lane_fix lane_merge lane_dead lane_cards lane_verdict lane_watch lane_briefs",
     "decision_queue board alarms stall curator",
     "supervisor overnight coord-watch coordinator-refresh hourly_selftest inbox inbox_poll inbox_worker inbox_outbox inbox_replay script_results tick_health board_integrity live_smoke status_line turn_summary invariant_check",
     "policy_gym scorecard",
@@ -142,7 +142,23 @@ def measure(root=ROOT, ref=None):
 def tier(path):
     return TIER.get(path.stem, len(TIERS))
 
-def violations(rows):
+def rebound(root=ROOT):
+    """Modules whose functions lane_driver rebinds into its own globals: they run in its namespace, so they are one
+    design parameter with it until they stop being rebound. Read from lane_driver.py, not declared here."""
+    path = Path(root) / "coordinator/overnight/lane_driver.py"
+    try:
+        node = next(n for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.FunctionDef) and n.name == "_bind_lane_actions")
+    except (OSError, StopIteration):
+        return {}
+    names = {c.value for n in ast.walk(node) if isinstance(n, ast.Set) for c in n.elts if isinstance(c, ast.Constant)}
+    return {f"coordinator/overnight/{m}.py": "coordinator/overnight/lane_driver.py" for m in names}
+
+
+def violations(rows, fold=None):
+    fold = rebound() if fold is None else fold
+    move = lambda node: type(node)(fold[str(node)]) if str(node) in fold else node
+    rows = {(kind, move(source), move(target)) for kind, source, target in rows}
+    rows = {(kind, source, target) for kind, source, target in rows if source != target}
     writers = Counter(target for kind, _, target in rows if kind == "writer")
     return {f"{kind} {source} -> {target}" for kind, source, target in rows
             if (writers[target] > 1 if kind == "writer" else tier(source) < tier(target))}
