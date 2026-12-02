@@ -83,6 +83,20 @@ def live(rows=None):
 def matches(path, scope):
     return scope == "." or path == scope or path.startswith(scope.rstrip("/") + "/")
 
+def _entry(entry):
+    """`path` claims the whole file; `path::f1,f2` claims only those functions of it."""
+    path, _, names = entry.partition("::")
+    return path, frozenset(n.strip() for n in names.split(",") if n.strip())
+
+def _overlap(a, b):
+    (pa, fa), (pb, fb) = _entry(a), _entry(b)
+    return (matches(pa, pb) or matches(pb, pa)) and (not fa or not fb or bool(fa & fb))
+
+def _narrowed(entries):
+    """A file named both whole and by function (scope prose plus a `file::fn` line) is claimed by function."""
+    narrow = {_entry(e)[0] for e in entries if _entry(e)[1]}
+    return {e for e in entries if _entry(e)[1] or e not in narrow}
+
 def _append(repo, ticket, **data):
     if not isinstance(data["owner"], str) or not data["owner"].strip():
         raise Refused("a claim needs an owner")
@@ -99,7 +113,8 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
         not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
         or os.path.normpath(p) == "." for p in files):
         raise Refused("files must be paths relative to the repository")
-    paths = {os.path.normpath(re.sub(r"[^/]*[*?].*", "", path, flags=re.DOTALL)) for path in files}
+    paths = _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
+                       + (("::" + ",".join(sorted(_entry(path)[1]))) if _entry(path)[1] else "") for path in files})
     repo = ref["repo"]
     with _board(not preview, expire=not preview) as rows:
         history = [r for r in rows if r["repo"] == repo]
@@ -107,7 +122,7 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
         for row in (r for r in held_rows if r["ticket"] != ref["ticket"]):
             data = row["data"]
             for held in data["files"]:
-                if any(matches(path, held) or matches(held, path) for path in paths):
+                if any(_overlap(path, held) for path in paths):
                     raise Refused(f"{held} held by {data['owner']} ({repo}#{row['ticket']})")
         return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
                                                files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
