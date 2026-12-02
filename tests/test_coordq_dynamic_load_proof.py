@@ -57,15 +57,17 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertFalse(self.q.rate_limit_failure({"error": "HTTP 429"}))
         self.assertFalse(self.q.rate_limit_failure({"error": "429"}))
 
-    def test_with_model_and_rebalance_spread_load_and_respect_explicit_selection(self):
+    def test_with_model_and_rebalance_spread_load_and_reroute_blocked_or_capped(self):
         # Unpinned standard launch spreads across subscriptions using active_counts.
         resolved, refusal = self.q.with_model({"taskType": "standard"}, active_counts={"router:standard": 1})
         self.assertIsNone(refusal)
         self.assertEqual(resolved["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
-        # Explicit routes stay pinned while automatic routing spreads load.
-        pinned = {"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}}
-        self.assertEqual(self.q.rebalance_launch_args(pinned, {"router:standard": 3, "cursor:default": 0}), pinned)
+        # MO-1447: explicit selection at cap waits (returns None) instead of substituting; model-less spills to least-loaded.
+        self.assertIsNone(self.q.rebalance_launch_args(
+            {"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}},
+            {"router:standard": 3, "cursor:default": 0},
+        ))
         rebalanced = self.q.rebalance_launch_args({"taskType": "standard"}, {"router:standard": 3, "cursor:default": 0})
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
@@ -200,7 +202,7 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertEqual(stored["strikes"], 2)
         self.assertEqual(stored["probe_after"], 2200 + 360)
 
-    def test_old_fixture_caps_do_not_stop_an_eligible_launch(self):
+    def test_all_subscriptions_at_cap_defers_launch_instead_of_exceeding_cap(self):
         # Fill every eligible standard build subscription to its exact maxConcurrent cap.
         active = {
             models.identity(entry["selection"]): entry["maxConcurrent"]
@@ -208,15 +210,15 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         }
         pinned_args = {"taskType": "standard", "modelSelection": {"instanceId": "pi", "model": "task/standard"}}
         unpinned_args = {"taskType": "standard"}
-        self.assertEqual(self.q.rebalance_launch_args(pinned_args, active), pinned_args)
-        self.assertIsNotNone(self.q.rebalance_launch_args(unpinned_args, active))
+        self.assertIsNone(self.q.rebalance_launch_args(pinned_args, active))
+        self.assertIsNone(self.q.rebalance_launch_args(unpinned_args, active))
 
-        # The global queue still has room, so the launch must proceed.
+        # Verify drain() leaves the queued build item deferred without launching over cap.
         (self.dir / "config.json").write_text(json.dumps({"cap": 20}))
         queue = self.q.load()
         queue["items"] = [{
             "id": 1, "priority": 10, "tool": "t3_thread_launch",
-            "title": "MO-sat", "args": {**pinned_args, "title": "MO-sat", "message": "build"},
+            "args": {**pinned_args, "title": "MO-sat", "message": "build"},
             "attempts": 0, "pre": [],
         }]
         self.q.save(queue)
@@ -229,10 +231,11 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         with patch.object(self.q, "live", return_value=sum(active.values())), \
              patch.object(self.q, "active_thread_ids", side_effect=fake_active), \
              patch.object(self.q, "review_threads", return_value=set()), \
-             patch.object(self.q, "call", side_effect=lambda *a, **k: launched.append(a) or (0, '{"threadId":"started"}')):
+             patch.object(self.q, "call", side_effect=lambda *a, **k: launched.append(a) or (0, "{}")):
             self.q.drain()
-        self.assertEqual(sum(call[0] == "t3_thread_launch" for call in launched), 1)
-        self.assertEqual(self.q.load()["items"], [])
+        self.assertEqual(launched, [])
+        self.assertEqual(len(self.q.load()["items"]), 1)
+        self.assertIn("all eligible subscriptions at maxConcurrent cap", (self.dir / "dispatch.log").read_text())
 
     def test_all_subscriptions_blocked_defers_launch_instead_of_exhausting_retries(self):
         # Block/cool every eligible standard build subscription.

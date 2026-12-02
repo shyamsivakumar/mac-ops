@@ -254,10 +254,10 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
             self.assertIsNone(rf_ref)
             self.assertEqual(rf_wm["modelSelection"], rca_route)
 
-        # 1b. Active load does not replace an explicit healthy route.
+        # 1b. Healthy explicit model at maxConcurrent cap defers (returns None) instead of substituting another model.
         sol_sel = {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}
         with patch.object(coordq.orb_bridge, "on", return_value=False):
-            self.assertEqual(coordq.rebalance_launch_args({"taskType": "risky", "modelSelection": sol_sel}, {"codex:gpt-6.2-sol": 99})["modelSelection"], sol_sel)
+            self.assertIsNone(coordq.rebalance_launch_args({"taskType": "risky", "modelSelection": sol_sel}, {"codex:gpt-6.2-sol": 99}))
 
         # 1c. Direct pi model covered by router is refused when that specific pi identity is blocked.
         models.block_provider(pi_sel, now + 3600, now=now, reason="rate exhausted")
@@ -313,7 +313,7 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
 
     def test_gate_model_excludes_builder_executed_vendor(self):
         # Provides 3: a Sol/OpenAI-built PR never gets a Sol/OpenAI gate; it gets Anthropic (Opus) instead,
-        # and if every independent vendor is blocked, gate_model defers.
+        # and if Anthropic is also blocked, gate_model returns None instead of self-reviewing.
         sol_dict = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
         picked = coordq.gate_model(sol_dict)
         self.assertIsNotNone(picked)
@@ -325,7 +325,7 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
         self.assertEqual(models.vendor_of(coordq.gate_model(["claude-opus-5-5"])), "openai")
         # If all non-builder reviewers are blocked, Sol-built PR returns None (never falls back to OpenAI).
         for entry in models.entries("review"):
-            if entry["vendor"] != "openai":
+            if entry["vendor"] == "anthropic":
                 models.block_provider(entry["selection"], time.time() + 3600)
         self.assertIsNone(coordq.gate_model(sol_dict))
 

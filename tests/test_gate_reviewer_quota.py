@@ -38,7 +38,7 @@ class ReviewerQuotaTests(unittest.TestCase):
     def test_quota_exhaustion_excludes_builder(self):
         queue = {}
         current = review_selection('astra-api')
-        expected_chain = ['opus-api', 'opus-sub', 'neon']
+        expected_chain = ['opus-api', 'opus-sub']
         for entry_id in expected_chain:
             current = C['fallback_reviewer'](queue, 'head', current, ['gpt-6.1-sol'])
             self.assertEqual(current, review_selection(entry_id))
