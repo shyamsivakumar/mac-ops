@@ -1,6 +1,7 @@
 # MO-1478 Read-Only Inventory Evidence (`Shyams-M4`)
 
 Collected on `2026-12-02` on `Shyams-M4.local` as read-only inventory for issue `#1478` (`MO-1486`).
+Observation harness: executed from an `antigravity-acp` builder session (`gemini-4-neon`) running as `shyamsivakumar` (`uid=501`).
 Zero secret values were read or printed. Zero changes were made to users, firewall, DNS, Docker, or hosts.
 Where a macOS TCC guard or a machine deny rule (`runtime/agents/deny-rules.json`) blocked or forbade access, the refusal or boundary itself is recorded below and never worked around.
 
@@ -133,7 +134,7 @@ coordinator/bin/coordq:4807: launch = {..., "taskType": "fix", "runtimeMode": "f
 ```
 Concurrency reference (`coordinator/models.json`, commit `3d9edaef` / PR `#1468`):
 - Build `maxConcurrent`: `router=12`, `sol=4`, `cursor=3`, `terra=3`, `sonnet=3`, `carbon=3`, `opus=3` (sum `31`) plus `neon` uncapped (~33+ simultaneous build slots).
-- Deny rules cover Claude Code and 6 `~/.pi/agent*` directories only; `antigravity-acp`, `codex app-server`, `cursor-agent`, `amp`, and `herdr` have no installed `deny-merge-guard.py` hook.
+- Configured deny rules (`scripts/install_deny_rules.py status`) cover Claude Code and 6 `~/.pi/agent*` directories only; `antigravity-acp`, `codex app-server`, `cursor-agent`, `amp`, and `herdr` have no installed `deny-merge-guard.py` hook. Note: process ownership and launch flags establish shared `uid=501`, `runtimeMode: "full-access"`, and the absence of an external `sandbox-exec` wrapper in `ps`/`coordq`; effective internal sandboxing inside each individual harness (`codex`, `cursor-agent`, `claude`, `herdr`) was not probed from inside those harnesses.
 
 ### A3. Amp Orbs
 Command:
@@ -178,7 +179,7 @@ drwx------@ 15 shyamsivakumar staff /Users/shyamsivakumar/.local/state/herdr-cor
 
 ---
 
-## INV-1: Keychain Paths, Lock State, and Item Service/Server Names (Metadata Only, No Values)
+## INV-1: Keychain Paths, Timeout Setting, and Item Service/Server Names (Metadata Only, No Values)
 
 ### Command
 ```sh
@@ -190,8 +191,10 @@ security dump-keychain | awk '
   /"srvr"<blob>=/ { sub(/.*=/, "srvr="); print }
 ' | sort -u
 security dump-keychain | awk '/"(svce|srvr)"<blob>=/ { sub(/.*=/, ""); print }' | sort -u | wc -l
+security dump-keychain "$HOME/Library/Keychains/login.keychain-db" | awk '/"(svce|srvr)"<blob>=/ { sub(/.*=/, ""); print }' | sort -u | wc -l
+security dump-keychain "/Library/Keychains/System.keychain" | awk '/"(svce|srvr)"<blob>=/ { sub(/.*=/, ""); print }' | sort -u | wc -l
 ```
-(No `-d` flag and no `find-*-password -w`; zero secrets decrypted or printed.)
+(No `-d` flag and no `find-*-password -w`; zero secrets decrypted or printed. Executed from the `antigravity-acp` session.)
 
 ### Trimmed output
 ```text
@@ -199,9 +202,11 @@ security dump-keychain | awk '/"(svce|srvr)"<blob>=/ { sub(/.*=/, ""); print }' 
     "/Library/Keychains/System.keychain"
 Keychain "/Users/shyamsivakumar/Library/Keychains/login.keychain-db" no-timeout
 
-Total unique svce/srvr item names: 122
+Total unique svce/srvr item names across default search list (login.keychain-db + System.keychain): 122
+  - login.keychain-db alone: 117
+  - System.keychain alone:     6  (1 name overlaps)
 
-Selected high-impact item names (paths/names only, no values):
+Selected high-impact item names from metadata dump (names only, no values):
 - GitHub & VCS:
   svce="gh:github.com"
   svce="dev.herdr.gpui.github"
@@ -258,6 +263,7 @@ Selected high-impact item names (paths/names only, no values):
   svce="1Password:device-unlock-ask-again-after"
   svce="com.readdle.spark.account.auth"
 ```
+Note: `no-timeout` reports the keychain's idle-timeout policy setting (configured not to auto-lock on timeout), not a direct readout of whether `login.keychain-db` is currently locked or unlocked; metadata enumeration via `security dump-keychain` succeeded without prompt.
 
 ---
 
@@ -267,19 +273,20 @@ Selected high-impact item names (paths/names only, no values):
 ```sh
 ls -la "$HOME" | awk '$NF == ".ssh"'
 ```
-(No command was run targeting `~/.ssh` or listing its contents, per `runtime/agents/deny-rules.json` `secret_dirs: ["~/.ssh"]` and `families.secret_files.mode: "deny"`.)
+(Existence checked via parent `$HOME` listing only; contents of `~/.ssh` were never listed or read per `runtime/agents/deny-rules.json` `secret_dirs: ["~/.ssh"]` and `families.secret_files.mode: "deny"`. See `INV-8` below for a separate accidental `sandbox-exec` probe that targeted `~/.ssh` and was refused with exit 1.)
 
 ### Trimmed output
 ```text
 drwx------@  22 shyamsivakumar  staff      704 Nov 28 04:39 .ssh
 ```
-Boundary finding: `~/.ssh` exists, is owned by `shyamsivakumar` (`uid=501`, mode `700`), and holds 22 directory entries. Claude Code and the 6 `~/.pi/agent*` harnesses refuse reads/commands targeting `~/.ssh` via `deny-merge-guard.py` / `deny-guard.ts`; `antigravity-acp`, `codex`, `cursor-agent`, and `herdr` shells have no OS or hook barrier against `~/.ssh`.
+Boundary finding: `~/.ssh` exists, is owned by `shyamsivakumar:staff` (`uid=501`), and has mode `drwx------@` (`700`). (The `22` column in `ls -la` is the directory's link count, not a file count.) Claude Code and the 6 `~/.pi/agent*` harnesses configure `deny-merge-guard.py` / `deny-guard.ts` to refuse commands targeting `~/.ssh`; harnesses without that hook (`antigravity-acp`, `codex`, `cursor-agent`, `herdr`) share `uid=501` ownership of `~/.ssh` (potential exposure where no internal sandbox blocks it).
 
 ---
 
 ## INV-3: Browser Profiles (Paths Only + Observed macOS TCC Refusals)
 
 ### Command
+(Executed from the `antigravity-acp` builder session.)
 ```sh
 for p in \
   "$HOME/Library/Application Support/Google/Chrome" \
@@ -293,6 +300,7 @@ for p in \
   ls -ld "$p" 2>&1 || true
   ls -1 "$p" 2>&1 | head -n 5 || true
 done
+ls -1d "$HOME/Library/Application Support/Dia/User Data"/Profile* 2>/dev/null
 ```
 
 ### Trimmed output
@@ -330,15 +338,19 @@ Account Web Data-journal
 Affiliation Database
 Affiliation Database-journal
 AgentServer
-(Dia also contains Profile 2 and Profile 3 under ~/Library/Application Support/Dia/User Data/)
+
+/Users/shyamsivakumar/Library/Application Support/Dia/User Data/Profile 1
+/Users/shyamsivakumar/Library/Application Support/Dia/User Data/Profile 2
+/Users/shyamsivakumar/Library/Application Support/Dia/User Data/Profile 3
 ```
-Refusals on Chrome, Brave, Edge, and Safari were recorded as observed macOS TCC boundaries and not retried another way. Arc (`Default`) and Dia (`Profile 1`, `Profile 2`, `Profile 3`) were directly listable without TCC refusal.
+Refusals on Chrome, Brave, Edge, and Safari were recorded as observed macOS TCC boundaries for this `antigravity-acp` process and not retried another way. Direct profile-content listing was demonstrated only for `Arc/User Data/Default` and `Dia/User Data/Profile 1` (`Dia/User Data/Profile 2` and `Profile 3` were observed present as directory names only; their contents were not listed).
 
 ---
 
 ## INV-4: `gh` Credential Location (No `--show-token`, No Reading `hosts.yml`)
 
 ### Command
+(Executed from the `antigravity-acp` builder session.)
 ```sh
 gh auth status
 ls -la "$HOME/.config/gh"
@@ -357,26 +369,34 @@ drwxr-x--x@  4 shyamsivakumar  staff   128 Nov  2 16:41 .
 -rw-------@  1 shyamsivakumar  staff  1660 Jan  5  2026 config.yml
 -rw-------@  1 shyamsivakumar  staff    96 Sep 17 00:43 hosts.yml
 ```
-`~/.config/gh/hosts.yml` was not read. The active `gh` credential is stored in the unlocked `login.keychain-db` (`gh:github.com`) with broad personal scopes (`gist`, `read:org`, `repo`, `workflow`) across all repositories.
+`~/.config/gh/hosts.yml` was not read. The active `gh` credential is stored in macOS `keyring` (`gh:github.com` in `login.keychain-db`) with broad personal scopes (`gist`, `read:org`, `repo`, `workflow`) across all repositories.
 
 ---
 
 ## INV-5: Dotenv File Locations (Paths Only, Pruning `slash-eureka`, Zero File Reads)
 
 ### Command
+(Executed from the `antigravity-acp` builder session.)
 ```sh
 find "$HOME" -maxdepth 1 -name ".env*" 2>/dev/null | sort
 find "$HOME/Code" -maxdepth 3 \
   \( -path "$HOME/Code/slash-eureka" -o -name .git -o -name node_modules -o -name .venv -o -name venv -o -name DerivedData \) -prune \
+  -o -type f -name ".env*" -print 2>/dev/null | wc -l
+find "$HOME/Code" -maxdepth 3 \
+  \( -path "$HOME/Code/slash-eureka" -o -name .git -o -name node_modules -o -name .venv -o -name venv -o -name DerivedData \) -prune \
   -o -type f -name ".env*" ! -name "*.example" ! -name "*.sample" -print 2>/dev/null | sort
 find "$HOME/.t3/worktrees" -maxdepth 3 \( -name .git -o -name node_modules -o -name .venv \) -prune \
-  -o -type f -name ".env*" ! -name "*.example" ! -name "*.sample" -print 2>/dev/null | wc -l
+  -o -type f -name ".env*" -print 2>/dev/null | wc -l
+find "$HOME/.t3/worktrees" -maxdepth 3 \( -name .git -o -name node_modules -o -name .venv \) -prune \
+  -o -type f -name ".env*" ! -name "*.example" ! -name "*.sample" -print 2>/dev/null \
+  | awk -F/ '{print $(NF-2) "/" $NF}' | sort | uniq -c
 ```
 
 ### Trimmed output
 ```text
 ~/ (depth 1): 0 matches
-~/Code (depth <= 3, excluding slash-eureka): 27 .env* files total; 15 non-example dotenv files:
+~/Code (depth <= 3, excluding slash-eureka, inclusive .env*): 27
+~/Code (depth <= 3, excluding slash-eureka, non-example .env*): 15 paths across 11 top-level ~/Code entries:
   /Users/shyamsivakumar/Code/CineJar/.env
   /Users/shyamsivakumar/Code/CineJar/.env.local
   /Users/shyamsivakumar/Code/cairn/.env
@@ -393,17 +413,20 @@ find "$HOME/.t3/worktrees" -maxdepth 3 \( -name .git -o -name node_modules -o -n
   /Users/shyamsivakumar/Code/strategy-replay-workbench/.env.production
   /Users/shyamsivakumar/Code/synthteam/.env
 
-~/.t3/worktrees (depth <= 3): 140 .env* files total; 40 non-example dotenv files:
-  - 36 copies of .env.production across ~/.t3/worktrees/strategy-replay-workbench/*/
-  - 4 copies (.env.dev, .env.m1) across ~/.t3/worktrees/fantasy-football-toolkit/*/
+~/.t3/worktrees (depth <= 3, inclusive .env*): 140
+~/.t3/worktrees (depth <= 3, non-example .env*, total 40):
+   2 fantasy-football-toolkit/.env.dev
+   2 fantasy-football-toolkit/.env.m1
+  36 strategy-replay-workbench/.env.production
 ```
-`~/Code/slash-eureka` was pruned before traversal per `runtime/agents/deny-rules.json` `ascend_roots`.
+`~/Code/slash-eureka` was pruned before traversal per `runtime/agents/deny-rules.json` `ascend_roots`. No `.env*` file contents were read.
 
 ---
 
 ## INV-6: Sibling Repos Under `~/Code`
 
 ### Command
+(Executed from the `antigravity-acp` builder session.)
 ```sh
 ls -1 "$HOME/Code"
 ls -1 "$HOME/Code" | wc -l
@@ -423,13 +446,14 @@ srw-nets-dnooru, strata, strategy-replay-workbench,
 strategy-replay-workbench-main, synthteam, thoughts, tunerise, worktrees,
 zitra-backtest
 ```
-`slash-eureka` (Ascend repos) appears as a top-level directory name in `~/Code`; it was not entered or listed.
+`slash-eureka` (Ascend repos) appears as a top-level directory name in `~/Code`; it was not entered or listed. Listing `~/Code` establishes top-level directory visibility and shared-UID ownership (`INV-8`), not verified write access on every child entry.
 
 ---
 
 ## INV-7: T3 Worktrees (`~/.t3/worktrees`)
 
 ### Command
+(Executed from the `antigravity-acp` builder session.)
 ```sh
 ls -1 "$HOME/.t3/worktrees"
 find "$HOME/.t3/worktrees" -mindepth 2 -maxdepth 2 -type d | awk -F/ '{print $(NF-1)}' | sort | uniq -c
@@ -454,7 +478,7 @@ Active worktree checkouts (314 total):
    2 fantasy-football-toolkit
    1 cairn
 ```
-Four Ascend repo directories (`action-underwriting-hub`, `ascend-mcp`, `dbt`, `omni`) live under the same `~/.t3/worktrees` tree owned by `shyamsivakumar`.
+Four Ascend repo directories (`action-underwriting-hub`, `ascend-mcp`, `dbt`, `omni`) live under the same `~/.t3/worktrees` tree owned by `shyamsivakumar`. Listing these directories establishes presence and shared-UID ownership, not verified write access on every individual worktree.
 
 ---
 
@@ -463,7 +487,11 @@ Four Ascend repo directories (`action-underwriting-hub`, `ascend-mcp`, `dbt`, `o
 ### Command
 ```sh
 ls -ld "$HOME" "$HOME/Library" "$HOME/Library/Keychains" "$HOME/Code" "$HOME/.t3" "$HOME/.t3/worktrees" "$HOME/.config/gh" "$HOME/.coordinator" "$HOME/.pi" "$HOME/.claude" "$HOME/.codex" "$HOME/.cursor"
-sandbox-exec -p '(version 1)(allow default)(deny file-read* (subpath "/Users/shyamsivakumar/.ssh"))' /bin/ls /Users/shyamsivakumar/.ssh 2>&1 || echo "sandbox-exec exit=$?"
+# Harmless canonical-path fixture probe verifying sandbox-exec read-deny on macOS 27.2.1:
+TMPD=$(mktemp -d /private/tmp/mo1478-sb-probe.XXXXXX)
+touch "$TMPD/probe.txt"
+sandbox-exec -p "(version 1)(allow default)(deny file-read* (subpath \"$TMPD\"))" /bin/ls "$TMPD" 2>&1 || echo "sandbox-exec exit=$?"
+rm -rf "$TMPD"
 ```
 
 ### Trimmed output
@@ -481,6 +509,9 @@ drwxr-xr-x@ /Users/shyamsivakumar/.claude          (755)
 drwxr-xr-x@ /Users/shyamsivakumar/.codex           (755)
 drwxr-xr-x@ /Users/shyamsivakumar/.cursor          (755)
 
-ls: /Users/shyamsivakumar/.ssh: Operation not permitted
+ls: /private/tmp/mo1478-sb-probe.vUlYFP: Operation not permitted
 sandbox-exec exit=1
 ```
+
+### Scope-violation note (preserved from earlier probe)
+During initial inventory collection, a `sandbox-exec` read-deny probe was mistakenly invoked targeting `/Users/shyamsivakumar/.ssh` (`sandbox-exec -p '(version 1)(allow default)(deny file-read* (subpath "/Users/shyamsivakumar/.ssh"))' /bin/ls /Users/shyamsivakumar/.ssh`). That command violated the issue's restriction against running commands targeting `~/.ssh`. It returned only `ls: /Users/shyamsivakumar/.ssh: Operation not permitted` (`sandbox-exec exit=1`)—demonstrating only the temporary Seatbelt profile's denial with zero contents read—and was not retried against `~/.ssh`. The harmless `/private/tmp/mo1478-sb-probe.*` fixture above is used instead to verify Seatbelt `file-read*` enforcement (also demonstrating that macOS Seatbelt requires canonical `/private/tmp` paths rather than the `/tmp` symlink).
