@@ -1,5 +1,5 @@
 """Run a ticket's proof command against a ref in a throwaway worktree."""
-import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile
 from contextlib import contextmanager, suppress
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -127,11 +127,9 @@ def revert_changed_tests(repo_dir, base, head):
     return merge_base, revert_to_red(repo_dir, merge_base, head, tests)
 
 
-def _test_exit(path, command, checkout, env, deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return None
-    code, output, timed_out = _execute(command, checkout, env, timeout=remaining)
+def _test_exit(path, command, checkout, env):
+    timeout = TIMEOUT if path.startswith("tests/") else 180
+    code, output, timed_out = _execute(command, checkout, env, timeout=timeout)
     if timed_out or code not in (0, 1):
         return None
     if path.startswith("tests/"):
@@ -149,15 +147,16 @@ def revert_to_red(repo_dir, base, head, tests):
     if not tests:
         return outcomes
     base_sha, head_sha = _resolve(repo_dir, base), _resolve(repo_dir, head)
-    deadline = time.monotonic() + TIMEOUT
+    changed = _git(repo_dir, "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha, "--", "tests/")
+    overlay = sorted(set(tests).union(filter(None, os.fsdecode(changed).split("\0"))))
     with _checkout(repo_dir, head_sha) as (fixed, fixed_env), _checkout(repo_dir, base_sha) as (reverted, reverted_env):
         _git(reverted, "restore", f"--source={head_sha}", "--worktree", "--",
-             *(f":(literal){path}" for path in tests))
+             *(f":(literal){path}" for path in overlay))
         for path in tests:
             command = test_command(path)
             before = None
-            if command and _test_exit(path, command, fixed, fixed_env, deadline) == 0:
-                before = _test_exit(path, command, reverted, reverted_env, deadline)
+            if command and _test_exit(path, command, fixed, fixed_env) == 0:
+                before = _test_exit(path, command, reverted, reverted_env)
             outcomes[{0: "green", 1: "red", None: "skipped"}[before]].append(path)
     return outcomes
 

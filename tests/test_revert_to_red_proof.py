@@ -49,6 +49,9 @@ class RevertToRedProof(unittest.TestCase):
         (self.repo / "value").write_text("broken")
         (self.repo / "tests").mkdir()
         (self.repo / "tests/__init__.py").touch()
+        (self.repo / "tests/fixtures").mkdir()
+        (self.repo / "tests/fixtures/removed").touch()
+        (self.repo / "tests/fixtures/changed").write_text("original")
         self.write_test(CONTROL, "self.assertEqual(1 + 1, 2)")
         self.base = self.commit("base")
         (self.repo / "base-only").touch()
@@ -115,6 +118,18 @@ class RevertToRedProof(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
 
+    def test_fixtures_from_head_cannot_create_a_false_red(self):
+        (self.repo / "tests/fixtures/added").write_text("control")
+        (self.repo / "tests/fixtures/changed").write_text("updated")
+        (self.repo / "tests/fixtures/removed").unlink()
+        self.write_test(TEST, "self.assertEqual(Path('tests/fixtures/added').read_text(), 'control')\n"
+                             "        self.assertEqual(Path('tests/fixtures/changed').read_text(), 'updated')\n"
+                             "        self.assertFalse(Path('tests/fixtures/removed').exists())")
+        proof, record, _ = self.gate(TEST, "tests/fixtures/added", "tests/fixtures/changed", "tests/fixtures/removed")
+        print(f"fixture PR with changed test data: {record.get('state')}\n{record.get('tail')}", flush=True)
+        self.assertIsNone(proof, "head test data must not turn an independent test red")
+        self.assertIn(f'"green": ["{TEST}"]', record["tail"])
+
     def test_legacy_proof_still_checks_a_changed_test(self):
         next(self.journal.iterdir()).unlink()
         self.write_test(TEST, "self.assertTrue(Path('value').is_file())")
@@ -123,9 +138,24 @@ class RevertToRedProof(unittest.TestCase):
         self.assertIn(TEST, record["tail"])
 
     def test_builder_brief_requests_failure_paths_and_named_tests(self):
-        prefix = runpy.run_path(str(self.bin / "ticket"))["brief_prefix"]()
-        self.assertIn("'Failure paths tested' section", prefix)
-        self.assertIn("name the test, selftest case or fixture", prefix)
+        prefix = runpy.run_path(str(self.bin / "ticket"))["brief_prefix"]
+        mac_ops = prefix({"repo": REPO})
+        self.assertIn("'Failure paths tested' section", mac_ops)
+        self.assertIn("name the test, selftest case or fixture", mac_ops)
+        self.assertNotIn("Failure paths tested", prefix({"repo": "digitized/Concerning"}))
+
+    def test_each_overnight_selftest_gets_its_full_budget(self):
+        import proof_run
+
+        self.assertTrue(hasattr(proof_run, "test_command"), "revert_to_red must run an overnight selftest")
+        path = "coordinator/overnight/selftest.py"
+        command = proof_run.test_command(path)
+        with patch.object(proof_run, "_execute", side_effect=[(0, "PASS fixture", False),
+                                                              (1, "FAIL fixture", False)]) as execute:
+            head = proof_run._test_exit(path, command, "head", {})
+            base = proof_run._test_exit(path, command, "base", {})
+        self.assertEqual((head, base), (0, 1))
+        self.assertEqual([call.kwargs["timeout"] for call in execute.call_args_list], [180, 180])
 
     def test_no_changed_test_keeps_existing_proof(self):
         proof, record, _ = self.gate()
