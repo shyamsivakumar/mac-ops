@@ -23,6 +23,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -331,17 +333,21 @@ def check_isolation(run, isolation, env):
     results = {}
     roots = {}
     refused = []
-    for name, command, timeout in (
-        ("unittest", ["python3", "-m", "unittest"], 300),
-        ("selftest", ["python3", "coordinator/overnight/overnight", "selftest"], 120),
-    ):
+    # The unit suite runs as two shards of test modules, alongside the selftest.
+    modules = sorted(f"tests.{path.stem}" for path in (ROOT / "tests").glob("test*.py"))
+    suites = (("unittest", ["python3", "-m", "unittest", *modules[0::2]], 300),
+              ("unittest-2", ["python3", "-m", "unittest", *modules[1::2]], 300),
+              ("selftest", ["python3", "coordinator/overnight/overnight", "selftest"], 180))
+    for name, _, _ in suites:
         # The root carries the run's own prefix, because the isolation tests
         # read the log paths and expect the run's name in them.
-        root = isolation.make_dir(f"{isolation.CALLER}-check-{name}-")
-        roots[name] = root
-        child_env = {**env, isolation.ROOT_VAR: str(root)}
-        results[name] = run(command, timeout=timeout, check=False, capture=True,
-                            child_env=child_env)
+        roots[name] = isolation.make_dir(f"{isolation.CALLER}-check-{name}-")
+    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+        futures = {name: pool.submit(run, command, timeout=timeout, check=False, capture=True,
+                                     child_env={**env, isolation.ROOT_VAR: str(roots[name])})
+                   for name, command, timeout in suites}
+        results = {name: future.result() for name, future in futures.items()}
+    for name, root in roots.items():
         for fake in ("gh", "t3mcp"):
             if not (root / "bin" / fake).is_file():
                 raise AssertionError(
@@ -370,9 +376,12 @@ def check_isolation(run, isolation, env):
         raise AssertionError(
             f"the isolation tests failed under the check's own environment: "
             f"{' | '.join(tail)}")
-    suite = results["unittest"]
+    shards = [results["unittest"], results["unittest-2"]]
+    suite = subprocess.CompletedProcess("unittest", max(abs(r.returncode) for r in shards),
+                                        "".join(r.stdout for r in shards), "".join(r.stderr for r in shards))
     selftest = results["selftest"]
-    ran = re.search(r"^Ran (\d+) tests? in ", suite.stdout + suite.stderr, re.MULTILINE)
+    counts = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", suite.stdout + suite.stderr, re.MULTILINE)]
+    ran = re.match(r"(\d+)", str(sum(counts))) if len(counts) == len(shards) else None
     if ran is None or int(ran.group(1)) < MIN_TESTS:
         found = ran.group(1) if ran else "no test count"
         raise AssertionError(
@@ -420,7 +429,7 @@ def installed_selftest(root):
                                  isolation.ROOT_VAR: str(tmp / "isolation")})
     try:
         result = subprocess.run([sys.executable, "selftest.py"], cwd=home / ".local/bin",
-                                env=env, capture_output=True, text=True, timeout=120)
+                                env=env, capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired:
         shutil.rmtree(tmp, ignore_errors=True)
         return False, "installed selftest timed out"
@@ -460,12 +469,12 @@ def module_name(path):
 class Proof:
     """The record of the checks one run made.
 
-    The first check that fails stops the run, so every check after it is
-    recorded as `not run` rather than left out of the file.
+    Independent checks run at once and each row records its own seconds.
     """
 
     def __init__(self, path):
         self.path = path
+        self.started = time.monotonic()
         self.rows = []
         self.failed = False
         self.incomplete = False
@@ -473,26 +482,43 @@ class Proof:
     def check(self, name, command, action):
         """Run one check and record what happened to it."""
         if self.failed:
-            self.rows.append((name, command, "not run", "an earlier check failed"))
+            self.rows.append((name, command, "not run", "an earlier check failed", 0.0))
             return False
+        row = self.run_one(name, command, action)
+        self.record(row)
+        return row[2] == "passed"
+
+    def run_one(self, name, command, action):
+        started = time.monotonic()
         try:
             outcome = action()
         except subprocess.TimeoutExpired:
-            self.failed = True
-            self.rows.append((name, command, "failed", "the command timed out"))
-            return False
+            status, detail = "failed", "the command timed out"
         except NotRun as exc:
-            self.incomplete = True
-            self.rows.append((name, command, "not run", str(exc)))
-            return False
+            status, detail = "not run", str(exc)
         except Exception as exc:
+            status, detail = "failed", (str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__)
+        else:
+            status, detail = "passed", outcome if isinstance(outcome, str) else ""
+        return (name, command, status, detail, time.monotonic() - started)
+
+    def record(self, row):
+        self.rows.append(row)
+        if row[2] == "failed":
             self.failed = True
-            detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-            self.rows.append((name, command, "failed", detail))
-            return False
-        detail = outcome if isinstance(outcome, str) else ""
-        self.rows.append((name, command, "passed", detail))
-        return True
+        elif row[2] == "not run":
+            self.incomplete = True
+
+    def parallel(self, checks, workers=4):
+        """Run independent checks at once; rows keep the listed order."""
+        if self.failed:
+            for name, command, _ in checks:
+                self.rows.append((name, command, "not run", "an earlier check failed", 0.0))
+            return
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rows = list(pool.map(lambda check: self.run_one(*check), checks))
+        for row in rows:
+            self.record(row)
 
     def write(self, head, dirty):
         """Write the proof file of this run."""
@@ -506,15 +532,17 @@ class Proof:
             f"Working tree clean when the checks ran: {'no' if dirty else 'yes'}",
             f"Run result: {result}",
             "",
-            "| Check | Command | Result | Detail |",
-            "| --- | --- | --- | --- |",
+            f"Wall seconds: {time.monotonic() - self.started:.0f}",
+            "",
+            "| Check | Command | Result | Detail | Seconds |",
+            "| --- | --- | --- | --- | --- |",
         ]
-        for name, command, status, detail in self.rows:
-            lines.append(f"| {name} | `{command}` | {status} | {detail} |")
+        for name, command, status, detail, seconds in self.rows:
+            lines.append(f"| {name} | `{command}` | {status} | {detail} | {seconds:.1f} |")
         lines += [
             "",
-            "A result is `passed`, `failed` or `not run`. A failed check stopped the run,",
-            "so every check after it is `not run`. A tool that is not on this machine",
+            "A result is `passed`, `failed` or `not run`. The checks run at once, so a",
+            "failed check does not stop the others. A tool that is not on this machine",
             "is recorded as `not run` too, and leaves the run incomplete: the run is",
             "then not a pass.",
             "",
@@ -662,6 +690,8 @@ def check_lane_selection():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--quick", action="store_true",
+                        help="iteration check: syntax, Ruff and the tests of touched files; writes no proof")
     parser.add_argument("--lane-selection", action="store_true")
     parser.add_argument("--proof", default=DEFAULT_PROOF,
                         help="the proof file this run writes")
@@ -727,12 +757,22 @@ def main():
         return subprocess.run(actual, cwd=cwd, env=child_env or env, check=check, timeout=timeout,
                               capture_output=capture, text=capture)
 
-    lane = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"]
-    proof.check("lane selection", shlex.join(lane), lambda: run(lane, timeout=120))
-    selftest = ["python3", "coordinator/overnight/overnight", "selftest"]
-    # 180s: the selftest takes 40-86s on this Mac under normal load (2026-11-30),
-    # one inbox case alone is ~34s of SQLite work, so 60s failed every PR.
-    proof.check("overnight selftest", shlex.join(selftest), lambda: run(selftest, timeout=180))
+    ruff = ruff_command()
+    if args.quick:
+        # Iteration only: the full check runs once before the pull request.
+        quick = [(f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff)]
+        quick += [(f"python syntax: {name}", name, lambda name=name: ast.parse((ROOT / name).read_bytes(), name))
+                  for name in changed_python]
+        quick_env = {**env, "MAC_OPS_FAST_CHECK_QUICK": "1"}
+        quick += [(f"tests: {name}", name, lambda name=name: run(["python3", "-m", "unittest", name[:-3].replace("/", ".")],
+                                                               child_env=quick_env))
+                  for name in tests]
+        proof.parallel(quick)
+        for name, _, status, detail, seconds in proof.rows:
+            print(f"fast-check quick: {status:7} {seconds:6.1f}s {name} {detail[:120]}", flush=True)
+        ok = not (proof.failed or proof.incomplete)
+        print(f"fast-check quick: {'passed' if ok else 'failed'} in {time.monotonic() - proof.started:.0f}s; not a proof run", flush=True)
+        sys.exit(0 if ok else 1)
 
     def installed():
         ok, detail = installed_selftest(ROOT)
@@ -740,31 +780,12 @@ def main():
             raise AssertionError(detail)
         return detail
 
-    proof.check("installed selftest", "installed_selftest(ROOT)", installed)
-    proof.check("test isolation: no live gh call or log row",
-                "python3 -m unittest; " + shlex.join(selftest),
-                lambda: check_isolation(run, isolation, entry_env))
-    for name in changed_python:
-        command = ["python3", "-c",
-                   "import ast,sys;[ast.parse(open(f,'rb').read(),f) for f in sys.argv[1:]]", name]
-        proof.check(f"python syntax: {name}", shlex.join(command),
-                    lambda command=command: run(command, timeout=120))
-    for name in changed_shell:
-        command = ["/bin/sh", "-n", name]
-        proof.check(f"shell syntax: {name}", shlex.join(command),
-                    lambda command=command: run(command, timeout=120))
-
-    ruff = ruff_command()
-    proof.check(f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff)
-    proof.check("mypy", shlex.join(mypy_command()), check_mypy)
     changed_files = sorted(name for name in changes if (ROOT / name).is_file())
 
     def finding_rules():
         found = check_finding_rules(changed_files, base=base)
         if found:
             raise AssertionError("; ".join(found))
-
-    proof.check("finding rules", "check_finding_rules(changed files)", finding_rules)
 
     scratch = isolation.make_dir("heavy-queue-tlc-")
     model_dir = ROOT / "formal" / "heavy-queue"
@@ -780,14 +801,33 @@ def main():
             shutil.copyfile(model_dir / name, scratch / name)
         run(tlc_command, cwd=scratch, timeout=55)
 
-    proof.check("TLC heavy queue model", shlex.join(tlc_command), tlc)
+    lane = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"]
+    selftest = ["python3", "coordinator/overnight/overnight", "selftest"]
     heavy = ["python3", "heavy.py", "--help"]
-    proof.check("heavy help", shlex.join(heavy), lambda: run(heavy, timeout=120))
-    for name in tests:
-        module = name[:-3].replace("/", ".")
-        command = ["python3", "-m", "unittest", module]
-        proof.check(f"tests: {module}", shlex.join(command),
-                    lambda command=command: run(command, timeout=300))
+    # Every check is independent, so they run at once. The full unittest suite
+    # and the overnight selftest run once, inside the isolation check; the
+    # tests of touched files are part of that suite and are not run again.
+    proof.parallel([
+        ("test isolation: unittest + overnight selftest, no live gh call or log row",
+         "python3 -m unittest; " + shlex.join(selftest),
+         lambda: check_isolation(run, isolation, entry_env)),
+        ("lane selection", shlex.join(lane), lambda: run(lane, timeout=120)),
+        ("installed selftest", "installed_selftest(ROOT)", installed),
+        (f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff),
+        ("mypy", shlex.join(mypy_command()), check_mypy),
+        ("finding rules", "check_finding_rules(changed files)", finding_rules),
+        ("TLC heavy queue model", shlex.join(tlc_command), tlc),
+        ("heavy help", shlex.join(heavy), lambda: run(heavy, timeout=120)),
+    ])
+    for name in changed_python:
+        command = ["python3", "-c",
+                   "import ast,sys;[ast.parse(open(f,'rb').read(),f) for f in sys.argv[1:]]", name]
+        proof.check(f"python syntax: {name}", shlex.join(command),
+                    lambda command=command: run(command, timeout=120))
+    for name in changed_shell:
+        command = ["/bin/sh", "-n", name]
+        proof.check(f"shell syntax: {name}", shlex.join(command),
+                    lambda command=command: run(command, timeout=120))
     proof.write(head, bool(dirty))
     if proof.failed:
         print(f"fast-check: failed; the proof file is {args.proof}", flush=True)

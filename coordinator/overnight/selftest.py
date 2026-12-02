@@ -148,6 +148,7 @@ def start_routing():
                                 "post_comment": None, "gh": ""}.items():
                 stack.enter_context(patch.object(ticket, name, return_value=value))
             stack.enter_context(patch.object(ticket, "run", launch))
+            stack.enter_context(patch.dict(os.environ, {"COORD_JOURNAL_DIR": stack.enter_context(tempfile.TemporaryDirectory())}))
             ticket.cmd_start(Namespace(ref=f"{item['repo']}#{item['number']}", force_text_blockers=False,
                                        print_brief=False, dry_run=False, alongside=False))
         exact(len(commands), 1)
@@ -6754,7 +6755,7 @@ def liveness_cases():
                                  "COORD_JOURNAL_DIR": tempfile.mkdtemp(prefix="selftest-liveness-j-")}):
         seed()
         before = (signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL))
-        exact(w.shadow_pass(now=100.0, runner=lambda lines: time.sleep(1.5), alarm_seconds=0.3, beat_seconds=0.05, clock=lambda: 555.0), {"batches": 0, "lines": 0})
+        exact(w.shadow_pass(now=100.0, runner=lambda lines: time.sleep(2.5), alarm_seconds=1.0, beat_seconds=0.05, clock=lambda: 555.0), {"batches": 0, "lines": 0})
         exact((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)
         probe_lock = open(os.path.join(os.environ["COORD_INBOX_DIR"], w.LOCK), "w")
         fcntl.flock(probe_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -7240,14 +7241,17 @@ def close_check_card():
                     pass
                 else:
                     raise AssertionError("failed close check did not refuse")
-            exact((len(json.loads(board.read_text())["items"]), len(sends), len(comments)), (1, 0, 2))
+            # A mac-ops close-check card goes to the harness owner board, not Shyam's decisions board.
+            owner = Path(scratch, "mac-ops-owner.json")
+            exact((len(json.loads(owner.read_text())["items"]), len(json.loads(board.read_text())["items"]),
+                   len(sends), len(comments)), (1, 0, 0, 2))
             dry = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1", dry_run=True)
-            before = board.read_text()
+            before = owner.read_text()
             try:
                 ticket.cmd_close(dry)
             except ticket.Refuse:
                 pass
-            exact((board.read_text(), len(comments)), (before, 2))
+            exact((owner.read_text(), len(comments)), (before, 2))
             with patch.object(ticket.alarms, "route_update", return_value="failed"), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     ticket.cmd_close(args)

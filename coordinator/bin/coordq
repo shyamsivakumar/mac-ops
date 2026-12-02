@@ -3009,7 +3009,7 @@ def quota_failure(value):
     return failure_word(value, (
         "spend limit", "usage limit", "quota exhausted", "quota exceeded",
         "insufficient_quota", "exceeded your current quota",
-        "no credits remaining", "credit balance"))
+        "no credits remaining", "credit balance", "insufficient balance"))
 
 
 def rate_limit_failure(value):
@@ -4986,15 +4986,20 @@ def cmd_decision(a):
     rows = {r["item"]: r for r in decision_rows()}
     states = {i: (r["event"], r.get("kind")) for i, r in rows.items()}
     if a.action == "answered":
+        by = "shyam" if getattr(a, "by", None) is None else a.by
         for arg in a.ids:
             item, _, choice = arg.partition("=")
             if states.get(item, ("",))[0] == "decision_shown":
                 shown = rows[item].get("data") or {}
                 options = shown.get("options") or []
                 mapped = choice in options
-                journal.emit("decision_answered", "coordq", item=item, kind=states[item][1],
-                             title=shown.get("title"), options=options, recommended=shown.get("recommended"),
-                             answer=choice or None, mapped=mapped)
+                emitted = journal.emit("decision_answered", "coordq", item=item, kind=states[item][1],
+                                       title=shown.get("title"), options=options, recommended=shown.get("recommended"),
+                                       answer=choice or None, mapped=mapped)
+                if choice.strip():
+                    journal.record_decision(item, choice, by, "coordq")
+                if emitted:
+                    states[item] = ("decision_answered", states[item][1])
         return
     with open(DECISIONS_PATH) as f:
         live = {str(i["id"]): i for i in json.load(f)["items"]}
@@ -5063,6 +5068,7 @@ def main():
     de = sub.add_parser("decision", help="record decision inbox rows: sync shown and expired, or mark ids answered")
     de.add_argument("action", choices=("sync", "answered"))
     de.add_argument("ids", nargs="*", help="for answered: <id> or <id>=<chosen option label>")
+    de.add_argument("--by", default="shyam", help="for answered: who made the decision (default: shyam)")
     de.set_defaults(fn=cmd_decision)
     ar = sub.add_parser("actrate", help="print how often decision items are acted on, per kind")
     ar.add_argument("--days", type=int, default=7)

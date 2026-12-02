@@ -526,6 +526,8 @@ def board_keys(snapshot):
 
 def builder_thread(repo, body):
     refs = re.findall(r"\bRefs #(\d+)", body)
+    # A PR that also refs an open ticket is that ticket's: refs to closed (folded) issues are ignored.
+    refs = [ref for ref in refs if issue_record(SNAPSHOT, repo, ref) is not None] or refs
     receipts = json.load(open(RECEIPTS))
     for ref in refs:
         prefix = f"ticket:{repo}#{ref}:a"
@@ -705,18 +707,8 @@ def journal_once(event, repo, number, head, ledger, key, **fields):
 
 
 def journal_has_merged(repo, number):
-    path = journal.journal_path(time.time())
-    if not os.path.exists(path):
-        return False
-    with open(path) as handle:
-        for line in handle:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if row.get("event") in ("merged", "merged_outside_lane") and row.get("repo") == repo and row.get("pr") == number:
-                return True
-    return False
+    return any(row.get("event") in ("merged", "merged_outside_lane") and row.get("repo") == repo
+               and row.get("pr") == number for row in journal.recent_rows())
 
 
 def journal_merged(repo, number, head, ledger, **fields):
