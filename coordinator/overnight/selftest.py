@@ -7340,6 +7340,7 @@ def hot_file_guard():
         "## Design fit\nRequires: origin/main. Provides: fix.", "## Blocked by\nNone.",
         "## Acceptance and proof\nProof command: true", "## CI\nLocal.", "## Must not cause\nNothing.",
         "## Data/secrets and stop conditions\nNone.", "## Rollback\nRevert.", "## Gate\nAstra.", "## Finish\nReport.",
+        "## Standing instruction\n" + cfg["templateDefaults"]["Standing instruction"],
     ])
     issue = {"number": 2002, "title": "MO-2002 · Second hot-file ticket", "state": "OPEN", "body": body,
              "url": "https://github.com/shyamsivakumar/mac-ops/issues/2002",
