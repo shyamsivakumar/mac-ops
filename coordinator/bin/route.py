@@ -1,36 +1,44 @@
 import json
-import math
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import models
 
 
-def header_reset(failure, now):
+def rate_limit_response(failure, now):
     try:
         reply = json.loads(failure) if isinstance(failure, str) else failure
     except ValueError:
-        return None
+        return False, None
     if not isinstance(reply, dict):
-        return None
+        return False, None
     error = reply.get("error")
     if not any(str(container.get(key)) == "429"
                for container in (reply, error if isinstance(error, dict) else {})
                for key in ("status", "statusCode", "code")):
-        return None
+        return False, None
     headers = reply.get("headers") or (error.get("headers") if isinstance(error, dict) else None)
     if not isinstance(headers, dict):
-        return None
+        return True, None
     headers = {key.lower(): value for key, value in headers.items() if isinstance(key, str)}
-    for name, offset in (("retry-after", now), ("x-ratelimit-reset", 0)):
-        value = headers.get(name)
+    retry = headers.get("retry-after")
+    if isinstance(retry, str) and "," in retry:
+        try:
+            stamp = parsedate_to_datetime(retry)
+            retry = stamp.timestamp() - now if stamp.tzinfo is not None else None
+        except (ValueError, OverflowError, OSError):
+            retry = None
+    for value, offset in ((retry, now), (headers.get("x-ratelimit-reset"), 0)):
         if isinstance(value, bool):
             continue
         try:
             reset = offset + float(value)
-        except (TypeError, ValueError, OverflowError):
+            datetime.fromtimestamp(reset, timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
             continue
-        if math.isfinite(reset) and reset > now:
-            return reset
-    return None
+        if reset > now:
+            return True, reset
+    return True, None
 
 
 def on_refusal(selection, task_type, list_name, *, active_counts, allow):

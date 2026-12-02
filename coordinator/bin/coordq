@@ -1294,7 +1294,9 @@ def handle_build_launch_failure(item, failed_selection, failure, active_counts):
     payload = {"error": failure} if isinstance(failure, str) else failure
     q_word = quota_failure(payload)
     r_word = None if q_word else rate_limit_failure(payload)
-    reset = route.header_reset(failure, time.time())
+    limited, reset = route.rate_limit_response(failure, time.time())
+    if limited and not (q_word or r_word):
+        r_word = "HTTP 429"
     if reset is None and (q_word or r_word):
         reset = reported_reset(payload)
     if not q_word and not r_word and reset is None:

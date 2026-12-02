@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from email.utils import formatdate
 from pathlib import Path
 from unittest.mock import patch
 
@@ -105,9 +106,22 @@ class LaunchRefusalProof(unittest.TestCase):
         self.assertEqual(len(calls), coordq.MAX_ATTEMPTS)
         self.assertEqual([item["id"] for item in coordq.load()["failed"]], [1])
 
-    def test_limit_header_is_case_insensitive_and_malformed_reset_is_ignored(self):
-        with_header = json.dumps({"error": {"code": 429, "headers": {"X-RateLimit-Reset": str(RESET)}}})
-        self.assertEqual(coordq.route.header_reset(with_header, NOW), RESET)
-        bad_header = {"code": 429, "headers": {"x-ratelimit-reset": "nan", "retry-after": False}}
-        self.assertIsNone(coordq.route.header_reset({"code": 400, "headers": {"retry-after": "60"}}, NOW))
-        self.assertIsNone(coordq.route.header_reset(bad_header, NOW))
+    def test_limit_headers_accept_dates_and_ignore_invalid_values(self):
+        with_header = {"error": {"code": 429, "headers": {"X-RateLimit-Reset": str(RESET)}}}
+        self.assertEqual(coordq.route.rate_limit_response(json.dumps(with_header), NOW), (True, RESET))
+        date = formatdate(RESET, usegmt=True)
+        for headers in ({"Retry-After": date}, {"Retry-After": str(RESET - NOW)}):
+            self.assertEqual(coordq.route.rate_limit_response({"status": 429, "headers": headers}, NOW),
+                             (True, RESET))
+        invalid = {"code": 429, "headers": {"x-ratelimit-reset": "nan", "retry-after": "1e100"}}
+        self.assertEqual(coordq.route.rate_limit_response(invalid, NOW), (True, None))
+        self.assertEqual(coordq.route.rate_limit_response({"code": 400, "headers": {"retry-after": "60"}}, NOW),
+                         (False, None))
+
+    def test_structured_429_with_bad_reset_still_reroutes(self):
+        self.enqueue()
+        failure = json.dumps({"status": 429, "headers": {"Retry-After": "1e100"}})
+        answers = iter([(1, failure), (0, '{"threadId":"started"}')])
+        self.assertEqual(self.route_ids(self.drain(NOW, lambda *args: next(answers))), self.models[:2])
+        self.assertEqual(coordq.load()["items"], [])
+        self.assertFalse(coordq.load().get("failed"))

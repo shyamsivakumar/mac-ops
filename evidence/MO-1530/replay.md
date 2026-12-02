@@ -4,17 +4,17 @@
 
 Command: `python3 -m unittest tests.test_route_never_breaks_proof`
 
-Base `88bcad04b2dfc0cd9324c497ec561bae4e4aab10`, with the new test module copied into a detached checkout:
+Base `7c3f340ef9e81c57892091dd98271af2fe3f6495`, with the new test module copied into a detached checkout:
 
 ```text
 AttributeError: module 'coordq_route_proof' has no attribute 'route'
 AssertionError: Lists differ: ['router', 'cursor', 'terra'] != ['router', 'cursor', 'terra', 'sonnet', 'carbon']
 AssertionError: Lists differ: ['router', 'router'] != ['router', 'cursor']
-Ran 5 tests
-FAILED (failures=3, errors=1)
+Ran 6 tests
+FAILED (failures=4, errors=1)
 ```
 
-On the branch, the same command returns `Ran 5 tests` and `OK`. The test takes the delay from a December 2 Morph refusal format and uses fake launch replies against the real queue and provider block store.
+On the branch, the same command returns `Ran 6 tests` and `OK`. The test takes the delay from a December 2 Morph refusal format and uses fake launch replies against the real queue and provider block store.
 
 | Fixture | Result |
 | --- | --- |
@@ -22,7 +22,8 @@ On the branch, the same command returns `Ran 5 tests` and `OK`. The test takes t
 | Every route refused | The same item stays queued at 0 attempts. Zero launches before the reset. The Morph router starts at the reset. |
 | A preceding launch refuses | The completed send runs once. The preceding launch moves from Morph router to Cursor. The final send runs once. |
 | Invalid project ID | The failure still consumes the normal three attempts. |
-| HTTP 429 header | An absolute reset is accepted. A malformed reset and a header attached to HTTP 400 are ignored. |
+| HTTP 429 header | An absolute reset, an HTTP date and relative seconds are accepted. Oversized and malformed resets and a header attached to HTTP 400 are ignored. |
+| HTTP 429 with an oversized reset | The first route refuses and the second starts. Zero dropped items. |
 
 ## December 2 records
 
