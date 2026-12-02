@@ -546,7 +546,7 @@ def selection_from_model(value, task_type="fix"):
     raw = value.strip() if isinstance(value, str) else ""
     if not raw or (":" in raw and "/" not in raw.split(":", 1)[0]): return model_list.selection_of(raw) if raw else None
     for ln in ("build", "fix", "panel", "review"):
-        for e in model_list.entries(ln):
+        for e in sorted(model_list.entries(ln), key=model_list.is_router):
             if ln == "review" and e["selection"]["instanceId"] == "openai-api": continue
             if model_list.is_router(e) and any(m == raw or m.rsplit("/", 1)[-1] == raw.rsplit("/", 1)[-1] for m in model_list.chain_models(e)): return model_list.selection_for(e, task_type)
             if e["selection"]["model"] == raw or e["selection"]["model"].rsplit("/", 1)[-1] == raw.rsplit("/", 1)[-1]: return e["selection"]
@@ -3099,7 +3099,7 @@ def reviewer_model(models, key=None, exclude_vendors=()):
 _DEFAULT_REVIEWER_MODEL = reviewer_model
 
 
-GATE_ORDER = ("openai", "anthropic")
+GATE_ORDER = ("openai", "anthropic", "google")
 LAST_REVIEW_MODELS = None
 LAST_MODEL_TABLE = None
 

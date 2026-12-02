@@ -178,9 +178,9 @@ class RouterFailFastProofTests(unittest.TestCase):
         self.assertIn("\tconst entry = picked?.entry;\n", once)
         self.assertNotIn("soonestRateLimited(name, ctx)", once)
         self.assertIn("morph/morph-dsv41flash-1017:medium", once)
-        self.assertNotIn("morph/morph-kimik31", once)
+        self.assertIn("antigravity-acp/gemini-4-neon:medium", once)
 
-    def test_generated_router_cools_morph_chain_and_fails_fast_under_bun(self):
+    def test_generated_router_cools_chain_and_fails_fast_under_bun(self):
         bun = _find_bun()
         routes, identities = ic.checkout_pi_models(ROOT)
         rendered = ic.task_router_text(SAMPLE_ROUTER, routes, identities)
@@ -205,24 +205,26 @@ const ctx = {
 const err429 = '429: {"message":"Service temporarily overloaded","type":"rate_limit_error","code":"service_overloaded"}';
 const r0 = virtual.standard.route({ model: { id: "standard" }, reason: "initial" }, ctx);
 const r1 = virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r0.model, message: { errorMessage: err429 } } }, ctx);
+const r2 = virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r1.model, message: { errorMessage: err429 } } }, ctx);
+const r3 = virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r2.model, message: { errorMessage: err429 } } }, ctx);
 let exhaustedError = "";
 try {
-	virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r1.model, message: { errorMessage: err429 } } }, ctx);
+	virtual.standard.route({ model: { id: "standard" }, reason: "retry", failed: { model: r3.model, message: { errorMessage: err429 } } }, ctx);
 } catch (err: any) {
 	exhaustedError = String(err?.message ?? err);
 }
-console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id], exhaustedError }));
+console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id, r2.model.id, r3.model.id], exhaustedError }));
 """
             )
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             proc = subprocess.run([bun, "run", str(harness)], capture_output=True, text=True, env=env, check=True)
             result = json.loads(proc.stdout.strip())
-            self.assertEqual(result["picked"], ["morph-dsv41flash", "morph-dsv41flash-1017"])
+            self.assertEqual(result["picked"], ["morph-dsv41flash", "morph-dsv41flash-1017", "morph-kimik31", "gemini-4-neon"])
             self.assertIn("task/standard has no usable model left", result["exhaustedError"])
 
             blocked_file = queue / "providers-blocked.json"
             data = json.loads(blocked_file.read_text())
-            for ident in ("pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"):
+            for ident in ("pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"):
                 entry = data["blocked"][ident]
                 self.assertIs(entry["cooldown"], True)
                 self.assertEqual(entry["strikes"], 1)
@@ -233,12 +235,12 @@ console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id], exhaustedError 
             with patch.dict(os.environ, {"COORDQ_DIR": str(queue), "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
                 self.assertEqual(
                     models.blocked_identities(),
-                    {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"},
+                    {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"},
                 )
                 future_due = models.due_cooldown_probes(now=time.time() + 200)
                 self.assertEqual(
                     future_due,
-                    ["pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"],
+                    ["pi:gemini-4-neon", "pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"],
                 )
 
     def test_shared_blocks_preserves_manual_quota_and_corrupt_files(self):
@@ -286,6 +288,8 @@ console.log(JSON.stringify({ exhaustedError }));
                 "blocked": {
                     "pi:morph-dsv41flash": {"reason": "manual hold"},
                     "pi:morph-dsv41flash-1017": {"blocked_at": past - 3600, "expires_at": past},
+                    "pi:morph-kimik31": {"reason": "manual hold"},
+                    "pi:gemini-4-neon": {"reason": "manual hold"},
                 }
             }
             blocked_file.write_text(json.dumps(seed))

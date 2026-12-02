@@ -94,8 +94,11 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         explicit = {**args, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}}
         self.assertIsNone(self.q.rebalance_launch_args(explicit, {"codex:gpt-6.2-sol": 2}))
 
-    def test_orb_risky_rebalance_skips_neon_and_cursor(self):
+    def test_orb_risky_rebalance_picks_neon_and_skips_cursor(self):
         args = {"projectId": "mcp:alpha", "taskType": "risky", "title": "SRW-2006 build"}
+        rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
+        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
+        models.block_provider(rebalanced["modelSelection"], reason="unavailable")
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
         rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2})
@@ -233,7 +236,8 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertEqual(picked.call_args.args[1], "morph/morph-dsv41flash-1017")
         self.assertEqual(orb_bridge.registry()[1]["T-m2"]["selectionModel"], "task/standard")
 
-        models.cool_provider(models.selection_of("pi:morph-dsv41flash-1017"), reason="service_overloaded")
+        for identity in ("pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"):
+            models.cool_provider(models.selection_of(identity), reason="service_overloaded")
         with patch.object(orb_bridge.orb, "launch") as picked:
             code, message = orb_bridge.call(
                 "t3_thread_launch",
@@ -242,7 +246,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                 project,
             )
         self.assertEqual(code, 1)
-        self.assertIn("all Morph models for build:standard are blocked", message)
+        self.assertIn("all router models for build:standard are blocked", message)
         picked.assert_not_called()
 
         resolved_model, err = orb_bridge.amp_model({"instanceId": "router", "model": "task/standard"}, explicit=True)

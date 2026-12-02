@@ -52,7 +52,7 @@ class BlockProviderTest(unittest.TestCase):
         self.file.write_text(json.dumps({"blocked": {
             "cursor:default": {"reason": "x", "expires_at": 5000},
             "codex:gpt-6.2-sol": {"blocked_at": 100, "expires_at": 5000},
-            "openai-api:gpt-6.2-astra": {"blocked_at": 900, "expires_at": 5000},
+            "openai-api:gpt-6.2-sol": {"blocked_at": 900, "expires_at": 5000},
             "codex:gpt-6.1-terra": {"by": "manual"},
         }}))
         self.assertEqual(models.stale_blocks(200, now=1000), ["codex:gpt-6.2-sol", "cursor:default"])
@@ -62,11 +62,11 @@ class BlockProviderTest(unittest.TestCase):
     def test_until_only_entry_stays_past_its_until(self):
         # MO-1447: expired until-only entry is dropped on read; active until-only entry still blocks.
         self.file.write_text(json.dumps({"blocked": {
-            "openai-api:gpt-6.2-astra": {"by": "provider_block", "until": stamp(160)},
+            "openai-api:gpt-6.2-sol": {"by": "provider_block", "until": stamp(160)},
         }}))
         with patch.object(models.time, "time", return_value=100):
-            self.assertEqual(models.blocked_identities(), {"openai-api:gpt-6.2-astra"})
-            self.assertEqual(models.stale_blocks(0, now=100), ["openai-api:gpt-6.2-astra"])
+            self.assertEqual(models.blocked_identities(), {"openai-api:gpt-6.2-sol"})
+            self.assertEqual(models.stale_blocks(0, now=100), ["openai-api:gpt-6.2-sol"])
         with patch.object(models.time, "time", return_value=161):
             self.assertEqual(models.blocked_identities(), set())
             self.assertEqual(models.stale_blocks(0, now=161), [])
@@ -103,24 +103,24 @@ class BlockProviderTest(unittest.TestCase):
 
     def test_written_entry_carries_a_numeric_expires_at(self):
         self.file.write_text(json.dumps({"blocked": {
-            "openai-api:gpt-6.2-astra": {"by": "provider_block", "until": stamp(160)},
+            "openai-api:gpt-6.2-sol": {"by": "provider_block", "until": stamp(160)},
         }}))
-        models.block_provider(pick("openai-api", "openai/gpt-6.2-astra"), 900, now=100)
-        entry = self.blocked()["openai-api:gpt-6.2-astra"]
+        models.block_provider(pick("openai-api", "openai/gpt-6.2-sol"), 900, now=100)
+        entry = self.blocked()["openai-api:gpt-6.2-sol"]
         self.assertEqual(entry["expires_at"], 900)
         self.assertIsInstance(entry["expires_at"], (int, float))
 
     def test_a_longer_until_only_block_is_not_shortened_by_a_write(self):
         self.file.write_text(json.dumps({"blocked": {
-            "openai-api:gpt-6.2-astra": {"until": stamp(900)},
+            "openai-api:gpt-6.2-sol": {"until": stamp(900)},
         }}))
-        models.block_provider(pick("openai-api", "openai/gpt-6.2-astra"), 160, now=100)
-        self.assertEqual(self.blocked()["openai-api:gpt-6.2-astra"], {"until": stamp(900)})
+        models.block_provider(pick("openai-api", "openai/gpt-6.2-sol"), 160, now=100)
+        self.assertEqual(self.blocked()["openai-api:gpt-6.2-sol"], {"until": stamp(900)})
 
     def test_an_expired_until_only_entry_is_kept_on_write(self):
         # MO-1447: expired until-only entries are dropped rather than kept forever.
         self.file.write_text(json.dumps({"blocked": {
-            "openai-api:gpt-6.2-astra": {"until": stamp(50)},
+            "openai-api:gpt-6.2-sol": {"until": stamp(50)},
         }}))
         models.block_provider(pick("codex", "gpt-6.2-sol"), 160, now=100)
         self.assertEqual(set(self.blocked()), {"codex:gpt-6.2-sol"})
@@ -183,7 +183,7 @@ class RiskyRoutingOrderTest(unittest.TestCase):
             self.assertEqual(ordered[2]["selection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
             self.assertEqual(ordered[2]["vendor"], "anthropic")
 
-    def test_standard_types_and_fixes_and_reviews_and_no_kimi(self):
+    def test_standard_types_fixes_and_review_order(self):
         for task_type in ("standard", "chore", "quick", "ui", "research"):
             self.assertEqual(
                 [e["id"] for e in models.in_order("build", task_type=task_type)],
@@ -193,24 +193,25 @@ class RiskyRoutingOrderTest(unittest.TestCase):
             ordered = models.in_order("fix", task_type=task_type)
             self.assertEqual([e["id"] for e in ordered], ["sol-max", "router", "cursor", "sonnet", "carbon"])
             self.assertEqual(ordered[0]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
-        # Reviews run on Astra only (2026-11-30); Opus is the fallback.
         self.assertEqual(
             [e["id"] for e in models.entries("review")],
-            ["astra-api", "astra-sub", "opus-api", "opus-sub"],
+            ["sol-api", "sol-sub", "opus-api", "opus-sub", "neon", "carbon"],
         )
         self.assertEqual(
             [e["id"] for e in models.reviewers(["gpt-6.2-sol"], blocked=set())],
-            ["opus-api", "opus-sub"],
+            ["opus-api", "opus-sub", "neon", "carbon"],
         )
         for builder in ("gemini-4-neon", "morph/morph-kimik31", "grok-4.7"):
-            self.assertEqual(models.reviewers([builder], blocked=set())[0]["id"], "astra-api")
+            self.assertEqual(models.reviewers([builder], blocked=set())[0]["id"], "sol-api")
         for list_name in ("build", "fix"):
             router = models.router_entry(list_name)
             for chain in router["chains"].values():
-                self.assertEqual(chain, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
+                self.assertEqual(chain, [
+                    "morph/morph-dsv41flash", "morph/morph-dsv41flash-1017",
+                    "morph/morph-kimik31", "antigravity-acp/gemini-4-neon",
+                ])
         for entry in models.entries("review"):
             self.assertNotIn("kimik31", str(entry).lower())
-        # No per-key rotation: every key gets Astra first, so Opus runs only as a fallback.
         seen_vendors = {
             models.reviewers([], blocked=set(), key=f"gate:o/r#{i}:head{i}")[0]["vendor"]
             for i in range(60)

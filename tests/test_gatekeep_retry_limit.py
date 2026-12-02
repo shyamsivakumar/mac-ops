@@ -33,9 +33,9 @@ BUILDER_RUNS = [{"executedModel": "minimax/MiniMax-M3.1-Flash"}]
 # The gate died for a reviewer-side reason: no message, so no verdict. The
 # thread records the gate model coordq launches, which gatekeep requires before
 # it treats a dead gate as retryable; setUpModule checks it against coordq.
-ASTRA_GATE = {"providerInstanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+SOL_GATE = {"providerInstanceId": "openai-api", "model": "openai/gpt-6.2-sol"}
 LAST_GATE = {"providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5"}
-DEAD_GATE = {"thread": {"status": "failed", **ASTRA_GATE},
+DEAD_GATE = {"thread": {"status": "failed", **SOL_GATE},
              "items": [{"type": "user_message", "text": "review"}],
              "recentRuns": [{"executedModel": None}]}
 DEAD_LAST_GATE = {"thread": {"status": "failed", **LAST_GATE},
@@ -65,10 +65,10 @@ def setUpModule():
     os.environ["COORDQ_DIR"] = QUEUE_DIR
     os.environ["COORDINATOR_MODELS"] = str(ROOT / "coordinator" / "models.json")
     coordq = load_coordq()
-    launched = {"instanceId": ASTRA_GATE["providerInstanceId"], "model": ASTRA_GATE["model"]}
+    launched = {"instanceId": SOL_GATE["providerInstanceId"], "model": SOL_GATE["model"]}
     first_review = coordq.model_list.entries("review")[0]["selection"]
     if first_review != launched:
-        raise AssertionError(f"ASTRA_GATE drifted from the first review entry: {first_review}")
+        raise AssertionError(f"SOL_GATE drifted from the first review entry: {first_review}")
 
 
 def tearDownModule():
@@ -255,7 +255,7 @@ class GateRetryOnceTest(RetryLimitBase):
 
     def report(self, text, status="completed"):
         coordq.call = lambda tool, args, rules=None: (
-            0, json.dumps({"thread": {"status": status, **ASTRA_GATE},
+            0, json.dumps({"thread": {"status": status, **SOL_GATE},
                            "items": [{"type": "assistant_message", "text": text}]}))
 
     def test_only_a_last_line_verdict_is_a_verdict(self):

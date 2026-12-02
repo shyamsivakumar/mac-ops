@@ -404,7 +404,7 @@ def with_orbs(text, receipts, args):
 
 
 def _router_amp_model(route, gate=False, list_name="build", ignore_blocked=False):
-    if gate: return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-astra", None
+    if gate: return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-sol", None
     if os.environ.get("ORB_BUILDER_MODEL"): return os.environ["ORB_BUILDER_MODEL"], None
     try: import models as model_list
     except ImportError: return "morph/morph-dsv41flash", None
@@ -413,7 +413,7 @@ def _router_amp_model(route, gate=False, list_name="build", ignore_blocked=False
         blocked = set() if ignore_blocked else model_list.blocked_identities()
         chain = (entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()
         step = next((s for s in chain if model_list.pi_identity(s) not in blocked), None)
-        if step or chain: return (step, None) if step else (None, f"all Morph models for {list_name}:{route} are blocked")
+        if step or chain: return (step, None) if step else (None, f"all router models for {list_name}:{route} are blocked")
     return "morph/morph-dsv41flash", None
 
 
@@ -423,7 +423,12 @@ def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_b
     if not model or model.startswith("task/"):
         model, err = _router_amp_model(model.split("/", 1)[1] if model.startswith("task/") else "standard", gate=gate, list_name=list_name, ignore_blocked=ignore_blocked)
         if err: return None, err
-    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
+    if model.startswith(("antigravity-acp/", "antigravity/")):
+        model = "google-vertex/" + model.split("/", 1)[1]
+    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai", "gemini": "google-vertex"}.get(model.split("-", 1)[0], "") + "/" + model
+    gemini_ok = {"google-vertex/gemini-4-neon"} | ({"google-vertex/gemini-4-carbon"} if gate or list_name == "review" else set())
+    if model.startswith("google-vertex/"):
+        return (model, None) if model in gemini_ok else (None, f"caller model {model!r} is not available on Amp")
     if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
         return None, f"caller model {model!r} is not available on Amp"
     return model, None

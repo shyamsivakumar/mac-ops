@@ -25,19 +25,27 @@
       "chains": {
         "standard": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ],
         "rca": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ],
         "risky": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ],
         "design": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ]
       }
     },
@@ -177,19 +185,27 @@
       "chains": {
         "standard": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ],
         "rca": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ],
         "risky": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ],
         "design": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017"
+          "morph/morph-dsv41flash-1017",
+          "morph/morph-kimik31",
+          "antigravity-acp/gemini-4-neon"
         ]
       }
     },
@@ -217,18 +233,18 @@
   ],
   "review": [
     {
-      "id": "astra-api",
+      "id": "sol-api",
       "selection": {
         "instanceId": "openai-api",
-        "model": "openai/gpt-6.2-astra"
+        "model": "openai/gpt-6.2-sol"
       },
       "vendor": "openai"
     },
     {
-      "id": "astra-sub",
+      "id": "sol-sub",
       "selection": {
         "instanceId": "codex",
-        "model": "gpt-6.2-astra"
+        "model": "gpt-6.2-sol"
       },
       "vendor": "openai"
     },
@@ -247,6 +263,16 @@
         "model": "claude-opus-5-5"
       },
       "vendor": "anthropic"
+    },
+    {
+      "id": "neon",
+      "selection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+      "vendor": "google"
+    },
+    {
+      "id": "carbon",
+      "selection": {"instanceId": "antigravity", "model": "gemini-4-carbon"},
+      "vendor": "google"
     }
   ],
   "panel": [
@@ -289,9 +315,9 @@
     "stats": {}
   },
   "rules": {
-    "every build type (standard, risky, design, large, ui, research, rca, chore)": "use the build list across all 5 subscriptions with soft maxConcurrent caps: risky, rca, design and hard lead with Sol max, Neon, Opus, then the 2-model Morph router (dsv41flash -> dsv41flash-1017), then Cursor; quick, chore, standard, ui and research run the 2-model Morph router first, then Cursor, Terra, Sonnet, Carbon",
-    "fix and finish rounds": "use the fix list across all 5 subscriptions: Sol max first, then the 2-model Morph router, then Cursor, Sonnet, Carbon",
-    "reviewer vendor must differ from the builder's executed vendor": "skip review entries of the same vendor. Reviews run on Astra only (Shyam, 2026-11-30); Opus is the fallback only when Astra is blocked or the builder is OpenAI. Kimi K3.1, Neon and Grok were removed after Kimi gates died on Morph's 24,290 uncached input tokens per minute limit (40 of 76 runs in 30 hours, each first request about 45k tokens)",
+    "every build type (standard, risky, design, large, ui, research, rca, chore)": "use the build list across all 5 subscriptions with soft maxConcurrent caps: risky, rca, design and hard lead with Sol max, Neon, Opus, then the router (dsv41flash -> dsv41flash-1017 -> kimik31 -> gemini-4-neon), then Cursor; quick, chore, standard, ui and research run the router first, then Cursor, Terra, Sonnet, Carbon",
+    "fix and finish rounds": "use the fix list across all 5 subscriptions: Sol max first, then the router, then Cursor, Sonnet, Carbon",
+    "reviewer vendor must differ from the builder's executed vendor": "skip review entries of the same vendor. Try Sol API, Sol subscription, Opus API, Opus subscription, then Gemini Neon and Carbon.",
     "a provider that fails with no credits, usage limit or auth": "is skipped for all callers until its hourly probe answers",
     "builder:<id> label": "tries that entry first, then the list",
     "panel": "runs only when Shyam asks for one (Fable on request); nothing starts a panel on its own",

@@ -147,7 +147,7 @@ class OrbBridgeTests(unittest.TestCase):
 
 
     def test_router_task_aliases_reach_role_models(self):
-        for title, expected in (("ticket:SRW#1907", "morph/morph-dsv41flash"), ("gate:SRW#1", "openai/gpt-6.2-astra")):
+        for title, expected in (("ticket:SRW#1907", "morph/morph-dsv41flash"), ("gate:SRW#1", "openai/gpt-6.2-sol")):
             with patch.object(bridge.orb, "launch", return_value={"threadId": "T-router"}) as picked:
                 bridge.call("t3_thread_launch", {"title": title, "message": "probe", "projectId": "p1",
                                                  "modelSelection": {"instanceId": "router", "model": "task/standard"}}, self.project)

@@ -159,7 +159,7 @@ def start_routing():
     labels_cfg = {"labels": {"stage": ["todo"], "type": ["standard"], "priority": ["1"]}}
     exact(ticket.label_problems(labels_cfg, {"stage": ["todo"], "type": ["standard"],
                                              "priority": ["1"], "builder": ["kimi"], "reviewer": []}), [])
-    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
+    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"}
     for kind, walk in [("standard", ["cursor", "terra", "sonnet", "carbon"]), ("risky", ["sol", "neon", "opus", "cursor"])]:
         blocked = set(morph)
         for expected_id in walk:
@@ -2074,7 +2074,7 @@ def consolidation_guard():
     ticket = load_ticket()
     cfg = {}
     item = {"body": "Implement the scoped fixture. Report leftover work in the PR.",
-            "url": "https://fixture/issue/1", "reviewerAlias": "astra-api"}
+            "url": "https://fixture/issue/1", "reviewerAlias": "sol-api"}
     builder = ticket.assemble_brief(cfg, item, "fixture-run", {"comments": []})
     gate = ticket.gate_brief("fixture/repo", {"key": "FIX"}, 1, 2,
                              "a" * 40, "main", False, False)
@@ -5117,10 +5117,11 @@ def router_build():
     # The router entry is blocked only when every Morph identity it covers is.
     router = lane.model_list.router_entry("build")
     exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
-    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}), True)
+    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"}), True)
     exact(lane.model_list.selection_identities({"instanceId": "router", "model": "task/standard"}),
-          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"})
-    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
+          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"})
+    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017",
+                                            "morph/morph-kimik31", "antigravity-acp/gemini-4-neon"])
     # MO-1447: an explicit model is kept for review launches too unless blocked or refused by guards.
     resolved, refusal = queue.with_model({"taskType": "review",
                                           "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
@@ -5128,30 +5129,24 @@ def router_build():
 
 
 def router_blocked():
-    """A router entry with every Morph identity blocked falls to the next entry.
-
-    The shared provider store blocks one identity per Morph model, so the
-    router is out only when both are blocked; then the build list continues
-    on Cursor, Terra, Sonnet and Carbon.
-    """
     import lane_driver as lane
     queue = load_coordq()
-    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
-    exact(lane.model_list.first_available("build", None, both, "standard")["id"], "cursor")
-    exact(lane.model_list.first_available("build", None, both, "rca")["id"], "sol")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol"}, "rca")["id"], "neon")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon"}, "rca")["id"], "opus")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon", "claudeAgent:claude-opus-5-5"}, "rca")["id"], "cursor")
-    exact(lane.model_list.first_available("fix", None, both, "fix")["id"], "sol-max")
-    exact(lane.model_list.first_available("fix", None, both | {"codex:gpt-6.2-sol"}, "fix")["id"], "cursor")
+    router_ids = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"}
+    exact(lane.model_list.first_available("build", None, router_ids, "standard")["id"], "cursor")
+    exact(lane.model_list.first_available("build", None, router_ids, "rca")["id"], "sol")
+    exact(lane.model_list.first_available("build", None, router_ids | {"codex:gpt-6.2-sol"}, "rca")["id"], "neon")
+    exact(lane.model_list.first_available("build", None, router_ids | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon"}, "rca")["id"], "opus")
+    exact(lane.model_list.first_available("build", None, router_ids | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon", "claudeAgent:claude-opus-5-5"}, "rca")["id"], "cursor")
+    exact(lane.model_list.first_available("fix", None, router_ids, "fix")["id"], "sol-max")
+    exact(lane.model_list.first_available("fix", None, router_ids | {"codex:gpt-6.2-sol"}, "fix")["id"], "cursor")
     # One blocked Morph model leaves the router in place.
     exact(lane.model_list.first_available("build", None, {"pi:morph-dsv41flash"}, "standard")["id"], "router")
     # A quick task walks Terra, Sonnet and Carbon once Morph and Cursor are out.
-    exact(lane.model_list.first_available("build", None, both | {"cursor:default"}, "quick")["id"], "terra")
-    exact(lane.model_list.first_available("build", None, both | {"cursor:default", "codex:gpt-6.1-terra"}, "quick")["id"], "sonnet")
-    exact(lane.model_list.first_available("build", None, both | {"cursor:default", "codex:gpt-6.1-terra", "claudeAgent:claude-sonnet-5-5"}, "quick")["id"], "carbon")
+    exact(lane.model_list.first_available("build", None, router_ids | {"cursor:default"}, "quick")["id"], "terra")
+    exact(lane.model_list.first_available("build", None, router_ids | {"cursor:default", "codex:gpt-6.1-terra"}, "quick")["id"], "sonnet")
+    exact(lane.model_list.first_available("build", None, router_ids | {"cursor:default", "codex:gpt-6.1-terra", "claudeAgent:claude-sonnet-5-5"}, "quick")["id"], "carbon")
     # The CLI lookup behind `models.py first build` skips a blocked router too.
-    with patch.object(lane.model_list, "blocked_identities", return_value=both):
+    with patch.object(lane.model_list, "blocked_identities", return_value=router_ids):
         exact(lane.model_list.first_other("build")["id"], "cursor")
     # A dead run on a usage limit skips the router entry, so Cursor gets the next attempt.
     thread = {"providerInstanceId": "router", "model": "task/standard"}
@@ -5160,7 +5155,7 @@ def router_blocked():
     # The same payload resolves to Cursor from a temp providers-blocked.json.
     with tempfile.TemporaryDirectory() as scratch:
         store = Path(scratch) / lane.model_list.BLOCKED_FILE
-        store.write_text(json.dumps({"blocked": {key: {"expires_at": 4102444800} for key in both}}))
+        store.write_text(json.dumps({"blocked": {key: {"expires_at": 4102444800} for key in router_ids}}))
 
         def from_store():
             return {key for key, entry in lane.model_list.read_blocked_file(str(store))["blocked"].items()
@@ -5168,7 +5163,7 @@ def router_blocked():
 
         with patch.dict(os.environ, {"COORDQ_DIR": scratch}), \
              patch.object(lane.model_list, "blocked_identities", side_effect=from_store):
-            exact(from_store(), both)
+            exact(from_store(), router_ids)
             resolved, refusal = queue.with_model({"taskType": "standard"})
     exact(refusal, None)
     exact(resolved["modelSelection"], {"instanceId": "cursor", "model": "default"})
