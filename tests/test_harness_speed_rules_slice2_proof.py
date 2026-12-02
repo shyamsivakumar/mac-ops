@@ -74,7 +74,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
             txt_web = self.q.gate_sizes("shyamsivakumar/alpha-agent", 701)
         self.assertEqual(ev_web["size"], "ok")
         self.assertTrue(ev_web["newWebOnly"])
-        self.assertIn("guidance 300 lines, 3 files", txt_web)
+        self.assertIn("guidance 150 lines, 3 files", txt_web)
         self.assertIn("never re-cut for size", txt_web)
 
         with patch.object(self.q, "gh_json", return_value=big_backend):
@@ -90,7 +90,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
             txt_mo = self.q.gate_sizes("shyamsivakumar/mac-ops", 703)
         self.assertEqual(ev_mo["size"], "recut")
         self.assertFalse(ev_mo["newWebOnly"])
-        self.assertIn("caps 300 lines, 3 files", txt_mo)
+        self.assertIn("caps 150 lines, 3 files", txt_mo)
         self.assertNotIn("never re-cut for size", txt_mo)
         done = subprocess.CompletedProcess([], 0, json.dumps({"state": "failure", "context": "mac-ops/size"}), "")
         with patch.object(self.q.gh_gateway, "run", return_value=done):

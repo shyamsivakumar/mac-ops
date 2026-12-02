@@ -97,6 +97,6 @@
   "openOnlySections": ["Failure behavior", "Empirical proof"],
   "limits": {
     "maxCodeFiles": 3,
-    "maxCodeLines": 300
+    "maxCodeLines": 150
   }
 }

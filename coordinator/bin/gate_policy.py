@@ -82,33 +82,32 @@ def counted_code_file(f):
     return True
 
 
-def moved_lines(files):
-    """Lines a PR only moves: added lines whose text also appears among its deleted lines.
+def _patch_lines(f, sign):
+    return [line[1:].strip() for line in (f.get("patch") or "").splitlines()
+            if line.startswith(sign) and not line.startswith(sign * 3) and line[1:].strip()]
 
-    A pure-move split adds each moved line in the new file and deletes it from the old one,
-    so counting both would charge a move twice. Read from the per-file patches; files
-    without a patch count in full."""
-    added, deleted = [], {}
+
+def moved_lines(files):
+    """Added non-blank lines whose text is also among the PR's deleted lines: a move, not new code."""
+    deleted = {}
     for f in files:
-        if not counted_code_file(f):
-            continue
-        for line in (f.get("patch") or "").splitlines():
-            if line.startswith("+") and not line.startswith("+++") and line[1:].strip():
-                added.append(line[1:].strip())
-            elif line.startswith("-") and not line.startswith("---") and line[1:].strip():
-                deleted[line[1:].strip()] = deleted.get(line[1:].strip(), 0) + 1
+        for text in _patch_lines(f, "-"):
+            deleted[text] = deleted.get(text, 0) + 1
     moved = 0
-    for text in added:
-        if deleted.get(text):
-            deleted[text] -= 1
-            moved += 1
+    for f in files:
+        for text in _patch_lines(f, "+"):
+            if deleted.get(text):
+                deleted[text] -= 1
+                moved += 1
     return moved
 
 
 def code_size(files):
-    """Counted code lines (new lines only: a moved line is not counted on either side) and code files."""
+    """Counted code lines are new lines only (Shyam, 2026-12-02): added non-blank lines minus lines the PR only
+    moves. Deleted lines are not charged. A file without a patch counts all its additions."""
     code = [f for f in files if counted_code_file(f)]
-    return sum(f["additions"] + f["deletions"] for f in code) - 2 * moved_lines(code), len(code)
+    added = sum(len(_patch_lines(f, "+")) if f.get("patch") is not None else f["additions"] for f in code)
+    return added - moved_lines([f for f in code if f.get("patch") is not None]), len(code)
 
 
 def size_numbers(files):
