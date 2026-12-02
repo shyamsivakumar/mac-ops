@@ -277,7 +277,7 @@ class TwoLanesProofTests(unittest.TestCase):
         self.assertLess(action_at[("pr", merge_repo)] - t0, deadline * 0.8)
         self.assertEqual(ledger.get("_item_failures"), 1)
 
-        # 2) Standalone merge_passes(): hang in one merge repo does not delay another repo's merge.
+        # 2) merge_pass hang on one merge repo does not delay another repo's merge in run_pass.
         merge_gate = self._new_gate()
         merged_at = {}
         t0 = time.monotonic()
@@ -290,17 +290,28 @@ class TwoLanesProofTests(unittest.TestCase):
 
         m_ledger = {}
         with patch.object(lane, "REPO_WORKER_DEADLINE", deadline), \
+             patch.object(lane, "LANE_REPOS", []), \
              patch.object(lane, "MERGE_REPOS", [hung_repo, fast_repo]), \
              patch.object(lane.gate_policy, "LANE_REPOS", ()), \
+             patch.object(lane, "DRY", False), \
+             patch.object(lane, "watchdog"), \
+             patch.object(lane, "drift_ff"), \
+             patch.object(lane, "board_snapshot", return_value={"tickets": [], "repos": {}}), \
+             patch.object(lane, "stall_receipts", return_value={}), \
+             patch.object(lane, "recover_dead_runs"), \
              patch.object(lane, "merge_pass", side_effect=fake_merge_pass), \
+             patch.object(lane, "pr_pass"), \
+             patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(io.StringIO()):
-            lane.merge_passes(m_ledger)
+            lane.STALL_STATE = {}
+            with self.assertRaises(RuntimeError):
+                lane.run_pass(m_ledger)
         self.assertIn(fast_repo, merged_at)
         self.assertLess(merged_at[fast_repo] - t0, deadline * 0.8)
         self.assertEqual(m_ledger.get(f"merged:{fast_repo}"), "ok")
         self.assertEqual(m_ledger.get("_item_failures"), 1)
 
-        # 3) Standalone pr_passes(): hang in one merge repo does not delay another repo's pr_pass.
+        # 3) pr_pass hang on one merge repo does not delay another repo's pr_pass in run_pass.
         pr_gate = self._new_gate()
         pr_at = {}
         t1 = time.monotonic()
@@ -316,9 +327,19 @@ class TwoLanesProofTests(unittest.TestCase):
              patch.object(lane, "LANE_REPOS", []), \
              patch.object(lane, "MERGE_REPOS", [hung_repo, fast_repo]), \
              patch.object(lane.gate_policy, "LANE_REPOS", ()), \
+             patch.object(lane, "DRY", False), \
+             patch.object(lane, "watchdog"), \
+             patch.object(lane, "drift_ff"), \
+             patch.object(lane, "board_snapshot", return_value={"tickets": [], "repos": {}}), \
+             patch.object(lane, "stall_receipts", return_value={}), \
+             patch.object(lane, "recover_dead_runs"), \
+             patch.object(lane, "merge_pass"), \
              patch.object(lane, "pr_pass", side_effect=fake_pr_pass), \
+             patch.object(lane, "check_experiments"), \
              contextlib.redirect_stdout(io.StringIO()):
-            lane.pr_passes(p_ledger)
+            lane.STALL_STATE = {}
+            with self.assertRaises(RuntimeError):
+                lane.run_pass(p_ledger)
         self.assertIn(fast_repo, pr_at)
         self.assertLess(pr_at[fast_repo] - t1, deadline * 0.8)
         self.assertEqual(p_ledger.get(f"pr:{fast_repo}"), "ok")
@@ -327,9 +348,11 @@ class TwoLanesProofTests(unittest.TestCase):
     def test_board_snapshot_cache_miss_hang_is_bounded_and_other_repo_finishes(self):
         hung_repo = "o/snap-hung"
         fast_repo = "o/snap-fast"
+        merge_repo = "o/snap-merge"
         snap_gate = self._new_gate()
         fast_read_at = {}
         fast_acted = []
+        action_at = {}
         deadline = 0.25
 
         def fake_read_json(cmd, fresh=False):
@@ -346,40 +369,61 @@ class TwoLanesProofTests(unittest.TestCase):
                          "baseRefName": "main", "headRefOid": "c" * 40, "body": "Refs #7"}]
             return []
 
+        def fake_act(r, n, wl):
+            action_at["act"] = time.monotonic()
+            fast_acted.append((r, n))
+            wl[f"merged:{r}#{n}"] = "ok"
+            return f"#{n}: merged"
+
         ledger = {}
         buf = io.StringIO()
+        patches = [
+            patch.object(lane, "REPO_WORKER_DEADLINE", deadline),
+            patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]),
+            patch.object(lane, "MERGE_REPOS", [merge_repo]),
+            patch.object(lane.gate_policy, "LANE_REPOS", ()),
+            patch.object(lane, "ORDER", {}),
+            patch.object(lane, "CFG", {
+                hung_repo: {"key": "SH", "projectId": "p1"},
+                fast_repo: {"key": "SF", "projectId": "p2"},
+                merge_repo: {"key": "SM", "projectId": "p3"},
+            }),
+            patch.object(lane, "DRY", False),
+            patch.object(lane, "watchdog"),
+            patch.object(lane, "drift_ff"),
+            patch.object(lane, "read_json", side_effect=fake_read_json),
+            patch.object(lane, "busy", return_value=""),
+            patch.object(lane, "stall_receipts", return_value={}),
+            patch.object(lane, "recover_dead_runs"),
+            patch.object(lane, "settle_merged_prs"),
+            patch.object(lane, "act_on_pr", side_effect=fake_act),
+            patch.object(lane, "merge_pass", side_effect=lambda r, wl: action_at.setdefault("merge", time.monotonic())),
+            patch.object(lane, "pr_pass"),
+            patch.object(lane, "unstick", return_value="nothing ready"),
+            patch.object(lane, "check_experiments"),
+            contextlib.redirect_stdout(buf),
+        ]
         t0 = time.monotonic()
-        with patch.object(lane, "REPO_WORKER_DEADLINE", deadline), \
-             patch.object(lane, "LANE_REPOS", [hung_repo, fast_repo]), \
-             patch.object(lane, "MERGE_REPOS", []), \
-             patch.object(lane, "ORDER", {}), \
-             patch.object(lane, "CFG", {
-                 hung_repo: {"key": "SH", "projectId": "p1"},
-                 fast_repo: {"key": "SF", "projectId": "p2"},
-             }), \
-             patch.object(lane, "DRY", False), \
-             patch.object(lane, "watchdog"), \
-             patch.object(lane, "drift_ff"), \
-             patch.object(lane, "read_json", side_effect=fake_read_json), \
-             patch.object(lane, "busy", return_value=""), \
-             patch.object(lane, "stall_receipts", return_value={}), \
-             patch.object(lane, "recover_dead_runs"), \
-             patch.object(lane, "settle_merged_prs"), \
-             patch.object(lane, "act_on_pr", side_effect=lambda r, n, wl: fast_acted.append((r, n)) or f"#{n}: merged"), \
-             patch.object(lane, "unstick", return_value="nothing ready"), \
-             patch.object(lane, "check_experiments"), \
-             contextlib.redirect_stdout(buf):
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
             lane.STALL_STATE = {}
             with self.assertRaises(RuntimeError):
                 lane.run_pass(ledger)
         elapsed = time.monotonic() - t0
         self.assertIn("pr", fast_read_at)
+        self.assertIn("act", action_at)
+        self.assertIn("merge", action_at)
+        # Healthy repo carried from snapshot read straight through its merge/action BEFORE hung repo's deadline.
         self.assertLess(fast_read_at["pr"] - t0, deadline * 0.8)
+        self.assertLess(action_at["act"] - t0, deadline * 0.8)
+        self.assertLess(action_at["merge"] - t0, deadline * 0.8)
         self.assertLess(elapsed, deadline + 1.0)
         self.assertEqual(fast_acted, [(fast_repo, 7)])
+        self.assertEqual(ledger.get(f"merged:{fast_repo}#7"), "ok")
         self.assertEqual(ledger.get("_read_failures"), 1)
         self.assertEqual(ledger.get("_item_failures"), 1)
-        self.assertIn(f"ITEM ERROR repo={hung_repo} item=snapshot", buf.getvalue())
+        self.assertIn(f"ITEM ERROR repo={hung_repo} item=lane", buf.getvalue())
 
     def test_bad_deadline_falls_back_safely_and_dry_run_writes_no_journal(self):
         for bad in (None, 0, -5, True, False, "bad", float("inf"), float("nan")):

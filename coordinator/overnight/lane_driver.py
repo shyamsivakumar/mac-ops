@@ -141,7 +141,7 @@ def open_prs(repo):
     return PASS_PRS[repo]
 
 
-def board_snapshot(ledger, force=False):
+def board_snapshot(ledger, force=False, _pipeline=None):
     cached = ledger.get("_board_snapshot")
     current_pass = ledger.get("_pass", 0) + 1
     ledger["_pass"] = current_pass
@@ -170,17 +170,20 @@ def board_snapshot(ledger, force=False):
     PASS_PRS.clear()
     failed = []
     previous = cached_repos if isinstance(cached_repos, dict) else {}
-    def _read_repo(repo, _):
-        try:
-            return {"prs": list(open_prs(repo).values()), "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"])}
-        except (RuntimeError, ValueError, subprocess.SubprocessError):
-            return None
-
-    refreshed = run_repo_workers(LANE_REPOS, "snapshot", _read_repo, ledger)
+    fresh_done, (after, extra, busy_out) = set(), _pipeline or (None, (), None)
+    if after: global SNAPSHOT; SNAPSHOT = snapshot
+    def _read_repo(repo, wl):
+        if repo in LANE_REPOS:
+            try:
+                data = {"prs": list(open_prs(repo).values()), "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"])}
+                _check_cancelled(); snapshot["repos"][repo] = data; fresh_done.add(repo)
+            except (RuntimeError, ValueError, subprocess.SubprocessError):
+                if isinstance(k := previous.get(repo), dict) and isinstance(k.get("prs"), list) and isinstance(k.get("issues"), list): snapshot["repos"][repo] = {**k, "stale": True}
+        return after(repo, wl) if after else None
+    results = run_repo_workers(list(LANE_REPOS) + list(extra), "lane" if after else "snapshot", _read_repo, ledger)
+    if busy_out is not None: busy_out.update(results, _ran=True)
     for repo in LANE_REPOS:
-        if refreshed.get(repo) is not None:
-            snapshot["repos"][repo] = refreshed[repo]
-        else:
+        if repo not in fresh_done:
             # One unreadable repository never stops the pass. Its last good
             # entry is kept and marked stale, so nothing reads it as "nothing
             # open"; a stale PR is still re-read before any merge.
@@ -198,6 +201,7 @@ def board_snapshot(ledger, force=False):
     snapshot["refreshed_pass"] = current_pass
     ledger["_board_snapshot"] = snapshot
     return snapshot
+_BOARD_SNAPSHOT = board_snapshot
 
 
 READ_BACKOFF_SECONDS = 60
@@ -257,58 +261,37 @@ def item_boundary(repo, item, ledger):
 
 
 class _WorkerCancelled(Exception): pass
-_WORKER_CANCEL = threading.local()
-DEFAULT_REPO_DEADLINE = 180.0
-
+_WORKER_CANCEL, DEFAULT_REPO_DEADLINE = threading.local(), 180.0
 def _check_cancelled():
     if (ev := getattr(_WORKER_CANCEL, "event", None)) is not None and ev.is_set(): raise _WorkerCancelled()
-
 def _parse_deadline(value):
     try: parsed = float("nan") if isinstance(value, bool) else float(value)
     except (TypeError, ValueError): return DEFAULT_REPO_DEADLINE
     return parsed if math.isfinite(parsed) and parsed > 0 else DEFAULT_REPO_DEADLINE
-
 REPO_WORKER_DEADLINE = _parse_deadline(os.environ.get("LANE_REPO_DEADLINE"))
-
-def _bounded_call(repo, item, work_ledger, fn):
-    _check_cancelled()
-    with item_boundary(repo, item, work_ledger): return fn(repo, work_ledger)
-
 def run_repo_workers(repos, phase, worker, ledger, deadline=None):
-    repos = list(dict.fromkeys(repos))
-    if not repos: return {}
-    limit = _parse_deadline(REPO_WORKER_DEADLINE if deadline is None else deadline)
-    base = {k: v for k, v in ledger.items() if k != "_item_failures"}
-    work_ledgers, cancels = {r: dict(base) for r in repos}, {r: threading.Event() for r in repos}
-    results, errors = {}, {}
+    if not (repos := list(dict.fromkeys(repos))): return {}
+    limit, base = _parse_deadline(REPO_WORKER_DEADLINE if deadline is None else deadline), {k: v for k, v in ledger.items() if k != "_item_failures"}
+    wls, cancels, results, errors = {r: dict(base) for r in repos}, {r: threading.Event() for r in repos}, {}, {}
     def target(repo):
         _WORKER_CANCEL.event = cancels[repo]
-        try: results[repo] = worker(repo, work_ledgers[repo])
+        try: results[repo] = worker(repo, wls[repo])
         except _WorkerCancelled: pass
         except BaseException as exc: errors[repo] = exc
         finally: _WORKER_CANCEL.event = None
-    end = time.monotonic() + limit
-    threads = [(r, threading.Thread(target=target, args=(r,), name=f"lane-{phase}-{r}", daemon=True)) for r in repos]
-    for _, t in threads: t.start()
-    for _, t in threads: t.join(max(0.0, end - time.monotonic()))
-    completed, raised = {}, None
+    end, threads, completed, raised = time.monotonic() + limit, [(r, threading.Thread(target=target, args=(r,), name=f"lane-{phase}-{r}", daemon=True)) for r in repos], {}, None
+    [t.start() for _, t in threads]; [t.join(max(0.0, end - time.monotonic())) for _, t in threads]
     for repo, t in threads:
         if t.is_alive():
-            cancels[repo].set()
-            ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1
-            print(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout output='worker exceeded {limit:g}s deadline; abandoned for this pass'")
+            cancels[repo].set(); ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1; print(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout output='worker exceeded {limit:g}s deadline; abandoned for this pass'")
             if not DRY: journal.emit("worker_timeout", "lane", repo=repo, item=phase, deadline=limit)
             continue
-        wl = work_ledgers[repo]
-        if failures := wl.pop("_item_failures", 0): ledger["_item_failures"] = ledger.get("_item_failures", 0) + failures
-        ledger.update({k: v for k, v in wl.items() if k not in base or (v is not base[k] and base[k] != v)})
-        for k in set(base) - set(wl): ledger.pop(k, None)
-        if repo in errors and (raised is None or isinstance(errors[repo], ApiBudgetExhausted)): raised = errors[repo]
+        if f := (wl := wls[repo]).pop("_item_failures", 0): ledger["_item_failures"] = ledger.get("_item_failures", 0) + f
+        ledger.update({k: v for k, v in wl.items() if k not in base or (v is not base[k] and base[k] != v)}); [ledger.pop(k, None) for k in set(base) - set(wl)]
+        if repo in errors: raised = errors[repo] if (raised is None or isinstance(errors[repo], ApiBudgetExhausted)) else raised
         elif repo in results: completed[repo] = results[repo]
     if raised is not None: raise raised
     return completed
-
-
 def t3(tool, args):
     _check_cancelled()
     if orb_bridge.on():
@@ -2238,8 +2221,10 @@ def restrict_merge_repos(allowed):
 
 
 def merge_passes(ledger):
-    run_repo_workers([r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS], "merge-pass",
-                     lambda r, wl: _bounded_call(r, "merge-pass", wl, merge_pass), ledger)
+    for repo in MERGE_REPOS:
+        if repo not in gate_policy.LANE_REPOS:
+            with item_boundary(repo, "merge-pass", ledger):
+                merge_pass(repo, ledger)
 
 
 def pr_pass(repo, ledger):
@@ -2286,9 +2271,10 @@ def pr_pass(repo, ledger):
 
 
 def pr_passes(ledger):
-    SNAPSHOT.setdefault("repos", {})
-    run_repo_workers([r for r in MERGE_REPOS if r not in LANE_REPOS and r not in gate_policy.LANE_REPOS], "pr-pass",
-                     lambda r, wl: _bounded_call(r, "pr-pass", wl, pr_pass), ledger)
+    for repo in MERGE_REPOS:
+        if repo not in LANE_REPOS and repo not in gate_policy.LANE_REPOS:
+            with item_boundary(repo, "pr-pass", ledger):
+                pr_pass(repo, ledger)
 
 
 def closed_ticket_reason(repo, issue):
@@ -3644,43 +3630,14 @@ def run_pass(ledger):
     PASS_WORKTREES.clear()
     watchdog()
     drift_ff(ledger)
-    SNAPSHOT = board_snapshot(ledger)
     if not isinstance(STALL_STATE, dict):
         STALL_STATE = {}
     state = STALL_STATE
-    receipts = stall_receipts()
-    markers = stall_markers(SNAPSHOT, receipts)
     swept = False
-    if stall.board_pending(state) or any(
-        stall.pending(state, key, item["marker"]) for key, item in markers.items()
-    ):
-        # The board the shift holds is cached for several passes, and a
-        # stale head is not evidence that an item stopped moving. A tick
-        # that could report a stall or stall the board reads the board
-        # again first.
-        SNAPSHOT = board_snapshot(ledger, force=True)
-        receipts = stall_receipts()
-        markers = stall_markers(SNAPSHOT, receipts)
-        swept = True
-    fresh = stall.arrived(state, board_keys(SNAPSHOT))
-    progressed = any(
-        stall.moved(state, key, item["marker"]) for key, item in markers.items()
-    ) or bool(fresh)
-    for key, item in sorted(markers.items()):
-        event = stall.observe(state, key, item["marker"])
-        if not event:
-            continue
-        event.update(item)
-        print(
-            f"STALL {key}: no new commit or receipt for {event['idle']} ticks; "
-            "reported, the shift keeps working it"
-        )
-        STALL_EVENTS.append(event)
-    stall.prune(state, set(markers))
-    tickets = SNAPSHOT["tickets"]
     recover_dead_runs(ledger)
     def _lane_repo(repo, b, ledger):
         with item_boundary(repo, "lane", ledger):
+            tickets = SNAPSHOT["tickets"]
             prs = list(ORDER.get(repo, []))
             others = SNAPSHOT["repos"][repo]["prs"]
             prs += sorted(p["number"] for p in others if p["number"] not in prs and not p["isDraft"])
@@ -3690,7 +3647,6 @@ def run_pass(ledger):
                 print(f"{CFG[repo]['key']:5} busy ({b}); PR actions still run")
             done = False
             for number in prs:
-                _check_cancelled()
                 with item_boundary(repo, number, ledger):
                     result = act_on_pr(repo, number, ledger)
                     _check_cancelled()
@@ -3724,8 +3680,8 @@ def run_pass(ledger):
             elif not done and not b:
                 print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger))
 
-    SNAPSHOT.setdefault("repos", {})
-    lane_set, merge_set = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}
+    lane_set, merge_set, busy_results = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}
+    extra = [r for r in MERGE_REPOS if r in merge_set and r not in lane_set]
     def _run_one_repo(repo, wl):
         got = []
         if repo in lane_set:
@@ -3733,13 +3689,21 @@ def run_pass(ledger):
             _check_cancelled()
             if got and repo in SNAPSHOT["repos"]: _lane_repo(repo, got[0], wl)
         if repo in merge_set:
-            _bounded_call(repo, "merge-pass", wl, merge_pass)
-            if repo not in lane_set: _bounded_call(repo, "pr-pass", wl, pr_pass)
+            with item_boundary(repo, "merge-pass", wl): _check_cancelled(); merge_pass(repo, wl)
+            if repo not in lane_set:
+                with item_boundary(repo, "pr-pass", wl): _check_cancelled(); pr_pass(repo, wl)
         return got[0] if got else ""
-    busy_results = run_repo_workers(list(LANE_REPOS) + [r for r in MERGE_REPOS if r in merge_set], "lane", _run_one_repo, ledger)
-    if board_event := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)):
-        print(f"STALL board: no board progress for {board_event['idle']} ticks; the board is swept again")
-        STALL_EVENTS.append(board_event)
+    pending = lambda s: isinstance(s, dict) and (stall.board_pending(state) or any(stall.pending(state, k, it["marker"]) for k, it in stall_markers(s, stall_receipts()).items()))
+    if board_snapshot is _BOARD_SNAPSHOT: swept = pending(ledger.get("_board_snapshot")); SNAPSHOT = board_snapshot(ledger, force=swept, _pipeline=(_run_one_repo, extra, busy_results))
+    else:
+        SNAPSHOT = board_snapshot(ledger)
+        if pending(SNAPSHOT): SNAPSHOT = board_snapshot(ledger, force=True); swept = True
+    if not busy_results.pop("_ran", False): SNAPSHOT.setdefault("repos", {}); busy_results = run_repo_workers(list(LANE_REPOS) + extra, "lane", _run_one_repo, ledger)
+    markers = stall_markers(SNAPSHOT, stall_receipts()); progressed = any(stall.moved(state, k, it["marker"]) for k, it in markers.items()) or bool(stall.arrived(state, board_keys(SNAPSHOT)))
+    [STALL_EVENTS.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]
+    stall.prune(state, set(markers))
+    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)):
+        print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev)
         if not swept: SNAPSHOT = board_snapshot(ledger, force=True)
     check_experiments(ledger)
 
