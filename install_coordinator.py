@@ -212,7 +212,7 @@ OVERNIGHT_BIN_FILES = ("overnight",) + tuple(
 )
 DRIFT_CODE_SUFFIXES = (".py", ".sh", ".mjs", ".ts")
 DRIFT_SKIP_DIRS = frozenset(
-    ("archive", "backups", "evidence", "inbox", "notes", "thoughts", "migration", "__pycache__")
+    ("archive", "backups", "evidence", "five-pass", "inbox", "notes", "thoughts", "migration", "__pycache__")
 )
 LOCAL_ONLY_CODE = ("set-posthog*.sh", "set-alpha-*.sh")
 GITIGNORE_ENTRY = ".overnight/"
