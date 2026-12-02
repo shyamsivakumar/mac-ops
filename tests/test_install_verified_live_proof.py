@@ -1,6 +1,6 @@
 """The live Coordinator runs the newest harness (Shyam, 2026-12-02): every installed file is compared with what
 main renders, the journal records main sha and installed sha, and t56 reloads at idle and says its version."""
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, tempfile, unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
