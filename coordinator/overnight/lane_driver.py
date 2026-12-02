@@ -2112,7 +2112,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     pr = next((p for p in SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", []) if p["number"] == number), {})
     if pr.get("state") != "OPEN":
         return None
-    current_pr, skip = pr_action_skip(repo, number, fresh=True)
+    current_pr, skip = pr_action_skip(repo, number)
     if skip:
         if current_pr.get("state") in ("MERGED", "CLOSED"):
             if DRY:
@@ -2252,6 +2252,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return f"#{number}: needs-you, gate ended without verdict after gatekeep retries"
     if scope_refused(repo, number, head):
         return f"#{number}: scope-fail on head {head[:8]} (gatekeep refused scope)"
+    if pr_action_skip(repo, number, fresh=True)[1]:
+        return None
     return f"#{number}: waiting for gatekeep to gate head {head[:8]}"
 
 

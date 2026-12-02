@@ -180,6 +180,7 @@ class DeadRunSettlesProof(unittest.TestCase):
             scope_refused=lambda *_: False,
         ):
             self.assertIsNone(lane.act_on_pr(REPO, PR, self.ledger))
+        self.assertEqual(self.pass_once(), "")
         self.assertEqual(self.settled, [THREAD])
 
     def test_unread_time_does_not_count_towards_expiry(self):
