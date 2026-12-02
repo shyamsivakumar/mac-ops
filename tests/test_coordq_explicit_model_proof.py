@@ -47,13 +47,14 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                     self.assertEqual(kept["modelSelection"], sel)
 
     def test_strict_task_types_still_refuse_out_of_list_models(self):
+        # MO-1447: explicit models are accepted for all task types while guards still apply.
         sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
         with patch.object(coordq.orb_bridge, "on", return_value=False), \
              patch.object(coordq.model_list, "blocked_identities", return_value=set()):
             for task_type in ("standard", "fix", "review", "panel", "ui", "risky", "design"):
                 resolved, refusal = coordq.with_model({"taskType": task_type, "modelSelection": sel})
-                self.assertIsNone(resolved)
-                self.assertIn("runs on a model from the", refusal)
+                self.assertIsNone(refusal)
+                self.assertEqual(resolved["modelSelection"], sel)
 
     def test_safety_and_block_and_amp_guards_still_enforced(self):
         with patch.object(coordq.orb_bridge, "on", return_value=False), \

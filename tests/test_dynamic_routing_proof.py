@@ -160,9 +160,10 @@ class DynamicRoutingTest(unittest.TestCase):
         cursor = {"instanceId": "cursor", "model": "default"}
         models.block_provider(cursor, expires_at=2000, now=1000, cooldown=False)
         self.assertIsNone(models.cool_provider(cursor, now=1100))
-        self.assertIsNone(models.cool_provider(cursor, now=3000))
         stored = models.read_blocked_file(str(self.blocked_file))["blocked"]["cursor:default"]
         self.assertNotIn("cooldown", stored)
+        # MO-1447: once the quota block expires at 2000, a new failure at 3000 starts a fresh cooldown.
+        self.assertEqual(models.cool_provider(cursor, now=3000), 180)
 
         # Legacy block_provider(..., cooldown=True) has no probe_after, so due_cooldown_probes leaves it alone.
         terra = {"instanceId": "codex", "model": "gpt-6.1-terra"}

@@ -56,6 +56,7 @@ ROUTE_PREFIX = "task/"
 DEFAULT_CHAIN = "standard"
 COOLDOWN_BASE_SECONDS = 180
 COOLDOWN_MAX_SECONDS = 900
+MANUAL_BLOCK_SECONDS = 6 * 3600
 
 
 class ModelsError(ValueError):
@@ -302,7 +303,7 @@ def moment(value):
     return stamp.timestamp()
 
 
-def expiry(entry):
+def _raw_expiry(entry):
     """The epoch second the entry stops blocking, or infinity for a manual entry.
 
     `expires_at` is the epoch second `block_provider` writes. An entry written
@@ -324,6 +325,14 @@ def expiry(entry):
         return seconds if math.isfinite(seconds) else math.inf
     until = moment(entry.get("until"))
     return math.inf if until is None else until
+
+def _norm_blocked(blocked, now, a): return {k: ({**(v if isinstance(v, dict) else {}), "expires_at": expiry(v, a)} if _raw_expiry(v) == math.inf else v) for k, v in blocked.items() if expiry(v, a) > now}
+def _file_anchor(path, now):
+    try: return min(os.path.getmtime(path), now)
+    except OSError: return now
+def expiry(entry, now=None):
+    exp = _raw_expiry(entry)
+    return exp if exp != math.inf else (blocked_at(entry) or (time.time() if now is None else now)) + MANUAL_BLOCK_SECONDS
 
 
 def known_identities(table=None):
@@ -355,10 +364,25 @@ def blocked_identities(table=False):
     model list to drop stale rows. A caller that already found the list
     unreadable passes `None`, and every unexpired row then blocks, because an
     unreadable list must never free a provider that was blocked on purpose."""
-    now = time.time()
-    blocked = read_blocked_file(blocked_path())["blocked"]
+    return set(active_blocks(table=table))
+def active_blocks(table=False, now=None):
+    now, fp = time.time() if now is None else now, blocked_path()
+    blocked, a = read_blocked_file(fp)["blocked"], _file_anchor(fp, now)
+    expired = {k for k, v in blocked.items() if expiry(v, a) <= now}
+    if expired:
+        for k in sorted(expired): print(f"models: dropped expired block {k}", file=sys.stderr)
+        try:
+            with open(fp + ".lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                data = read_blocked_file(fp)
+                kept = {k: v for k, v in data["blocked"].items() if expiry(v, _file_anchor(fp, now)) > now}
+                if len(kept) != len(data["blocked"]): data["blocked"] = kept; write_blocked(fp, data)
+        except (OSError, ModelsError): pass
     keys = set(blocked) if table is None else set(blocked) & known_identities(table or None)
-    return {key for key in keys if not ended_cooldown(blocked[key], now)}
+    return {k: blocked[k] for k in keys if k not in expired}
+def block_reason(selection, table=None):
+    e = active_blocks(table=table).get(identity(selection))
+    return e["reason"] if isinstance(e, dict) and nonempty_string(e.get("reason")) else None
 
 
 def blocked_at(entry):
@@ -371,8 +395,8 @@ def stale_blocks(max_age_seconds, now=None):
     now = time.time() if now is None else now
     blocked = read_blocked_file(blocked_path())["blocked"]
     return [key for key in sorted(set(blocked) & known_identities())
-            if expiry(blocked[key]) != math.inf and now - blocked_at(blocked[key]) > max_age_seconds
-            and not ended_cooldown(blocked[key], now)]
+            if _raw_expiry(blocked[key]) != math.inf and (not isinstance(blocked[key], dict) or blocked[key].get("by") != "manual")
+            and expiry(blocked[key], _file_anchor(blocked_path(), now)) > now and now - blocked_at(blocked[key]) > max_age_seconds]
 
 
 def selection_of(key):
@@ -399,16 +423,17 @@ def blocked_lock():
         yield
 
 
-def block_provider(selection, expires_at, now=None, cooldown=False):
+def block_provider(selection, expires_at=None, now=None, cooldown=False, reason=None):
     """Block a provider until `expires_at` (epoch seconds), keeping every other entry.
 
     A manual block or a longer block is kept, so a late refusal never releases
     a provider early. A file that cannot be parsed is left alone and refused.
     """
     key = identity(selection)
-    if not key or expiry({"expires_at": expires_at}) == math.inf:
+    now, manual = time.time() if now is None else now, expires_at is None
+    expires_at = now + MANUAL_BLOCK_SECONDS if manual else _finite_number(expires_at)
+    if not key or expires_at is None:
         raise ModelsError(f"block_provider needs a selection and a finite expires_at: {selection!r}, {expires_at!r}")
-    now = time.time() if now is None else now
     file_path = blocked_path()
     with blocked_lock():
         try:
@@ -416,13 +441,15 @@ def block_provider(selection, expires_at, now=None, cooldown=False):
         except ModelsError as e:
             print(f"models: refusing to write {file_path}: {e}", file=sys.stderr)
             raise
-        blocked = data["blocked"]
-        if expires_at <= now or (key in blocked and expiry(blocked[key]) >= expires_at):
-            return
-        entry = {**blocked.get(key, {}), "expires_at": expires_at, "blocked_at": now}
+        a = _file_anchor(file_path, now)
+        blocked = _norm_blocked(data["blocked"], now, a)
+        if expires_at <= now or (key in blocked and expiry(blocked[key], a) >= expires_at): return
+        entry = {**(blocked[key] if isinstance(blocked.get(key), dict) else {}), "expires_at": expires_at, "blocked_at": now}
         entry.pop("cooldown", None)
         if cooldown:
             entry["cooldown"] = True
+        if manual: entry["by"] = "manual"
+        if reason: entry["reason"] = str(reason)
         data["blocked"] = {**blocked, key: entry}
         write_blocked(file_path, data)
 
@@ -464,10 +491,11 @@ def cool_provider(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
         except ModelsError as e:
             print(f"models: refusing to write {file_path}: {e}", file=sys.stderr)
             raise
-        blocked = data["blocked"]
+        a = _file_anchor(file_path, now)
+        blocked = _norm_blocked(data["blocked"], now, a)
         existing = blocked.get(key)
-        if key in blocked and not ended_cooldown(existing, now):
-            if not (isinstance(existing, dict) and existing.get("cooldown")) or expiry(existing) == math.inf:
+        if key in blocked:
+            if not (isinstance(existing, dict) and existing.get("cooldown")):
                 return None
             prev_probe = _finite_number(existing.get("probe_after"))
             prev_strikes = existing.get("strikes")
@@ -479,8 +507,8 @@ def cool_provider(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
             strikes = 1
         delay = _cooldown_delay(strikes, base, cap)
         expires_at = now + max(delay * 2, cap)
-        if isinstance(existing, dict) and expiry(existing) != math.inf and expiry(existing) > expires_at:
-            expires_at = expiry(existing)
+        if isinstance(existing, dict) and expiry(existing, a) > max(now, expires_at):
+            expires_at = expiry(existing, a)
         entry = {**(existing if isinstance(existing, dict) else {}),
                  "cooldown": True, "strikes": strikes, "blocked_at": now,
                  "probe_after": now + delay, "expires_at": expires_at}
@@ -507,7 +535,7 @@ def due_cooldown_probes(now=None):
         entry = blocked[key]
         if not isinstance(entry, dict) or not entry.get("cooldown"):
             continue
-        if expiry(entry) == math.inf or ended_cooldown(entry, now):
+        if expiry(entry, _file_anchor(blocked_path(), now)) <= now:
             continue
         probe_after = _finite_number(entry.get("probe_after"))
         if probe_after is not None and probe_after <= now:
