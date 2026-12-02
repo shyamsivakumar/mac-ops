@@ -315,6 +315,52 @@ class MergeWatchProof(unittest.TestCase):
         self.assertEqual(bad["repos"][self.repo]["launches"], 1)
         self.assertEqual(bad["total"]["launches"], 1)
 
+    def test_stale_cursor_keeps_merges_older_than_lookback(self):
+        # Cursor from 10d ago; PR merged 5d ago is older than 3d floor but must still journal.
+        old_cursor = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 10 * 86400)
+        )
+        mid = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 5 * 86400))
+        self.state.write_text(json.dumps({self.repo: old_cursor}))
+        self._write_rows([])
+        head = "f" * 40
+        prs = [
+            {
+                "number": 50,
+                "headRefOid": head,
+                "body": "Refs #50\n",
+                "mergedAt": mid,
+                "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
+            }
+        ]
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            n = self.mw.run_watch(
+                state_path=str(self.state),
+                lookback_days=3,
+                now=self.now,
+                run=self._gh(prs),
+                repos={self.repo: {}},
+            )
+            rows = list(self.mw.journal.recent_rows(self.now))
+        self.assertEqual(n, 1)
+        self.assertEqual(
+            sum(1 for r in rows if r.get("event") == "merged" and r.get("pr") == 50), 1
+        )
+
+    def test_emit_merged_once_dedupes_under_lock(self):
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            fields = {"path": "human", "merged_at": self.merged_at}
+            a = self.mw.emit_merged_once(self.repo, 77, "g" * 40, 77, fields, self.now)
+            b = self.mw.emit_merged_once(self.repo, 77, "g" * 40, 77, fields, self.now)
+            rows = [
+                r
+                for r in self.mw.journal.recent_rows(self.now)
+                if r.get("event") == "merged" and r.get("pr") == 77
+            ]
+        self.assertIsNotNone(a)
+        self.assertIsNone(b)
+        self.assertEqual(len(rows), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
