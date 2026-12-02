@@ -100,7 +100,6 @@ def supervised(row):
     legacy = row["repo"] == "shyamsivakumar/mac-ops" and data["owner"].startswith("ticket:")
     return data.get("supervised", legacy and (ref["repo"], ref["ticket"]) == (row["repo"], row["ticket"]))
 
-
 def live(rows=None, *, expire=True):
     if rows is None:
         with _board(expire=expire) as board:
@@ -158,8 +157,8 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False, supervise
                                                files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost,
                                                **({} if supervised is None else {"supervised": supervised}))
 
-def _change(action, claim_id=None, *, ticket=None, **updates):
-    with _board(True, expire=True) as rows:
+def _change(action, claim_id=None, *, ticket=None, expire=True, **updates):
+    with _board(True, expire=expire) as rows:
         found = [r for r in _unreleased(rows) if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
         if not found and ticket is None:
             raise Refused(f"no live claim with ID {claim_id}")

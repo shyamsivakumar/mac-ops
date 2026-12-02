@@ -143,6 +143,14 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.assertEqual([r["ticket"] for r in self.board.live()], [1489])
         self.assertEqual(self.sent, [])
 
+    def test_releasing_a_closed_claim_does_not_expire_another_lease(self):
+        self.seed()
+        self.board.claim(f"{REPO}#44", ["another.py"], "ordinary-fix", 1, None)
+        self.closed.update(self.status)
+        self.assertEqual(len(self.run_pass("13:35:00")), 3)
+        actions = [json.loads(line) for line in self.journal.read_text().splitlines()]
+        self.assertFalse(any(r.get("ticket") == 44 and r["data"].get("action") == "release" for r in actions))
+
     def test_read_failures_make_no_release(self):
         self.seed()
         self.closed.update(self.status)

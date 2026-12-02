@@ -115,7 +115,7 @@ def _claim_pass(q, pulls, rows, queue, now):
                     continue
             elif q.thread_status_or_none(inactive[(claim["repo"], claim["ticket"])]) not in q.TERMINAL_STATUSES:
                 continue
-            claim_board.release(claim["data"]["claim_id"], reason=action)
+            claim_board.release(claim["data"]["claim_id"], reason=action, expire=False)
             actions.append({"action": action, "key": key})
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, SystemExit) as exc:
             q.log(f"supervisor {action} {key} deferred: {exc}")

@@ -1468,11 +1468,9 @@ def ledger_of(issue, login):
 def ticket_claim(repo, issue, owner, *, preview=False, supervised=True):
     scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(issue["body"], True))
     files = close_check_module().scope_tokens(issue["body"]) | set(re.findall(r"`([^`\n]+)`", scope))
-    lease = None
-    if supervised:
-        lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT
-        if not preview:
-            lease = claims.learned_claim_limit(journal.recent_rows(), issue.get("type")) or lease
+    lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT if supervised else None
+    if supervised and not preview:
+        lease = claims.learned_claim_limit(journal.recent_rows(), issue.get("type")) or lease
     return claims.claim(f"{repo}#{issue['number']}", files, owner, lease, None,
                         preview=preview, supervised=supervised)
 
