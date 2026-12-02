@@ -12,17 +12,25 @@ if TYPE_CHECKING:
         _check_cancelled, gate_policy, gh_gateway, item_boundary, journal, last_reply, model_list, orb_bridge, pr_action_skip, read_json,
         require_api_budget, run, stall_receipts, t3,
     )
+    from lane_driver import DECISIONS_PATH, LIVE_THREAD_STATUSES, alarms, journal_event
 
 
-def settle_dead_run(thread_id):
+def settle_dead_run(thread_id, ledger=None):
+    if DRY:
+        return False
     try:
-        t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
+        receipt = t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         parts = [getattr(exc, "output", None), getattr(exc, "stderr", None)]
         reason = " ".join(part.decode(errors="replace") if isinstance(part, bytes) else part
                           for part in parts if part) or str(exc)
         print(f"DEAD {thread_id}: settle failed: {' '.join(reason.split())}; left for the next pass")
         return False
+    if ledger is not None:
+        confirmed = isinstance(receipt, dict) and type(receipt.get("sequence")) is int
+        if not confirmed and not (orb_bridge.on() and orb_bridge.is_amp_thread(thread_id)):
+            return False
+        ledger[f"ticket-settled:{thread_id}"] = "settled"
     return True
 
 
@@ -89,6 +97,10 @@ def settle_idle_completed(ledger):
         is_amp = orb_bridge.is_amp_thread(thread_id)
         if thread_id in builder_ids and not is_amp and not thread.get("pullRequests"):
             print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
+            continue
+        if thread_id in builder_ids and not is_amp and any(
+            isinstance(pr, dict) and pr.get("repository") in PATHS for pr in thread.get("pullRequests") or []
+        ):
             continue
         if DRY or not thread_id or thread.get("settled") or f"thread_archived:{thread_id}" in ledger:
             continue
@@ -401,6 +413,23 @@ def strip_continue_prefix(title):
 
 
 def recover_dead_runs(ledger, repos=None):
+    owner_board = alarms.board_for(DECISIONS_PATH, "dead-run-MO-0")
+    def report_pr_problem(repo, thread_id, reason, now=None):
+        key = f"dead-pr:{thread_id}"
+        report = ledger.get(key, {})
+        at = report.get("at") or now
+        if not report:
+            print(f"DEAD {thread_id}: coordinator needed, {reason}")
+            journal_event("dead_run_reported", repo, None, None, thread=thread_id, reason=reason)
+        if not DRY:
+            item = {"id": f"dead-run-{thread_id}", "owner": alarms.OWNER_SESSION, "group": "Coordinator",
+                    "kind": "action", "title": f"Dead run {thread_id}: {reason}"}
+            published = report.get("published") or alarms.board_update(
+                owner_board, item["id"], "raise", item, create=True,
+            ) == "wrote"
+            ledger[key] = {"repo": repo, "at": at, "published": published}
+        return at
+
     if repos is None: settle_idle_completed(ledger)
     receipts = stall_receipts()
     relaunched_paths = set()
@@ -439,7 +468,7 @@ def recover_dead_runs(ledger, repos=None):
                     break
                 for item in page["threads"]:
                     tid = item.get("threadId") if isinstance(item, dict) else None
-                    if tid and tid in repo_receipts and tid not in seen_ids and not (item.get("pullRequests") or []):
+                    if tid and tid in repo_receipts and tid not in seen_ids:
                         threads.append(item); completed_ids.add(tid); seen_ids.add(tid)
                 cursor = page.get("nextCursor")
                 if cursor is None:
@@ -450,7 +479,7 @@ def recover_dead_runs(ledger, repos=None):
                 print(f"DEAD {repo}: refused, invalid thread record")
                 continue
             thread_id = thread.get("threadId")
-            if not thread_id or thread.get("settled"):
+            if not thread_id or thread.get("settled") or ledger.get(f"ticket-settled:{thread_id}"):
                 continue
             is_completed = thread_id in completed_ids
             title = thread.get("title") or ""
@@ -462,7 +491,8 @@ def recover_dead_runs(ledger, repos=None):
                 # A thread with no receipt is settled once its work has
                 # finished, and otherwise flagged for the coordinator once.
                 # The ledger note is the driver's record of that one report.
-                if ledger.get(f"dead-run:{thread_id}"):
+                previous = ledger.get(f"dead-run:{thread_id}")
+                if previous and not any(pr.get("state") in {"closed", "merged"} for pr in thread.get("pullRequests") or []):
                     continue
                 try:
                     note = dead_superseded(repo, thread, siblings)
@@ -471,8 +501,12 @@ def recover_dead_runs(ledger, repos=None):
                         settle, note = dead_run_outcome(repo, title, thread)
                 except ApiBudgetExhausted:
                     raise
-                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                    print(f"DEAD {thread_id}: coordinator needed, state unread ({exc}); left for the next pass")
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+                    report_pr_problem(repo, thread_id, f"state unread for {repo}")
+                    continue
+                if previous or f"dead-pr:{thread_id}" in ledger:
+                    if settle:
+                        settle_dead_run(thread_id, ledger)
                     continue
                 day = time.strftime("%Y-%m-%d")
                 if not settle:
@@ -490,14 +524,24 @@ def recover_dead_runs(ledger, repos=None):
             ticket = int(work_match.group(1))
             work_key = receipt_key.rsplit(":a", 1)[0]
             full_thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or thread
+            if full_thread.get("settled") or full_thread.get("status") in LIVE_THREAD_STATUSES:
+                continue
+            attached = {}
+            for info in (thread, full_thread):
+                for pr in [info.get("linkedPullRequest"), *(info.get("pullRequests") or [])]:
+                    if isinstance(pr, dict):
+                        key = (pr.get("repository"), pr.get("number"))
+                        attached[key] = {**pr, **attached.get(key, {})}
+            if any(target != repo or not number for target, number in attached):
+                continue
             reply = last_reply(thread_id)
             moved = False
-            if ticket:
+            if not attached:
                 issue = read_json(["gh", "issue", "view", str(ticket), "-R", repo, "--json", "state"])
                 if is_completed and (not isinstance(issue, dict) or not issue.get("state")):
                     print(f"NO-PR {thread_id}: skip, issue state unreadable"); continue
                 moved = issue.get("state") == "CLOSED"
-            if is_completed:
+            if is_completed and not attached:
                 try:
                     linked, truncated = dead_ticket_prs(repo, ticket)
                 except ApiBudgetExhausted:
@@ -508,28 +552,47 @@ def recover_dead_runs(ledger, repos=None):
                     continue
                 if any(str(p.get("state") or "").upper() == "MERGED" or p.get("mergedAt") for p in linked):
                     moved = True
+            comparable_open = False
             unknown_open_pr = False
             protected_pr = False
-            for pr in thread.get("pullRequests") or []:
-                if pr.get("repository") != repo or not pr.get("number"):
-                    continue
+            for pr in attached.values():
                 current_pr, skip = pr_action_skip(repo, pr["number"])
-                if skip:
-                    print(skip)
+                state = current_pr.get("state")
+                if state in ("CLOSED", "MERGED"):
+                    continue
+                if state != "OPEN" or skip:
+                    if state == "OPEN" and all(isinstance(current_pr.get(f), str) and current_pr[f]
+                                                   for f in ("headRefName", "baseRefName")):
+                        print(skip)
+                    else:
+                        report_pr_problem(repo, thread_id, f"state unread for PR {repo}#{pr['number']}")
                     protected_pr = True
-                if current_pr.get("state") in {"CLOSED", "MERGED"}:
-                    moved = True
+                    break
                 recorded_head = pr.get("headRefOid") or pr.get("headSha")
                 if not recorded_head:
                     heads = re.findall(r"\b(?:head|commit)(?:\s+sha)?\s*[:= ]\s*([0-9a-f]{7,40})\b", reply, re.I)
                     recorded_head = heads[-1] if heads else None
                 current_head = current_pr.get("headRefOid")
-                if recorded_head and current_head and not current_head.startswith(recorded_head):
-                    moved = True
-                if current_pr.get("state") == "OPEN" and not recorded_head:
+                if (re.fullmatch(r"[0-9a-fA-F]{7,40}", str(recorded_head))
+                        and re.fullmatch(r"[0-9a-fA-F]{40}", str(current_head))):
+                    comparable_open = True
+                    moved |= not current_head.lower().startswith(recorded_head.lower())
+                else:
                     unknown_open_pr = True
             if protected_pr:
                 continue
+            if attached and not (unknown_open_pr or comparable_open):
+                settle_dead_run(thread_id, ledger)
+                continue
+            if attached and is_completed:
+                continue
+            if unknown_open_pr:
+                at = report_pr_problem(repo, thread_id, "open PR head cannot be compared", time.time())
+                if not comparable_open and time.time() - at >= 24 * 3600:
+                    settle_dead_run(thread_id, ledger)
+                continue
+            if not DRY and comparable_open and f"dead-pr:{thread_id}" in ledger:
+                alarms.board_update(owner_board, f"dead-run-{thread_id}", "remove", create=True)
             attempt = re.search(r":a(\d+)$", receipt_key)
             attempt_num = int(attempt.group(1)) if attempt else 0
             live = []
@@ -597,9 +660,6 @@ def recover_dead_runs(ledger, repos=None):
             if not path:
                 print(f"DEAD {thread_id}: coordinator needed, no worktree")
                 continue
-            if unknown_open_pr:
-                print(f"DEAD {thread_id}: coordinator needed, open PR head cannot be compared")
-                continue
             worktrees = run(["git", "-C", "/Users/shyamsivakumar/Code/" + PATHS[repo],
                              "worktree", "list", "--porcelain"])
             if not any(line == f"worktree {path}" for line in worktrees.splitlines()):
@@ -657,3 +717,11 @@ def recover_dead_runs(ledger, repos=None):
                 ledger[count_key] = count + 1
                 ledger[f"dead-relaunch-thread:{thread_id}"] = result.splitlines()[-1]
                 settle_dead_run(thread_id)
+    pending = [key for key, report in ledger.items()
+               if not DRY and key.startswith("dead-pr:") and report["repo"] in repos]
+    for key in pending:
+        thread_id = key.removeprefix("dead-pr:")
+        if ledger.get(f"ticket-settled:{thread_id}") and alarms.board_update(
+            owner_board, f"dead-run-{thread_id}", "remove", create=True,
+        ) == "wrote":
+            del ledger[key]
