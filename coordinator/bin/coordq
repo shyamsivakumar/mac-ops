@@ -4469,6 +4469,13 @@ def gate_candidates(config, rounds=None):
             return "at the gate round cap (round count unreadable)", None
         if count < GATE_ROUND_CAP:
             return None, None
+        grant = rounds.get(f"round-cap-extension:{repo}#{number}")
+        failed_head = rounds.get(f"rounds:{repo}#{number}", {}).get("head")
+        if (count == GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
+                and failed_head and failed_head != head and grant.get("base")
+                and grant.get("from") == failed_head and grant.get("head") == head
+                and grant.get("base") == (pr.get("base") or {}).get("ref")):
+            return None, f"auto-round-cap:{repo}#{number}"
         if only is None:
             return "at the gate round cap", None
         with timed("pr_reads"):
@@ -4908,6 +4915,10 @@ def cmd_gatekeep(a):
                         continue
                     args["modelSelection"] = chosen
                 attempted.add(key)
+                grant_key, grants = event.get("escalationGrant"), queue.get("escalationGrants")
+                if grant_key and grant_key.startswith("auto-round-cap:"):
+                    args["message"] += ("\n\nThe lane authorized one additional gate round for this exact head. "
+                                        "Apply the usual checks and review criteria.")
                 ballots = (
                     diversify_ballots(
                         gate_vote.voter_args(args, key, event.get("paths") or []),
@@ -4917,7 +4928,6 @@ def cmd_gatekeep(a):
                     if journal.treatment_names(gate_arm, "gate", "vote3") and not retry_of
                     else [with_json_ask(args, gate_arm)]
                 )
-                grant_key, grants = event.get("escalationGrant"), queue.get("escalationGrants")
                 if grant_key and ((grants is not None and not isinstance(grants, dict))
                                   or (isinstance(grants, dict) and grant_key in grants and grants[grant_key] != event["head"])):
                     continue
