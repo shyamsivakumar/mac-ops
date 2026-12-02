@@ -90,17 +90,18 @@ class InvariantCheckCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "mixed.jsonl"
             p.write_bytes(
-                (json.dumps(_ev(10, "merged_outside_lane", "o/r", pr=1, head="a" * 40)) + "\n").encode()
-                + b'{broken\n\xff\xfe\n[]\n{"ts":11,"repo":"o/r"}\n{"ts":1e999,"event":"merged_outside_lane","repo":"o/r","pr":2}\n'
+                b'{broken\n\xff\xfe\n[]\n{"ts":11,"repo":"o/r"}\n{"ts":1e999,"event":"merged_outside_lane","repo":"o/r","pr":2}\n'
                 + b'{"ts":NaN,"event":"merged_outside_lane","repo":"o/r","pr":3}\n{"ts":12,"event":"gate_queued","repo":"o/r","pr":[12],"head":"abcd"}\n'
-                + ('{"ts":' + "9" * 400 + ',"event":"merged_outside_lane","repo":"o/r","pr":4}\n').encode()
-                + ("[" * 2000 + "]" * 2000 + "\n").encode())
+                + b'{"ts":13,"repo":"bad\\ud800","event":"merged_outside_lane"}\n'
+                + ('{"ts":' + "9" * 400 + ' ,"event":"merged_outside_lane","repo":"o/r","pr":4}\n').replace(" ,", ",").encode()
+                + ("[" * 2000 + "]" * 2000 + "\n").encode()
+                + (json.dumps(_ev(14, "merged_outside_lane", "o/r", pr=1, head="a" * 40)) + "\n").encode())
             before = sorted(os.listdir(tmp))
-            res = _run("--json", str(p))
-            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            res, txt = _run("--json", str(p)), _run(str(p))
+            self.assertEqual((res.returncode, res.stderr, txt.returncode, txt.stderr), (0, "", 0, ""))
             rep = _strict_json(res.stdout)
-            self.assertEqual((rep["events"], rep["skipped"], rep["invariants"]["I0"]["count"]), (1, 9, 1))
-            self.assertEqual(sorted(os.listdir(tmp)), before)
+            self.assertEqual((rep["events"], rep["skipped"], rep["invariants"]["I0"]["count"]), (1, 10, 1))
+            self.assertEqual(("skipped: 10" in txt.stdout, "o/r pr#1" in txt.stdout, sorted(os.listdir(tmp))), (True, True, before))
 
     def test_missing_dir_partial_failure_and_replay_zeroes(self):
         sys.path.insert(0, str(ROOT / "evidence/MO-1404"))

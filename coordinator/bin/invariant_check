@@ -19,10 +19,14 @@ def load_events(paths, explicit=False):
                 read_files.append(path)
                 for raw in fh:
                     if not raw.strip(): continue
-                    try: row = json.loads(raw.decode("utf-8"), parse_constant=bad_const)
-                    except (UnicodeDecodeError, ValueError, RecursionError): row = None
-                    if ticket_spec.valid_row(row): events.append(row)
-                    else: skipped += 1
+                    try:
+                        row = json.loads(raw.decode("utf-8"), parse_constant=bad_const)
+                        if ticket_spec.valid_row(row):
+                            for k in ("event", "repo", "ticket", "pr", "head"):
+                                if isinstance(row.get(k), str): row[k].encode("utf-8")
+                            events.append(row)
+                        else: skipped += 1
+                    except (UnicodeDecodeError, UnicodeEncodeError, ValueError, RecursionError): skipped += 1
         except OSError as exc:
             print(f"invariant_check: cannot read {path}: {exc}", file=sys.stderr)
             errors += 1
