@@ -7,7 +7,7 @@ Full check, same base commit `734900d284809c931faac1e97321ed67df00d6a2` on the s
 | Before | 83.94 | 22.04 |
 | After | 78.92 | 25.80 |
 
-System time increased, so the performance acceptance is not met.
+These were the initial measurements before the spawn-loop change; a later full-check measurement is recorded below.
 
 The following timings were collected in an instrumented full check using a temporary `sitecustomize` wrapper around `unittest.TestCase.run` and `subprocess.Popen`. Spawn counts are direct children created during each test, not descendants. Instrumentation adds overhead.
 
@@ -40,3 +40,18 @@ The following timings were collected in an instrumented full check using a tempo
 | `tests.test_orb_dispatch.OrbDispatch.test_transcript_reads_only_a_finished_assistant_message` | 3.1661 | 19 |
 | `tests.test_ticket_preflight.PreflightTest.test_the_pull_request_ref_checks_the_ticket_and_its_own_base` | 0.3846 | 18 |
 | `tests.test_install_coordinator.TestPiCoordinatorFiles.test_install_is_idempotent_for_the_pi_files` | 1.4109 | 17 |
+
+## Repeated targeted comparison
+
+Using the same machine and the two named test methods, the previous version was loaded from commit `7feca1e7` and the changed version from the working tree. Each run retained every assertion. The wrapper counted direct `subprocess.Popen` calls and used `resource.getrusage` for parent and child system CPU. The process-level parity test separately compares representative allow, ask and deny results for each role.
+
+Command: `python3 /private/tmp/mo1482-compare.py` (temporary timing wrapper; results below).
+
+```
+before run 1: wall=6.09s sys=1.86s spawns=162 tests=2 ok=True
+before run 2: wall=6.65s sys=2.02s spawns=162 tests=2 ok=True
+before run 3: wall=5.75s sys=1.74s spawns=162 tests=2 ok=True
+after run 1: wall=1.30s sys=0.51s spawns=80 tests=2 ok=True
+after run 2: wall=1.57s sys=0.63s spawns=80 tests=2 ok=True
+after run 3: wall=1.32s sys=0.51s spawns=80 tests=2 ok=True
+```

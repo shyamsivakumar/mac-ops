@@ -472,6 +472,30 @@ class HookTest(unittest.TestCase):
             else None
         )
 
+    def decided_in_process(self, command, role=None, **extra):
+        payload = {"tool_name": "Bash", "tool_input": {"command": command}, **extra}
+        env = {k: v for k, v in os.environ.items() if k not in ("MAC_OPS_ROLE", "CLAUDE_PROJECT_DIR")}
+        env.update(self.extra_env)
+        env["HOME"] = str(self.home)
+        if role is not None:
+            env["MAC_OPS_ROLE"] = role
+        output = io.StringIO()
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.home)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                    mock.patch("sys.stdout", output):
+                self.assertEqual(hook_module.main(), 0)
+        finally:
+            os.chdir(cwd)
+        return json.loads(output.getvalue())["hookSpecificOutput"] if output.getvalue().strip() else None
+
+    def test_in_process_decision_matches_cli(self):
+        for command in ("git push", "gh pr merge 1", "gh pr view 1", "rm ~/.ssh/id_rsa"):
+            for role in (None, "gate", "builder"):
+                self.assertEqual(self.decided_in_process(command, role), self.decided(command, role))
+
     def repo_with_remote(self, url, *push_urls):
         repo = tempfile.mkdtemp(prefix="deny-hook-repo-", dir=TMP)
         subprocess.run(["git", "init", "-q", repo], check=True)
@@ -490,25 +514,25 @@ class HookTest(unittest.TestCase):
 
     def test_pushes_are_decided_from_the_command_destinations(self):
         for command in DENIED_PUSHES:
-            decision = self.decided(command)
+            decision = self.decided_in_process(command)
             self.assertIn(
                 (decision or {}).get("permissionDecision"), ("ask", "deny"), command
             )
         for command in HARD_PUSHES:
-            self.assertEqual(self.decided(command)["permissionDecision"], "deny", command)
+            self.assertEqual(self.decided_in_process(command)["permissionDecision"], "deny", command)
         elsewhere = self.repo_with_remote("git@github.com:other-org/work.git")
         personal = self.repo_with_remote("https://github.com/shyamsivakumar/mac-ops.git")
         for command in ASK_PUSHES:
-            ask = self.decided(command, cwd=elsewhere)
+            ask = self.decided_in_process(command, cwd=elsewhere)
             self.assertEqual(ask["permissionDecision"], "ask", command)
-            deny = self.decided(command, cwd=personal)
+            deny = self.decided_in_process(command, cwd=personal)
             self.assertEqual(deny["permissionDecision"], "deny", command)
             self.assertIn("personal repo", deny["permissionDecisionReason"], command)
             self.assertEqual(
-                self.decided(command, cwd=str(self.home))["permissionDecision"], "deny", command
+                self.decided_in_process(command, cwd=str(self.home))["permissionDecision"], "deny", command
             )
         self.assertEqual(
-            self.decided(f"git -C {personal} push origin main", cwd=elsewhere)["permissionDecision"],
+            self.decided_in_process(f"git -C {personal} push origin main", cwd=elsewhere)["permissionDecision"],
             "deny",
         )
         sneaky = {
@@ -520,10 +544,10 @@ class HookTest(unittest.TestCase):
             ),
         }
         for label, cwd in sneaky.items():
-            decision = self.decided("git push origin main", cwd=cwd)
+            decision = self.decided_in_process("git push origin main", cwd=cwd)
             self.assertEqual(decision["permissionDecision"], "deny", label)
         for command in ALLOWED_COMMANDS:
-            self.assertIsNone(self.decided(command), command)
+            self.assertIsNone(self.decided_in_process(command), command)
 
     def test_git_stash_is_denied_except_list_and_show(self):
         for command in STASH_DENIED:
@@ -549,10 +573,10 @@ class HookTest(unittest.TestCase):
     def test_every_merge_command_asks_for_every_role(self):
         for role in (None, "gate", "builder"):
             for command in MERGES:
-                decision = self.decided(command, role)
+                decision = self.decided_in_process(command, role)
                 self.assertEqual((decision or {}).get("permissionDecision"), "ask", command)
             for command in NOT_MERGES:
-                self.assertIsNone(self.decided(command, role), command)
+                self.assertIsNone(self.decided_in_process(command, role), command)
 
     def test_ask_families_become_deny_without_a_known_prompt_mode(self):
         for mode in ("bypassPermissions", "dontAsk", "somethingNew"):
