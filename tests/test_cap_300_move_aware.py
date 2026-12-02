@@ -19,10 +19,18 @@ def f(name, plus, minus, status="modified"):
 
 class Cap300(unittest.TestCase):
     def test_cap_is_300_for_mac_ops_and_150_guidance_for_products(self):
-        self.assertEqual((coordq.STRICT_CAP_LINES, coordq.OVER_CAP_LINES), (300, 150))
         self.assertEqual(coordq.size_class_counts(290, 3), "ok")
+        self.assertEqual(coordq.size_class_counts(310, 3), "recut")
         self.assertEqual(coordq.size_class_counts(290, 4), "over_cap")
         self.assertEqual(coordq.size_class_counts(200, 3, strict=False), "over_cap")
+
+    def test_gate_brief_keeps_mac_ops_file_cap_strict(self):
+        brief = gate_policy.build_gate_brief(
+            {"key": "MO"}, "shyamsivakumar/mac-ops", 1504, 1529, "a" * 40, False
+        )
+        self.assertIn("The strict cap for `mac-ops` is 300 counted lines and 3 code files", brief)
+        self.assertIn("Lines moved between files are free.", brief)
+        self.assertIn("for product repositories, the 150-line and 3-file PR cap is guidance", brief)
 
     def test_replacing_lines_counts_only_the_new_ones(self):
         files = [f("coordinator/bin/x.py", [f"new {i}" for i in range(160)], [f"old {i}" for i in range(160)])]

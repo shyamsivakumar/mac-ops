@@ -401,8 +401,12 @@ Tag findings critical, major, minor with file:line. Runtime changes outside the 
 List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding. Exception (deletion-only PRs): a PR whose diff only deletes files plus at most 150 changed lines in kept files for import, route, link and config unwiring is exempt from the 150-line and 3-file caps and may delete tests, fixtures and proofs that ONLY exercise deleted modules when it shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` / repo check CHECK: PASS on head (with pinned dashboard case where applicable), and (c) Bot 1 and parity proofs still pass where applicable; deleting any test that covers kept code is still a major finding."""
 
 
+MAC_OPS_SIZE_BAR = ("The strict cap for `mac-ops` is 300 counted lines and 3 code files (Shyam, 2026-12-02). "
+                    "Count new lines only. Lines moved between files are free.")
+
+
 def gate_brief_prefix(json_verdict=False):
-    parts = [GATE_REVIEW_RULES, GATE_BAR, ANSWER_FORMAT, "Never call emp. Never print secrets."]
+    parts = [GATE_REVIEW_RULES, GATE_BAR, MAC_OPS_SIZE_BAR, ANSWER_FORMAT, "Never call emp. Never print secrets."]
     if json_verdict:
         parts.append(JSON_VERDICT_ASK)
     return "\n".join(parts)
