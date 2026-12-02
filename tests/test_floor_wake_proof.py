@@ -104,8 +104,12 @@ import path from "node:path";
 const origSetInterval = globalThis.setInterval;
 const origClearInterval = globalThis.clearInterval;
 const origDateNow = Date.now;
+const origPerfNow = performance.now.bind(performance);
 let now = 1_700_000_000_000;
+let mono = 10_000;
 Date.now = () => now;
+performance.now = () => mono;
+const advance = (ms) => { now += ms; mono += ms; };
 const intervals = [];
 globalThis.setInterval = (fn, ms) => {
   const rec = { fn, ms, cleared: false };
@@ -210,6 +214,7 @@ const cleanup = async (ctx = tui) => {
   globalThis.setInterval = origSetInterval;
   globalThis.clearInterval = origClearInterval;
   Date.now = origDateNow;
+  performance.now = origPerfNow;
 };
 """
 
@@ -339,38 +344,38 @@ await emit("session_start", {}, tui);
 await waitFor(() => updates.length === 1, "start status");
 
 // 1. Idle, 3 live, ready work -> one tick.
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => sent.length === 1, "first floor tick");
 
 // 2. Still low (3 live) 5 minutes later -> no second tick (cooldown).
-now += 5 * 60_000;
+advance(5 * 60_000);
 fireTimer();
 await waitFor(() => readLogs().some((e) => e.reason === "cooldown"), "cooldown skip");
 
 // 3. 5 more minutes later (10 min since tick #1), 12 live -> no tick (above_floor).
-now += 5 * 60_000;
+advance(5 * 60_000);
 fireTimer();
 await waitFor(() => readLogs().filter((e) => e.reason === "above_floor").length === 1, "12 live skip");
 
 // 4. Exact floor boundary (10 live) -> no tick (above_floor).
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => readLogs().filter((e) => e.reason === "above_floor").length === 2, "10 live skip");
 
 // 5. Mid-turn (idle=false) with 3 live -> no tick, no t3mcp call.
-now += 60_000;
+advance(60_000);
 idle = false;
 fireTimer();
 idle = true;
 // Pending message (pending=true) -> no tick.
-now += 60_000;
+advance(60_000);
 pending = true;
 fireTimer();
 pending = false;
 
 // 6. Idle again, 9 live (under floor), cooldown elapsed -> second tick!
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => sent.length === 2, "second floor tick");
 
@@ -425,19 +430,19 @@ console.log(JSON.stringify({ sent, updates }));
 await emit("session_start", {}, tui);
 await waitFor(() => updates.length === 1, "start status");
 
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => readLogs().some((e) => e.reason === "no_ready_work"), "no ready work skip");
 
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => sent.length === 1, "round_cap tick");
 
-now += 10 * 60_000;
+advance(10 * 60_000);
 fireTimer();
 await waitFor(() => sent.length === 2, "stalled tick");
 
-now += 10 * 60_000;
+advance(10 * 60_000);
 fireTimer();
 await waitFor(() => sent.length === 3, "multi-value tick");
 
@@ -488,21 +493,21 @@ await emit("session_start", {}, tui);
 await waitFor(() => updates.length === 1, "baseline");
 
 for (let i = 1; i <= 5; i++) {
-  now += 60_000;
+  advance(60_000);
   fireTimer();
   if (i === 5) await waitT3Started(5);
   await waitFor(() => readLogs().length === i, `t3 failure #${i}`);
 }
 
 for (let i = 6; i <= 8; i++) {
-  now += 60_000;
+  advance(60_000);
   fireTimer();
   if (i === 8) await waitStatusStarted(9);
   await waitFor(() => readLogs().length === i, `status failure #${i}`);
 }
 
 // Recovery after unreadable counts.
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => sent.length === 1, "recovered tick");
 
@@ -546,7 +551,7 @@ await emit("session_start", {}, tui);
 await waitFor(() => updates.length === 1, "baseline");
 
 // 1. agent_start mid-wait (turn starts while t3mcp is in flight) -> superseded, no tick.
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitT3Started(1);
 await emit("agent_start", {}, tui);
@@ -554,7 +559,7 @@ await releaseT3(1);
 await waitFor(() => readLogs().some((e) => e.reason === "superseded"), "superseded");
 
 // 2. isIdle flips false mid-wait -> busy_or_pending, no tick.
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitT3Started(2);
 idle = false;
@@ -563,7 +568,7 @@ await waitFor(() => readLogs().some((e) => e.reason === "busy_or_pending"), "bus
 idle = true;
 
 // 3. /wake off mid-wait -> wake_off, no tick.
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitT3Started(3);
 await commands.wake.handler("off", tui);
@@ -572,7 +577,7 @@ await waitFor(() => readLogs().some((e) => e.reason === "wake_off"), "wake_off")
 await commands.wake.handler("on", tui);
 
 // 4. session_shutdown mid-wait kills t3mcp child and suppresses late tick/footer.
-now += 60_000;
+advance(60_000);
 fireTimer();
 const childPid = Number((await waitT3Started(4)).trim());
 const updatesBeforeShutdown = updates.length;
@@ -607,11 +612,11 @@ await waitFor(() => updates.length === 1, "baseline");
 
 // Manual /tick starts the 10-min cooldown so floor-wake does not double-tick 5 min later.
 await commands.tick.handler("", tui);
-now += 5 * 60_000;
+advance(5 * 60_000);
 fireTimer();
 await waitFor(() => updates.length === 2, "5m status");
 // After 10 min cooldown expires, floor-wake fires once (even with unwritable log path).
-now += 5 * 60_000;
+advance(5 * 60_000);
 fireTimer();
 await waitFor(() => sent.length === 2 && updates.length === 3, "post-cooldown floor tick");
 
@@ -636,33 +641,74 @@ console.log(JSON.stringify({
         self.assertEqual(result["badParsed"], [None] * 11)
         self.assertEqual(result["goodParsed"], [0, 3, 2])
 
-        # Even with COORD_WAKE_MIN=5, idle wake cannot violate the 10-min tick cap.
-        body_idle_cap = r"""
+        # Shortened COORD_FLOOR_COOLDOWN_MS=60000 is clamped to 10 min, and backward wall-clock jump cannot expire cooldown.
+        body_clamp_clock = r"""
 await emit("session_start", {}, tui);
 await waitFor(() => updates.length === 1, "baseline");
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => sent.length === 1 && updates.length === 2, "floor tick #1");
-now += 5 * 60_000;
+
+// 5 minutes later with COORD_FLOOR_COOLDOWN_MS=60000 -> still clamped to 10 min, no second tick.
+advance(5 * 60_000);
 fireTimer();
-await waitFor(() => updates.length === 3, "5m blocked idle wake");
+await waitFor(() => readLogs().filter((e) => e.reason === "cooldown").length === 1, "clamped 10m cooldown");
+
+// Wall clock jumps backward 1 hour while monotonic clock only advances 2 min (7 min total) -> still in cooldown.
+now -= 3_600_000;
+mono += 2 * 60_000;
+fireTimer();
+await waitFor(() => readLogs().filter((e) => e.reason === "cooldown").length === 2, "backward clock cooldown");
+
+// Monotonic clock crosses 10 min (+3 min = 10 min total) -> ticks!
+advance(3 * 60_000);
+fireTimer();
+await waitFor(() => sent.length === 2, "post-10m monotonic tick");
+
 await cleanup();
 console.log(JSON.stringify({ sent }));
 """
         res_cap, logs_cap, _t3_cap = _run_probe(
-            body_idle_cap,
+            body_clamp_clock,
             status_default=ready,
             t3_default=_t3(3),
-            extra_env={"COORD_WAKE_MIN": "5"},
+            extra_env={"COORD_FLOOR_COOLDOWN_MS": "60000", "COORD_WAKE_MIN": "5"},
         )
-        self.assertEqual(len(res_cap["sent"]), 1)
-        self.assertEqual([e["reason"] for e in logs_cap], ["below_floor", "cooldown"])
+        self.assertEqual(len(res_cap["sent"]), 2)
+        self.assertEqual([e["reason"] for e in logs_cap], ["below_floor", "cooldown", "cooldown", "below_floor"])
+
+        # At 30-min idle expiry: 12 live threads still sends no tick, and failed status read sends no tick + explains why in footer.
+        body_idle_expiry = r"""
+await emit("session_start", {}, tui);
+await waitFor(() => updates.length === 1, "baseline");
+
+// 30 minutes idle, 12 live -> no tick (above_floor).
+advance(30 * 60_000);
+fireTimer();
+await waitFor(() => readLogs().some((e) => e.reason === "above_floor"), "30m expiry 12 live skip");
+
+// Another 30 minutes idle, status_line fails -> no tick, footer explains why.
+advance(30 * 60_000);
+fireTimer();
+await waitFor(() => readLogs().some((e) => e.reason === "status_line_failed"), "30m expiry status fail");
+
+await cleanup();
+console.log(JSON.stringify({ sent, updates }));
+"""
+        res_exp, logs_exp, _t3_exp = _run_probe(
+            body_idle_expiry,
+            status_steps=[ready, ready, "FAIL"],
+            t3_steps=[_t3(12)],
+        )
+        self.assertEqual(res_exp["sent"], [])
+        self.assertEqual([e["reason"] for e in logs_exp], ["above_floor", "status_line_failed"])
+        self.assertTrue(any("no floor-wake: status_line failed" in u["text"] for u in res_exp["updates"]))
 
         # COORD_WAKE=0 and COORD_TICK_RUN=1 never call t3mcp or floor-tick.
         body_off = r"""
 await emit("session_start", {}, tui);
 await waitFor(() => updates.length === 1, "baseline");
-now += 60_000;
+advance(60_000);
 fireTimer();
 await waitFor(() => updates.length === 2, "idle status");
 await cleanup();

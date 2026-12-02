@@ -623,7 +623,8 @@ const STATUS_MIN_MS = posInt(process.env.COORD_STATUS_MIN_MS, 60_000);
 const T3MCP_BIN = process.env.COORD_T3MCP_BIN || path.join(HOME, ".local/bin/t3mcp");
 const FLOOR_WAKE_ON = process.env.COORD_FLOOR_WAKE !== "0" && process.env.COORD_TICK_RUN !== "1";
 const FLOOR_MIN_LIVE = posInt(process.env.COORD_FLOOR_MIN_LIVE, 10);
-const FLOOR_COOLDOWN_MS = posInt(process.env.COORD_FLOOR_COOLDOWN_MS, 10 * 60_000);
+const FLOOR_MIN_COOLDOWN_MS = 10 * 60_000;
+const FLOOR_COOLDOWN_MS = Math.max(FLOOR_MIN_COOLDOWN_MS, posInt(process.env.COORD_FLOOR_COOLDOWN_MS, FLOOR_MIN_COOLDOWN_MS));
 const FLOOR_WAKE_LOG = process.env.COORD_FLOOR_WAKE_LOG || path.join(HOME, ".local/state/coordinator/floor-wake.jsonl");
 const LIVE_THREADS_ARGS = JSON.stringify({ allProjects: true, limit: 1, statuses: ["running", "starting", "queued"], includeSubagents: false });
 const CONTINUE_PROMPT = "Continue.", AUTOCONTINUE_ON = process.env.COORD_AUTOCONTINUE !== "0" && process.env.COORD_TICK_RUN !== "1";
@@ -827,13 +828,14 @@ export default function (pi: any) {
   let statusGen = 0;
   let statusChild: any;
   let closed = false;
-  let lastTickAt = 0;
+  let lastTickMono: number | null = null;
   let floorInFlight = false;
   let floorChild: any;
+  const monoNow = (): number => performance.now();
   const isBusy = (ctx: any): boolean => {
     try { return ctx?.isIdle?.() !== true || ctx?.hasPendingMessages?.() === true; } catch { return true; }
   };
-  const inTickCooldown = (now: number): boolean => lastTickAt > 0 && now >= lastTickAt && now - lastTickAt < FLOOR_COOLDOWN_MS;
+  const inTickCooldown = (nowMono = monoNow()): boolean => lastTickMono !== null && nowMono - lastTickMono < FLOOR_COOLDOWN_MS;
 
   const setFooterStatus = (text: string) => {
     if (closed || !hasStatusUi(statusCtx)) return;
@@ -895,9 +897,9 @@ export default function (pi: any) {
     if (isBusy(ctx)) { logFloorWake({ action: "skip", reason: "busy_or_pending" }); return; }
     const ready = readyWorkCount(snap);
     if (ready <= 0) { logFloorWake({ action: "skip", reason: "no_ready_work", ready: 0 }); return; }
-    const now = Date.now();
-    if (inTickCooldown(now)) {
-      logFloorWake({ action: "skip", reason: "cooldown", ready, remaining_s: Math.ceil((FLOOR_COOLDOWN_MS - (now - lastTickAt)) / 1000) });
+    const nowMono = monoNow();
+    if (inTickCooldown(nowMono)) {
+      logFloorWake({ action: "skip", reason: "cooldown", ready, remaining_s: Math.ceil((FLOOR_COOLDOWN_MS - (nowMono - lastTickMono!)) / 1000) });
       return;
     }
     if (floorInFlight) return;
@@ -917,10 +919,10 @@ export default function (pi: any) {
           return;
         }
         if (live >= FLOOR_MIN_LIVE) { logFloorWake({ action: "skip", reason: "above_floor", live, floor: FLOOR_MIN_LIVE, ready }); return; }
-        const ts = Date.now();
-        if (inTickCooldown(ts)) { logFloorWake({ action: "skip", reason: "cooldown", live, floor: FLOOR_MIN_LIVE, ready }); return; }
+        const tsMono = monoNow();
+        if (inTickCooldown(tsMono)) { logFloorWake({ action: "skip", reason: "cooldown", live, floor: FLOOR_MIN_LIVE, ready }); return; }
         const work = describeReadyWork(snap);
-        lastActivity = ts; lastTickAt = ts; settleGen += 1;
+        lastActivity = Date.now(); lastTickMono = tsMono; settleGen += 1;
         logFloorWake({ action: "tick", reason: "below_floor", live, floor: FLOOR_MIN_LIVE, ready, work });
         pi.sendUserMessage(TICK_PROMPT);
       });
@@ -989,15 +991,15 @@ export default function (pi: any) {
     timer = setInterval(() => {
       if (closed || !ctxRef || isBusy(ctxRef)) return;
       if (wakeOn && reloadIfChanged()) return;
-      const now = Date.now();
-      if (wakeOn && now - lastActivity >= WAKE_MIN * 60_000 && !inTickCooldown(now)) {
-        refreshStatus(ctxRef, false);
-        lastActivity = now; lastTickAt = now; settleGen += 1;
-        pi.sendUserMessage(TICK_PROMPT);
+      const wantFloor = wakeOn && FLOOR_WAKE_ON && (!ctxRef.mode || ctxRef.mode === "tui");
+      if (wantFloor) {
+        refreshStatus(ctxRef, false, 0, "", true);
         return;
       }
-      const wantFloor = wakeOn && FLOOR_WAKE_ON && (!ctxRef.mode || ctxRef.mode === "tui");
-      refreshStatus(ctxRef, false, 0, "", wantFloor);
+      refreshStatus(ctxRef, false);
+      if (!wakeOn || Date.now() - lastActivity < WAKE_MIN * 60_000 || inTickCooldown()) return;
+      lastActivity = Date.now(); lastTickMono = monoNow(); settleGen += 1;
+      pi.sendUserMessage(TICK_PROMPT);
     }, 60_000);
     timer.unref?.();
   }
@@ -1016,14 +1018,14 @@ export default function (pi: any) {
     clearInterval(timer);
     statusChild?.kill();
     statusChild = undefined;
-    floorInFlight = false; floorChild?.kill(); floorChild = undefined; lastTickAt = 0;
+    floorInFlight = false; floorChild?.kill(); floorChild = undefined; lastTickMono = null;
     settleGen += 1; pendingContinue = undefined; parkInFlight = false; resetAutoContinue();
     dqChild?.kill(); dqChild = undefined;
   });
 
   pi.registerCommand("tick", {
     description: "Run one coordinator tick now",
-    handler: async () => { const ts = Date.now(); lastActivity = ts; lastTickAt = ts; settleGen += 1; resetAutoContinue(); pi.sendUserMessage(TICK_PROMPT); },
+    handler: async () => { lastActivity = Date.now(); lastTickMono = monoNow(); settleGen += 1; resetAutoContinue(); pi.sendUserMessage(TICK_PROMPT); },
   });
   pi.registerCommand("wake", {
     description: "Auto-wake: /wake on | off | status",
