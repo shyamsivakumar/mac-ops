@@ -27,6 +27,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
+PINNED_PYTHON = os.environ.get("MAC_OPS_CHECK_PYTHON", "/usr/bin/python3")
 
 # The overnight runner is Python without a .py suffix, so the changed file
 # list has to name it by hand.
@@ -414,7 +415,7 @@ def installed_selftest(root):
             "print(json.dumps([[str(s), str(d), m] for s, d, m in "
             "install_coordinator.plan(Path(sys.argv[1]), Path(sys.argv[2]))]))\n")
     base_env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
-    built = subprocess.run([sys.executable, "-B", "-c", code, str(root), str(home)],
+    built = subprocess.run([PINNED_PYTHON, "-B", "-c", code, str(root), str(home)],
                            cwd=root, env=base_env, capture_output=True, text=True, timeout=60)
     if built.returncode != 0:
         first = built.stderr.strip().splitlines()
@@ -428,7 +429,7 @@ def installed_selftest(root):
                                  "COORD_INBOX_DIR": str(tmp / "inbox"),
                                  isolation.ROOT_VAR: str(tmp / "isolation")})
     try:
-        result = subprocess.run([sys.executable, "selftest.py"], cwd=home / ".local/bin",
+        result = subprocess.run([PINNED_PYTHON, "selftest.py"], cwd=home / ".local/bin",
                                 env=env, capture_output=True, text=True, timeout=180)
     except subprocess.TimeoutExpired:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -528,6 +529,7 @@ class Proof:
             "",
             "Command: `python3 scripts/mac_ops_fast_check.py`",
             f"Host: {socket.gethostname()}",
+            f"Python: `{PINNED_PYTHON}`",
             f"Checked commit: `{head}`",
             f"Working tree clean when the checks ran: {'no' if dirty else 'yes'}",
             f"Run result: {result}",
@@ -688,6 +690,10 @@ def check_lane_selection():
 
 
 def main():
+    resolved = shutil.which(PINNED_PYTHON)
+    if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+        print(f"fast-check: incomplete; pinned Python is unavailable: {PINNED_PYTHON}", file=sys.stderr)
+        sys.exit(1)
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--quick", action="store_true",
@@ -753,7 +759,7 @@ def main():
              if line[3:].strip() != args.proof]
 
     def run(command, cwd=ROOT, timeout=300, check=True, capture=False, child_env=None):
-        actual = [sys.executable if part == "python3" else part for part in command]
+        actual = [PINNED_PYTHON if part == "python3" else part for part in command]
         return subprocess.run(actual, cwd=cwd, env=child_env or env, check=check, timeout=timeout,
                               capture_output=capture, text=capture)
 
