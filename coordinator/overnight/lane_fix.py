@@ -6,11 +6,11 @@ if TYPE_CHECKING:
         CFG, COORDQ, Counter, DRY, GATE_ROUND_CAP, KEEP_FIXING_LABEL,
         LANE_FLOOR, OPEN_FINDINGS_NONE, OPEN_PR_LIMIT, PASS_PRS, PASS_WORKTREES, PATHS,
         Path, QUEUE, RECEIPTS, SNAPSHOT, _NON_BUILDER_TYPES, _WORKER_CANCEL,
-        builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, herdr_build_card,
+        builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, gate_verdict, herdr_build_card,
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
         json, last_reply, math, message_title, model_list, orb_bridge,
-        os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
-        re, read_json, read_verdict, run, stall_receipts, subprocess, t3,
+        open_prs, os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
+        re, read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
         time,
     )
 
@@ -89,7 +89,8 @@ def branch_on_origin(repo, branch):
 
 
 def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
-         worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None):
+         worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None,
+         merge_conflict=False):
     """Send work to a thread, or start a fresh one when it cannot take it.
 
     With `worktree_only` the work belongs in a worktree of its own: a
@@ -97,6 +98,11 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     it, and the work starts a fresh worktree instead. That is the
     fix-check path's rule; the other paths keep their own routing.
     """
+    if merge_conflict:
+        lkey += ":conflict"
+    merge_conflict = lkey.startswith("check:") and lkey.endswith(":conflict")
+    if merge_conflict:
+        force_fresh = False
     repo = repo or next((r for r in CFG if r in lkey), None)
     pr = None
     if pr_number is not None:
@@ -109,28 +115,49 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
             status = publisher_status(repo, pr)
             if status == "success" or status is None and f"Builder check: PASS {expected_head}" in (pr.get("body") or ""):
                 return f"skip {lkey}: PR check already passed"
+        if merge_conflict and (pr.get("mergeable") != "CONFLICTING" or pr.get("baseRefName") != "main"):
+            return f"skip {lkey}: PR is no longer conflicting with main"
         if expected_head and (issue := builder_thread(repo, pr.get("body") or "")[0]):
+            if merge_conflict and any(
+                other > pr_number and not row.get("isDraft") and re.search(rf"\bRefs #{issue}\b", row.get("body") or "")
+                for other, row in open_prs(repo).items()
+            ):
+                return f"skip #{pr_number}: superseded by a newer pull request for #{issue}"
             ticket = read_json(["gh", "issue", "view", issue, "-R", repo, "--json", "state,labels"], fresh=True)
             if ticket.get("state") != "OPEN" or issue_held(ticket):
                 return f"skip {lkey}: ticket already held or closed"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
-        return f"already done {lkey}"
+        return f"skip {lkey}: conflict repair already queued" if merge_conflict else f"already done {lkey}"
     if dropped_id:
         force_fresh = True
     fixes = getattr(_WORKER_CANCEL, "floor_fixes", None)
     if fixes is not None and pr and lkey.startswith(("fix:", "check:")):
         fixes[repo, pr_number] = (pr.get("createdAt", ""), pr["headRefOid"], lkey, thread_id, message, title, worktree_only)
         return f"deferred {lkey} for the floor"
-    thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
+    try:
+        reply = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}) if thread_id else {}
+    except (subprocess.SubprocessError, OSError, ValueError, RuntimeError):
+        if not merge_conflict:
+            raise
+        reply = {}
+    if merge_conflict and thread_id:
+        thread = reply.get("thread") if isinstance(reply, dict) else None
+        if not isinstance(thread, dict) or not isinstance(thread.get("status"), str) or not thread["status"]:
+            return f"skip {lkey}: builder thread could not be read"
+    thread = reply.get("thread") or {}
+    thread_model = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
+    preferred = model_list.find(thread_model, ("fix",)) if merge_conflict and thread else None
+
     def eligible(entry):
         selection = entry["selection"]
         model = selection["model"]
         effective = orb_bridge.amp_model(selection, explicit=True, list_name="fix")[0] if excluded_models and orb_bridge.is_amp_thread(thread_id) else model
         return (effective and model.split("/")[-1] not in excluded_models and effective.split("/")[-1] not in excluded_models
                 and model_list.load_of(entry, active_counts) < entry.get("maxConcurrent", math.inf))
-    if excluded_models or active_counts is not None:
-        fixer = model_list.first_available("fix", active_counts=active_counts, allow=eligible)
+    if preferred or excluded_models or active_counts is not None:
+        fixer = model_list.first_available("fix", preferred=preferred["id"] if preferred else None,
+                                           active_counts=active_counts, allow=eligible)
     else:
         fixer = model_list.first_available("fix")
     if fixer is None:
@@ -144,7 +171,6 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
                 and not thread.get("archived") and not thread.get("settled")
                 and thread.get("sendable") is not False and thread.get("canSend") is not False)
     reroute = ("dropped retry" if dropped_id else "fresh fixer") if force_fresh else ("settled" if thread.get("settled") else "unreachable")
-    thread_model = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
     if sendable and not model_list.same_selection(thread_model, fixer["selection"]):
         if thread.get("status") in {"running", "waiting", "queued", "starting", "preparing"}:
             return (f"skip {lkey}: thread is {thread.get('status')} on "
@@ -184,13 +210,18 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         options = ["--priority", str(priority)]
     if DRY:
         return f"DRY {lkey}: {json.dumps(workspace) if workspace else 'send existing thread'}"
+    if merge_conflict:
+        options += ["--action-key", lkey]
     _WORKER_CANCEL.launch_scope = (repo, pr_number, pr, lkey) if pr is not None else None
     try:
         receipt = run([COORDQ, "start", json.dumps(args), *options]).strip()
     except subprocess.CalledProcessError as exc:
         if duplicate_refusal(exc):
             return f"skip {lkey}: the queue already holds this message"
-        if (detail := (exc.stderr or "").strip()).startswith("claims:"):
+        detail = (exc.stderr or "").strip()
+        if merge_conflict and f"the action key {lkey} is already " in detail:
+            return f"skip {lkey}: already recorded by the queue"
+        if detail.startswith("claims:"):
             return f"skip {lkey}: {detail}"
         raise
     except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -207,6 +238,8 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         active_counts[model_list.identity(fixer["selection"])] += 1
     if workspace and workspace["type"] == "existing_worktree":
         PASS_WORKTREES.add(workspace["worktreePath"])
+    if merge_conflict:
+        journal_event("conflict_sent", repo, pr_number, expected_head, thread=thread_id if sendable else None, receipt=out)
     if lkey.startswith("fix:") or excluded_models:
         queued_item = re.search(r"#(\d+)", out)
         journal.emit("fix_resent" if excluded_models else "fix_sent", "lane", thread=thread_id if sendable else None,
@@ -217,6 +250,31 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         print(f"SEND REROUTE {thread_id or 'none'}: {out}")
         return f"fresh ({thread_id or 'none'} {reroute}): {out}"
     return out
+
+
+def resolve_conflict(repo, pr, head, ledger, *, verdict_report=None):
+    number = pr["number"]
+    if verdict_report is None:
+        verdict, _, reply = gate_verdict(repo, number, head, "main", ledger)
+    else:
+        verdict, reply = verdict_report
+    if verdict in ("running", "SPLIT"):
+        return f"skip #{number}: gate {verdict} on the conflicting head"
+    issue, builder = builder_thread(repo, pr.get("body") or "")
+    proof_path = f"evidence/{CFG[repo]['key']}-{issue}/check-proof.md" if issue else "evidence/check-proof.md"
+    latest = f"Verify it is still the latest open PR for ticket #{issue}. " if issue else ""
+    message = (f"Coordinator: PR #{number} in {repo} conflicts with main at {head}. Fetch origin and verify the PR branch and head. "
+               f"{latest}On that branch, merge origin/main and resolve the conflicts keeping both intents. "
+               f"Then {check_step(repo, proof_path)}, push the branch, and set "
+               "`Builder check: PASS <full new head sha>` on its own line in the PR body. Report the new head. "
+               "Do not force push or merge the PR. 45 minutes at most. "
+               "Run each command under `timeout 300` and allow `timeout 900` for the full check.")
+    if verdict == "FAIL":
+        message += "\n\nFix the critical and major findings from the gate on this head in the same round:\n" + report_for_builder(reply)[-6000:]
+    result = send(builder or "", message, message_title(repo, number, "check", head), ledger,
+                  f"check:{repo}#{number}:{head}", repo=repo, pr_number=number, worktree_only=True,
+                  expected_head=head, merge_conflict=True)
+    return result if result.startswith("skip ") else f"#{number} fix-conflict: {result}"
 
 
 def park(repo, number, issue, head, reply, ledger, why="failed its gate after two fix rounds"):
