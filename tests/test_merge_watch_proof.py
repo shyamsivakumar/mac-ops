@@ -463,5 +463,19 @@ class MergeWatchProof(unittest.TestCase):
         self.assertEqual(rows[0].get("actor"), "merge_watch")
 
 
+    def test_runtime_size_within_cap(self):
+        root = ROOT
+        mw = (root / "coordinator/bin/merge_watch.py").read_text().splitlines()
+        jc = (root / "coordinator/bin/journal_coverage.py").read_text().splitlines()
+        # Binding count matches gate: new-file lines + journal insert/delete churn.
+        import subprocess
+        ns = subprocess.check_output(
+            ["git", "diff", "--numstat", "origin/main", "--", "coordinator/bin/journal.py"],
+            cwd=str(root),
+            text=True,
+        ).split()
+        ins, dele = (int(ns[0]), int(ns[1])) if ns else (0, 0)
+        self.assertLessEqual(len(mw) + len(jc) + ins + dele, 150)
+
 if __name__ == "__main__":
     unittest.main()

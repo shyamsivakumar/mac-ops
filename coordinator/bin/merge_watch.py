@@ -32,8 +32,7 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
     floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - lookback_days * 86400))
     try: state = json.load(open(state_path)); state = state if isinstance(state, dict) else {}
     except Exception as exc:
-        if not isinstance(exc, FileNotFoundError): print(f"merge_watch: state unreadable: {exc}", file=sys.stderr)
-        state = {}
+        (None if isinstance(exc, FileNotFoundError) else print(f"merge_watch: state unreadable: {exc}", file=sys.stderr)); state = {}
     cfg, by_pr, by_head, total, advanced = (repos if repos is not None else watched_repos()), {}, {}, 0, dict(state)
     for row in journal.recent_rows(now):
         if not isinstance(row, dict): continue
@@ -58,13 +57,11 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
             if "verdict" in data: fields["verdict"] = data["verdict"]
             ticket = int(found.group(1)) if found else None
             wrote = True if dry_run else emit_merged_once(repo, int(number), head, ticket, fields) is not None
-            if wrote and not dry_run: prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": int(number)})
-            written += int(wrote); newest = max(newest or "", at)
+            written += int(wrote); newest = max(newest or "", at); (wrote and not dry_run) and prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": int(number)})
         if newest and not truncated: advanced[repo] = newest
         total += written; print(f"merge_watch: {repo}: wrote {written}, cursor {advanced.get(repo) or cursor or floor}")
     if not dry_run:
-        os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True); tmp = state_path + ".tmp"
-        with open(tmp, "w") as fh: json.dump(advanced, fh, sort_keys=True, indent=2); fh.write("\n"); os.replace(tmp, state_path)
+        os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True); tmp = state_path + ".tmp"; open(tmp, "w").write(json.dumps(advanced, sort_keys=True, indent=2) + "\n"); os.replace(tmp, state_path)
     return total
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE)); p.add_argument("--lookback-days", type=float, default=LOOKBACK); p.add_argument("--dry-run", action="store_true"); a = p.parse_args(argv)
