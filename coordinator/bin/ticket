@@ -1468,11 +1468,13 @@ def ledger_of(issue, login):
 def ticket_claim(repo, issue, owner, *, preview=False, supervised=True):
     scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(issue["body"], True))
     files = close_check_module().scope_tokens(issue["body"]) | set(re.findall(r"`([^`\n]+)`", scope))
-    lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT if supervised else None
+    lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT if supervised else 4 * 3600
     if supervised and not preview:
-        lease = claims.learned_claim_limit(journal.recent_rows(), issue.get("type")) or lease
-    return claims.claim(f"{repo}#{issue['number']}", files, owner, lease, None,
-                        preview=preview, supervised=supervised)
+        for row in journal.recent_rows():
+            if isinstance(row, dict) and row.get("event") == "claim_lease_learned":
+                limits = row["data"]["limits"]
+                lease = limits.get(issue.get("type"), limits.get("", lease))
+    return claims.claim(f"{repo}#{issue['number']}", files, owner, lease, None, preview=preview)
 
 def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):

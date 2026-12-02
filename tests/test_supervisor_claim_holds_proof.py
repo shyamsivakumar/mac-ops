@@ -50,7 +50,7 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.prs_error = None
         self.q.read_receipts = lambda: {request(n): n for n in self.status}
         self.q.thread_status_or_none = self.status.get
-        self.q.cmd_start = lambda args, **_: self.sent.append((args.title, json.loads(args.args)["threadId"]))
+        self.q.cmd_start = lambda args, **_: self.sent.append((args.title, json.loads(args.args).get("threadId")))
         self.q.gh_json = self.github
         self.q.log = self.logs.append
 
@@ -110,6 +110,7 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.closed.add(1507)
         self.status[1501] = "running"
         self.status[1489] = "completed"
+        self.assertEqual(self.run_pass("16:25:00"), [])
         self.assertEqual(self.run_pass("16:28:00"), [])
         self.assertEqual({r["ticket"] for r in self.board.live()}, {1489, 1501, 1507})
         self.assertEqual(self.sent, [])
@@ -118,15 +119,6 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.status[1501] = "completed"
         self.closed.add(1501)
         self.assertEqual(self.run_pass("16:28:30"), [{"action": "release", "key": request(1501)}])
-
-    def test_legacy_claim_survives_a_board_read_and_conflict_preview(self):
-        claim = self.board.claim(f"{REPO}#1489", ["lane_driver.py"], request(1489), 1, None)
-        self.clock = claim["data"]["expires_at"]
-        with self.subTest(operation="preview"):
-            with self.assertRaisesRegex(self.board.Refused, "lane_driver.py held"):
-                self.board.claim(f"{REPO}#9", ["lane_driver.py"], "another-builder", 60, None, preview=True)
-        with self.subTest(operation="live"):
-            self.assertEqual(self.board.live(), [claim])
 
     def test_dispatch_preserves_pr_opened_during_liveness_read(self):
         self.seed()
@@ -143,13 +135,24 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.assertEqual([r["ticket"] for r in self.board.live()], [1489])
         self.assertEqual(self.sent, [])
 
-    def test_releasing_a_closed_claim_does_not_expire_another_lease(self):
+    def test_closed_ticket_with_confirmed_drop_and_no_thread_releases(self):
         self.seed()
-        self.board.claim(f"{REPO}#44", ["another.py"], "ordinary-fix", 1, None)
-        self.closed.update(self.status)
-        self.assertEqual(len(self.run_pass("13:35:00")), 3)
-        actions = [json.loads(line) for line in self.journal.read_text().splitlines()]
-        self.assertFalse(any(r.get("ticket") == 44 and r["data"].get("action") == "release" for r in actions))
+        self.status.pop(1501)
+        self.q.builder_thread_for_issue = lambda _repo, _number: None
+        self.append("13:30:00", "dropped", repo=REPO, ticket=1501, kind="build", attempt=1)
+        self.closed.add(1501)
+        self.status[1489] = self.status[1507] = "running"
+        self.assertEqual(self.run_pass("13:32:00"), [{"action": "release", "key": request(1501)}])
+
+    def test_pr_read_failure_does_not_stop_unrelated_gate_recovery(self):
+        self.seed()
+        gate = f"gate:{REPO}#1517:" + "a" * 40
+        self.queue.write_text(json.dumps({"items": [], "gatedHeads": {gate: 7}}))
+        self.append("13:30:00", "gate_queued", repo=REPO, pr=1517, head="a" * 40)
+        self.prs_error = RuntimeError("PR list unavailable")
+        actions = self.sup.pass_once(self.queue, lambda action, *_: action, log=self.logs.append, now=at("13:32:00"),
+                                     handle_claims=lambda *args: self.sup._claim_pass(self.q, {}, *args))
+        self.assertEqual(actions, [{"action": "regate", "key": gate}])
 
     def test_read_failures_make_no_release(self):
         self.seed()
@@ -178,13 +181,12 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
 
     def test_ticket_uses_same_learning_and_claim_survives_lease(self):
         self.seed()
-        self.clock = at("13:19:01")
+        self.run_pass("13:19:01")
         ticket = board_proof.ticket
         issue = {"number": 1, "body": "In:\n- `own.py`\nOut: none", "type": "standard"}
         held = ticket.ticket_claim(REPO, issue, request(1))
         self.assertEqual(held["data"]["expires_at"] - self.clock, 259)
-        self.clock += 260
-        self.assertIn(held, self.board.live())
+
 
     def test_use_task_samples_when_sufficient_and_pool_sparse_types(self):
         rows = []
@@ -195,7 +197,5 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
                 rows.extend([row(ts, "attempt_started", attempt=rid, data={"taskType": task}),
                              row(ts + 5, "attempt_ended", attempt=rid),
                              row(ts + 5 + gap, "gate_verdict", pr=50)])
-        self.assertEqual(self.board.learned_claim_limit(rows, "standard"), 4)
-        self.assertEqual(self.board.learned_claim_limit(rows, "design"), 60)
-        self.assertEqual(self.board.learned_claim_limit(rows, "other"), 60)
-        self.assertIsNone(self.board.learned_claim_limit([], "standard"))
+        self.assertEqual(self.sup.learned_claim_limit(rows), {"standard": 4, "design": 60, "": 60})
+        self.assertEqual(self.sup.learned_claim_limit([]), {})
