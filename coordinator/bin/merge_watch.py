@@ -44,8 +44,8 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
         try: merged = gh_merged(repo, (cursor or floor)[:10], run=run)
         except RuntimeError as exc:
             print(f"merge_watch: skip {repo}: {exc}", file=sys.stderr); continue
-        truncated, written, newest = len(merged) >= LIMIT, 0, cursor
-        if truncated: print(f"merge_watch: {repo}: truncated at {LIMIT}, cursor held", file=sys.stderr)
+        truncated, written, newest, hold = len(merged) >= LIMIT, 0, cursor, False
+        truncated and print(f"merge_watch: {repo}: truncated at {LIMIT}, cursor held", file=sys.stderr)
         for pr in merged:
             at, number, head = pr.get("mergedAt") or "", pr.get("number"), pr.get("headRefOid")
             if number is None or not head or (not cursor and at and at < floor): continue
@@ -53,15 +53,15 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
             if any(r.get("event") == "merged" for r in prior): newest = max(newest or "", at); continue
             found = REFS.search(pr.get("body") or "")
             data = (by_head.get((repo, head)) or {}).get("data"); data = data if isinstance(data, dict) else {}
-            fields = {"path": classify_path(prior, pr.get("mergedBy"), repo_cfg), "merged_at": at or None}
-            if "verdict" in data: fields["verdict"] = data["verdict"]
+            fields = {"path": classify_path(prior, pr.get("mergedBy"), repo_cfg), "merged_at": at or None, **({"verdict": data["verdict"]} if "verdict" in data else {})}
             ticket = int(found.group(1)) if found else None
-            wrote = True if dry_run else emit_merged_once(repo, int(number), head, ticket, fields) is not None
-            written += int(wrote); newest = max(newest or "", at); (wrote and not dry_run) and prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": int(number)})
-        if newest and not truncated: advanced[repo] = newest
+            row = True if dry_run else emit_merged_once(repo, int(number), head, ticket, fields)
+            if row is None and not dry_run and not any(isinstance(r, dict) and r.get("event") == "merged" and r.get("repo") == repo and r.get("pr") == int(number) for r in journal.recent_rows(now)):
+                hold = True; continue
+            written += 1; newest = max(newest or "", at); (not dry_run) and prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": int(number)})
+        if newest and not truncated and not hold: advanced[repo] = newest
         total += written; print(f"merge_watch: {repo}: wrote {written}, cursor {advanced.get(repo) or cursor or floor}")
-    if not dry_run:
-        os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True); tmp = state_path + ".tmp"; open(tmp, "w").write(json.dumps(advanced, sort_keys=True, indent=2) + "\n"); os.replace(tmp, state_path)
+    if not dry_run: os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True); tmp = state_path + ".tmp"; open(tmp, "w").write(json.dumps(advanced, sort_keys=True, indent=2) + "\n"); os.replace(tmp, state_path)
     return total
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE)); p.add_argument("--lookback-days", type=float, default=LOOKBACK); p.add_argument("--dry-run", action="store_true"); a = p.parse_args(argv)

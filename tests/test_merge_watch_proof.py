@@ -463,6 +463,41 @@ class MergeWatchProof(unittest.TestCase):
         self.assertEqual(rows[0].get("actor"), "merge_watch")
 
 
+    def test_failed_emit_holds_cursor_despite_newer_merge(self):
+        # Older append fails; newer would advance cursor — must hold so older is retried.
+        cursor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 10 * 86400))
+        self.state.write_text(json.dumps({self.repo: cursor}))
+        self._write_rows([])
+        older = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 5 * 86400))
+        newer = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 2 * 86400))
+        prs = [
+            {
+                "number": 101,
+                "headRefOid": "a" * 40,
+                "body": "Refs #101\n",
+                "mergedAt": older,
+                "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
+            },
+            {
+                "number": 102,
+                "headRefOid": "b" * 40,
+                "body": "Refs #102\n",
+                "mergedAt": newer,
+                "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
+            },
+        ]
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            with mock.patch.object(self.mw, "emit_merged_once", return_value=None):
+                n = self.mw.run_watch(
+                    state_path=str(self.state),
+                    lookback_days=3,
+                    now=self.now,
+                    run=self._gh(prs),
+                    repos={self.repo: {}},
+                )
+        self.assertEqual(n, 0)
+        self.assertEqual(json.loads(self.state.read_text())[self.repo], cursor)
+
     def test_runtime_size_within_cap(self):
         root = ROOT
         mw = (root / "coordinator/bin/merge_watch.py").read_text().splitlines()
