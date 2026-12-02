@@ -1103,15 +1103,16 @@ def branch_on_origin(repo, branch):
 
 
 def claim_options(repo, number, pr, owner):
-    head, base = pr.get("headRefOid"), pr.get("baseRefName")
-    paths = pr_paths(repo, number, pr.get("changedFiles"))
-    current = read_json(["gh", "pr", "view", str(number), "-R", repo,
-                         "--json", "headRefOid,baseRefName,state"], fresh=True)
-    if paths is None or not head or not base or current != {"headRefOid": head, "baseRefName": base, "state": "OPEN"}:
+    query = ["gh", "pr", "view", str(number), "-R", repo, "--json", "headRefOid,baseRefName,baseRefOid,state"]
+    current = read_json(query, fresh=True)
+    pages = read_json(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"], fresh=True)
+    entries = prompt_paths.page_entries(pages)
+    head, base, base_sha = current["headRefOid"], current["baseRefName"], current["baseRefOid"]
+    if (not head or not base_sha or current["state"] != "OPEN" or (head, base) != (pr["headRefOid"], pr["baseRefName"])
+            or entries is None or not prompt_paths.list_is_complete(entries, pr.get("changedFiles"))
+            or current != read_json(query, fresh=True)):
         raise ValueError("PR head, base or files could not be verified")
-    refs = re.findall(r"\bRefs #(\d+)", pr.get("body") or "")
-    ticket = next((ref for ref in refs if issue_record(SNAPSHOT, repo, ref) is not None), refs[0] if refs else number)
-    return ["--claim", json.dumps([f"{repo}#{ticket}", paths, owner, number, head, base])]
+    return ["--claim", json.dumps([repo, number, prompt_paths.entries_paths(entries), owner, head, base, base_sha])]
 
 
 def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
@@ -1213,7 +1214,7 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     if pr is not None:
         try:
             options += claim_options(repo, pr_number, pr, lkey)
-        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             return f"skip {lkey}: claims: {exc}"
     try:
         receipt = run([COORDQ, "start", json.dumps(args), *options]).strip()
@@ -3068,18 +3069,22 @@ def top_up_fixes(ledger, fixes):
 
 def watch_merges():
     seen, now = {}, time.time()
+    state = os.environ.get("COORD_MERGE_WATCH_STATE", merge_watch.STATE)
+    try:
+        cursors = json.loads(Path(state).read_bytes())
+    except (OSError, ValueError):
+        cursors = {}
     floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - merge_watch.LOOKBACK * 86400))
     def fetch(cmd, *, timeout, **_):
         try:
             result = gh_gateway.run(cmd, timeout=timeout, limit=API_FLOOR, caller_name=LANE_CALLER)
             if not result.returncode and isinstance(rows := json.loads(result.stdout), list) and len(rows) < merge_watch.LIMIT:
-                seen[cmd[4]] = {(cmd[4], int(row["number"])) for row in rows if row["mergedAt"] >= floor}
+                repo = cmd[4]
+                start = "" if isinstance(cursors, dict) and cursors.get(repo) else floor
+                seen[repo] = {(repo, int(row["number"])) for row in rows if row["mergedAt"] >= start}
             return result
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
             raise RuntimeError(str(exc)) from exc
-    state = os.environ.get("COORD_MERGE_WATCH_STATE") or (
-        os.path.join(os.environ["COORD_JOURNAL_DIR"], "merge-watch-cursors.json")
-        if "COORD_JOURNAL_DIR" in os.environ else merge_watch.STATE)
     try:
         merge_watch.run_watch(state_path=state, repos=CFG, dry_run=DRY, now=now, run=fetch)
         merged = {(row.get("repo"), row.get("pr")) for row in journal.recent_rows(now)

@@ -65,6 +65,7 @@ TERMINAL_STATUSES = ["completed", "interrupted", "failed", "cancelled", "rolled_
 # carries this prefix and reconcile knows the thread may not be listed live yet.
 LAUNCH_RECORD = "launch:"
 LAUNCH_ATTEMPTS = "launchAttempts"
+RUNNING_CLAIM_EXPIRY = 10**18
 ATTEMPT_PR = re.compile(r"^(check|fix|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::([0-9a-f]{7,40}))?(?::|$)")
 REVIEW_PREFIXES = ("gate:", "prereview:")
 REVIEW_RESERVE = 1
@@ -213,8 +214,6 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             record.update(thread=thread, checked=time.time_ns())
             changed = True
         outcome = statuses.get(thread) if thread else ("failed" if record.get("rejected") and key not in queued else None)
-        if record.get("claim") and not record.get("submitted"):
-            outcome = "cancelled"
         if thread in active or outcome not in TERMINAL_STATUSES:
             continue
         record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
@@ -225,7 +224,7 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
     receipts = launch_events(review) if review else set()
     for key in retry | finished:
         record = attempts[key]
-        if record.get("submitted", True) and (key, "attempt_ended") not in receipts:
+        if (key, "attempt_ended") not in receipts:
             if not (record.get("logged") or (key, "attempt_started") in receipts):
                 if not journal.emit("attempt_started", "coordq", **record["fields"]):
                     continue
@@ -1423,22 +1422,16 @@ def _drain_loop(q_lock):
         item, steps, saturated = None, None, 0
         for candidate in candidates:
             if candidate.get("claim"):
-                claim_id, repo, number, head, base = candidate["claim"]
+                repo, number, _, _, head, base, base_sha = candidate["claim"]
                 try:
                     pr, = gh_json(f"repos/{repo}/pulls/{number}", fresh=True)
-                    current = (pr["state"], pr["head"]["sha"], pr["base"]["ref"])
-                    valid = any(r["data"]["claim_id"] == claim_id for r in claims.live())
+                    current = (pr["state"], pr["head"]["sha"], pr["base"]["ref"], pr["base"]["sha"])
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                     log(f"claims: #{candidate['id']} deferred: {exc}")
                     continue
-                if not valid or current != ("open", head, base):
-                    with Lock(True):
-                        latest = load()
-                        for queued_item in latest["items"]:
-                            if queued_item["id"] == candidate["id"]:
-                                queued_item.update(attempts=MAX_ATTEMPTS, last_error="PR moved or claim expired")
-                        save(latest)
-                    continue
+                if current != ("open", head, base, base_sha):
+                    item, steps = candidate, []
+                    break
             try:
                 raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"])}
                        for s in candidate.get("pre", []) + [{"tool": candidate["tool"], "args": candidate["args"]}]]
@@ -1477,6 +1470,21 @@ def _drain_loop(q_lock):
         item = next((i for i in queue["items"] if i["id"] == item["id"]), None)
         if item is None:
             continue
+        claim = None
+        if item.get("claim"):
+            repo, number, files, owner, head, _, _ = item["claim"]
+            ref = f"{repo}#{number}"
+            try:
+                if not steps:
+                    raise claims.Refused("PR head or base moved")
+                held = next((r["data"] for r in claims.live() if (r["repo"], r["ticket"]) == (repo.lower(), number)), None)
+                if held and held["owner"] != owner:
+                    raise claims.Refused(f"{ref} held by {held['owner']}")
+                claim = held or claims.claim(ref, files, owner, 4 * 3600, None)["data"]
+            except claims.Refused as exc:
+                item.update(attempts=MAX_ATTEMPTS, last_error=f"claims: {exc}")
+                save(queue)
+                continue
         reservation = str(item["id"])
         keys = [f"{reservation}:pre:{time.time_ns()}:{i}" for i in range(len(steps) - 1)] + [reservation]
         for key, step in zip(keys, steps):
@@ -1505,20 +1513,20 @@ def _drain_loop(q_lock):
                     step["args"] = {**args, "clientRequestId": request}
                 attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
                 attempt = attempts.get(request)
-                uncertain = attempt is not None and attempt.get("submitted", True) and not attempt.pop("rejected", False)
+                uncertain = attempt is not None and not attempt.pop("rejected", False)
                 if attempt is None:
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
-                if not attempt.get("submitted", True):
-                    attempt["fields"]["started"] = time.time()
-                attempt["submitted"] = True
-                if step["tool"] == "t3_thread_send":
-                    attempt["thread"] = args["threadId"]
+                if claim:
+                    attempt["claim"] = claim["claim_id"]
+                    attempt.setdefault("thread", args.get("threadId"))
                 save(queue)
             with _unlocked(q_lock):
                 if attempt is not None and not attempt.get("logged"):
                     attempt["logged"] = ((uncertain and (request, "attempt_started") in launch_events({request}))
                                          or journal.emit("attempt_started", "coordq", **attempt["fields"]) is not None)
                 try:
+                    if claim and claim["expires_at"] < RUNNING_CLAIM_EXPIRY:
+                        claims._change("handover", claim["claim_id"], expires_at=RUNNING_CLAIM_EXPIRY)
                     _HARNESS_LAUNCH.on = bool(item.get("harness"))
                     try:
                         code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
@@ -1526,8 +1534,8 @@ def _drain_loop(q_lock):
                         _HARNESS_LAUNCH.on = False
                 except model_list.ModelsError as e:
                     call_err = e
-                except (OSError, subprocess.SubprocessError, ValueError) as e:
-                    code, out, uncertain = 1, str(e), True
+                except (OSError, subprocess.SubprocessError, ValueError, claims.Refused) as e:
+                    code, out, uncertain = 1, str(e), not isinstance(e, claims.Refused)
             queue = load()
             live_item = next((i for i in queue["items"] if i["id"] == item_id), None)
             item = live_item if live_item is not None else item
@@ -2099,19 +2107,12 @@ def cmd_start(a, sync_drain=True):
                        if fresh == parsed[3] else 0)
         if scope := getattr(a, "claim", None):
             try:
-                ref, files, owner, number, head, base = json.loads(scope)
-                for pending in (queue.get(LAUNCH_ATTEMPTS) or {}).values():
-                    if pending.get("claim_ref") == ref and pending["claim_expires_at"] > time.time():
-                        raise claims.Refused(f"{ref} held by {pending['claim_owner']}")
-                claim = claims.claim(ref, files, owner, 4 * 3600, None)["data"]
-                claim_id = claim["claim_id"]
-            except (claims.Refused, TypeError, ValueError, AttributeError) as exc:
+                repo, number, files, owner, head, base, base_sha = json.loads(scope)
+                owner = f"{owner} (coordq #{item['id']})"
+                claims.claim(f"{repo}#{number}", files, owner, 4 * 3600, None, preview=True)
+            except (claims.Refused, TypeError, ValueError) as exc:
                 refuse_start(f"claims: {exc}", args, tool, label)
-            item["claim"] = [claim_id, ref.split("#")[0], number, head, base]
-            request = request_id or f"coordq:{item['id']}:0"
-            queue.setdefault(LAUNCH_ATTEMPTS, {})[request] = {
-                "claim": claim_id, "claim_ref": ref, "claim_owner": owner, "claim_expires_at": claim["expires_at"],
-                "fields": launch_fields(item["id"], args, request), "submitted": False}
+            item["claim"] = [repo, number, files, owner, head, base, base_sha]
         save(queue)
         if parsed:
             journal.emit("older_heads", "coordq", item=item["id"], title=label, dropped=dropped,

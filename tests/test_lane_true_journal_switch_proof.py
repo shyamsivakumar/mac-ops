@@ -24,6 +24,7 @@ import lane_driver as lane
 REPO = "fixture/lane"
 OTHER = "fixture/merge-only"
 HEAD = "a" * 40
+BASE = "b" * 40
 KEY = f"fix:{REPO}#20:{HEAD}"
 PR = {"number": 20, "state": "OPEN", "headRefOid": HEAD, "headRefName": "builder/pr",
       "baseRefName": "main", "body": "Refs #18", "changedFiles": 2, "isDraft": False}
@@ -70,8 +71,7 @@ class LaneJournalSwitchProof(unittest.TestCase):
                                               REPO: {"prs": [PR], "issues": []},
                                           }}),
                                           pr_action_skip=Mock(return_value=(PR, None)),
-                                          read_json=Mock(return_value={k: PR[k] for k in
-                                                                       ("headRefOid", "baseRefName", "state")}),
+                                          read_json=self.read_json,
                                           run=self.command, t3=Mock(return_value={"thread": {
                                               "status": "completed", "providerInstanceId": "fixture", "model": "fixture",
                                           }})))
@@ -83,11 +83,15 @@ class LaneJournalSwitchProof(unittest.TestCase):
         self.calls.append(cmd[4])
         return subprocess.CompletedProcess(cmd, 0, json.dumps(self.rows if cmd[4] == REPO else []), "")
 
+    def read_json(self, cmd, *, fresh=False):
+        self.assertTrue(fresh, cmd)
+        if "--paginate" in cmd:
+            return [[{"filename": "src/one.py"}], [{"filename": CONFLICT}]]
+        return {"headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE, "state": "OPEN"}
+
     def command(self, cmd, **_):
         if cmd[:3] == ["gh", "pr", "list"]:
             return json.dumps(self.rows)
-        if cmd[:3] == ["gh", "api", "--paginate"]:
-            return json.dumps([[{"filename": "src/one.py"}], [{"filename": CONFLICT}]])
         self.assertEqual(cmd[:2], [lane.COORDQ, "start"])
         scope = cmd[cmd.index("--claim") + 1]
         out = io.StringIO()
@@ -117,7 +121,7 @@ class LaneJournalSwitchProof(unittest.TestCase):
         self.assertEqual(self.q.load()["items"], [])
 
     @contextlib.contextmanager
-    def dispatcher(self, head=HEAD):
+    def dispatcher(self, head=HEAD, base=BASE):
         status = Mock(return_value="running")
         dispatch = Mock(return_value=(0, json.dumps({"thread": {"threadId": "builder"}})))
         with patch.multiple(self.q, live=Mock(return_value=0), cap=Mock(return_value=8), note_slots=Mock(),
@@ -127,39 +131,87 @@ class LaneJournalSwitchProof(unittest.TestCase):
                             rebalance_launch_args=lambda args, counts, project_out: args,
                             slot_limit=Mock(return_value=8), kill_switch_on=Mock(return_value=False),
                             gh_json=Mock(return_value=[{"state": "open", "head": {"sha": head},
-                                                       "base": {"ref": "main"}}])):
+                                                       "base": {"ref": "main", "sha": base}}])):
             yield dispatch, status
 
-    def test_claim_survives_queue_wait_and_releases_on_terminal_receipt(self):
+    def test_claim_is_held_while_running_and_released_on_terminal_receipt(self):
         for force_fresh in (False, True):
             with self.subTest(force_fresh=force_fresh):
                 self.assertIn("queued #", self.send({}, force_fresh))
-                queue = self.q.load()
-                _, = queue["items"]
-                claim, = claims.live()
-                self.assertEqual(claim["data"]["files"], [CONFLICT, "src/one.py"])
-                self.assertFalse(self.q.reconcile_launch_attempts(queue, set(), {"builder": "completed"}, None))
-                key, = queue[self.q.LAUNCH_ATTEMPTS]
+                self.assertEqual(claims.live(), [])
                 with self.dispatcher() as (dispatch, status):
                     self.q.drain()
                     self.assertEqual(dispatch.call_count, 1)
                     self.assertEqual(dispatch.call_args.args[0], "t3_thread_launch" if force_fresh else "t3_thread_send")
-                    self.assertEqual(len(claims.live()), 1)
+                    active, = claims.live()
+                    self.assertEqual(active["ticket"], PR["number"])
+                    self.assertEqual(active["data"]["files"], [CONFLICT, "src/one.py"])
+                    key, = self.q.load()[self.q.LAUNCH_ATTEMPTS]
                     status.return_value = "completed"
                     self.q.drain()
                 self.assertEqual(claims.live(), [])
                 self.assertTrue(any(r["event"] == "attempt_ended" and r.get("attempt") == key
                                     for r in journal.recent_rows()))
 
-    def test_dispatch_drops_stale_head_and_releases_the_unstarted_claim(self):
+    def test_dispatch_drops_stale_head_or_base_without_a_claim(self):
+        for head, base in (("c" * 40, BASE), (HEAD, "c" * 40)):
+            with self.subTest(head=head, base=base):
+                self.assertIn("queued #", self.send({}))
+                with self.dispatcher(head=head, base=base) as (dispatch, _):
+                    self.q.drain()
+                    self.q.drain()
+                dispatch.assert_not_called()
+                self.assertEqual(claims.live(), [])
+                self.assertEqual(self.q.load()["failed"][-1]["last_error"], "claims: PR head or base moved")
+
+    def test_linked_ticket_claim_stays_held(self):
+        original = claims.claim(f"{REPO}#18", [CONFLICT, "src/extra.py"], "ticket-builder", 3600, None)
+        self.assertIn("held by ticket-builder", self.send({}))
+        self.assertEqual(self.q.load()["items"], [])
+        self.assertEqual(claims.live(), [original])
+
+    def test_dispatch_rechecks_claim_when_files_become_held_in_queue(self):
         self.assertIn("queued #", self.send({}))
-        with self.dispatcher(head="b" * 40) as (dispatch, _):
-            self.q.drain()
+        claims.claim(f"{REPO}#18", [CONFLICT], "late-holder", 3600, None)
+        with self.dispatcher() as (dispatch, _):
             self.q.drain()
         dispatch.assert_not_called()
+        self.assertIn("held by late-holder", self.q.load()["failed"][0]["last_error"])
+
+    def test_save_failure_before_admission_and_after_acquisition(self):
+        with patch.object(self.q, "save", side_effect=OSError("queue save failed")):
+            with self.assertRaisesRegex(OSError, "queue save failed"):
+                self.send({})
         self.assertEqual(claims.live(), [])
-        self.assertEqual(self.q.load()["failed"][0]["last_error"], "PR moved or claim expired")
-        self.assertFalse(any(r["event"] == "attempt_started" for r in journal.recent_rows()))
+        self.assertIn("queued #", self.send({}))
+        with self.dispatcher() as (dispatch, status):
+            with patch.object(self.q, "save", side_effect=OSError("queue save failed")):
+                with self.assertRaisesRegex(OSError, "queue save failed"):
+                    self.q.drain()
+            dispatch.assert_not_called()
+            acquired, = claims.live()
+            self.q.drain()
+            dispatch.assert_called_once()
+            running, = claims.live()
+            self.assertEqual(running["data"]["claim_id"], acquired["data"]["claim_id"])
+            status.return_value = "completed"
+            self.q.drain()
+        self.assertEqual(claims.live(), [])
+
+    def test_a_running_claim_survives_the_initial_lease(self):
+        self.assertIn("queued #", self.send({}))
+        with self.dispatcher() as (_, status):
+            self.q.drain()
+            original, = claims.live()
+            with patch.object(time, "time", return_value=time.time() + 4 * 3600 + 1):
+                self.q.drain()
+                with self.assertRaisesRegex(claims.Refused, "held by fix:"):
+                    claims.claim(f"{REPO}#99", [CONFLICT], "late-holder", 3600, None)
+                active, = claims.live()
+                self.assertEqual(active["data"]["claim_id"], original["data"]["claim_id"])
+                status.return_value = "completed"
+                self.q.drain()
+                self.assertEqual(claims.live(), [])
 
     def test_merge_watch_failure_defers_merging_and_checks_other_repos(self):
         def github(cmd, **options):
@@ -186,20 +238,40 @@ class LaneJournalSwitchProof(unittest.TestCase):
             self.assertEqual(lane.watch_merges(), {OTHER})
         self.assertIn("merged rows still missing", self.output.getvalue())
 
-    def test_claim_read_and_write_failures_block_queueing(self):
-        for hook, result in (("emit", None), ("journal_dir", "\0")):
-            with self.subTest(hook=hook), patch.object(claims, hook, return_value=result):
-                self.assertIn("claims:", self.send({}))
+    def test_claim_read_and_write_failures_block_dispatch(self):
+        with patch.object(claims, "journal_dir", return_value="\0"):
+            self.assertIn("claims:", self.send({}))
         self.assertFalse(self.q.load()["items"])
+        self.assertIn("queued #", self.send({}))
+        with self.dispatcher() as (dispatch, _), patch.object(claims, "emit", return_value=None):
+            self.q.drain()
+        dispatch.assert_not_called()
+        self.assertIn("cannot write claims journal", self.q.load()["failed"][0]["last_error"])
 
     def test_changed_head_or_incomplete_paths_skip_claim(self):
-        for failure in ("head", "paths"):
-            with self.subTest(failure=failure):
-                with patch.object(lane, "pr_paths", return_value=None if failure == "paths" else [CONFLICT]), \
-                     patch.object(lane, "read_json", return_value={
-                         "headRefOid": "b" * 40 if failure == "head" else HEAD,
-                         "baseRefName": "main", "state": "OPEN",
-                     }):
+        for fail in ("head", "files", "base"):
+            with self.subTest(fail=fail):
+                calls = []
+
+                def read(cmd, *, fresh=False):
+                    value = self.read_json(cmd, fresh=fresh)
+                    calls.append(cmd)
+                    if "--paginate" in cmd:
+                        return value[:1] if fail == "files" else value
+                    if len(calls) == 3:
+                        value["headRefOid" if fail == "head" else "baseRefOid"] = "c" * 40
+                    return value
+
+                with patch.object(lane, "read_json", side_effect=read):
                     self.assertIn("PR head, base or files could not be verified", self.send({}))
         self.assertFalse(claims.live())
         self.assertFalse(self.q.load()["items"])
+
+    def test_unnamed_unwritten_merge_in_the_cursor_backlog_blocks_merge(self):
+        cursor = Path(os.environ["COORD_MERGE_WATCH_STATE"])
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5 * 86400))
+        cursor.write_text(json.dumps({REPO: old}))
+        self.rows[0]["mergedAt"] = old
+        with patch.object(lane.merge_watch, "emit_merged_once", return_value=None):
+            self.assertEqual(lane.watch_merges(), {OTHER})
+        self.assertIn("merged rows still missing", self.output.getvalue())
