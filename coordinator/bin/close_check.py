@@ -350,23 +350,32 @@ STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
 EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e", "and", "or", "/"})
 
 
-def _provided_paths(body):
+_REMOVE_BEFORE = re.compile(r"\b(?:deletes?|removes?|drops?)\s+(?:the\s+)?(?:files?\s+)?$", re.I)
+_REMOVE_AFTER = re.compile(r"^\s+(?:is|are|was|were|will be)\s+(?:deleted|removed|dropped)\b", re.I)
+_PATH_PART = r"[\w.@+()\[\]-]+"
+
+
+def _provides_tokens(body):
     section = markdown_section(body, "Provides")
     if section is None:
         return set()
-    text = section[1]
     paths = set()
-    for start, end in _inline_code_spans(text):
-        token = text[start:end].strip("`").strip()
-        path = token.removeprefix("./")
-        if not re.fullmatch(r"[\w.@+()\[\]-]+(?:/[\w.@+()\[\] -]+)*", token):
-            continue
-        if any(part in (".", "..") for part in path.split("/")):
-            continue
-        if "/" in token or any(pattern.fullmatch(path) for pattern in (
-            FILE_TOKEN, DOTFILE_TOKEN, DOCKERFILE_TOKEN, BARE_EXCLUSION_FILE,
-        )):
-            paths.add(path)
+    for line in section[1].splitlines():
+        previous, removing = 0, False
+        for start, end in _inline_code_spans(line):
+            before = line[previous:start]
+            removing = bool(_REMOVE_BEFORE.search(before)) or (
+                removing and before.strip().casefold() in (",", "and", ", and")
+            )
+            previous = end
+            if removing or _REMOVE_AFTER.match(line[end:]):
+                continue
+            token = line[start:end].strip("`").strip()
+            path = token.removeprefix("./")
+            if (path.startswith("-") or not re.fullmatch(fr"{_PATH_PART}(?:/{_PATH_PART})*", path)
+                    or any(part in (".", "..") for part in path.split("/"))):
+                continue
+            paths.add(token)
     return paths
 
 
@@ -1007,8 +1016,25 @@ def _revert_proof(repo, head, path, state, change, status_reader):
 
 
 def _check_provided_files(scope, body, repo, head):
-    provided = _provided_paths(body)
+    provided = _provides_tokens(body)
     if not provided:
+        return
+    permission, _ = scope_texts(body)
+    declarations = {
+        field.strip().strip("`")
+        for line in permission.splitlines()
+        for field in re.sub(r"^\s*[-*+]\s+", "", line).split(": ", 1)[0].split(",")
+    }
+    required = {
+        path for path in provided
+        if path.startswith("./") or any(token_matches(path, spec) for spec in declarations)
+        or ("/" not in path and (token_matches_any(path, declarations)
+                                or BARE_EXCLUSION_FILE.fullmatch(path)
+                                or DOCKERFILE_TOKEN.fullmatch(path)
+                                or DOTFILE_TOKEN.fullmatch(path)))
+    }
+    unscoped_paths = {path for path in provided - required if "/" in path and "." in path.rsplit("/", 1)[1]}
+    if not required and not unscoped_paths:
         return
 
     def fetch(endpoint):
@@ -1034,7 +1060,12 @@ def _check_provided_files(scope, body, repo, head):
             scope.update(status=FAIL, unknown=True,
                          detail="could not read the PR head tree to check Provides files")
         return
-    missing = sorted(provided.difference(tree))
+    roots = {path.split("/", 1)[0] for path in tree if "/" in path}
+    basenames = {path.rsplit("/", 1)[-1] for path in tree}
+    required.update(path for path in unscoped_paths if path.split("/", 1)[0] in roots)
+    exact_paths = {path.removeprefix("./") for path in required if "/" in path}
+    bare_names = {path for path in required if "/" not in path}
+    missing = sorted((exact_paths - tree.keys()) | (bare_names - basenames))
     if missing:
         detail = "missing Provides files at the PR head: " + ", ".join(missing)
         if scope["status"] == FAIL:

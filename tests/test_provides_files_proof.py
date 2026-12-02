@@ -11,11 +11,15 @@ PROOF = "evidence/MO-1562/check-proof.md"
 CLAIMS = """## Provides
 - Add `src/new.py` and keep `src/gone.py`.
 - Preserve `docs/keep.md`, `Makefile`, and `./run-proof`.
-- `src/new.py` is also used by the proof.
+- `./src/new.py` is also used by the proof.
 """
 NON_PATHS = """## Provides
 - `coordq.scope_gate` reports `CHECK: PASS` after `python3 tests/probe.py` exits.
 - It accepts `https://example.test/source.py` and describes `src/` and `src/*.py`.
+- `gh pr close` accepts `-R/--repo` and `-c/--comment` for `owner/repo` off `origin/main`.
+- `bin/coordq status 1` records pass/fail (`pass/fail`) in `providers-blocked.json`.
+- Read `lanes-ledger.json` and keep `selftest.py`'s rule.
+- Delete `src/gone.py` and `src/old.py`. `src/legacy.py` is removed.
 <!-- `private/example.py` -->
 ~~~text
 `fixtures/example.py`
@@ -59,7 +63,7 @@ class ProvidesFilesProof(unittest.TestCase):
     def scope(self, head, claims, tree_error=None):
         check = close_check()
         files = self.git("diff", "--name-only", "--no-renames", self.base, head).splitlines()
-        body = ("## Scope\nIn: src/\n\n" + claims)
+        body = ("## Scope\nIn: src/, `docs/keep.md`, `docs/required.md`\n- Code writes `providers-blocked.json` at runtime.\n\n" + claims)
 
         def github(args):
             if args[:2] == ["pr", "view"]:
@@ -107,6 +111,17 @@ class ProvidesFilesProof(unittest.TestCase):
         self.assertEqual(item["status"], "pass", item)
         self.assertFalse(any("/git/trees/" in call.args[0][1] for call in api.call_args_list))
         print(f"Pathless Provides scope {item['status']}: {item['detail']}", flush=True)
+
+    def test_repository_paths_and_external_references(self):
+        claims = """## Provides
+- `keep.md` stays available and `required.md` is added.
+- Logs are written to `loop/ticks.log` and `loop/decisions.md`.
+- Publish `docs/new.md` and `./new-folder/check.rs`.
+"""
+        item, _ = self.scope(self.missing, claims)
+        self.assertEqual(item["status"], "fail", item)
+        self.assertEqual(item["detail"], "missing Provides files at the PR head: docs/new.md, new-folder/check.rs, required.md")
+        print(f"Mixed references scope {item['status']}: {item['detail']}", flush=True)
 
     def test_unreadable_tree_is_unknown(self):
         for error in ("timeout", "malformed"):
