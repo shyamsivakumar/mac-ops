@@ -15,12 +15,21 @@ class VerifyInstalledFiles(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name).resolve()  # /var is a symlink on macOS; the installer refuses symlinked parents
         env = mock.patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(self.home / "journal")}); env.start(); self.addCleanup(env.stop)
-        (self.home / ".local/state/mac-ops").mkdir(parents=True)
-        (self.home / ".local/state/mac-ops" / inst.RECEIPT_NAME).write_text(json.dumps({"source_sha": "old"}))
+        self.receipt = self.home / ".local/state/mac-ops" / inst.RECEIPT_NAME
+        self.receipt.parent.mkdir(parents=True)
+        self.receipt.write_text(json.dumps({"source_sha": "old"}))
         self.session = None
 
-    def run_verify(self):
-        return inst.verify(ROOT, self.home, self.home / "coordinator", main_ref="HEAD", fetch=False, session=lambda h: self.session)
+    def run_verify(self, checkout=ROOT, *, fetch=False):
+        main_ref = "refs/remotes/origin/main" if fetch else "HEAD"
+        return inst.verify(checkout, self.home, self.home / "coordinator", main_ref=main_ref,
+                           fetch=fetch, session=lambda h: self.session)
+
+    def write_matching_install(self, checkout=ROOT):
+        for target, data, mode in inst.changes(checkout, self.home, self.home / "coordinator"):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            target.chmod(mode)
 
     def rows(self):
         rows = [json.loads(l) for f in (self.home / "journal").glob("*.jsonl") for l in f.read_text().splitlines()]
@@ -33,16 +42,50 @@ class VerifyInstalledFiles(unittest.TestCase):
         self.assertEqual((row["event"], row["match"], row["installed_sha"]), ("install_verified", False, "old"))
 
     def test_matching_install_records_main_as_the_installed_sha(self):
-        for target, data, mode in inst.changes(ROOT, self.home, self.home / "coordinator"):
-            target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(data); target.chmod(mode)
+        self.write_matching_install()
         head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         result = self.run_verify()
         self.assertEqual((result["match"], result["differ"], result["installed_sha"]), (True, [], head))
-        receipt = json.loads((self.home / ".local/state/mac-ops" / inst.RECEIPT_NAME).read_text())
+        receipt = json.loads(self.receipt.read_text())
         self.assertEqual(receipt["verified_sha"], head)
         row = self.rows()[-1]
         self.assertEqual((row["main_sha"], row["installed_sha"], row["match"]), (head, head, True))
 
+
+    def test_preserved_local_diff_prevents_verification(self):
+        self.write_matching_install()
+        target = self.home / ".pi/agent-coordinator/coordinator.sb"
+        target.write_bytes(target.read_bytes() + b"\n")
+        with mock.patch.object(inst, "MODS_DIR", ".pi/agent-coordinator"):
+            result = self.run_verify()
+        self.assertEqual(result["kept_local"], [str(target)])
+        self.assertEqual((result["match"], result["differ"], result["installed_sha"]),
+                         (False, [str(target)], "old"))
+        self.assertEqual(json.loads(self.receipt.read_text()), {"source_sha": "old"})
+
+    def test_dirty_checkout_cannot_supply_expected_install_bytes(self):
+        origin = self.home / "origin.git"
+        checkout = self.home / "checkout"
+        subprocess.run(["git", "clone", "--quiet", "--bare", "--shared", "--template=", str(ROOT), origin],
+                       check=True, timeout=30)
+        subprocess.run(["git", "-C", origin, "update-ref", "refs/heads/main", "HEAD"],
+                       check=True, timeout=30)
+        subprocess.run(["git", "clone", "--quiet", "--shared", "--template=", "--branch", "main", origin, checkout],
+                       check=True, timeout=30)
+        self.write_matching_install(checkout)
+        source = checkout / "coordinator/config/AGENT-RULES.md"
+        target = self.home / ".coordinator/AGENT-RULES.md"
+        committed = target.read_bytes()
+        local = committed + b"\nlocal edit\n"
+        source.write_bytes(local)
+        target.write_bytes(local)
+
+        result = self.run_verify(checkout, fetch=True)
+        self.assertEqual((result["match"], result["differ"], result["installed_sha"]),
+                         (False, [str(target)], "old"))
+        self.assertEqual(json.loads(self.receipt.read_text()), {"source_sha": "old"})
+        target.write_bytes(committed)
+        self.assertTrue(self.run_verify(checkout, fetch=True)["match"])
 
     def test_session_behind_is_recorded_not_acted_on(self):
         rules = self.home / ".pi/agent-coordinator/extensions/coordinator.ts"; rules.parent.mkdir(parents=True)

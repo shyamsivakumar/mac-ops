@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -16,15 +17,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from unittest import mock
 from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape
-
-sys.path.insert(0, str(Path(__file__).resolve().parent / "coordinator/bin"))
-import models
 
 RECEIPT_NAME = "coordinator-installation.json"
 HOME_TOKEN = "@HOME@"
@@ -205,11 +204,6 @@ HILLCLIMB_SOURCE = "coordinator/evals/hillclimb"
 LOOP_SOURCE = "coordinator/loop"
 LOOP_FILES = ("stuck.py", "watch.py")
 HILLCLIMB_FILES = ("build_labels.py", "daily3.py", "burst.py", "arms/plain_agent.py", "README.md")
-OVERNIGHT_BIN_FILES = ("overnight",) + tuple(
-    path.name for path in sorted(
-        (Path(__file__).resolve().parent / "coordinator/overnight").glob("*.py")
-    ) if path.is_file()
-)
 DRIFT_CODE_SUFFIXES = (".py", ".sh", ".mjs", ".ts")
 DRIFT_SKIP_DIRS = frozenset(
     ("archive", "backups", "evidence", "five-pass", "inbox", "notes", "thoughts", "migration", "__pycache__")
@@ -242,9 +236,12 @@ def plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
         or not (home / ".coordinator" / name).exists()
     ]
     items.append((root / "models.json", home / ".coordinator/models.json", 0o644))
+    overnight = root / "overnight"
+    items.append((overnight / "overnight", home / ".local/bin/overnight", 0o755))
     items += [
-        (root / "overnight" / name, home / ".local/bin" / name, 0o755)
-        for name in OVERNIGHT_BIN_FILES
+        (source, home / ".local/bin" / source.name, 0o755)
+        for source in sorted(overnight.glob("*.py"))
+        if source.is_file()
     ]
     items.append((checkout / WORKTREE_SCAN_DIR / "scan.sh", home / ".local/bin/worktree-scan", 0o755))
     pi_root = root / "pi"
@@ -372,6 +369,12 @@ def archive_model_lists(home: Path) -> list[Path]:
 
 
 def checkout_pi_models(checkout: Path) -> tuple[dict[str, list[str]], dict[str, str]]:
+    source = checkout / "coordinator/bin/models.py"
+    spec = importlib.util.spec_from_file_location("checkout_models", source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load coordinator models from {source}")
+    models = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(models)
     with mock.patch.dict(os.environ, {"COORDINATOR_MODELS": str(checkout / "coordinator/models.json")}):
         return {route: models.pi_routes(route) for route in ROUTE_LEVELS}, models.pi_identities()
 
@@ -1211,13 +1214,35 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
     install receipt's source_sha. A match is recorded on the receipt (verified_sha), so the receipt
     names the live version even after a no-op install. One journal row per call."""
     home = home or Path.home()
-    git = lambda *a: subprocess.run(["git", "-C", str(checkout), *a], capture_output=True, text=True, check=True).stdout.strip()
-    if fetch:
-        git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    main_sha, checkout_sha = git("rev-parse", main_ref), git("rev-parse", "HEAD")
-    pending = changes(checkout, home, coordinator)
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), *args],
+            stderr=subprocess.PIPE, text=True, timeout=60,
+        ).strip()
+
+    try:
+        if fetch:
+            git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        main_sha = git("rev-parse", "--verify", "--end-of-options", f"{main_ref}^{{commit}}")
+        checkout_sha = git("rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory(prefix="mac-ops-verify-") as directory:
+            snapshot = Path(directory)
+            archive = snapshot / "main.tar"
+            git("archive", "--format=tar", "--output", str(archive), main_sha,
+                "--", "coordinator", WORKTREE_SCAN_DIR)
+            subprocess.run(
+                ["tar", "-xf", str(archive), "-C", directory],
+                capture_output=True, check=True, timeout=60,
+            )
+            pending = changes(snapshot, home, coordinator)
+            pi = home / ".pi/agent-coordinator"
+            loaded = [t for _, t, _ in plan(snapshot, home) if t.is_relative_to(pi)] + [pi / "AGENTS.md"]
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError("Cannot render installer files from origin/main") from exc
+
     _, kept = split_local_mods(pending, home, recorded_mod_hashes(home))
-    differ = sorted(str(t) for t, _, _ in pending if t not in kept)
+    differ = sorted(str(t) for t, _, _ in pending)
     target = home / ".local/state/mac-ops" / RECEIPT_NAME
     saved = read_regular(target)
     receipt = json.loads(saved[0]) if saved is not None else {}
@@ -1225,7 +1250,6 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
     installed = main_sha if matched else receipt.get("verified_sha") or receipt.get("source_sha")
     if matched and saved is not None and receipt.get("verified_sha") != main_sha:
         atomic_write(target, json.dumps({**receipt, "verified_sha": main_sha, "verified_at": time.time()}).encode(), 0o600)
-    loaded = [t for _, t, _ in plan(checkout, home) if t.is_relative_to(home / ".pi/agent-coordinator")] + [home / ".pi/agent-coordinator/AGENTS.md"]
     live = session_behind(home, session(home), loaded)
     result = {"main_sha": main_sha, "checkout_sha": checkout_sha, "installed_sha": installed, "match": matched,
               "differ": differ, "kept_local": sorted(str(t) for t in kept), "coordinator_session": live}
