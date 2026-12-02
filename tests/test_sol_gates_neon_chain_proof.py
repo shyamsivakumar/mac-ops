@@ -1,3 +1,5 @@
+import importlib.machinery
+import importlib.util
 import json
 import os
 import sys
@@ -204,6 +206,45 @@ class SolGatesNeonChainProofTests(unittest.TestCase):
             model, err = orb_bridge.amp_model(bad, explicit=True)
             self.assertIsNone(model, bad)
             self.assertIsNotNone(err, bad)
+
+    def test_coordq_gate_model_enforces_builder_vendor_exclusion(self):
+        loader = importlib.machinery.SourceFileLoader("coordq_sol_gate_proof", str(ROOT / "coordinator/bin/coordq"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        q = importlib.util.module_from_spec(spec)
+        loader.exec_module(q)
+
+        sol_api = {"instanceId": "openai-api", "model": "openai/gpt-6.2-sol"}
+        opus_api = {"instanceId": "anthropic-api", "model": "anthropic/claude-opus-5-5"}
+        neon = {"instanceId": "antigravity", "model": "gemini-4-neon"}
+        sol_blocked = {"openai-api:gpt-6.2-sol", "codex:gpt-6.2-sol"}
+        opus_blocked = {"anthropic-api:claude-opus-5-5", "claudeAgent:claude-opus-5-5"}
+        gemini_blocked = {"antigravity:gemini-4-neon", "antigravity:gemini-4-carbon"}
+
+        # Sol-built PR never gets Sol: skips OpenAI -> Opus -> Gemini -> waits (None).
+        sol_builder = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
+        self.assertEqual(q.gate_model(sol_builder), opus_api)
+        self.assertEqual(q.gate_model(sol_builder, blocked=opus_blocked), neon)
+        self.assertIsNone(q.gate_model(sol_builder, blocked=opus_blocked | gemini_blocked))
+
+        # Opus-built PR gets Sol; when Sol is blocked it skips Opus and picks Gemini, then waits.
+        opus_builder = [{"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5"}]
+        self.assertEqual(q.gate_model(opus_builder), sol_api)
+        self.assertEqual(q.gate_model(opus_builder, blocked=sol_blocked), neon)
+        self.assertIsNone(q.gate_model(opus_builder, blocked=sol_blocked | gemini_blocked))
+
+        # Google-built PR gets Sol -> Opus -> waits (never Gemini).
+        google_builder = [{"providerInstanceId": "antigravity", "model": "gemini-4-neon"}]
+        self.assertEqual(q.gate_model(google_builder), sol_api)
+        self.assertEqual(q.gate_model(google_builder, blocked=sol_blocked), opus_api)
+        self.assertIsNone(q.gate_model(google_builder, blocked=sol_blocked | opus_blocked))
+
+        # Cached-table fallback (unreadable models.json) preserves builder-vendor exclusion.
+        with patch.object(q.model_list, "load", side_effect=OSError("unreadable")):
+            self.assertEqual(q.gate_model(sol_builder), opus_api)
+            self.assertEqual(q.gate_model(sol_builder, blocked=opus_blocked), neon)
+            self.assertIsNone(q.gate_model(sol_builder, blocked=opus_blocked | gemini_blocked))
+            self.assertEqual(q.gate_model(opus_builder, blocked=sol_blocked), neon)
+            self.assertIsNone(q.gate_model(google_builder, blocked=sol_blocked | opus_blocked))
 
     def test_partial_failure_malformed_blocked_store_fails_closed(self):
         (Path(self.tmp.name) / models.BLOCKED_FILE).write_text(json.dumps({"blocked": []}))

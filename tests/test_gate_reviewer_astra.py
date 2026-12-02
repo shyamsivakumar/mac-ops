@@ -48,7 +48,7 @@ class GateReviewerTests(unittest.TestCase):
 
     def test_gate_is_astra_whatever_the_builder_vendor(self):
         sol = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
-        self.assertEqual(self.q.gate_model(sol), ASTRA)
+        self.assertEqual(self.q.gate_model(sol), OPUS)
         self.assertEqual(self.q.gate_model([{"providerInstanceId": "pi", "model": "morph/morph-dsv41flash"}]), ASTRA)
 
     def test_opus_only_when_astra_is_blocked(self):
