@@ -1,6 +1,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -187,6 +188,16 @@ class CellDispatchProof(unittest.TestCase):
         self.refused(1, r"fr_dp:.*MissingJob.*solo:missing")
         self.assertEqual(self.requests, [])
 
+    def test_rejected_submission_releases_cell(self):
+        self.issue(1, "coordinator/bin/alpha.py")
+        self.issue(2, "coordinator/bin/beta.py")
+        with patch.object(self.ticket, "run", return_value=subprocess.CompletedProcess(
+            ["coordq"], 2, "", "refused: fixture dispatch rejected the start",
+        )), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.start(1)
+        self.start(2)
+        self.assertEqual(self.requests, [f"ticket:{REPO}#2:a1"])
+
     def test_parallel_start_checks_after_first_submission(self):
         self.issue(1, "coordinator/bin/alpha.py")
         self.issue(2, "coordinator/bin/beta.py")
@@ -200,25 +211,29 @@ class CellDispatchProof(unittest.TestCase):
                     raise AssertionError("first start never released")
             return self.enqueue(command, timeout)
 
-        second_check = threading.Event()
-        validate = self.ticket.validate_start
+        shared_lock_held = threading.Event()
+        flock = fcntl.flock
 
-        def mark_check(cfg, repo, issue, *args, **kwargs):
-            if issue["number"] == 2:
-                second_check.set()
-            return validate(cfg, repo, issue, *args, **kwargs)
+        def observe_flock(handle, flags):
+            if (threading.current_thread().name == "cell-proof_1" and flags == fcntl.LOCK_EX
+                    and not shared_lock_held.is_set()):
+                if getattr(handle, "name", "").rsplit("/", 1)[-1].startswith("cell-"):
+                    with self.assertRaises(BlockingIOError):
+                        flock(handle, flags | fcntl.LOCK_NB)
+                    shared_lock_held.set()
+            flock(handle, flags)
 
-        with patch.object(self.ticket, "run", pause_first), patch.object(self.ticket, "validate_start", mark_check):
-            with ThreadPoolExecutor(max_workers=2) as pool:
+        with patch.object(self.ticket, "run", pause_first), patch.object(fcntl, "flock", observe_flock):
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="cell-proof") as pool:
                 first = pool.submit(self.start, 1)
                 try:
-                    self.assertTrue(inside_submit.wait(10))
+                    self.assertTrue(inside_submit.wait(5))
                     second = pool.submit(self.refused, 2, r"overlaps #1 on coupled cell A x B")
-                    self.assertTrue(second_check.wait(10))
+                    self.assertTrue(shared_lock_held.wait(5), "second start never found a held cell lock")
                 finally:
                     release_submit.set()
-                first.result(timeout=15)
-                second.result(timeout=15)
+                first.result(timeout=10)
+                second.result(timeout=10)
         self.assertEqual(self.requests, [f"ticket:{REPO}#1:a1"])
 
 

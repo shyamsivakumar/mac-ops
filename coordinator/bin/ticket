@@ -3,6 +3,7 @@ import argparse, fcntl, hashlib, json, os, re, runpy, shlex, subprocess, sys, te
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -1571,7 +1572,7 @@ def active_builder_requests(project_id, scopes):
         raise Refuse(f"coupled cell check: cannot read builder activity ({exc})") from exc
 
 
-def cell_overlaps(repo, issue, settings, locks):
+def cell_overlaps(locks, repo, issue, settings):
     for_files = cell_scope(Path(settings["checkout"]).expanduser())
     owned = for_files(ticket_scope(issue["body"]))
     if not owned:
@@ -1665,7 +1666,7 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     return sorted(hits)
 
 
-def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, cell_locks=None):
+def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_cells=None):
     rcfg = repo_config(cfg, repo)
     t = parse_ticket(cfg, repo, issue)
     # The pull request guard comes before the other checks so the refusal
@@ -1724,8 +1725,8 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, cell_l
     overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
         raise Overlap(overlaps)
-    if rcfg["key"] == "MO" and rcfg.get("checkout"):
-        overlaps = cell_overlaps(repo, issue, rcfg, cell_locks)
+    if check_cells is not None and rcfg["key"] == "MO" and rcfg.get("checkout"):
+        overlaps = check_cells(repo, issue, rcfg)
         if overlaps:
             raise Overlap(overlaps)
     builder, reviewer = resolve_models(cfg, t)
@@ -2092,8 +2093,8 @@ def start_ticket(a, locks):
         issue = fetch_issue(repo, n)
         refusal = None
         try:
-            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside,
-                               cell_locks=None if a.dry_run or a.print_brief else locks)
+            check_cells = partial(cell_overlaps, None if a.dry_run or a.print_brief else locks)
+            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=check_cells)
         except (Refuse, claims.Refused) as e:
             refusal = e
             t = parse_ticket(cfg, repo, issue)
