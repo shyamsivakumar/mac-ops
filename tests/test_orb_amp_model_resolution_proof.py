@@ -64,6 +64,9 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         os.environ.pop("ORB_BUILDER_MODEL", None)
         os.environ.pop("ORB_REPOS", None)
         self.q = _load_coordq()
+        # Placement is dynamic since #1496 (slots and load); these cases test Amp behaviour, so place as if local slots are full
+        # (LOCAL repos stay local).
+        pin = patch.object(self.q.orb_bridge, "eligible", side_effect=lambda project, *a, **k: self.q.orb_bridge.place(project, 10 ** 6, 0.0) == "amp"); pin.start(); self.addCleanup(pin.stop)
         self.q.DIR = str(self.dir)
         self.q.TICKETS_CONFIG = str(self.tickets_file)
         self.projects = {

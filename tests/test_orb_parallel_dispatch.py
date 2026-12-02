@@ -31,6 +31,8 @@ class OrbParallelDispatchTests(unittest.TestCase):
                                             "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json")})
         self.env.start()
         self.q = load_coordq()
+        # Placement is dynamic since #1496 (slots and load); these cases test Amp behaviour, so pin it to Amp.
+        self.pin = patch.object(self.q.orb_bridge, "eligible", side_effect=lambda project, *a, **k: self.q.orb_bridge.place(project, 10 ** 6, 0.0) == "amp"); self.pin.start(); self.addCleanup(self.pin.stop)
 
     def tearDown(self):
         self.env.stop()
