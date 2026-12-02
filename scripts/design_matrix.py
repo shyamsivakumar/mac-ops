@@ -1,6 +1,9 @@
 """Measure coordinator dependencies and shared state writers from Python source."""
+import argparse
 import ast
+import json
 from collections import Counter, defaultdict
+from functools import cache
 from pathlib import Path
 import subprocess
 
@@ -65,7 +68,7 @@ def python_program(arguments, values):
             return values(entry)
     return set()
 
-def calls(tree, exports):
+def calls(tree, exports, *, reads=False):
     nodes = list(ast.walk(tree))
     bindings, aliases = assignments(nodes), {}
     for node in nodes:
@@ -92,7 +95,7 @@ def calls(tree, exports):
     for node in nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             prefix = (getattr(node, "module", None) or "").replace(".", "/")
-            yield "import", {prefix} | {f"{prefix}/{alias.name.replace('.', '/')}" for alias in node.names}
+            yield node, "import", {prefix} | {f"{prefix}/{alias.name.replace('.', '/')}" for alias in node.names}
         if not isinstance(node, ast.Call):
             continue
         name = canonical(ast.unparse(node.func))
@@ -100,7 +103,7 @@ def calls(tree, exports):
         args, keywords = node.args, {kw.arg: kw.value for kw in node.keywords}
         if args and method in {"SourceFileLoader", "spec_from_file_location", "import_module", "run_path"}:
             loaded = values(args[-1])
-            yield "import", {value.replace(".", "/") for value in loaded} if method == "import_module" else loaded
+            yield node, "import", {value.replace(".", "/") for value in loaded} if method == "import_module" else loaded
         arg = args[0] if args else keywords.get("args")
         if method in RUN and arg is not None:
             for cmd in bindings[arg.id] if isinstance(arg, ast.Name) else (arg,):
@@ -108,36 +111,133 @@ def calls(tree, exports):
                 programs = {Path(value.split()[0]).name for part in parts[:1] for value in values(part) if value.strip()}
                 if "sys.executable" in map(ast.unparse, parts[:1]) or any(name.startswith("python") for name in programs):
                     programs = python_program(parts[1:], values)
-                yield "subprocess", programs
+                yield node, "subprocess", programs
                 # `coordq start` is a call into the executor (DP3, already a subprocess edge), not a second launcher.
                 if "t3mcp" in programs and "t3_thread_launch" in words(cmd):
-                    yield "writer", {"T3 launch"}
+                    yield node, "writer", {"T3 launch"}
         state = WRITE_CALLS.get(name) or WRITE_CALLS.get(method)
         if state or (method in {"call", "t3", "t3_call"} and arg is not None and "t3_thread_launch" in values(arg)):
-            yield "writer", {state or "T3 launch"}
+            yield node, "writer", {state or "T3 launch"}
         if method == "open":
             opened = [node.func.value, *args] if isinstance(node.func, ast.Attribute) and name not in {"io.open", "os.open"} else args
             mode = keywords.get("mode", opened[1] if len(opened) > 1 else ast.Constant("r"))
             writable = any(set(flags) & set("wax+") for flags in values(mode)) or any(flag in ast.unparse(mode) for flag in ("O_WRONLY", "O_RDWR"))
-            arg = (opened[0] if opened else keywords.get("file")) if writable else None
+            arg = (opened[0] if opened else keywords.get("file")) if writable or reads else None
         elif method in {"replace", "rename", "copyfile", "move"}:
             arg = args[-1] if args else keywords.get("dst") or keywords.get("target")
-        elif method in {"write_text", "write_bytes", "unlink"} and isinstance(node.func, ast.Attribute):
+        elif isinstance(node.func, ast.Attribute) and (method in {"write_text", "write_bytes", "unlink"} or reads and method in {"read_text", "read_bytes"}):
             arg = node.func.value
         else:
             continue
         if arg is not None:
-            yield "writer", {Path(value).name for value in values(arg)} & WRITES.keys()
+            yield node, "writer", {Path(value).name for value in values(arg)} & WRITES.keys()
 
-def measure(root=ROOT, ref=None):
+def source_index(root, ref):
     trees = {path: tree for path, tree in sources(root, ref) if path.name != "selftest.py" and "proofs" not in path.parts}
     modules, exports = defaultdict(set), defaultdict(set)
     for path, tree in trees.items():
         modules[path.stem].add(path)
         for name, expressions in assignments(tree.body).items():
             exports[f"{path.stem}.{name}"].update(value for expr in expressions for value in words(expr))
-    return {(kind, path, target) for path, tree in trees.items() for kind, names in calls(tree, exports)
+    return trees, modules, exports
+
+def measure(root=ROOT, ref=None):
+    trees, modules, exports = source_index(root, ref)
+    return {(kind, path, target) for path, tree in trees.items() for _, kind, names in calls(tree, exports)
             for name in names for target in ({name} if kind == "writer" else modules.get(Path(name).stem, ()))}
+
+def import_members(nodes):
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            parent = getattr(node, "module", None)
+            for alias in node.names:
+                yield node, alias.asname or alias.name.split(".")[0], f"{parent}.{alias.name}" if parent else alias.name
+
+def references(module, units):
+    names = {unit.name for unit in units if hasattr(unit, "name")} | assignments(units).keys()
+    namespace = {name: f"{module}.{name}" for name in names}
+    namespace.update({bound: target for _, bound, target in import_members(
+        node for unit, nodes in units.items() if not hasattr(unit, "name") for node in nodes)})
+    for unit, nodes in units.items():
+        shadowed = assignments(nodes).keys() if hasattr(unit, "name") else set()
+        shadowed = shadowed | {node.arg for node in nodes if isinstance(node, ast.arg)}
+        scope = {name: target for name, target in namespace.items() if name not in shadowed}
+        for site, bound, target in import_members(nodes):
+            scope[bound] = target
+            yield site, target
+        receivers = {node.value for node in nodes if isinstance(node, ast.Attribute)}
+        for node in nodes:
+            if node not in receivers and (isinstance(node, ast.Attribute) or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+                head, dot, tail = ast.unparse(node).partition(".")
+                if head in scope:
+                    target = head if dot and scope[head].startswith(f"{head}.") else scope[head]
+                    yield node, target + dot + tail
+
+def frdp_cells(root, policy, ref=None):
+    trees, modules, exports = source_index(root, ref)
+    owners = {state: job for job, entry in policy.items() for state in entry.get("state", ())}
+    for job, entry in policy.items():
+        if not entry.get("units"):
+            raise ValueError(f"{job}: no code units")
+        for unit in entry["units"]:
+            module, _, member = unit.partition(":")
+            paths = modules.get(module, ())
+            if len(paths) != 1 or unit in owners or not any(
+                    not member or getattr(node, "name", None) == member for node in trees[next(iter(paths))].body):
+                raise ValueError(f"{job}: missing, duplicate or ambiguous code unit {unit}")
+            owners[unit] = job
+
+    def owner(target):
+        target = target.removeprefix("coordinator.bin.").removeprefix("coordinator.overnight.")
+        module, _, member = target.partition(".")
+        return owners.get(f"{module}:{member.split('.')[0]}", owners.get(module))
+
+    cells = {}
+    for path, tree in trees.items():
+        units = {unit: list(ast.walk(unit)) for unit in tree.body}
+        origins = {node: owner(f"{path.stem}.{getattr(unit, 'name', '')}") for unit, nodes in units.items() for node in nodes}
+        edges = [(site, owner(target)) for site, target in references(path.stem, units)]
+        for site, kind, names in calls(tree, exports, reads=True):
+            if not isinstance(site, (ast.Import, ast.ImportFrom)):
+                edges.extend((site, owners.get(name) if kind == "writer" else owner(Path(name).stem)) for name in names)
+        for site, target in edges:
+            source = origins.get(site)
+            if source and target and source != target:
+                cells.setdefault((source, target), (path, site.lineno))
+    return cells
+
+def frdp_blocks(jobs, cells):
+    reach = {job: {job} | {target for source, target in cells if source == job} for job in jobs}
+    for via in jobs:
+        for job in jobs:
+            if via in reach[job]:
+                reach[job].update(reach[via])
+    blocks = {tuple(sorted(other for other in reach[job] if job in reach[other])) for job in jobs}
+
+    @cache
+    def best_order(block):
+        if not block:
+            return 0, ()
+        choices = []
+        for job in block:
+            rest = tuple(other for other in block if other != job)
+            count, order = best_order(rest)
+            choices.append((count + sum((job, other) in cells for other in rest), (job, *order)))
+        return min(choices)
+
+    return [best_order(block)[1] for block in sorted(blocks, key=lambda block: (len(reach[block[0]]), block))]
+
+def print_frdp(root, ref):
+    policy = json.loads((root / "policy/fr_dp.json").read_bytes())
+    cells = frdp_cells(root, policy, ref)
+    blocks = frdp_blocks(sorted(policy), cells)
+    jobs = [job for block in blocks for job in block]
+    print("FR / DP", *jobs, sep="	")
+    for job in jobs:
+        print(job, *("X" if job == target or (job, target) in cells else "." for target in jobs), sep="	")
+    print("Blocks:", *(", ".join(block) for block in blocks), sep="\n")
+    print(f"coupled cells above the diagonal: {sum((job, target) in cells for i, job in enumerate(jobs) for target in jobs[i + 1:])}")
+    print(*(f"{source} -> {target}: {path}:{line}" for (source, target), (path, line) in sorted(cells.items())), sep="\n")
 
 def tier(path):
     return TIER.get(path.stem, len(TIERS))
@@ -164,6 +264,15 @@ def violations(rows, fold=None):
             if (writers[target] > 1 if kind == "writer" else tier(source) < tier(target))}
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--frdp", nargs="?", const="", metavar="REF", help="measure the FR/DP grid, optionally at a source ref")
+    ref = parser.parse_args().frdp
+    if ref is not None:
+        try:
+            print_frdp(ROOT, ref)
+        except (OSError, SyntaxError, ValueError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"frdp: {exc}") from None
+        raise SystemExit(0)
     rows = measure()
     print(*(f"{kind:10} {tier(source)} -> {tier(target) if kind != 'writer' else 'state'}  {source} -> {target}"
             for kind, source, target in sorted(rows)), sep="\n")
