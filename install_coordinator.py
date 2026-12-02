@@ -1340,11 +1340,7 @@ def session_behind(home: Path, session: dict | None, loaded: list[Path] | None =
 
 def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = None,
            main_ref: str = "refs/remotes/origin/main", fetch: bool = True, session=coordinator_session) -> dict:
-    """Compare every installed coordinator file with what origin/main renders, byte for byte (sha256).
-
-    The installed sha is origin/main's sha only when nothing differs; otherwise it is the last
-    install receipt's source_sha. A match is recorded on the receipt (verified_sha), so the receipt
-    names the live version even after a no-op install. One journal row per call."""
+    """Verify installed files against origin/main and read the coordinator jobs from launchd."""
     home = home or Path.home()
 
     def git(*args: str) -> str:
@@ -1352,6 +1348,15 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
             ["git", "-C", str(checkout), *args],
             stderr=subprocess.PIPE, text=True, timeout=60,
         ).strip()
+
+    def launchctl(*args: str) -> str:
+        try:
+            return subprocess.run(["launchctl", *args], check=True, capture_output=True, text=True, timeout=15).stdout
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            detail = str(exc)
+        raise RuntimeError(f"launchctl {' '.join(args)}: {detail}")
 
     try:
         if fetch:
@@ -1368,6 +1373,10 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
                 capture_output=True, check=True, timeout=60,
             )
             pending = changes(snapshot, home, coordinator)
+            labels = sorted(set(RETIRED_JOBS) | {
+                label for data, _ in render_plists(snapshot, home)
+                if (label := plist_label(data)) and label.startswith("dev.coordinator.")
+            })
             pi = home / ".pi/agent-coordinator"
             loaded = [t for _, t, _ in plan(snapshot, home) if t.is_relative_to(pi)] + [pi / "AGENTS.md"]
     except subprocess.SubprocessError as exc:
@@ -1378,18 +1387,55 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
     target = home / ".local/state/mac-ops" / RECEIPT_NAME
     saved = read_regular(target)
     receipt = json.loads(saved[0]) if saved is not None else {}
-    matched = not differ and checkout_sha == main_sha
-    installed = main_sha if matched else receipt.get("verified_sha") or receipt.get("source_sha")
+    loaded_jobs = disabled_jobs = held_jobs = None
+    jobs_error = None
+    try:
+        saved_holds = read_regular(home / ".coordinator/job-holds.json")
+        holds = json.loads(saved_holds[0]) if saved_holds else {}
+        if not isinstance(holds, dict) or any(not isinstance(entry, dict) or not isinstance(entry.get("reason"), str)
+                                              for entry in holds.values()):
+            raise ValueError("Invalid job holds: expected a reason for each label")
+        held_jobs = holds.keys()
+        require_real_home()
+        listing = [line.split(maxsplit=2) for line in launchctl("list").splitlines() if line.strip()]
+        if listing[:1] != [["PID", "Status", "Label"]] or any(len(row) != 3 for row in listing):
+            raise ValueError("launchctl list: invalid output")
+        loaded_jobs = {row[2] for row in listing[1:]}
+        rows = launchctl("print-disabled", f"gui/{os.getuid()}").strip().splitlines()
+        entries = [re.fullmatch(r'\s*"([^"]+)"\s*=>\s*(enabled|disabled|true|false)', row) for row in rows[1:-1]]
+        if rows[:1] != ["disabled services = {"] or rows[-1].strip() != "}" or None in entries:
+            raise ValueError("launchctl print-disabled: invalid output")
+        disabled_jobs = {entry[1] for entry in entries if entry and entry[2] in ("disabled", "true")}
+    except (OSError, RuntimeError, ValueError) as exc:
+        jobs_error = str(exc)
+    jobs = {
+        label: {"loaded": label in loaded_jobs if loaded_jobs is not None else None,
+                "disabled": label in disabled_jobs if disabled_jobs is not None else None,
+                "held": label in held_jobs if held_jobs is not None else None,
+                "retired": label in RETIRED_JOBS}
+        for label in labels
+    }
+    bad_labels = [label for label, job in jobs.items() if jobs_error is not None or
+                  (job["loaded"] if job["retired"] else not job["held"] and (not job["loaded"] or job["disabled"]))]
+    jobs_ok = jobs_error is None and not bad_labels
+    jobs_bad = {"count": len(bad_labels), "labels": bad_labels}
+    files_match = not differ
+    matched = files_match and checkout_sha == main_sha and jobs_ok
+    installed = main_sha if files_match else receipt.get("verified_sha") or receipt.get("source_sha")
+    installed_basis = "measured" if files_match else "receipt"
     if matched and saved is not None and receipt.get("verified_sha") != main_sha:
         atomic_write(target, json.dumps({**receipt, "verified_sha": main_sha, "verified_at": time.time()}).encode(), 0o600)
     live = session_behind(home, session(home), loaded)
     result = {"main_sha": main_sha, "checkout_sha": checkout_sha, "installed_sha": installed, "match": matched,
+              "installed_basis": installed_basis, "jobs": jobs, "jobs_ok": jobs_ok,
+              "jobs_bad": jobs_bad, "jobs_error": jobs_error,
               "differ": differ, "kept_local": sorted(str(t) for t in kept), "coordinator_session": live}
     try:
         sys.path.insert(0, str(checkout / "coordinator/bin"))
         import journal
         journal.emit("install_verified", "install_coordinator", main_sha=main_sha, installed_sha=installed,
                      match=matched, differ=len(differ), session_behind=live["behind"],
+                     jobs_bad=jobs_bad, jobs_error=jobs_error, installed_basis=installed_basis,
                      data={"differ": differ[:20], "checkout_sha": checkout_sha, "session": live})
     except Exception as exc:  # the verdict still prints and sets the exit code
         print(f"install verify: journal row not written: {exc}", file=sys.stderr)
