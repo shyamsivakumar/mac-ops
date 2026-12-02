@@ -126,7 +126,7 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
         self.assertEqual(written_dry, [])
         self.assertFalse(save_dry.called)
 
-    def test_tool_in_progress_not_cut_at_14_or_15_min_and_cut_at_16_min(self):
+    def test_tool_in_progress_not_cut_at_49_or_50_min_and_cut_at_51_min(self):
         origin = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
         tool_at = origin + timedelta(minutes=5)
         thread = {"threadId": "th-tool", "title": "MO-1409 tool silence", "message": ""}
@@ -137,19 +137,19 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
                 {"position": 1, "runId": "run:t1", "type": tool_type, "status": "running", "updatedAt": _iso(tool_at)},
             ]
             payload = _read_payload("run:t1", origin, items)
-            for mins in (14, 15):
+            for mins in (49, 50):
                 state = {"handled": [], "wrapped": {}, "wrapped_at": {}, "finalized": []}
                 actions, _, _, _ = self._run_handle(tool_at + timedelta(minutes=mins), thread, state, payload)
-                self.assertEqual(actions, [], f"{tool_type} running {mins} min was cut before 15 min tool silence")
+                self.assertEqual(actions, [], f"{tool_type} running {mins} min was cut before 50 min tool silence")
 
-            state_16 = {"handled": [], "wrapped": {}, "wrapped_at": {}, "finalized": []}
-            actions_16, _, written_16, _ = self._run_handle(tool_at + timedelta(minutes=16), thread, state_16, payload)
+            state_51 = {"handled": [], "wrapped": {}, "wrapped_at": {}, "finalized": []}
+            actions_51, _, written_51, _ = self._run_handle(tool_at + timedelta(minutes=51), thread, state_51, payload)
             self.assertEqual(
-                actions_16,
+                actions_51,
                 [("t3_thread_interrupt", {"threadId": "th-tool", "runId": "run:t1"})],
-                f"{tool_type} running 16 min was not cut for tool silence",
+                f"{tool_type} running 51 min was not cut for tool silence",
             )
-            self.assertTrue(any("tool-silence" in line for line in written_16))
+            self.assertTrue(any("tool-silence" in line for line in written_51))
 
         # Completed latest sibling tool uses 10-min model silence even if an older item still reports running.
         parallel_items = [
@@ -310,7 +310,7 @@ class SupervisorProgressCutProofTests(unittest.TestCase):
     def test_progress_cut_constants_replace_45_min_wall_cap(self):
         self.assertFalse(hasattr(turn_cap, "CAP_SECONDS"), "old 45-min CAP_SECONDS must be removed")
         self.assertEqual(turn_cap.MODEL_SILENCE_SECONDS, 600)
-        self.assertEqual(turn_cap.TOOL_SILENCE_SECONDS, 900)
+        self.assertEqual(turn_cap.TOOL_SILENCE_SECONDS, 3000)
         self.assertEqual(turn_cap.BACKSTOP_SECONDS, 8100)
 
 

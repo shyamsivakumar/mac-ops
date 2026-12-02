@@ -32,7 +32,7 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
     def test_turn_cap_uses_progress_silence_and_backstop(self):
         self.assertFalse(hasattr(turn_cap, "CAP_SECONDS"))
         self.assertEqual(turn_cap.MODEL_SILENCE_SECONDS, 600)
-        self.assertEqual(turn_cap.TOOL_SILENCE_SECONDS, 900)
+        self.assertEqual(turn_cap.TOOL_SILENCE_SECONDS, 3000)
         self.assertEqual(turn_cap.BACKSTOP_SECONDS, 8100)
 
     def test_minor_only_fail_passes_gate_and_normalizes_durable_pass_lines(self):
