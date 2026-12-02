@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-import argparse, fcntl, json, math, os, re, sys, time
+import argparse, fcntl, json, math, os, re, runpy, sys, time
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import decision_queue, journal
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
-DEFAULT_STUCK, REPEAT_STUCK, TS_MAX = 7200.0, 3, 10 ** 18
+REPEAT_STUCK, TS_MAX = 3, 10 ** 18
 MERGED = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 CLOSED, ASK = frozenset(("ticket_closed",)), frozenset(("merge_held", "approval_wait_started"))
 PROGRESS = frozenset(("attempt_started", "ticket_started", "fix_sent", "launched", "gate_verdict", "pr_new_head", "attempt_ended"))
@@ -15,7 +15,7 @@ def cursor_path(path=None):
 def _finite(v):
     try: return (not isinstance(v, bool)) and isinstance(v, (int, float)) and abs(v) <= TS_MAX and math.isfinite(float(v))
     except (OverflowError, ValueError): return False
-def _valid(row): return isinstance(row, dict) and _finite(row.get("ts")) and isinstance(row.get("event"), str) and bool(row["event"])
+def _valid(row): return isinstance(row, dict) and _finite(row.get("ts")) and isinstance(row.get("event"), str) and bool(row["event"]) and isinstance(row.get("data", {}), dict)
 def subject(row):
     repo = row.get("repo") if isinstance(row.get("repo"), str) and row.get("repo") else None
     pr, ticket = row.get("pr"), row.get("ticket")
@@ -23,13 +23,134 @@ def subject(row):
     if repo is not None and ticket is not None and not isinstance(ticket, bool): return f"ticket:{repo}#{ticket}"
     wait = (row.get("data") if isinstance(row.get("data"), dict) else {}).get("wait_id") or row.get("item")
     return f"item:{wait.strip()}" if isinstance(wait, str) and wait.strip() else None
-def learned_stuck_limit(rows, floor=DEFAULT_STUCK):
-    starts, durs = {}, []
+def learned_stuck_limit(rows, kind=None):
+    gaps = []
     for row in rows:
-        if (key := subject(row)) is None: continue
-        if row["event"] in START: starts[key] = row["ts"]
-        elif row["event"] == "attempt_ended" and key in starts: durs.append(float(row["ts"]) - float(starts.pop(key)))
-    return float(floor) if len(durs) < 3 else max(float(floor), sorted(durs)[len(durs) // 2] * 2.0)
+        if row["event"] == "attempt_ended" and (data := row.get("data") or {}).get("outcome") == "completed":
+            task = row.get("kind") or journal.parse_request_id(row.get("attempt"))["kind"]
+            gap = data.get("seconds")
+            if _finite(gap) and gap > 0 and (kind is None or task == kind):
+                gaps.append(gap)
+    return sorted(gaps)[math.ceil(len(gaps) * 0.95) - 1] if gaps else math.inf
+
+def pass_once(queue_path, recover, *, log, now=None):
+    now = time.time() if now is None else now
+    try:
+        with open(queue_path, encoding="utf-8") as handle:
+            queue = json.load(handle)
+        if not isinstance(queue, dict) or not isinstance(queue.get("items"), list) or any(
+            not isinstance(queue.get(section, {}), dict) for section in ("gatedHeads", "scopeHeads")
+        ) or any(not isinstance(row, dict) for row in queue.get("scopeHeads", {}).values()):
+            raise ValueError("invalid queue shape")
+        rows, unreadable, state = read_since(now=now)
+        if unreadable or os.path.basename(journal.journal_path(now)) not in state["files"]:
+            raise ValueError("journal missing or unreadable")
+    except (OSError, ValueError) as exc:
+        log(f"supervisor skipped: {exc}")
+        return []
+    rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
+    latest, finished, verdicts, acted = {}, set(), set(), set()
+    for row in rows:
+        event, ident = row["event"], subject(row)
+        if row.get("actor") == "supervisor":
+            acted.add((event, str(row.get("data", {}).get("key"))))
+        elif event in MERGED | CLOSED:
+            finished.update((ident, f"ticket:{row.get('repo')}#{row.get('ticket')}"))
+        elif event == "gate_verdict":
+            verdicts.add((ident, str(row.get("head"))))
+        elif ident and (event in {"ticket_started", "gate_queued", "scope_checked", "fix_sent", "fix_resent"}
+                        or (event, row.get("kind")) in (("dropped", "build"), ("launched", "fix"))):
+            latest[ident] = row
+    build_limit = learned_stuck_limit(rows, "build")
+    actions = []
+    for ident, row in latest.items():
+        if ident in finished:
+            continue
+        event, head = row["event"], str(row.get("head") or "")
+        if row.get("pr"):
+            key = f"gate:{row['repo']}#{row['pr']}:{head}"
+            if (queue.get("scopeHeads", {}).get(key) or {}).get("refused"):
+                action = "scope_to_builder"
+            elif key in queue.get("gatedHeads", {}) and (ident, head) not in verdicts:
+                action = "regate"
+            elif event in {"launched", "fix_sent", "fix_resent"} and head:
+                key, action = key.replace("gate:", "fix:", 1), "resend"
+            else:
+                continue
+        else:
+            key = f"{ident}:a{row.get('attempt') or 0}"
+            action = "relaunch" if event == "dropped" else "resend"
+        if (action, key) in acted or ("relaunch", key) in acted:
+            continue
+        try:
+            if result := recover(action, key, {**row, "stale": now - row["ts"] >= build_limit}, queue):
+                journal.emit(result, "supervisor", key=key, **journal.parse_request_id(key))
+                actions.append({"action": result, "key": key})
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, SystemExit) as exc:
+            log(f"supervisor {action} {key} deferred: {exc}")
+    return actions
+
+def _recover(q, pulls, action, key, row, snapshot):
+    repo, pr, issue = row["repo"], row.get("pr"), row.get("ticket")
+    with open(q.TICKETS_CONFIG, encoding="utf-8") as handle:
+        settings = json.load(handle)["repos"].get(repo)
+    if not settings or "ascend" in repo.lower() or q.kill_switch_on() or q.dispatch_stopped():
+        return
+    if action == "regate":
+        item = q.gate_state(snapshot["gatedHeads"][key])["id"]
+        if item in q.queue_live_ids(snapshot) or not q.gate_thread_to_judge(snapshot, key, q.load_receipts()):
+            return
+        request = argparse.Namespace(pr=f"{repo}#{pr}", config=q.TICKETS_CONFIG, dry_run=False, recovery=(key, item))
+        return action if q.cmd_gatekeep(request) else None
+    if pr:
+        pull, = q.gh_json(f"repos/{repo}/pulls/{pr}", fresh=True)
+        if pull["state"] != "open" or pull.get("draft") or pull["head"]["sha"] != row["head"]:
+            return
+        issue, = q.pr_ticket_refs(pull.get("title"), pull.get("body"), repo)
+    if (receipts := q.read_receipts()) is None:
+        raise RuntimeError("dispatch receipts unreadable")
+    thread = row.get("thread") if pr and action == "resend" else q.recorded_builder(receipts, repo, issue)
+    if action != "scope_to_builder" and thread and q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES:
+        return
+    if not pr:
+        prefix = f"ticket:{repo}#{issue}:a"
+        queued = q.load()
+        if (action == "resend" and thread and receipts.get(key) != thread
+                or any(str(item["args"].get("clientRequestId", "")).startswith(prefix) for item in queued["items"])):
+            return
+        current, = q.gh_json(f"repos/{repo}/issues/{issue}")
+        if current["state"] != "open" or {label["name"] for label in current["labels"]
+                                          if label["name"].startswith("stage:")} != {"stage:started"}:
+            return
+        if repo not in pulls:
+            pulls[repo] = q.gh_json(f"repos/{repo}/pulls?state=open&per_page=100")
+        if any(str(issue) in q.pr_ticket_refs(p.get("title"), p.get("body"), repo) for p in pulls[repo]):
+            return
+    if not thread:
+        if pr or not (action == "relaunch" or row["stale"]):
+            return
+        if refusal := q.harness_only_refusal({**settings, "taskType": "standard"}):
+            raise RuntimeError(refusal)
+        code, detail = q.ticket_start(repo, issue, False)
+        if code:
+            raise RuntimeError(q.one_line(detail)[:200])
+        return "relaunch"
+    message = f"Resume ticket {repo}#{issue} using its original brief. Check the current state first."
+    if action == "scope_to_builder":
+        if not (refused := q.load().get("scopeHeads", {}).get(key, {}).get("refused")):
+            return
+        message = f"Scope check refused {key}. Review the ticket scope. Refusal details: {json.dumps(refused)}"
+    q.cmd_start(argparse.Namespace(args=json.dumps({"threadId": thread, "message": message}),
+                                   title=f"{action} {key}", priority=800, tool="t3_thread_send",
+                                   action_key=f"supervisor:{action}:{key}"), sync_drain=False)
+    return action
+
+def dispatch(q):
+    with q.Lock(False, "supervisor.lock") as lock:
+        if lock:
+            pulls = {}
+            q.cmd_dispatch(argparse.Namespace(dry_run=False), supervise=lambda: pass_once(
+                q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log))
 def _ask_item(row, now):
     data, ev = (row.get("data") if isinstance(row.get("data"), dict) else {}), row["event"]
     if ev == "merge_held":
@@ -90,12 +211,13 @@ def read_since(state=None, now=None):
     state, files = dict(state or {}), dict((state or {}).get("files") or {})
     now = time.time() if now is None else float(now)
     rows, unreadable = [], 0
-    for path in sorted({journal.journal_path(now - 32 * 86400), journal.journal_path(now)}):
+    for path in sorted({journal.journal_path(now - time.gmtime(now).tm_mday * 86400), journal.journal_path(now)}):
         name = os.path.basename(path)
-        if not MONTH.match(name) or not os.path.exists(path): continue
+        if not MONTH.match(name): continue
         offset = int(files.get(name) or 0)
         try:
             with open(path, "rb") as fh: fh.seek(offset); data = fh.read()
+        except FileNotFoundError: continue
         except OSError: unreadable += 1; continue
         cut = data.rfind(b"\n") + 1
         for line in data[:cut].split(b"\n")[:-1]:
@@ -138,8 +260,9 @@ def run_once(*, path=None, now=None, free_capacity=0, stuck_limit=None):
     return decisions, unreadable
 def main(argv=None):
     p = argparse.ArgumentParser(); p.add_argument("--once", action="store_true"); p.add_argument("--cursor", default=None)
-    p.add_argument("--now", type=float, default=None); p.add_argument("--capacity", type=int, default=0); p.add_argument("--stuck-limit", type=float, default=None); a = p.parse_args(argv)
-    if not a.once: p.error("only --once is supported in this step")
+    p.add_argument("--dispatch", action="store_true"); p.add_argument("--now", type=float, default=None); p.add_argument("--capacity", type=int, default=0); p.add_argument("--stuck-limit", type=float, default=None); a = p.parse_args(argv)
+    if a.dispatch: return dispatch(argparse.Namespace(**runpy.run_path(os.path.join(_BIN, "coordq")))) or 0
+    if not a.once: p.error("choose --once or --dispatch")
     if a.capacity < 0 or (a.now is not None and not _finite(a.now)) or (a.stuck_limit is not None and (not _finite(a.stuck_limit) or a.stuck_limit < 0)):
         print("supervisor: invalid numeric option", file=sys.stderr); return 2
     try: decisions, unreadable = run_once(path=a.cursor, now=a.now, free_capacity=a.capacity, stuck_limit=a.stuck_limit)
