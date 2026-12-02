@@ -187,6 +187,7 @@ class MergeWatchProof(unittest.TestCase):
                     "actor": "ticket",
                     "repo": self.repo,
                     "ticket": 9,
+                    "thread": "T-1",
                 },
                 {
                     "ts": self.now - 6,
@@ -194,6 +195,16 @@ class MergeWatchProof(unittest.TestCase):
                     "actor": "ticket",
                     "repo": self.repo,
                     "ticket": 9,
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 5,
+                    "event": "launched",
+                    "actor": "coordq",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "thread": "T-2",
+                    "item": 6,
                 },
             ]
         )
@@ -210,9 +221,10 @@ class MergeWatchProof(unittest.TestCase):
         self.assertEqual(entry["github_merges"], 3)
         self.assertEqual(entry["merged_rows"], 1)
         self.assertEqual(entry["any_merge_rows"], 2)
-        self.assertEqual(entry["launches"], 1)
-        self.assertEqual(entry["launches_with_end"], 1)
-        self.assertEqual(entry["launches_with_claim"], 1)
+        self.assertEqual(entry["launches"], 2)
+        self.assertEqual(entry["launches_with_end"], 1)  # T-1 only, not bare ticket
+        self.assertEqual(entry["launches_with_claim"], 1)  # item 5 only
+        self.assertTrue(report["since"].endswith("Z"))
         self.assertIn("github_merges", report["total"])
 
 

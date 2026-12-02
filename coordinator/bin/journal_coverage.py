@@ -2,13 +2,15 @@
 """Journal coverage: GitHub merges vs merged rows; launches vs end/claim rows."""
 import argparse, json, subprocess, sys, time
 import journal
-from merge_watch import MERGE_EV, watched_repos, gh_merged
+from merge_watch import LIMIT, MERGE_EV, watched_repos, gh_merged
 END_EV = frozenset(("thread_ended", "attempt_ended", "ticket_closed"))
 CLAIM_EV = frozenset(("assigned", "ticket_started"))
 def summarize(days=3.0, now=None, run=subprocess.run, repos=None):
     now = time.time() if now is None else now
     names = repos if repos is not None else sorted(watched_repos())
-    since, cutoff = time.strftime("%Y-%m-%d", time.gmtime(now - days * 86400)), now - days * 86400
+    cutoff = now - days * 86400
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cutoff))
+    until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     rows = [r for r in journal.recent_rows(now) if isinstance(r, dict) and isinstance(r.get("ts"), (int, float)) and not isinstance(r.get("ts"), bool) and cutoff <= r["ts"] <= now]
     exact, any_m, launches, ends, claims = set(), set(), [], set(), set()
     for r in rows:
@@ -19,21 +21,23 @@ def summarize(days=3.0, now=None, run=subprocess.run, repos=None):
         if ev == "launched": launches.append(r)
         if ev in END_EV:
             if thread: ends.add(("th", thread))
-            if isinstance(repo, str) and ticket is not None: ends.add(("tk", repo, str(ticket)))
             if item is not None: ends.add(("item", str(item)))
-        if ev in CLAIM_EV and isinstance(repo, str) and ticket is not None: claims.add((repo, str(ticket)))
+        if ev in CLAIM_EV and item is not None: claims.add(("item", str(item)))
     keys0 = ("github_merges", "merged_rows", "any_merge_rows", "launches", "launches_with_end", "launches_with_claim")
-    per, totals = {}, {k: 0 for k in keys0}; totals["errors"] = []; until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    per, totals = {}, {k: 0 for k in keys0}; totals["errors"] = []
     for repo in names:
-        try: gh = [p for p in gh_merged(repo, since, fields="number,mergedAt", run=run) if (p.get("mergedAt") or "") and p["mergedAt"] <= until]
+        try:
+            raw = gh_merged(repo, since[:10], fields="number,mergedAt", run=run)
+            if len(raw) >= LIMIT: raise RuntimeError(f"truncated at {LIMIT} merges")
+            gh = [p for p in raw if since <= (p.get("mergedAt") or "") <= until]
         except (RuntimeError, ValueError) as exc:
             print(f"journal_coverage: skip {repo}: {exc}", file=sys.stderr); totals["errors"].append(f"{repo}: {exc}")
             per[repo] = {"github_merges": None, "error": str(exc), "merged_rows": 0, "any_merge_rows": 0, "launches": 0, "launches_with_end": 0, "launches_with_claim": 0}; continue
         gkeys = {(repo, int(p["number"])) for p in gh if p.get("number") is not None}
         repo_l = [r for r in launches if r.get("repo") == repo]; with_end = with_claim = 0
         for r in repo_l:
-            ks = ([("th", r["thread"])] if r.get("thread") else []) + ([("tk", repo, str(r["ticket"]))] if r.get("ticket") is not None else []) + ([("item", str(r["item"]))] if r.get("item") is not None else [])
-            with_end += any(k in ends for k in ks); with_claim += bool(r.get("ticket") is not None and (repo, str(r["ticket"])) in claims)
+            ks = ([("th", r["thread"])] if r.get("thread") else []) + ([("item", str(r["item"]))] if r.get("item") is not None else [])
+            with_end += any(k in ends for k in ks); with_claim += (("item", str(r["item"])) in claims) if r.get("item") is not None else 0
         entry = {"github_merges": len(gkeys), "merged_rows": len(gkeys & exact), "any_merge_rows": len(gkeys & any_m), "launches": len(repo_l), "launches_with_end": with_end, "launches_with_claim": with_claim}
         per[repo] = entry
         for k in keys0: totals[k] += entry[k]

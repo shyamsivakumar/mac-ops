@@ -4,7 +4,7 @@ import argparse, json, os, re, subprocess, sys, time
 import journal
 REFS = re.compile(r"\bRefs #(\d+)")
 MERGE_EV = frozenset(("merged", "merged_outside_lane", "partial_merged"))
-LANE_EV = frozenset(("gate_queued", "gate_verdict", "merge_held")) | MERGE_EV
+LANE_EV = frozenset(("gate_queued", "gate_verdict", "merge_held"))
 STATE = os.path.expanduser("~/.local/state/coordinator/merge-watch-cursors.json")
 TICKETS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "config", "tickets.json")
 EXTRA, LOOKBACK, LIMIT = ("shyamsivakumar/sams-llm-wiki",), 3, 300
@@ -19,15 +19,18 @@ def gh_merged(repo, since_day, fields="number,headRefOid,body,mergedAt,mergedBy"
     try: r = run(cmd, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc: raise RuntimeError(str(exc)) from exc
     if r.returncode: raise RuntimeError((r.stderr or r.stdout or "gh failed").strip())
-    rows = json.loads(r.stdout or "[]")
+    try: rows = json.loads(r.stdout or "[]")
+    except ValueError as exc: raise RuntimeError(f"bad json: {exc}") from exc
     if not isinstance(rows, list): raise RuntimeError("gh pr list did not return a list")
     return rows
 def classify_path(prior, merged_by, cfg):
     events, actors = {r.get("event") for r in prior}, {r.get("actor") for r in prior}
-    if events & LANE_EV and ("lane" in actors or events & MERGE_EV): return "lane"
+    if events & LANE_EV and "lane" in actors: return "lane"
     if (cfg or {}).get("builtBy") == "harness" or "harness" in actors: return "harness"
     if isinstance(merged_by, dict) and merged_by.get("login") and not merged_by.get("is_bot"): return "human"
     return "outside"
+def has_merged(repo, number, now):
+    return any(isinstance(r, dict) and r.get("event") == "merged" and r.get("repo") == repo and r.get("pr") == number for r in journal.recent_rows(now))
 def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None, run=subprocess.run, repos=None):
     now = time.time() if now is None else now
     floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - lookback_days * 86400))
@@ -46,12 +49,13 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
         try: merged = gh_merged(repo, (cursor or floor)[:10], run=run)
         except RuntimeError as exc:
             print(f"merge_watch: skip {repo}: {exc}", file=sys.stderr); continue
-        written, newest = 0, cursor
+        truncated, written, newest = len(merged) >= LIMIT, 0, cursor
+        if truncated: print(f"merge_watch: {repo}: truncated at {LIMIT}, cursor held", file=sys.stderr)
         for pr in merged:
             at, number, head = pr.get("mergedAt") or "", pr.get("number"), pr.get("headRefOid")
-            if (at and at < (cursor or floor)) or number is None or not head: continue
+            if (at and at < floor) or number is None or not head: continue
             prior = by_pr.setdefault((repo, int(number)), [])
-            if any(r.get("event") == "merged" for r in prior):
+            if any(r.get("event") == "merged" for r in prior) or (not dry_run and has_merged(repo, int(number), now)):
                 newest = max(newest or "", at); continue
             found = REFS.search(pr.get("body") or "")
             data = (by_head.get((repo, head)) or {}).get("data"); data = data if isinstance(data, dict) else {}
@@ -61,7 +65,7 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
                 journal.emit("merged", "merge_watch", repo=repo, pr=int(number), head=head, ticket=int(found.group(1)) if found else None, **fields)
                 prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": int(number)})
             written += 1; newest = max(newest or "", at)
-        if newest: advanced[repo] = newest
+        if newest and not truncated: advanced[repo] = newest
         total += written
         print(f"merge_watch: {repo}: wrote {written}, cursor {advanced.get(repo) or cursor or floor}")
     if not dry_run:

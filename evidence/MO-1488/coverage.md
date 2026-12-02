@@ -1,7 +1,7 @@
 # MO-1488 journal coverage (last 3 days)
 
 Command: `PYTHONPATH=coordinator/bin python3 coordinator/bin/journal_coverage.py --days 3`
-merge_watch: `COORD_MERGE_WATCH_STATE=evidence/MO-1488/cursors.json PYTHONPATH=coordinator/bin python3 coordinator/bin/merge_watch.py --lookback-days 3`
+merge_watch: `COORD_MERGE_WATCH_STATE=/tmp/mo-1488-cursors.json PYTHONPATH=coordinator/bin python3 coordinator/bin/merge_watch.py --lookback-days 3`
 
 ## Before merge_watch
 
@@ -45,3 +45,11 @@ mac-ops 133/133 (100%), sams-llm-wiki 27/28 (96%). Target >= 95%: **PASS (99%)**
 One sams-llm-wiki merge still lacks a `merged` row (GitHub lists 28; journal has 27). Left for later if a follow-up wants the last one.
 
 Rollback: delete journal rows with `actor: merge_watch`.
+
+## Self-review fixes (round 1)
+- path: only gate_queued/gate_verdict/merge_held + actor lane ⇒ `lane` (not merged_outside_lane alone)
+- truncation: at LIMIT, cursor is held; coverage refuses truncated gh pages
+- cursor: floor bound only (no discard of same-day merges older than cursor timestamp)
+- overlap: re-read journal for an existing `merged` row immediately before emit
+- coverage window: exact rolling `since` ISO bound on GitHub mergedAt
+- launches: end/claim matched by thread/item only (not bare ticket)
