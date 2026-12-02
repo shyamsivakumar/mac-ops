@@ -279,6 +279,19 @@ class SupervisorEventsProof(unittest.TestCase):
             self.assertEqual(mem2["pr:o/r#8"]["fix_count"], 0, ev)
             self.assertFalse(mem2["pr:o/r#8"].get("stuck_reported"), ev)
 
+    def test_multiple_asks_in_one_batch_all_enqueue(self):
+        rows = [
+            row(40, "merge_held", repo="o/r", pr=9, data={"reason": "prompt hold"}),
+            row(41, "approval_wait_started", repo="o/r", pr=9,
+                data={"wait_id": "mo-approval-9", "owner": "shyam"}),
+        ]
+        got = self.sup.next_steps(rows, now=42, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        self.assertEqual(got, [{"subject": "pr:o/r#9", "decision": "blocked_on_shyam"}])
+        self.assertEqual({e["subject"] for e in self.enqueued}, {"merge_hold:o/r#9", "mo-approval-9"})
+        again = self.sup.next_steps(rows, now=43, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        self.assertEqual(again, [{"subject": "pr:o/r#9", "decision": "nothing"}])
+        self.assertEqual(len(self.enqueued), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

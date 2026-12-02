@@ -72,18 +72,17 @@ def next_steps(rows, *, now=None, enqueue=None, stuck_limit=None, free_capacity=
         if now - float(cur["last_progress"]) >= limit and not (cur.get("merged") or cur.get("closed")): order.append(key)
     out = []
     for key in order:
-        cur, decision, ask = mem[key], "nothing", None
+        cur, decision = mem[key], "nothing"
         if cur.get("merged") and cur.get("closed"): decision = "done"
         else:
             for r in by.get(key, []):
-                if r["event"] in ASK and (ask := _ask_item(r, now)): break
-            if ask is not None:
-                if enqueue(ask, now=now).get("status") != "duplicate": decision = "blocked_on_shyam"
-            elif (not cur.get("stuck_reported")) and (int(cur.get("fix_count") or 0) >= REPEAT_STUCK or (
+                if r["event"] in ASK and (ask := _ask_item(r, now)) and enqueue(ask, now=now).get("status") != "duplicate":
+                    decision = "blocked_on_shyam"
+            if decision != "blocked_on_shyam" and (not cur.get("stuck_reported")) and (int(cur.get("fix_count") or 0) >= REPEAT_STUCK or (
                 cur.get("last_progress") is not None and now - float(cur["last_progress"]) >= limit
                 and not (cur.get("merged") or cur.get("closed")))):
                 decision = "stuck"; cur["stuck_reported"] = True
-            elif free_capacity > 0 and cur.get("ready"): decision = "next"
+            elif decision != "blocked_on_shyam" and free_capacity > 0 and cur.get("ready"): decision = "next"
         out.append({"subject": key, "decision": decision})
         if decision == "done": mem.pop(key, None)
     return out
