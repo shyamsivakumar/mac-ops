@@ -101,6 +101,19 @@ class PureRevertScopeProof(unittest.TestCase):
         self.assertIsNone(self.check.pure_revert_of(self.pull))
         self.statuses.assert_not_called()
 
+    def test_receipt_requires_a_check_row(self):
+        self.pull["headRefOid"] = WITH_RECEIPT
+        complete = receipt(REVERT)
+        for trimmed in (complete.split("\n\n")[0], complete.rsplit("\n| Full check", 1)[0]):
+            with self.subTest(receipt=trimmed):
+                self.read.side_effect = lambda path, ref: (
+                    ("found", trimmed) if path == PROOF else ("missing", None)
+                )
+                items = self.items()
+                self.assertEqual(items["scope"]["status"], "pass")
+                self.assertEqual(items["proof file"]["status"], "fail")
+                self.assertTrue(self.check.blocking(list(items.values())))
+
     def test_receipt_commit_must_only_change_the_proof(self):
         self.pull["headRefOid"] = WITH_RECEIPT
         self.trees[WITH_RECEIPT][SOURCE] = blob("a", "100755")

@@ -908,11 +908,14 @@ def _revert_receipt(text):
         "Run result: passed",
     }
     checked = CHECKED_COMMIT.search(text or "")
-    if checked and receipt_lines <= set(text.splitlines()):
+    if not checked:
+        return None, None
+    table = text.partition("\n| Check | Command | Result | Detail | Seconds |\n")[2].partition("\n\n")[0]
+    if receipt_lines <= set(text.splitlines()) and proof_rows(table):
         checks = item_checks(proof_file.FOUND, text, headers=REVERT_PROOF_HEADERS)
         if checks["status"] == PASS:
             return checked[1], checks
-    return None, None
+    return checked[1], None
 
 
 def _revert_proof(repo, head, path, state, change, status_reader):
@@ -976,7 +979,7 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
                 state, text = read(proof_path, merge)
             if revert:
                 _, changes, receipt_matches = revert
-                if receipt_matches:
+                if receipt_matches and receipt_checks:
                     repo_items = (item_proof(state, proof_path), receipt_checks)
                 else:
                     repo_items = _revert_proof(repo, head, proof_path, state, changes.get(proof_path),
