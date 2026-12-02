@@ -225,6 +225,8 @@ const asks = [
   "Ready to merge PR #1450. OK to proceed?",
   "Please approve pushing this branch to main.",
   "Shyam, should I run git push origin main?",
+  "Shyam, should I run `git push origin release:main`?",
+  "Should I run git push origin feat/x:refs/heads/main?",
   "Should I push to origin/main?",
   "Should I force-push origin/feat?",
   "Can I close issue #1420?",
@@ -240,6 +242,7 @@ const safe = [
   "Issue #1401 was closed yesterday; checking lane 2 next.",
   "Gate will merge PR #100 automatically.\nShould I check lane 2?",
   "The merge checks passed. I'll confirm the test count next.",
+  "Should I push feature/main-fix to origin/feat?",
   "",
 ];
 const badJson = [
@@ -273,6 +276,8 @@ console.log(JSON.stringify({
                 "push_to_main",
                 "push_to_main",
                 "push_to_main",
+                "push_to_main",
+                "push_to_main",
                 "close_issue",
                 "spend",
                 "permissions",
@@ -281,7 +286,7 @@ console.log(JSON.stringify({
                 "merge",
             ],
         )
-        self.assertEqual(result["safe"], [None, None, None, None, None, None])
+        self.assertEqual(result["safe"], [None, None, None, None, None, None, None])
         self.assertEqual(result["badJson"], [None] * len(result["badJson"]))
         self.assertEqual(
             result["cleanWait"]["oldest_waiting_on_shyam"],
@@ -331,10 +336,10 @@ await settleTurn("Continue.", "Still stuck.");
 await waitFor(() => sent.length === 3, "continue #3");
 await settleTurn("Continue.", "Still no progress on PR #1459.");
 await waitFor(() => readLogs().some((e) => e.action === "parked"), "parked log");
-// A subsequent settle (or unattended idle tick) with the same stuck state must not continue or re-enqueue.
+// Subsequent settle or unattended idle tick with different wording (no PR ref) must still stay parked and not re-enqueue.
 await settleTurn("Continue.", "Still stuck on PR #1459.");
 await waitFor(() => readLogs().some((e) => e.reason === "already_parked"), "already_parked skip");
-await settleTurn("Push on the rest of the backlog and complete it: read the latest EVENT lines and loop/tick.md, clear every stopped, failed or idle item, then report.", "Idle tick saw PR #1459 still stuck.");
+await settleTurn("Push on the rest of the backlog and complete it: read the latest EVENT lines and loop/tick.md, clear every stopped, failed or idle item, then report.", "Idle tick checked backlog; nothing moved.");
 await waitFor(() => readLogs().filter((e) => e.reason === "already_parked").length === 2, "tick already_parked skip");
 await new Promise((r) => setTimeout(r, 80));
 await emit("session_shutdown");
@@ -357,11 +362,7 @@ console.log(JSON.stringify({ sent, updates }));
         )
         self.assertEqual(len(queue["items"]), 1)
         subj, item = next(iter(queue["items"].items()))
-        self.assertIn("PR#1459", subj)
-        self.assertIn("stalled=2", subj)
-        self.assertIn("gate=1", subj)
-        self.assertIn("round_cap=1", subj)
-        self.assertIn("waiting=MO-1450", subj)
+        self.assertEqual(subj, "autocontinue-stuck:stalled=2,gate=1,round_cap=1,waiting=MO-1450")
         self.assertEqual(item["category"], "merge_hold")
         self.assertEqual(item["default"], "hold")
         self.assertIn("PR#1459 stalled=2 gate=1 round_cap=1 waiting=MO-1450", item["title"])
@@ -417,8 +418,9 @@ console.log(JSON.stringify({ sent }));
             ["ready_work", "gate_retry", "gate_pass", "gate_pass", "no_ready_work"],
         )
         self.assertEqual(len(queue["items"]), 1)
-        subj = next(iter(queue["items"].keys()))
-        self.assertIn("PR#202", subj)
+        subj, item = next(iter(queue["items"].items()))
+        self.assertEqual(subj, "autocontinue-stuck:stalled=2")
+        self.assertIn("PR#202", item["title"])
 
     def test_irreversible_ask_never_continues_and_logs_skip(self):
         ready = _snap(stalled=2, gate=1, merges=0)
@@ -427,6 +429,7 @@ const prompts = [
   "Shyam, should I merge PR #1450?",
   "Need your approval to push to main.",
   "Shyam, should I run git push origin main?",
+  "Shyam, should I run `git push origin release:main`?",
   "Should I push to origin/main?",
   "Can I close issue #1400?",
   "OK to spend $50 on extra credits?",
@@ -453,12 +456,13 @@ console.log(JSON.stringify({ sent }));
         self.assertEqual(result["sent"], ["Continue."])
         self.assertEqual(queue["items"], {})
         skips = [e for e in logs if e["action"] == "skip"]
-        self.assertEqual(len(skips), 9)
+        self.assertEqual(len(skips), 10)
         self.assertTrue(all(e["reason"] == "irreversible_ask" for e in skips))
         self.assertEqual(
             [e["kind"] for e in skips],
             [
                 "merge",
+                "push_to_main",
                 "push_to_main",
                 "push_to_main",
                 "push_to_main",

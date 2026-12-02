@@ -650,13 +650,13 @@ const formatStatusLine = (s: StatusSnapshot): string => {
 };
 const readyWorkCount = (s: StatusSnapshot): number => s.open_prs_at_gate + s.round_cap_prs + s.stalled_attempts;
 const extractWorkRefs = (t: string): string[] => [...new Set(((t || "").match(/\b(?:[A-Z]{2,8}-\d+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+|(?:PR|issue|ticket)\s*#\d+)\b/gi) || []).map((x) => cleanText(x).replace(/\s+#/, "#")))].slice(0, 3);
-const describeReadyWork = (s: StatusSnapshot, msg = ""): string => [
-  ...extractWorkRefs(msg), s.stalled_attempts > 0 ? `stalled=${s.stalled_attempts}` : "", s.open_prs_at_gate > 0 ? `gate=${s.open_prs_at_gate}` : "",
+const describeReadyWork = (s: StatusSnapshot): string => [
+  s.stalled_attempts > 0 ? `stalled=${s.stalled_attempts}` : "", s.open_prs_at_gate > 0 ? `gate=${s.open_prs_at_gate}` : "",
   s.round_cap_prs > 0 ? `round_cap=${s.round_cap_prs}` : "", s.oldest_waiting_on_shyam?.id ? `waiting=${s.oldest_waiting_on_shyam.id}` : "",
 ].filter(Boolean).join(" ") || `ready=${readyWorkCount(s)}`;
 const IRREVERSIBLE_PATTERNS: Array<[string, RegExp]> = [
   ["merge", /\b(?:merge|merging|land|landing|(?:be|get)\s+merged|merge[\s_-]?(?:authority|hold)|merge:shyam-review)\b/i],
-  ["push_to_main", /\b(?:push(?:ed|ing)?[`'"]?(?:\s+\S+){0,4}\s+(?:to\s+)?[`'"]?(?:[a-z0-9_.-]+\/)?(?:HEAD:)?main|force[\s-]?push(?:ed|ing)?)\b/i],
+  ["push_to_main", /\b(?:push(?:ed|ing)?[`'"]?(?:\s+\S+){0,4}\s+(?:to\s+)?[`'"]?(?:[^\s`'"]+[:/])?(?:refs\/heads\/)?main(?=$|[\s`'".,!?;:)])|force[\s-]?push(?:ed|ing)?\b)/i],
   ["close_issue", /\bclos(?:e|ing)\s+(?:(?:an?|the|this|these|all)\s+)?(?:issue|ticket|pr|pull\s+request)s?(?:\s*#\d+)?\b|\bclos(?:e|ing)\s+#\d+\b|\b(?:issue|ticket|pr|pull\s+request)s?(?:\s*#\d+)?\s+(?:be|get)\s+closed\b/i],
   ["spend", /\b(?:spend(?:ing)?|budget|billing|credits?|pay(?:ing|ment)?)\b|\$\d+(?:\.\d+)?/i],
   ["permissions", /\b(?:permissions?|grant(?:ing)?\s+access|elevat(?:e|ing)\s+privileges?|sudo|deny[\s_-]?rules?)\b/i],
@@ -815,11 +815,11 @@ export default function (pi: any) {
     try { statusCtx.ui.setStatus(STATUS_KEY, text); } catch {}
   };
 
-  function enqueueStuckWork(snap: StatusSnapshot, work: string, baseLine: string): void {
+  function enqueueStuckWork(snap: StatusSnapshot, statusKey: string, work: string, baseLine: string): void {
     if (parkInFlight) return;
     parkInFlight = true;
     const gen = statusGen, item = {
-      subject: `autocontinue-stuck:${work.replace(/\s+/g, ",")}`, category: "merge_hold", group: "autocontinue",
+      subject: `autocontinue-stuck:${statusKey.replace(/\s+/g, ",")}`, category: "merge_hold", group: "autocontinue",
       title: `Auto-continue stuck after ${AUTOCONTINUE_MAX_STALLS} tries without progress: ${work}`,
       default: "hold", deadline: Math.floor(Date.now() / 1000) + 86_400, options: ["Hold and inspect", "Resume auto-continue"],
     };
@@ -830,7 +830,7 @@ export default function (pi: any) {
         if (closed || gen !== statusGen) return;
         let st = ""; if (!err) { try { st = String(JSON.parse(String(stdout || "").trim())?.status || ""); } catch {} }
         const ok = st === "queued" || st === "duplicate" || st === "fallback";
-        if (ok) parkedWork = work;
+        if (ok) parkedWork = statusKey;
         logAutoContinue(!ok
           ? { action: "park_failed", subject: item.subject, work, error: cleanText(String(err?.message || err || "invalid enqueue response")).slice(0, 120) }
           : { action: st === "fallback" ? "parked_fallback" : "parked", status: st, subject: item.subject, work, ready: readyWorkCount(snap), merges: snap.merges, stalls: noProgress });
@@ -844,8 +844,9 @@ export default function (pi: any) {
     if (busy) { logAutoContinue({ action: "skip", reason: "busy_or_pending" }); return; }
     const ready = readyWorkCount(snap);
     if (ready <= 0) { resetAutoContinue(); logAutoContinue({ action: "skip", reason: "no_ready_work", ready: 0, merges: snap.merges }); return; }
-    const work = describeReadyWork(snap, msgText), progressed = prevContinue === null || ready < prevContinue.ready || snap.merges > prevContinue.merges;
-    if (parkedWork === work && !progressed) { logAutoContinue({ action: "skip", reason: "already_parked", ready, merges: snap.merges, work }); return; }
+    const statusKey = describeReadyWork(snap), work = [...extractWorkRefs(msgText), statusKey].join(" ");
+    const progressed = prevContinue === null || ready < prevContinue.ready || snap.merges > prevContinue.merges;
+    if (parkedWork === statusKey && !progressed) { logAutoContinue({ action: "skip", reason: "already_parked", ready, merges: snap.merges, work }); return; }
     let reason = "";
     if (progressed && continueTurns < AUTOCONTINUE_MAX_TURNS) {
       reason = prevContinue === null ? "ready_work" : "gate_pass"; prevContinue = { ready, merges: snap.merges }; noProgress = 0; parkedWork = "";
@@ -858,7 +859,7 @@ export default function (pi: any) {
       settleGen += 1; lastActivity = Date.now(); pi.sendUserMessage(CONTINUE_PROMPT); return;
     }
     logAutoContinue({ action: "skip", reason: "gate_cap_parked", ready, merges: snap.merges, stalls: noProgress, work });
-    if (parkedWork !== work) enqueueStuckWork(snap, work, baseLine);
+    if (parkedWork !== statusKey) enqueueStuckWork(snap, statusKey, work, baseLine);
   }
 
   function refreshStatus(ctx: any, force: boolean, settleId = 0, msgText = ""): void {
