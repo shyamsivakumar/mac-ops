@@ -3,24 +3,24 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `6f096f5a91fa5290be0e8dad4dbcf836f2656f30`
+Checked commit: `8ab3e754488589cec38542d502ddbcbcd2116565`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 156
+Wall seconds: 146
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 22739 -> 22904; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1475 tests ran (unittest exited 0, selftest exited 0) | 156.0 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 24761 -> 25015; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1477 tests ran (unittest exited 0, selftest exited 0) | 145.6 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 41.8 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 71 findings, all in the baseline | 0.4 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.1 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 39.1 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 71 findings, all in the baseline | 0.2 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.5 |
 | finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-scwlv4jz -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-scwlv4jz/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.9 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
-| python syntax: coordinator/bin/proof_run.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/proof_run.py` | passed |  | 0.0 |
-| python syntax: tests/test_revert_to_red_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_revert_to_red_proof.py` | passed |  | 0.0 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-mtw_lv_y -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-mtw_lv_y/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.6 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
+| python syntax: coordinator/bin/proof_run.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/proof_run.py` | passed |  | 0.1 |
+| python syntax: tests/test_revert_to_red_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_revert_to_red_proof.py` | passed |  | 0.1 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
@@ -29,43 +29,65 @@ then not a pass.
 
 ## Revert-to-red proof
 
-The test file was copied over the detached origin/main checkout at `a518f2eebae55fdf513824a629e2509b44cdf94e`.
-Only the new test file was copied. The command exited 1 after running ten tests.
+The `tests.test_revert_to_red_proof` module was copied over the detached
+PR merge base at `a518f2eebae55fdf513824a629e2509b44cdf94e`. It reached
+the behavior assertions and exited 1.
 
 ```sh
 python3 -m unittest tests.test_revert_to_red_proof
 ```
 
 ```text
-FAIL: test_builder_brief_requests_failure_paths_and_named_tests (tests.test_revert_to_red_proof.RevertToRedProof)
-FAIL: test_each_overnight_selftest_gets_its_full_budget (tests.test_revert_to_red_proof.RevertToRedProof)
-FAIL: test_fixtures_from_head_cannot_create_a_false_red (tests.test_revert_to_red_proof.RevertToRedProof)
-FAIL: test_legacy_proof_still_checks_a_changed_test (tests.test_revert_to_red_proof.RevertToRedProof)
-FAIL: test_passes_when_one_changed_test_goes_red_at_the_merge_base (tests.test_revert_to_red_proof.RevertToRedProof)
-FAIL: test_refuses_when_every_changed_test_still_passes (tests.test_revert_to_red_proof.RevertToRedProof)
-FAIL: test_test_collection_error_counts_a_skip (tests.test_revert_to_red_proof.RevertToRedProof)
-Ran 10 tests in 5.074s
-FAILED (failures=7)
+Ran 12 tests in 3.558s
+FAILED (failures=9)
 ```
 
-The same command exited 0 at `1cf0c9a705863ee6ca2cfcbbad70fca7ead64436`.
+The suite on the fixed code exited 0.
 
 ```text
 fixture PR with changed test data: unresolved
-revert_to_red d5fd41d8749c4a3a53e5ec5024b0d85a376fa668: {"red": [], "green": ["tests/test_regression.py"], "skipped": []}
+revert_to_red bf60ae9213926d366294bf712339f9e00ebe2ca7: {"red": [], "green": ["tests/test_regression.py"], "skipped": []}
 All changed tests passed with the code reverted.
+new unittest module import: green
+revert_to_red 43d2591718377682e3d431592b753dd93d26d79c: {"red": ["tests/test_regression.py"], "green": [], "skipped": []}
+new overnight symbol import: green
+revert_to_red c25f66543bcfa61c826124c8292aee1c2406c41c: {"red": ["coordinator/overnight/selftest.py"], "green": [], "skipped": []}
 fixture PR with a regression test: green
-revert_to_red 5be2e77fe713c1337fdce773d19e2c569490b471: {"red": ["tests/test_regression.py"], "green": ["tests/test_control.py"], "skipped": []}
+revert_to_red c25f66543bcfa61c826124c8292aee1c2406c41c: {"red": ["tests/test_regression.py"], "green": ["tests/test_control.py"], "skipped": []}
 fixture PR with independent tests: unresolved
-revert_to_red aff9b612ed2739140fbc4066cdcf15a2b132ab47: {"red": [], "green": ["tests/test_control.py", "tests/test_regression.py"], "skipped": []}
+revert_to_red d8b238a9ef54e64dbe9a89f9f45961ea20173450: {"red": [], "green": ["tests/test_control.py", "tests/test_regression.py"], "skipped": []}
 All changed tests passed with the code reverted.
-Ran 10 tests in 7.489s
+Ran 12 tests in 5.674s
 OK
 ```
 
-All fixture runs used real Git commits and a local PR ref. The passing
-case verified that the source checkout still held the fixed value, stayed
-clean, and had no extra registered worktree.
+The fixtures used real Git commits and a local PR ref. The passing case
+verified that the source checkout stayed clean and that Git registered no
+extra worktree after the run.
+
+## Gate finding on the reviewed head
+
+Only the two new import cases were run against the reviewed implementation
+`1eedbca61618ef16c248343caac761c2bad24a04`, with the new fixture tests in
+place. Both assertions failed because the gate deferred an honest PR.
+
+```sh
+python3 -m unittest \
+  tests.test_revert_to_red_proof.RevertToRedProof.test_new_module_import_is_red_only_on_the_merge_base \
+  tests.test_revert_to_red_proof.RevertToRedProof.test_new_symbol_import_is_red_at_overnight_startup
+```
+
+```text
+new unittest module import: deferred
+revert_to_red 7e77c5681c139bc77097ed7222211786e22ea403: {"red": [], "green": [], "skipped": ["tests/test_regression.py"]}
+new overnight symbol import: deferred
+revert_to_red 7e77c5681c139bc77097ed7222211786e22ea403: {"red": [], "green": [], "skipped": ["coordinator/overnight/selftest.py"]}
+Ran 2 tests in 1.108s
+FAILED (failures=2)
+```
+
+The full test module still verifies that an import failure on the PR head
+is skipped by `test_test_collection_error_counts_a_skip`.
 
 ## Independent review fixes
 
@@ -104,5 +126,3 @@ checks its absence in the digitized/Concerning context.
 - `test_no_changed_test_keeps_existing_proof` verifies the existing green
   proof when the diff has no runnable tests. The builder brief assertion
   checks the exact section name and the instruction to name the test.
-
-On the checked implementation, the stable-prefix and revert-to-red test modules ran 15 tests and passed. The quick-check sentinel passed and confirmed the quick check left proof files unchanged.
