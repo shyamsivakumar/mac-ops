@@ -19,10 +19,14 @@ def load_events(paths, explicit=False):
                 read_files.append(path)
                 for raw in fh:
                     if not raw.strip(): continue
-                    try: row = json.loads(raw.decode("utf-8"), parse_constant=bad_const)
-                    except (UnicodeDecodeError, ValueError): row = None
-                    if ticket_spec.valid_row(row): events.append(row)
-                    else: skipped += 1
+                    try:
+                        row = json.loads(raw.decode("utf-8"), parse_constant=bad_const)
+                        if ticket_spec.valid_row(row):
+                            for k in ("event", "repo", "ticket", "pr", "head"):
+                                if isinstance(row.get(k), str): row[k].encode("utf-8")
+                            events.append(row)
+                        else: skipped += 1
+                    except (UnicodeDecodeError, UnicodeEncodeError, ValueError, RecursionError): skipped += 1
         except OSError as exc:
             print(f"invariant_check: cannot read {path}: {exc}", file=sys.stderr)
             errors += 1
@@ -52,8 +56,12 @@ def main(argv=None):
     p.add_argument("--dir", dest="directory")
     p.add_argument("--json", action="store_true", dest="as_json")
     a = p.parse_args(argv)
-    base = a.directory or os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR)
-    events, files, skipped, errors = load_events(a.paths or last_two_months(base), explicit=bool(a.paths))
+    if not a.paths and a.directory and not os.path.isdir(a.directory):
+        print(f"invariant_check: cannot read {a.directory}: not a directory", file=sys.stderr)
+        events, files, skipped, errors = [], [], 0, 1
+    else:
+        base = a.directory or os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR)
+        events, files, skipped, errors = load_events(a.paths or last_two_months(base), explicit=bool(a.paths))
     report = build_report(events, files, skipped)
     if a.as_json: print(json.dumps(report, indent=2, allow_nan=False))
     else:
