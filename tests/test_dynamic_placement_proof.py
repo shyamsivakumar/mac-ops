@@ -110,8 +110,9 @@ class DynamicPlacementProofTests(unittest.TestCase):
             self.assertRegex(bridge.LAST_PLACEMENT, r"placed local: 0/4 slots, load ")
 
     def test_read_live_local_counts_local_and_excludes_amp(self):
-        """Real slot reader: local total only; Amp threads in receipts are not counted."""
+        """Real slot reader: transport stub only; production with_orbs excludes Amp while counting."""
         import json as _json
+        from types import SimpleNamespace
         cq = bridge._coordq()
         local_total = 2
         amp_receipts = {"ticket:a#1": "T-amp1", "ticket:a#2": "T-amp2", "ticket:a#3": "T-amp3"}
@@ -125,21 +126,21 @@ class DynamicPlacementProofTests(unittest.TestCase):
             {"threadId": "local-2", "status": "running"},
         ]})
 
-        def fake_call(tool, args, timeout=None):
-            self.assertEqual(tool, "t3_thread_list")
-            # Simulate coordq.call: when ORB is on, with_orbs would raise total by Amp count.
-            out = local_payload
-            if bridge.on() and not getattr(bridge._LOCAL_COUNTING, "active", False):
-                out = bridge.with_orbs(out, amp_receipts, args)
-            return 0, out
+        def fake_transport(cmd, input=None, capture_output=None, text=None, timeout=None):
+            # Transport returns local threads only; production t3_call applies with_orbs.
+            return SimpleNamespace(returncode=0, stdout=local_payload, stderr="")
 
-        with patch.object(cq, "call", side_effect=fake_call), patch.object(cq, "load_receipts", return_value=amp_receipts):
-            # Without the local-counting flag, merging Amp would yield 5.
-            merged = _json.loads(bridge.with_orbs(local_payload, amp_receipts, {"allProjects": True}))
-            self.assertEqual(merged["total"], local_total + 3)
-            # The real reader must return local-only.
+        def amp_status(tool, args, project=None, cwd=None, list_name=None):
+            if tool == "t3_thread_read":
+                return {"thread": {"threadId": args["threadId"], "status": "running"}}
+            return None
+
+        with patch.object(cq.subprocess, "run", side_effect=fake_transport),                 patch.object(cq, "load_receipts", return_value=amp_receipts),                 patch.object(bridge, "call", side_effect=amp_status):
+            # Ordinary live() uses production merge → local 2 + Amp 3.
+            self.assertEqual(cq.live(), local_total + 3)
+            # Slot reader sets _LOCAL_COUNTING so production with_orbs leaves transport total alone.
             self.assertEqual(bridge._read_live_local(), local_total)
-            self.assertTrue(getattr(bridge._LOCAL_COUNTING, "active", False) is False)
+            self.assertFalse(getattr(bridge._LOCAL_COUNTING, "active", False))
 
 
 if __name__ == "__main__":
