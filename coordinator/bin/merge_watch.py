@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, fcntl, json, os, re, subprocess, sys, time
+import argparse, json, os, re, subprocess, sys, time
 import journal
 REFS = re.compile(r"\bRefs #(\d+)")
 LANE_EV = frozenset(("gate_queued", "gate_verdict", "merge_held"))
@@ -27,19 +27,7 @@ def classify_path(prior, merged_by, cfg):
     if isinstance(merged_by, dict) and merged_by.get("login") and not merged_by.get("is_bot"): return "human"
     return "outside"
 def emit_merged_once(repo, number, head, ticket, fields, now):
-    path = journal.journal_path(now); os.makedirs(journal.journal_dir(), exist_ok=True); fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX); os.lseek(fd, 0, os.SEEK_SET)
-        for line in os.read(fd, 1 << 28).splitlines():
-            try: row = json.loads(line)
-            except ValueError: continue
-            if isinstance(row, dict) and row.get("event") == "merged" and row.get("repo") == repo and row.get("pr") == number: return None
-        extra = dict(fields); row = {"v": journal.VERSION, "ts": time.time(), "event": "merged", "actor": "merge_watch"}
-        vals = {"repo": repo, "ticket": ticket, "pr": number, "head": head}
-        for key in journal.COMMON: row[key] = vals[key] if key in vals else extra.pop(key, None)
-        row["data"] = {**extra, "sha": journal.installed_sha(), "manifest": (journal.installation_receipt().get("manifest") or {}).get(row.get("arm") or "control")}
-        os.lseek(fd, 0, os.SEEK_END); os.write(fd, (json.dumps(row, default=str, separators=(",", ":")) + "\n").encode()); return row
-    finally: os.close(fd)
+    return journal.emit("merged", "merge_watch", repo=repo, pr=number, head=head, ticket=ticket, **fields)
 def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None, run=subprocess.run, repos=None):
     now = time.time() if now is None else now
     floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - lookback_days * 86400))

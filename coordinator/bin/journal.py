@@ -273,12 +273,18 @@ def emit(event, actor, **fields):
     line = json.dumps(row, default=str, separators=(",", ":")) + "\n"
     try:
         os.makedirs(journal_dir(), exist_ok=True)
-        fd = os.open(journal_path(now), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        fd = os.open(journal_path(now), os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            os.write(fd, line.encode())
-        finally:
-            os.close(fd)
+            if event == "merged":
+                repo, pr = row.get("repo"), row.get("pr"); os.lseek(fd, 0, os.SEEK_SET)
+                for raw in os.read(fd, 1 << 28).splitlines():
+                    try: existing = json.loads(raw)
+                    except ValueError: continue
+                    if isinstance(existing, dict) and existing.get("event") == "merged" and existing.get("repo") == repo and existing.get("pr") == pr:
+                        return None
+            os.lseek(fd, 0, os.SEEK_END); os.write(fd, line.encode())
+        finally: os.close(fd)
     except OSError as exc:
         print(f"journal: {event} not written: {exc}", file=sys.stderr)
         return None

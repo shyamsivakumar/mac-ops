@@ -351,6 +351,10 @@ class MergeWatchProof(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env, clear=False):
             fields = {"path": "human", "merged_at": self.merged_at}
             a = self.mw.emit_merged_once(self.repo, 77, "g" * 40, 77, fields, self.now)
+            # Lane settlement after watcher must share journal.emit dedupe boundary.
+            lane = self.mw.journal.emit(
+                "merged", "lane", repo=self.repo, pr=77, head="g" * 40, ticket=77, path="lane"
+            )
             b = self.mw.emit_merged_once(self.repo, 77, "g" * 40, 77, fields, self.now)
             rows = [
                 r
@@ -358,8 +362,69 @@ class MergeWatchProof(unittest.TestCase):
                 if r.get("event") == "merged" and r.get("pr") == 77
             ]
         self.assertIsNotNone(a)
+        self.assertIsNone(lane)
         self.assertIsNone(b)
         self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].get("actor"), "merge_watch")
+
+    def test_launch_end_not_shared_across_threads_or_repos(self):
+        other = "o/other"
+        self._write_rows(
+            [
+                {
+                    "ts": self.now - 10,
+                    "event": "launched",
+                    "actor": "coordq",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "thread": "T-a",
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 9,
+                    "event": "launched",
+                    "actor": "coordq",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "thread": "T-b",
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 8,
+                    "event": "attempt_ended",
+                    "actor": "ticket",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "thread": "T-a",
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 7,
+                    "event": "launched",
+                    "actor": "coordq",
+                    "repo": other,
+                    "ticket": 1,
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 6,
+                    "event": "attempt_ended",
+                    "actor": "ticket",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "item": 5,
+                },
+            ]
+        )
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            report = self.jc.summarize(
+                days=3, now=self.now, run=self._gh([]), repos=[self.repo, other]
+            )
+        self.assertEqual(report["repos"][self.repo]["launches"], 2)
+        self.assertEqual(report["repos"][self.repo]["launches_with_end"], 1)
+        # Item-only end on self.repo must not credit other repo's same item.
+        self.assertEqual(report["repos"][other]["launches"], 1)
+        self.assertEqual(report["repos"][other]["launches_with_end"], 0)
 
 
 if __name__ == "__main__":

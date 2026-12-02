@@ -8,8 +8,10 @@ CLAIM_EV = frozenset(("assigned", "ticket_started"))
 def _launch_stats(repo_l, ends, claims):
     with_end = with_claim = 0
     for r in repo_l:
-        ks = ([("th", r["thread"])] if r.get("thread") else []) + ([("item", str(r["item"]))] if r.get("item") is not None else [])
-        with_end += any(k in ends for k in ks); with_claim += (("item", str(r["item"])) in claims) if r.get("item") is not None else 0
+        th, item, repo = r.get("thread"), r.get("item"), r.get("repo")
+        if th: with_end += ("th", th) in ends
+        elif item is not None: with_end += ("item", repo, str(item)) in ends
+        if item is not None: with_claim += ("item", repo, str(item)) in claims
     return len(repo_l), with_end, with_claim
 def summarize(days=3.0, now=None, run=subprocess.run, repos=None):
     now = time.time() if now is None else now
@@ -27,8 +29,8 @@ def summarize(days=3.0, now=None, run=subprocess.run, repos=None):
         if ev == "launched": launches.append(r)
         if ev in END_EV:
             if thread: ends.add(("th", thread))
-            if item is not None: ends.add(("item", str(item)))
-        if ev in CLAIM_EV and item is not None: claims.add(("item", str(item)))
+            if item is not None: ends.add(("item", repo, str(item)))
+        if ev in CLAIM_EV and item is not None: claims.add(("item", repo, str(item)))
     keys0 = ("github_merges", "merged_rows", "any_merge_rows", "launches", "launches_with_end", "launches_with_claim"); per, totals = {}, {k: 0 for k in keys0}; totals["errors"] = []
     for repo in names:
         repo_l = [r for r in launches if r.get("repo") == repo]
