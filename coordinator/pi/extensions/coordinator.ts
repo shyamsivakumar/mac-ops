@@ -615,6 +615,23 @@ export function flushMirrors(): Promise<unknown> {
   return mirrorQueue;
 }
 
+// ---------- status ----------
+const STATUS_KEY = "coordinator-status";
+const STATUS_BIN = process.env.COORD_STATUS_BIN || path.join(HOME, ".local/bin/status_line.py");
+const STATUS_TIMEOUT_MS = posInt(process.env.COORD_STATUS_TIMEOUT_MS, 5000);
+const STATUS_MIN_MS = posInt(process.env.COORD_STATUS_MIN_MS, 60_000);
+
+function parseStatusLine(stdout: string): string {
+  const first = (stdout || "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+  return first.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function hasStatusUi(ctx: any): boolean {
+  if (!ctx || ctx.hasUI === false) return false;
+  if (ctx.mode && ctx.mode !== "tui" && ctx.mode !== "rpc") return false;
+  return typeof ctx.ui?.setStatus === "function";
+}
+
 // ---------- wake ----------
 const WAKE_MIN = Number(process.env.COORD_WAKE_MIN || 30);
 const TICK_PROMPT = process.env.COORD_TICK_PROMPT ||
@@ -723,18 +740,67 @@ export default function (pi: any) {
     handler: async (_args: string, ctx: any) => { await ctx.reload(); return; },
   });
 
+  let statusCtx: any;
+  let lastStatus = "";
+  let lastStatusAt = 0;
+  let statusInFlight = false;
+  let statusPending = false;
+  let statusGen = 0;
+  let statusChild: any;
+  let closed = false;
+
+  const setFooterStatus = (text: string) => {
+    if (closed || !hasStatusUi(statusCtx)) return;
+    try { statusCtx.ui.setStatus(STATUS_KEY, text); } catch {}
+  };
+
+  function refreshStatus(ctx: any, force: boolean): void {
+    if (closed) return;
+    if (hasStatusUi(ctx)) statusCtx = ctx;
+    if (!hasStatusUi(statusCtx)) return;
+    const now = Date.now();
+    if (!force && lastStatusAt > 0 && now >= lastStatusAt && now - lastStatusAt < STATUS_MIN_MS) return;
+    if (statusInFlight) {
+      if (force) statusPending = true;
+      return;
+    }
+    statusInFlight = true;
+    lastStatusAt = now;
+    const gen = statusGen;
+    const child = execFile(STATUS_BIN, [], { timeout: STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
+      if (statusChild === child) statusChild = undefined;
+      if (closed || gen !== statusGen) return;
+      statusInFlight = false;
+      const line = err ? "" : parseStatusLine(String(stdout || ""));
+      if (line) {
+        lastStatus = line;
+        setFooterStatus(line);
+      } else {
+        setFooterStatus(lastStatus ? `${lastStatus} (stale)` : "status unavailable (stale)");
+      }
+      if (statusPending) {
+        statusPending = false;
+        refreshStatus(statusCtx, true);
+      }
+    });
+    statusChild = child;
+  }
+
   pi.on("agent_settled", async (event: any, ctx: any) => {
     touch(event, ctx);
-    if (!ctx?.mode || ctx.mode === "tui") reloadIfChanged();
+    if ((!ctx?.mode || ctx.mode === "tui") && reloadIfChanged()) return;
+    refreshStatus(ctx, true);
   });
 
   function arm() {
     clearInterval(timer);
     timer = setInterval(() => {
-      if (!wakeOn || !ctxRef) return;
+      if (!ctxRef) return;
       try {
         if (!ctxRef.isIdle() || ctxRef.hasPendingMessages()) return;
       } catch { return; }
+      refreshStatus(ctxRef, false);
+      if (!wakeOn) return;
       if (reloadIfChanged()) return;
       if (Date.now() - lastActivity < WAKE_MIN * 60_000) return;
       lastActivity = Date.now();
@@ -742,8 +808,22 @@ export default function (pi: any) {
     }, 60_000);
     timer.unref?.();
   }
-  pi.on("session_start", () => { arm(); try { if (!pi.getSessionName?.()) pi.setSessionName("Pi - Coordinator"); } catch {} });
-  pi.on("session_shutdown", () => clearInterval(timer));
+  pi.on("session_start", (_e: any, ctx: any) => {
+    closed = false;
+    refreshStatus(ctx || ctxRef, true);
+    arm();
+    try { if (!pi.getSessionName?.()) pi.setSessionName("Pi - Coordinator"); } catch {}
+  });
+  pi.on("session_shutdown", () => {
+    closed = true;
+    statusGen += 1;
+    statusInFlight = false;
+    statusPending = false;
+    statusCtx = undefined;
+    clearInterval(timer);
+    statusChild?.kill();
+    statusChild = undefined;
+  });
 
   pi.registerCommand("tick", {
     description: "Run one coordinator tick now",
