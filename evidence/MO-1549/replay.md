@@ -20,3 +20,11 @@ The completed attempt samples give a 95th percentile gap of 1,096 seconds for bu
 - `coordq logs dispatch --since 6h --grep 'DROPPED #19772' --tail 4` returned `2026-12-02 12:27:55 DROPPED #19772 after 3 attempts`.
 
 The replay also checks that a fix waits for delivery of its original queue item, that a hold prevents sending, that a later attempt survives a partial merge, and that configured and foreign-owner Ascend repositories receive no recovery.
+
+## Closed ticket recovery
+
+Run `python3 -m unittest -v tests.test_supervisor_acts_proof.SupervisorActsProof.test_dispatch_remembers_closed_ticket_attempt`. The test uses the dispatch entry point for each revision and a temporary journal and queue.
+
+- Detached `origin/main` at `702869f3823e5c48b0ce5c8c668ef955db1ba562` with the test module copied in exits 1 with `Expected 'gh_json' to be called once. Called 0 times.` Scheduled dispatch did no recovery lookup.
+- PR head before the fix, `5db4e99690de6fb7640648b81dacb7ff2407b26f`, exits 1 with `Expected 'gh_json' to be called once. Called 2 times.` Dispatch queried issue #1499 again when a drop arrived for the same attempt.
+- With the fix, the test passes. Two dispatches make one issue lookup, write one `issue_already_closed` journal row for attempt 1, and leave the queue empty. When the issue reopens and attempt 2 starts, dispatch looks it up and queues one resend for attempt 2.

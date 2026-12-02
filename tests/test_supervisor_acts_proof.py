@@ -182,6 +182,42 @@ class SupervisorActsProof(unittest.TestCase):
         self.sup.dispatch(q)
         self.assertEqual(q.load(), queue)
 
+    def test_dispatch_remembers_closed_ticket_attempt(self):
+        self.append("11:10:00", "ticket_started", ticket=1499, attempt=1, kind="build")
+        q = self.make_dispatcher()
+        service = Path(__file__).resolve().parents[1] / "coordinator/launchd/dev.coordinator.dispatch.plist"
+        entrypoint, *argv = plistlib.loads(service.read_bytes())["ProgramArguments"]
+
+        def dispatch():
+            if Path(entrypoint).name == "coordq":
+                with patch.object(q.sys, "argv", [entrypoint, *argv]):
+                    q.main()
+            else:
+                self.sup.dispatch(q)
+
+        endpoint = f"repos/{REPO}/issues/1499"
+        closed = [{"state": "closed", "labels": [{"name": "stage:started"}]}]
+        with patch.object(q, "gh_json", return_value=closed) as github:
+            dispatch()
+            self.now = at("12:28:05")
+            self.append("12:28:00", "dropped", ticket=1499, attempt=1, kind="build")
+            dispatch()
+        github.assert_called_once_with(endpoint)
+        self.assertEqual(q.load()["items"], [])
+        receipts = [row for line in self.journal.read_text().splitlines()
+                    if (row := json.loads(line))["actor"] == "supervisor"]
+        self.assertEqual([(row["event"], row["data"]["key"]) for row in receipts],
+                         [("issue_already_closed", f"ticket:{REPO}#1499:a1")])
+
+        self.now = at("12:28:35")
+        self.append("12:28:10", "ticket_started", ticket=1499, attempt=2, kind="build")
+        self.receipts[f"ticket:{REPO}#1499:a2"] = "builder-1499"
+        (self.root / "dispatch-receipts.json").write_text(json.dumps(self.receipts))
+        with patch.object(q, "gh_json", wraps=q.gh_json) as github:
+            dispatch()
+        self.assertEqual(github.call_args_list[0].args, (endpoint,))
+        self.assertEqual([item["title"] for item in q.load()["items"]], [f"resend ticket:{REPO}#1499:a2"])
+
     def test_progress_after_snapshot_prevents_recovery(self):
         self.seed()
         q = self.make_dispatcher()

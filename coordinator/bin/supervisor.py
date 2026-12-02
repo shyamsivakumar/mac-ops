@@ -80,9 +80,9 @@ def pass_once(queue_path, recover, *, log, now=None):
             else:
                 continue
         else:
-            key = f"{ident}:a{row.get('attempt') or 0}"
-            action = "relaunch" if event == "dropped" else "resend"
-        if (action, key) in acted or (not row.get("pr") and any((kind, key) in acted for kind in ("resend", "relaunch"))):
+            key, action = f"{ident}:a{row.get('attempt') or 0}", "relaunch" if event == "dropped" else "resend"
+        recorded_events = (action,) if row.get("pr") else ("resend", "relaunch", "issue_already_closed")
+        if any((kind, key) in acted for kind in recorded_events):
             continue
         try:
             if result := recover(action, key, {**row, "stale": now - row["ts"] >= build_limit}, queue):
@@ -112,7 +112,7 @@ def _recover(q, pulls, action, key, row, snapshot):
     current, = q.gh_json(f"repos/{repo}/issues/{issue}")
     stages = {label["name"] for label in current["labels"] if label["name"].startswith("stage:")}
     if current["state"] != "open" or "stage:hold" in stages or (not pr and stages != {"stage:started"}):
-        return
+        return "issue_already_closed" if not pr and current["state"] == "closed" else None
     if (receipts := q.read_receipts()) is None: raise RuntimeError("dispatch receipts unreadable")
     thread = row.get("thread") if pr and action == "resend" else q.recorded_builder(receipts, repo, issue)
     queued = q.load()
