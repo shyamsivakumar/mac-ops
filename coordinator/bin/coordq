@@ -2775,7 +2775,7 @@ def safe_refill(a):
         log(f"refill failed: {e}")
 
 
-def cmd_dispatch(a):
+def cmd_dispatch(a, *, supervise=None):
     if kill_switch_on():
         log("kill switch is on, dispatch refused")
         print("kill switch is on: no new work starts, running work is left alone")
@@ -2799,6 +2799,8 @@ def cmd_dispatch(a):
             log("lock held by another run, skipping")
             return
         drain()
+    if supervise is not None:
+        supervise()
     flush_provider_blocks()
     safe_refill(a)
     probe_one_block()
@@ -4708,6 +4710,7 @@ def executed_models(value):
 
 
 def cmd_gatekeep(a):
+    recovery = getattr(a, "recovery", None)
     with open(a.config) as f:
         config = json.load(f)
     # The gate is an optional read: below the shared floor it waits for the
@@ -4741,6 +4744,8 @@ def cmd_gatekeep(a):
         attempted = set()
         ran, backstop_emitted = set(), set()
         for event in gate_candidates({**config, "only": only}, lane_ledger()):
+            if recovery and (event.get("key") != recovery[0] or event.get("size") == "recut"):
+                continue
             if event["kind"] == "skip":
                 pr = event["pr"]
                 previous = counts.get(pr)
@@ -4820,6 +4825,9 @@ def cmd_gatekeep(a):
                 if key in attempted:
                     continue
                 state = gate_state(heads.get(key))
+                if recovery and (key not in heads or state["id"] != recovery[1] or state["id"] in queue_live_ids(queue)
+                                 or kill_switch_on() or dispatch_stopped()):
+                    continue
                 retries = state["retries"]
                 retry_of = None
                 builders = event.get("builderModels", [])
@@ -4958,6 +4966,8 @@ def cmd_gatekeep(a):
                              reviewer=args["modelSelection"]["model"],
                              model=args["modelSelection"]["model"], model_source="requested",
                              size=size, **ids, arm=gate_arm)
+                if recovery:
+                    return bool(retry_of)
                 if event.get("backstop") and not retry_of and key not in backstop_emitted:
                     # This is not Astra quota exhaustion: subscription Astra is the backstop reviewer.
                     print(stamped(f"backstop {repo_name}#{pr_number}: builder executedModel unreadable "
