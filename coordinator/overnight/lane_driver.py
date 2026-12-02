@@ -37,6 +37,7 @@ import gate_policy
 import gate_score
 import gate_vote
 import journal
+import verify_fix
 from gate_policy import (LANE_REPOS, MERGE_REPOS, complete_pass, merge_mode, parse_verdict,
                          read_verdict, report_for_builder)
 import prompt_paths
@@ -2054,7 +2055,7 @@ def settle_ticket_threads(repo, number, issue, ledger):
 CLOSE_TRANSIENT_RETRIES = 3
 
 
-def close_after_merge(repo, number, head, issue, gate, ledger):
+def close_after_merge(repo, number, head, issue, gate, ledger, merged_at=None):
     lkey = f"after-merge:{repo}#{number}:{head}"
     tkey = f"close-retries:{repo}#{number}:{head}"
     try:
@@ -2080,6 +2081,7 @@ def close_after_merge(repo, number, head, issue, gate, ledger):
         return False
     ledger.pop(tkey, None)
     ledger[lkey] = "closed"
+    record_verify_fix(repo, number, head, issue, ledger, merged_at=merged_at)
     settle_ticket_threads(repo, number, issue, ledger)
     try:
         fast_forward_main(repo)
@@ -2142,7 +2144,7 @@ def settle_merged_prs(repo, ledger):
                        thread=gate["threadId"] if gate else None, verdict=verdict,
                        ticket=found.group(1))
         if verdict == "PASS":
-            if close_after_merge(repo, number, head, found.group(1), gate, ledger):
+            if close_after_merge(repo, number, head, found.group(1), gate, ledger, merged_at=pr.get("mergedAt")):
                 print(f"{CFG[repo]['key']:5} #{number}: merged earlier, ticket closed and main fast-forwarded")
             else:
                 print(f"{CFG[repo]['key']:5} #{number}: merged earlier, close failed, board item raised")
@@ -3612,6 +3614,143 @@ def check_experiments(ledger, state_dir=None):
             print(f"PROMOTION {name} promoted, undo card raised")
 
 
+VERIFY_FIX_WINDOW_HOURS = 72.0
+VERIFY_FAULT_RE = re.compile(r"(?im)^[ \t]*fault(?:[ \t]+signature)?[ \t]*:[ \t]*([^\r\n]*)\r?$")
+_VERIFY_FIELDS = ("before_count", "before_rate", "after_count", "after_rate", "after_hours", "window_hours", "reason")
+
+
+def parse_fault_signature(body):
+    m = VERIFY_FAULT_RE.search(body or "")
+    if not m:
+        return None
+    sig = m.group(1).strip()
+    return (sig[1:-1].strip() if len(sig) >= 2 and sig[0] == sig[-1] == "`" else sig) or None
+
+
+def record_verify_fix(repo, number, head, issue, ledger, merged_at=None):
+    if DRY or not isinstance(head, str) or not head:
+        return
+    try:
+        ticket = verify_fix.parse_ticket(issue)
+    except ValueError:
+        return
+    if ticket is None:
+        return
+    key = f"verify-fix:{repo}#{ticket}:{head}"
+    if key in ledger:
+        return
+    try:
+        ts = time.time() if merged_at is None else verify_fix.parse_ts(merged_at)
+    except ValueError:
+        ts = time.time()
+    ledger[key] = {"repo": repo, "pr": number, "head": head, "ticket": ticket, "merged_at": ts, "status": "pending"}
+
+
+def _verify_journal_state(repo, ticket, head):
+    done, reopened = None, False
+    try:
+        rows = list(journal.recent_rows())
+    except (OSError, UnicodeDecodeError):
+        rows = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event") != "verify_fix_result" or row.get("repo") != repo or row.get("ticket") != ticket:
+            continue
+        data = row.get("data")
+        if not isinstance(data, dict):
+            continue
+        reopened = reopened or data.get("reopened") is True
+        if row.get("head") == head and data.get("verdict") in (verify_fix.FIXED, verify_fix.NOT_FIXED):
+            done = data["verdict"]
+    return done, reopened
+
+
+def _run_verify_fix(repo, ticket, merged_at, fault, allow_reopen, now_ts, window_hours, sources=None):
+    cmd = [sys.executable, os.path.realpath(verify_fix.__file__), "--repo", repo, "--ticket", str(ticket),
+           "--merged-at", str(merged_at), "--signature", fault, "--window-hours", str(window_hours),
+           "--now", str(now_ts), "--json", *[a for s in (sources or ()) for a in ("--source", str(s))]]
+    if allow_reopen:
+        cmd.append("--reopen")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        lines = (proc.stderr or proc.stdout or f"verify_fix exited {proc.returncode}").strip().splitlines()
+        raise RuntimeError(lines[0] if lines else f"verify_fix exited {proc.returncode}")
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict) or data.get("verdict") not in (verify_fix.FIXED, verify_fix.NOT_FIXED, verify_fix.TOO_EARLY):
+        raise ValueError(f"invalid verify_fix output: {proc.stdout[:120]!r}")
+    return data
+
+
+def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
+    now_ts = time.time() if now is None else verify_fix.parse_ts(now)
+    win_h = VERIFY_FIX_WINDOW_HOURS if window_hours is None else window_hours
+    if isinstance(win_h, bool) or not isinstance(win_h, (int, float)) or not math.isfinite(win_h) or win_h <= 0:
+        raise ValueError(f"invalid verify_fix window_hours: {win_h!r}")
+    active_repos = {r for r in (*LANE_REPOS, *MERGE_REPOS) if merge_mode(r, CFG.get(r) or {}) != "ascend"}
+    for key in sorted(k for k in ledger if isinstance(k, str) and k.startswith("verify-fix:")):
+        entry = ledger.get(key)
+        if not isinstance(entry, dict) or entry.get("status") != "pending":
+            continue
+        repo, raw_ticket, pr, head = entry.get("repo"), entry.get("ticket"), entry.get("pr"), entry.get("head")
+        try:
+            ticket = verify_fix.parse_ticket(raw_ticket)
+            if not isinstance(repo, str) or not verify_fix.REPO_RE.match(repo) or ticket is None or not isinstance(head, str) or not head:
+                raise ValueError(f"invalid verify-fix entry: {repo!r} #{raw_ticket!r}")
+            if key != f"verify-fix:{repo}#{ticket}:{head}":
+                raise ValueError(f"mismatched verify-fix key: {key!r}")
+            merged_at = verify_fix.parse_ts(entry.get("merged_at"))
+        except ValueError as exc:
+            if not DRY:
+                journal.emit("verify_fix_result", "lane", repo=repo if isinstance(repo, str) else None,
+                             ticket=raw_ticket if isinstance(raw_ticket, int) and not isinstance(raw_ticket, bool) else None,
+                             pr=pr, head=head, verdict="error", reopened=False, error=str(exc))
+                ledger[key] = {**entry, "status": "error", "error": str(exc)}
+            continue
+        if repo not in active_repos:
+            continue
+        if now_ts - merged_at < win_h * 3600.0:
+            continue
+        if DRY:
+            print(f"DRY verify-fix {repo}#{ticket}")
+            continue
+        fault = None
+        try:
+            done, journal_reopened = _verify_journal_state(repo, ticket, head)
+            if done:
+                ledger[key] = {**entry, "status": done, "reopened": journal_reopened}
+                continue
+            issue_data = read_json(["gh", "issue", "view", str(ticket), "-R", repo, "--json", "body,state"], fresh=True)
+            if not isinstance(issue_data, dict):
+                raise ValueError("invalid issue response")
+            fault = parse_fault_signature(issue_data.get("body") or "")
+            if not fault:
+                ledger[key] = {**entry, "status": "skipped"}
+                continue
+            reopen_key = f"verify-fix-reopened:{repo}#{ticket}"
+            is_open = isinstance(issue_data.get("state"), str) and issue_data["state"].upper() == "OPEN"
+            allow_reopen = not (journal_reopened or reopen_key in ledger or is_open)
+            res = _run_verify_fix(repo, ticket, merged_at, fault, allow_reopen, now_ts, win_h, sources=sources)
+        except ApiBudgetExhausted:
+            raise
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            err = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+            journal.emit("verify_fix_result", "lane", repo=repo, ticket=ticket, pr=pr, head=head, verdict="error", reopened=False, fault=fault, error=err)
+            ledger[key] = {**entry, "status": "error", "error": err}
+            print(f"VERIFY-FIX {repo}#{ticket}: error ({err}); ticket left as is")
+            continue
+        verdict, reopened = res["verdict"], bool(res.get("reopened"))
+        fields = {k: res.get(k) for k in _VERIFY_FIELDS}
+        if verdict != verify_fix.TOO_EARLY or entry.get("last_verdict") != verify_fix.TOO_EARLY or entry.get("last_reason") != res.get("reason"):
+            journal.emit("verify_fix_result", "lane", repo=repo, ticket=ticket, pr=pr, head=head, verdict=verdict, reopened=reopened, fault=fault, **fields)
+        if verdict == verify_fix.TOO_EARLY:
+            ledger[key] = {**entry, "fault": fault, "last_verdict": verify_fix.TOO_EARLY, "last_reason": res.get("reason")}
+            print(f"VERIFY-FIX {repo}#{ticket}: too early ({res.get('reason')}); will retry")
+            continue
+        ledger[key] = {**entry, "fault": fault, "status": verdict, "reopened": reopened}
+        if reopened:
+            ledger[reopen_key] = head
+        print(f"VERIFY-FIX {repo}#{ticket}: {verdict} reopened={reopened} before={res.get('before_count')} after={res.get('after_count')}")
+
+
 def run_pass(ledger):
     global SNAPSHOT, STALL_STATE
     ledger.pop("_item_failures", None)
@@ -3691,6 +3830,7 @@ def run_pass(ledger):
     [STALL_EVENTS.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]; stall.prune(state, set(markers))
     if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)): print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev); SNAPSHOT = SNAPSHOT if swept else board_snapshot(ledger, force=True)
     check_experiments(ledger)
+    check_verify_fixes(ledger)
 
     if item_failure_summary(ledger):
         raise RuntimeError(f"lane pass completed with {ledger['_item_failures']} item failures")
