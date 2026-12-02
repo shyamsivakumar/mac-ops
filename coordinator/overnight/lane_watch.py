@@ -416,6 +416,10 @@ def daily_scorecard(ledger):
             ledger["judge-canary"] = day
         except OSError as exc:
             print(f"CANARY {day} skipped=1: {exc}")
+    if not DRY and ledger.get("gym") != day:
+        from gym import run as run_gym
+        run_gym(day)
+        ledger["gym"] = day
     state = ledger.get(f"scorecard:{day}") or {"tries": 0, "done": False, "pid": None, "started": None}
     ledger[f"scorecard:{day}"] = state
     if state["done"]:
