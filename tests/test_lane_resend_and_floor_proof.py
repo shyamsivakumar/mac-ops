@@ -1,0 +1,231 @@
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from tests.test_lane_snapshot_tolerance import load_lane
+
+
+REPO = "shyamsivakumar/alpha-agent"
+SRW = "shyamsivakumar/strategy-replay-workbench"
+HEAD = "a" * 40
+MODELS = [{"id": name, "selection": {"instanceId": "fixture", "model": name}, "maxConcurrent": 5}
+          for name in ("fixer-a", "fixer-b")]
+
+
+class LaneResendAndFloorProof(unittest.TestCase):
+    def replace(self, target, name, **kwargs):
+        mock = patch.object(target, name, **kwargs)
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def setUp(self):
+        self.lane = lane = load_lane()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.queue = Path(temp.name) / "queue.json"
+        self.queue.write_text('{"items": []}')
+        self.prs, self.launches, self.receipts, self.threads = {}, [], {}, {}
+        self.ledger = {}
+        self.page = {"threads": [], "total": 0}
+        self.snapshot = {"repos": {}, "tickets": []}
+        self.replace(lane, "QUEUE", new=str(self.queue))
+        self.replace(lane, "CFG", new={REPO: {"key": "AT", "projectId": "alpha"},
+                                      SRW: {"key": "SRW", "projectId": "srw"}})
+        self.replace(lane, "LANE_REPOS", new=[REPO, SRW])
+        self.replace(lane, "MERGE_REPOS", new=[])
+        self.replace(lane, "SNAPSHOT", new=self.snapshot)
+        self.replace(lane, "open_prs", side_effect=lambda repo: self.prs.get(repo, {}))
+        self.replace(lane, "builder_thread", return_value=("", ""))
+        self.replace(lane, "branch_on_origin", return_value=True)
+        self.replace(lane, "gate_verdict", return_value=("FAIL", None, "Major: fix fixture\nVERDICT: FAIL"))
+        self.replace(lane, "fail_size", return_value="ok")
+        self.replace(lane, "prereview_findings", return_value=None)
+        self.replace(lane, "stall_receipts", side_effect=self.receipts.copy)
+        self.replace(lane, "run", side_effect=self.queue_start)
+        self.replace(lane, "t3", side_effect=self.thread_read)
+        self.events = self.replace(lane.journal, "emit")
+        self.card = self.replace(lane, "publish_decision", return_value="wrote")
+        self.replace(lane.model_list, "in_order", return_value=MODELS)
+        self.blocked = self.replace(lane.model_list, "blocked_identities", return_value=set())
+        for name in ("watchdog", "drift_ff", "settle_merged_prs", "settle_idle_completed", "busy",
+                     "recover_dead_runs", "check_experiments", "check_verify_fixes", "stall_markers", "start_next", "unstick"):
+            self.replace(lane, name, return_value={} if name == "stall_markers" else "")
+        self.replace(lane, "board_snapshot", return_value=self.snapshot)
+
+    def pr(self, number, repo=REPO, age=1, **fields):
+        row = {"number": number, "state": "OPEN", "isDraft": False, "headRefOid": HEAD,
+               "headRefName": f"fixture/{number}", "baseRefName": "main", "mergeable": "MERGEABLE",
+               "createdAt": f"2026-12-{age:02d}T00:00:00Z", "body": f"Builder check: PASS {HEAD}", **fields}
+        self.prs.setdefault(repo, {})[number] = row
+        self.snapshot["repos"][repo] = {"prs": list(self.prs[repo].values()), "issues": []}
+        return row
+
+    def queue_start(self, command, **kwargs):
+        self.assertEqual(command[:2], [self.lane.COORDQ, "start"])
+        self.launches.append(json.loads(command[2]))
+        return f"queued #{len(self.launches)}"
+
+    def thread_read(self, tool, args):
+        if tool == "t3_thread_list":
+            if args.get("projectId"):
+                return {"threads": []}
+            self.assertTrue(args["allProjects"])
+            self.assertFalse(args["includeSubagents"])
+            return self.page
+        self.assertEqual(tool, "t3_thread_read")
+        return {"thread": self.threads[args["threadId"]]}
+
+    def launched(self, launch, thread_id, status):
+        self.receipts[launch["clientRequestId"]] = thread_id
+        self.receipts[f"model:{thread_id}"] = launch["modelSelection"]
+        self.threads[thread_id] = {"threadId": thread_id, "status": status, **launch["modelSelection"]}
+
+    def run_pass(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.lane.run_pass(self.ledger)
+        return output.getvalue()
+
+    def test_same_head_resends_once_then_raises_owner_card(self):
+        self.pr(20)
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        original = self.launches[0]
+        self.launched(original, "original", "completed")
+        self.ledger[f"continue:{REPO}#20:{HEAD}"] = "started #40"
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        retry = self.launches[1]
+        self.assertEqual(retry["modelSelection"]["model"], "fixer-b")
+        self.assertEqual(retry["workspaceStrategy"]["baseRef"], "origin/fixture/20")
+        self.assertIn("Major: fix fixture", retry["message"])
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.launched(retry, "retry", "running")
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.card.assert_not_called()
+        self.threads["retry"]["status"] = "interrupted"
+        for _ in range(2):
+            self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertEqual(len(self.launches), 2)
+        self.card.assert_called_once()
+        self.assertIn(HEAD[:8], self.card.call_args.args[0]["title"])
+        self.assertEqual([e.args[0] for e in self.events.call_args_list], ["fix_sent", "fix_resent", "fix_idle"])
+
+    def test_retry_waits_for_a_different_model_and_a_queued_continuation(self):
+        self.pr(20)
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.launched(self.launches[0], "original", "failed")
+        self.ledger[f"continue:{REPO}#20:{HEAD}"] = "queued #40"
+        self.queue.write_text('{"items": [{"id": 40}]}')
+        self.assertIn("continuation is still queued", self.lane.act_on_pr(REPO, 20, self.ledger))
+        self.queue.write_text('{"items": []}')
+        self.blocked.return_value = {"fixture:fixer-b"}
+        self.assertIn("no eligible fix model", self.lane.act_on_pr(REPO, 20, self.ledger))
+        self.assertEqual(len(self.launches), 1)
+        self.blocked.return_value = set()
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertEqual(len(self.launches), 2)
+
+    def test_floor_dispatches_five_oldest_first_with_three_live_builds(self):
+        self.pr(2, age=5)
+        self.pr(9, age=2, mergeable="CONFLICTING")
+        self.pr(3, age=4)
+        self.pr(7, repo=SRW, age=3)
+        self.pr(12, age=1)
+        self.page = {"total": 4, "threads": [{"threadId": str(n), "model": "fixer-a",
+                                             "providerInstanceId": "fixture"} for n in range(4)]}
+        self.receipts[f"gate:{REPO}#22:{HEAD}"] = "3"
+        self.run_pass()
+        self.assertEqual([job["workspaceStrategy"]["baseRef"] for job in self.launches],
+                         [f"origin/fixture/{n}" for n in (12, 9, 7, 3, 2)])
+        self.events.assert_any_call("floor_topup", "lane", live=3, queued=0, dispatched=5, floor=10)
+        self.assertTrue(all(job["taskType"] == "fix" for job in self.launches))
+
+    def test_floor_respects_queue_and_model_caps(self):
+        for n in range(20, 28):
+            self.pr(n)
+        self.page = {"total": 5, "threads": [{"threadId": str(n), "model": "fixer-a",
+                                             "providerInstanceId": "fixture"} for n in range(5)]}
+        self.queue.write_text(json.dumps({"items": [{"id": n, "tool": "t3_thread_launch", "args": {"taskType": "fix",
+                         "modelSelection": MODELS[1]["selection"]}} for n in range(2)]}))
+        self.run_pass()
+        self.assertEqual([job["modelSelection"]["model"] for job in self.launches], ["fixer-b"] * 3)
+        self.events.assert_any_call("floor_topup", "lane", live=5, queued=2, dispatched=3, floor=10)
+
+    def test_bad_live_counts_skip_topup(self):
+        self.pr(20, repo=SRW)
+        self.page = {"threads": [], "total": None}
+        self.assertIn("FLOOR TOPUP skipped: cannot read live counts", self.run_pass())
+        self.assertEqual(self.launches, [])
+
+    def test_regular_fixes_continue_when_the_floor_is_occupied_or_unreadable(self):
+        self.pr(20)
+        self.pr(21, repo=SRW)
+        self.page = {"total": 9, "threads": [{"threadId": str(n)} for n in range(9)]}
+        self.queue.write_text(json.dumps({"items": [], "reserved": {"42": 1},
+                                         "reservedThreads": {"42": "launch:not-in-thread-list"}}))
+        self.run_pass()
+        self.assertEqual([job["projectId"] for job in self.launches], ["alpha"])
+        self.assertNotIn("floor_topup", [call.args[0] for call in self.events.call_args_list])
+        self.launched(self.launches[0], "original", "completed")
+        self.page = None
+        self.run_pass()
+        self.assertEqual([job["modelSelection"]["model"] for job in self.launches], ["fixer-a", "fixer-b"])
+
+    def test_receipt_only_original_and_dropped_replacement(self):
+        self.pr(20)
+        self.launched({"clientRequestId": f"fix:{REPO}#20:{HEAD}", "modelSelection": MODELS[0]["selection"]},
+                      "external-fixer", "running")
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertEqual(self.launches, [])
+        self.threads["external-fixer"]["status"] = "failed"
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.queue.write_text('{"items": [], "failed": [{"id": 1}]}')
+        for _ in range(2):
+            self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.card.assert_called_once()
+        self.assertEqual(len(self.launches), 1)
+
+    def test_cleared_conflict_on_same_head_is_skipped(self):
+        pr = self.pr(20, mergeable="CONFLICTING")
+
+        def list_after_resolution(tool, args):
+            pr["mergeable"] = "MERGEABLE"
+            return self.thread_read(tool, args)
+
+        self.lane.t3.side_effect = list_after_resolution
+        self.assertIn("PR check already passed", self.run_pass())
+        self.assertEqual(self.launches, [])
+
+    def test_review_threads_without_receipts_do_not_consume_the_floor(self):
+        self.pr(21, repo=SRW)
+        self.page = {"threads": [{"threadId": str(n), "title": f"Gate review {n}"} for n in range(10)], "total": 10}
+        self.run_pass()
+        self.events.assert_any_call("floor_topup", "lane", live=0, queued=0, dispatched=1, floor=10)
+
+    def test_amp_resend_excludes_original_route_and_effective_model(self):
+        self.pr(20)
+        route = {"id": "router", "selection": {"instanceId": "router", "model": "task/standard"}}
+        self.lane.model_list.in_order.return_value = [route]
+        self.replace(self.lane.orb_bridge, "amp_model", return_value=("morph/fixer-a", None))
+        self.launched({"clientRequestId": f"fix:{REPO}#20:{HEAD}", "modelSelection": route["selection"]},
+                      "T-original", "completed")
+        self.threads["T-original"]["model"] = "morph/fixer-a"
+        self.assertIn("no eligible fix model", self.lane.act_on_pr(REPO, 20, self.ledger))
+        self.assertEqual(self.launches, [])
+
+    def test_head_change_before_dispatch_skips_stale_work(self):
+        pr = self.pr(20)
+
+        def list_after_push(tool, args):
+            pr["headRefOid"] = "b" * 40
+            return self.thread_read(tool, args)
+
+        self.lane.t3.side_effect = list_after_push
+        self.assertIn("PR head or draft status changed", self.run_pass())
+        self.assertEqual(self.launches, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

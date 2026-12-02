@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+import fcntl, functools, json, os, re, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+from journal import emit, journal_dir, parse_request_id
+
+class Refused(RuntimeError):
+    pass
+
+_NO_HINT = object()
+
+@contextmanager
+def _board(write=False, *, expire=False):
+    try:
+        root = Path(journal_dir())
+        if write:
+            root.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            if write:
+                raise
+            yield []
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if write or expire else fcntl.LOCK_SH)
+            rows = []
+            for path in sorted(p for p in root.iterdir() if p.match("events-*.jsonl")):
+                with path.open(encoding="utf-8") as source:
+                    fcntl.flock(source, fcntl.LOCK_SH)
+                    rows.extend(row for line in source if (row := json.loads(line)).get("event") == "claim")
+            if any(
+                not isinstance(r["repo"], str) or type(r["ticket"]) is not int
+                or not isinstance((d := r["data"])["claim_id"], str)
+                or d["action"] not in ("acquire", "handover", "stuck", "release")
+                or not isinstance(d["owner"], str) or not isinstance(d["files"], list)
+                or any(not isinstance(p, str) for p in d["files"])
+                or not 0 < d["expires_at"] < float("inf")
+                or ("hint" in d and (not isinstance(d["hint"], str) or not isinstance(d["reason"], str)))
+                for r in rows
+            ):
+                raise Refused("cannot read claims journal: invalid claim row")
+            if expire:
+                now = time.time()
+                for row in _unreleased(rows):
+                    if row["data"]["expires_at"] <= now:
+                        data = {**row["data"], "action": "release", "reason": "lease_expired"}
+                        rows.append(_append(row["repo"], row["ticket"], **data))
+            yield rows
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Refused(f"cannot read claims journal: {exc}") from exc
+
+def audit(ticket=None, *, include_expiry=False):
+    """Return explicit board actions by default. Include lease releases for a full audit."""
+    with _board(expire=True) as rows:
+        return [r for r in rows
+                if (ticket is None or f"{r['repo']}#{r['ticket']}" == ticket.lower())
+                and (include_expiry or r["data"]["action"] != "release" or r["data"].get("reason") != "lease_expired")]
+
+def _unreleased(rows):
+    latest_by_id = {r["data"]["claim_id"]: r for r in rows}
+    current_ids = {(r["repo"], r["ticket"]): r["data"]["claim_id"]
+                   for r in rows if r["data"]["action"] == "acquire"}
+    held = []
+    for claim_id in current_ids.values():
+        row = latest_by_id[claim_id]
+        data = row["data"]
+        if data["action"] == "release" or (data["action"] == "stuck" and "hint" in data):
+            continue
+        held.append(row)
+    return held
+
+def live(rows=None):
+    if rows is None:
+        with _board(expire=True) as board:
+            return _unreleased(board)
+    now = time.time()
+    return [r for r in _unreleased(rows) if r["data"]["expires_at"] > now]
+
+def matches(path, scope):
+    return scope == "." or path == scope or path.startswith(scope.rstrip("/") + "/")
+
+def _append(repo, ticket, **data):
+    if not isinstance(data["owner"], str) or not data["owner"].strip():
+        raise Refused("a claim needs an owner")
+    data.pop("via_tick", None)
+    if (row := emit("claim", "claims", repo=repo, ticket=ticket, data=data)) is None:
+        raise Refused("cannot write claims journal")
+    return row
+
+def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
+    ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
+    if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
+        raise Refused("claim needs a ticket reference and a positive finite lease")
+    if not isinstance(files, (list, tuple, set)) or any(
+        not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
+        or os.path.normpath(p) == "." for p in files):
+        raise Refused("files must be paths relative to the repository")
+    paths = {os.path.normpath(re.sub(r"[^/]*[*?].*", "", path, flags=re.DOTALL)) for path in files}
+    repo = ref["repo"]
+    with _board(not preview, expire=not preview) as rows:
+        history = [r for r in rows if r["repo"] == repo]
+        held_rows = live(history) if preview else _unreleased(history)
+        for row in (r for r in held_rows if r["ticket"] != ref["ticket"]):
+            data = row["data"]
+            for held in data["files"]:
+                if any(matches(path, held) or matches(held, path) for path in paths):
+                    raise Refused(f"{held} held by {data['owner']} ({repo}#{row['ticket']})")
+        return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
+                                               files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
+
+def _change(action, claim_id=None, *, ticket=None, **updates):
+    with _board(True, expire=True) as rows:
+        found = [r for r in _unreleased(rows) if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
+        if not found and ticket is None:
+            raise Refused(f"no live claim with ID {claim_id}")
+        return [_append(r["repo"], r["ticket"], **{**r["data"], **updates, "action": action}) for r in found]
+
+release = functools.partial(_change, "release")
+
+def handover(claim_id, new_owner):
+    return _change("handover", claim_id, owner=new_owner)
+
+def stuck(claim_id, reason, hint=_NO_HINT):
+    if hint is _NO_HINT:
+        return _change("stuck", claim_id, reason=reason)
+    if not all(isinstance(value, str) and value.strip() for value in (reason, hint)):
+        raise Refused("a stuck report needs a reason and hint")
+    with _board(True, expire=True) as rows:
+        for row in reversed(rows):
+            data = row["data"]
+            if data["claim_id"] != claim_id:
+                continue
+            if data["action"] == "release" and data.get("reason") != "lease_expired":
+                break
+            if data.get("reason") == reason and data.get("hint") == hint:
+                return [row]
+            report = {**data, "action": "stuck", "reason": reason, "hint": hint}
+            return [_append(row["repo"], row["ticket"], **report)]
+        raise Refused(f"no claim eligible for a stuck report with ID {claim_id}")
+
+if __name__ == "__main__":
+    commands = {"list": live, "audit": functools.partial(audit, include_expiry=True), "release": release}
+    command, *args = sys.argv[1:] or [""]
+    if command not in commands or len(args) != (command != "list"):
+        sys.exit("usage: claims list | audit owner/repo#number | release claim-id")
+    try:
+        print(json.dumps(commands[command](*args)))
+    except Refused as exc:
+        sys.exit(f"claims: {exc}")

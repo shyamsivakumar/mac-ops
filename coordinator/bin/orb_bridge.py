@@ -1,5 +1,5 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl, json, os, re, threading, time
+import fcntl, json, os, re, sys, threading, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
@@ -105,10 +105,110 @@ def on():
     return os.environ.get("ORB_DISPATCH", "").lower() in {"1", "true", "yes"}
 
 
-def eligible(project):
-    repos = {x.strip() for x in os.environ.get("ORB_REPOS", "").split(",") if x.strip()}
-    name = ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
-    return project.get("id") not in LOCAL and name not in LOCAL and (not repos or project.get("id") in repos or name in repos)
+LAST_PLACEMENT = ""
+_LOCAL_COUNTING = threading.local()
+
+
+def _project_name(project):
+    return ((project.get("repositoryIdentity") or {}).get("displayName") or project.get("title") or "").split("/")[-1]
+
+
+def local_slots():
+    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), "config.json")
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return 4
+    except OSError:
+        return None
+    try:
+        cfg = json.loads(text)
+        if not isinstance(cfg, dict):
+            return None
+        slots = int(cfg.get("localSlots", 4))
+        return slots if slots > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _coordq():
+    """Load the extensionless coordq executable as a module."""
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    path = Path(__file__).resolve().parent / "coordq"
+    name = "coordq_placement"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(path)))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_live_local():
+    """Local (non-Amp) live thread count, or None when unreadable.
+
+    Sets a thread-local so with_orbs skips Amp merges/transcript reads while
+    counting local slots (coordq.live() otherwise includes Amp threads).
+    """
+    try:
+        cq = _coordq()
+        _LOCAL_COUNTING.active = True
+        try:
+            total = cq.live()
+        finally:
+            _LOCAL_COUNTING.active = False
+        if total is None:
+            return None
+        return max(0, int(total))
+    except Exception:
+        _LOCAL_COUNTING.active = False
+        return None
+
+
+def _read_load():
+    try:
+        return os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return None
+
+
+def _log_placement(where, reason):
+    global LAST_PLACEMENT
+    LAST_PLACEMENT = f"placed {where}: {reason}"
+    try:
+        import journal
+        journal.emit("placement", "orb_bridge", where=where, reason=reason)
+    except Exception:
+        pass
+    return where
+
+
+def place(project, live_local, load):
+    """Return local or amp. Unreadable live/load/slots stay local and log why."""
+    name = _project_name(project) or project.get("id") or "?"
+    if project.get("id") in LOCAL or _project_name(project) in LOCAL:
+        return _log_placement("local", f"LOCAL {name}")
+    slots = local_slots()
+    if slots is None:
+        return _log_placement("local", "slots unread")
+    if load is None:
+        return _log_placement("local", "load unread")
+    if live_local is None:
+        return _log_placement("local", "live unread")
+    limit = 0.75 * (os.cpu_count() or 1)
+    if live_local < slots and load < limit:
+        return _log_placement("local", f"{live_local}/{slots} slots, load {load:.1f}")
+    if load >= limit:
+        return _log_placement("amp", f"load {load:.1f}")
+    return _log_placement("amp", f"{live_local}/{slots} slots, load {load:.1f}")
+
+
+def eligible(project, live_local=None, load=None):
+    live = _read_live_local() if live_local is None else live_local
+    load_v = _read_load() if load is None else load
+    return place(project, live, load_v) == "amp"
 
 
 def is_amp_thread(thread):
@@ -292,6 +392,8 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
 
 
 def with_orbs(text, receipts, args):
+    if getattr(_LOCAL_COUNTING, "active", False):
+        return text
     data = json.loads(text)
     rows = [] if args.get("cursor") else thread_rows(receipts, args.get("projectId"), args.get("allProjects", False), args.get("statuses"))
     needle = args.get("titleContains", "").lower()
@@ -345,9 +447,11 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
-        return 1, "blocked by M1 assignment: iOS work must not use a local T3 builder"
+        # iOS LOCAL repos stay on the M4; never Amp (Refs #1451). Log the decision.
+        place(project, None, None)
+        return None
     if not eligible(project or {}):
-        return None if any(str(value).lower().split("/")[-1] == "mac-ops" for value in values if value) else (1, "project is not orb-enabled; local start refused")
+        return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
     if not root:
         return 1, "the orb project has no workspace root"

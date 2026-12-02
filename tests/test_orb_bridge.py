@@ -28,17 +28,20 @@ class OrbBridgeTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {"ORB_DISPATCH": "1", "COORDQ_DIR": self.queue.name}, clear=False)
         self.env.start()
         self.addCleanup(self.env.stop); self.project = {"id": "p1", "title": "repo", "workspaceRoot": str(Path.home())}
+        # Dynamic placement uses live load; pin high load so non-LOCAL Amp launch cases stay Amp.
+        self.load = patch.object(bridge, "_read_load", return_value=100.0)
+        self.load.start()
+        self.addCleanup(self.load.stop)
 
     def test_off_and_local_repos_never_start_orbs(self):
         with patch.dict(os.environ, {"ORB_DISPATCH": "0"}): self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, self.project))
         for name in ("mac-ops", "openscan", "CineJar", "recoup", "tunerise", "catalouge"):
             p = dict(self.project, repositoryIdentity={"displayName": "shyamsivakumar/" + name})
-            if name == "mac-ops":
-                self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
-            else:
-                self.assertEqual(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0], 1)
+            # LOCAL repos stay on the M4 (None → local handoff); never Amp (Refs #1451).
+            self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, p))
         self.assertIsNone(bridge.call("t3_thread_launch", {"message": "local"}, {"id": "mac-ops", "repositoryIdentity": None}))
-        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in (None, {}, {"id": "openscan", "title": "iOS workspace"})))
+        self.assertIsNone(bridge.call("t3_thread_launch", {"message": "do work"}, {"id": "openscan", "title": "iOS workspace"}))
+        self.assertTrue(all(bridge.call("t3_thread_launch", {"message": "do work"}, p)[0] == 1 for p in (None, {})))
         with patch.dict(os.environ, {"ORB_REPOS": "other"}): self.assertEqual(bridge.call("t3_thread_launch", {}, self.project)[0], 1)
         self.assertIsNone(bridge.call("t3_thread_launch", {"scratch": True, "modelSelection": {"model": "gpt-6.2-astra"}}, {}))
 

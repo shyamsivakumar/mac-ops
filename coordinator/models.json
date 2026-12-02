@@ -25,23 +25,19 @@
       "chains": {
         "standard": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ],
         "rca": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ],
         "risky": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ],
         "design": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ]
       }
     },
@@ -61,7 +57,7 @@
         "model": "gpt-6.1-terra"
       },
       "vendor": "openai",
-      "maxConcurrent": 3,
+      "maxConcurrent": 10,
       "only": [
         "quick",
         "chore",
@@ -97,7 +93,7 @@
         ]
       },
       "vendor": "openai",
-      "maxConcurrent": 4,
+      "maxConcurrent": 10,
       "leads": [
         "rca",
         "risky",
@@ -154,7 +150,7 @@
         ]
       },
       "vendor": "openai",
-      "maxConcurrent": 4
+      "maxConcurrent": 6
     },
     {
       "id": "router",
@@ -181,23 +177,19 @@
       "chains": {
         "standard": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ],
         "rca": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ],
         "risky": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ],
         "design": [
           "morph/morph-dsv41flash",
-          "morph/morph-dsv41flash-1017",
-          "morph/morph-kimik31"
+          "morph/morph-dsv41flash-1017"
         ]
       }
     },
@@ -297,8 +289,8 @@
     "stats": {}
   },
   "rules": {
-    "every build type (standard, risky, design, large, ui, research, rca, chore)": "use the build list across all 5 subscriptions with soft maxConcurrent caps: risky, rca, design and hard lead with Sol max, Neon, Opus, then the 3-model Morph router (dsv41flash -> dsv41flash-1017 -> kimik31), then Cursor; quick, chore, standard, ui and research run the 3-model Morph router first, then Cursor, Terra, Sonnet, Carbon",
-    "fix and finish rounds": "use the fix list across all 5 subscriptions: Sol max first, then the 3-model Morph router, then Cursor, Sonnet, Carbon",
+    "every build type (standard, risky, design, large, ui, research, rca, chore)": "use the build list across all 5 subscriptions with soft maxConcurrent caps: risky, rca, design and hard lead with Sol max, Neon, Opus, then the 2-model Morph router (dsv41flash -> dsv41flash-1017), then Cursor; quick, chore, standard, ui and research run the 2-model Morph router first, then Cursor, Terra, Sonnet, Carbon",
+    "fix and finish rounds": "use the fix list across all 5 subscriptions: Sol max first, then the 2-model Morph router, then Cursor, Sonnet, Carbon",
     "reviewer vendor must differ from the builder's executed vendor": "skip review entries of the same vendor. Reviews run on Astra only (Shyam, 2026-11-30); Opus is the fallback only when Astra is blocked or the builder is OpenAI. Kimi K3.1, Neon and Grok were removed after Kimi gates died on Morph's 24,290 uncached input tokens per minute limit (40 of 76 runs in 30 hours, each first request about 45k tokens)",
     "a provider that fails with no credits, usage limit or auth": "is skipped for all callers until its hourly probe answers",
     "builder:<id> label": "tries that entry first, then the list",

@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import argparse
+from collections import Counter
 import contextlib
 import io
 import math, threading
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime as local_datetime, timedelta
+from types import FunctionType
 from zoneinfo import ZoneInfo
 
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
@@ -32,7 +34,7 @@ _BIN_DIR = str(Path(__file__).resolve().parents[1] / "bin")
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 import gh_gateway
-import close_check
+import close_check as close_check
 import gate_policy
 import gate_score
 import gate_vote
@@ -42,6 +44,63 @@ from gate_policy import (LANE_REPOS, MERGE_REPOS, complete_pass, merge_mode, par
                          read_verdict, report_for_builder)
 import prompt_paths
 from lane_briefs import OPEN_FINDINGS_NONE, UNSTICK_BRIEF
+from lane_dead import (
+    DEAD_PR_PAGE as DEAD_PR_PAGE,
+    DEAD_REVIEW_TITLE as DEAD_REVIEW_TITLE,
+    DEAD_TICKET_TITLE as DEAD_TICKET_TITLE,
+    FAILING_REPLY_RE as FAILING_REPLY_RE,
+    IDLE_SETTLE_AFTER_SECS as IDLE_SETTLE_AFTER_SECS,
+    IDLE_SETTLE_PER_PASS as IDLE_SETTLE_PER_PASS,
+    IDLE_SETTLE_UNTIL_SECS as IDLE_SETTLE_UNTIL_SECS,
+    _proof_matches_head as _proof_matches_head,
+    dead_pr_head as dead_pr_head,
+    dead_reference as dead_reference,
+    dead_reference_outcome as dead_reference_outcome,
+    dead_run_model as dead_run_model,
+    dead_run_outcome as dead_run_outcome,
+    dead_superseded as dead_superseded,
+    dead_ticket_numbers as dead_ticket_numbers,
+    dead_ticket_prs as dead_ticket_prs,
+    idle_completed_threads as idle_completed_threads,
+    passing_local_commit as passing_local_commit,
+    project_threads as project_threads,
+    recover_dead_runs as recover_dead_runs,
+    settle_dead_run as settle_dead_run,
+    settle_idle_completed as settle_idle_completed,
+    strip_continue_prefix as strip_continue_prefix,
+)
+from lane_merge import (
+    CLOSE_TRANSIENT_RETRIES as CLOSE_TRANSIENT_RETRIES,
+    SETTLE_LOOKBACK_DAYS as SETTLE_LOOKBACK_DAYS,
+    SETTLE_PR_LIMIT as SETTLE_PR_LIMIT,
+    after_merge as after_merge,
+    base_moved_item as base_moved_item,
+    close_after_merge as close_after_merge,
+    failed_checklist_lines as failed_checklist_lines,
+    merge_candidates as merge_candidates,
+    merge_pass as merge_pass,
+    merge_passed_pr as merge_passed_pr,
+    prompt_pass as prompt_pass,
+    settle_merged_prs as settle_merged_prs,
+    settle_ticket_threads as settle_ticket_threads,
+    shyam_review_hold as shyam_review_hold,
+    superseded_by as superseded_by,
+)
+
+
+def _bind_lane_actions():
+    """Keep the driver's live globals for callers that configure the lane at runtime."""
+    namespace = globals()
+    for name, action in namespace.copy().items():
+        if isinstance(action, FunctionType) and action.__module__ in {"lane_dead", "lane_merge"}:
+            bound = FunctionType(action.__code__, namespace, name, action.__defaults__, action.__closure__)
+            bound.__kwdefaults__ = action.__kwdefaults__
+            bound.__annotations__ = action.__annotations__
+            namespace[name] = bound
+
+
+_bind_lane_actions()
+
 
 # The lane driver loads inside the overnight command, so it names itself on
 # its own calls. A process-wide name would charge every later overnight call
@@ -56,6 +115,7 @@ SCORECARD_MAX_SECONDS = 600
 SCORECARD_TRIES = 3
 LEDGER = "/Users/shyamsivakumar/Code/coordinator/loop/lanes-ledger.json"
 CFG = {}
+LANE_FLOOR = 10
 QUEUE_DIR = os.environ.get("COORDQ_DIR", "/Users/shyamsivakumar/Code/coordinator/queue")
 RECEIPTS = os.path.join(QUEUE_DIR, "dispatch-receipts.json")
 QUEUE = os.path.join(QUEUE_DIR, "queue.json")
@@ -126,7 +186,7 @@ def read_json(cmd, fresh=False):
 
 LOOP_RELEASE_LABEL = "merge:human-ok"
 LOOP_REPO = "shyamsivakumar/mac-ops"
-PR_FIELDS = "number,state,headRefOid,headRefName,baseRefName,body,mergeable,isDraft,statusCheckRollup,changedFiles,labels,additions,deletions"
+PR_FIELDS = "number,createdAt,state,headRefOid,headRefName,baseRefName,body,mergeable,isDraft,statusCheckRollup,changedFiles,labels,additions,deletions"
 OPEN_PR_LIMIT = 200
 PASS_PRS = {}
 PASS_WORKTREES = set()
@@ -304,71 +364,6 @@ def t3(tool, args):
         return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
     except ValueError:
         return {}
-
-
-def settle_dead_run(thread_id):
-    try:
-        t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        parts = [getattr(exc, "output", None), getattr(exc, "stderr", None)]
-        reason = " ".join(part.decode(errors="replace") if isinstance(part, bytes) else part
-                          for part in parts if part) or str(exc)
-        print(f"DEAD {thread_id}: settle failed: {' '.join(reason.split())}; left for the next pass")
-        return False
-    return True
-
-
-IDLE_SETTLE_AFTER_SECS = 900
-IDLE_SETTLE_UNTIL_SECS = 3600
-IDLE_SETTLE_PER_PASS = 25
-
-
-def idle_completed_threads():
-    now = time.time()
-    found = []
-    cursor = None
-    while True:
-        args = {"allProjects": True, "statuses": ["completed"], "settled": False, "limit": 100}
-        if cursor is not None:
-            args["cursor"] = cursor
-        page = t3("t3_thread_list", args)
-        if not isinstance(page, dict) or not isinstance(page.get("threads"), list):
-            print("IDLE-SETTLE refused: invalid thread list")
-            return []
-        for thread in page["threads"]:
-            idle = now - local_datetime.fromisoformat(thread["updatedAt"].replace("Z", "+00:00")).timestamp()
-            held = thread.get("pinned") or thread.get("blockedOnThreadWait") or thread.get("pendingBackgroundTasks")
-            if IDLE_SETTLE_AFTER_SECS <= idle <= IDLE_SETTLE_UNTIL_SECS and not held and "ascend" not in thread["title"].lower():
-                found.append(thread)
-        cursor = page.get("nextCursor")
-        if cursor is None or page["threads"] and idle > IDLE_SETTLE_UNTIL_SECS:
-            return found
-
-
-def settle_idle_completed(ledger):
-    """Settle a completed T3 thread 15 minutes after its run, so Codex unloads it and closes its MCP servers.
-
-    Codex unloads a thread only when no client is subscribed, and T3 stays subscribed to a completed
-    thread until it is settled. Codex idle-evicts a thread after about 30 minutes, so threads idle
-    over an hour are already unloaded and are left as they are."""
-    builder_ids = {v for k, v in stall_receipts().items()
-                   if isinstance(k, str) and k.startswith("ticket:")}
-    settled_count = 0
-    for thread in idle_completed_threads():
-        if settled_count >= IDLE_SETTLE_PER_PASS:
-            break
-        thread_id = thread["threadId"]
-        if thread_id in builder_ids and not (thread.get("pullRequests") or []):
-            print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
-            continue
-        settled_count += 1
-        print(f"IDLE-SETTLE {thread_id}: completed and idle, settle")
-        if DRY:
-            continue
-        with item_boundary("t3", thread_id, ledger):
-            reply = t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
-            if not (isinstance(reply, dict) and "sequence" in reply):
-                print(f"IDLE-SETTLE {thread_id}: refused ({str(reply)[:160]}); left for the next pass")
 
 
 def thread_gone(exc):
@@ -1120,7 +1115,8 @@ def branch_on_origin(repo, branch):
     return bool(listing.strip())
 
 
-def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None, worktree_only=False, force_fresh=False):
+def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
+         worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None):
     """Send work to a thread, or start a fresh one when it cannot take it.
 
     With `worktree_only` the work belongs in a worktree of its own: a
@@ -1134,15 +1130,38 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         pr, skip = pr_action_skip(repo, pr_number)
         if skip:
             return skip
+        if expected_head and (pr.get("headRefOid") != expected_head or pr.get("isDraft")):
+            return f"skip {lkey}: PR head or draft status changed"
+        if expected_head and lkey.startswith("check:") and pr.get("mergeable") != "CONFLICTING":
+            status = publisher_status(repo, pr)
+            if status == "success" or status is None and f"Builder check: PASS {expected_head}" in (pr.get("body") or ""):
+                return f"skip {lkey}: PR check already passed"
+        if expected_head and (issue := builder_thread(repo, pr.get("body") or "")[0]):
+            ticket = read_json(["gh", "issue", "view", issue, "-R", repo, "--json", "state,labels"], fresh=True)
+            if ticket.get("state") != "OPEN" or issue_held(ticket):
+                return f"skip {lkey}: ticket already held or closed"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
         return f"already done {lkey}"
     if dropped_id:
         force_fresh = True
+    fixes = getattr(_WORKER_CANCEL, "floor_fixes", None)
+    if fixes is not None and pr and lkey.startswith(("fix:", "check:")):
+        fixes[repo, pr_number] = (pr.get("createdAt", ""), pr["headRefOid"], lkey, thread_id, message, title, worktree_only)
+        return f"deferred {lkey} for the floor"
     thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
-    fixer = model_list.first_available("fix")
+    def eligible(entry):
+        selection = entry["selection"]
+        model = selection["model"]
+        effective = orb_bridge.amp_model(selection, explicit=True, list_name="fix")[0] if excluded_models and orb_bridge.is_amp_thread(thread_id) else model
+        return (effective and model.split("/")[-1] not in excluded_models and effective.split("/")[-1] not in excluded_models
+                and model_list.load_of(entry, active_counts) < entry.get("maxConcurrent", math.inf))
+    if excluded_models or active_counts is not None:
+        fixer = model_list.first_available("fix", active_counts=active_counts, allow=eligible)
+    else:
+        fixer = model_list.first_available("fix")
     if fixer is None:
-        return f"skip {lkey}: every fix model is blocked"
+        return f"skip {lkey}: no eligible fix model available"
     for attached in thread.get("pullRequests") or []:
         if attached.get("repository") == repo and attached.get("number"):
             _, skip = pr_action_skip(repo, attached["number"])
@@ -1202,11 +1221,13 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         raise RuntimeError(f"Empty dispatch receipt for {lkey}")
     out = receipt.splitlines()[-1]
     ledger[lkey] = out
+    if active_counts is not None:
+        active_counts[model_list.identity(fixer["selection"])] += 1
     if workspace and workspace["type"] == "existing_worktree":
         PASS_WORKTREES.add(workspace["worktreePath"])
-    if lkey.startswith("fix:"):
+    if lkey.startswith("fix:") or excluded_models:
         queued_item = re.search(r"#(\d+)", out)
-        journal.emit("fix_sent", "lane", thread=thread_id if sendable else None,
+        journal.emit("fix_resent" if excluded_models else "fix_sent", "lane", thread=thread_id if sendable else None,
                      item=int(queued_item[1]) if queued_item else None,
                      rerouted_from=None if sendable else thread_id,
                      model=fixer["selection"]["model"], **journal.parse_request_id(lkey))
@@ -1780,46 +1801,6 @@ def reconcile_prompt_items(snapshot):
     return removed
 
 
-def prompt_pass(repo, number, head, prompt, labels=()):
-    """What the lane does with a passing pull request's path state.
-
-    Loop code waits for the release label or Shyam's merge (Refs #543).
-    Prompt, skill and playbook text merges on its verdict like any other
-    change (Refs #1296). A dry run writes nothing at all, and an unknown list
-    defers to the next run rather than merging blind. None means the merge
-    may go ahead.
-    """
-    if prompt == prompt_paths.UNKNOWN:
-        return (f"skip #{number}: gate PASS, the changed-file list could not be read on "
-                f"head {head[:8]}, next run retries")
-    if prompt != prompt_paths.LOOP_HOLD or repo != LOOP_REPO:
-        return None
-    if any(label.get("name") == LOOP_RELEASE_LABEL for label in labels):
-        return None
-    if DRY:
-        return f"DRY hold #{number} {head}"
-    if publish_decision(loop_merge_item(repo, number, head)) != "wrote":
-        return f"skip #{number}: loop code change, the decisions item could not be written"
-    return f"skip #{number}: gate PASS, loop code change, Shyam merges"
-
-
-def base_moved_item(repo, number, head, landed, base):
-    """The item Shyam answers when a merge landed on a base nobody reviewed.
-
-    The merge API pins no base, so the guard reads the base again after the
-    merge; a merge that landed elsewhere is not silently reported as a merge
-    on the reviewed base. The item is what makes that reach Shyam instead of
-    a log line nobody reads.
-    """
-    key = CFG[repo]["key"]
-    return {"id": f"base-moved-{key}-{number}", "group": "Coordinator", "kind": "action",
-            "title": (f"{key}-{number} merged into `{landed}`, not the reviewed `{base}`: "
-                      f"read head {head[:8]} and decide whether to keep it."),
-            "why": ("The merge call pins the head only, so a retarget inside the last moment before "
-                    "it cannot be refused by the merge. Nothing was closed and main was not "
-                    "fast-forwarded. Inspect the merged diff for prompt files before keeping it.")}
-
-
 LANDED_ELSEWHERE = {}
 
 
@@ -1891,6 +1872,8 @@ def merge_on_reviewed_base(repo, number, head, base):
                        f"{landed.get('baseRefName')}, not the reviewed {base}; nothing closed, "
                        f"nothing fast-forwarded, Shyam has the item ({published})")
     return True, f"#{number}: merged {head}"
+
+
 def message_title(repo, number, action, head):
     """The title of one message about one head of one pull request.
 
@@ -1904,98 +1887,6 @@ def message_title(repo, number, action, head):
     return f"{CFG[repo]['key']}#{number} {action} {head}"
 
 
-def superseded_by(repo, number, issue):
-    """True when a newer open pull request names the same ticket.
-
-    A pull request the board replaced with a newer one for the same ticket
-    is superseded: its findings belong to the newer work, and a message to
-    it is a message nobody reads.
-    """
-    for other in SNAPSHOT["repos"][repo]["prs"]:
-        if other["number"] <= number or other.get("isDraft"):
-            continue
-        if re.search(rf"\bRefs #{issue}\b", other.get("body") or ""):
-            return True
-    return False
-
-
-def shyam_review_hold(repo, pr, issue):
-    """True when merge:shyam-review holds PR or any referenced issue, False when clear, None when unreadable."""
-    if gate_policy.has_shyam_review_label(pr.get("labels")):
-        return True
-    targets = list(dict.fromkeys(([str(issue)] if issue else []) + re.findall(r"\bRefs #(\d+)", pr.get("body") or "")))
-    if not targets:
-        return False
-    unknown = False
-    for target in targets:
-        record = issue_record(SNAPSHOT, repo, target)
-        if record is not None and isinstance(record.get("labels"), list):
-            if gate_policy.has_shyam_review_label(record["labels"]):
-                return True
-            continue
-        try:
-            row = read_json(["gh", "issue", "view", str(target), "-R", repo, "--json", "labels"])
-        except (RuntimeError, ValueError):
-            unknown = True
-            continue
-        if not isinstance(row, dict) or not isinstance(row.get("labels"), list):
-            unknown = True
-            continue
-        if gate_policy.has_shyam_review_label(row["labels"]):
-            return True
-    return None if unknown else False
-
-
-def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
-    status = publisher_status(repo, pr)
-    if status not in (None, "success"):
-        return f"#{number}: gate PASS, srw/agent-check is {status}, no merge until it is"
-    # Loop code waits for its release label (Refs #543). Prompt, skill and
-    # playbook text merges on its verdict like any other change (Refs #1296),
-    # so its merge is journaled as a prompt merge on the board.
-    prompt = prompt_pull(repo, number, pr.get("changedFiles"), pr.get("baseRefName") or "main", head)
-    held = prompt_pass(repo, number, head, prompt, pr.get("labels") or [])
-    if held:
-        if prompt == prompt_paths.LOOP_HOLD:
-            journal_once("merge_held", repo, number, head, ledger,
-                         f"journal-held:{repo}#{number}:{head}:loop code hold", reason="loop code hold")
-        return held
-    # Main's gate-round bookkeeping: the round's decisions item must leave
-    # the board before the merge, or the merge waits.
-    if not clear_gate_round_decision(repo, number, ledger):
-        return f"#{number}: gate PASS, the decisions item could not be taken off the board, no merge until it is"
-    if merge_mode(repo, CFG[repo]) in ("manual", "ascend"):
-        journal_once("merge_held", repo, number, head, ledger,
-                     f"journal-held:{repo}#{number}:{head}:manual repo", reason="manual repo")
-        return manual_merge_ask(repo, number, head)
-    shyam_hold = shyam_review_hold(repo, pr, issue)
-    if shyam_hold is None:
-        return f"#{number}: gate PASS, {gate_policy.SHYAM_REVIEW_LABEL} check could not read issue labels, no merge until it is"
-    if shyam_hold:
-        journal_once("merge_held", repo, number, head, ledger,
-                     f"journal-held:{repo}#{number}:{head}:{gate_policy.SHYAM_REVIEW_HOLD}",
-                     reason=gate_policy.SHYAM_REVIEW_HOLD)
-        return manual_merge_ask(repo, number, head, label=gate_policy.SHYAM_REVIEW_LABEL)
-    base = pr.get("baseRefName") or "main"
-    if DRY:
-        return f"DRY merge #{number} {head}"
-    # A retarget moves the pull request onto another base without moving
-    # its head, and the same head can then introduce prompt text it did
-    # not introduce against the base this pass classified. The base and
-    # head are read again inside the merge step, as close to the merge as
-    # the merge can be guarded: a pull request that moved merges nothing.
-    merged, note = merge_on_reviewed_base(repo, number, head, base)
-    landed = LANDED_ELSEWHERE.pop((repo, number, head), None)
-    if merged or landed:
-        journal_merged(repo, number, head, ledger,
-                       thread=gate["threadId"], base=base, landed_base=landed or base,
-                       **({"prompt": True} if prompt == prompt_paths.HOLD else {}))
-    if not merged:
-        return note
-    close_after_merge(repo, number, head, issue, gate, ledger)
-    return note
-
-
 def manual_merge_ask(repo, number, head, label=None):
     key = CFG[repo]["key"]
     detail = f"Held by `{label}`: review and merge it or send it back." if label else "This repository merges by hand: merge it or send it back."
@@ -2007,25 +1898,6 @@ def manual_merge_ask(repo, number, head, label=None):
     return f"#{number}: gate PASS, {'held by ' + label if label else 'manual merge'}, decisions item raised"
 
 
-def after_merge(repo, number, head, issue, gate):
-    if issue:
-        ref = f"{repo}#{issue}"
-        output = run(["ticket", "close", ref, "--pr", str(number), "--head", head,
-                      "--gate-thread", gate["threadId"]])
-        if "is already closed" in output:
-            print(f"already-closed:{ref}: {output}")
-
-
-def failed_checklist_lines(repo, number, issue, exc):
-    try:
-        stopped = close_check.blocking(close_check.run_check(repo, number, int(issue))["items"])
-    except RuntimeError as err:
-        return [f"the checklist could not be read: {err}"]
-    if stopped:
-        return [f"{item['item']}: {item['status']} - {item['detail']}" for item in stopped]
-    return [line.strip() for line in f"{exc.output or ''}\n{exc.stderr or ''}".splitlines() if line.strip()]
-
-
 def close_failed_item(repo, number, head, issue, failed):
     key = CFG[repo]["key"]
     why = "The lane tried the close once and does not retry it every pass."
@@ -2035,59 +1907,6 @@ def close_failed_item(repo, number, head, issue, failed):
             "title": (f"{key}-{number} is merged at head {head[:8]} but closing {key}-{issue} failed: "
                       "check why and close the ticket yourself."),
             "why": why}
-
-
-def settle_ticket_threads(repo, number, issue, ledger):
-    owned = re.compile(rf"(?:fix|check|continue|gate|vote|regate):{re.escape(repo)}#{number}:|ticket:{re.escape(repo)}#{re.escape(str(issue))}(?::a\d+)?$")
-    for key, thread in sorted(stall_receipts().items()):
-        lkey = f"ticket-settled:{thread}"
-        if DRY or lkey in ledger or not isinstance(thread, str) or not owned.match(key):
-            continue
-        try:
-            status = (t3("t3_thread_read", {"threadId": thread, "limit": 1}).get("thread") or {}).get("status")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-            print(f"CLOSE {thread}: thread unread ({exc}); left for the next pass")
-            continue
-        if status not in LIVE_THREAD_STATUSES and settle_dead_run(thread):
-            ledger[lkey] = "settled"
-
-
-CLOSE_TRANSIENT_RETRIES = 3
-
-
-def close_after_merge(repo, number, head, issue, gate, ledger, merged_at=None):
-    lkey = f"after-merge:{repo}#{number}:{head}"
-    tkey = f"close-retries:{repo}#{number}:{head}"
-    try:
-        after_merge(repo, number, head, issue, gate)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        err_text = f"{getattr(exc, 'output', '') or ''}\n{getattr(exc, 'stderr', '') or ''}".lower()
-        permanent = (isinstance(exc, subprocess.CalledProcessError)
-                     and (exc.returncode == 2 or "refused:" in err_text)
-                     and "timed out" not in err_text
-                     and "t3 call " not in err_text)
-        transient = isinstance(exc, subprocess.TimeoutExpired) or not permanent
-        tries = int(ledger.get(tkey, 0) or 0) + 1
-        if transient and tries < CLOSE_TRANSIENT_RETRIES:
-            ledger[tkey] = tries
-            print(f"{CFG.get(repo, {}).get('key', repo):5} #{number}: transient close failure ({tries}/{CLOSE_TRANSIENT_RETRIES}), will retry")
-            return False
-        ledger.pop(tkey, None)
-        ledger[lkey] = "close failed"
-        failed = (failed_checklist_lines(repo, number, issue, exc)
-                  if isinstance(exc, subprocess.CalledProcessError)
-                  else [f"ticket close timed out: {exc}"])
-        publish_decision(close_failed_item(repo, number, head, issue, failed))
-        return False
-    ledger.pop(tkey, None)
-    ledger[lkey] = "closed"
-    record_verify_fix(repo, number, head, issue, ledger, merged_at=merged_at)
-    settle_ticket_threads(repo, number, issue, ledger)
-    try:
-        fast_forward_main(repo)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError) as exc:
-        print(f"{CFG[repo]['key']:5} #{number}: ticket closed, main not fast-forwarded: {exc}")
-    return True
 
 
 UNREVIEWED_REASONS = {
@@ -2108,101 +1927,11 @@ def merged_without_gate_item(repo, number, head, issue, verdict):
                     f"Here {UNREVIEWED_REASONS[verdict]}.")}
 
 
-SETTLE_LOOKBACK_DAYS = 3
-SETTLE_PR_LIMIT = 300
-
-
-def settle_merged_prs(repo, ledger):
-    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - SETTLE_LOOKBACK_DAYS * 86400))
-    merged = json.loads(run(["gh", "pr", "list", "-R", repo, "--state", "merged",
-                             "--search", f"merged:>={since[:10]}", "--limit", str(SETTLE_PR_LIMIT),
-                             "--json", "number,headRefOid,body,mergedAt,baseRefName"]) or "[]")
-    if len(merged) == SETTLE_PR_LIMIT:
-        print(f"SETTLE TRUNCATED {repo}: {SETTLE_PR_LIMIT} merged PRs since {since[:10]}, "
-              "older merges in the window are not settled")
-    for pr in merged:
-        if (pr.get("mergedAt") or "") < since:
-            continue
-        number, head = pr["number"], pr["headRefOid"]
-        lkey = f"after-merge:{repo}#{number}:{head}"
-        found = re.search(r"\bRefs #(\d+)", pr.get("body") or "")
-        ticketed = found and issue_record(SNAPSHOT, repo, found.group(1)) is not None
-        if not ticketed:
-            journal_merged(repo, number, head, ledger, event="merged_outside_lane", ticket=None)
-            continue
-        if lkey in ledger:
-            if ledger[lkey] == "closed":
-                settle_ticket_threads(repo, number, found[1], ledger)
-            continue
-        if DRY:
-            print(f"DRY after-merge #{number}")
-            continue
-        verdict, gate, _ = gate_verdict(repo, number, head, pr["baseRefName"], ledger)
-        if verdict == "running":
-            continue
-        journal_merged(repo, number, head, ledger, event="merged_outside_lane",
-                       thread=gate["threadId"] if gate else None, verdict=verdict,
-                       ticket=found.group(1))
-        if verdict == "PASS":
-            if close_after_merge(repo, number, head, found.group(1), gate, ledger, merged_at=pr.get("mergedAt")):
-                print(f"{CFG[repo]['key']:5} #{number}: merged earlier, ticket closed and main fast-forwarded")
-            else:
-                print(f"{CFG[repo]['key']:5} #{number}: merged earlier, close failed, board item raised")
-        else:
-            publish_decision(merged_without_gate_item(repo, number, head, found.group(1), verdict))
-            ledger[lkey] = "item raised"
-
-
 def merge_wait_item(repo, number, head, passes):
     key = CFG[repo]["key"]
     return {"id": f"merge-pass-stuck-{key}-{number}", "group": "Coordinator", "kind": "action",
             "title": f"{key}-{number} has a gate PASS on head {head[:8]} and is still unmerged after {passes} passes: check why and merge it.",
             "why": "The merge pass tried each pass and the merge was refused or failed."}
-
-
-def merge_candidates(repo, ledger):
-    receipts = stall_receipts()
-    for key, thread in sorted(receipts.items()):
-        found = re.fullmatch(r"gate:(.+)#(\d+):([0-9a-f]{40})", key)
-        if (found and found[1] == repo and receipts.get(f"brief:{thread}") == "lane-merges"
-                and f"merge-pass:{key[5:]}:{thread}" not in ledger):
-            yield int(found[2]), found[3], thread, receipts.get(f"base:{thread}")
-
-
-def merge_pass(repo, ledger):
-    for number, head, thread, base in merge_candidates(repo, ledger):
-        _check_cancelled()
-        verdict, gate, reply = gate_verdict(repo, number, head, base, ledger)
-        settled = f"merge-pass:{repo}#{number}:{head}:{thread}"
-        if verdict in ("running", "none", "absent"):
-            continue
-        size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
-        journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
-        if verdict == "SPLIT":
-            journal_once("merge_held", repo, number, head, ledger,
-                         f"journal-held:{repo}#{number}:{head}:split", reason="split")
-            print(f"{CFG[repo]['key']:5} {gate_split_decision(repo, number, head)}")
-        if verdict in ("FAIL", "SPLIT"):
-            ledger[settled] = verdict
-            continue
-        pr, skip = pr_action_skip(repo, number)
-        if skip:
-            ledger[settled] = skip
-            continue
-        if gate_verdict(repo, number, head, pr["baseRefName"], ledger)[0] != "PASS":
-            continue
-        found = re.search(r"\bRefs #(\d+)", pr.get("body") or "")
-        wait = f"merge-wait:{repo}#{number}:{head}"
-        ledger[wait] = ledger.get(wait, 0) + 1
-        if ledger[wait] >= MERGE_WAIT_PASSES:
-            publish_decision(merge_wait_item(repo, number, head, ledger[wait]))
-        note = merge_passed_pr(repo, number, head, pr, found[1] if found else None, gate, ledger)
-        print(f"{CFG[repo]['key']:5} {note}")
-        if not note.endswith("no merge until it is"):
-            ledger[settled] = note
-            PASS_PRS.pop(repo, None)
-            if ledger.pop(wait) >= MERGE_WAIT_PASSES:
-                withdraw_decision(merge_wait_item(repo, number, head, 0)["id"])
 
 
 def restrict_merge_repos(allowed):
@@ -2324,6 +2053,51 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
 
+def latest_fixer(receipts, key):
+    retries = [k for k in receipts if k.startswith(key + ":retry") and k[len(key) + 6:].isdigit()]
+    return receipts.get(max(retries, key=lambda k: int(k[len(key) + 6:]), default=key))
+
+
+def read_queue():
+    try:
+        return json.loads(Path(QUEUE).read_text())
+    except FileNotFoundError:
+        return {"items": []}
+
+
+def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
+    key = f"continue:{repo}#{number}:{head}"
+    retry = f"{key}:resend"
+    second, dropped = receipts.get(retry), dropped_ledger_item(ledger.get(retry))
+    thread_id = second or (None if dropped else latest_fixer(receipts, key) or latest_fixer(receipts, fix_key))
+    if not dropped and (not thread_id or (retry in ledger and not second)):
+        return f"skip #{number}: fixer is queued or has no dispatch receipt"
+    legacy_id = re.search(r"#(\d+)", str(ledger.get(key, "")))
+    if legacy_id and not (second or dropped) and any(row["id"] == int(legacy_id[1]) for row in read_queue()["items"]):
+        return f"skip #{number}: continuation is still queued"
+    thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
+    status = thread.get("status")
+    if not dropped and status not in ("completed", "interrupted", "failed"):
+        return f"skip #{number}: gate findings for this head are already with the fixer ({status})"
+    if second or dropped:
+        card = f"fix-idle:{repo}#{number}"
+        if not DRY and ledger.get(card) != head:
+            item = {"id": f"lane-fix-idle-{CFG[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
+                    "title": f"{repo}#{number} needs its owner to finish the fixes on {head[:8]}",
+                    "why": "The replacement fixer ended or failed to launch before the PR head changed."}
+            if publish_decision(item) == "wrote":
+                ledger[card] = head
+                journal_event("fix_idle", repo, number, head, thread=thread_id)
+        return f"#{number}: replacement fixer ended without a new head"
+    recorded_model = (receipts.get(f"model:{thread_id}") or {}).get("model")
+    models = {model.split("/")[-1] for model in (thread.get("model"), recorded_model) if model}
+    if not models:
+        return f"skip #{number}: the last fixer's model is unknown"
+    return f"#{number} resend: " + send(thread_id, message, message_title(repo, number, "continue", head), ledger,
+                                        retry, repo=repo, pr_number=number, force_fresh=True, worktree_only=True,
+                                        excluded_models=models, expected_head=head)
+
+
 def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if repo not in LANE_REPOS and not (allow_merge_repo and repo in MERGE_REPOS):
         return None
@@ -2370,7 +2144,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     check_ok = status == "success" if status else f"Builder check: PASS {head}" in body
     if closed and (pr.get("mergeable") == "CONFLICTING" or not check_ok):
         return None
-    if status in ("missing", "pending", "error") and pr.get("mergeable") != "CONFLICTING":
+    if (status in ("missing", "pending", "error") and pr.get("mergeable") != "CONFLICTING"
+            and getattr(_WORKER_CANCEL, "floor_fixes", None) is None):
         return f"#{number}: srw/agent-check is {status} on head {head}, waiting, no merge until it is success"
     if pr.get("mergeable") == "CONFLICTING" or not check_ok:
         why = "it conflicts with main" if pr.get("mergeable") == "CONFLICTING" else f"it has no passing check on head {head}"
@@ -2421,7 +2196,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return (owned_by_live_builder(repo, number, head, body, builder, ledger)
                 or herdr_build_card(repo, number, head, "the gate returned FAIL findings"))
     fix_key = f"fix:{repo}#{number}:{head}"
-    if verdict == "FAIL" and fix_key in ledger and not dropped_ledger_item(ledger[fix_key]):
+    if verdict == "FAIL" and fix_key in ledger and not re.search(r"#\d+", str(ledger[fix_key])):
         rc = stall_receipts()
         rk = sorted((k for k in rc if k.startswith(fix_key + ":retry")), key=lambda k: int(k.rsplit(":retry", 1)[1]) if k.rsplit(":retry", 1)[1].isdigit() else 0)
         fixer_id = rc.get(rk[-1]) if rk else rc.get(fix_key)
@@ -2440,6 +2215,11 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                f"{check_step(repo, proof_path)}, push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. Do not run an extra self-gate loop. 45 minutes at most.\n\n"
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
+        receipts = stall_receipts()
+        recorded = latest_fixer(receipts, fix_key)
+        if ((fix_key in ledger or receipts.get(f"model:{recorded}")) and not dropped_ledger_item(ledger.get(fix_key))
+                or receipts.get(f"continue:{repo}#{number}:{head}:resend")):
+            return retry_idle_fixer(repo, number, head, msg, ledger, fix_key, receipts)
         return f"#{number} fix: " + send(builder or "", msg, message_title(repo, number, "gate findings", head), ledger, fix_key, pr_number=number, force_fresh=True)
     if gate_rounds_used(repo, number, ledger) and not waive_round_cap(repo, number, head, pr, ledger):
         # The pull request has used the three reviews the rule gives it.
@@ -2973,522 +2753,6 @@ def item_failure_summary(ledger):
     return failures
 
 
-def dead_run_model(thread, limit_failure):
-    """The build entry a dead run relaunches on, or None when every builder is blocked.
-
-    The configured build order decides, whatever the thread ran on. A run
-    that died on a usage limit names its own builder as out, so the
-    relaunch skips it."""
-    blocked = model_list.blocked_identities()
-    if limit_failure:
-        own = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
-        blocked = blocked | model_list.selection_identities(own)
-    chosen = model_list.first_available("build", None, blocked)
-    return chosen["selection"] if chosen else None
-
-
-def dead_reference(repo, number):
-    """Return the issue or pull request one number names, or none.
-
-    A number that names nothing returns none, so a stale `#12` in a title
-    does not stop the pass. A read that fails raises: a thread is never
-    settled or flagged on a state the driver could not see."""
-    require_api_budget()
-    result = gh_gateway.run(["gh", "api", f"repos/{repo}/issues/{number}"],
-                            timeout=120, caller_name=LANE_CALLER)
-    if result.returncode:
-        output = result.stdout + result.stderr
-        if "HTTP 404" in output or "Not Found" in output:
-            return None
-        first = output.strip().splitlines()
-        raise RuntimeError(
-            f"{repo}#{number}: {first[0] if first else result.returncode}")
-    data = json.loads(result.stdout)
-    pull = data.get("pull_request") if isinstance(data, dict) else None
-    return {"kind": "pr" if isinstance(pull, dict) else "issue",
-            "state": str((data or {}).get("state") or "").lower(),
-            "merged": bool(isinstance(pull, dict) and pull.get("merged_at"))}
-
-
-DEAD_PR_PAGE = 50
-
-
-def dead_ticket_prs(repo, number):
-    """Return the pull requests whose body names one ticket, and whether that list was cut short.
-
-    A ticket key names an issue, and the pull requests that name it say
-    whether the work landed. A full page is not a complete list: a ticket
-    with more than a page of pull requests has an open one the read did not
-    return, so the caller cannot settle on it."""
-    require_api_budget()
-    result = gh_gateway.run(["gh", "pr", "list", "-R", repo, "--state", "all",
-                             "--limit", str(DEAD_PR_PAGE), "--search", f"#{number} in:body",
-                             "--json", "number,state,mergedAt,body"], timeout=120,
-                            fresh=True, caller_name=LANE_CALLER)
-    if result.returncode:
-        first = (result.stdout + result.stderr).strip().splitlines()
-        raise RuntimeError(
-            f"{repo}#{number} pull requests: {first[0] if first else result.returncode}")
-    rows = [row for row in json.loads(result.stdout or "[]") if isinstance(row, dict)]
-    return ([row for row in rows if re.search(rf"#{number}\b", row.get("body") or "")],
-            len(rows) >= DEAD_PR_PAGE)
-
-
-def dead_ticket_numbers(repo, token):
-    """Return the issues whose title names one ticket key.
-
-    A ticket key (`MO-1058`) is the ticket tool's name for an issue, not the
-    issue number, so the issue is found by its key in the title. Closed
-    issues count: finished work is what settles a thread."""
-    require_api_budget()
-    result = gh_gateway.run(["gh", "issue", "list", "-R", repo, "--state", "all",
-                             "--limit", "10", "--search", f"{token} in:title",
-                             "--json", "number,title"], timeout=120,
-                            fresh=True, caller_name=LANE_CALLER)
-    if result.returncode:
-        first = (result.stdout + result.stderr).strip().splitlines()
-        raise RuntimeError(f"{repo} {token}: {first[0] if first else result.returncode}")
-    rows = json.loads(result.stdout or "[]")
-    return [int(row["number"]) for row in rows if isinstance(row, dict)
-            and re.search(rf"\b{re.escape(token)}\b", row.get("title") or "", re.I)]
-
-
-def dead_reference_outcome(repo, number):
-    """Return (settle, note) for one number a dead thread names.
-
-    A pull request that is merged or closed settles the thread, and an open
-    pull request is unfinished work that keeps it. An issue is settled only
-    after the pull requests that name it are read: an issue can close before
-    its pull request lands, and an open pull request is unfinished work even
-    then. A list that was cut short settles nothing: the unseen pull request
-    could be the open one."""
-    found = dead_reference(repo, number)
-    if not found:
-        return False, ""
-    if found["kind"] == "pr":
-        if found["state"] == "closed":
-            return True, f"PR {repo}#{number} {'merged' if found['merged'] else 'closed'}"
-        return False, f"PR {repo}#{number} is open"
-    linked, truncated = dead_ticket_prs(repo, number)
-    open_note, landed_note = "", ""
-    for pr in linked:
-        state = str(pr.get("state") or "").upper()
-        if state == "OPEN":
-            open_note = open_note or f"PR {repo}#{pr.get('number')} is open"
-        elif state in {"MERGED", "CLOSED"}:
-            landed_note = landed_note or (
-                f"PR {repo}#{pr.get('number')} {'merged' if state == 'MERGED' or pr.get('mergedAt') else 'closed'}")
-    if open_note:
-        return False, open_note
-    if truncated:
-        return False, (f"issue {repo}#{number} names more pull requests than one read returns, "
-                       "so an unseen open one cannot be ruled out")
-    if found["state"] == "closed":
-        return True, f"issue {repo}#{number} closed"
-    if landed_note:
-        return True, landed_note
-    return False, f"issue {repo}#{number} is open"
-
-
-def dead_run_outcome(repo, title, thread):
-    """Return (settle, note) for a dead thread that has no ticket receipt.
-
-    The thread's work is named by its linked pull requests and its title: a
-    pull request number (`#12`) or a ticket key (`MO-1058`, which maps to a
-    repository through the ticket config). The thread settles only when all
-    of that work has finished."""
-    references = [(repo, pr.get("number")) for pr in thread.get("pullRequests") or []
-                  if pr.get("repository") == repo and pr.get("number")]
-    references += [(repo, int(number)) for number in re.findall(r"#(\d+)\b", title)]
-    keys = {str(cfg.get("key") or "").lower(): name for name, cfg in CFG.items()
-            if isinstance(cfg, dict) and cfg.get("key")}
-    for key, number in re.findall(r"\b([A-Za-z][A-Za-z0-9]{1,7})-(\d+)\b", title):
-        if key.lower() in keys:
-            references += [(keys[key.lower()], found)
-                           for found in dead_ticket_numbers(keys[key.lower()], f"{key.upper()}-{number}")]
-    settled_note, open_note = "", ""
-    for ref_repo, number in dict.fromkeys(references):
-        settle, note = dead_reference_outcome(ref_repo, number)
-        if settle:
-            settled_note = settled_note or note
-        else:
-            open_note = open_note or note
-    if open_note:
-        return False, open_note
-    if settled_note:
-        return True, settled_note
-    return False, "no pull request or ticket in the title"
-
-
-DEAD_REVIEW_TITLE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{1,7}-\d+ review #(\d+) ([0-9a-f]{8})\b")
-DEAD_TICKET_TITLE = re.compile(r"^([A-Za-z][A-Za-z0-9]{1,7}-\d+) \u00b7")
-
-
-def dead_pr_head(repo, number):
-    require_api_budget()
-    result = gh_gateway.run(["gh", "api", f"repos/{repo}/pulls/{number}", "--jq", ".head.sha"],
-                            timeout=120, caller_name=LANE_CALLER)
-    if result.returncode:
-        first = (result.stdout + result.stderr).strip().splitlines()
-        raise RuntimeError(f"{repo}#{number}: {first[0] if first else result.returncode}")
-    return result.stdout.strip()
-
-
-def project_threads(project_id):
-    threads, cursor = [], None
-    while True:
-        args = {"projectId": project_id, "limit": 100}
-        if cursor is not None:
-            args["cursor"] = cursor
-        page = t3("t3_thread_list", args)
-        threads.extend(page.get("threads") or [])
-        cursor = page.get("nextCursor")
-        if cursor is None:
-            return threads
-
-
-def dead_superseded(repo, thread, siblings):
-    """Return why a dead thread was overtaken (head moved, newer thread), or an empty string."""
-    title = thread.get("title") or ""
-    review = DEAD_REVIEW_TITLE.search(title)
-    if review:
-        number, sha = review.groups()
-        head = dead_pr_head(repo, number)
-        if not head.startswith(sha):
-            return f"PR {repo}#{number} head moved to {head[:8]}"
-        covers = lambda other: f"review #{number} {sha}" in other
-    else:
-        ticket = DEAD_TICKET_TITLE.match(title)
-        if not ticket:
-            return ""
-        covers = lambda other: other.startswith(ticket.group(1) + " ")
-    for other in siblings:
-        if (other.get("threadId") != thread.get("threadId")
-                and (other.get("createdAt") or "") > (thread.get("createdAt") or "")
-                and covers(other.get("title") or "")):
-            return "a newer thread covers it"
-    return ""
-
-
-FAILING_REPLY_RE = re.compile(r"\b(builder check:\s*fail|check failed|tests? failed|selftest failed|failing check)\b", re.I)
-
-
-def _proof_matches_head(path, head):
-    ev_root = os.path.join(path, "evidence")
-    if not os.path.isdir(ev_root):
-        return False
-    targets = [head.lower()]
-    try:
-        changed = [p.strip() for p in run(["git", "-C", path, "diff", "--name-only", "HEAD^..HEAD"]).splitlines() if p.strip()]
-        if len(changed) == 1 and changed[0].startswith("evidence/") and changed[0].endswith("/check-proof.md"):
-            parent = run(["git", "-C", path, "rev-parse", "HEAD^"]).strip().lower()
-            if parent:
-                targets.append(parent)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-        pass
-    for root, _, files in os.walk(ev_root):
-        if "check-proof.md" not in files:
-            continue
-        try:
-            text = open(os.path.join(root, "check-proof.md"), encoding="utf-8", errors="ignore").read().lower()
-        except OSError:
-            continue
-        if (re.search(r"^run result:\s*pass(?:ed)?\b", text, re.I | re.M)
-                and any(re.search(rf"^checked commit:\s*`?{re.escape(t[:8])}", text, re.I | re.M) for t in targets if len(t) >= 7)):
-            return True
-    return False
-
-
-def passing_local_commit(path, reply):
-    try:
-        if int(run(["git", "-C", path, "rev-list", "--count", "origin/main..HEAD"]).strip()) <= 0:
-            return False
-        head = run(["git", "-C", path, "rev-parse", "HEAD"]).strip().lower()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
-        return False
-    if not head:
-        return False
-    text = reply if isinstance(reply, str) else ""
-    checks = re.findall(r"builder check:\s*(pass|fail)(?:\s+([0-9a-f]{7,40}))?", text, re.I)
-    if checks:
-        verdict, sha = checks[-1][0].lower(), (checks[-1][1] or "").lower()
-        if verdict != "pass":
-            return False
-        if sha and head.startswith(sha):
-            return True
-    elif FAILING_REPLY_RE.search(text):
-        return False
-    if _proof_matches_head(path, head):
-        return True
-    return not text.strip()
-
-
-def strip_continue_prefix(title):
-    cleaned = (title or "").strip()
-    while True:
-        updated = re.sub(r"^Continue\s+\S+#\d+(?:\s*:\s*|\s*$)", "", cleaned, count=1, flags=re.I)
-        if updated == cleaned:
-            return cleaned
-        cleaned = updated.strip()
-
-
-def recover_dead_runs(ledger, repos=None):
-    if repos is None: settle_idle_completed(ledger)
-    receipts = stall_receipts()
-    relaunched_paths = set()
-    repos = [r for r in (dict.fromkeys(list(LANE_REPOS) + list(MERGE_REPOS)) if repos is None else repos) if r in CFG and r in PATHS]
-    for repo in repos:
-        project_id = CFG[repo]["projectId"]
-        threads = []
-        cursor = None
-        while True:
-            args = {"projectId": project_id, "statuses": ["failed", "interrupted"], "settled": False, "limit": 100}
-            if cursor is not None:
-                args["cursor"] = cursor
-            page = t3("t3_thread_list", args)
-            if not isinstance(page, dict) or not isinstance(page.get("threads"), list):
-                print(f"DEAD {repo}: refused, invalid thread list")
-                threads = None
-                break
-            threads.extend(page["threads"])
-            cursor = page.get("nextCursor")
-            if cursor is None:
-                break
-        if threads is None:
-            continue
-        completed_ids = set()
-        repo_receipts = {v: k for k, v in receipts.items() if isinstance(k, str) and k.startswith(f"ticket:{repo}#")}
-        if repo_receipts:
-            seen_ids = {t.get("threadId") for t in threads if isinstance(t, dict)}
-            cursor = None
-            while True:
-                args = {"projectId": project_id, "statuses": ["completed"], "settled": False, "limit": 100}
-                if cursor is not None:
-                    args["cursor"] = cursor
-                page = t3("t3_thread_list", args)
-                if not isinstance(page, dict) or not isinstance(page.get("threads"), list):
-                    print(f"NO-PR {repo}: refused, invalid completed thread list")
-                    break
-                for item in page["threads"]:
-                    tid = item.get("threadId") if isinstance(item, dict) else None
-                    if tid and tid in repo_receipts and tid not in seen_ids and not (item.get("pullRequests") or []):
-                        threads.append(item); completed_ids.add(tid); seen_ids.add(tid)
-                cursor = page.get("nextCursor")
-                if cursor is None:
-                    break
-        siblings = project_threads(project_id) if threads else []
-        for thread in threads:
-            if not isinstance(thread, dict):
-                print(f"DEAD {repo}: refused, invalid thread record")
-                continue
-            thread_id = thread.get("threadId")
-            if not thread_id or thread.get("settled"):
-                continue
-            is_completed = thread_id in completed_ids
-            title = thread.get("title") or ""
-            if "ascend" in title.lower():
-                print(f"DEAD {thread_id}: coordinator needed, Ascend excluded")
-                continue
-            receipt_key = next((key for key, value in receipts.items() if value == thread_id and key.startswith(f"ticket:{repo}#")), "")
-            if not receipt_key:
-                # A thread with no receipt is settled once its work has
-                # finished, and otherwise flagged for the coordinator once.
-                # The ledger note is the driver's record of that one report.
-                if ledger.get(f"dead-run:{thread_id}"):
-                    continue
-                try:
-                    note = dead_superseded(repo, thread, siblings)
-                    settle = bool(note)
-                    if not settle:
-                        settle, note = dead_run_outcome(repo, title, thread)
-                except ApiBudgetExhausted:
-                    raise
-                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                    print(f"DEAD {thread_id}: coordinator needed, state unread ({exc}); left for the next pass")
-                    continue
-                day = time.strftime("%Y-%m-%d")
-                if not settle:
-                    print(f"DEAD {thread_id}: coordinator needed, {note}; flagged once (model {thread.get('model')})")
-                    ledger[f"dead-run:{thread_id}"] = f"flagged {day}: {note}"
-                    continue
-                print(f"DEAD {thread_id}: settle, {note} (model {thread.get('model')})")
-                if DRY or settle_dead_run(thread_id):
-                    ledger[f"dead-run:{thread_id}"] = f"settled {day}: {note}"
-                continue
-            work_match = re.match(rf"ticket:{re.escape(repo)}#(\d+)(?::a\d+)?$", receipt_key)
-            if not work_match:
-                print(f"DEAD {thread_id}: coordinator needed, invalid ticket receipt")
-                continue
-            ticket = int(work_match.group(1))
-            work_key = receipt_key.rsplit(":a", 1)[0]
-            full_thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or thread
-            reply = last_reply(thread_id)
-            moved = False
-            if ticket:
-                issue = read_json(["gh", "issue", "view", str(ticket), "-R", repo, "--json", "state"])
-                if is_completed and (not isinstance(issue, dict) or not issue.get("state")):
-                    print(f"NO-PR {thread_id}: skip, issue state unreadable"); continue
-                moved = issue.get("state") == "CLOSED"
-            if is_completed:
-                try:
-                    linked, truncated = dead_ticket_prs(repo, ticket)
-                except ApiBudgetExhausted:
-                    raise
-                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                    print(f"NO-PR {thread_id}: skip, PR lookup failed ({exc})"); continue
-                if truncated or any(str(p.get("state") or "").upper() == "OPEN" for p in linked):
-                    continue
-                if any(str(p.get("state") or "").upper() == "MERGED" or p.get("mergedAt") for p in linked):
-                    moved = True
-            unknown_open_pr = False
-            protected_pr = False
-            for pr in thread.get("pullRequests") or []:
-                if pr.get("repository") != repo or not pr.get("number"):
-                    continue
-                current_pr, skip = pr_action_skip(repo, pr["number"])
-                if skip:
-                    print(skip)
-                    protected_pr = True
-                if current_pr.get("state") in {"CLOSED", "MERGED"}:
-                    moved = True
-                recorded_head = pr.get("headRefOid") or pr.get("headSha")
-                if not recorded_head:
-                    heads = re.findall(r"\b(?:head|commit)(?:\s+sha)?\s*[:= ]\s*([0-9a-f]{7,40})\b", reply, re.I)
-                    recorded_head = heads[-1] if heads else None
-                current_head = current_pr.get("headRefOid")
-                if recorded_head and current_head and not current_head.startswith(recorded_head):
-                    moved = True
-                if current_pr.get("state") == "OPEN" and not recorded_head:
-                    unknown_open_pr = True
-            if protected_pr:
-                continue
-            attempt = re.search(r":a(\d+)$", receipt_key)
-            attempt_num = int(attempt.group(1)) if attempt else 0
-            live = []
-            cursor = None
-            while True:
-                args = {"projectId": project_id, "statuses": ["preparing", "queued", "starting", "running", "waiting"], "limit": 100}
-                if cursor is not None:
-                    args["cursor"] = cursor
-                page = t3("t3_thread_list", args)
-                if not isinstance(page, dict) or not isinstance(page.get("threads"), list):
-                    live = None
-                    break
-                live.extend(page["threads"])
-                cursor = page.get("nextCursor")
-                if cursor is None:
-                    break
-            if live is None:
-                print(f"DEAD {thread_id}: coordinator needed, invalid live-thread list")
-                continue
-            newer_threads = {value for key, value in receipts.items() if key.startswith(work_key + ":a") and (m := re.search(r":a(\d+)$", key)) and int(m.group(1)) > attempt_num}
-            same_ticket_threads = {v for k, v in receipts.items() if k == work_key or k.startswith(work_key + ":a")}
-            if any(t.get("threadId") in newer_threads for t in live if isinstance(t, dict)) or (is_completed and newer_threads):
-                moved = True
-            if moved:
-                print(f"DEAD {thread_id}: settle, work moved on")
-                if not DRY:
-                    settle_dead_run(thread_id)
-                continue
-            if CFG.get(repo, {}).get("builtBy") == "harness":
-                if not ledger.get(f"dead-relaunch-harness:{thread_id}"):
-                    print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: skip, {repo} is built only by the Harness tab")
-                    if not DRY:
-                        ledger[f"dead-relaunch-harness:{thread_id}"] = "harness-only"
-                continue
-            if ledger.get(f"dead-relaunch-refused:{thread_id}"):
-                continue
-            if is_completed and any(t.get("threadId") in same_ticket_threads for t in live if isinstance(t, dict)):
-                print(f"NO-PR {thread_id}: skip, builder already live for {work_key}"); continue
-            failure = reply.lower()
-            own_identities = model_list.selection_identities(
-                {"instanceId": full_thread.get("providerInstanceId"), "model": full_thread.get("model")}, "build"
-            )
-            limit_failure = any(
-                term in failure for term in (
-                    "rate limit", "spend limit", "quota", "individual spend",
-                    "overloaded", "service_overloaded", "rate_limit",
-                )
-            ) or bool(own_identities & model_list.blocked_identities())
-            day = time.strftime("%Y-%m-%d")
-            count_key = f"dead-relaunch:{day}:{work_key}"
-            count = int(ledger.get(count_key, 0))
-            if ledger.get(f"dead-relaunch-thread:{thread_id}"):
-                print(f"DEAD {thread_id}: settle, relaunch already queued")
-                if not DRY:
-                    settle_dead_run(thread_id)
-                continue
-            model = dead_run_model(full_thread, limit_failure)
-            if model is None:
-                print(f"DEAD {thread_id}: coordinator needed, every builder is blocked")
-                continue
-            if count >= 2:
-                print(f"DEAD {thread_id}: coordinator needed, daily relaunch limit reached")
-                continue
-            path = full_thread.get("worktreePath")
-            if not path:
-                print(f"DEAD {thread_id}: coordinator needed, no worktree")
-                continue
-            if unknown_open_pr:
-                print(f"DEAD {thread_id}: coordinator needed, open PR head cannot be compared")
-                continue
-            worktrees = run(["git", "-C", "/Users/shyamsivakumar/Code/" + PATHS[repo],
-                             "worktree", "list", "--porcelain"])
-            if not any(line == f"worktree {path}" for line in worktrees.splitlines()):
-                print(f"DEAD {thread_id}: coordinator needed, worktree is unavailable")
-                continue
-            norm_path = os.path.realpath(path)
-            live_paths = {os.path.realpath(t["worktreePath"]) for t in live if isinstance(t, dict) and t.get("worktreePath")}
-            if norm_path in live_paths or norm_path in relaunched_paths:
-                print(f"{'NO-PR' if is_completed else 'DEAD'} {thread_id}: coordinator needed, worktree busy ({path})"); continue
-            if is_completed and not passing_local_commit(path, reply):
-                print(f"NO-PR {thread_id}: skip, no passing local commit"); continue
-            ticket_url = f"https://github.com/{repo}/issues/{ticket}"
-            message = (
-                f"Finish and open the PR for {repo}#{ticket} ({ticket_url}) in this existing worktree. The prior builder thread {thread_id} ended with a passing local commit and no PR. "
-                "Verify `git status`, `git log -n 3`, and that the repo check and proof pass on HEAD (never open a PR whose repo check failed), then push the branch and open the READY PR "
-                f"(`Refs #{ticket}`, `Builder check: PASS <full sha>`). If self-review cannot finish, record `Self-review: UNVERIFIED` in the PR body. Do not create a new ticket or move the work to another checkout."
-                if is_completed else
-                f"Continue {repo}#{ticket} ({ticket_url}) in this existing worktree. The prior thread {thread_id} stopped. "
-                "Read the ticket and current diff, preserve completed work, finish the acceptance checks, and report the exact remaining blocker. "
-                "Do not create a new ticket or move the work to another checkout.")
-            next_attempt = max((int(match.group(1)) for key in receipts
-                                if key.startswith(work_key + ":a")
-                                and (match := re.search(r":a(\d+)$", key))), default=0) + 1
-            base_title = strip_continue_prefix(title)
-            relaunch_title = f"Continue {repo}#{ticket}: {base_title}" if base_title else f"Continue {repo}#{ticket}"
-            args = {"projectId": project_id, "clientRequestId": f"{work_key}:a{next_attempt}",
-                    "title": relaunch_title, "taskType": "worker", "modelSelection": model,
-                    "runtimeMode": "full-access", "workspaceStrategy": {"type": "existing_worktree", "worktreePath": path}, "message": message}
-            print(f"NO-PR {thread_id}: relaunch {model['model']} on {path}" if is_completed else f"DEAD {thread_id}: relaunch {model['model']}")
-            relaunched_paths.add(norm_path)
-            if not DRY:
-                tag = "NO-PR" if is_completed else "DEAD"
-                try:
-                    result = run([COORDQ, "start", json.dumps(args), "--priority", "800"]).strip()
-                except subprocess.CalledProcessError as exc:
-                    detail = ((exc.stderr or "") + "\n" + (exc.stdout or "")).strip()
-                    reason = next((ln.strip() for ln in reversed(detail.splitlines()) if ln.strip()), str(exc))
-                    low = detail.lower()
-                    permanent = "refused:" in low and any(
-                        p in low for p in ("built only by the harness tab", "is held for shyam", "not on the board")
-                    )
-                    if permanent:
-                        relaunched_paths.discard(norm_path)
-                        print(f"{tag} {thread_id}: relaunch refused ({reason}); marked so it is not retried")
-                        ledger[f"dead-relaunch-refused:{thread_id}"] = reason
-                    else:
-                        print(f"{tag} {thread_id}: relaunch failed ({reason}); left for next pass")
-                    continue
-                except (subprocess.TimeoutExpired, OSError) as exc:
-                    print(f"{tag} {thread_id}: relaunch error ({exc}); left for next pass")
-                    continue
-                if not result:
-                    print(f"{tag} {thread_id}: empty dead-run dispatch receipt; left for next pass")
-                    continue
-                ledger[count_key] = count + 1
-                ledger[f"dead-relaunch-thread:{thread_id}"] = result.splitlines()[-1]
-                settle_dead_run(thread_id)
 _BOARD_SNAPSHOT, _RECOVER_DEAD_RUNS = board_snapshot, recover_dead_runs
 
 
@@ -3751,6 +3015,51 @@ def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
         print(f"VERIFY-FIX {repo}#{ticket}: {verdict} reopened={reopened} before={res.get('before_count')} after={res.get('after_count')}")
 
 
+def top_up_fixes(ledger, fixes):
+    if not fixes:
+        return
+    room = dispatched = 0
+    try:
+        page = t3("t3_thread_list", {"allProjects": True, "includeSubagents": False, "limit": 100,
+                                    "statuses": ["running", "starting", "preparing", "queued"]})
+        threads, total = page["threads"], page["total"]
+        if not isinstance(threads, list) or type(total) is not int or total != len(threads):
+            raise ValueError("malformed thread list")
+        receipts = stall_receipts()
+        reviews = {tid for key, tid in receipts.items() if key.startswith(("gate:", "prereview:", "vote:"))}
+        builders = {tid for key, tid in receipts.items() if key.startswith(("ticket:", "fix:", "check:", "continue:"))}
+        active = {thread["threadId"] for thread in threads}
+        live = sum(t["threadId"] in builders or (t["threadId"] not in reviews and is_builder_thread_candidate(t)) for t in threads)
+        queue = read_queue()
+        pending = {str(i["id"]): i["args"] for i in queue["items"] if i["tool"] == "t3_thread_launch" and i["args"].get("taskType") not in _NON_BUILDER_TYPES}
+        classes, owners = queue.get("reservedClass", {}), queue.get("reservedThreads", {})
+        occupied = {k for k in queue.get("reserved", {}) if classes.get(k) != "review"
+                    and (not (owner := owners.get(k)) or owner.startswith("launch:") and owner[7:] not in active)}
+        queued = len(pending.keys() | occupied)
+        counts = Counter(model_list.identity({"instanceId": t.get("providerInstanceId"), "model": t.get("model")}) for t in threads)
+        counts.update(model_list.identity(args.get("modelSelection")) for args in pending.values())
+        room = max(0, LANE_FLOOR - live - queued)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"FLOOR TOPUP skipped: cannot read live counts or queued launches ({type(exc).__name__})")
+    for (repo, number), (_, head, key, thread, message, title, isolated) in sorted(
+            fixes.items(), key=lambda row: (row[1][0], row[0][1], row[0][0])):
+        if room and dispatched >= room:
+            break
+        with item_boundary(repo, number, ledger):
+            PASS_PRS.pop(repo, None)
+            pr, skip = pr_action_skip(repo, number)
+            if skip or (not room and key.startswith("check:") and pr.get("mergeable") != "CONFLICTING"
+                        and publisher_status(repo, pr) in ("missing", "pending", "error")):
+                continue
+            previous = ledger.get(key)
+            result = send(thread, message, title, ledger, key, repo=repo, pr_number=number, force_fresh=bool(room) or not isolated,
+                          worktree_only=isolated, expected_head=head, active_counts=counts if room else None)
+            dispatched += ledger.get(key) != previous
+            print(f"{CFG[repo]['key']:5} #{number} floor: {result}")
+    if room and dispatched:
+        journal.emit("floor_topup", "lane", live=live, queued=queued, dispatched=dispatched, floor=LANE_FLOOR)
+
+
 def run_pass(ledger):
     global SNAPSHOT, STALL_STATE
     ledger.pop("_item_failures", None)
@@ -3761,7 +3070,7 @@ def run_pass(ledger):
     if not isinstance(STALL_STATE, dict):
         STALL_STATE = {}
     state = STALL_STATE
-    swept = False
+    swept, floor_fixes = False, {}
     if recover_dead_runs is not _RECOVER_DEAD_RUNS: recover_dead_runs(ledger)
     def _lane_repo(repo, b, ledger):
         with item_boundary(repo, "lane", ledger):
@@ -3810,6 +3119,7 @@ def run_pass(ledger):
 
     lane_set, merge_set, busy_results, extra = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in LANE_REPOS]
     def _run_one_repo(repo, wl):
+        _WORKER_CANCEL.floor_fixes = floor_fixes if LANE_FLOOR and not DRY else None
         if recover_dead_runs is _RECOVER_DEAD_RUNS: recover_dead_runs(wl, [repo])
         got = []
         if repo in lane_set:
@@ -3831,6 +3141,7 @@ def run_pass(ledger):
     if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)): print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev); SNAPSHOT = SNAPSHOT if swept else board_snapshot(ledger, force=True)
     check_experiments(ledger)
     check_verify_fixes(ledger)
+    top_up_fixes(ledger, {key: args for key, args in floor_fixes.copy().items() if key[0] in busy_results})
 
     if item_failure_summary(ledger):
         raise RuntimeError(f"lane pass completed with {ledger['_item_failures']} item failures")
@@ -3901,11 +3212,13 @@ def daily_scorecard(ledger):
 
 
 def main():
-    global CFG
+    global CFG, LANE_FLOOR
     STALL_EVENTS.clear()
     ledger = load_ledger()
     with open("/Users/shyamsivakumar/.coordinator/tickets.json") as handle:
-        CFG = json.load(handle)["repos"]
+        config = json.load(handle)
+    CFG = config["repos"]
+    LANE_FLOOR = floor if type(floor := (config.get("lanes") or {}).get("floor", 10)) is int and floor >= 0 else 10
     before = None
     try:
         before = api_remaining()
