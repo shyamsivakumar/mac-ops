@@ -18,7 +18,13 @@ def instant(value):
 def report(paths, start, cutoff, end, limit=10):
     rows = {'before': [], 'after': []}
     skipped = 0
+    seen = set()
     for path in paths:
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
         with open(path, encoding='utf-8') as source:
             for line in source:
                 try:

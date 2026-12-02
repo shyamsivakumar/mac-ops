@@ -24,7 +24,7 @@ class CacheHitReportTest(unittest.TestCase):
             path.write_text(content)
             args = ['report', '--start', '2026-12-01T00:00:00Z', '--cutoff',
                     '2026-12-02T00:00:00Z', '--end', '2026-12-03T00:00:00Z',
-                    '--limit', '2', str(path)]
+                    '--limit', '2', str(path), str(path)]
             output = io.StringIO()
             with patch('sys.argv', args), contextlib.redirect_stdout(output):
                 self.assertEqual(report.main(), 0)
