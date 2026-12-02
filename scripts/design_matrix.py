@@ -7,7 +7,6 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 DIRS = ("coordinator/bin", "coordinator/overnight")
 BASELINE = "policy/design_matrix_baseline.json"
-PROGRAMS = {"coordq", "ticket", "overnight", "scorecard"}
 TIERS = (
     "journal merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs",
     "route models executor coordq turn_cap orb_bridge orb_dispatch handoff_check",
@@ -34,27 +33,61 @@ def git(root, *args):
 def sources(root, ref):
     listing = ("ls-tree", "-rz", "--name-only", ref) if ref else ("ls-files", "-z", "-co", "--exclude-standard")
     for path in map(Path, filter(None, git(root, *listing, "--", *DIRS).decode().split("\0"))):
-        if any(part.startswith(".") for part in path.parts) or path.suffix not in {".py", ""} or (not ref and not (root / path).exists()):
-            continue
-        data = git(root, "show", f"{ref}:{path}") if ref else (root / path).read_bytes()
-        if path.suffix or path.name in PROGRAMS or (data.startswith(b"#!") and b"python" in data.partition(b"\n")[0]):
-            yield path, ast.parse(data, filename=str(path))
+        if path.suffix in {".py", ""} and not any(part.startswith(".") for part in path.parts) and (ref or (root / path).exists()):
+            data = git(root, "show", f"{ref}:{path}") if ref else (root / path).read_bytes()
+            if path.suffix or path.name in {"coordq", "ticket", "overnight", "scorecard"} or (data.startswith(b"#!") and b"python" in data.partition(b"\n")[0]):
+                yield path, ast.parse(data, filename=str(path))
 
 def words(node):
     return {atom.value for atom in ast.walk(node) if isinstance(atom, ast.Constant) and isinstance(atom.value, str)}
 
-def calls(tree):
-    nodes = list(ast.walk(tree))
-    bindings, aliases = defaultdict(list), {}
+def assignments(nodes):
+    bindings = defaultdict(list)
     for node in nodes:
-        if isinstance(node, ast.Assign):
-            for target in (target for target in node.targets if isinstance(target, ast.Name)):
-                bindings[target.id].append(node.value)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id].append(node.value)
+    return bindings
+
+def python_program(arguments, values):
+    remaining = iter(arguments)
+    for entry in remaining:
+        option = entry.value if isinstance(entry, ast.Constant) and isinstance(entry.value, str) else ""
+        if option == "-m":
+            return {module.replace(".", "/") for module in values(next(remaining, ast.Constant("")))}
+        if option in {"-", "-c"}:
+            break
+        if option in {"-X", "-W", "--check-hash-based-pycs"}:
+            next(remaining, None)
+        elif not option.startswith("-"):
+            return values(entry)
+    return set()
+
+def calls(tree, exports):
+    nodes = list(ast.walk(tree))
+    bindings, aliases = assignments(nodes), {}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            aliases.update({alias.asname or alias.name: f"{node.module}.{alias.name}" for alias in node.names})
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             aliases.update({alias.asname: alias.name for alias in node.names if alias.asname})
+
+    def canonical(name):
+        head, dot, tail = name.partition(".")
+        return ".".join((aliases.get(head, head) + dot + tail).split(".")[-2:])
+
     def values(node):
-        return words(node) | {value for atom in ast.walk(node) if isinstance(atom, ast.Name)
-                              for bound in bindings.get(atom.id, ()) for value in words(bound)}
+        exprs = [node]
+        for atom in ast.walk(node):
+            if isinstance(atom, ast.Name):
+                exprs.extend(bindings.get(atom.id, ()))
+        refs = {canonical(ast.unparse(atom)) for expr in exprs for atom in ast.walk(expr)
+                if isinstance(atom, (ast.Name, ast.Attribute))}
+        files = {ref.removesuffix(".__file__") for ref in refs if ref.endswith(".__file__")}
+        imported = {value for ref in refs for value in exports.get(ref, ())}
+        return files | imported | {value for expr in exprs for value in words(expr)}
 
     for node in nodes:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -62,20 +95,19 @@ def calls(tree):
             yield "import", {prefix} | {f"{prefix}/{alias.name.replace('.', '/')}" for alias in node.names}
         if not isinstance(node, ast.Call):
             continue
-        head, dot, suffix = ast.unparse(node.func).partition(".")
-        name = aliases.get(head, head) + dot + suffix
+        name = canonical(ast.unparse(node.func))
         method = name.rsplit(".", 1)[-1]
         args, keywords = node.args, {kw.arg: kw.value for kw in node.keywords}
-        if method in {"SourceFileLoader", "spec_from_file_location", "import_module", "run_path"}:
-            yield "import", {value.replace(".", "/") if method == "import_module" else value
-                             for arg in args[-1:] for value in values(arg)}
+        if args and method in {"SourceFileLoader", "spec_from_file_location", "import_module", "run_path"}:
+            loaded = values(args[-1])
+            yield "import", {value.replace(".", "/") for value in loaded} if method == "import_module" else loaded
         arg = args[0] if args else keywords.get("args")
         if method in RUN and arg is not None:
             for cmd in bindings[arg.id] if isinstance(arg, ast.Name) else (arg,):
                 parts = cmd.elts if isinstance(cmd, (ast.List, ast.Tuple)) else [cmd]
                 programs = {Path(value.split()[0]).name for part in parts[:1] for value in values(part) if value.strip()}
                 if "sys.executable" in map(ast.unparse, parts[:1]) or any(name.startswith("python") for name in programs):
-                    programs = {value.replace(".", "/") if "-m" in words(cmd) else value for part in parts[1:] for value in words(part)}
+                    programs = python_program(parts[1:], values)
                 yield "subprocess", programs
                 if ("coordq" in programs and "start" in words(cmd)) or ("t3mcp" in programs and "t3_thread_launch" in words(cmd)):
                     yield "writer", {"T3 launch"}
@@ -98,10 +130,12 @@ def calls(tree):
 
 def measure(root=ROOT, ref=None):
     trees = {path: tree for path, tree in sources(root, ref) if path.name != "selftest.py" and "proofs" not in path.parts}
-    modules = defaultdict(set)
-    for path in trees:
+    modules, exports = defaultdict(set), defaultdict(set)
+    for path, tree in trees.items():
         modules[path.stem].add(path)
-    return {(kind, path, target) for path, tree in trees.items() for kind, names in calls(tree)
+        for name, expressions in assignments(tree.body).items():
+            exports[f"{path.stem}.{name}"].update(value for expr in expressions for value in words(expr))
+    return {(kind, path, target) for path, tree in trees.items() for kind, names in calls(tree, exports)
             for name in names for target in ({name} if kind == "writer" else modules.get(Path(name).stem, ()))}
 
 def tier(path):
@@ -114,7 +148,7 @@ def violations(rows):
 
 if __name__ == "__main__":
     rows = measure()
-    for kind, source, target in sorted(rows):
-        print(f"{kind:10} {tier(source)} -> {tier(target) if kind != 'writer' else 'state'}  {source} -> {target}")
+    print(*(f"{kind:10} {tier(source)} -> {tier(target) if kind != 'writer' else 'state'}  {source} -> {target}"
+            for kind, source, target in sorted(rows)), sep="\n")
     findings = violations(rows)
     print(f"{len(findings)} violations", *sorted(findings), sep="\n")
