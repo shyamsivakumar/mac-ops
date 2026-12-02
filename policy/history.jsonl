@@ -1,1 +1,2 @@
 {"id": "turn_cap-1", "trigger": "MO-1463 progress cut (#1432)", "expected_outcome": "fewer hours lost than the 45-min wall cap", "before_metric": 14.602, "after_metric": 14.302, "version": 1, "rollback_id": "turn_cap-v0", "accepted": true}
+{"id": "turn_cap-2", "trigger": "MO-1479 learned silence limits", "expected_outcome": "zero healthy cuts and fewer held-out hours lost", "before_metric": 14.443, "after_metric": 14.39, "version": 2, "rollback_id": "turn_cap-1", "accepted": true, "learned": {"model_turn": 748, "gh": 341, "git": 604}}
