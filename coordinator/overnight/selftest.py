@@ -7397,6 +7397,7 @@ EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "wo
 
 
 def main():
+    import lane_driver as lane
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
     failed = False
     try:
@@ -7408,7 +7409,8 @@ def main():
         return 1
     with patch.object(subprocess, "run", side_effect=AssertionError("live subprocess forbidden")), \
          patch.object(subprocess, "Popen", side_effect=AssertionError("live process forbidden")), \
-         fixture_models():
+         fixture_models(), patch.object(lane, "watch_merges", side_effect=lambda: set(lane.CFG)), \
+         patch.object(lane, "claim_options", return_value=[]):
         for name, evaluate in EVALS.items():
             try:
                 with contextlib.redirect_stdout(io.StringIO()):

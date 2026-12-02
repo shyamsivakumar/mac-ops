@@ -39,6 +39,7 @@ import gate_policy
 import gate_score
 import gate_vote
 import journal
+import merge_watch
 import verify_fix
 from gate_policy import (LANE_REPOS, MERGE_REPOS, complete_pass, merge_mode, parse_verdict,
                          read_verdict, report_for_builder)
@@ -743,20 +744,6 @@ def journal_once(event, repo, number, head, ledger, key, **fields):
         journal_event(event, repo, number, head, **fields)
 
 
-def journal_has_merged(repo, number):
-    return any(row.get("event") in ("merged", "merged_outside_lane") and row.get("repo") == repo
-               and row.get("pr") == number for row in journal.recent_rows())
-
-
-def journal_merged(repo, number, head, ledger, **fields):
-    event = fields.pop("event", "merged")
-    key = f"journal-merged:{repo}#{number}"
-    if DRY or key in ledger or journal_has_merged(repo, number):
-        return
-    ledger[key] = event
-    journal_event(event, repo, number, head, **fields)
-
-
 def classify_failure(report, size, prev_lines):
     if size == "recut":
         return "size"
@@ -1115,6 +1102,18 @@ def branch_on_origin(repo, branch):
     return bool(listing.strip())
 
 
+def claim_options(repo, number, pr, owner):
+    head, base = pr.get("headRefOid"), pr.get("baseRefName")
+    paths = pr_paths(repo, number, pr.get("changedFiles"))
+    current = read_json(["gh", "pr", "view", str(number), "-R", repo,
+                         "--json", "headRefOid,baseRefName,state"], fresh=True)
+    if paths is None or not head or not base or current != {"headRefOid": head, "baseRefName": base, "state": "OPEN"}:
+        raise ValueError("PR head, base or files could not be verified")
+    refs = re.findall(r"\bRefs #(\d+)", pr.get("body") or "")
+    ticket = next((ref for ref in refs if issue_record(SNAPSHOT, repo, ref) is not None), refs[0] if refs else number)
+    return ["--claim", json.dumps([f"{repo}#{ticket}", paths, owner, number, head, base])]
+
+
 def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
          worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None):
     """Send work to a thread, or start a fresh one when it cannot take it.
@@ -1211,11 +1210,18 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         options = ["--priority", str(priority)]
     if DRY:
         return f"DRY {lkey}: {json.dumps(workspace) if workspace else 'send existing thread'}"
+    if pr is not None:
+        try:
+            options += claim_options(repo, pr_number, pr, lkey)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return f"skip {lkey}: claims: {exc}"
     try:
         receipt = run([COORDQ, "start", json.dumps(args), *options]).strip()
     except subprocess.CalledProcessError as exc:
         if duplicate_refusal(exc):
             return f"skip {lkey}: the queue already holds this message"
+        if (detail := (exc.stderr or "").strip()).startswith("claims:"):
+            return f"skip {lkey}: {detail}"
         raise
     if not receipt:
         raise RuntimeError(f"Empty dispatch receipt for {lkey}")
@@ -3060,11 +3066,39 @@ def top_up_fixes(ledger, fixes):
         journal.emit("floor_topup", "lane", live=live, queued=queued, dispatched=dispatched, floor=LANE_FLOOR)
 
 
+def watch_merges():
+    seen, now = {}, time.time()
+    floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - merge_watch.LOOKBACK * 86400))
+    def fetch(cmd, *, timeout, **_):
+        try:
+            result = gh_gateway.run(cmd, timeout=timeout, limit=API_FLOOR, caller_name=LANE_CALLER)
+            if not result.returncode and isinstance(rows := json.loads(result.stdout), list) and len(rows) < merge_watch.LIMIT:
+                seen[cmd[4]] = {(cmd[4], int(row["number"])) for row in rows if row["mergedAt"] >= floor}
+            return result
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(str(exc)) from exc
+    state = os.environ.get("COORD_MERGE_WATCH_STATE") or (
+        os.path.join(os.environ["COORD_JOURNAL_DIR"], "merge-watch-cursors.json")
+        if "COORD_JOURNAL_DIR" in os.environ else merge_watch.STATE)
+    try:
+        merge_watch.run_watch(state_path=state, repos=CFG, dry_run=DRY, now=now, run=fetch)
+        merged = {(row.get("repo"), row.get("pr")) for row in journal.recent_rows(now)
+                  if isinstance(row, dict) and row.get("event") == "merged"}
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        print(f"merge_watch: {exc}")
+        return set()
+    ready = {repo for repo, expected in seen.items() if DRY or expected <= merged}
+    for repo in seen.keys() - ready:
+        print(f"merge_watch: {repo}: merged rows still missing")
+    return ready
+
+
 def run_pass(ledger):
     global SNAPSHOT, STALL_STATE
     ledger.pop("_item_failures", None)
     PASS_PRS.clear()
     PASS_WORKTREES.clear()
+    watched = watch_merges() if CFG else set()
     watchdog()
     drift_ff(ledger)
     if not isinstance(STALL_STATE, dict):
@@ -3119,6 +3153,7 @@ def run_pass(ledger):
 
     lane_set, merge_set, busy_results, extra = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in LANE_REPOS]
     def _run_one_repo(repo, wl):
+        _WORKER_CANCEL.merge_watch_ready = repo in watched
         _WORKER_CANCEL.floor_fixes = floor_fixes if LANE_FLOOR and not DRY else None
         if recover_dead_runs is _RECOVER_DEAD_RUNS: recover_dead_runs(wl, [repo])
         got = []

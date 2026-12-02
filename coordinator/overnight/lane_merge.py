@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from lane_driver import (
         CFG, DRY, LANDED_ELSEWHERE, LIVE_THREAD_STATUSES, LOOP_RELEASE_LABEL, LOOP_REPO,
-        MERGE_WAIT_PASSES, PASS_PRS, SNAPSHOT, _check_cancelled, clear_gate_round_decision,
+        MERGE_WAIT_PASSES, PASS_PRS, SNAPSHOT, _WORKER_CANCEL, _check_cancelled, clear_gate_round_decision,
         close_check, close_failed_item, fail_size, fast_forward_main, gate_policy,
-        gate_split_decision, gate_verdict, issue_record, journal_merged,
+        gate_split_decision, gate_verdict, issue_record, journal,
         journal_once, journal_verdict, loop_merge_item, manual_merge_ask, merge_mode,
-        merge_on_reviewed_base, merge_wait_item, merged_without_gate_item, pr_action_skip,
+        merge_on_reviewed_base, merge_watch, merge_wait_item, merged_without_gate_item, pr_action_skip,
         prompt_paths, prompt_pull,
         publish_decision, publisher_status, read_json, record_verify_fix, run, settle_dead_run,
         stall_receipts, t3, withdraw_decision,
@@ -138,12 +138,17 @@ def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
     # not introduce against the base this pass classified. The base and
     # head are read again inside the merge step, as close to the merge as
     # the merge can be guarded: a pull request that moved merges nothing.
+    if (not getattr(_WORKER_CANCEL, "merge_watch_ready", True)
+            or not journal.emit("merge_intent", "lane", repo=repo, pr=number, head=head, base=base)):
+        return f"#{number}: merge_watch unavailable, no merge until it is"
     merged, note = merge_on_reviewed_base(repo, number, head, base)
     landed = LANDED_ELSEWHERE.pop((repo, number, head), None)
     if merged or landed:
-        journal_merged(repo, number, head, ledger,
-                       thread=gate["threadId"], base=base, landed_base=landed or base,
-                       **({"prompt": True} if prompt == prompt_paths.HOLD else {}))
+        fields = {"path": "lane", "thread": gate["threadId"], "base": base, "landed_base": landed or base,
+                  "verdict": "PASS", **({"prompt": True} if prompt == prompt_paths.HOLD else {})}
+        if not merge_watch.emit_merged_once(repo, number, head, int(issue) if issue else None, fields):
+            print(f"merge_watch: #{number} write unconfirmed, the next pass reconciles it")
+            return note
     if not merged:
         return note
     close_after_merge(repo, number, head, issue, gate, ledger)
@@ -242,7 +247,6 @@ def settle_merged_prs(repo, ledger):
         found = re.search(r"\bRefs #(\d+)", pr.get("body") or "")
         ticketed = found and issue_record(SNAPSHOT, repo, found.group(1)) is not None
         if not ticketed:
-            journal_merged(repo, number, head, ledger, event="merged_outside_lane", ticket=None)
             continue
         if lkey in ledger:
             if ledger[lkey] == "closed":
@@ -254,9 +258,6 @@ def settle_merged_prs(repo, ledger):
         verdict, gate, _ = gate_verdict(repo, number, head, pr["baseRefName"], ledger)
         if verdict == "running":
             continue
-        journal_merged(repo, number, head, ledger, event="merged_outside_lane",
-                       thread=gate["threadId"] if gate else None, verdict=verdict,
-                       ticket=found.group(1))
         if verdict == "PASS":
             if close_after_merge(repo, number, head, found.group(1), gate, ledger, merged_at=pr.get("mergedAt")):
                 print(f"{CFG[repo]['key']:5} #{number}: merged earlier, ticket closed and main fast-forwarded")

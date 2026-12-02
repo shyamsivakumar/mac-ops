@@ -26,6 +26,7 @@ def _load_script(name, relpath):
     spec = importlib.util.spec_from_loader(name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    mod.watch_merges = lambda: set(mod.CFG)
     return mod
 
 

@@ -18,6 +18,7 @@ from gate_bar import GATE_BAR
 from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, code_size,
                          has_shyam_review_label, is_deletion_only, is_new_web_only, merge_mode,
                          minor_only_pass, parse_verdict, partial_state, verdict)
+import claims
 import close_check
 import lane_briefs
 from pr_refs import pr_ticket_refs
@@ -199,16 +200,21 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
     queued = {step["args"].get("clientRequestId") or f"coordq:{item['id']}:{remaining}" for item in queue["items"]
               for remaining, step in enumerate(reversed([*item.get("pre", []), item]))
               if step["tool"] == "t3_thread_launch"}
+    waiting = {item["id"] for item in queue["items"]}
     retry = {key for key, record in attempts.items() if record.get("outcome")}
     finished, changed = set(), False
     for key, record in attempts.items():
         if key in retry or (snapshot is not None and snapshot.get(key) != record):
+            continue
+        if record.get("claim") and record["fields"]["item"] in waiting:
             continue
         thread = record.get("thread") or LAST_ACTIVE_REQUESTS.get(key)
         if thread in active or thread in statuses:
             record.update(thread=thread, checked=time.time_ns())
             changed = True
         outcome = statuses.get(thread) if thread else ("failed" if record.get("rejected") and key not in queued else None)
+        if record.get("claim") and not record.get("submitted"):
+            outcome = "cancelled"
         if thread in active or outcome not in TERMINAL_STATUSES:
             continue
         record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
@@ -219,13 +225,20 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
     receipts = launch_events(review) if review else set()
     for key in retry | finished:
         record = attempts[key]
-        if (key, "attempt_ended") not in receipts:
+        if record.get("submitted", True) and (key, "attempt_ended") not in receipts:
             if not (record.get("logged") or (key, "attempt_started") in receipts):
                 if not journal.emit("attempt_started", "coordq", **record["fields"]):
                     continue
             if not journal.emit("attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
                                 thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
                 continue
+        if record.get("claim"):
+            try:
+                claims.release(record["claim"])
+            except claims.Refused as exc:
+                if not str(exc).startswith("no live claim with ID "):
+                    log(f"claims: {exc}")
+                    continue
         del attempts[key]
         changed = True
     return changed
@@ -1253,8 +1266,6 @@ def reconcile_reservations(queue, active, statuses=None, snapshot=None, attempt_
             log(f"EXPIRED reservation #{key} after {int(RESERVATION_TIMEOUT)}s")
         elif finished:
             log(f"released reservation #{key}: thread {thread} is {known[thread]}")
-            journal.emit("thread_ended", "coordq", item=int(key.split(":")[0]), thread=thread,
-                         status=known[thread])
         reserved.pop(key)
         threads.pop(key, None)
         queue.get("reservedClass", {}).pop(key, None)
@@ -1411,6 +1422,23 @@ def _drain_loop(q_lock):
         q_lock.__exit__(None, None, None)
         item, steps, saturated = None, None, 0
         for candidate in candidates:
+            if candidate.get("claim"):
+                claim_id, repo, number, head, base = candidate["claim"]
+                try:
+                    pr, = gh_json(f"repos/{repo}/pulls/{number}", fresh=True)
+                    current = (pr["state"], pr["head"]["sha"], pr["base"]["ref"])
+                    valid = any(r["data"]["claim_id"] == claim_id for r in claims.live())
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                    log(f"claims: #{candidate['id']} deferred: {exc}")
+                    continue
+                if not valid or current != ("open", head, base):
+                    with Lock(True):
+                        latest = load()
+                        for queued_item in latest["items"]:
+                            if queued_item["id"] == candidate["id"]:
+                                queued_item.update(attempts=MAX_ATTEMPTS, last_error="PR moved or claim expired")
+                        save(latest)
+                    continue
             try:
                 raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"])}
                        for s in candidate.get("pre", []) + [{"tool": candidate["tool"], "args": candidate["args"]}]]
@@ -1470,15 +1498,21 @@ def _drain_loop(q_lock):
                 save(queue)
                 return
             call_err, attempt, uncertain = None, None, False
-            if step["tool"] == "t3_thread_launch":
+            if step["tool"] == "t3_thread_launch" or item.get("claim"):
                 args = step["args"]
                 request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
-                step["args"] = {**args, "clientRequestId": request}
+                if step["tool"] == "t3_thread_launch":
+                    step["args"] = {**args, "clientRequestId": request}
                 attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
                 attempt = attempts.get(request)
-                uncertain = attempt is not None and not attempt.pop("rejected", False)
+                uncertain = attempt is not None and attempt.get("submitted", True) and not attempt.pop("rejected", False)
                 if attempt is None:
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
+                if not attempt.get("submitted", True):
+                    attempt["fields"]["started"] = time.time()
+                attempt["submitted"] = True
+                if step["tool"] == "t3_thread_send":
+                    attempt["thread"] = args["threadId"]
                 save(queue)
             with _unlocked(q_lock):
                 if attempt is not None and not attempt.get("logged"):
@@ -2063,6 +2097,21 @@ def cmd_start(a, sync_drain=True):
         if parsed:
             dropped = (drop_older_heads(queue, explicit, item["id"])
                        if fresh == parsed[3] else 0)
+        if scope := getattr(a, "claim", None):
+            try:
+                ref, files, owner, number, head, base = json.loads(scope)
+                for pending in (queue.get(LAUNCH_ATTEMPTS) or {}).values():
+                    if pending.get("claim_ref") == ref and pending["claim_expires_at"] > time.time():
+                        raise claims.Refused(f"{ref} held by {pending['claim_owner']}")
+                claim = claims.claim(ref, files, owner, 4 * 3600, None)["data"]
+                claim_id = claim["claim_id"]
+            except (claims.Refused, TypeError, ValueError, AttributeError) as exc:
+                refuse_start(f"claims: {exc}", args, tool, label)
+            item["claim"] = [claim_id, ref.split("#")[0], number, head, base]
+            request = request_id or f"coordq:{item['id']}:0"
+            queue.setdefault(LAUNCH_ATTEMPTS, {})[request] = {
+                "claim": claim_id, "claim_ref": ref, "claim_owner": owner, "claim_expires_at": claim["expires_at"],
+                "fields": launch_fields(item["id"], args, request), "submitted": False}
         save(queue)
         if parsed:
             journal.emit("older_heads", "coordq", item=item["id"], title=label, dropped=dropped,
@@ -5302,6 +5351,7 @@ def main():
     s.add_argument("--title")
     s.add_argument("--priority", type=int, default=0)
     s.add_argument("--tool")
+    s.add_argument("--claim")
     s.add_argument("--action-key",
                    help="the board action key this item carries, as action:owner/repo#number:head. "
                         "The key is held by one queue item, so a second item with the same key is refused.")
