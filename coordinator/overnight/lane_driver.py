@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import argparse
+from collections import Counter
 import contextlib
 import io
 import math, threading
@@ -56,6 +57,7 @@ SCORECARD_MAX_SECONDS = 600
 SCORECARD_TRIES = 3
 LEDGER = "/Users/shyamsivakumar/Code/coordinator/loop/lanes-ledger.json"
 CFG = {}
+LANE_FLOOR = 10
 QUEUE_DIR = os.environ.get("COORDQ_DIR", "/Users/shyamsivakumar/Code/coordinator/queue")
 RECEIPTS = os.path.join(QUEUE_DIR, "dispatch-receipts.json")
 QUEUE = os.path.join(QUEUE_DIR, "queue.json")
@@ -126,7 +128,7 @@ def read_json(cmd, fresh=False):
 
 LOOP_RELEASE_LABEL = "merge:human-ok"
 LOOP_REPO = "shyamsivakumar/mac-ops"
-PR_FIELDS = "number,state,headRefOid,headRefName,baseRefName,body,mergeable,isDraft,statusCheckRollup,changedFiles,labels,additions,deletions"
+PR_FIELDS = "number,createdAt,state,headRefOid,headRefName,baseRefName,body,mergeable,isDraft,statusCheckRollup,changedFiles,labels,additions,deletions"
 OPEN_PR_LIMIT = 200
 PASS_PRS = {}
 PASS_WORKTREES = set()
@@ -1120,7 +1122,8 @@ def branch_on_origin(repo, branch):
     return bool(listing.strip())
 
 
-def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None, worktree_only=False, force_fresh=False):
+def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
+         worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None):
     """Send work to a thread, or start a fresh one when it cannot take it.
 
     With `worktree_only` the work belongs in a worktree of its own: a
@@ -1134,15 +1137,38 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         pr, skip = pr_action_skip(repo, pr_number)
         if skip:
             return skip
+        if expected_head and (pr.get("headRefOid") != expected_head or pr.get("isDraft")):
+            return f"skip {lkey}: PR head or draft status changed"
+        if expected_head and lkey.startswith("check:") and pr.get("mergeable") != "CONFLICTING":
+            status = publisher_status(repo, pr)
+            if status == "success" or status is None and f"Builder check: PASS {expected_head}" in (pr.get("body") or ""):
+                return f"skip {lkey}: PR check already passed"
+        if expected_head and (issue := builder_thread(repo, pr.get("body") or "")[0]):
+            ticket = read_json(["gh", "issue", "view", issue, "-R", repo, "--json", "state,labels"], fresh=True)
+            if ticket.get("state") != "OPEN" or issue_held(ticket):
+                return f"skip {lkey}: ticket already held or closed"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
         return f"already done {lkey}"
     if dropped_id:
         force_fresh = True
+    fixes = getattr(_WORKER_CANCEL, "floor_fixes", None)
+    if fixes is not None and pr and lkey.startswith(("fix:", "check:")):
+        fixes[repo, pr_number] = (pr.get("createdAt", ""), pr["headRefOid"], lkey, thread_id, message, title, worktree_only)
+        return f"deferred {lkey} for the floor"
     thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
-    fixer = model_list.first_available("fix")
+    def eligible(entry):
+        selection = entry["selection"]
+        model = selection["model"]
+        effective = orb_bridge.amp_model(selection, explicit=True, list_name="fix")[0] if excluded_models and orb_bridge.is_amp_thread(thread_id) else model
+        return (effective and model.split("/")[-1] not in excluded_models and effective.split("/")[-1] not in excluded_models
+                and model_list.load_of(entry, active_counts) < entry.get("maxConcurrent", math.inf))
+    if excluded_models or active_counts is not None:
+        fixer = model_list.first_available("fix", active_counts=active_counts, allow=eligible)
+    else:
+        fixer = model_list.first_available("fix")
     if fixer is None:
-        return f"skip {lkey}: every fix model is blocked"
+        return f"skip {lkey}: no eligible fix model available"
     for attached in thread.get("pullRequests") or []:
         if attached.get("repository") == repo and attached.get("number"):
             _, skip = pr_action_skip(repo, attached["number"])
@@ -1202,11 +1228,13 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         raise RuntimeError(f"Empty dispatch receipt for {lkey}")
     out = receipt.splitlines()[-1]
     ledger[lkey] = out
+    if active_counts is not None:
+        active_counts[model_list.identity(fixer["selection"])] += 1
     if workspace and workspace["type"] == "existing_worktree":
         PASS_WORKTREES.add(workspace["worktreePath"])
-    if lkey.startswith("fix:"):
+    if lkey.startswith("fix:") or excluded_models:
         queued_item = re.search(r"#(\d+)", out)
-        journal.emit("fix_sent", "lane", thread=thread_id if sendable else None,
+        journal.emit("fix_resent" if excluded_models else "fix_sent", "lane", thread=thread_id if sendable else None,
                      item=int(queued_item[1]) if queued_item else None,
                      rerouted_from=None if sendable else thread_id,
                      model=fixer["selection"]["model"], **journal.parse_request_id(lkey))
@@ -2324,6 +2352,51 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     return f"#{number} prereview fix: " + send(builder, msg, message_title(repo, number, "pre-review findings", head), ledger, sent, pr_number=number)
 
 
+def latest_fixer(receipts, key):
+    retries = [k for k in receipts if k.startswith(key + ":retry") and k[len(key) + 6:].isdigit()]
+    return receipts.get(max(retries, key=lambda k: int(k[len(key) + 6:]), default=key))
+
+
+def read_queue():
+    try:
+        return json.loads(Path(QUEUE).read_text())
+    except FileNotFoundError:
+        return {"items": []}
+
+
+def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
+    key = f"continue:{repo}#{number}:{head}"
+    retry = f"{key}:resend"
+    second, dropped = receipts.get(retry), dropped_ledger_item(ledger.get(retry))
+    thread_id = second or (None if dropped else latest_fixer(receipts, key) or latest_fixer(receipts, fix_key))
+    if not dropped and (not thread_id or (retry in ledger and not second)):
+        return f"skip #{number}: fixer is queued or has no dispatch receipt"
+    legacy_id = re.search(r"#(\d+)", str(ledger.get(key, "")))
+    if legacy_id and not (second or dropped) and any(row["id"] == int(legacy_id[1]) for row in read_queue()["items"]):
+        return f"skip #{number}: continuation is still queued"
+    thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
+    status = thread.get("status")
+    if not dropped and status not in ("completed", "interrupted", "failed"):
+        return f"skip #{number}: gate findings for this head are already with the fixer ({status})"
+    if second or dropped:
+        card = f"fix-idle:{repo}#{number}"
+        if not DRY and ledger.get(card) != head:
+            item = {"id": f"lane-fix-idle-{CFG[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
+                    "title": f"{repo}#{number} needs its owner to finish the fixes on {head[:8]}",
+                    "why": "The replacement fixer ended or failed to launch before the PR head changed."}
+            if publish_decision(item) == "wrote":
+                ledger[card] = head
+                journal_event("fix_idle", repo, number, head, thread=thread_id)
+        return f"#{number}: replacement fixer ended without a new head"
+    recorded_model = (receipts.get(f"model:{thread_id}") or {}).get("model")
+    models = {model.split("/")[-1] for model in (thread.get("model"), recorded_model) if model}
+    if not models:
+        return f"skip #{number}: the last fixer's model is unknown"
+    return f"#{number} resend: " + send(thread_id, message, message_title(repo, number, "continue", head), ledger,
+                                        retry, repo=repo, pr_number=number, force_fresh=True, worktree_only=True,
+                                        excluded_models=models, expected_head=head)
+
+
 def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if repo not in LANE_REPOS and not (allow_merge_repo and repo in MERGE_REPOS):
         return None
@@ -2370,7 +2443,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     check_ok = status == "success" if status else f"Builder check: PASS {head}" in body
     if closed and (pr.get("mergeable") == "CONFLICTING" or not check_ok):
         return None
-    if status in ("missing", "pending", "error") and pr.get("mergeable") != "CONFLICTING":
+    if (status in ("missing", "pending", "error") and pr.get("mergeable") != "CONFLICTING"
+            and getattr(_WORKER_CANCEL, "floor_fixes", None) is None):
         return f"#{number}: srw/agent-check is {status} on head {head}, waiting, no merge until it is success"
     if pr.get("mergeable") == "CONFLICTING" or not check_ok:
         why = "it conflicts with main" if pr.get("mergeable") == "CONFLICTING" else f"it has no passing check on head {head}"
@@ -2421,7 +2495,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return (owned_by_live_builder(repo, number, head, body, builder, ledger)
                 or herdr_build_card(repo, number, head, "the gate returned FAIL findings"))
     fix_key = f"fix:{repo}#{number}:{head}"
-    if verdict == "FAIL" and fix_key in ledger and not dropped_ledger_item(ledger[fix_key]):
+    if verdict == "FAIL" and fix_key in ledger and not re.search(r"#\d+", str(ledger[fix_key])):
         rc = stall_receipts()
         rk = sorted((k for k in rc if k.startswith(fix_key + ":retry")), key=lambda k: int(k.rsplit(":retry", 1)[1]) if k.rsplit(":retry", 1)[1].isdigit() else 0)
         fixer_id = rc.get(rk[-1]) if rk else rc.get(fix_key)
@@ -2440,6 +2514,11 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                f"{check_step(repo, proof_path)}, push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. Do not run an extra self-gate loop. 45 minutes at most.\n\n"
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
+        receipts = stall_receipts()
+        recorded = latest_fixer(receipts, fix_key)
+        if ((fix_key in ledger or receipts.get(f"model:{recorded}")) and not dropped_ledger_item(ledger.get(fix_key))
+                or receipts.get(f"continue:{repo}#{number}:{head}:resend")):
+            return retry_idle_fixer(repo, number, head, msg, ledger, fix_key, receipts)
         return f"#{number} fix: " + send(builder or "", msg, message_title(repo, number, "gate findings", head), ledger, fix_key, pr_number=number, force_fresh=True)
     if gate_rounds_used(repo, number, ledger) and not waive_round_cap(repo, number, head, pr, ledger):
         # The pull request has used the three reviews the rule gives it.
@@ -3751,6 +3830,51 @@ def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
         print(f"VERIFY-FIX {repo}#{ticket}: {verdict} reopened={reopened} before={res.get('before_count')} after={res.get('after_count')}")
 
 
+def top_up_fixes(ledger, fixes):
+    if not fixes:
+        return
+    room = dispatched = 0
+    try:
+        page = t3("t3_thread_list", {"allProjects": True, "includeSubagents": False, "limit": 100,
+                                    "statuses": ["running", "starting", "preparing", "queued"]})
+        threads, total = page["threads"], page["total"]
+        if not isinstance(threads, list) or type(total) is not int or total != len(threads):
+            raise ValueError("malformed thread list")
+        receipts = stall_receipts()
+        reviews = {tid for key, tid in receipts.items() if key.startswith(("gate:", "prereview:", "vote:"))}
+        builders = {tid for key, tid in receipts.items() if key.startswith(("ticket:", "fix:", "check:", "continue:"))}
+        active = {thread["threadId"] for thread in threads}
+        live = sum(t["threadId"] in builders or (t["threadId"] not in reviews and is_builder_thread_candidate(t)) for t in threads)
+        queue = read_queue()
+        pending = {str(i["id"]): i["args"] for i in queue["items"] if i["tool"] == "t3_thread_launch" and i["args"].get("taskType") not in _NON_BUILDER_TYPES}
+        classes, owners = queue.get("reservedClass", {}), queue.get("reservedThreads", {})
+        occupied = {k for k in queue.get("reserved", {}) if classes.get(k) != "review"
+                    and (not (owner := owners.get(k)) or owner.startswith("launch:") and owner[7:] not in active)}
+        queued = len(pending.keys() | occupied)
+        counts = Counter(model_list.identity({"instanceId": t.get("providerInstanceId"), "model": t.get("model")}) for t in threads)
+        counts.update(model_list.identity(args.get("modelSelection")) for args in pending.values())
+        room = max(0, LANE_FLOOR - live - queued)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(f"FLOOR TOPUP skipped: cannot read live counts or queued launches ({type(exc).__name__})")
+    for (repo, number), (_, head, key, thread, message, title, isolated) in sorted(
+            fixes.items(), key=lambda row: (row[1][0], row[0][1], row[0][0])):
+        if room and dispatched >= room:
+            break
+        with item_boundary(repo, number, ledger):
+            PASS_PRS.pop(repo, None)
+            pr, skip = pr_action_skip(repo, number)
+            if skip or (not room and key.startswith("check:") and pr.get("mergeable") != "CONFLICTING"
+                        and publisher_status(repo, pr) in ("missing", "pending", "error")):
+                continue
+            previous = ledger.get(key)
+            result = send(thread, message, title, ledger, key, repo=repo, pr_number=number, force_fresh=bool(room) or not isolated,
+                          worktree_only=isolated, expected_head=head, active_counts=counts if room else None)
+            dispatched += ledger.get(key) != previous
+            print(f"{CFG[repo]['key']:5} #{number} floor: {result}")
+    if room and dispatched:
+        journal.emit("floor_topup", "lane", live=live, queued=queued, dispatched=dispatched, floor=LANE_FLOOR)
+
+
 def run_pass(ledger):
     global SNAPSHOT, STALL_STATE
     ledger.pop("_item_failures", None)
@@ -3761,7 +3885,7 @@ def run_pass(ledger):
     if not isinstance(STALL_STATE, dict):
         STALL_STATE = {}
     state = STALL_STATE
-    swept = False
+    swept, floor_fixes = False, {}
     if recover_dead_runs is not _RECOVER_DEAD_RUNS: recover_dead_runs(ledger)
     def _lane_repo(repo, b, ledger):
         with item_boundary(repo, "lane", ledger):
@@ -3810,6 +3934,7 @@ def run_pass(ledger):
 
     lane_set, merge_set, busy_results, extra = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in LANE_REPOS]
     def _run_one_repo(repo, wl):
+        _WORKER_CANCEL.floor_fixes = floor_fixes if LANE_FLOOR and not DRY else None
         if recover_dead_runs is _RECOVER_DEAD_RUNS: recover_dead_runs(wl, [repo])
         got = []
         if repo in lane_set:
@@ -3831,6 +3956,7 @@ def run_pass(ledger):
     if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)): print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev); SNAPSHOT = SNAPSHOT if swept else board_snapshot(ledger, force=True)
     check_experiments(ledger)
     check_verify_fixes(ledger)
+    top_up_fixes(ledger, {key: args for key, args in floor_fixes.copy().items() if key[0] in busy_results})
 
     if item_failure_summary(ledger):
         raise RuntimeError(f"lane pass completed with {ledger['_item_failures']} item failures")
@@ -3901,11 +4027,13 @@ def daily_scorecard(ledger):
 
 
 def main():
-    global CFG
+    global CFG, LANE_FLOOR
     STALL_EVENTS.clear()
     ledger = load_ledger()
     with open("/Users/shyamsivakumar/.coordinator/tickets.json") as handle:
-        CFG = json.load(handle)["repos"]
+        config = json.load(handle)
+    CFG = config["repos"]
+    LANE_FLOOR = floor if type(floor := (config.get("lanes") or {}).get("floor", 10)) is int and floor >= 0 else 10
     before = None
     try:
         before = api_remaining()
