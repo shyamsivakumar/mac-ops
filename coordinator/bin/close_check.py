@@ -29,6 +29,7 @@ _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
+import prompt_paths
 import proof_file
 
 GH_TIMEOUT = 60
@@ -36,6 +37,10 @@ PROOF_NAME = proof_file.PROOF_NAME
 MAC_OPS_REPO = "shyamsivakumar/mac-ops"
 SRW_REPO = "shyamsivakumar/strategy-replay-workbench"
 SRW_CHECK_CONTEXT = "srw/agent-check"
+MAC_OPS_CHECK_CONTEXT = "mo/agent-check"
+REVERT_TITLE = re.compile(r"^Revert #([1-9][0-9]*)(?:$|[: ])")
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+CHECKED_COMMIT = re.compile(r"(?m)^Checked commit: `([0-9a-f]{40})`$")
 COST_REPORT = "evidence/MO-1068/cost-report.md"
 # A cost note carries a value: "Cost:" on its own is a label without a
 # note, so it waives nothing.
@@ -580,6 +585,7 @@ PIPE_SPLIT = re.compile(r"(?<!\\)\|")
 # writes; the full header adds the detail the canonical template has.
 PROOF_HEADERS = (("check", "command", "result"),
                  ("check", "command", "result", "detail"))
+REVERT_PROOF_HEADERS = PROOF_HEADERS + (("check", "command", "result", "detail", "seconds"),)
 # A check recorded outside the table: a name, a colon, and a result.
 RESULT_LINE = re.compile(r"(?i)^(?:[-*+]\s+)?(?P<name>[^:]+?)\s*:\s*(?P<result>passed|failed|not run)\s*$")
 
@@ -599,7 +605,7 @@ def split_cells(line):
     return [cell.strip().replace("\\|", "|") for cell in PIPE_SPLIT.split(inner)]
 
 
-def proof_rows(text):
+def proof_rows(text, *, headers=PROOF_HEADERS):
     """Every check the proof file lists, with the result it recorded.
 
     A row that stops short of its result cell is still a check the file
@@ -639,7 +645,7 @@ def proof_rows(text):
         if cells and all(cell and set(cell) <= set("-: ") for cell in cells):
             continue
         name = cells[0] if cells else ""
-        if not header_seen and tuple(cell.lower() for cell in cells) in PROOF_HEADERS:
+        if not header_seen and tuple(cell.lower() for cell in cells) in headers:
             header_seen = True
             in_table = True
             continue
@@ -649,7 +655,7 @@ def proof_rows(text):
     return rows
 
 
-def item_checks(state, text):
+def item_checks(state, text, *, headers=PROOF_HEADERS):
     """Item 3: every check the proof file lists passed."""
     if state != proof_file.FOUND:
         item = {"item": "checks", "status": SKIPPED, "required": True,
@@ -657,7 +663,7 @@ def item_checks(state, text):
         if state != proof_file.MISSING:
             item["unknown"] = True
         return item
-    rows = proof_rows(text)
+    rows = proof_rows(text, headers=headers)
     if not rows:
         return {"item": "checks", "status": FAIL, "required": True,
                 "detail": "the proof file lists no check"}
@@ -828,6 +834,107 @@ def fetch_statuses(repo, head):
     return gh_json(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100"])
 
 
+def _revert_api(repo, endpoint):
+    return gh_json(["api", f"repos/{repo}/{endpoint}"])
+
+
+def _merge_base(repo, base, head):
+    if not all(FULL_SHA.fullmatch(ref) for ref in (base, head)):
+        raise ValueError("expected full commit SHAs")
+    comparison = _revert_api(repo, f"compare/{base}...{head}?per_page=1")
+    return comparison["merge_base_commit"]["sha"]
+
+
+def _tree_delta(before, after):
+    return {path: (before.get(path), after.get(path))
+            for path in prompt_paths.changed_paths(before, after)}
+
+
+def _inverse_revert(pr, repo, proof_path=None, checked=None):
+    match = REVERT_TITLE.match(pr.get("title") or "")
+    if not match:
+        return None
+    head = pr.get("headRefOid") or ""
+    trees = {}
+
+    def tree(ref):
+        if not FULL_SHA.fullmatch(ref):
+            raise ValueError("expected a full tree ref")
+        if ref not in trees:
+            listing = _revert_api(repo, f"git/trees/{ref}?recursive=1")
+            files = prompt_paths.tree_entries(listing)
+            if (files is None or listing["truncated"] is not False
+                    or len(files) != sum(row["type"] != "tree" for row in listing["tree"])
+                    or any(not kind or not mode or not FULL_SHA.fullmatch(sha)
+                           for kind, mode, sha in files.values())):
+                raise ValueError("incomplete commit tree")
+            trees[ref] = files
+        return trees[ref]
+
+    try:
+        number = int(match[1])
+        original = _revert_api(repo, f"pulls/{number}")
+        merged = original.get("merge_commit_sha") or ""
+        if original.get("merged") is not True or not FULL_SHA.fullmatch(merged):
+            return None
+        parent = _revert_api(repo, f"git/commits/{merged}")["parents"][0]["sha"]
+        inverse = _tree_delta(tree(merged), tree(parent))
+        base = tree(_merge_base(repo, pr["baseRefOid"], head))
+        tip = tree(head)
+        actual = _tree_delta(base, tip)
+        if inverse and actual == inverse:
+            return number, inverse, checked == head
+        if (checked and checked != head and actual.keys() == inverse.keys()
+                and tip.get(proof_path, ())[:2] == ("blob", "100644")
+                and _merge_base(repo, checked, head) == checked
+                and _tree_delta(tree(checked), tip).keys() == {proof_path}
+                and _tree_delta(base, tree(checked)) == inverse):
+            return number, inverse, True
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    return None
+
+
+def pure_revert_of(pr, repo=MAC_OPS_REPO):
+    """Return the merged PR number if this PR's pinned diff is its exact inverse."""
+    inverse = _inverse_revert(pr, repo)
+    return inverse[0] if inverse else None
+
+
+def _revert_receipt(text):
+    receipt_lines = {
+        "Command: `python3 scripts/mac_ops_fast_check.py`",
+        "Working tree clean when the checks ran: yes",
+        "Run result: passed",
+    }
+    checked = CHECKED_COMMIT.search(text or "")
+    if checked and receipt_lines <= set(text.splitlines()):
+        checks = item_checks(proof_file.FOUND, text, headers=REVERT_PROOF_HEADERS)
+        if checks["status"] == PASS:
+            return checked[1], checks
+    return None, None
+
+
+def _revert_proof(repo, head, path, state, change, status_reader):
+    if state == proof_file.MISSING and change and change[1] is None:
+        try:
+            statuses = (status_reader or fetch_statuses)(repo, head)
+            status = latest_status(statuses, MAC_OPS_CHECK_CONTEXT)
+            check_state = status.get("state") if status else "missing"
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+            check_state = "unreadable"
+        return tuple(
+            {"item": name, "status": PASS if check_state == "success" else FAIL,
+             "required": True, "unknown": check_state != "success",
+             "detail": f"{MAC_OPS_CHECK_CONTEXT} is {check_state} on {head}"}
+            for name in ("proof file", "checks")
+        )
+    if state == proof_file.FOUND:
+        state = proof_file.MISSING
+    return (item_proof(state, path, f"no passing full-check receipt for the revert at {path}"),
+            item_checks(state, None))
+
+
 def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     """Run the checklist on a merged pull request.
 
@@ -839,8 +946,9 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     """
     """Run the checklist on a merged pull request."""
     pull = gh_json(["pr", "view", str(pr), "-R", repo, "--json",
-                    "state,headRefOid,body,mergeCommit,title,changedFiles"])
-    merge = (pull.get("mergeCommit") or {}).get("oid") or pull["headRefOid"]
+                    "state,baseRefOid,headRefOid,body,mergeCommit,title,changedFiles"])
+    head = pull["headRefOid"]
+    merge = (pull.get("mergeCommit") or {}).get("oid") or head
     files, scope_files, files_error = fetch_files(repo, pr, pull.get("changedFiles"))
     number = issue if issue is not None else issue_of(pull.get("body"))
     body = ""
@@ -854,13 +962,26 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     state, text, proof_detail = proof_file.MISSING, None, ""
     is_mac_ops = (repo or "").lower() == MAC_OPS_REPO.lower()
     is_srw = (repo or "").lower() == SRW_REPO.lower()
+    revert = None
     if is_mac_ops:
-        if reader is None:
-            state, text = proof_file.fetch(repo, proof_path, merge)
-        else:
-            state, text = reader(proof_path, merge)
+        read = reader or (lambda path, ref: proof_file.fetch(repo, path, ref))
+        candidate = not files_error and REVERT_TITLE.match(pull.get("title") or "")
+        state, text = read(proof_path, head if candidate else merge)
+        if candidate:
+            checked, receipt_checks = _revert_receipt(text if state == proof_file.FOUND else None)
+            revert = _inverse_revert(pull, repo, proof_path, checked)
+            if revert and revert[1].keys() != set(scope_files):
+                revert = None
+            if not revert and head != merge:
+                state, text = read(proof_path, merge)
+            if revert:
+                _, changes, receipt_matches = revert
+                if receipt_matches:
+                    repo_items = (item_proof(state, proof_path), receipt_checks)
+                else:
+                    repo_items = _revert_proof(repo, head, proof_path, state, changes.get(proof_path),
+                                               status_reader)
     else:
-        head = pull["headRefOid"]
         statuses = (status_reader or fetch_statuses)(repo, head) if is_srw else []
         repo_items = (item_agent_check(repo, head, pull.get("body"), statuses),
                       item_checks_skipped(repo))
@@ -882,6 +1003,9 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
                       strict_scope=is_mac_ops)
+    if revert:
+        items[0] = {"item": "scope", "status": PASS, "required": True,
+                    "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
     if proof_unknown:
         for item in items:
             if item["item"] in ("proof file", "checks"):
