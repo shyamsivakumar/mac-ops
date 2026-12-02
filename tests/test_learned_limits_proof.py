@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from coordinator.bin import policy_gym
 from coordinator.overnight import turn_cap
 
 
@@ -83,6 +84,24 @@ class LearnedLimitsProofTests(unittest.TestCase):
             self.assertEqual(self.actions, [], f"cut while test count was rising at {seconds}s")
         self.tick(9600 + 721, read_payload("bash scripts/check.sh", output=f"Ran {count} tests"))
         self.assert_cut()
+
+    def test_live_classifier_agrees_with_gym(self):
+        samples = {
+            "full_check": ("bash scripts/check.sh", "timeout 900 python3 ./scripts/mac_ops_fast_check.py --proof proof.md"),
+            "unittest": ("uv run python3 -m unittest tests.test_example",),
+            "git": ("git diff",),
+            "gh": ("gh pr view",),
+            "build": ("heavy xcodebuild build", "pnpm run build"),
+            True: ("gitfoo", "sleep 30", "python3 scripts/mac_ops_fast_check.py --quick"),
+        }
+        for expected, commands in samples.items():
+            for command in commands:
+                with self.subTest(command=command):
+                    item = read_payload(f"/bin/zsh -lc '{command}'")["items"][0]
+                    self.assertEqual(policy_gym.item_kind("command_execution", command), expected)
+                    self.assertEqual(turn_cap.command_kind(item), expected)
+        self.assertEqual(turn_cap.command_kind({"type": "reasoning", "status": "running"}), "model_turn")
+        self.assertIs(turn_cap.command_kind({"type": "mcp_tool_call", "status": "running"}), True)
 
     def test_progress_beyond_first_activity_page(self):
         payload = read_payload("git fetch")

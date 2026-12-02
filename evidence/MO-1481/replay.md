@@ -73,4 +73,4 @@ for name, limits in (("incumbent", {}), ("learned", learned)):
 
 ## Focused proof
 
-`python3 -m unittest tests.test_learned_limits_proof` at origin/main `734900d284809c931faac1e97321ed67df00d6a2` exited 1 with `ModuleNotFoundError: No module named 'tests.test_learned_limits_proof'`. The implementation ran 12 tests and reported `OK`. The suite observes the interrupt and park path through a fake T3 transport. It also runs Git in a scratch repository to check the file sampler.
+`python3 -m unittest tests.test_learned_limits_proof` at origin/main `734900d284809c931faac1e97321ed67df00d6a2` exited 1 with `ModuleNotFoundError: No module named 'tests.test_learned_limits_proof'`. The implementation ran 13 tests and reported `OK`. The suite observes the interrupt and park path through a fake T3 transport. It also runs Git in a scratch repository to check the file sampler.

@@ -12,11 +12,6 @@ from hashlib import sha256
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if SCRIPT_DIR.name == "overnight":
-    sys.path.insert(0, str(SCRIPT_DIR.parent / "bin"))
-
-from policy_gym import item_kind
-
 COORDINATOR_DIR = os.path.expanduser(
     os.environ.get("MAC_OPS_COORDINATOR_DIR") or "~/Code/coordinator"
 )
@@ -53,9 +48,9 @@ def log_policy_fallback(reason):
 
 
 def load_learned(policy_dir=None):
-    checkout = Path(os.environ.get("MAC_OPS_CHECKOUT") or Path.home() / "Code/mac-ops")
-    source = SCRIPT_DIR.parents[1] if SCRIPT_DIR.name == "overnight" else checkout
-    policy_dir = policy_dir or source / "policy"
+    checkout = SCRIPT_DIR.parents[1] if SCRIPT_DIR.name == "overnight" else Path(
+        os.environ.get("MAC_OPS_CHECKOUT") or Path.home() / "Code/mac-ops")
+    policy_dir = policy_dir or checkout / "policy"
     try:
         policy = json.loads((policy_dir / "turn_cap.json").read_text(encoding="utf-8"))
         limits = policy.get("learned") if isinstance(policy, dict) else None
@@ -63,17 +58,38 @@ def load_learned(policy_dir=None):
             type(value) is int and value > 0 for value in limits.values()):
             raise ValueError("learned limits missing or invalid")
         encoded = json.dumps(limits, sort_keys=True)
-        with (policy_dir / "history.jsonl").open(encoding="utf-8") as history:
-            for line in history:
-                with suppress(ValueError):
-                    row = json.loads(line)
-                    if isinstance(row, dict) and row.get("accepted") is True and json.dumps(
-                        row.get("learned"), sort_keys=True) == encoded:
-                        return limits
+        for line in (policy_dir / "history.jsonl").read_text(encoding="utf-8").splitlines():
+            with suppress(ValueError):
+                row = json.loads(line)
+                if isinstance(row, dict) and row.get("accepted") is True and json.dumps(
+                    row.get("learned"), sort_keys=True) == encoded:
+                    return limits
         raise ValueError("no gym ACCEPT for the learned limits")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         log_policy_fallback(str(exc) if type(exc) is ValueError else type(exc).__name__)
     return {}
+
+
+COMMAND_PREFIXES = {
+    "full_check": r"(?:(?:bash\s+)?(?:\./)?scripts/check\.sh|python3?\s+(?:\./)?scripts/mac_ops_fast_check\.py)",
+    "unittest": r"python3?\s+-m\s+unittest",
+    "git": r"git",
+    "gh": r"gh",
+    "build": r"(?:xcodebuild|make|(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?build|(?:cargo|go|swift)\s+build)",
+}
+WRAPPERS = re.compile(r"""^(?:(?:/bin/)?(?:zsh|bash|sh)\s+-[lc]+\s+['"]?|(?:g?timeout\s+\S+|heavy|uv\s+run)\s+)+""")
+
+
+def command_kind(item):
+    item_type, text = item.get("type"), item.get("text")
+    if item_type not in TOOL_ITEM_TYPES or item.get("status") not in IN_PROGRESS_STATUSES:
+        return "model_turn"
+    if item_type == "command_execution" and isinstance(text, str) and text.startswith("$ "):
+        command = WRAPPERS.sub("", text[2:].partition("\n")[0].strip().rstrip("'\""))
+        for kind, prefix in COMMAND_PREFIXES.items():
+            if re.match(prefix + r"(?:\s|$)", command):
+                return True if kind == "full_check" and re.search(r"(?<!\S)--quick(?:\s|$)", command) else kind
+    return True
 
 
 def local_progress(worktree, sample_cpu):
@@ -86,16 +102,14 @@ def local_progress(worktree, sample_cpu):
             with suppress(FileNotFoundError):
                 stat = path.lstat() if path.exists() else path.parent.stat()
                 changed = max(changed, stat.st_mtime_ns, stat.st_ctime_ns)
-        if not sample_cpu:
-            return changed, {}
-        listing = subprocess.check_output(["/usr/sbin/lsof", "-w", "-d", "cwd", "-Fpn"],
-                                          text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=5)
-        rows = re.findall(r"(?m)^p(\d+)\nfcwd\nn(.+)$", listing)
-        pids = [pid for pid, path in rows if path == worktree or path.startswith(worktree + "/")]
-        if not pids:
-            return changed, {}
-        cpu = subprocess.check_output(["/bin/ps", "-p", ",".join(pids), "-o", "pid=,time="],
-                                      text=True, timeout=5)
+        cpu = ""
+        if sample_cpu:
+            listing = subprocess.check_output(["/usr/sbin/lsof", "-w", "-d", "cwd", "-Fpn"],
+                                              text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=5)
+            rows = re.findall(r"(?m)^p(\d+)\nfcwd\nn(.+)$", listing)
+            pids = [pid for pid, path in rows if path == worktree or path.startswith(worktree + "/")]
+            if pids:
+                cpu = subprocess.check_output(["/bin/ps", "-p", ",".join(pids), "-o", "pid=,time="], text=True, timeout=5)
         return changed, dict(line.split() for line in cpu.splitlines())
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, {}
@@ -218,10 +232,13 @@ def latest_item_state(items, run_id, started):
     if latest[2] is None:
         return None, False, None
     last_activity = max(started, max(row[2] for row in relevant if row[2] is not None))
-    active = [row for row in relevant if row[3].get("type") in TOOL_ITEM_TYPES
-              and row[3].get("status") in IN_PROGRESS_STATUSES]
-    current = max(active, key=lambda row: (row[0], row[1]), default=latest)
-    return last_activity, latest in active, current[3]
+    tool_in_progress = (
+        latest[3].get("type") in TOOL_ITEM_TYPES
+        and latest[3].get("status") in IN_PROGRESS_STATUSES
+    )
+    active = (row for row in relevant if row[3].get("type") in TOOL_ITEM_TYPES
+              and row[3].get("status") in IN_PROGRESS_STATUSES)
+    return last_activity, tool_in_progress, max(active, key=lambda row: (row[0], row[1]), default=latest)[3]
 
 
 def cut_decision(age, silence, tool_in_progress, *, kind=None, limits=None):
@@ -251,16 +268,10 @@ def current_run(cli, read_tool, thread, observe=False):
     started = parse_time(run["startedAt"])
     last_item_at, tool_in_progress, item = latest_item_state(data.get("items"), run["runId"], started)
     result = run["runId"], run.get("ordinal") or 0, started, last_item_at, tool_in_progress
-    if not observe:
-        return result
     item = item or {}
-    description = item.get("text") if isinstance(item.get("text"), str) else ""
-    command = description[2:].partition("\n")[0].rstrip("'\"") if description.startswith("$ ") else ""
-    kind = None if last_item_at is None else "model_turn"
-    if item.get("status") in IN_PROGRESS_STATUSES:
-        kind = item_kind(item.get("type"), command)
+    kind = command_kind(item) if last_item_at is not None else None
     worktree = (data.get("thread") or {}).get("worktreePath")
-    return (*result, kind, item, worktree)
+    return (*result, kind, item, worktree) if observe else result
 
 
 def output_sample(thread_id, item, previous):
@@ -324,30 +335,27 @@ def handle_thread(harness, thread, state, dry_run, limits=None):
         log_hit(harness, thread, run_id, age / 60, dry_run, kind="mis-sized")
         if not dry_run:
             state["warned"].append(warning_key)
-    kind = None
-    if observation:
-        kind, item, worktree = observation
-        if kind in limits:
-            previous = clock.get("output")
-            fingerprint, truncated = output_sample(tid, item, previous)
-            clock["output"] = fingerprint
-            if previous and previous[0] == fingerprint[0] and previous[1] != fingerprint[1]:
+    kind, item, worktree = observation or (None, None, None)
+    if limits and kind in limits:
+        previous = clock.get("output")
+        fingerprint, truncated = output_sample(tid, item, previous)
+        clock["output"] = fingerprint
+        if previous and previous[0] == fingerprint[0] and previous[1] != fingerprint[1]:
+            clock["progress_age"] = age
+        if worktree and (silence >= limits[kind] - POLL_SECONDS or "cpu" in clock):
+            changed, cpu = local_progress(os.path.realpath(worktree), kind != "model_turn")
+            if any(clock.get("cpu", {}).get(pid) != value for pid, value in cpu.items()):
                 clock["progress_age"] = age
-            if worktree and (silence >= limits[kind] - POLL_SECONDS or "cpu" in clock):
-                changed, cpu = local_progress(os.path.realpath(worktree), kind != "model_turn")
-                if any(clock.get("cpu", {}).get(pid) != value for pid, value in cpu.items()):
-                    clock["progress_age"] = age
-                clock["cpu"] = cpu
-                file_silence = 0 if changed is None else max(0, now.timestamp() - changed / 1e9)
-                silence = min(silence, file_silence)
-            silence = 0 if truncated else min(silence, age - clock.get("progress_age", 0))
-        else:
-            log_policy_fallback(f"no learned limit for {kind if isinstance(kind, str) else 'current activity'}")
+            clock["cpu"] = cpu
+            file_silence = 0 if changed is None else max(0, now.timestamp() - changed / 1e9)
+            silence = min(silence, file_silence)
+        silence = 0 if truncated else min(silence, age - clock.get("progress_age", 0))
+    elif limits:
+        log_policy_fallback(f"no learned limit for {kind if isinstance(kind, str) else 'current activity'}")
     should_cut, reason, _, observed = cut_decision(age, silence, tool_in_progress, kind=kind, limits=limits)
     if should_cut and reason.startswith("learned-"):
-        should_cut = current_run("t3mcp", "t3_thread_read", thread, True) == active
-        if should_cut and item.get("textTruncated"):
-            should_cut = output_sample(tid, item, fingerprint) == (fingerprint, False)
+        should_cut = (current_run("t3mcp", "t3_thread_read", thread, True) == active
+                      and output_sample(tid, item, fingerprint) == (fingerprint, False))
     if should_cut:
         if dry_run:
             print(f"DRY-RUN would interrupt and park: {harness} {tid} {run_id} ({reason})")
