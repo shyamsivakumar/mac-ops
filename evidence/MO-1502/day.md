@@ -7,22 +7,21 @@ Source: `~/.pi/*/sessions/**/*.jsonl` via `quota.py sample` into a scratch ledge
 
 ```
 quota day 2026-12-02 (UTC)
-provider     model                             spend        input     output    cacheRead
-anthropic    claude-opus-5-5                  0.0000            0          0            0
+anthropic claude-opus-5-5 spend=0.0000 in=0 out=0 cache=0
   state spend=0.0000 limit=none remaining=n/a next_reset=none
-cursor-acp   default                          0.0000            0          0            0
+cursor-acp default spend=0.0000 in=0 out=0 cache=0
   state spend=0.0000 limit=none remaining=n/a next_reset=none
-deepseek     deepseek-v4-pro                  0.0000            0          0            0
+deepseek deepseek-v4-pro spend=0.0000 in=0 out=0 cache=0
   state spend=0.0000 limit=none remaining=n/a next_reset=none
-morph        morph-kimik31                   68.0913      3570598     555184    177767680
-morph        morph-dsv41flash                 1.2196      1348380     487791     83765760
-morph        morph-dsv41flash-1017            0.0921        92220      36305      6500352
+morph morph-kimik31 spend=68.0913 in=3570598 out=555184 cache=177767680
+morph morph-dsv41flash spend=1.2196 in=1348380 out=487791 cache=83765760
+morph morph-dsv41flash-1017 spend=0.0921 in=92220 out=36305 cache=6500352
   state spend=69.4031 limit=69.4031 remaining=0.00% next_reset=none
-openai       gpt-6.2-astra                    0.0000            0          0            0
+openai gpt-6.2-astra spend=0.0000 in=0 out=0 cache=0
   state spend=0.0000 limit=none remaining=n/a next_reset=none
-pi-claude-cli claude-opus-5-5                 88.9430         1750     393647    382948336
-  state spend=88.9430 limit=none remaining=n/a next_reset=none
-task         standard                         0.0000            0          0            0
+pi-claude-cli claude-opus-5-5 spend=89.3143 in=1756 out=394741 cache=384633149
+  state spend=89.3143 limit=none remaining=n/a next_reset=none
+task standard spend=0.0000 in=0 out=0 cache=0
   state spend=0.0000 limit=none remaining=n/a next_reset=none
 malformed_lines=0
 ```
@@ -41,13 +40,13 @@ Per model (pi):
 
 ## Learned Morph limit
 
-`refusal(morph, at=2026-12-02T03:40:00Z)` set `limit=69.4031` (spend reached).
-`state(morph).remaining` = 0.0.
+`refusal(morph, at=2026-12-02T03:40:00Z)` sums usage with `at <= 03:40Z` → limit=$69.4031
+(state remaining after that refusal: 0.0).
 
 ## Codex announced reset
 
-`reset_event(codex, 2026-12-03T23:59:59Z, announced-eod-dec3)` → next_reset recorded for Codex EOD Dec 3.
+`reset_event(codex, 2026-12-03T23:59:59Z, announced-eod-dec3)`; `state()` keeps the latest unexpired announcement.
 
 ## Sample stats
 
-{"rows": 197, "skipped": 0, "malformed": 0, "cursor": 1796195160.393}
+{"rows": 231662, "skipped": 0, "malformed": 0, "journal_ts": 0.0}
