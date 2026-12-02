@@ -55,3 +55,7 @@ after run 1: wall=1.30s sys=0.51s spawns=80 tests=2 ok=True
 after run 2: wall=1.57s sys=0.63s spawns=80 tests=2 ok=True
 after run 3: wall=1.32s sys=0.51s spawns=80 tests=2 ok=True
 ```
+
+## Full check after the spawn-loop change
+
+On commit `8eb07b048afa24bbc0eba04951bda9bfb785f0e6`, `/usr/bin/time -lp python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1482/check-proof.md` passed with wall 98.84 seconds, user 88.88 seconds and system 34.75 seconds. The initial full-check baseline was wall 83.94 seconds and system 22.04 seconds. Both full-check numbers are single observations; the targeted comparison above has three runs. The full-check performance acceptance remains unproven and the recorded after measurement is slower.
