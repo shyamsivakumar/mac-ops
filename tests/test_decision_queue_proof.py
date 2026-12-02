@@ -2,6 +2,7 @@
 
 import calendar
 from contextlib import redirect_stderr
+import fcntl
 import importlib.util
 from importlib.machinery import SourceFileLoader
 from io import StringIO
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -248,7 +250,7 @@ class DecisionQueueProofTest(unittest.TestCase):
         self.assertEqual(res["status"], "fallback")
         self.assertEqual(res["card"], "wrote")
         self.assertIn("write failed for prompt-merge-AT-999", err.getvalue())
-        self.assertIn("raised legacy card (wrote)", err.getvalue())
+        self.assertIn("raised legacy card", err.getvalue())
 
         # Today's legacy decisions board received the card intact (merge hold NOT lost).
         board = json.loads(self.decisions_path.read_text(encoding="utf-8"))
@@ -262,6 +264,109 @@ class DecisionQueueProofTest(unittest.TestCase):
         # Journal logged the fallback event.
         events = [r["event"] for r in self._journal_rows()]
         self.assertIn("decision_queue_fallback", events)
+
+    def test_unwritable_queue_and_failed_fallback_card_raises_retryable_error(self):
+        now = time.time()
+        item = {
+            "subject": "prompt-merge-AT-1000",
+            "category": "merge_hold",
+            "title": "Merge AT-1000 loop change?",
+            "default": "hold",
+            "deadline": now + 3600,
+        }
+        ro_dir = Path(self.tmp.name) / "readonly-both"
+        ro_dir.mkdir()
+        os.chmod(ro_dir, 0o555)
+        self.addCleanup(lambda: os.chmod(ro_dir, 0o755))
+        bad_qpath = ro_dir / "decision-queue.json"
+        missing_board = ro_dir / "missing-decisions.json"
+
+        err = StringIO()
+        with mock.patch.dict(os.environ, {
+            **self.env,
+            "COORD_DECISION_QUEUE": str(bad_qpath),
+            "COORDINATOR_DECISIONS": str(missing_board),
+        }), redirect_stderr(err):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.dq.enqueue(item, now=now)
+        self.assertIn("delivery failed for prompt-merge-AT-1000", str(ctx.exception))
+        self.assertIn("write and legacy card failed", err.getvalue())
+        events = [r["event"] for r in self._journal_rows()]
+        self.assertIn("decision_queue_fallback_failed", events)
+
+        # Custom fallback raising OSError also propagates RuntimeError.
+        err2 = StringIO()
+        with mock.patch.dict(os.environ, {**self.env, "COORD_DECISION_QUEUE": str(bad_qpath)}), \
+                redirect_stderr(err2):
+            with self.assertRaises(RuntimeError):
+                self.dq.enqueue(item, now=now, fallback=lambda _card: (_ for _ in ()).throw(OSError("disk full")))
+        self.assertIn("disk full", err2.getvalue())
+
+    def test_expire_answer_race_under_shared_journal_lock_preserves_operator_answer(self):
+        now = time.time()
+        with mock.patch.dict(os.environ, self.env):
+            self.dq.enqueue({
+                "subject": "race-merge-hold",
+                "category": "merge_hold",
+                "default": "hold",
+                "deadline": now + 60,
+            }, now=now)
+
+            # Hook the exact window after expire()'s initial latest_decision read returns None
+            # and before _record_default acquires the shared journal flock.
+            jpath = self.dq.journal.journal_path(now)
+            real_latest = self.dq.journal.latest_decision
+            entered_race = threading.Event()
+            release_lock = threading.Event()
+            seen_first = {"done": False}
+            result_box = {}
+
+            def racing_latest(subj, now=None):
+                res = real_latest(subj, now=now)
+                if subj == "race-merge-hold" and not seen_first["done"]:
+                    seen_first["done"] = True
+                    entered_race.set()
+                    # Wait until operator thread holds the shared journal flock.
+                    release_lock.wait(timeout=5)
+                return res
+
+            def run_expire():
+                with mock.patch.dict(os.environ, self.env), \
+                        mock.patch.object(self.dq.journal, "latest_decision", side_effect=racing_latest):
+                    result_box["expired"] = self.dq.expire(now=now + 120)
+
+            t = threading.Thread(target=run_expire)
+            t.start()
+            self.assertTrue(entered_race.wait(timeout=5))
+
+            # Operator acquires the EXACT same flock on journal_path, lets expire() race into
+            # _record_default (blocking on flock), appends operator decision, then unlocks.
+            fd = os.open(jpath, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                release_lock.set()
+                time.sleep(0.05)
+                op_ts = time.time()
+                op_row = {
+                    "v": 1, "ts": op_ts, "event": "decision", "actor": "coordq",
+                    **{k: None for k in self.dq.journal.COMMON},
+                    "data": {"subject": "race-merge-hold", "answer": "merge", "by": "shyam", "source": "coordq"},
+                }
+                os.write(fd, (json.dumps(op_row, separators=(",", ":")) + "\n").encode())
+            finally:
+                os.close(fd)
+
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+            # expire() MUST NOT have appended the default over Shyam's answer.
+            self.assertEqual(result_box["expired"], [])
+            rec = self.dq.journal.latest_decision("race-merge-hold", now=now + 130)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["answer"], "merge")
+            self.assertEqual(rec["by"], "shyam")
+            self.assertNotIn("race-merge-hold", self._read_queue()["items"])
+            dec_rows = [r for r in self._journal_rows() if r["event"] == "decision" and r["data"]["subject"] == "race-merge-hold"]
+            self.assertEqual(len(dec_rows), 1)
 
     def test_partial_failure_keeps_unrecorded_merge_hold_pending_and_clears_others(self):
         now = time.time()
@@ -278,16 +383,20 @@ class DecisionQueueProofTest(unittest.TestCase):
                     "deadline": now + 100 + idx,
                 }, now=now)
 
-            # Fail journal write ONLY for p-2-merge-hold.
-            real_rec = self.dq.journal.record_decision
+            # Fail the 2nd journal default write (for p-2-merge-hold) at the OS boundary.
+            real_open = self.dq.os.open
+            jpath = self.dq.journal.journal_path(now)
+            j_opens = {"n": 0}
 
-            def partial_fail(subj, ans, by, src):
-                if subj == "p-2-merge-hold":
-                    return None
-                return real_rec(subj, ans, by, src)
+            def fail_second_journal_open(path, *args, **kwargs):
+                if str(path) == str(jpath):
+                    j_opens["n"] += 1
+                    if j_opens["n"] == 2:
+                        raise OSError("ENOSPC")
+                return real_open(path, *args, **kwargs)
 
             err = StringIO()
-            with mock.patch.object(self.dq.journal, "record_decision", side_effect=partial_fail), \
+            with mock.patch.object(self.dq.os, "open", side_effect=fail_second_journal_open), \
                     redirect_stderr(err):
                 expired = self.dq.expire(now=now + 200)
 
