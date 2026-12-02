@@ -79,7 +79,19 @@ policy_gym: missing replay data: /nonexistent/cap-raw.tgz
 EXIT:1
 ```
 
-## 5. Red-then-green proof (`python3 -m unittest tests.test_policy_gym_proof`)
+## 5. History rows written by `policy_gym.py --gate` (`policy/history.jsonl` schema)
+
+```text
+$ python3 coordinator/bin/policy_gym.py --candidate "$TMPD/best.json" --gate --history "$TMPD/history.jsonl" --trigger mo1418-best --expected-outcome "reduce held-out hours lost"
+EXIT:0
+$ python3 coordinator/bin/policy_gym.py --candidate "$TMPD/silence.json" --gate --history "$TMPD/history.jsonl" --trigger mo1418-silence-only --expected-outcome "minimize silent minutes"
+EXIT:1
+$ cat "$TMPD/history.jsonl"
+{"id": "turn_cap-1", "trigger": "mo1418-best", "expected_outcome": "reduce held-out hours lost", "before_metric": 14.602, "after_metric": 14.144, "version": 1, "rollback_id": "turn_cap-v0", "accepted": true}
+{"id": "turn_cap-2", "trigger": "mo1418-silence-only", "expected_outcome": "minimize silent minutes", "before_metric": 14.602, "after_metric": 29.061, "version": 1, "rollback_id": "turn_cap-1", "accepted": false}
+```
+
+## 6. Red-then-green proof (`python3 -m unittest tests.test_policy_gym_proof`)
 
 On `origin/main` (`02310d6a`):
 
@@ -92,7 +104,7 @@ EXIT:1
 On branch head:
 
 ```text
-Ran 12 tests in 6.921s
+Ran 13 tests in 8.022s
 OK
 EXIT:0
 ```

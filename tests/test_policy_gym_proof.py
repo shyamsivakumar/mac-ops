@@ -23,6 +23,12 @@ def _write_json(directory, name, payload):
 
 def _run_cli(argv):
     out, err = io.StringIO(), io.StringIO()
+    if "--history" not in argv:
+        with tempfile.TemporaryDirectory() as tmp:
+            full = list(argv) + ["--history", str(Path(tmp) / "history.jsonl")]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = policy_gym.main(full)
+            return rc, out.getvalue(), err.getvalue()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = policy_gym.main(argv)
     return rc, out.getvalue(), err.getvalue()
@@ -85,12 +91,18 @@ class PolicyGymProofTest(unittest.TestCase):
         self.assertAlmostEqual(policy_gym.hours_lost(held, proto_best, restart, clamp_wall=False), 14.1, places=1)
 
         with tempfile.TemporaryDirectory() as tmp:
+            hist_path = Path(tmp) / "history.jsonl"
             best_path = _write_json(
                 tmp,
                 "best.json",
                 {"model_silence_seconds": 300, "tool_silence_seconds": 1800, "wall_cap_seconds": None},
             )
-            rc, out, err = _run_cli(["--candidate", best_path, "--gate"])
+            rc, out, err = _run_cli([
+                "--candidate", best_path, "--gate",
+                "--history", str(hist_path),
+                "--trigger", "mo1418-best",
+                "--expected-outcome", "reduce held-out hours lost",
+            ])
             self.assertEqual(rc, 0, err)
             self.assertIn("14.6 h lost", out)
             self.assertIn("14.1 h lost", out)
@@ -118,12 +130,35 @@ class PolicyGymProofTest(unittest.TestCase):
                     "wall_cap_seconds": naive_pick[2],
                 },
             )
-            rc, out, err = _run_cli(["--candidate", cand_path, "--gate"])
+            rc, out, err = _run_cli([
+                "--candidate", cand_path, "--gate",
+                "--history", str(hist_path),
+                "--trigger", "mo1418-silence-only",
+                "--expected-outcome", "minimize silent minutes",
+            ])
             self.assertEqual(rc, 1)
             self.assertEqual(err, "")
             self.assertIn("14.6 h lost", out)
             self.assertIn("29.1 h lost", out)
             self.assertIn("REJECT", out)
+
+            rows = [json.loads(line) for line in hist_path.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(rows), 2)
+            req = {"id", "trigger", "expected_outcome", "before_metric", "after_metric", "version", "rollback_id"}
+            for row in rows:
+                self.assertTrue(req.issubset(row.keys()), row)
+            self.assertTrue(rows[0]["accepted"])
+            self.assertEqual(rows[0]["trigger"], "mo1418-best")
+            self.assertAlmostEqual(rows[0]["before_metric"], 14.6, places=1)
+            self.assertAlmostEqual(rows[0]["after_metric"], 14.1, places=1)
+            self.assertEqual(rows[0]["version"], 1)
+            self.assertEqual(rows[0]["rollback_id"], "turn_cap-v0")
+            self.assertFalse(rows[1]["accepted"])
+            self.assertEqual(rows[1]["trigger"], "mo1418-silence-only")
+            self.assertAlmostEqual(rows[1]["before_metric"], 14.6, places=1)
+            self.assertAlmostEqual(rows[1]["after_metric"], 29.1, places=1)
+            self.assertEqual(rows[1]["version"], 1)
+            self.assertEqual(rows[1]["rollback_id"], rows[0]["id"])
 
     def test_failure_missing_and_corrupt_replay_data_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -516,6 +551,55 @@ class PolicyGymProofTest(unittest.TestCase):
             rc, out, err = _run_cli(["--candidate", better, "--data", data_dir, "--gate"])
             self.assertEqual(rc, 0, err)
             self.assertIn("ACCEPT", out)
+
+    def test_history_jsonl_rows_dry_run_malformed_and_unwritable(self):
+        self.assertEqual(policy_gym.DEFAULT_HISTORY, ROOT / "policy" / "history.jsonl")
+        self.assertTrue(policy_gym.DEFAULT_HISTORY.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = _write_synthetic_dir(
+                tmp,
+                [
+                    "run:d1,t1,1,p,interrupted,2026-11-25T10:00:00Z,2026-11-25T10:45:00Z,MO-90 a,proj",
+                    "run:d2,t1,2,p,completed,2026-11-25T10:55:00Z,2026-11-25T11:00:00Z,MO-90 a,proj",
+                    "run:h1,t2,1,p,completed,2026-11-26T01:00:00Z,2026-11-26T01:50:00Z,MO-91 b,proj",
+                ],
+                ["run:h1,agent_message,completed,2026-11-26T01:02:00Z"],
+                ["- cap hit 2026-11-25T10:45Z | t3 | MO-90 a | run:d1 | 45.0 min"],
+            )
+            good = _write_json(tmp, "good.json", {"model_silence_seconds": 300, "tool_silence_seconds": 1800, "wall_cap_seconds": None})
+            bad = _write_json(tmp, "bad.json", {"model_silence_seconds": 60, "tool_silence_seconds": 300, "wall_cap_seconds": None})
+            hist = Path(tmp) / "history.jsonl"
+
+            rc, _out, err = _run_cli(["--candidate", good, "--data", data_dir, "--history", str(hist)])
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(hist.exists())
+
+            hist.write_text("{corrupt json line\n")
+            rc, _out, err = _run_cli(["--candidate", good, "--data", data_dir, "--gate", "--history", str(hist)])
+            self.assertEqual(rc, 0, err)
+            rc, _out, err = _run_cli(["--candidate", bad, "--data", data_dir, "--gate", "--history", str(hist)])
+            self.assertEqual(rc, 1, err)
+
+            parsed = []
+            for line in hist.read_text().splitlines():
+                try:
+                    parsed.append(json.loads(line))
+                except ValueError:
+                    continue
+            self.assertEqual(len(parsed), 2)
+            req = {"id", "trigger", "expected_outcome", "before_metric", "after_metric", "version", "rollback_id"}
+            self.assertTrue(all(req.issubset(r.keys()) for r in parsed))
+            self.assertTrue(parsed[0]["accepted"])
+            self.assertEqual(parsed[0]["version"], 1)
+            self.assertFalse(parsed[1]["accepted"])
+            self.assertEqual(parsed[1]["version"], 1)
+            self.assertEqual(parsed[1]["rollback_id"], parsed[0]["id"])
+            self.assertGreater(parsed[1]["after_metric"], parsed[1]["before_metric"])
+
+            rc, _out, err = _run_cli(["--candidate", good, "--data", data_dir, "--gate", "--history", tmp])
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(err.strip().splitlines()), 1)
+            self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":
