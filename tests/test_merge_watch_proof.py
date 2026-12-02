@@ -464,7 +464,7 @@ class MergeWatchProof(unittest.TestCase):
 
 
     def test_failed_emit_holds_cursor_despite_newer_merge(self):
-        # Older append fails; newer would advance cursor — must hold so older is retried.
+        # Only PR 101 fails; PR 102 writes. Cursor must hold, then retry journals both.
         cursor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 10 * 86400))
         self.state.write_text(json.dumps({self.repo: cursor}))
         self._write_rows([])
@@ -486,17 +486,50 @@ class MergeWatchProof(unittest.TestCase):
                 "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
             },
         ]
+        real_emit = self.mw.emit_merged_once
+
+        def emit_only_102(repo, number, head, ticket, fields, now=None):
+            if number == 101:
+                return None
+            return real_emit(repo, number, head, ticket, fields, now)
+
         with mock.patch.dict(os.environ, self.env, clear=False):
-            with mock.patch.object(self.mw, "emit_merged_once", return_value=None):
-                n = self.mw.run_watch(
+            with mock.patch.object(self.mw, "emit_merged_once", side_effect=emit_only_102):
+                n1 = self.mw.run_watch(
                     state_path=str(self.state),
                     lookback_days=3,
                     now=self.now,
                     run=self._gh(prs),
                     repos={self.repo: {}},
                 )
-        self.assertEqual(n, 0)
-        self.assertEqual(json.loads(self.state.read_text())[self.repo], cursor)
+            self.assertEqual(n1, 1)
+            self.assertEqual(json.loads(self.state.read_text())[self.repo], cursor)
+            rows1 = [
+                r
+                for r in self.mw.journal.recent_rows(self.now)
+                if r.get("event") == "merged" and r.get("pr") in (101, 102)
+            ]
+            self.assertEqual({r.get("pr") for r in rows1}, {102})
+            n2 = self.mw.run_watch(
+                state_path=str(self.state),
+                lookback_days=3,
+                now=self.now,
+                run=self._gh(prs),
+                repos={self.repo: {}},
+            )
+            rows2 = [
+                r
+                for r in self.mw.journal.recent_rows(self.now)
+                if r.get("event") == "merged" and r.get("pr") in (101, 102)
+            ]
+        self.assertEqual(n2, 1)
+        self.assertEqual(
+            sorted(r.get("pr") for r in rows2),
+            [101, 102],
+        )
+        self.assertEqual(sum(1 for r in rows2 if r.get("pr") == 101), 1)
+        self.assertEqual(sum(1 for r in rows2 if r.get("pr") == 102), 1)
+        self.assertEqual(json.loads(self.state.read_text())[self.repo], newer)
 
     def test_runtime_size_within_cap(self):
         root = ROOT
