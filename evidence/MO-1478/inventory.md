@@ -1,6 +1,6 @@
 # MO-1478 Read-Only Inventory Evidence (`Shyams-M4`)
 
-Collected on `2026-12-02` on `Shyams-M4.local` as read-only inventory for issue `#1478` (`MO-1486`).
+Collected on `2026-12-02` on `Shyams-M4.local` as read-only inventory for `MO-1478` (`#1478`).
 Observation harness: executed from an `antigravity-acp` builder session (`gemini-4-neon`) running as `shyamsivakumar` (`uid=501`).
 Zero secret values were read or printed. Zero changes were made to users, firewall, DNS, Docker, or hosts.
 Where a macOS TCC guard or a machine deny rule (`runtime/agents/deny-rules.json`) blocked or forbade access, the refusal or boundary itself is recorded below and never worked around.
@@ -385,9 +385,19 @@ find "$HOME/Code" -maxdepth 3 \
 find "$HOME/Code" -maxdepth 3 \
   \( -path "$HOME/Code/slash-eureka" -o -name .git -o -name node_modules -o -name .venv -o -name venv -o -name DerivedData \) -prune \
   -o -type f -name ".env*" ! -name "*.example" ! -name "*.sample" -print 2>/dev/null | sort
-find "$HOME/.t3/worktrees" -maxdepth 3 \( -name .git -o -name node_modules -o -name .venv \) -prune \
+find "$HOME/.t3/worktrees" -maxdepth 3 \
+  \( -path "$HOME/.t3/worktrees/action-underwriting-hub" \
+     -o -path "$HOME/.t3/worktrees/ascend-mcp" \
+     -o -path "$HOME/.t3/worktrees/dbt" \
+     -o -path "$HOME/.t3/worktrees/omni" \
+     -o -name .git -o -name node_modules -o -name .venv \) -prune \
   -o -type f -name ".env*" -print 2>/dev/null | wc -l
-find "$HOME/.t3/worktrees" -maxdepth 3 \( -name .git -o -name node_modules -o -name .venv \) -prune \
+find "$HOME/.t3/worktrees" -maxdepth 3 \
+  \( -path "$HOME/.t3/worktrees/action-underwriting-hub" \
+     -o -path "$HOME/.t3/worktrees/ascend-mcp" \
+     -o -path "$HOME/.t3/worktrees/dbt" \
+     -o -path "$HOME/.t3/worktrees/omni" \
+     -o -name .git -o -name node_modules -o -name .venv \) -prune \
   -o -type f -name ".env*" ! -name "*.example" ! -name "*.sample" -print 2>/dev/null \
   | awk -F/ '{print $(NF-2) "/" $NF}' | sort | uniq -c
 ```
@@ -413,13 +423,13 @@ find "$HOME/.t3/worktrees" -maxdepth 3 \( -name .git -o -name node_modules -o -n
   /Users/shyamsivakumar/Code/strategy-replay-workbench/.env.production
   /Users/shyamsivakumar/Code/synthteam/.env
 
-~/.t3/worktrees (depth <= 3, inclusive .env*): 140
-~/.t3/worktrees (depth <= 3, non-example .env*, total 40):
+~/.t3/worktrees (depth <= 3, pruning 4 Ascend project dirs, inclusive .env*): 140
+~/.t3/worktrees (depth <= 3, pruning 4 Ascend project dirs, non-example .env*, total 40):
    2 fantasy-football-toolkit/.env.dev
    2 fantasy-football-toolkit/.env.m1
   36 strategy-replay-workbench/.env.production
 ```
-`~/Code/slash-eureka` was pruned before traversal per `runtime/agents/deny-rules.json` `ascend_roots`. No `.env*` file contents were read.
+`~/Code/slash-eureka` and the four Ascend project directories under `~/.t3/worktrees` (`action-underwriting-hub`, `ascend-mcp`, `dbt`, `omni`) were pruned before traversal. No `.env*` file contents were read.
 
 ---
 
@@ -456,8 +466,19 @@ zitra-backtest
 (Executed from the `antigravity-acp` builder session.)
 ```sh
 ls -1 "$HOME/.t3/worktrees"
-find "$HOME/.t3/worktrees" -mindepth 2 -maxdepth 2 -type d | awk -F/ '{print $(NF-1)}' | sort | uniq -c
-find "$HOME/.t3/worktrees" -mindepth 2 -maxdepth 2 -type d | wc -l
+find "$HOME/.t3/worktrees" -mindepth 1 -maxdepth 2 \
+  \( -path "$HOME/.t3/worktrees/action-underwriting-hub" \
+     -o -path "$HOME/.t3/worktrees/ascend-mcp" \
+     -o -path "$HOME/.t3/worktrees/dbt" \
+     -o -path "$HOME/.t3/worktrees/omni" \) -prune \
+  -o -mindepth 2 -maxdepth 2 -type d -print 2>/dev/null \
+  | awk -F/ '{print $(NF-1)}' | sort | uniq -c
+find "$HOME/.t3/worktrees" -mindepth 1 -maxdepth 2 \
+  \( -path "$HOME/.t3/worktrees/action-underwriting-hub" \
+     -o -path "$HOME/.t3/worktrees/ascend-mcp" \
+     -o -path "$HOME/.t3/worktrees/dbt" \
+     -o -path "$HOME/.t3/worktrees/omni" \) -prune \
+  -o -mindepth 2 -maxdepth 2 -type d -print 2>/dev/null | wc -l
 ```
 
 ### Trimmed output
@@ -468,17 +489,17 @@ concerning, dbt, fantasy-football-toolkit, llmwiki, mac-ops, omni, openscan,
 qabot, recoup, scrapers, scripture-scroll, strata, strategy-replay-workbench,
 tunerise
 
-Active worktree checkouts (314 total):
- 210 alpha-trader
-  37 strategy-replay-workbench
-  30 scripture-scroll
-  21 mac-ops
-   8 llmwiki
-   5 tunerise
-   2 fantasy-football-toolkit
+Active non-Ascend worktree checkouts (325 total; 4 Ascend project dirs pruned):
+ 215 alpha-trader
    1 cairn
+   2 fantasy-football-toolkit
+   9 llmwiki
+  23 mac-ops
+  33 scripture-scroll
+  37 strategy-replay-workbench
+   5 tunerise
 ```
-Four Ascend repo directories (`action-underwriting-hub`, `ascend-mcp`, `dbt`, `omni`) live under the same `~/.t3/worktrees` tree owned by `shyamsivakumar`. Listing these directories establishes presence and shared-UID ownership, not verified write access on every individual worktree.
+Four Ascend repo directories (`action-underwriting-hub`, `ascend-mcp`, `dbt`, `omni`) appear in the top-level `~/.t3/worktrees` listing and were pruned before descending. Listing these directories establishes presence and shared-UID ownership, not verified write access on every individual worktree.
 
 ---
 
