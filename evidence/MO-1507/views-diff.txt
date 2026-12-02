@@ -11,8 +11,6 @@ view not in decisions.json:
   close-check-alpha-agent-566-601
   close-check-alpha-agent-567-599
   close-check-mac-ops-1408-1442
-  close-check-mac-ops-1465-1467
-  close-check-mac-ops-1478-1480
   close-check-mac-ops-524-12
   closed-not-planned-AT-481
   closed-not-planned-AT-486
@@ -33,14 +31,6 @@ view not in decisions.json:
   closed-not-planned-SRW-2624
   closed-not-planned-SRW-2642
   closed-not-planned-SRW-2694
-  daily3-2026-11-27-a
-  daily3-2026-11-27-c
-  herdr-build-MO-1470
-  herdr-build-MO-1477
-  herdr-build-MO-1480
-  herdr-build-MO-1486
-  herdr-build-MO-1490
-  herdr-build-MO-1496
   lane-close-failed-AT-373
   lane-close-failed-AT-374
   lane-close-failed-AT-435
@@ -50,7 +40,6 @@ view not in decisions.json:
   lane-close-failed-FFBT-554
   lane-close-failed-FFBT-563
   lane-close-failed-LMW-294
-  lane-close-failed-MO-1480
   lane-close-failed-SRW-1601
   lane-close-failed-SRW-1605
   lane-close-failed-SRW-1633
@@ -130,16 +119,12 @@ view not in decisions.json:
   lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-2320
   lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-2323
   lane-gate-rounds-shyamsivakumar-strategy-replay-workbench-2425
-  lane-gate-split-TNR-20
   lane-merged-unreviewed-SRW-1697
   lane-merged-unreviewed-SRW-1699
   manual-merge-NING-113
   manual-merge-NING-114
   manual-merge-NING-118
   manual-merge-NING-119
-  manual-merge-NING-20
-  manual-merge-TNR-20
-  merge-pass-stuck-TNR-20
   overnight-selftest
   owner-merge-MO-1277
   partial-alpha-agent-313-368
@@ -181,12 +166,7 @@ view not in decisions.json:
   partial-tunerise-134-135
   partial-tunerise-66-142
   prompt-merge-LMW-244
-  prompt-merge-MO-1477
-  prompt-merge-MO-1495
-  prompt-merge-MO-1496
   proof-AT-375
-  proof-MO-1486
-  proof-MO-1490
   recut-AT-522
   recut-FFBT-567
   recut-NING-110

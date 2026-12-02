@@ -173,5 +173,48 @@ class BoardViewProof(unittest.TestCase):
             self.assertEqual(decisions.read_text(), before)
 
 
+    def test_withdraw_is_per_board(self):
+        rows = [
+            {"event": "alarm_raised", "data": {"alarm": "a-1", "group": "G", "board": "/owner.json"}},
+            {"event": "alarm_raised", "data": {"alarm": "a-1", "group": "G", "board": "/scratch.json"}},
+            {"event": "alarm_withdrawn", "data": {"alarm": "a-1", "group": "G", "board": "/scratch.json"}},
+        ]
+        result = self.views.board_view(rows)
+        self.assertEqual([(i["id"], i["board"]) for i in result["items"]],
+                         [("a-1", "/owner.json")])
+
+    def test_diff_filters_to_selected_board(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            decisions = Path(tmp) / "decisions.json"
+            other = Path(tmp) / "other.json"
+            decisions.write_text(json.dumps({"items": [{"id": "on-file"}]}))
+            rows = [
+                {"event": "alarm_raised", "data": {"alarm": "on-file", "group": "G", "board": str(other)}},
+                {"event": "alarm_raised", "data": {"alarm": "live-only", "group": "G", "board": str(decisions)}},
+            ]
+            with mock.patch.object(self.views.journal, "recent_rows", return_value=rows):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = self.views.main(["--diff", "--decisions", str(decisions)])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("  live-only", text)
+            self.assertNotIn("on-file", text.split("decisions.json not in view:")[0])
+            self.assertIn("  on-file", text.split("decisions.json not in view:")[1])
+
+    def test_title_comes_from_journaled_rows(self):
+        rows = [
+            {"event": "alarm_raised", "data": {"alarm": "a-1", "group": "G", "board": "/b.json"}},
+            {"event": "decision_shown", "item": "d-1", "kind": "ops", "data": {"title": "Ask?"}},
+            {"event": "board_cli", "data": {"verb": "raise", "id": "c-1",
+                                           "card": {"title": "CLI", "group": "G"}}},
+        ]
+        result = self.views.board_view(rows)
+        by_id = {i["id"]: i for i in result["items"]}
+        self.assertIsNone(by_id["a-1"]["title"])
+        self.assertEqual(by_id["d-1"]["title"], "Ask?")
+        self.assertEqual(by_id["c-1"]["title"], "CLI")
+
+
 if __name__ == "__main__":
     unittest.main()
