@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-import argparse, fcntl, hashlib, json, os, re, shlex, subprocess, sys, tempfile, time
+import argparse, fcntl, hashlib, json, os, re, runpy, shlex, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timezone
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import models as model_list
@@ -14,6 +16,7 @@ from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary
 import claims
 import gh_gateway
 import journal
+import orb_bridge
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
@@ -1486,9 +1489,13 @@ def ledger_of(issue, login):
     return entries
 
 
+def ticket_scope(body):
+    scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(body, True))
+    return close_check_module().scope_tokens(body) | set(re.findall(r"`([^`\n]+)`", scope))
+
+
 def ticket_claim(repo, issue, owner, *, preview=False):
-    scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(issue["body"], True))
-    files = close_check_module().scope_tokens(issue["body"]) | set(re.findall(r"`([^`\n]+)`", scope))
+    files = ticket_scope(issue["body"])
     lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT
     if not preview:
         for row in journal.recent_rows():
@@ -1496,6 +1503,101 @@ def ticket_claim(repo, issue, owner, *, preview=False):
                 limits = row["data"]["limits"]
                 lease = limits.get(issue.get("type"), limits.get("", lease))
     return claims.claim(f"{repo}#{issue['number']}", files, owner, lease, None, preview=preview)
+
+def cell_scope(root):
+    try:
+        policy = json.loads((root / "policy/fr_dp.json").read_bytes())
+        if not isinstance(policy, dict) or not policy:
+            raise ValueError("policy/fr_dp.json must name the jobs")
+        matrix = runpy.run_path(str(root / "scripts/design_matrix.py"))
+        cells = matrix["frdp_cells"](root, policy)
+        order = [job for block in matrix["frdp_blocks"](sorted(policy), cells) for job in block]
+        coupled = {(job, target) for i, job in enumerate(order) for target in order[i + 1:] if (job, target) in cells}
+        _, modules, _ = matrix["source_index"](root, None)
+        owners = {}
+        for job, entry in policy.items():
+            for unit in entry["units"]:
+                module, _, member = unit.partition(":")
+                path = str(next(iter(modules[module])))
+                owners.setdefault(path, {})[member] = job
+    except (OSError, ValueError, SyntaxError, TypeError, AttributeError, KeyError, subprocess.SubprocessError) as exc:
+        raise Refuse(f"fr_dp: {exc}") from exc
+
+    def for_files(files):
+        scope = claims._narrowed({os.path.normpath(path) + (f"::{members}" if sep else "")
+                                 for file in files for path, sep, members in [file.partition("::")]})
+        jobs = set()
+        for file in scope:
+            token, functions = claims._entry(file)
+            for path, members in owners.items():
+                if token == "." or close_check_module().token_matches(path, token):
+                    jobs.update(members.get(name.split(".")[0], members.get("")) for name in functions)
+                    if not functions:
+                        jobs.update(members.values())
+        return {cell for cell in coupled if jobs.intersection(cell)}
+
+    return for_files
+
+
+def active_builder_requests(project_id, scopes):
+    def data(name, default):
+        try:
+            return json.loads((Path(QUEUE_DIR) / name).read_bytes())
+        except FileNotFoundError:
+            return default
+
+    try:
+        queued = {item["args"].get("clientRequestId") for item in data("queue.json", {"items": []})["items"]}
+        receipts = data("dispatch-receipts.json", {})
+        if not queued and not receipts and not scopes:
+            return set()
+        args = {"projectId": project_id, "statuses": LIVE_STATUSES, "limit": 100, "includeSubagents": False}
+        live = set()
+        while True:
+            result = t3_call("t3_thread_list", args)
+            if orb_bridge.on():
+                result = json.loads(orb_bridge.with_orbs(json.dumps(result), receipts, args))
+            for thread in result["threads"]:
+                live.add(thread["threadId"])
+                queued.add(thread.get("clientRequestId"))
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                break
+            if "cursor" in args and cursor <= args["cursor"]:
+                raise Refuse("coupled cell check: builder list pagination did not advance")
+            args["cursor"] = cursor
+        return queued | {request for request, thread in receipts.items() if isinstance(thread, str) and thread in live}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise Refuse(f"coupled cell check: cannot read builder activity ({exc})") from exc
+
+
+def cell_overlaps(repo, issue, settings, locks):
+    for_files = cell_scope(Path(settings["checkout"]).expanduser())
+    owned = for_files(ticket_scope(issue["body"]))
+    if not owned:
+        return []
+    if locks is not None:
+        for cell in sorted(owned):
+            key = hashlib.sha256(repr((repo, cell)).encode()).hexdigest()
+            lock = locks.enter_context(open(os.path.join(CACHE_DIR, f"cell-{key}.lock"), "a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    history = claims.claim(f"{repo}#{issue['number']}", [], "ticket", 1, None, preview=True)
+    scopes = {row["data"]["owner"]: row["data"]["files"]
+              for row in history if row["data"]["action"] == "acquire"}
+    prefix = f"ticket:{repo}#"
+    hits = []
+    for request in active_builder_requests(settings["projectId"], scopes):
+        if not isinstance(request, str) or not request.startswith(prefix):
+            continue
+        number = journal.parse_request_id(request)["ticket"]
+        if number is None or number == issue["number"]:
+            continue
+        files = scopes.get(request)
+        if files is None:
+            files = ticket_scope(fetch_issue(repo, number)["body"])
+        hits.extend((number, f"coupled cell {job} x {target}") for job, target in owned & for_files(files))
+    return sorted(set(hits))
+
 
 def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):
@@ -1563,7 +1665,7 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     return sorted(hits)
 
 
-def validate_start(cfg, repo, issue, check_text=True, alongside=False):
+def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, cell_locks=None):
     rcfg = repo_config(cfg, repo)
     t = parse_ticket(cfg, repo, issue)
     # The pull request guard comes before the other checks so the refusal
@@ -1622,6 +1724,10 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False):
     overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
         raise Overlap(overlaps)
+    if rcfg["key"] == "MO" and rcfg.get("checkout"):
+        overlaps = cell_overlaps(repo, issue, rcfg, cell_locks)
+        if overlaps:
+            raise Overlap(overlaps)
     builder, reviewer = resolve_models(cfg, t)
     t["builderAlias"], t["reviewerAlias"] = builder["id"], reviewer["id"]
     t["builderSelection"] = builder["selection"]
@@ -1969,6 +2075,11 @@ def authed_login():
 
 
 def cmd_start(a):
+    with ExitStack() as locks:
+        start_ticket(a, locks)
+
+
+def start_ticket(a, locks):
     cfg = load_config()
     repo, n = parse_ref(a.ref)
     if getattr(a, "force_text_blockers", False):
@@ -1976,10 +2087,13 @@ def cmd_start(a):
     try:
         repo_config(cfg, repo)
         lock = with_ticket_lock(repo, n)
+        if lock is not None:
+            locks.enter_context(lock)
         issue = fetch_issue(repo, n)
         refusal = None
         try:
-            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside)
+            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside,
+                               cell_locks=None if a.dry_run or a.print_brief else locks)
         except (Refuse, claims.Refused) as e:
             refusal = e
             t = parse_ticket(cfg, repo, issue)
