@@ -3615,7 +3615,7 @@ def check_experiments(ledger, state_dir=None):
 
 
 VERIFY_FIX_WINDOW_HOURS = 72.0
-VERIFY_FAULT_RE = re.compile(r"(?im)^[ \t]*fault(?:[ \t]+signature)?[ \t]*:[ \t]*([^\r\n]*)$")
+VERIFY_FAULT_RE = re.compile(r"(?im)^[ \t]*fault(?:[ \t]+signature)?[ \t]*:[ \t]*([^\r\n]*)\r?$")
 _VERIFY_FIELDS = ("before_count", "before_rate", "after_count", "after_rate", "after_hours", "window_hours", "reason")
 
 

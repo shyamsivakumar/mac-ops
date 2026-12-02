@@ -396,10 +396,13 @@ class VerifyFixWiredProofTest(unittest.TestCase):
         self.assertEqual(ledger[vkey]["ticket"], 300)
 
     def test_self_review_guards_empty_fault_non_dict_journal_key_and_repo_scope(self):
-        # 1) Empty Fault: followed by another line must not consume the next line
+        # 1) Empty Fault: (LF or CRLF) must not consume the next line; CRLF-terminated Fault: must match
         self.assertIsNone(lane.parse_fault_signature("Fault:\nmerge_failed\n"))
-        self.assertIsNone(lane.parse_fault_signature("Fault:   \t\nround_cap\n"))
+        self.assertIsNone(lane.parse_fault_signature("Fault:\r\nmerge_failed\r\n"))
+        self.assertIsNone(lane.parse_fault_signature("Fault:   \t\r\nround_cap\r\n"))
         self.assertEqual(lane.parse_fault_signature("  Fault:\tround_cap  \nother"), "round_cap")
+        self.assertEqual(lane.parse_fault_signature("## Goal\r\nFault: round_cap\r\n## Next\r\n"), "round_cap")
+        self.assertEqual(lane.parse_fault_signature("Fault signature: `close_failed check=scope` \r\n## Next\r\n"), "close_failed check=scope")
 
         # 2) Non-dict JSON lines (null, []) and non-dict data in journal must not abort verification
         head = "4" * 40
@@ -427,7 +430,7 @@ class VerifyFixWiredProofTest(unittest.TestCase):
         }
         lane.record_verify_fix(REPO, 401, head, "401", ledger, merged_at=BASE_TS)
         reader, view_calls = self._issue_reader({
-            (REPO, 401): {"body": "Fault: round_cap\n", "state": "CLOSED"},
+            (REPO, 401): {"body": "## Goal\r\nFault: round_cap\r\n## Next\r\n", "state": "CLOSED"},
         })
         with patch.object(lane, "read_json", side_effect=reader):
             lane.check_verify_fixes(ledger, now=BASE_TS + 72 * 3600)
