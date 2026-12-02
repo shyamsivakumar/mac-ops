@@ -119,6 +119,15 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.closed.add(1501)
         self.assertEqual(self.run_pass("16:28:30"), [{"action": "release", "key": request(1501)}])
 
+    def test_legacy_claim_survives_a_board_read_and_conflict_preview(self):
+        claim = self.board.claim(f"{REPO}#1489", ["lane_driver.py"], request(1489), 1, None)
+        self.clock = claim["data"]["expires_at"]
+        with self.subTest(operation="preview"):
+            with self.assertRaisesRegex(self.board.Refused, "lane_driver.py held"):
+                self.board.claim(f"{REPO}#9", ["lane_driver.py"], "another-builder", 60, None, preview=True)
+        with self.subTest(operation="live"):
+            self.assertEqual(self.board.live(), [claim])
+
     def test_dispatch_preserves_pr_opened_during_liveness_read(self):
         self.seed()
         self.clock = at("13:36:00")
