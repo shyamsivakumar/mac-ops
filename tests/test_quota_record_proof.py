@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from io import StringIO
@@ -146,14 +147,15 @@ class QuotaRecordProofTest(unittest.TestCase):
 
 
     def test_cli_report_prints_today_table(self):
-        self.write_session("cli.jsonl", [turn("2026-12-02T01:00:00Z", "morph", "cli-model", 2.5, 3, 1, 0)])
-        self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon, journal_dir=self.journal)
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        self.write_session("cli.jsonl", [turn("%sT01:00:00Z" % day, "morph", "cli-model", 2.5, 3, 1, 0)])
+        self.mod.sample(pi_root=self.pi, path=self.quota, now=time.time(), journal_dir=self.journal)
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--path", str(self.quota), "report"],
             cwd=str(ROOT), capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("quota day 2026-12-02 (UTC)", proc.stdout)
+        self.assertIn("quota day %s (UTC)" % day, proc.stdout)
         self.assertIn("cli-model", proc.stdout)
         self.assertIn("spend=2.5000", proc.stdout)
         self.assertGreater(len(proc.stdout), 0)
