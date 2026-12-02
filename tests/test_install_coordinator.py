@@ -777,8 +777,8 @@ class TestLocalBoardConfig(unittest.TestCase):
     """The installed board config belongs to the machine.
 
     The policy the coordinator runs with is decided on the Mac, so the
-    installed copy is the live file, a local policy edit is not installed
-    drift and an install never writes over it (mac-ops #473)."""
+    installed copy supplies existing values and the repository supplies
+    missing keys."""
 
     def test_the_board_config_is_seeded_when_the_machine_has_none(self):
         with temp_home() as td:
@@ -791,7 +791,7 @@ class TestLocalBoardConfig(unittest.TestCase):
                 (CHECKOUT / "coordinator/config/tickets.json").read_bytes(),
             )
 
-    def test_an_installed_board_config_is_never_written_over(self):
+    def test_backfill_preserves_an_existing_repo_value(self):
         with temp_home() as td:
             home = Path(td)
             installed = home / ".coordinator/tickets.json"
@@ -800,14 +800,18 @@ class TestLocalBoardConfig(unittest.TestCase):
             installed.write_text(edited)
             with redirect_stdout(StringIO()):
                 install_coordinator.install(CHECKOUT, False, home)
-            self.assertEqual(installed.read_text(), edited)
+            merged = json.loads(installed.read_bytes())
+            self.assertEqual(merged["repos"]["digitized/Concerning"]["key"], "NING")
+            self.assertIn("templateDefaults", merged)
 
     def test_a_local_policy_edit_is_not_installed_drift(self):
         with temp_home() as td:
             home = Path(td)
             installed = home / ".coordinator/tickets.json"
             installed.parent.mkdir(parents=True, exist_ok=True)
-            installed.write_text('{"repos": {}}\n')
+            config = json.loads((CHECKOUT / "coordinator/config/tickets.json").read_bytes())
+            config["repos"]["digitized/Concerning"]["key"] = "NING"
+            installed.write_text(json.dumps(config))
             differs = [str(t) for t, _, _ in install_coordinator.changes(CHECKOUT, home)]
             self.assertNotIn(str(installed), differs)
 

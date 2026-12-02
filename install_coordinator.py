@@ -28,11 +28,6 @@ from xml.sax.saxutils import escape
 RECEIPT_NAME = "coordinator-installation.json"
 HOME_TOKEN = "@HOME@"
 CONFIG_FILES = ("AGENT-RULES.md", "hooks.json", "agents/code-reviewer.md", "tickets.json", "factory.json")
-# The board config belongs to the machine. The policy the coordinator runs
-# with is decided on the Mac, so the installed copy is the live file and the
-# repository copy is only the seed for a machine that has none. A local
-# policy edit is not installed drift, the status check does not report it
-# and an install never writes over it.
 LOCAL_CONFIG_FILES = ("tickets.json",)
 MODS_DIR = ".config/herdr-app/mods"
 WORKTREE_SCAN_DIR = "scripts/worktree-cleaner"
@@ -315,13 +310,31 @@ def task_router_text(text: str, routes: dict[str, list[str]], identities: dict[s
     return text
 
 
-def without_old_lists(data: bytes) -> bytes | None:
-    """Return tickets.json without its model lists, or None when it has none."""
+def parse_tickets(data: bytes) -> dict:
     config = json.loads(data)
-    if not any(section in config for section in OLD_LIST_SECTIONS):
+    if not isinstance(config, dict):
+        raise ValueError("tickets.json must contain a JSON object")
+    return config
+
+
+def add_missing_keys(live: dict, defaults: dict) -> dict:
+    merged = dict(live)
+    for key, value in defaults.items():
+        if key not in live:
+            merged[key] = value
+        elif isinstance(live[key], dict) and isinstance(value, dict):
+            merged[key] = add_missing_keys(live[key], value)
+    return merged
+
+
+def render_live_tickets(data: bytes, defaults: bytes) -> bytes | None:
+    live = parse_tickets(data)
+    merged = add_missing_keys(live, parse_tickets(defaults))
+    for section in OLD_LIST_SECTIONS:
+        merged.pop(section, None)
+    if merged == live:
         return None
-    kept = {k: v for k, v in config.items() if k not in OLD_LIST_SECTIONS}
-    return (json.dumps(kept, indent=2) + "\n").encode()
+    return (json.dumps(merged, indent=2) + "\n").encode()
 
 
 def old_list_files(home: Path) -> list[Path]:
@@ -338,7 +351,7 @@ def archive_model_lists(home: Path) -> list[Path]:
     before the files are written."""
     archive = home / ARCHIVE_DIR
     live = read_regular(home / ".coordinator/tickets.json")
-    config = json.loads(live[0]) if live is not None else {}
+    config = parse_tickets(live[0]) if live is not None else {}
     sections = {k: config[k] for k in OLD_LIST_SECTIONS if k in config}
     moved = []
     if sections:
@@ -902,9 +915,10 @@ def changes(
     tickets = home / ".coordinator/tickets.json"
     live_tickets = read_regular(tickets)
     if live_tickets is not None:
-        stripped = without_old_lists(live_tickets[0])
-        if stripped is not None:
-            wanted.append((tickets, stripped, stat.S_IMODE(live_tickets[1].st_mode)))
+        defaults = (checkout / "coordinator/config/tickets.json").read_bytes()
+        rendered = render_live_tickets(live_tickets[0], defaults)
+        if rendered is not None:
+            wanted.append((tickets, rendered, stat.S_IMODE(live_tickets[1].st_mode)))
     coordinator = coordinator or coordinator_dir(home)
     readme = checkout.joinpath("coordinator", *OVERNIGHT_README)
     if readme.is_file() and coordinator.is_dir():
@@ -1188,6 +1202,8 @@ def install(
     require_real_home()
     home = home or Path.home()
     coordinator = coordinator or coordinator_dir(home)
+    tickets = home / ".coordinator/tickets.json"
+    initial_tickets = read_regular(tickets)
     pending = changes(checkout, home, coordinator)
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
@@ -1288,6 +1304,12 @@ def install(
     print(f"Backup transaction: {backups}", flush=True)
     try:
         for target, data, mode in pending:
+            if target == tickets:
+                current_tickets = read_regular(tickets)
+                initial_data = initial_tickets[0] if initial_tickets is not None else None
+                current_data = current_tickets[0] if current_tickets is not None else None
+                if current_data != initial_data:
+                    raise RuntimeError("tickets.json changed during install. Run install again.")
             write(target, data, mode, backups)
         receipt = {
             "checkout": str(checkout),
@@ -1373,6 +1395,7 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
                 capture_output=True, check=True, timeout=60,
             )
             pending = changes(snapshot, home, coordinator)
+            key_drift = config_key_drift(snapshot, home)
             labels = sorted(set(RETIRED_JOBS) | {
                 label for data, _ in render_plists(snapshot, home)
                 if (label := plist_label(data)) and label.startswith("dev.coordinator.")
@@ -1383,7 +1406,7 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
         raise RuntimeError("Cannot render installer files from origin/main") from exc
 
     _, kept = split_local_mods(pending, home, recorded_mod_hashes(home))
-    differ = sorted(str(t) for t, _, _ in pending)
+    differ = sorted([str(t) for t, _, _ in pending] + key_drift)
     target = home / ".local/state/mac-ops" / RECEIPT_NAME
     saved = read_regular(target)
     receipt = json.loads(saved[0]) if saved is not None else {}
@@ -1454,11 +1477,11 @@ def flatten_keys(node: dict, prefix: str = "") -> dict:
 
 
 def config_key_drift(checkout: Path, home: Path) -> list[str]:
-    live_file = home / ".coordinator" / "tickets.json"
-    if not live_file.exists():
+    live_config = read_regular(home / ".coordinator/tickets.json")
+    if live_config is None:
         return []
-    repo = flatten_keys(json.loads((checkout / "coordinator/config/tickets.json").read_text()))
-    live = flatten_keys(json.loads(live_file.read_text()))
+    repo = flatten_keys(parse_tickets((checkout / "coordinator/config/tickets.json").read_bytes()))
+    live = flatten_keys(parse_tickets(live_config[0]))
     return [
         path
         for path, value in repo.items()
