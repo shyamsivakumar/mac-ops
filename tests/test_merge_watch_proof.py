@@ -1,0 +1,220 @@
+"""Proof: merge_watch journals each merge once; coverage reports window stats."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "coordinator" / "bin"
+
+
+def load(name):
+    path = BIN / f"{name}.py"
+    loader = SourceFileLoader(f"{name}_under_test", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    sys.path.insert(0, str(BIN))
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    return module
+
+
+class MergeWatchProof(unittest.TestCase):
+    def setUp(self):
+        self.mw = load("merge_watch")
+        self.jc = load("journal_coverage")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.jdir = Path(self.tmp.name) / "journal"
+        self.jdir.mkdir()
+        self.state = Path(self.tmp.name) / "cursors.json"
+        self.env = {"COORD_JOURNAL_DIR": str(self.jdir)}
+        self.repo = "o/demo"
+        self.now = time.time()
+        self.merged_at = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 3600)
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_rows(self, rows):
+        path = self.jdir / time.strftime("events-%Y-%m.jsonl", time.gmtime(self.now))
+        with open(path, "w") as fh:
+            fh.writelines(json.dumps(row) + "\n" for row in rows)
+
+    def _gh(self, prs):
+        payload = json.dumps(prs)
+
+        def run(cmd, capture_output=True, text=True, timeout=60):
+            self.assertEqual(cmd[0], "gh")
+            self.assertIn("pr", cmd)
+            self.assertIn("list", cmd)
+            self.assertNotIn("merge", cmd[1:])
+            return subprocess.CompletedProcess(cmd, 0, payload, "")
+
+        return run
+
+    def test_idempotent_and_skips_lane_journaled(self):
+        head = "a" * 40
+        prs = [
+            {
+                "number": 7,
+                "headRefOid": head,
+                "body": "Refs #42\n",
+                "mergedAt": self.merged_at,
+                "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
+            },
+            {
+                "number": 8,
+                "headRefOid": "b" * 40,
+                "body": "Refs #43\n",
+                "mergedAt": self.merged_at,
+                "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
+            },
+        ]
+        self._write_rows(
+            [
+                {
+                    "ts": self.now - 100,
+                    "event": "merged",
+                    "actor": "lane",
+                    "repo": self.repo,
+                    "pr": 7,
+                    "head": head,
+                },
+                {
+                    "ts": self.now - 90,
+                    "event": "gate_verdict",
+                    "actor": "lane",
+                    "repo": self.repo,
+                    "pr": 8,
+                    "head": "b" * 40,
+                    "data": {"verdict": "PASS"},
+                },
+            ]
+        )
+        repos = {self.repo: {"builtBy": "harness"}}
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            n1 = self.mw.run_watch(
+                state_path=str(self.state),
+                lookback_days=3,
+                now=self.now,
+                run=self._gh(prs),
+                repos=repos,
+            )
+            n2 = self.mw.run_watch(
+                state_path=str(self.state),
+                lookback_days=3,
+                now=self.now,
+                run=self._gh(prs),
+                repos=repos,
+            )
+            rows = list(self.mw.journal.recent_rows(self.now))
+        self.assertEqual(n1, 1)
+        self.assertEqual(n2, 0)
+        merged = [r for r in rows if r.get("event") == "merged" and r.get("pr") == 8]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["actor"], "merge_watch")
+        self.assertEqual(merged[0]["ticket"], 43)
+        self.assertEqual((merged[0].get("data") or {}).get("verdict"), "PASS")
+        self.assertEqual((merged[0].get("data") or {}).get("path"), "lane")
+        self.assertEqual(
+            sum(1 for r in rows if r.get("event") == "merged" and r.get("pr") == 7), 1
+        )
+
+    def test_unreadable_repo_skips_without_moving_cursor(self):
+        self._write_rows([])
+        cursor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 86400))
+        self.state.write_text(json.dumps({self.repo: cursor}))
+
+        def boom(cmd, capture_output=True, text=True, timeout=60):
+            return subprocess.CompletedProcess(cmd, 1, "", "API rate limit")
+
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            n = self.mw.run_watch(
+                state_path=str(self.state),
+                lookback_days=3,
+                now=self.now,
+                run=boom,
+                repos={self.repo: {}},
+            )
+        self.assertEqual(n, 0)
+        self.assertEqual(json.loads(self.state.read_text())[self.repo], cursor)
+
+    def test_coverage_json_counts(self):
+        head = "c" * 40
+        self._write_rows(
+            [
+                {
+                    "ts": self.now - 10,
+                    "event": "merged",
+                    "actor": "lane",
+                    "repo": self.repo,
+                    "pr": 1,
+                    "head": head,
+                },
+                {
+                    "ts": self.now - 9,
+                    "event": "merged_outside_lane",
+                    "actor": "lane",
+                    "repo": self.repo,
+                    "pr": 2,
+                    "head": "d" * 40,
+                },
+                {
+                    "ts": self.now - 8,
+                    "event": "launched",
+                    "actor": "coordq",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "thread": "T-1",
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 7,
+                    "event": "attempt_ended",
+                    "actor": "ticket",
+                    "repo": self.repo,
+                    "ticket": 9,
+                },
+                {
+                    "ts": self.now - 6,
+                    "event": "assigned",
+                    "actor": "ticket",
+                    "repo": self.repo,
+                    "ticket": 9,
+                },
+            ]
+        )
+        prs = [
+            {"number": 1, "mergedAt": self.merged_at},
+            {"number": 2, "mergedAt": self.merged_at},
+            {"number": 3, "mergedAt": self.merged_at},
+        ]
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            report = self.jc.summarize(
+                days=3, now=self.now, run=self._gh(prs), repos=[self.repo]
+            )
+        entry = report["repos"][self.repo]
+        self.assertEqual(entry["github_merges"], 3)
+        self.assertEqual(entry["merged_rows"], 1)
+        self.assertEqual(entry["any_merge_rows"], 2)
+        self.assertEqual(entry["launches"], 1)
+        self.assertEqual(entry["launches_with_end"], 1)
+        self.assertEqual(entry["launches_with_claim"], 1)
+        self.assertIn("github_merges", report["total"])
+
+
+if __name__ == "__main__":
+    unittest.main()
