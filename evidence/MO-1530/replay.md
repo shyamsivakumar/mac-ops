@@ -301,3 +301,21 @@ Replayed 259 gate-queue records from the available December 2 UTC journal using 
 | 13:43:07 | ee1e733512a4 | claude-opus-5-5 | unavailable | unverified |
 | 13:44:10 | 4ce16dd95f50 | gpt-6.2-astra | unavailable | unverified |
 | 13:55:27 | 88df07268951 | gpt-6.2-astra | unavailable | unverified |
+
+## Scope of the test updates
+
+A detached scratch checkout at `da749c97ced0d8b3f2994023b60bc65a7ccaf015` kept the routing implementation and restored only the nine files below from `021c59c1`. Running their unittest modules together produced `Ran 74 tests` and `FAILED (failures=17, errors=2)`. Every restored file failed at least one assertion. Running the same modules with the updated files produced `Ran 75 tests` and `OK`.
+
+| Module under tests/ | Previous contract that conflicts with the ticket |
+| --- | --- |
+| `test_capacity_15_agents.py` | The catalog must contain fixed numeric limits and coordq must expose the cap predicate. |
+| `test_coordinator_picks_model_proof.py` | Explicit launches wait at configured caps, and Anthropic is the only independent reviewer for an OpenAI builder. |
+| `test_coordq_dynamic_load_proof.py` | The dispatcher defers when the fixture's static caps are reached. |
+| `test_coordq_rate_limit.py` | A structured HTTP 429 without rate-limit prose leaves the provider available. |
+| `test_gate_reviewer_astra.py` | Gate selection overrides the prereview vendor exclusion, and the cached and exhausted paths have no Neon route. |
+| `test_gate_reviewer_quota.py` | Independent reviewer retry ends after the two Opus routes. |
+| `test_models_block_provider.py` | Review membership and independent fallback exclude the new candidates. |
+| `test_orb_amp_model_resolution_proof.py` | Amp launches wait at fixture caps even when a compatible route is available. |
+| `test_reviewer_vendor_split.py` | The catalog has only two review vendors, so the prereview and gate reuse Anthropic for an OpenAI builder. |
+
+The strict scope checker reads the ticket's allowlist. The PR rationale documents the updates for review, and the scope check continues to flag them while the ticket lists only the new proof module.
