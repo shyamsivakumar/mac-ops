@@ -127,7 +127,7 @@ def revert_changed_tests(repo_dir, base, head):
     return merge_base, revert_to_red(repo_dir, merge_base, head, tests)
 
 
-def _test_exit(path, command, checkout, env):
+def _test_exit(path, command, checkout, env, *, reverted=False):
     timeout = TIMEOUT if path.startswith("tests/") else 180
     code, output, timed_out = _execute(command, checkout, env, timeout=timeout)
     if timed_out or code not in (0, 1):
@@ -135,10 +135,13 @@ def _test_exit(path, command, checkout, env):
     if path.startswith("tests/"):
         ran = re.search(r"^Ran ([1-9]\d*) tests? in ", output, re.M)
         skipped = re.search(r"\bskipped=(\d+)", output)
-        if not ran or "unittest.loader._FailedTest" in output or (skipped and skipped[1] == ran[1]):
+        if "unittest.loader._FailedTest" in output:
+            return 1 if reverted and code == 1 else None
+        if not ran or (skipped and skipped[1] == ran[1]):
             return None
     elif not re.search(r"^(PASS|FAIL) ", output, re.M):
-        return None
+        import_failure = re.search(r"^(?:ImportError|ModuleNotFoundError|AttributeError):", output, re.M)
+        return 1 if reverted and code == 1 and import_failure else None
     return code
 
 
@@ -156,7 +159,7 @@ def revert_to_red(repo_dir, base, head, tests):
             command = test_command(path)
             before = None
             if command and _test_exit(path, command, fixed, fixed_env) == 0:
-                before = _test_exit(path, command, reverted, reverted_env)
+                before = _test_exit(path, command, reverted, reverted_env, reverted=True)
             outcomes[{0: "green", 1: "red", None: "skipped"}[before]].append(path)
     return outcomes
 

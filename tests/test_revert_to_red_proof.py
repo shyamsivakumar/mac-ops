@@ -14,6 +14,8 @@ REPO = "shyamsivakumar/mac-ops"
 PROOF = 'test "$(cat value)" = fixed'
 TEST = "tests/test_regression.py"
 CONTROL = "tests/test_control.py"
+OVERNIGHT = "coordinator/overnight"
+SELFTEST = f"{OVERNIGHT}/selftest.py"
 
 
 class RevertToRedProof(unittest.TestCase):
@@ -53,6 +55,11 @@ class RevertToRedProof(unittest.TestCase):
         (self.repo / "tests/fixtures/removed").touch()
         (self.repo / "tests/fixtures/changed").write_text("original")
         self.write_test(CONTROL, "self.assertEqual(1 + 1, 2)")
+        overnight = self.repo / OVERNIGHT
+        overnight.mkdir(parents=True)
+        (overnight / "overnight").write_text("import selftest\nselftest.run()\n")
+        (overnight / "selftest.py").write_text("def run():\n    print('PASS fixture')\n")
+        (overnight / "fixture_impl.py").write_text("original = True\n")
         self.base = self.commit("base")
         (self.repo / "base-only").touch()
         self.target = self.commit("target advanced after branch")
@@ -117,6 +124,33 @@ class RevertToRedProof(unittest.TestCase):
         self.assertEqual((self.repo / "value").read_text(), "fixed")
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_new_module_import_is_red_only_on_the_merge_base(self):
+        (self.repo / "fixture_impl.py").write_text("implemented = True\n")
+        (self.repo / TEST).write_text(
+            "import unittest\nfrom fixture_impl import implemented\n"
+            "class Fixture(unittest.TestCase):\n"
+            "    def test_implementation(self):\n        self.assertTrue(implemented)\n"
+        )
+        proof, record, fetch = self.gate(TEST, "fixture_impl.py")
+        summary = record.get("tail", fetch.get("error", "")).splitlines()[-1]
+        print(f"new unittest module import: {record.get('state', 'deferred')}\n{summary}", flush=True)
+        self.assertEqual(fetch, {}, summary)
+        self.assertEqual(record["state"], "green")
+        self.assertIn(f'"red": ["{TEST}"]', proof)
+
+    def test_new_symbol_import_is_red_at_overnight_startup(self):
+        (self.repo / OVERNIGHT / "fixture_impl.py").write_text("original = True\nimplemented = True\n")
+        (self.repo / SELFTEST).write_text(
+            "from fixture_impl import implemented\n"
+            "def run():\n    assert implemented\n    print('PASS fixture')\n"
+        )
+        proof, record, fetch = self.gate(SELFTEST, f"{OVERNIGHT}/fixture_impl.py")
+        summary = record.get("tail", fetch.get("error", "")).splitlines()[-1]
+        print(f"new overnight symbol import: {record.get('state', 'deferred')}\n{summary}", flush=True)
+        self.assertEqual(fetch, {}, summary)
+        self.assertEqual(record["state"], "green")
+        self.assertIn(f'"red": ["{SELFTEST}"]', proof)
 
     def test_fixtures_from_head_cannot_create_a_false_red(self):
         (self.repo / "tests/fixtures/added").write_text("control")
