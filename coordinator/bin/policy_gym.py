@@ -12,7 +12,6 @@ SKIP, POLICY_KEYS = frozenset(("run_interrupt_request", "run_interrupt_result", 
 KEY_RE, HIT_RE = re.compile(r"\b([A-Z]{2,5}-\d+[a-z]?)\b"), re.compile(r"- cap hit \S+ \| \S+ \| .* \| (run:\S+) \| [\d.]+ min")
 DEV_GRID = tuple(itertools.product((60, 120, 300, 600), (300, 600, 900, 1800), (None, 2700)))
 
-MIN_HEALTHY_RUNS = 100
 COMMAND_PREFIXES = {
     "full_check": r"(?:(?:bash\s+)?(?:\./)?scripts/check\.sh|python3?\s+(?:\./)?scripts/mac_ops_fast_check\.py)",
     "unittest": r"python3?\s+-m\s+unittest",
@@ -42,6 +41,8 @@ def _threshold(name, val):
     return float(val)
 def load_policy(path):
     data = json.loads(Path(path).read_text())
+    return policy_thresholds(path, data)
+def policy_thresholds(path, data):
     if not isinstance(data, dict) or not all(k in data for k in POLICY_KEYS):
         raise ValueError(f"policy must be a JSON object with {', '.join(POLICY_KEYS)}: {path}")
     for key in ("warn_seconds", "resume_gap_seconds"): _threshold(key, data.get(key))
@@ -64,6 +65,25 @@ def _read_sources(data_path):
         members = {m.name.lstrip("./"): m for m in tf.getmembers() if m.isfile()}
         return tuple(read_one(lambda n: tf.extractfile(members[n]) if n in members else None, s) for s in specs)
 
+def timed_gaps(events, start, end):
+    ticks = [(start, 0, None), (end, 0, None)]
+    for index, (updated, item_type, status, *metadata) in enumerate(events, 1):
+        kind = item_kind(item_type, metadata[0] if metadata else "")
+        finished = status not in ("pending", "running", "waiting", "in_progress")
+        if start <= updated <= end:
+            ticks.append((updated, -index if finished else 0, None))
+        if kind == "model_turn" or updated < start: continue
+        began = parse_ts(metadata[1], True) if len(metadata) > 1 else None
+        if began is None or began > updated: raise ValueError("learn replay requires a valid tool start timestamp in items.csv")
+        if max(start, began) < min(end, updated if finished else end):
+            ticks.append((max(start, began), index, kind))
+    active, gaps, last = {}, [], start
+    for at, event, kind in sorted(ticks):
+        if at > last: gaps.append((last, at - last, next(reversed(active.values()), "model_turn")))
+        if event > 0: active[event] = kind
+        elif event < 0: active.pop(-event, None)
+        last = at
+    return gaps if len(ticks) > 2 else []
 def load_replay(data_path, split_iso=DEFAULT_SPLIT, *, classify=False):
     split_ts = parse_ts(split_iso)
     if split_ts is None: raise ValueError("split timestamp is required")
@@ -79,11 +99,9 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT, *, classify=False):
         if key and t0 is not None: bykey.setdefault(key, []).append(t0)
     for row in csv.reader(item_lines):
         up = parse_ts(row[3], True) if len(row) >= 4 and row[0] in runs else None
-        if up is not None:
-            kind = item_kind(row[1], row[4] if len(row) > 4 else "") if classify else row[1] in TOOLS
-            items.setdefault(row[0], []).append((up, row[1], row[2], kind))
-    for seq in items.values(): seq.sort(key=lambda e: e[:3])
-    for seq in bykey.values(): seq.sort()
+        if classify and up is None and len(row) > 1 and row[0] in runs and item_kind(row[1], "") is True: raise ValueError("learn replay requires a valid tool update timestamp in items.csv")
+        if up is not None: items.setdefault(row[0], []).append((up, row[1], row[2], *row[4:6]))
+    for seq in (*items.values(), *bykey.values()): seq.sort()
     hits = [m.group(1) for line in cap_lines for m in (HIT_RE.match(line),) if m]
     waits = [(max(tcut, runs[rid][3] or tcut), nxt, (nxt - tcut) / 60.0) for rid in hits if rid in runs and runs[rid][4]
              for tcut in (next((e[0] for e in items.get(rid, ()) if e[1] == "run_interrupt_request"), runs[rid][3]),)
@@ -93,22 +111,25 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT, *, classify=False):
     restart, dev_restart = statistics.median(w for _, _, w in waits), (statistics.median(dev_waits) if dev_waits else None)
     hitset, dev, held, held_ev = set(hits), [], [], False
     for rid, st, t0, t1, _ in runs.values():
-        if t0 is None or t1 is None or t1 - t0 < 120: continue
+        if t0 is None or t1 is None or t1 < t0 or (not classify and t1 - t0 < 120): continue
         ev_all = items.get(rid, ())
-        end = next((e[0] for e in ev_all if e[1] == "run_interrupt_request"), t1)
+        end = next((e[0] for e in ev_all if e[1] == "run_interrupt_request" and
+                    (not classify or (st != "completed" and t0 <= e[0] <= t1))), t1)
         if t0 < split_ts <= max(t1, end, ev_all[-1][0] if ev_all else t1): continue
         ev = [e for e in ev_all if e[1] not in SKIP]
-        done = [e for e in ev if e[2] != "interrupted" and (t0 <= e[0] <= end if classify else e[0] < end - 1)]
+        if classify:
+            gaps = timed_gaps(ev, t0, end)
+            tail = gaps[-1] if gaps else (t0, end - t0, False)
+            if gaps and st != "completed": gaps.pop()
+            held_ev |= t0 >= split_ts and bool(ev)
+            (dev if t0 < split_ts else held).append((t0, st == "completed", end, rid in hitset, gaps, tail))
+            continue
+        done = [e for e in ev if e[2] != "interrupted" and e[0] < end - 1]
         ts = [t0] + [e[0] for e in done]
         if end - ts[-1] > 86400: continue
         if t0 >= split_ts and ev_all: held_ev = True
-        gaps = [(ts[i], ts[i + 1] - ts[i], done[i][3]) for i in range(len(done))]
-        tail_kind = (next((e[3] for e in reversed(ev) if e[0] >= ts[-1] and
-                           (e[2] == "interrupted" or end - 1 <= e[0] <= end)), "model_turn") if classify
-                     else any(e[2] == "interrupted" and e[1] in TOOLS for e in ev))
-        if classify and st == "completed" and ev:
-            gaps.append((ts[-1], end - ts[-1], tail_kind))
-        (dev if t0 < split_ts else held).append((t0, st == "completed", end, rid in hitset, gaps, (ts[-1], end - ts[-1], tail_kind)))
+        gaps = [(ts[i], ts[i + 1] - ts[i], done[i][1] in TOOLS) for i in range(len(done))]
+        (dev if t0 < split_ts else held).append((t0, st == "completed", end, rid in hitset, gaps, (ts[-1], end - ts[-1], bool({e[1] for e in ev if e[2] == "interrupted"} & TOOLS))))
     if {dt.datetime.fromtimestamp(t, TRT).date() for c in dev for t in (c[0], c[2])} & {dt.datetime.fromtimestamp(c[0], TRT).date() for c in held}:
         raise ValueError("dev and held-out splits share calendar days")
     if not held or not held_ev: raise ValueError("no held-out runs with item events in replay data")
@@ -117,7 +138,6 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT, *, classify=False):
 def silence_limit(policy, kind, limits):
     fallback = policy[int(kind is True or kind in COMMAND_PREFIXES)]
     return limits.get(kind, fallback if fallback is not None else math.inf)
-
 def run_cost(case, policy, restart, clamp_wall=True, limits=None):
     t0, ok, end, _, gaps, tail = case
     limits, w = limits or {}, policy[2]
@@ -139,35 +159,26 @@ def pick_dev(dev, restart, grid=DEV_GRID):
 def learn_limits(dev):
     samples = {}
     for _, healthy, _, _, gaps, _ in dev:
-        if not healthy:
-            continue
+        if not healthy: continue
         longest = {}
         for _, gap, kind in gaps:
-            if isinstance(kind, str) and gap > longest.get(kind, 0):
-                longest[kind] = gap
+            if isinstance(kind, str): longest[kind] = max(gap, longest.get(kind, 0))
         for kind, gap in longest.items():
             samples.setdefault(kind, []).append(gap)
-    limits = {}
-    for kind, values in samples.items():
-        if len(values) >= MIN_HEALTHY_RUNS:
-            p99 = sorted(values)[math.ceil(len(values) * 0.99) - 1]
-            limits[kind] = math.floor(max(p99 * 1.2, max(values))) + 1
-    return limits
+    p99 = {kind: sorted(values)[math.ceil(len(values) * 0.99) - 1]
+           for kind, values in samples.items() if len(values) >= 100}
+    return {kind: math.floor(max(value * 1.2, max(samples[kind]))) + 1 for kind, value in p99.items()}
 
 def learned_score(held, policy, restart, limits):
     costs = [(case[1], run_cost(case, policy, restart, limits=limits)) for case in held]
-    killed = sum(healthy and cost > 0 for healthy, cost in costs)
-    detections, stalls = [], 0
-    for t0, healthy, _, _, _, (start, gap, kind) in held:
-        if not healthy and gap >= 120:
-            stalls += 1
-            deadline = silence_limit(policy, kind, limits)
-            if policy[2] is not None:
-                deadline = min(deadline, max(0, t0 + policy[2] - start))
-            if deadline <= gap:
-                detections.append(deadline / 60)
+    stalls = [case for case in held if not case[1] and case[5][1] >= 120]
+    detections, wall = [], policy[2]
+    for t0, _, _, _, _, (start, gap, kind) in stalls:
+        deadline = silence_limit(policy, kind, limits)
+        if wall is not None: deadline = min(deadline, max(0, t0 + wall - start))
+        if deadline <= gap: detections.append(deadline / 60)
     median = statistics.median(detections) if detections else None
-    return sum(cost for _, cost in costs) / 60, killed, median, len(detections), stalls
+    return sum(cost for _, cost in costs) / 60, sum(ok and cost > 0 for ok, cost in costs), median, len(detections), len(stalls)
 
 def record_history(path, trigger, expected, before_h, after_h, accepted, *, learned=None, publish=None):
     p = Path(path)
@@ -177,10 +188,9 @@ def record_history(path, trigger, expected, before_h, after_h, accepted, *, lear
         return _append_history(fh, trigger, expected, before_h, after_h, accepted, learned, publish)
 
 def _append_history(fh, trigger, expected, before_h, after_h, accepted, learned, publish):
-    rows, separator = [], ""
+    rows, line = [], ""
     fh.seek(0)
     for line in fh:
-        separator = "" if line.endswith("\n") else "\n"
         try: obj = json.loads(line) if line.strip() else None
         except ValueError: continue
         if isinstance(obj, dict): rows.append(obj)
@@ -189,36 +199,36 @@ def _append_history(fh, trigger, expected, before_h, after_h, accepted, learned,
     rb = prev_ok[-1]["id"] if prev_ok and isinstance(prev_ok[-1].get("id"), str) else "turn_cap-v0"
     row = {"id": f"turn_cap-{len(rows) + 1}", "trigger": trigger, "expected_outcome": expected, "before_metric": round(before_h, 3),
            "after_metric": round(after_h, 3), "version": cur_ver + int(bool(accepted)), "rollback_id": rb, "accepted": bool(accepted)}
-    if learned is not None:
-        row["learned"] = learned
-    fh.write(separator + json.dumps(row) + "\n")
+    if learned is not None: row["learned"] = learned
+    if publish and json.loads(publish[1].read_text()) != publish[2]: raise ValueError("incumbent changed during replay")
+    fh.write(("\n" if line and not line.endswith("\n") else "") + json.dumps(row) + "\n")
     if publish is not None and accepted:
         fh.flush()
         os.fsync(fh.fileno())
-        staged, policy_path = publish
-        staged.replace(policy_path)
+        publish[0].replace(publish[1])
     return row
 
-def run_learning(args, incumbent, replay):
+def run_learning(args, replay):
     held, restart = replay["held"], replay["restart"]
-    limits = learn_limits(replay["dev"])
-    before = learned_score(held, incumbent, restart, {})
+    path = Path(args.incumbent).resolve()
+    policy = json.loads(path.read_text())
+    incumbent = policy_thresholds(path, policy)
+    prior = policy.get("learned", {})
+    if not isinstance(prior, dict) or any(type(v) is not int or v <= 0 for v in prior.values()): raise ValueError("invalid learned limits in incumbent")
+    limits = prior | learn_limits(replay["dev"])
+    before = learned_score(held, incumbent, restart, prior)
     after = learned_score(held, incumbent, restart, limits)
-    accepted = bool(limits) and after[1] == 0 and after[0] < before[0]
+    accepted = after[1] == 0 and after[0] < before[0]
     if args.gate:
-        path, history = Path(args.incumbent).resolve(), Path(args.history)
-        if history.resolve() == path or (history.exists() and history.samefile(path)):
-            raise ValueError("policy and history must be different files")
+        history = Path(args.history)
+        if history.resolve() == path or (history.exists() and history.samefile(path)): raise ValueError("policy and history must be different files")
         with tempfile.TemporaryDirectory(dir=path.parent) if accepted else contextlib.nullcontext() as tmp:
-            staged = None
-            if tmp is not None:
-                policy = json.loads(path.read_text())
-                policy["learned"] = limits
-                staged = Path(tmp) / path.name
-                staged.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+            staged = Path(tmp) / path.name if tmp is not None else None
+            if staged is not None:
+                staged.write_text(json.dumps(dict(policy, learned=limits), indent=2) + "\n", encoding="utf-8")
                 staged.chmod(path.stat().st_mode & 0o777)
             record_history(history, args.trigger or "learn", args.expected_outcome or "zero healthy cuts and fewer held-out hours lost",
-                           before[0], after[0], accepted, learned=limits, publish=(staged, path) if accepted else None)
+                           before[0], after[0], accepted, learned=limits, publish=(staged, path, policy) if accepted else None)
     print(f"replay: dev={len(replay['dev'])} held={len(held)} restart={restart:.1f} min")
     for label, (hours, killed, median, detected, stalls) in (("incumbent", before), ("learned", after)):
         delay = "n/a" if median is None else f"{median:.2f}"
@@ -234,11 +244,10 @@ def main(argv=None):
     ap.add_argument("--learn", action="store_true", help="fit class silence limits on dev runs; publish only with --gate")
     args = ap.parse_args(argv)
     try:
-        if args.learn and (args.candidate or args.pick_dev):
-            raise ValueError("--learn cannot be combined with --candidate or --pick-dev")
-        incumbent, replay = load_policy(args.incumbent), load_replay(args.data, args.split, classify=args.learn)
         if args.learn:
-            return run_learning(args, incumbent, replay)
+            if args.candidate or args.pick_dev: raise ValueError("--learn cannot be combined with --candidate or --pick-dev")
+            return run_learning(args, load_replay(args.data, args.split, classify=True))
+        incumbent, replay = load_policy(args.incumbent), load_replay(args.data, args.split)
         cands = [(p, load_policy(p)) for p in args.candidate] + ([("dev-pick", pick_dev(replay["dev"], replay["dev_restart"]))] if args.pick_dev else [])
         if not cands: raise ValueError("pass --candidate or --pick-dev")
         held, restart = replay["held"], replay["restart"]

@@ -1,5 +1,4 @@
 {
-  "learned": {"gh": 341, "git": 604, "model_turn": 748},
   "model_silence_seconds": 600,
   "tool_silence_seconds": 3000,
   "wall_cap_seconds": 8100,
