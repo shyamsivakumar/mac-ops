@@ -149,7 +149,7 @@ def save_state(state):
         json.dump(state, f)
 
 
-def t3_project_ids():
+def t3_project_ids(roots=None):
     result = subprocess.run(
         ["t3mcp", "tools"],
         capture_output=True,
@@ -170,6 +170,8 @@ def t3_project_ids():
             if not isinstance(batch, list) or not batch:
                 break
             ids.extend(p["id"] for p in batch if isinstance(p, dict) and p.get("id"))
+            if roots is not None:
+                roots.update((p["id"], p.get("workspaceRoot")) for p in batch if isinstance(p, dict) and p.get("id"))
             next_cursor = page.get("nextCursor")
             if next_cursor is None or next_cursor == "" or next_cursor in seen:
                 break
@@ -180,11 +182,12 @@ def t3_project_ids():
 
 
 def running_threads(harness):
-    for project_id in t3_project_ids():
+    roots = {}
+    for project_id in t3_project_ids(roots):
         listing = call("t3mcp", "t3_thread_list", {"projectId": project_id})
         for thread in listing.get("threads", []):
             if thread.get("status") == "running":
-                yield thread
+                yield {**thread, "workspaceRoot": roots.get(project_id)}
 
 
 def ticket_start(runs):
@@ -268,10 +271,13 @@ def current_run(cli, read_tool, thread, observe=False):
     started = parse_time(run["startedAt"])
     last_item_at, tool_in_progress, item = latest_item_state(data.get("items"), run["runId"], started)
     result = run["runId"], run.get("ordinal") or 0, started, last_item_at, tool_in_progress
-    item = item or {}
-    kind = command_kind(item) if last_item_at is not None else None
-    worktree = (data.get("thread") or {}).get("worktreePath")
-    return (*result, kind, item, worktree) if observe else result
+    if not observe:
+        return result
+    details = data.get("thread")
+    worktree = details.get("worktreePath") if isinstance(details, dict) else None
+    workspace = worktree or thread.get("workspaceRoot")
+    kind = command_kind(item) if item else None
+    return (*result, kind, item or {}, workspace)
 
 
 def output_sample(thread_id, item, previous):
@@ -336,26 +342,34 @@ def handle_thread(harness, thread, state, dry_run, limits=None):
         if not dry_run:
             state["warned"].append(warning_key)
     kind, item, worktree = observation or (None, None, None)
-    if limits and kind in limits:
+    missing_workspace = "workspaceRoot" in thread and not worktree and kind != "model_turn"
+    learned = limits and kind in limits and not missing_workspace
+    if learned:
         previous = clock.get("output")
         fingerprint, truncated = output_sample(tid, item, previous)
         clock["output"] = fingerprint
         if previous and previous[0] == fingerprint[0] and previous[1] != fingerprint[1]:
             clock["progress_age"] = age
-        if worktree and (silence >= limits[kind] - POLL_SECONDS or "cpu" in clock):
+        silence = 0 if truncated else min(silence, age - clock.get("progress_age", 0))
+        if limits[kind] < silence and (
+            current_run("t3mcp", "t3_thread_read", thread, True) != active
+            or output_sample(tid, item, fingerprint) != (fingerprint, False)
+        ):
+            silence = 0
+        if worktree and ("cpu" not in clock or silence >= limits[kind] - POLL_SECONDS):
             changed, cpu = local_progress(os.path.realpath(worktree), kind != "model_turn")
-            if any(clock.get("cpu", {}).get(pid) != value for pid, value in cpu.items()):
+            prior_cpu = clock.get("cpu")
+            if prior_cpu is not None and any(prior_cpu.get(pid) != value for pid, value in cpu.items()):
                 clock["progress_age"] = age
-            clock["cpu"] = cpu
+            if changed is not None:
+                clock["cpu"] = cpu
             file_silence = 0 if changed is None else max(0, now.timestamp() - changed / 1e9)
             silence = min(silence, file_silence)
-        silence = 0 if truncated else min(silence, age - clock.get("progress_age", 0))
+            silence = min(silence, age - clock.get("progress_age", 0))
     elif limits:
-        log_policy_fallback(f"no learned limit for {kind if isinstance(kind, str) else 'current activity'}")
-    should_cut, reason, _, observed = cut_decision(age, silence, tool_in_progress, kind=kind, limits=limits)
-    if should_cut and reason.startswith("learned-"):
-        should_cut = (current_run("t3mcp", "t3_thread_read", thread, True) == active
-                      and output_sample(tid, item, fingerprint) == (fingerprint, False))
+        log_policy_fallback("no observable workspace for the command" if missing_workspace
+                            else f"no learned limit for {kind if isinstance(kind, str) else 'current activity'}")
+    should_cut, reason, _, observed = cut_decision(age, silence, tool_in_progress, kind=kind if learned else None, limits=limits)
     if should_cut:
         if dry_run:
             print(f"DRY-RUN would interrupt and park: {harness} {tid} {run_id} ({reason})")
