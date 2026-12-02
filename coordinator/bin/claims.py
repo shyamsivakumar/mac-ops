@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-import argparse, fcntl, json, os, re, time
+import fcntl, functools, json, os, re, sys, time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 from journal import emit, journal_dir, parse_request_id
-
 
 class Refused(RuntimeError):
     pass
@@ -12,95 +11,76 @@ class Refused(RuntimeError):
 @contextmanager
 def _board(write=False):
     try:
-        path = Path(journal_dir())
+        root = Path(journal_dir())
         if write:
-            path.mkdir(parents=True, exist_ok=True)
-        elif not path.exists():
+            root.mkdir(parents=True, exist_ok=True)
+        if not write and not root.exists():
             yield []
             return
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-            yield list(_rows(path))
+            rows = []
+            for path in sorted(p for p in root.iterdir() if p.match("events-*.jsonl")):
+                with path.open(encoding="utf-8") as source:
+                    fcntl.flock(source, fcntl.LOCK_SH)
+                    rows.extend(row for line in source if (row := json.loads(line)).get("event") == "claim")
+            if any(not isinstance(r["data"]["files"], list) or not 0 < r["data"]["expires_at"] < float("inf") for r in rows):
+                raise Refused("cannot read claims journal: invalid claim row")
+            yield rows
         finally:
             os.close(fd)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Refused(f"cannot read claims journal: {exc}") from exc
 
-def _rows(path):
-    for entry in sorted(path.iterdir()):
-        if entry.match("events-*.jsonl"):
-            with entry.open(encoding="utf-8") as source:
-                fcntl.flock(source, fcntl.LOCK_SH)
-                for line in source:
-                    row = json.loads(line)
-                    if row.get("event") == "claim":
-                        data = row["data"]
-                        if (not all(isinstance(data[k], str) for k in ("claim_id", "owner", "action"))
-                                or not isinstance(row["repo"], str) or type(row["ticket"]) is not int
-                                or not isinstance(data["files"], list) or not all(isinstance(p, str) for p in data["files"])
-                                or not 0 < data["expires_at"] < float("inf")):
-                            raise ValueError("invalid claim row")
-                        yield row
+def audit(ticket=None):
+    with _board() as rows:
+        return [r for r in rows if ticket is None or f"{r['repo']}#{r['ticket']}" == ticket.lower()]
 
-def _active(rows):
-    latest = {row["data"]["claim_id"]: row for row in rows}
+def live(rows=None):
+    latest = {r["data"]["claim_id"]: r for r in (audit() if rows is None else rows)}
     now = time.time()
-    return [row for row in latest.values()
-            if row["data"]["action"] != "release" and row["data"]["expires_at"] > now]
+    return [r for r in latest.values() if r["data"]["action"] != "release" and r["data"]["expires_at"] > now]
 
-def _overlapping_paths(wanted, held):
-    return {path for path in held for other in wanted if path == other or (
-        "." in (path, other) or path.startswith(other.rstrip("/") + "/") or other.startswith(path.rstrip("/") + "/"))}
+def matches(path, scope):
+    return scope == "." or path == scope or path.startswith(scope.rstrip("/") + "/")
 
-def _check(repo, files, rows):
-    for row in _active(rows):
-        data = row["data"]
-        if row["repo"] == repo.lower() and (hits := _overlapping_paths(files, data["files"])):
-            raise Refused(f"{min(hits)} held by {data['owner']} ({row['repo']}#{row['ticket']})")
-
-def _append(repo, number, **data):
+def _append(repo, ticket, **data):
     if not isinstance(data["owner"], str) or not data["owner"].strip():
         raise Refused("a claim needs an owner")
     data.pop("via_tick", None)
-    row = emit("claim", "claims", repo=repo, ticket=number, data=data)
-    if row is None:
+    if (row := emit("claim", "claims", repo=repo, ticket=ticket, data=data)) is None:
         raise Refused("cannot write claims journal")
     return row
 
-def _reserve_paths(files):
+def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
+    ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
+    if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
+        raise Refused("claim needs a ticket reference and a positive finite lease")
     if not isinstance(files, (list, tuple, set)) or any(
-            not isinstance(path, str) or os.path.normpath(path) == "." or path.startswith("/")
-            or ".." in path.split("/") or "\0" in path for path in files):
+        not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
+        or os.path.normpath(p) == "." for p in files):
         raise Refused("files must be paths relative to the repository")
-    paths = set()
-    for path in files:
-        prefix, *pattern = re.split(r"[*?]", path, maxsplit=1)
-        paths.add(os.path.normpath(prefix.rpartition("/")[0] if pattern else path))
-    return sorted(paths)
-
-def claim(ticket, files, owner, lease_seconds, cost):
-    ref = parse_request_id(f"ticket:{ticket}:a1")
-    if ref["repo"] is None:
-        raise Refused("expected ticket as owner/repo#number")
-    if type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
-        raise Refused("lease must be a positive finite number of seconds")
-    paths = _reserve_paths(files)
-    with _board(write=True) as rows:
-        _check(ref["repo"], paths, rows)
-        return _append(ref["repo"].lower(), ref["ticket"], action="acquire", claim_id=uuid4().hex, files=paths,
-                       owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
-
-def _change(action, claim_id, **updates):
-    with _board(write=True) as rows:
-        for row in _active(rows):
+    paths = {os.path.normpath(re.sub(r"[^/]*[*?].*", "", path, flags=re.DOTALL)) for path in files}
+    repo = ref["repo"]
+    with _board(not preview) as rows:
+        history = [r for r in rows if r["repo"] == repo]
+        for row in live(history):
             data = row["data"]
-            if data["claim_id"] == claim_id:
-                return _append(row["repo"], row["ticket"], **{**data, **updates, "action": action})
-        raise Refused(f"no live claim with ID {claim_id}")
+            for held in data["files"]:
+                if any(matches(path, held) or matches(held, path) for path in paths):
+                    raise Refused(f"{held} held by {data['owner']} ({repo}#{row['ticket']})")
+        return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
+                                               files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
 
-def release(claim_id):
-    return _change("release", claim_id)
+def _change(action, claim_id=None, *, ticket=None, **updates):
+    with _board(True) as rows:
+        found = [r for r in live(rows) if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
+        if not found and ticket is None:
+            raise Refused(f"no live claim with ID {claim_id}")
+        return [_append(r["repo"], r["ticket"], **{**r["data"], **updates, "action": action}) for r in found]
+
+release = functools.partial(_change, "release")
 
 def handover(claim_id, new_owner):
     return _change("handover", claim_id, owner=new_owner)
@@ -108,23 +88,12 @@ def handover(claim_id, new_owner):
 def stuck(claim_id, reason):
     return _change("stuck", claim_id, reason=reason)
 
-def live():
-    return _active(audit())
-
-def audit(ticket=None):
-    with _board() as rows:
-        return [row for row in rows if ticket is None or f"{row['repo']}#{row['ticket']}" == ticket.lower()]
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(prog="claims")
-    parser.add_argument("command", choices=("list", "audit", "release"))
-    parser.add_argument("target", nargs="?")
-    args = parser.parse_args()
-    if (args.command == "list") != (args.target is None):
-        parser.error("list takes no argument, audit needs a ticket, and release needs a claim ID")
+    commands = {"list": live, "audit": audit, "release": release}
+    command, *args = sys.argv[1:] or [""]
+    if command not in commands or len(args) != (command != "list"):
+        sys.exit("usage: claims list | audit owner/repo#number | release claim-id")
     try:
-        command = {"list": live, "audit": audit, "release": release}[args.command]
-        print(json.dumps(command() if args.target is None else command(args.target)))
+        print(json.dumps(commands[command](*args)))
     except Refused as exc:
-        parser.exit(1, f"claims: {exc}\n")
+        sys.exit(f"claims: {exc}")
