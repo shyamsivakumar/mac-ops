@@ -18,7 +18,7 @@ repeats=0
 The copy contained zero `gate_finding` rows before the first pass and 171
 after two passes. Findings came from 78 verdicts. The skip count covers
 unreadable threads and replies with no usable severity findings.
-23 findings had no ticket URL in their gate brief.
+17 findings had no recoverable ticket number.
 The archive had zero repeat groups by normalized text. The ticket's hand counts
 use semantic matches. The focused test changes file and line references on a later
 head and verifies three repeat groups with two distinct heads each.
@@ -44,7 +44,7 @@ fingerprints are displayed with 12 characters. The finding column shows up to 14
 ## Red and green proof
 
 The same proof module was copied to a detached checkout of `origin/main` at
-`a518f2eebae55fdf513824a629e2509b44cdf94e` for the red run.
+`191a547ed386d60619bce93933908f08691a5e03` for the red run.
 
 ```text
 $ python3 -m unittest tests.test_fail_ledger_proof
@@ -56,7 +56,7 @@ The implementation passes the same proof command.
 
 ```text
 $ python3 -m unittest tests.test_fail_ledger_proof
-......
-Ran 6 tests
+...........
+Ran 11 tests
 OK
 ```

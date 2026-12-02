@@ -159,6 +159,66 @@ class FailLedgerProof(unittest.TestCase):
         self.assertEqual(summary, "repeats=1")
         self.assertEqual(json.loads(findings)["count"], 2)
 
+    def test_truncated_reply_does_not_reuse_the_previous_turn(self):
+        self.verdict("reused", NEXT)
+        previous = self.reply(FIRST, "Major: Old finding.\nVERDICT: FAIL")
+        items = json.loads(previous.stdout)["items"]
+        items += [{"type": "user_message", "position": 3, "text": f"Review #7 {NEXT}"},
+                  {"type": "assistant_message", "position": 4, "text": "The new response", "textTruncated": True}]
+        previous.stdout = json.dumps({"items": items}).encode()
+        with patch.object(fail_ledger.subprocess, "run", return_value=previous):
+            self.assertEqual(self.cli("backfill"), "verdicts=1 added=0 skipped=1\n")
+
+    def test_severity_sections_and_empty_summaries(self):
+        reply = "## Major\n\n- First defect.\n\n- Second defect.\n\nMinor: None.\n\nVERDICT: FAIL"
+        self.capture(FIRST, "gate", {}, reply)
+        rows = list(fail_ledger.read_rows())
+        self.assertEqual([(row["data"]["finding_index"], row["data"]["text"]) for row in rows],
+                         [(1, "First defect."), (2, "Second defect.")])
+        self.capture(NEXT, "inline", {}, "Major: A defect.\n\n- Diff checked.\n\nVERDICT: FAIL")
+        self.assertEqual([row["data"]["text"] for row in fail_ledger.read_rows()][-1], "A defect.")
+
+    def test_labels_require_one_finding_for_the_head_and_index(self):
+        self.capture(FIRST, "first", {}, "Major: Queue state is lost.\nVERDICT: FAIL")
+        self.capture(FIRST, "second", {}, "Major: A retry is dropped.\nVERDICT: FAIL")
+        labels = self.root / "labels.csv"
+        labels.write_text(f"repo,pr,head,finding_index,mode\n{REPO},7,{FIRST},1,LOGIC_STATE\n")
+        self.assertEqual(self.cli("label", str(labels)), "added=0 skipped=1\n")
+        self.assertEqual({row["event"] for row in fail_ledger.read_rows()}, {"gate_finding"})
+
+    def test_partial_emit_is_retried_without_another_verdict(self):
+        emit = journal.emit
+        failed = False
+
+        def sometimes_emit(event, actor, **data):
+            nonlocal failed
+            if event == "gate_finding" and data["finding_index"] == 2 and not failed:
+                failed = True
+                return None
+            return emit(event, actor, **data)
+
+        ledger = {}
+        with patch.object(journal, "emit", side_effect=sometimes_emit), redirect_stdout(io.StringIO()) as output:
+            self.capture(FIRST, "gate", ledger, REPORT.format(head=FIRST))
+            self.assertEqual(len(list(fail_ledger.read_rows())), 2)
+            self.capture(FIRST, "gate", ledger, REPORT.format(head=FIRST))
+        self.assertIn("skipped=1", output.getvalue())
+        self.assertEqual(len(list(fail_ledger.read_rows())), 3)
+        events = [json.loads(line)["event"] for line in Path(journal.journal_path(time.time())).read_text().splitlines()]
+        self.assertEqual(events.count("gate_verdict"), 1)
+
+    def test_bad_rows_are_counted_without_blocking_good_rows(self):
+        source = self.verdict("good")
+        broken_verdict = {**source, "ts": "yesterday"}
+        broken_finding = {**source, "event": "gate_finding", "data": {}}
+        with open(journal.journal_path(time.time()), "a") as handle:
+            for row in (broken_verdict, broken_finding):
+                handle.write(json.dumps(row) + "\n")
+        response = self.reply(FIRST, REPORT.format(head=FIRST))
+        with patch.object(fail_ledger.subprocess, "run", return_value=response):
+            self.assertEqual(self.cli("backfill"), "verdicts=1 added=3 skipped=2\n")
+        self.assertEqual(self.cli("repeats"), "repeats=0\nskipped=1\n")
+
     def test_unreadable_journal_counts_one_skip(self):
         self.assertEqual(self.cli("backfill"), "skipped=1 (journal or label file unreadable)\n")
         self.verdict("first")
