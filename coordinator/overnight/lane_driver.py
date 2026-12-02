@@ -1,22 +1,22 @@
 from contextlib import contextmanager
-import argparse
+import argparse  # noqa: F401
 from collections import Counter  # noqa: F401
-import contextlib
-import io
+import contextlib  # noqa: F401
+import io  # noqa: F401
 import math, threading
-import runpy
+import runpy  # noqa: F401
 import shlex
 import json
 import os
 from pathlib import Path
 import re
-import signal
+import signal  # noqa: F401
 import subprocess
 import sys
 import time
-from datetime import datetime as local_datetime, timedelta
+from datetime import datetime as local_datetime, timedelta  # noqa: F401
 from types import FunctionType
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo  # noqa: F401
 
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
     if (_dir / "models.py").is_file() and str(_dir) not in sys.path:
@@ -36,11 +36,11 @@ if _BIN_DIR not in sys.path:
 import gh_gateway
 import close_check as close_check
 import gate_policy
-import gate_score
-import gate_vote
+import gate_score  # noqa: F401
+import gate_vote  # noqa: F401
 import journal
 import merge_watch
-import verify_fix
+import verify_fix  # noqa: F401
 from gate_policy import (LANE_REPOS, MERGE_REPOS, complete_pass, merge_mode, parse_verdict,  # noqa: F401
                          read_verdict, report_for_builder)
 import prompt_paths
@@ -137,12 +137,56 @@ from lane_cards import (  # noqa: E402
     raise_click_once as raise_click_once,
 )
 
+from lane_verdict import (  # noqa: E402
+    scope_refused as scope_refused,
+    gatekeep_gave_up as gatekeep_gave_up,
+    gate_in_flight as gate_in_flight,
+    classify_failure as classify_failure,
+    finding_class as finding_class,
+    size_exempt as size_exempt,
+    fail_size as fail_size,
+    route_for as route_for,
+    failure_class as failure_class,
+    verdict_builder_models as verdict_builder_models,
+    journal_verdict as journal_verdict,
+    settle_read_gate as settle_read_gate,
+    gate_score_on as gate_score_on,
+    second_pass as second_pass,
+    vote_wait_start as vote_wait_start,
+    gate_verdict as gate_verdict,
+    gate_split_decision as gate_split_decision,
+)
+from lane_watch import (  # noqa: E402
+    exit_status as exit_status,
+    signal_status as signal_status,
+    launchd_state as launchd_state,
+    process_seconds as process_seconds,
+    log_age as log_age,
+    silence_alarm as silence_alarm,
+    watchdog_signal as watchdog_signal,
+    inbox_liveness as inbox_liveness,
+    item_failure_summary as item_failure_summary,
+    write_factory_state as write_factory_state,
+    undo_command as undo_command,
+    promote_experiment as promote_experiment,
+    undo_experiment as undo_experiment,
+    compare_decision as compare_decision,
+    check_experiments as check_experiments,
+    parse_fault_signature as parse_fault_signature,
+    record_verify_fix as record_verify_fix,
+    _verify_journal_state as _verify_journal_state,
+    _run_verify_fix as _run_verify_fix,
+    check_verify_fixes as check_verify_fixes,
+    scorecard_running as scorecard_running,
+    daily_scorecard as daily_scorecard,
+)
+
 
 def _bind_lane_actions():
     """Keep the driver's live globals for callers that configure the lane at runtime."""
     namespace = globals()
     for name, action in namespace.copy().items():
-        if isinstance(action, FunctionType) and action.__module__ in {"lane_dead", "lane_merge", "lane_fix", "lane_cards"}:
+        if isinstance(action, FunctionType) and action.__module__ in {"lane_dead", "lane_merge", "lane_fix", "lane_cards", "lane_verdict", "lane_watch"}:
             bound = FunctionType(action.__code__, namespace, name, action.__defaults__, action.__closure__)
             bound.__kwdefaults__ = action.__kwdefaults__
             bound.__annotations__ = action.__annotations__
@@ -717,34 +761,6 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
     return (state, action) if builder else ("needs-you", "needs-you")
 
 
-def scope_refused(repo, number, head, queue=None):
-    if not repo or not head:
-        return False
-    if queue is None:
-        try:
-            with open(QUEUE) as handle:
-                queue = json.load(handle)
-        except (OSError, ValueError):
-            return False
-    if not isinstance(queue, dict):
-        return False
-    heads = queue.get("scopeHeads")
-    state = heads.get(f"gate:{repo}#{number}:{head}") if isinstance(heads, dict) else None
-    refused = state.get("refused") if isinstance(state, dict) else None
-    return isinstance(refused, list) and len(refused) > 0
-
-
-def gatekeep_gave_up(repo, number, head):
-    queue = json.load(open(QUEUE)) if os.path.exists(QUEUE) else {}
-    state = (queue.get("gatedHeads") or {}).get(f"gate:{repo}#{number}:{head}")
-    return isinstance(state, dict) and bool(state.get("givenUp"))
-
-
-def gate_in_flight(thread_id):
-    status = (read_thread({"threadId": thread_id, "limit": 1}, {}).get("thread") or {}).get("status")
-    return status in ("running", "queued", "starting", "preparing")
-
-
 def journal_event(event, repo, number, head, **fields):
     if not DRY:
         journal.emit(event, "lane", repo=repo, pr=number, head=head, **fields)
@@ -756,22 +772,6 @@ def journal_once(event, repo, number, head, ledger, key, **fields):
         journal_event(event, repo, number, head, **fields)
 
 
-def classify_failure(report, size, prev_lines):
-    if size == "recut":
-        return "size"
-    if "fails the same on origin/main" in report.lower():
-        return "environment"
-    findings = read_verdict(report)[1]
-    if not findings:
-        return "logic"
-    blocking = [(f["path"], f.get("line")) for f in findings if f["severity"] in ("critical", "major")]
-    if not blocking:
-        return "minor_only"
-    if all(line in prev_lines.get(path, ()) for path, line in blocking):
-        return "moved_bar"
-    return "logic"
-
-
 FINDING_CLASSES = (
     ("scope", re.compile(r"(?i)\bedits?\b[^.\n]{0,30}\b(?:proofs?|tests?)\b|\boutside (?:the |this )?(?:ticket|scope)|\bscope drift\b|\bbelongs? in (?:its own|another|a separate)\b")),
     ("size", re.compile(r"(?i)\b\d+[- ](?:counted[- ]|changed[- ]|code[- ])*lines?\b[^.\n]{0,60}\b(?:cap|limit|aggregate)\b|\b(?:size|line|file) cap\b|\bover the cap\b|\b150[- ]line\b|\bcode files? (?:against|over)\b")),
@@ -779,225 +779,11 @@ FINDING_CLASSES = (
 )
 
 
-def finding_class(report):
-    findings = read_verdict(report)[1]
-    texts = [f["text"] for f in findings if f["severity"] in ("critical", "major")]
-    if not findings:
-        texts = [part for part in report.split("\n\n") if re.search(r"(?i)\b(?:critical|major)\b", part)]
-    if not texts:
-        return None
-    return next((name for name, pattern in FINDING_CLASSES if pattern.search(texts[0].split(". ")[0])), "logic")
-
-
 OVER_CAP_LINES = 150
 OVER_CAP_FILES = 3
 
 
 SIZE_BLOCKER = re.compile(r"(?i)\b150[- ](?:counted[- ])?(?:code[- ])?lines?\b|\b(?:stop|stops|stopping)\b[^.\n]{0,40}\b150\b|\bsize cap\b|\bline cap\b")
-
-
-def size_exempt(repo, pr):
-    refs = re.findall(r"\bRefs #(\d+)", pr.get("body") or "")
-    labels = [label["name"] for label in pr.get("labels") or []]
-    labels += [label["name"] for ref in refs for label in (issue_record(SNAPSHOT, repo, ref) or {"labels": []})["labels"]]
-    return "gate:whole" in labels or "type:large" in labels
-
-
-def fail_size(repo, number, head, ledger, report):
-    lead = next((part for part in report.split("\n\n") if part.strip()), "")
-    pr = next((p for p in SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", []) if p["number"] == number), {})
-    if not SIZE_BLOCKER.search(lead) or size_exempt(repo, pr):
-        return "ok"
-    key = f"size:{repo}#{number}:{head}"
-    if key not in ledger:
-        try:
-            raw_files = api_json_pages(f"repos/{repo}/pulls/{number}/files?per_page=100")
-            files = [
-                ({**f, "binary": True} if f.get("status") == "modified" and not f.get("patch")
-                 and f.get("additions", 0) == 0 and f.get("deletions", 0) == 0 else f)
-                for f in raw_files
-            ]
-            if gate_policy.is_deletion_only(files, OVER_CAP_LINES) or (
-                    repo not in gate_policy.STRICT_SIZE_REPOS and gate_policy.is_new_web_only(files)):
-                ledger[key] = "ok"
-            else:
-                lines, count = gate_policy.code_size(files)
-                ledger[key] = "recut" if lines > OVER_CAP_LINES or count > OVER_CAP_FILES else "ok"
-        except (subprocess.CalledProcessError, ValueError):
-            return "ok"
-    return ledger[key]
-
-
-def route_for(cls):
-    return "recut" if cls == "size" else "today"
-
-
-def failure_class(report, size, prev_lines):
-    cls = classify_failure(report, size, prev_lines)
-    return (finding_class(report) or cls) if cls == "logic" else cls
-
-
-def verdict_builder_models(thread_id):
-    try:
-        with open(RECEIPTS) as handle:
-            receipts = json.load(handle)
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(receipts, dict):
-        return None, None
-    raw_models = receipts.get(f"builder_models:{thread_id}")
-    cleaned = [m.strip() for m in raw_models if isinstance(m, str) and m.strip()] if isinstance(raw_models, list) else []
-    primary = receipts.get(f"builder_model:{thread_id}")
-    primary = primary.strip() if isinstance(primary, str) and primary.strip() else (cleaned[0] if cleaned else None)
-    return primary, cleaned or None
-
-
-def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="ok", prev_lines=None, base=None):
-    if verdict in ("PASS", "FAIL", "SPLIT"):
-        extra = {"class": failure_class(report, size, prev_lines or {})} if verdict == "FAIL" else {}
-        if verdict == "PASS":
-            # The gate thread can be gone before the merge and the close land,
-            # so the close step reads these lines back instead of the thread.
-            extra["lines"] = gate_policy.pass_lines(report, head)
-            extra["base"] = base
-        model, models = verdict_builder_models(gate["threadId"])
-        if model:
-            extra["builder_model"] = model
-        if models:
-            extra["builder_models"] = models
-        journal_once("gate_verdict", repo, number, head, ledger,
-                     f"journal-verdict:{gate['threadId']}:{head}:{verdict}",
-                     thread=gate["threadId"], kind="gate", verdict=verdict, **extra)
-    if verdict in ("PASS", "FAIL"):
-        settle_read_gate(gate["threadId"], ledger)
-
-
-def settle_read_gate(thread, ledger):
-    key = f"gate-settled:{thread}"
-    if not DRY and key not in ledger and settle_dead_run(thread):
-        ledger[key] = "settled"
-
-
-def gate_score_on(repo, number):
-    if not journal.factory_experiments():
-        return False
-    pr = open_prs(repo).get(number) or read_json(["gh", "pr", "view", str(number), "-R", repo, "--json", "body"])
-    found = re.search(r"\bRefs #(\d+)", pr.get("body") or "")
-    return bool(found) and journal.assigned_arm(repo, found[1], gate=True) == "treatment" \
-        and journal.treatment_names("treatment", "gate", "score2")
-
-
-def second_pass(reply, repo, number, head, thread, ledger):
-    key = f"score2:{thread}"
-
-    def call(prompt):
-        if key in ledger:
-            return ledger[key]
-        try:
-            answer = gate_score.pi_call(prompt)
-        except (OSError, subprocess.SubprocessError):
-            answer = ""
-        if not DRY:
-            ledger[key] = answer or "failed"
-        return answer
-
-    if gate_score.findings_of(reply) is None:
-        journal_once(gate_score.MISSING, repo, number, head, ledger, f"journal-{gate_score.MISSING}:{thread}", thread=thread)
-    scored, dropped = gate_score.score_findings(reply, call)
-    if dropped:
-        journal_once("gate_score_dropped", repo, number, head, ledger, f"journal-{key}", thread=thread, dropped=dropped)
-    return scored
-
-
-def vote_wait_start(finished, key, ledger):
-    stamps = [e for e in (gate_vote.replied_epoch(reply_updated_at(t)) for t in finished) if e is not None]
-    if stamps:
-        return min(stamps)
-    if f"vote-wait:{key}" not in ledger and not DRY:
-        ledger[f"vote-wait:{key}"] = time.time()
-    return ledger.get(f"vote-wait:{key}", time.time())
-
-
-def gate_verdict(repo, number, head, base, ledger):
-    receipts = json.load(open(RECEIPTS)) if os.path.exists(RECEIPTS) else {}
-    key = f"gate:{repo}#{number}:{head}"
-    launched = receipts.get(key)
-    voters = gate_vote.vote_threads(receipts, key)
-    current = launched or next(iter(voters), None)
-    if not current:
-        return "absent", None, ""
-    gate = {"threadId": current}
-    ballots = [current, *[thread for thread in voters if thread != current]]
-    waiting = not launched or len(ballots) < receipts.get(f"voters:{current}", 1)
-    unfinished = [thread for thread in ballots if gate_in_flight(thread)]
-    finished = [thread for thread in ballots if thread not in unfinished]
-    voted = len(ballots) > 1 or waiting
-    if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger))):
-        return "running", gate, ""
-
-    def passes(text):
-        # A prompt change merges on its verdict like any other change
-        # (Refs #1296), so it needs the same complete PASS: a reply that
-        # skips the PROVIDES line authorizes no merge here.
-        return complete_pass(text, head)
-
-    def recorded(gate):
-        row = gate_policy.recorded_pass(repo, number, head, base)
-        return row if row and (row["thread"] or gate) == gate and passes(row["reply"]) else None
-
-    reports = list(map(last_reply, finished)) if voted else [last_reply(current)]
-    valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
-    reply = gate_vote.merge_reports(valid_reports, head) if voted else reports[0]
-    primary = read_verdict(reply)[0]
-    if primary == "FAIL" and gate_score_on(repo, number):
-        reply = second_pass(reply, repo, number, head, current, ledger)
-        primary = read_verdict(reply)[0]
-    others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
-                     and receipts.get(f"base:{v}") == base})
-    if primary == "FAIL" and not passes(reply):
-        # Voters that went away are not a FAIL: the record this lane wrote
-        # for this exact head and base is what it merged on.
-        row = recorded(current) if voted and not any(reports) and thread_missing(current) else None
-        if not row:
-            return "FAIL", gate, reply
-        gate, reply = {"threadId": row["thread"] or current}, row["reply"]
-    elif primary == "CONFLICT":
-        return "SPLIT", gate, reply
-
-    if not passes(reply):
-        finished = next((t for t in others if not gate_in_flight(t) and passes(last_reply(t))), None)
-        if finished is None:
-            # The thread died after it passed: the journal row for this head
-            # is the verdict the lane itself read and merged on.
-            row = recorded(current) if thread_missing(current) else None
-            if not row:
-                return "none", gate, reply
-            gate, reply = {"threadId": row["thread"] or current}, row["reply"]
-        else:
-            others.append(current)
-            others.remove(finished)
-            current, gate, reply = finished, {"threadId": finished}, last_reply(finished)
-    if receipts.get(f"base:{current}") != base:
-        return "absent", None, ""
-    for thread in others:
-        if gate_in_flight(thread):
-            return "running", {"threadId": thread}, ""
-    if any(read_verdict(last_reply(thread))[0] in ("FAIL", "CONFLICT") and not passes(last_reply(thread)) for thread in others):
-        return "SPLIT", gate, reply
-    return "PASS", gate, reply
-
-
-def gate_split_decision(repo, number, head):
-    key = CFG[repo]["key"]
-    item = {"id": f"lane-gate-split-{key}-{number}", "group": "Coordinator", "kind": "action",
-            "title": (f"{key}-{number} has a gate PASS and a gate FAIL on head {head[:8]}. "
-                      "Nothing merged: read both reports and merge it or send it back."),
-            "why": ("Two gates reviewed the same head and disagreed, so the lane does not merge on the "
-                    "PASS. If the FAIL is wrong, merge it yourself pinned to this head.")}
-    if DRY:
-        return f"DRY #{number}: gate PASS and FAIL on one head, one decisions item"
-    publish_decision(item)
-    return f"#{number}: gate PASS and FAIL on head {head[:8]}, no merge, decisions item raised"
 
 
 def duplicate_refusal(exc):
@@ -1807,393 +1593,12 @@ WATCH = {"tick": ("/Users/shyamsivakumar/Library/Logs/coordinator/tick.log", 65,
          "lanes": ("/Users/shyamsivakumar/Library/Logs/coordinator/lanes.log", 10, "dev.coordinator.lanes")}
 
 
-def exit_status(text):
-    """Return the exit status of the last run: a code, or None when unknown.
-
-    launchd prints a plain code (`0`), a code with its name
-    (`78: EX_CONFIG`) and, for a job that never ran, `(never exited)`.
-    Anything that is not a number keeps the status unknown.
-    """
-    if text is None:
-        return None
-    match = re.match(r"\s*(-?\d+)", text)
-    return int(match.group(1)) if match else None
-
-
-def signal_status(text):
-    """Return the signal that ended the last run, or 0 when there was none.
-
-    launchd prints the number (`9`) and often the name with it
-    (`Killed: 9`). The number is the signal, so the name is read past. A
-    field without a number says nothing, and that is not a signal.
-    """
-    if text is None:
-        return 0
-    numbers = re.findall(r"\d+", text)
-    return int(numbers[-1]) if numbers else 0
-
-
-def launchd_state(label):
-    """Return the launchd state of one job, or None when launchd cannot say.
-
-    A job that launchd no longer holds has no state: `launchctl print` fails
-    for it with "Could not find service". That is the difference between a
-    stopped job and a job that is loaded and idle, which is the difference
-    the watchdog has to see. Any other failure of launchctl is a failure to
-    read, not evidence that the job stopped, so it returns None.
-    """
-    try:
-        result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
-                                capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode:
-        said = result.stdout + result.stderr
-        if "Could not find service" in said:
-            return {"loaded": False}
-        return None
-    text = result.stdout
-
-    def field(pattern):
-        match = re.search(pattern, text, re.MULTILINE)
-        return match.group(1) if match else None
-
-    return {"loaded": True,
-            "runs": int(field(r"^\truns = (\d+)$") or 0),
-            "exit_code": exit_status(field(r"^\tlast exit code = (.+)$")),
-            "signal": signal_status(field(r"^\tlast terminating signal = (.+)$")),
-            "running": field(r"^\tstate = (.+)$") == "running",
-            "pid": int(field(r"^\tpid = (\d+)$") or 0)}
-
-
-def process_seconds(pid):
-    """Return how long a process has been running, or None when it cannot say.
-
-    macOS ps has no `etimes`, so the elapsed time is read as `etime`, which
-    prints `[[dd-]hh:]mm:ss`.
-    """
-    try:
-        result = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
-                                capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode:
-        return None
-    text = result.stdout.strip()
-    days = 0
-    if "-" in text:
-        head, _, text = text.partition("-")
-        try:
-            days = int(head)
-        except ValueError:
-            return None
-    parts = text.split(":")
-    try:
-        numbers = [int(part) for part in parts]
-    except ValueError:
-        return None
-    if len(numbers) == 3:
-        hours, minutes, seconds = numbers
-    elif len(numbers) == 2:
-        hours, minutes, seconds = 0, numbers[0], numbers[1]
-    else:
-        return None
-    return days * 86400 + hours * 3600 + minutes * 60 + seconds
-
-
-def log_age(path):
-    """Return the age of a log in minutes, or None when the log is missing."""
-    try:
-        return (time.time() - os.path.getmtime(path)) / 60
-    except OSError:
-        return None
-
-
-def silence_alarm(name, minutes, age):
-    """Return the alarm for a job whose only evidence is the age of its log."""
-    if age is None or age > minutes:
-        silence = "no log" if age is None else f"{age:.0f} min"
-        return f"{name} silent {silence} (limit {minutes})"
-    return None
-
-
-def watchdog_signal(name, minutes, label, age, state):
-    """Return the signal and the alarm for one watched job.
-
-    The signal names the evidence used. The alarm is None when the job is
-    healthy. A job that launchd holds and that ends clean is alive even when
-    its log is quiet, because a job with nothing to write writes nothing. A
-    job that launchd no longer holds, or that fails, or that runs past its
-    limit, is not alive. When launchd cannot say how the job ended, the age
-    of the log is the only evidence left, so the old silence rule applies and
-    a real alarm is never silenced.
-
-    A job that is running now is judged by the run in flight alone. A job
-    that is idle now is judged by what its last run left behind.
-    """
-    if state is None:
-        return "log-age", silence_alarm(name, minutes, age)
-    if not state["loaded"]:
-        return "launchd", f"{name} stopped (launchd job {label} is not loaded)"
-    if state["running"]:
-        # The run in flight decides. What an earlier run left behind, an
-        # exit code or a signal, says nothing about the run that is going
-        # on now, so a job that started a moment ago after a failure does
-        # not raise an alarm. Only a run that overruns its limit is a
-        # problem now.
-        elapsed = process_seconds(state["pid"]) if state["pid"] else None
-        if elapsed is None:
-            # The job is running but nobody can say for how long, so the
-            # log age is the only evidence left.
-            return "log-age", silence_alarm(name, minutes, age)
-        if elapsed > minutes * 60:
-            return "launchd", f"{name} stuck (running {elapsed // 60} min, limit {minutes})"
-        return "launchd", None
-    # The job is idle now, so what its last run left behind is the evidence.
-    if state["signal"]:
-        return "launchd", f"{name} killed (last terminating signal {state['signal']})"
-    if state["exit_code"]:
-        return "launchd", f"{name} failing (last exit code {state['exit_code']})"
-    if state["exit_code"] is None:
-        # launchd does not say how the last run ended, so the log age is
-        # the only evidence left.
-        return "log-age", silence_alarm(name, minutes, age)
-    return "launchd", None
-
-
-def inbox_liveness():
-    try:
-        import inbox_worker
-        return inbox_worker.watch(now=time.time())
-    except Exception as exc:
-        return f"inbox liveness check failed ({type(exc).__name__})"
-
-
-def item_failure_summary(ledger):
-    failures = ledger.get("_item_failures", 0)
-    print(f"ITEM SUMMARY failures={failures}")
-    return failures
-
-
 _BOARD_SNAPSHOT, _RECOVER_DEAD_RUNS = board_snapshot, recover_dead_runs
-
-
-def write_factory_state(state, state_dir):
-    os.makedirs(state_dir, exist_ok=True)
-    temporary = os.path.join(state_dir, f"state.json.{os.getpid()}.tmp")
-    with open(temporary, "w") as handle:
-        json.dump(state, handle, indent=1)
-    os.replace(temporary, os.path.join(state_dir, "state.json"))
-
-
-def undo_command(name):
-    return f"python3 {Path(__file__).resolve()} undo {shlex.quote(name)}"
-
-
-def promote_experiment(name, state_dir=None, now=None, publish=None):
-    now = now or time.time()
-    state = journal.factory_state(state_dir)
-    if state is None:
-        return False
-    maturing = next((other for other, entry in state.items() if other != name and journal.promotion_open(entry, now)), None)
-    if maturing:
-        print(f"PROMOTION {name} refused, {maturing} is still inside its {journal.PROMOTION_DAYS} days")
-        if not DRY:
-            journal.emit("experiment_promotion_refused", "lane", experiment=name, maturing=maturing)
-        return False
-    if publish and publish(promotion_card(name)) != "wrote":
-        print(f"PROMOTION {name} not promoted, the undo card could not be raised")
-        return False
-    state[name] = {"state": "promoted", "promoted_at": now, "holdback_percent": journal.HOLDBACK_PERCENT}
-    write_factory_state(state, state_dir or journal.factory_state_dir())
-    if not DRY:
-        journal.emit("experiment_promoted", "lane", experiment=name)
-    return True
-
-
-def undo_experiment(name, state_dir=None, now=None):
-    state = journal.factory_state(state_dir)
-    if not state or not isinstance(state.get(name), dict) or state[name].get("state") != "promoted":
-        return None
-    state[name] = {**state[name], "state": "undone", "undone_at": now or time.time()}
-    write_factory_state(state, state_dir or journal.factory_state_dir())
-    if not DRY:
-        journal.emit("experiment_undone", "lane", experiment=name)
-    return f"promoted-{name}"
-
-
-def compare_decision(name, since=None, until=None):
-    arguments = argparse.Namespace(experiment=name, journal_dir=None, target=None, since=since, until=until, now=None)
-    out = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(out):
-            runpy.run_path(os.path.join(_BIN_DIR, "scorecard"))["cmd_compare"](arguments)
-    except SystemExit:
-        return None
-    except Exception as exc:
-        print(f"PROMOTION {name} compare failed: {exc}")
-        return None
-    lines = out.getvalue().strip().splitlines()
-    return lines[-1] if lines else None
-
-
-def check_experiments(ledger, state_dir=None):
-    now = time.time()
-    day = time.strftime("%Y-%m-%d")
-    for experiment in journal.factory_experiments():
-        name = experiment["name"]
-        entry = (journal.factory_state(state_dir) or {}).get(name)
-        if journal.has_promotion(entry):
-            settle_promotion(name, entry, now, state_dir, ledger)
-            continue
-        if entry is not None or ledger.get(f"experiment-check:{name}") == day:
-            continue
-        ledger[f"experiment-check:{name}"] = day
-        if compare_decision(name) != "treatment wins":
-            continue
-        if DRY:
-            print(f"PROMOTION {name} would be promoted or raised as a click card")
-        elif experiment["side"] == "gate":
-            raise_click_once(name, state_dir)
-        elif promote_experiment(name, state_dir, publish=publish_decision):
-            print(f"PROMOTION {name} promoted, undo card raised")
 
 
 VERIFY_FIX_WINDOW_HOURS = 72.0
 VERIFY_FAULT_RE = re.compile(r"(?im)^[ \t]*fault(?:[ \t]+signature)?[ \t]*:[ \t]*([^\r\n]*)\r?$")
 _VERIFY_FIELDS = ("before_count", "before_rate", "after_count", "after_rate", "after_hours", "window_hours", "reason")
-
-
-def parse_fault_signature(body):
-    m = VERIFY_FAULT_RE.search(body or "")
-    if not m:
-        return None
-    sig = m.group(1).strip()
-    return (sig[1:-1].strip() if len(sig) >= 2 and sig[0] == sig[-1] == "`" else sig) or None
-
-
-def record_verify_fix(repo, number, head, issue, ledger, merged_at=None):
-    if DRY or not isinstance(head, str) or not head:
-        return
-    try:
-        ticket = verify_fix.parse_ticket(issue)
-    except ValueError:
-        return
-    if ticket is None:
-        return
-    key = f"verify-fix:{repo}#{ticket}:{head}"
-    if key in ledger:
-        return
-    try:
-        ts = time.time() if merged_at is None else verify_fix.parse_ts(merged_at)
-    except ValueError:
-        ts = time.time()
-    ledger[key] = {"repo": repo, "pr": number, "head": head, "ticket": ticket, "merged_at": ts, "status": "pending"}
-
-
-def _verify_journal_state(repo, ticket, head):
-    done, reopened = None, False
-    try:
-        rows = list(journal.recent_rows())
-    except (OSError, UnicodeDecodeError):
-        rows = []
-    for row in rows:
-        if not isinstance(row, dict) or row.get("event") != "verify_fix_result" or row.get("repo") != repo or row.get("ticket") != ticket:
-            continue
-        data = row.get("data")
-        if not isinstance(data, dict):
-            continue
-        reopened = reopened or data.get("reopened") is True
-        if row.get("head") == head and data.get("verdict") in (verify_fix.FIXED, verify_fix.NOT_FIXED):
-            done = data["verdict"]
-    return done, reopened
-
-
-def _run_verify_fix(repo, ticket, merged_at, fault, allow_reopen, now_ts, window_hours, sources=None):
-    cmd = [sys.executable, os.path.realpath(verify_fix.__file__), "--repo", repo, "--ticket", str(ticket),
-           "--merged-at", str(merged_at), "--signature", fault, "--window-hours", str(window_hours),
-           "--now", str(now_ts), "--json", *[a for s in (sources or ()) for a in ("--source", str(s))]]
-    if allow_reopen:
-        cmd.append("--reopen")
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        lines = (proc.stderr or proc.stdout or f"verify_fix exited {proc.returncode}").strip().splitlines()
-        raise RuntimeError(lines[0] if lines else f"verify_fix exited {proc.returncode}")
-    data = json.loads(proc.stdout)
-    if not isinstance(data, dict) or data.get("verdict") not in (verify_fix.FIXED, verify_fix.NOT_FIXED, verify_fix.TOO_EARLY):
-        raise ValueError(f"invalid verify_fix output: {proc.stdout[:120]!r}")
-    return data
-
-
-def check_verify_fixes(ledger, now=None, window_hours=None, sources=None):
-    now_ts = time.time() if now is None else verify_fix.parse_ts(now)
-    win_h = VERIFY_FIX_WINDOW_HOURS if window_hours is None else window_hours
-    if isinstance(win_h, bool) or not isinstance(win_h, (int, float)) or not math.isfinite(win_h) or win_h <= 0:
-        raise ValueError(f"invalid verify_fix window_hours: {win_h!r}")
-    active_repos = {r for r in (*LANE_REPOS, *MERGE_REPOS) if merge_mode(r, CFG.get(r) or {}) != "ascend"}
-    for key in sorted(k for k in ledger if isinstance(k, str) and k.startswith("verify-fix:")):
-        entry = ledger.get(key)
-        if not isinstance(entry, dict) or entry.get("status") != "pending":
-            continue
-        repo, raw_ticket, pr, head = entry.get("repo"), entry.get("ticket"), entry.get("pr"), entry.get("head")
-        try:
-            ticket = verify_fix.parse_ticket(raw_ticket)
-            if not isinstance(repo, str) or not verify_fix.REPO_RE.match(repo) or ticket is None or not isinstance(head, str) or not head:
-                raise ValueError(f"invalid verify-fix entry: {repo!r} #{raw_ticket!r}")
-            if key != f"verify-fix:{repo}#{ticket}:{head}":
-                raise ValueError(f"mismatched verify-fix key: {key!r}")
-            merged_at = verify_fix.parse_ts(entry.get("merged_at"))
-        except ValueError as exc:
-            if not DRY:
-                journal.emit("verify_fix_result", "lane", repo=repo if isinstance(repo, str) else None,
-                             ticket=raw_ticket if isinstance(raw_ticket, int) and not isinstance(raw_ticket, bool) else None,
-                             pr=pr, head=head, verdict="error", reopened=False, error=str(exc))
-                ledger[key] = {**entry, "status": "error", "error": str(exc)}
-            continue
-        if repo not in active_repos:
-            continue
-        if now_ts - merged_at < win_h * 3600.0:
-            continue
-        if DRY:
-            print(f"DRY verify-fix {repo}#{ticket}")
-            continue
-        fault = None
-        try:
-            done, journal_reopened = _verify_journal_state(repo, ticket, head)
-            if done:
-                ledger[key] = {**entry, "status": done, "reopened": journal_reopened}
-                continue
-            issue_data = read_json(["gh", "issue", "view", str(ticket), "-R", repo, "--json", "body,state"], fresh=True)
-            if not isinstance(issue_data, dict):
-                raise ValueError("invalid issue response")
-            fault = parse_fault_signature(issue_data.get("body") or "")
-            if not fault:
-                ledger[key] = {**entry, "status": "skipped"}
-                continue
-            reopen_key = f"verify-fix-reopened:{repo}#{ticket}"
-            is_open = isinstance(issue_data.get("state"), str) and issue_data["state"].upper() == "OPEN"
-            allow_reopen = not (journal_reopened or reopen_key in ledger or is_open)
-            res = _run_verify_fix(repo, ticket, merged_at, fault, allow_reopen, now_ts, win_h, sources=sources)
-        except ApiBudgetExhausted:
-            raise
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            err = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-            journal.emit("verify_fix_result", "lane", repo=repo, ticket=ticket, pr=pr, head=head, verdict="error", reopened=False, fault=fault, error=err)
-            ledger[key] = {**entry, "status": "error", "error": err}
-            print(f"VERIFY-FIX {repo}#{ticket}: error ({err}); ticket left as is")
-            continue
-        verdict, reopened = res["verdict"], bool(res.get("reopened"))
-        fields = {k: res.get(k) for k in _VERIFY_FIELDS}
-        if verdict != verify_fix.TOO_EARLY or entry.get("last_verdict") != verify_fix.TOO_EARLY or entry.get("last_reason") != res.get("reason"):
-            journal.emit("verify_fix_result", "lane", repo=repo, ticket=ticket, pr=pr, head=head, verdict=verdict, reopened=reopened, fault=fault, **fields)
-        if verdict == verify_fix.TOO_EARLY:
-            ledger[key] = {**entry, "fault": fault, "last_verdict": verify_fix.TOO_EARLY, "last_reason": res.get("reason")}
-            print(f"VERIFY-FIX {repo}#{ticket}: too early ({res.get('reason')}); will retry")
-            continue
-        ledger[key] = {**entry, "fault": fault, "status": verdict, "reopened": reopened}
-        if reopened:
-            ledger[reopen_key] = head
-        print(f"VERIFY-FIX {repo}#{ticket}: {verdict} reopened={reopened} before={res.get('before_count')} after={res.get('after_count')}")
 
 
 def watch_merges():
@@ -2336,47 +1741,6 @@ def save_ledger(ledger):
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-
-
-def scorecard_running(pid):
-    result = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
-    return "scorecard" in result.stdout
-
-
-def daily_scorecard(ledger):
-    now = local_datetime.now(ZoneInfo("America/Los_Angeles"))
-    if (now.hour, now.minute) < (0, 10):
-        return
-    day = str(now.date() - timedelta(days=1))
-    state = ledger.get(f"scorecard:{day}") or {"tries": 0, "done": False, "pid": None, "started": None}
-    ledger[f"scorecard:{day}"] = state
-    if state["done"]:
-        return
-    if os.path.exists(os.path.join(SCORECARD_DIR, f"{day}.json")):
-        state.update(done=True, pid=None)
-        print(f"SCORECARD {day} written")
-        return
-    if state["pid"]:
-        if scorecard_running(state["pid"]):
-            if time.time() - state["started"] > SCORECARD_MAX_SECONDS:
-                os.kill(state["pid"], signal.SIGTERM)
-                print(f"SCORECARD {day} try {state['tries']} killed after {SCORECARD_MAX_SECONDS}s")
-                state["pid"] = None
-            return
-        print(f"SCORECARD {day} try {state['tries']} ended without a report, see {SCORECARD_LOG}")
-        state["pid"] = None
-    if state["tries"] >= SCORECARD_TRIES:
-        return
-    state["tries"] += 1
-    try:
-        with open(SCORECARD_LOG, "a") as log:
-            process = subprocess.Popen([SCORECARD, "--date", day], stdout=log, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
-    except OSError as exc:
-        print(f"SCORECARD {day} try {state['tries']} not started: {exc}")
-        return
-    state.update(pid=process.pid, started=time.time())
-    print(f"SCORECARD {day} try {state['tries']} started as pid {process.pid}")
 
 
 def main():
