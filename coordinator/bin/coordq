@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -865,6 +865,24 @@ class Lock:
             self.f.close()
 
 
+START_DRAIN_BUDGET = float(os.environ.get("COORDQ_START_DRAIN_BUDGET", "15"))
+_DRAIN_LOCAL = threading.local()
+@contextlib.contextmanager
+def _unlocked(lock):
+    lock.__exit__(None, None, None)
+    try: yield
+    finally: lock.__enter__()
+def _drain_expired():
+    deadline = getattr(_DRAIN_LOCAL, "deadline", None)
+    return deadline is not None and time.monotonic() >= deadline
+def _drop_reservations(queue, keys):
+    for k in keys:
+        queue["reserved"].pop(k, None); queue["reservedThreads"].pop(k, None); queue.get("reservedClass", {}).pop(k, None)
+def _kick_dispatch():
+    try: subprocess.Popen([sys.executable, os.path.abspath(__file__), "dispatch", "--drain-only"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e: log(f"dispatch kick failed: {e}")
+
+
 LAST_ACTIVE_COUNTS = collections.Counter()
 
 
@@ -1221,6 +1239,11 @@ def handle_build_launch_failure(item, failed_selection, failure, active_counts):
 
 
 def drain():
+    with Lock(True) as q_lock:
+        return _drain_loop(q_lock)
+
+
+def _drain_loop(q_lock):
     statuses = {}
     launched_models = {}
     while True:
@@ -1249,7 +1272,10 @@ def drain():
         if dropped:
             queue["items"] = [i for i in queue["items"] if i["id"] not in dropped]
             save(queue)
-        ready = sorted((i for i in dispatchable if i.get("attempts", 0) < MAX_ATTEMPTS), key=lambda i: (-i["priority"], i["id"]))
+        snapshot = reservation_snapshot(queue)
+        pending_res = {"reserved": dict(queue.get("reserved") or {}),
+                       "reservedThreads": {k: v for k, v in (queue.get("reservedThreads") or {}).items() if not (isinstance(v, str) and v.startswith(LAUNCH_RECORD) and v[len(LAUNCH_RECORD):] in statuses)}}
+        q_lock.__exit__(None, None, None)
         n = live()
         if n is None:
             log("cannot read thread count, nothing started")
@@ -1266,11 +1292,15 @@ def drain():
                 launched_models.pop(tid, None)
             else:
                 active_counts[ident] += 1
-        reconcile_reservations(queue, active, statuses)
+        statuses.update(launch_statuses(pending_res, active))
+        q_lock.__enter__()
+        queue = load()
+        reconcile_reservations(queue, active, statuses, snapshot)
         if prune_messages(queue, active):
             save(queue)
         note_slots(queue, max(n, len(active)))
-        if not ready:
+        ready = sorted((i for i in queue["items"] if i.get("attempts", 0) < MAX_ATTEMPTS and undispatchable_tool(i) is None), key=lambda i: (-i["priority"], i["id"]))
+        if not ready or _drain_expired():
             return
         n = max(n, len(active))
         rev = review_threads(active)
@@ -1287,8 +1317,10 @@ def drain():
         if not eligible:
             log(f"{len(ready)} gates waiting for reviewer cooldown")
             return
+        candidates = [i for i in eligible if fits(i)]
+        q_lock.__exit__(None, None, None)
         item, steps, saturated = None, None, 0
-        for candidate in (i for i in eligible if fits(i)):
+        for candidate in candidates:
             try:
                 raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"])}
                        for s in candidate.get("pre", []) + [{"tool": candidate["tool"], "args": candidate["args"]}]]
@@ -1320,6 +1352,13 @@ def drain():
             except RuntimeError as e:
                 log(f"{e}, nothing started")
                 return
+        q_lock.__enter__()
+        queue = load()
+        if dispatch_stopped() or kill_switch_on() or _drain_expired():
+            return
+        item = next((i for i in queue["items"] if i["id"] == item["id"]), None)
+        if item is None:
+            continue
         reservation = str(item["id"])
         keys = [f"{reservation}:pre:{time.time_ns()}:{i}" for i in range(len(steps) - 1)] + [reservation]
         for key, step in zip(keys, steps):
@@ -1328,26 +1367,40 @@ def drain():
             if step["tool"] == "t3_thread_send":
                 queue["reservedThreads"][key] = step["args"]["threadId"]
         if item.get("actionKey"):
-            set_action_key_state(queue, item["actionKey"], "reserved")
+            set_action_key_state(queue, item["actionKey"], "reserved", item["id"])
         save(queue)
         code, out = 0, ""
         failed_selection = None
+        item_id = item["id"]
         for index, (key, step) in enumerate(zip(keys, steps)):
-            try:
-                code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
-            except model_list.ModelsError as e:
+            if index > 0 and _drain_expired():
+                _drop_reservations(queue, keys[index:])
+                item["pre"] = item.get("pre", [])[index:]
+                if item.get("actionKey"): set_action_key_state(queue, item["actionKey"], "queued", item_id)
+                save(queue)
+                return
+            call_err = None
+            with _unlocked(q_lock):
+                try:
+                    code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
+                except model_list.ModelsError as e:
+                    call_err = e
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    code, out = 1, str(e)
+            queue = load()
+            live_item = next((i for i in queue["items"] if i["id"] == item_id), None)
+            item = live_item if live_item is not None else item
+            if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
                     queue["reservedThreads"].pop(unused, None)
                     queue.get("reservedClass", {}).pop(unused, None)
                 item["pre"] = item.get("pre", [])[index:]
                 if item.get("actionKey"):
-                    set_action_key_state(queue, item["actionKey"], "queued")
+                    set_action_key_state(queue, item["actionKey"], "queued", item_id)
                 save(queue)
-                log(f"#{item['id']} not started, the model files cannot be read: {e}")
+                log(f"#{item['id']} not started, the model files cannot be read: {call_err}")
                 return
-            except (OSError, subprocess.SubprocessError, ValueError) as e:
-                code, out = 1, str(e)
             if code != 0:
                 failed_selection = step["args"].get("modelSelection") if step["tool"] == "t3_thread_launch" else None
                 for unused in keys[index:]:
@@ -1365,6 +1418,11 @@ def drain():
                         queue["reservedThreads"][key] = LAUNCH_RECORD + thread
                 except (ValueError, TypeError, AttributeError):
                     log(f"reservation #{key} retained: launch reply has no thread ID")
+            if live_item is None and index + 1 < len(keys):
+                _drop_reservations(queue, keys[index + 1:])
+                save(queue)
+                code, out = 1, "queue item was removed mid-launch"
+                break
             save(queue)
         request_id = item["args"].get("clientRequestId")
         if code == 0 and request_id and item["tool"] == "t3_thread_launch":
@@ -1418,7 +1476,7 @@ def drain():
             queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
             record_started(queue, item, started_thread(queue, item, reservation))
             if item.get("actionKey"):
-                set_action_key_state(queue, item["actionKey"], "dispatched")
+                set_action_key_state(queue, item["actionKey"], "dispatched", item_id)
             save(queue)
             log(f"started #{item['id']} {item['tool']} {item['title']!r} (was {n}/{cap()})"
                 + (f" key {item['actionKey']}" if item.get("actionKey") else ""))
@@ -1429,7 +1487,7 @@ def drain():
             queue["reservedThreads"].pop(reservation, None)
             queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
-                set_action_key_state(queue, item["actionKey"], "queued")
+                set_action_key_state(queue, item["actionKey"], "queued", item_id)
             if request_id and request_id.startswith("gate:") and reviewer_cooling(item["args"]["modelSelection"]):
                 save(queue)
                 log(f"gate #{item['id']}: waiting for reviewer cooldown")
@@ -1452,6 +1510,8 @@ def drain():
             save(queue)
             log(f"FAILED #{item['id']} attempt {item['attempts']}: {out[:200]}")
             journal_item("launch_failed", item, tries=item["attempts"], error=out[:200])
+        if _drain_expired():
+            return
 
 
 def action_key_record(queue, key):
@@ -1476,14 +1536,14 @@ def action_key_record(queue, key):
     return {"id": item_id, "state": action_key_state(queue, item_id, state)}
 
 
-def set_action_key_state(queue, key, state):
+def set_action_key_state(queue, key, state, item_id=None):
     """Record what the queue did with the item that holds an action key.
 
     The record is written back into the queue, so a record that carried
     only an item id keeps the state from now on.
     """
     record = action_key_record(queue, key)
-    if record is None:
+    if record is None or (item_id is not None and record["id"] != item_id):
         return
     queue.setdefault(ACTION_KEYS, {})[key] = {"id": record["id"], "state": state}
 
@@ -1497,7 +1557,9 @@ def release_action_key(queue, item):
     """
     key = item.get("actionKey")
     if key:
-        (queue.get(ACTION_KEYS) or {}).pop(key, None)
+        record = action_key_record(queue, key)
+        if record is None or record["id"] == item.get("id"):
+            (queue.get(ACTION_KEYS) or {}).pop(key, None)
 
 
 def action_key_state(queue, item_id, state=None):
@@ -1763,15 +1825,15 @@ def start_command(a):
     try:
         args = json.loads(a.args)
     except ValueError:
-        cmd_start(a)
+        cmd_start(a, sync_drain=False)
         return
     tool = a.tool or tool_for(args)
     if tool in DISPATCHABLE_TOOLS:
         tool_schema(tool)
-    cmd_start(a)
+    cmd_start(a, sync_drain=False)
 
 
-def cmd_start(a):
+def cmd_start(a, sync_drain=True):
     args = json.loads(a.args)
     tool = a.tool or tool_for(args)
     label = journal_title(a.title or args.get("title") or args.get("threadId"))
@@ -1887,11 +1949,21 @@ def cmd_start(a):
                      taskType=args.get("taskType"), modelSelection=args.get("modelSelection"),
                      model=(args.get("modelSelection") or {}).get("model"), model_source="requested",
                      **journal.parse_request_id(request_id))
-        drain()
-        if any(i["id"] == item["id"] for i in load()["items"]):
-            print(f"queued #{item['id']}")
-        else:
-            print(f"started #{item['id']}")
+    if not sync_drain:
+        _kick_dispatch()
+    else:
+        with Lock(False, "drain.lock") as lock:
+            if lock is not None:
+                _DRAIN_LOCAL.deadline = time.monotonic() + START_DRAIN_BUDGET
+                try: drain()
+                finally: _DRAIN_LOCAL.deadline = None
+    after = load()
+    if any(i["id"] == item["id"] for i in after["items"]):
+        print(f"queued #{item['id']}")
+    elif any(isinstance(r, dict) and r.get("id") == item["id"] for r in after.get("started") or []):
+        print(f"started #{item['id']}")
+    else:
+        print(f"dropped #{item['id']}")
     flush_provider_blocks()
 
 
@@ -2504,6 +2576,10 @@ def cmd_dispatch(a):
     if dispatch_stopped():
         log("dispatch.stopped exists, dispatch refused")
         return
+    if getattr(a, "drain_only", False):
+        with Lock(False, "drain.lock") as lock:
+            if lock is not None: drain()
+        return flush_provider_blocks()
     with open(path("dispatch.last"), "w") as f:
         f.write(str(int(time.time())))
     if a.dry_run:
@@ -2511,7 +2587,7 @@ def cmd_dispatch(a):
         print("kill switch is off: dispatch would start work, a dry run starts nothing")
         safe_refill(a)
         return
-    with Lock(False) as lock:
+    with Lock(False, "drain.lock") as lock:
         if lock is None:
             log("lock held by another run, skipping")
             return
@@ -2543,6 +2619,9 @@ def cmd_list(a):
 def cmd_drop(a):
     with Lock(True):
         queue = load()
+        reserved = [str(key) for key in queue.get("reserved") or {}]
+        if str(a.id) in reserved or any(key.startswith(f"{a.id}:") for key in reserved):
+            die(f"refused: queue item #{a.id} is already launching")
         kept = [i for i in queue["items"] if i["id"] != a.id]
         if len(kept) == len(queue["items"]):
             die(f"no queue item #{a.id}")
@@ -4467,7 +4546,7 @@ def cmd_gatekeep(a):
                           "modelSelection": model_list.selection_for(entry, "design"),
                           "runtimeMode": "full-access", "workspaceStrategy": {"type": "worktree"}, "message": brief}
                 cmd_start(argparse.Namespace(args=json.dumps(launch), title=title, priority=900,
-                                             tool="t3_thread_launch", action_key=f"recut:{key}"))
+                                             tool="t3_thread_launch", action_key=f"recut:{key}"), sync_drain=False)
                 print(stamped(f"recut #{pr_number}"), flush=True)
                 continue
             if key in attempted:
@@ -4491,6 +4570,8 @@ def cmd_gatekeep(a):
             dead = read_dead_gate(observed, key, persist=not a.dry_run) if key in observed.get("gatedHeads", {}) or adopted else None
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
+            ids = journal.parse_request_id(key)
+            gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
                 queue = load()
                 heads = queue.setdefault("gatedHeads", {})
@@ -4592,8 +4673,6 @@ def cmd_gatekeep(a):
                         continue
                     args["modelSelection"] = chosen
                 attempted.add(key)
-                ids = journal.parse_request_id(key)
-                gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
                 ballots = (
                     diversify_ballots(
                         gate_vote.voter_args(args, key, event.get("paths") or []),
@@ -5123,6 +5202,7 @@ def main():
     d = sub.add_parser("dispatch")
     d.add_argument("--dry-run", action="store_true",
                    help="start nothing: the queue is left alone and the refill only reports")
+    d.add_argument("--drain-only", action="store_true", help=argparse.SUPPRESS)
     d.set_defaults(fn=cmd_dispatch)
     g = sub.add_parser("gatekeep")
     g.add_argument("--dry-run", action="store_true")
