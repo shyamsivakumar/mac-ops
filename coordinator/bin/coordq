@@ -3975,13 +3975,7 @@ def proof_changed(opened_sha, cmd):
     return bool(opened_sha) and hashlib.sha256(cmd.encode()).hexdigest() != opened_sha
 
 
-def run_head_proof(settings, repo, number, cmd, head):
-    """The state and tail of one head's proof, run in a clean checkout.
-
-    The state is green, unresolved or fetch_failed, and the tail is the
-    runner's own record, never the builder's paste. A fetch_failed head
-    has not been proved yet.
-    """
+def run_head_proof(settings, repo, number, cmd, head, check_tests=False):
     import tempfile
     import proof_run
     if not settings.get("checkout"):
@@ -3997,6 +3991,28 @@ def run_head_proof(settings, repo, number, cmd, head):
         return "fetch_failed", failure[-200:]
     if fetched.stdout.strip() != head:
         return "fetch_failed", f"the pull request head moved to {fetched.stdout.strip()[:8]}"
+    summary = ""
+    if check_tests:
+        pulls, failure = read_or_failure(gh_json, f"repos/{repo}/pulls/{number}", fresh=True)
+        if failure or not pulls or not isinstance(pulls[0], dict):
+            return "fetch_failed", failure or "the pull request could not be read for revert_to_red"
+        remote_head, base = (pulls[0].get(key) for key in ("head", "base"))
+        if not isinstance(remote_head, dict) or not isinstance(base, dict):
+            return "fetch_failed", "the pull request lacks a head or base for revert_to_red"
+        if remote_head.get("sha") != head:
+            return "fetch_failed", "the pull request head moved before revert_to_red"
+        checked, failure = read_or_failure(proof_run.revert_changed_tests, repo_dir, base.get("sha"), head)
+        if failure:
+            return "fetch_failed", f"revert_to_red could not run: {failure[-200:]}"
+        merge_base, outcomes = checked
+        summary = f"revert_to_red {merge_base}: {json.dumps(outcomes)}"
+        if not outcomes["red"]:
+            if outcomes["skipped"]:
+                return "fetch_failed", summary
+            if outcomes["green"]:
+                return "unresolved", summary + "\nAll changed tests passed with the code reverted."
+    if not cmd:
+        return "green", summary
     fd, record = tempfile.mkstemp(prefix="proof-record-")
     os.close(fd)
     try:
@@ -4010,7 +4026,8 @@ def run_head_proof(settings, repo, number, cmd, head):
             tail = handle.read()[-1500:]
     finally:
         os.unlink(record)
-    return ("green" if result["state"] == "green" else "unresolved"), tail
+    state = "green" if result["state"] == "green" else "unresolved"
+    return state, f"{tail}\n{summary}" if summary else tail
 
 
 PROOF_FETCH_ATTEMPTS = 3
@@ -4050,22 +4067,24 @@ def proof_state(settings, repo, number, event, key, author, body, failure, ran):
     if failure:
         return "fetch_failed", failure, ""
     red, opened_sha = opened
-    if not red:
-        return "legacy", "", ""
-    try:
-        cmd = proof_run.parse_body(body)["cmd"]
-    except ValueError:
-        cmd = ""
-    if proof_changed(opened_sha, cmd):
-        return "changed", "the proof command differs from the last recorded command", cmd
-    if not cmd or cmd.lower().startswith("none (prose)"):
-        return "prose", "", cmd
+    cmd, expected = "", "legacy"
+    if red:
+        try:
+            cmd = proof_run.parse_body(body)["cmd"]
+        except ValueError:
+            cmd = ""
+        if proof_changed(opened_sha, cmd):
+            return "changed", "the proof command differs from the last recorded command", cmd
+        expected = "green" if cmd and not cmd.lower().startswith("none (prose)") else "prose"
+    check_tests = repo == "shyamsivakumar/mac-ops" and any(proof_run.test_command(p) for p in event.get("paths", ()))
+    if expected != "green" and not check_tests:
+        return expected, "", cmd
     if len(ran) >= proofs_per_run():
         print(stamped(f"proof of {event['pr']} waits: {len(ran)} proofs this run"), flush=True)
         return None
     ran.add(key)
-    state, tail = run_head_proof(settings, repo, number, cmd, event["head"])
-    return state, tail, cmd
+    state, tail = run_head_proof(settings, repo, number, cmd if expected == "green" else "", event["head"], check_tests)
+    return (expected if state == "green" else state), tail, cmd
 
 
 def proof_gate(settings, repo, number, event, key, dry_run, ran):
