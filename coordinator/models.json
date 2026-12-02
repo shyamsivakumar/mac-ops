@@ -61,7 +61,7 @@
         "model": "gpt-6.1-terra"
       },
       "vendor": "openai",
-      "maxConcurrent": 3,
+      "maxConcurrent": 10,
       "only": [
         "quick",
         "chore",
@@ -97,7 +97,7 @@
         ]
       },
       "vendor": "openai",
-      "maxConcurrent": 4,
+      "maxConcurrent": 10,
       "leads": [
         "rca",
         "risky",
@@ -154,7 +154,7 @@
         ]
       },
       "vendor": "openai",
-      "maxConcurrent": 4
+      "maxConcurrent": 6
     },
     {
       "id": "router",

@@ -20,6 +20,10 @@ class Capacity(unittest.TestCase):
         self.assertFalse(coordq.entry_at_cap(router, {coordq.model_list.identity(router["selection"]): 11}) if hasattr(coordq.model_list, "identity") else False)
         self.assertGreaterEqual(router["maxConcurrent"], 12)
 
+    def test_codex_runs_ten_before_its_reset(self):
+        self.assertGreaterEqual(entry("build", "sol")["maxConcurrent"], 10)
+        self.assertGreaterEqual(entry("build", "terra")["maxConcurrent"], 10)
+
     def test_total_build_capacity_at_least_fifteen(self):
         caps = [e.get("maxConcurrent") for e in MODELS["build"]]
         self.assertTrue(None in caps or sum(caps) >= 15, caps)
