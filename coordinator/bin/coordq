@@ -2890,41 +2890,31 @@ LAST_REVIEW_MODELS = None
 LAST_MODEL_TABLE = None
 
 
-def _builder_vendors(models):
+def cached_gate_reviewer(models, blocked, key, exclude_vendors):
+    excluded = set(exclude_vendors)
     named_vendors = {}
     for group in model_list.LISTS:
         for entry in (LAST_MODEL_TABLE or {}).get(group, ()):
             name = entry["selection"]["model"].rsplit("/", 1)[-1]
             named_vendors.setdefault(name, entry["vendor"])
-    vendors = set()
-    for selection in models or ():
+    for selection in models:
         model = selection.get("model") if isinstance(selection, dict) else selection
         name = str(model or "").rsplit("/", 1)[-1].split(":")[0]
         vendor = named_vendors.get(name) or next(
             (vendor for prefix, vendor in model_list.VENDOR_PREFIXES if name.lower().startswith(prefix)), None
         )
         if vendor:
-            vendors.add(vendor)
-    return vendors
-
-
-def cached_gate_reviewer(models, blocked, key, exclude_vendors):
-    builder_vendors = _builder_vendors(models)
-    extra = set(exclude_vendors or ())
+            excluded.add(vendor)
     eligible = [entry for entry in LAST_REVIEW_MODELS or ()
-                if entry["vendor"] not in builder_vendors | extra
-                and model_list.identity(entry["selection"]) not in blocked]
-    if not eligible and extra:
-        eligible = [entry for entry in LAST_REVIEW_MODELS or ()
-                    if entry["vendor"] not in builder_vendors
-                    and model_list.identity(entry["selection"]) not in blocked]
+                if entry["vendor"] not in excluded and model_list.identity(entry["selection"]) not in blocked]
     return eligible[0]["selection"] if eligible else None
 
 
 def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
-    """The merge gate reviewer: Sol, then Opus, then Gemini, never the builder's
-    own vendor. `exclude_vendors` is honoured on the fallback after `GATE_ORDER`
-    so a prereview vendor never keeps Sol or Opus from gating."""
+    """The merge gate reviewer: Astra for every PR whatever the builder's vendor,
+    Opus only when Astra is blocked, then the rotated rule. `exclude_vendors` is
+    honoured only on that last fallback, so a prereview vendor never keeps Astra
+    from gating."""
     if reviewer_model is not _DEFAULT_REVIEWER_MODEL:
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
     global LAST_REVIEW_MODELS, LAST_MODEL_TABLE
@@ -2948,10 +2938,7 @@ def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
     review = LAST_REVIEW_MODELS or ()
     if not review:
         return None
-    builder_vendors = _builder_vendors(models)
     for vendor in GATE_ORDER:
-        if vendor in builder_vendors:
-            continue
         for entry in review:
             if entry["vendor"] == vendor and not model_list.entry_blocked(entry, blocked):
                 return entry["selection"]

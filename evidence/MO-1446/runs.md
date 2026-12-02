@@ -31,7 +31,6 @@ FAILED (failures=6)
 
 ```
 test_amp_gemini_selections_and_bad_inputs (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
-test_coordq_gate_model_enforces_builder_vendor_exclusion (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
 test_first_available_review_falls_back_sol_opus_gemini_then_waits (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
 test_morph_router_chains_include_antigravity_neon_locally_and_on_amp (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
 test_orb_dispatch_and_bridge_gate_default_is_sol (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
@@ -39,7 +38,7 @@ test_partial_failure_malformed_blocked_store_fails_closed (tests.test_sol_gates_
 test_review_list_order_and_no_astra (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
 test_vendor_distinct_reviewers_and_multi_vendor_builds (tests.test_sol_gates_neon_chain_proof.SolGatesNeonChainProofTests) ... ok
 
-Ran 8 tests in 0.065s
+Ran 7 tests in 0.278s
 OK
 ```
 
