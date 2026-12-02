@@ -736,6 +736,71 @@ console.log(JSON.stringify({ sent }));
         self.assertEqual(logs_tick_run, [])
         self.assertEqual(t3_tick_run, [])
 
+    def test_rpc_session_applies_floor_check_before_and_at_idle_expiry(self):
+        ready = _snap(gate=1, stalled=0, round_cap=0)
+        body = r"""
+const rpc = {
+  mode: "rpc",
+  hasUI: true,
+  isIdle: () => idle,
+  hasPendingMessages: () => pending,
+  ui: {
+    notify() {},
+    setStatus(key, text) { updates.push({ key, text }); scheduleNotify(); },
+  },
+};
+
+await emit("session_start", {}, rpc);
+await waitFor(() => updates.length === 1, "rpc start status");
+
+// 1. Before idle expiry: idle, 3 live, ready work -> wakes with one tick.
+advance(60_000);
+fireTimer();
+await waitFor(() => sent.length === 1, "rpc below-floor tick");
+
+// 2. 5 minutes later -> cooldown blocks second tick.
+advance(5 * 60_000);
+fireTimer();
+await waitFor(() => readLogs().some((e) => e.reason === "cooldown"), "rpc cooldown skip");
+
+// 3. At 30-min idle expiry with 12 live -> no tick (above_floor).
+advance(30 * 60_000);
+fireTimer();
+await waitFor(() => readLogs().some((e) => e.reason === "above_floor"), "rpc 30m 12 live skip");
+
+// 4. At 30-min idle expiry with failed status_line -> no tick, footer says why.
+advance(30 * 60_000);
+fireTimer();
+await waitFor(() => readLogs().some((e) => e.reason === "status_line_failed"), "rpc 30m status fail");
+
+// 5. At 30-min idle expiry with failed t3mcp -> no tick, footer says why.
+advance(30 * 60_000);
+fireTimer();
+await waitFor(() => readLogs().some((e) => e.reason === "t3mcp_failed"), "rpc 30m t3mcp fail");
+
+await cleanup(rpc);
+console.log(JSON.stringify({ sent, updates }));
+"""
+        result, logs, _t3_args = _run_probe(
+            body,
+            status_steps=[ready, ready, ready, ready, "FAIL", ready],
+            t3_steps=[_t3(3), _t3(12), "FAIL"],
+        )
+        self.assertEqual(len(result["sent"]), 1)
+        self.assertEqual(
+            [(e["action"], e["reason"]) for e in logs],
+            [
+                ("tick", "below_floor"),
+                ("skip", "cooldown"),
+                ("skip", "above_floor"),
+                ("skip", "status_line_failed"),
+                ("skip", "t3mcp_failed"),
+            ],
+        )
+        texts = [u["text"] for u in result["updates"]]
+        self.assertTrue(any("no floor-wake: status_line failed" in t for t in texts))
+        self.assertTrue(any("no floor-wake: t3mcp failed" in t for t in texts))
+
 
 if __name__ == "__main__":
     unittest.main()

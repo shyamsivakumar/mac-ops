@@ -991,7 +991,7 @@ export default function (pi: any) {
     timer = setInterval(() => {
       if (closed || !ctxRef || isBusy(ctxRef)) return;
       if (wakeOn && reloadIfChanged()) return;
-      const wantFloor = wakeOn && FLOOR_WAKE_ON && (!ctxRef.mode || ctxRef.mode === "tui");
+      const wantFloor = wakeOn && FLOOR_WAKE_ON && (!ctxRef.mode || ctxRef.mode === "tui" || ctxRef.mode === "rpc");
       if (wantFloor) {
         refreshStatus(ctxRef, false, 0, "", true);
         return;
