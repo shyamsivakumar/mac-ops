@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -370,6 +371,24 @@ def manual_gate_ending():
     return "Do not merge or close; Shyam merges passed PRs himself." + NO_LATER_MERGE
 
 
+GATE_REVIEW_RULES = """Type: review gate · finish in 4 minutes.
+Check out nothing. Do NOT rerun the suite.
+Re-read prior gate findings and say whether each is resolved.
+Tag findings critical, major, minor with file:line. Runtime changes outside the task, unrelated test weakening, circular proof and workflow files are major; secrets are critical.
+List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding. Exception (deletion-only PRs): a PR whose diff only deletes files plus at most 150 changed lines in kept files for import, route, link and config unwiring is exempt from the 150-line and 3-file caps and may delete tests, fixtures and proofs that ONLY exercise deleted modules when it shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` / repo check CHECK: PASS on head (with pinned dashboard case where applicable), and (c) Bot 1 and parity proofs still pass where applicable; deleting any test that covers kept code is still a major finding."""
+
+
+def gate_brief_prefix(json_verdict=False):
+    parts = [GATE_REVIEW_RULES, GATE_BAR, ANSWER_FORMAT, "Never call emp. Never print secrets."]
+    if json_verdict:
+        parts.append(JSON_VERDICT_ASK)
+    return "\n".join(parts)
+
+
+def gate_brief_prefix_sha(json_verdict=False):
+    return hashlib.sha256(gate_brief_prefix(json_verdict=json_verdict).encode()).hexdigest()
+
+
 def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None, manual=False):
     import proof_file
     mode = merge_mode(repo, settings, ascend_override, manual=manual)
@@ -410,20 +429,12 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
                                     proof, proof_path)
     if sizes:
         proof_text += "\n" + sizes
-    message = f"""{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}
-Type: review gate · finish in 4 minutes. Task: {task}
-Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`. Check out nothing. Do NOT rerun the suite.
+    prefix = gate_brief_prefix(json_verdict=json_verdict)
+    tail = f"""{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}
+Task: {task}
+Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.
 {check}
 {proof_text}
-Re-read prior gate findings and say whether each is resolved.
-Tag findings critical, major, minor with file:line. Runtime changes outside the task, unrelated test weakening, circular proof and workflow files are major; secrets are critical.
-List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding. Exception (deletion-only PRs): a PR whose diff only deletes files plus at most 150 changed lines in kept files for import, route, link and config unwiring is exempt from the 150-line and 3-file caps and may delete tests, fixtures and proofs that ONLY exercise deleted modules when it shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` / repo check CHECK: PASS on head (with pinned dashboard case where applicable), and (c) Bot 1 and parity proofs still pass where applicable; deleting any test that covers kept code is still a major finding.
-{GATE_BAR}
-{ANSWER_FORMAT}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
-{manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask} Never call emp. Never print secrets."""
-    if not fast_forward_main and mode != "manual":
-        message = message.replace(" Never call emp. Never print secrets.", "\nNever call emp. Never print secrets.")
-    if json_verdict:
-        message += "\n" + JSON_VERDICT_ASK
-    return message
+{manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask}"""
+    return prefix + "\n\n" + tail
