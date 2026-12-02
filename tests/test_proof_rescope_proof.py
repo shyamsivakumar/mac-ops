@@ -46,8 +46,9 @@ class ProofRescopeTest(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "baseline")
         self.git("remote", "add", "origin", str(self.repo))
         self.git("switch", "-qc", "build")
+        (self.repo / "original").write_text("implemented")
         (self.repo / "replacement").write_text("implemented")
-        self.git("add", "replacement")
+        self.git("add", "original", "replacement")
         self.git("commit", "-qm", "implementation")
         head = self.git("rev-parse", "HEAD")
         self.git("update-ref", "refs/pull/7/head", head)
@@ -135,6 +136,19 @@ class ProofRescopeTest(unittest.TestCase):
         self.assertEqual(self.card.call_args.args[2], "remove")
         self.assertEqual(self.gate(), proof)
 
+    def test_rescope_invalidates_a_cached_green_proof_before_dispatch(self):
+        self.set_body(A)
+        self.assertIn(A, self.gate())
+        replacement = "test -f missing-on-head || { echo 'replacement unavailable'; exit 1; }"
+        self.set_body(replacement, "replacement unavailable")
+        status, output = self.rescope()
+        self.assertEqual(status, 0, output)
+
+        self.assertIsNone(self.gate())
+        kept = self.coordq.load()["proofHeads"][self.key]
+        self.assertEqual(kept["state"], "unresolved")
+        self.assertIn(replacement, kept["tail"])
+
     def test_latest_rescope_keeps_each_previous_sha(self):
         self.assertEqual(self.rescope()[0], 0)
         self.set_body(C, "replacement empty")
@@ -160,6 +174,15 @@ class ProofRescopeTest(unittest.TestCase):
         error = subprocess.CalledProcessError(128, ["git", "worktree", "add"], stderr="fixture worktree unavailable")
         with patch.object(self.ticket.proof_run, "run", side_effect=error):
             self.assert_refused("fixture worktree unavailable")
+
+    def test_refuses_if_the_shell_cannot_execute_the_proof(self):
+        for cmd, signature, code in (
+            ("./", r"\./", 126),
+            ("mo1550-missing-proof-fixture", "mo1550-missing-proof-fixture", 127),
+        ):
+            with self.subTest(code=code):
+                self.set_body(cmd, signature)
+                self.assert_refused(f"cannot run proof on origin/main (exit {code})")
 
     def test_refuses_an_issue_by_another_account(self):
         self.issue["user"]["login"] = "another"

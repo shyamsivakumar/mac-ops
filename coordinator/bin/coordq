@@ -3981,7 +3981,7 @@ def proof_text(kept):
     return f"\n\nProof run by Gatekeep on this head ({kept['state']}):\n{kept['tail']}\n" if kept["tail"] else ""
 
 
-def proof_state(settings, repo, number, event, key, author, body, failure, ran):
+def proof_state(settings, repo, number, event, key, author, body, failure, ran, *, opened_result=None):
     """The state, tail and command of a head's proof, or None while it waits."""
     import proof_run
     if failure:
@@ -3989,7 +3989,9 @@ def proof_state(settings, repo, number, event, key, author, body, failure, ran):
     if not (author == event["login"] == event["prAuthor"]):
         return "untrusted", (f"the ticket was written by {author}, the pull request by "
                               f"{event['prAuthor']}, and the signed-in account is {event['login']}"), ""
-    opened, failure = read_or_failure(opened_proof, repo, event["scopeIssue"])
+    if opened_result is None:
+        opened_result = read_or_failure(opened_proof, repo, event["scopeIssue"])
+    opened, failure = opened_result
     if failure:
         return "fetch_failed", failure, ""
     red, opened_sha = opened
@@ -4029,7 +4031,11 @@ def proof_gate(settings, repo, number, event, key, dry_run, ran):
     card_id = f"proof-{settings['key']}-{number}"
     carded = [name for name, row in heads.items() if row.get("carded") and row["pr"] == event["pr"]]
     blocked = bool(kept) and not gate_allowed(kept["state"], proof_required(settings, arm))
-    if kept and not blocked:
+    opened_result = read_or_failure(opened_proof, repo, event["scopeIssue"])
+    opened = opened_result[0]
+    approved = list(opened) if opened is not None else None
+    same_proof = kept is not None and approved is not None and kept.get("openedProof") == approved
+    if kept and not blocked and same_proof:
         if not drop_scope_card(card_id, carded, dry_run, "proofHeads"):
             return None
         return proof_text(kept)
@@ -4039,22 +4045,14 @@ def proof_gate(settings, repo, number, event, key, dry_run, ran):
     author = (ticket.get("user") or {}).get("login")
     digest = "" if failure else hashlib.sha256(
         "\n".join(map(str, [event["login"], event["prAuthor"], author, body])).encode()).hexdigest()[:16]
-    hold = blocked and (failure or (kept["body"] == digest and not (
+    hold = blocked and (failure or (kept["body"] == digest and (same_proof or approved is None) and not (
         kept.get("fetched") and time.time() - kept["at"] > PROOF_RETRY_SECONDS)))
-    if hold and not failure and kept["state"] == "changed":
-        import proof_run
-        opened, lookup_failure = read_or_failure(opened_proof, repo, event["scopeIssue"])
-        if not lookup_failure and opened[1]:
-            try:
-                cmd = proof_run.parse_body(body)["cmd"]
-            except ValueError:
-                cmd = ""
-            hold = proof_changed(opened[1], cmd)
     if not hold:
         if dry_run:
             print(stamped(f"would run the proof of {event['pr']}"), flush=True)
             return ""
-        outcome = proof_state(settings, repo, number, event, key, author, body, failure, ran)
+        outcome = proof_state(settings, repo, number, event, key, author, body, failure, ran,
+                              opened_result=opened_result)
         if outcome is None:
             return None
         state, tail, cmd = outcome
@@ -4070,7 +4068,7 @@ def proof_gate(settings, repo, number, event, key, dry_run, ran):
                 return None
             state = "unresolved"
         kept = {"state": state, "tail": tail, "pr": event["pr"], "body": digest,
-                "at": time.time(), "fetched": fetched,
+                "openedProof": approved, "at": time.time(), "fetched": fetched,
                 "carded": bool(kept and kept["carded"]) and (
                     kept["state"] == state or gate_allowed(state, proof_required(settings, arm)))}
         with Lock(True):

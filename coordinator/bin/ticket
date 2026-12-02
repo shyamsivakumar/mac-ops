@@ -606,6 +606,10 @@ def run_proof_on_main(rcfg, body, repo_dir):
     except (OSError, subprocess.SubprocessError, UnicodeError) as e:
         detail = getattr(e, "stderr", None) or str(e)
         raise Refuse(f"cannot run proof on origin/main: {detail.strip()[-200:]}") from e
+    exit_code = result["exit"]
+    launch_failure = {126: "command could not execute", 127: "command not found"}.get(exit_code)
+    if launch_failure:
+        raise Refuse(f"cannot run proof on origin/main (exit {exit_code}): {launch_failure}")
     if result["state"] == "red":
         return "red"
     if result["exit"] == 0:
