@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, fcntl, json, os, time
+import argparse, fcntl, json, os, re, time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -49,17 +49,15 @@ def _active(rows):
     return [row for row in latest.values()
             if row["data"]["action"] != "release" and row["data"]["expires_at"] > now]
 
-def overlapping_paths(wanted, held, directories=True):
-    return {path for path in held for other in wanted if path == other or directories and (
-        path.startswith(other.rstrip("/") + "/") or other.startswith(path.rstrip("/") + "/"))}
+def _overlapping_paths(wanted, held):
+    return {path for path in held for other in wanted if path == other or (
+        "." in (path, other) or path.startswith(other.rstrip("/") + "/") or other.startswith(path.rstrip("/") + "/"))}
 
-def check(repo, files, rows):
-    paths = [os.path.normpath(path) for path in files]
+def _check(repo, files, rows):
     for row in _active(rows):
         data = row["data"]
-        if row["repo"] == repo.lower() and (hits := overlapping_paths(paths, data["files"])):
+        if row["repo"] == repo.lower() and (hits := _overlapping_paths(files, data["files"])):
             raise Refused(f"{min(hits)} held by {data['owner']} ({row['repo']}#{row['ticket']})")
-    return {str(row["ticket"]) for row in rows if row["repo"] == repo.lower()}
 
 def _append(repo, number, **data):
     if not isinstance(data["owner"], str) or not data["owner"].strip():
@@ -70,37 +68,45 @@ def _append(repo, number, **data):
         raise Refused("cannot write claims journal")
     return row
 
+def _reserve_paths(files):
+    if not isinstance(files, (list, tuple, set)) or any(
+            not isinstance(path, str) or os.path.normpath(path) == "." or path.startswith("/")
+            or ".." in path.split("/") or "\0" in path for path in files):
+        raise Refused("files must be paths relative to the repository")
+    paths = set()
+    for path in files:
+        prefix, *pattern = re.split(r"[*?]", path, maxsplit=1)
+        paths.add(os.path.normpath(prefix.rpartition("/")[0] if pattern else path))
+    return sorted(paths)
+
 def claim(ticket, files, owner, lease_seconds, cost):
     ref = parse_request_id(f"ticket:{ticket}:a1")
     if ref["repo"] is None:
         raise Refused("expected ticket as owner/repo#number")
     if type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
         raise Refused("lease must be a positive finite number of seconds")
-    if not isinstance(files, (list, tuple)) or any(
-            not isinstance(path, str) or os.path.normpath(path) == "." or path.startswith("/")
-            or ".." in path.split("/") or "\0" in path for path in files):
-        raise Refused("files must be paths relative to the repository")
-    paths = sorted({os.path.normpath(path) for path in files})
+    paths = _reserve_paths(files)
     with _board(write=True) as rows:
-        check(ref["repo"], paths, rows)
+        _check(ref["repo"], paths, rows)
         return _append(ref["repo"].lower(), ref["ticket"], action="acquire", claim_id=uuid4().hex, files=paths,
                        owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
 
-def _change(action, claim_id, ticket=None, **updates):
+def _change(action, claim_id, **updates):
     with _board(write=True) as rows:
         for row in _active(rows):
             data = row["data"]
-            if data["claim_id"] == claim_id or f"{row['repo']}#{row['ticket']}" == ticket:
-                _append(row["repo"], row["ticket"], **{**data, **updates, "action": action})
+            if data["claim_id"] == claim_id:
+                return _append(row["repo"], row["ticket"], **{**data, **updates, "action": action})
+        raise Refused(f"no live claim with ID {claim_id}")
 
-def release(claim_id=None, *, ticket=None):
-    _change("release", claim_id, ticket=ticket)
+def release(claim_id):
+    return _change("release", claim_id)
 
 def handover(claim_id, new_owner):
-    _change("handover", claim_id, owner=new_owner)
+    return _change("handover", claim_id, owner=new_owner)
 
 def stuck(claim_id, reason):
-    _change("stuck", claim_id, reason=reason)
+    return _change("stuck", claim_id, reason=reason)
 
 def live():
     return _active(audit())
@@ -111,14 +117,14 @@ def audit(ticket=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(prog="claims")
     parser.add_argument("command", choices=("list", "audit", "release"))
     parser.add_argument("target", nargs="?")
     args = parser.parse_args()
     if (args.command == "list") != (args.target is None):
-        parser.error("audit needs a ticket and release needs a claim ID")
+        parser.error("list takes no argument, audit needs a ticket, and release needs a claim ID")
     try:
-        result = {"list": live, "audit": audit, "release": release}[args.command]
-        print(json.dumps(result() if args.target is None else result(args.target)))
+        command = {"list": live, "audit": audit, "release": release}[args.command]
+        print(json.dumps(command() if args.target is None else command(args.target)))
     except Refused as exc:
         parser.exit(1, f"claims: {exc}\n")
