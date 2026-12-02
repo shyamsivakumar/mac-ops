@@ -106,8 +106,8 @@ class PureRevertScopeProof(unittest.TestCase):
         complete = receipt(REVERT)
         for trimmed in (complete.split("\n\n")[0], complete.rsplit("\n| Full check", 1)[0]):
             with self.subTest(receipt=trimmed):
-                self.read.side_effect = lambda path, ref: (
-                    ("found", trimmed) if path == PROOF else ("missing", None)
+                self.read.side_effect = lambda path, ref, text=trimmed: (
+                    ("found", text) if path == PROOF else ("missing", None)
                 )
                 items = self.items()
                 self.assertEqual(items["scope"]["status"], "pass")
