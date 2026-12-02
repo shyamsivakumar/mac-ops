@@ -32,7 +32,14 @@ def summarize(days=3.0, now=None, run=subprocess.run, repos=None):
             gh = [p for p in raw if since <= (p.get("mergedAt") or "") <= until]
         except (RuntimeError, ValueError) as exc:
             print(f"journal_coverage: skip {repo}: {exc}", file=sys.stderr); totals["errors"].append(f"{repo}: {exc}")
-            per[repo] = {"github_merges": None, "error": str(exc), "merged_rows": 0, "any_merge_rows": 0, "launches": 0, "launches_with_end": 0, "launches_with_claim": 0}; continue
+            repo_l = [r for r in launches if r.get("repo") == repo]; with_end = with_claim = 0
+            for r in repo_l:
+                ks = ([("th", r["thread"])] if r.get("thread") else []) + ([("item", str(r["item"]))] if r.get("item") is not None else [])
+                with_end += any(k in ends for k in ks); with_claim += (("item", str(r["item"])) in claims) if r.get("item") is not None else 0
+            entry = {"github_merges": None, "error": str(exc), "merged_rows": 0, "any_merge_rows": 0, "launches": len(repo_l), "launches_with_end": with_end, "launches_with_claim": with_claim}
+            per[repo] = entry
+            for k in ("launches", "launches_with_end", "launches_with_claim"): totals[k] += entry[k]
+            continue
         gkeys = {(repo, int(p["number"])) for p in gh if p.get("number") is not None}
         repo_l = [r for r in launches if r.get("repo") == repo]; with_end = with_claim = 0
         for r in repo_l:

@@ -53,3 +53,9 @@ Rollback: delete journal rows with `actor: merge_watch`.
 - overlap: re-read journal for an existing `merged` row immediately before emit
 - coverage window: exact rolling `since` ISO bound on GitHub mergedAt
 - launches: end/claim matched by thread/item only (not bare ticket)
+
+## Gate fix round (c2af430 findings)
+- `path`: `merged_outside_lane` alone is never `lane` (needs gate_queued/gate_verdict/merge_held + actor lane)
+- coverage rolling ISO lower+upper bound on GitHub `mergedAt`
+- launch end/claim by thread/item only (retried ticket does not end a later thread)
+- gh error keeps journal launch counts in per-repo and TOTAL

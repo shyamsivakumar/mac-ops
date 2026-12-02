@@ -227,6 +227,94 @@ class MergeWatchProof(unittest.TestCase):
         self.assertTrue(report["since"].endswith("Z"))
         self.assertIn("github_merges", report["total"])
 
+    def test_outside_lane_path_not_lane(self):
+        prior = [{"event": "merged_outside_lane", "actor": "lane"}]
+        self.assertEqual(
+            self.mw.classify_path(
+                prior, {"login": "shyamsivakumar", "is_bot": False}, {}
+            ),
+            "human",
+        )
+        self.assertEqual(
+            self.mw.classify_path(
+                prior,
+                {"login": "shyamsivakumar", "is_bot": False},
+                {"builtBy": "harness"},
+            ),
+            "harness",
+        )
+        self.assertNotEqual(
+            self.mw.classify_path(prior, {"login": "bot", "is_bot": True}, {}),
+            "lane",
+        )
+        head = "e" * 40
+        self._write_rows(
+            [
+                {
+                    "ts": self.now - 50,
+                    "event": "merged_outside_lane",
+                    "actor": "lane",
+                    "repo": self.repo,
+                    "pr": 9,
+                    "head": head,
+                }
+            ]
+        )
+        prs = [
+            {
+                "number": 9,
+                "headRefOid": head,
+                "body": "Refs #99\n",
+                "mergedAt": self.merged_at,
+                "mergedBy": {"login": "shyamsivakumar", "is_bot": False},
+            }
+        ]
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            self.mw.run_watch(
+                state_path=str(self.state),
+                lookback_days=3,
+                now=self.now,
+                run=self._gh(prs),
+                repos={self.repo: {}},
+            )
+            rows = list(self.mw.journal.recent_rows(self.now))
+        written = [r for r in rows if r.get("event") == "merged" and r.get("pr") == 9]
+        self.assertEqual(len(written), 1)
+        self.assertEqual((written[0].get("data") or {}).get("path"), "human")
+
+    def test_coverage_rolling_window_and_gh_error_keeps_launches(self):
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 4 * 86400))
+        self._write_rows(
+            [
+                {
+                    "ts": self.now - 8,
+                    "event": "launched",
+                    "actor": "coordq",
+                    "repo": self.repo,
+                    "ticket": 1,
+                    "thread": "T-keep",
+                    "item": 7,
+                }
+            ]
+        )
+        prs = [
+            {"number": 10, "mergedAt": old},
+            {"number": 11, "mergedAt": self.merged_at},
+        ]
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            report = self.jc.summarize(
+                days=3, now=self.now, run=self._gh(prs), repos=[self.repo]
+            )
+            self.assertEqual(report["repos"][self.repo]["github_merges"], 1)
+
+            def boom(cmd, capture_output=True, text=True, timeout=60):
+                return subprocess.CompletedProcess(cmd, 1, "", "API rate limit")
+
+            bad = self.jc.summarize(days=3, now=self.now, run=boom, repos=[self.repo])
+        self.assertIsNone(bad["repos"][self.repo]["github_merges"])
+        self.assertEqual(bad["repos"][self.repo]["launches"], 1)
+        self.assertEqual(bad["total"]["launches"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
