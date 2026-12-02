@@ -159,7 +159,7 @@ def start_routing():
     labels_cfg = {"labels": {"stage": ["todo"], "type": ["standard"], "priority": ["1"]}}
     exact(ticket.label_problems(labels_cfg, {"stage": ["todo"], "type": ["standard"],
                                              "priority": ["1"], "builder": ["kimi"], "reviewer": []}), [])
-    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}
+    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
     for kind, walk in [("standard", ["cursor", "terra", "sonnet", "carbon"]), ("risky", ["sol", "neon", "opus", "cursor"])]:
         blocked = set(morph)
         for expected_id in walk:
@@ -5112,16 +5112,15 @@ def router_build():
     exact(refusal is not None, True)
     # A model of another instance is kept as explicit selection, not mapped to the router (MO-1447).
     resolved, refusal = queue.with_model({"taskType": "standard",
-                                          "modelSelection": {"instanceId": "cursor", "model": "morph/morph-kimik31"}})
-    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "cursor", "model": "morph/morph-kimik31"}))
+                                          "modelSelection": {"instanceId": "cursor", "model": "morph/morph-dsv41flash"}})
+    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "cursor", "model": "morph/morph-dsv41flash"}))
     # The router entry is blocked only when every Morph identity it covers is.
     router = lane.model_list.router_entry("build")
     exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
-    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}), True)
+    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}), True)
     exact(lane.model_list.selection_identities({"instanceId": "router", "model": "task/standard"}),
-          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"})
-    # The installer builds the hard route with both DeepSeek models then Kimi.
-    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31"])
+          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"})
+    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
     # MO-1447: an explicit model is kept for review launches too unless blocked or refused by guards.
     resolved, refusal = queue.with_model({"taskType": "review",
                                           "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
@@ -5132,12 +5131,12 @@ def router_blocked():
     """A router entry with every Morph identity blocked falls to the next entry.
 
     The shared provider store blocks one identity per Morph model, so the
-    router is out only when all three are blocked; then the build list continues
+    router is out only when both are blocked; then the build list continues
     on Cursor, Terra, Sonnet and Carbon.
     """
     import lane_driver as lane
     queue = load_coordq()
-    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}
+    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
     exact(lane.model_list.first_available("build", None, both, "standard")["id"], "cursor")
     exact(lane.model_list.first_available("build", None, both, "rca")["id"], "sol")
     exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol"}, "rca")["id"], "neon")
