@@ -1854,8 +1854,8 @@ def stall_records(
     if not board_event and stall.continues(state):
         written.append(stall_alert(root, int(state.get("board_idle") or 0), state, board))
     elif not board_event and state is not None and state.get("board_idle") == 0:
-        alarms.forget_and_save(stall.ALERT_ID, lambda: alarms.route_update(
-            Path(board or stall.BOARD_FILE), stall.ALERT_ID, "remove",
+        alarms.forget_and_save(stall.ALERT_ID, lambda: alarms.reconcile(
+            Path(board or stall.BOARD_FILE), {stall.ALERT_ID: None},
         ))
     return written
 
