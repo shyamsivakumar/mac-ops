@@ -95,9 +95,12 @@ def settle_idle_completed(ledger):
         _check_cancelled()
         thread_id = thread.get("threadId")
         is_amp = orb_bridge.is_amp_thread(thread_id)
-        if thread_id in builder_ids and not is_amp:
-            if not thread.get("pullRequests"):
-                print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
+        if thread_id in builder_ids and not is_amp and not thread.get("pullRequests"):
+            print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
+            continue
+        if thread_id in builder_ids and not is_amp and any(
+            isinstance(pr, dict) and pr.get("repository") in PATHS for pr in thread.get("pullRequests") or []
+        ):
             continue
         if DRY or not thread_id or thread.get("settled") or f"thread_archived:{thread_id}" in ledger:
             continue
