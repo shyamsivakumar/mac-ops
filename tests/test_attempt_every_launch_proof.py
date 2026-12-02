@@ -131,7 +131,7 @@ class AttemptEveryLaunchProof(unittest.TestCase):
                 row = {"threadId": thread, "clientRequestId": request}
                 census = {"threads": [row]}
                 with patch.object(self.q, "active_thread_ids", side_effect=self.read_active), \
-                        patch.object(self.q, "call", side_effect=lambda *_a: (0, json.dumps(census))), \
+                        patch.object(self.q, "call", side_effect=lambda *_a, census=census: (0, json.dumps(census))), \
                         patch.object(self.q, "t3_call", return_value=(0, '{"thread":{"status":"completed"}}')):
                     self.release()
                     self.assertFalse(any(e["attempt"] == request for e in self.rows("attempt_ended")))
