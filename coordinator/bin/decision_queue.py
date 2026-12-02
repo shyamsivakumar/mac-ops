@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Batched decision queue for irreversible asks with defaults and deadlines."""
 import contextlib, datetime as dt, fcntl, json, math, os, re, sys, time
+from functools import lru_cache
+from pathlib import Path
 _BIN = os.path.dirname(os.path.realpath(__file__))
 for _d in (_BIN, os.path.join(_BIN, "..", "overnight")):
     if _d not in sys.path: sys.path.insert(0, _d)
@@ -88,17 +90,66 @@ def _record_default(subj, dval, entry, now_ts):
         if fd is not None: os.close(fd)
     if os.environ.get("COORD_INBOX_HOOK") == "on": journal._record_inbox(row)
     return "default", {"subject": subj, "answer": dval, "by": "default", "source": "decision_queue", "time": w_ts, "ts": w_ts}
-def enqueue(item, *, path=None, now=None, fallback=None):
+@lru_cache(maxsize=32)
+def _archived_answers(path, version):
+    subjects = set()
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if '"decision"' not in line and '"decision_answered"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("event") == "decision_answered" and row.get("actor") == "coordq":
+                subject = row.get("item")
+            elif row.get("event") == "decision" and isinstance(data := row.get("data"), dict) and all(
+                    _nonempty(data.get(field)) for field in ("answer", "by", "source")):
+                subject = data.get("subject")
+            else:
+                continue
+            if _nonempty(subject):
+                subjects.add(subject)
+    return subjects
+
+
+def was_answered(subject, now=None):
+    if journal.latest_decision(subject, now=now) is not None:
+        return True
+    return any(subject in _archived_answers(path, path.stat())
+               for path in Path(journal.journal_dir()).glob("events-*.jsonl"))
+
+
+def withdraw(subject, *, path=None):
+    qpath = queue_path(path)
+    if not os.path.exists(qpath):
+        return
+    with _locked(qpath):
+        state = _load(qpath)
+        if subject in state["items"]:
+            del state["items"][subject]
+            _save(qpath, state)
+
+
+def enqueue(item, *, path=None, now=None, fallback=None, once=False):
     now_ts, qpath = _now(now), queue_path(path); rec = _validate(item, now_ts)
     try:
         with _locked(qpath):
             state = _load(qpath)
+            if once and was_answered(rec["subject"], now_ts):
+                return {"status": "answered", "item": rec}
             if rec["subject"] in state["items"]:
                 if not isinstance(existing := state["items"][rec["subject"]], dict): raise ValueError(f"corrupt entry for {rec['subject']}")
                 return {"status": "duplicate", "item": dict(existing)}
-            if (prior := journal.latest_decision(rec["subject"], now=now_ts)) is not None: rec["prior_ts"] = prior["ts"]
+            if not once and (prior := journal.latest_decision(rec["subject"], now=now_ts)) is not None:
+                rec["prior_ts"] = prior["ts"]
             state["items"][rec["subject"]] = rec; _save(qpath, state)
-    except (OSError, ValueError) as exc: return _fallback(rec, exc, fallback=fallback)
+    except (OSError, ValueError) as exc:
+        if once and was_answered(rec["subject"], now_ts):
+            return {"status": "answered", "item": rec}
+        return _fallback(rec, exc, fallback=fallback)
     journal.emit("decision_queued", "decision_queue", item=rec["subject"], kind=rec["category"], default=rec["default"], deadline=rec["deadline"])
     return {"status": "queued", "item": dict(rec)}
 def answer(subject, *, path=None, now=None):

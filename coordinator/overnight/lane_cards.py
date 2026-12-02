@@ -5,7 +5,7 @@ if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
         CFG, DECISIONS_PATH, DRY, GATE_ROUND_CAP, LANE_REPOS, UNREVIEWED_REASONS,
         WATCH, _check_cancelled, alarms, compare_decision, gate_round_item, inbox_liveness,
-        journal, launchd_state, log_age, open_prs, pr_item, re,
+        journal, launchd_state, log_age, merge_mode, open_prs, pr_item, re, sys,
         read_json, record_round_cap, signal, start, ticket_held, time,
         undo_command, undo_experiment, unreviewed_ticket, watchdog_signal, write_factory_state,
     )
@@ -117,10 +117,59 @@ def clear_gate_round_decision(repo, number, ledger):
     return True
 
 
-def publish_decision(item):
-    """Put one item on Shyam's decisions board, under the board's lock."""
+def decision_route(item):
+    subject = item["id"]
+    category = item.get("category")
+    if category in ("spend", "permissions"):
+        return category, "deny"
+    if category == "merge_hold":
+        return category, "hold"
+    if subject.startswith(("prompt-merge-", "manual-merge-", "closed-not-planned-", "lane-gate-split-")):
+        return "merge_hold", "hold"
+    if subject.startswith(("lane-close-failed-", "lane-merged-unreviewed-")):
+        return "merge_hold", "keep open"
+    if subject.startswith("base-moved-"):
+        return "merge_hold", "keep"
+    return None
+
+
+def publish_decision(item, *, queue=None, legacy=False):
+    from lane_cards import decision_route
+
     _check_cancelled()
-    return alarms.route_update(DECISIONS_PATH, item["id"], "raise", item)
+    if DRY:
+        return "dry"
+    subject = item.get("id") if isinstance(item, dict) else None
+    if not isinstance(subject, str) or not subject.strip() or "\x00" in subject:
+        sys.stderr.write("lane: decision item needs a valid id\n")
+        return "failed"
+    if legacy:
+        return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
+    route = decision_route(item)
+    if route is None:
+        if subject.startswith(("lane-gate-rounds-", "herdr-build-", "lane-fix-idle-", "promoted-", "promote-click-")):
+            if journal.latest_decision(subject) is None:
+                return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
+            return "wrote"
+        return "skipped"
+
+    if queue is None:
+        raise RuntimeError("lane: decision queue is not configured")
+    if queue.was_answered(subject):
+        return withdraw_decision(subject, queue=queue)
+    category, default = route
+    title = " ".join(part for part in (item.get("title"), item.get("why")) if part)
+    status = queue.enqueue(
+        {"subject": subject, "category": category, "default": default, "deadline": time.time() + 86400,
+         "title": title, "group": item.get("group"),
+         "options": [option["label"] for option in item.get("options") or []]},
+        once=True, fallback=lambda _: alarms.route_update(DECISIONS_PATH, subject, "raise", item),
+    )["status"]
+    if status == "answered":
+        return withdraw_decision(subject, queue=queue)
+    if status != "fallback" and (card_on_board(subject) or alarms._has_alarm(DECISIONS_PATH, subject)):
+        alarms.route_update(DECISIONS_PATH, subject, "remove")
+    return "wrote"
 
 
 def loop_merge_item(repo, number, head):
@@ -148,9 +197,19 @@ def herdr_build_card(repo, number, head, need, detail=""):
     return f"#{number}: {repo} is built in the Herdr session, board card raised"
 
 
-def withdraw_decision(item_id):
-    """Take one item off Shyam's board, once the pull request is settled."""
-    return alarms.route_update(DECISIONS_PATH, item_id, "remove", None)
+def withdraw_decision(item_id, *, queue=None):
+    from lane_cards import decision_route
+
+    if DRY:
+        return "dry"
+    if queue is not None and decision_route({"id": item_id}):
+        try:
+            queue.withdraw(item_id)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"lane: could not withdraw queued decision {item_id}: {exc}\n")
+    if card_on_board(item_id) or alarms._has_alarm(DECISIONS_PATH, item_id):
+        return alarms.route_update(DECISIONS_PATH, item_id, "remove", None)
+    return "wrote"
 
 
 def close_failed_ticket(item, key):
@@ -223,8 +282,9 @@ def manual_merge_ask(repo, number, head, label=None):
             "title": f"{key}-{number} passed its gate in {repo}. {detail}",
             "why": f"Nothing merged. Merge with `gh pr merge {number} -R {repo} --squash --match-head-commit {head}`."}
     if not DRY:
-        publish_decision(item)
-    return f"#{number}: gate PASS, {'held by ' + label if label else 'manual merge'}, decisions item raised"
+        ascend = merge_mode(repo, {**CFG[repo], "merge": None}) == "ascend"
+        publish_decision(item, legacy=ascend)
+    return f"#{number}: gate PASS, {'held by ' + label if label else 'manual merge'}, waiting for a decision"
 
 
 def close_failed_item(repo, number, head, issue, failed):

@@ -1493,6 +1493,15 @@ def cmd_shift(args: argparse.Namespace) -> int:
         release_shift_lock(lock_fd)
 
 
+def wire_lane_decisions(lane):
+    from functools import partial
+
+    import decision_queue
+
+    lane.publish_decision = partial(lane.publish_decision, queue=decision_queue)
+    lane.withdraw_decision = partial(lane.withdraw_decision, queue=decision_queue)
+
+
 def cmd_act(args: argparse.Namespace) -> int:
     """Run the lane's check on one pull request now, under the shift's own lock.
 
@@ -1518,6 +1527,7 @@ def cmd_act(args: argparse.Namespace) -> int:
         return 0
     import lane_driver
 
+    wire_lane_decisions(lane_driver)
     give_up = time.monotonic() + args.wait
     while args.after and lane_driver.t3("t3_thread_read", {"threadId": args.after, "limit": 1}).get(
             "thread", {}).get("status") not in ("completed", "failed", "interrupted"):
@@ -1733,6 +1743,7 @@ def shift_cycle(args: argparse.Namespace) -> int:
                 allowed=allowed,
             )
         )
+    wire_lane_decisions(lane_driver)
     lane_driver.print = emit
     # The shift measures the items against the state it kept, so
     # the pass knows how long each item has been idle.

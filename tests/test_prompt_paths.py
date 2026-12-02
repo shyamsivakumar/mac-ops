@@ -868,6 +868,8 @@ class LanePassTest(unittest.TestCase):
         self.assertNotIn("Shyam merges", held)
 
     def test_it_publishes_under_the_board_lock(self):
+        import decision_queue
+
         calls = []
 
         def board_update(path, alarm_id, action, item=None, attempts=5, create=False):
@@ -876,9 +878,14 @@ class LanePassTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as scratch:
             decisions = Path(scratch) / "decisions.json"
-            with patch.object(self.lane, "DECISIONS_PATH", str(decisions)), \
+            unavailable = Path(scratch) / "queue"
+            unavailable.mkdir()
+            with patch.object(decision_queue, "queue_path", return_value=str(unavailable)), \
+                    patch.object(decision_queue, "was_answered", return_value=False), \
+                    patch.object(decision_queue.journal, "emit"), \
+                    patch.object(self.lane, "DECISIONS_PATH", str(decisions)), \
                     patch.object(self.lane.alarms, "board_update", board_update):
-                self.assertEqual(self.lane.publish_decision(self.item), "wrote")
+                self.assertEqual(self.lane.publish_decision(self.item, queue=decision_queue), "wrote")
         self.assertEqual(calls, [(Path(scratch) / "mac-ops-owner.json",
                                   "prompt-merge-MO-544", "raise", {"owner": "t1j", **self.item})])
 
