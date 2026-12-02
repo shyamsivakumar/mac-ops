@@ -45,7 +45,7 @@ NO_PRIORITY = 0
 LEDGER_LINE = re.compile(r"<!-- coordinator-ticket (\{.*\}) -->")
 TITLE_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
 MAX_CODE_FILES = 3
-MAX_CODE_LINES = 150
+MAX_CODE_LINES = 300
 # The key and the title are joined the way a ticket reads: `MO-1017 · name`.
 KEY_SEPARATOR = " · "
 PARITY_TITLE = re.compile(r"^Parity P\d+[A-Za-z]*(\.\d+)?(?=\s|$)")
@@ -61,7 +61,7 @@ SIZE_RULE = ("Size rule: count code lines as the gate does, added plus deleted, 
              "and `evidence/**` have their own budget. Paste both counts in the PR body as `Runtime code lines: <n>` and "
              "`Proof lines: <n>`. For product repositories, 150 lines / 3 files is guidance: you may exceed it when "
              "splitting would only create a dependent chain of PRs, and new files under `web/` (no existing behavior "
-             "changed) are never re-cut for size. For `mac-ops`, the 150-line / 3-file cap remains strict (if work "
+             "changed) are never re-cut for size. For `mac-ops`, the 300-line / 3-file cap is strict; counted lines are new lines only, so a pure move costs almost nothing (if work "
              "would pass 300, stop before 300 at a point that works on its own and open the PR with `Refs #n`, "
              "`Partial: yes` outside a code block, and the rest under `## Left for later`). Open no issue for it; the "
              "Coordinator cuts the rest.\n\n"

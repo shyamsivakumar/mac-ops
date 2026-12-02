@@ -82,9 +82,33 @@ def counted_code_file(f):
     return True
 
 
+def moved_lines(files):
+    """Lines a PR only moves: added lines whose text also appears among its deleted lines.
+
+    A pure-move split adds each moved line in the new file and deletes it from the old one,
+    so counting both would charge a move twice. Read from the per-file patches; files
+    without a patch count in full."""
+    added, deleted = [], {}
+    for f in files:
+        if not counted_code_file(f):
+            continue
+        for line in (f.get("patch") or "").splitlines():
+            if line.startswith("+") and not line.startswith("+++") and line[1:].strip():
+                added.append(line[1:].strip())
+            elif line.startswith("-") and not line.startswith("---") and line[1:].strip():
+                deleted[line[1:].strip()] = deleted.get(line[1:].strip(), 0) + 1
+    moved = 0
+    for text in added:
+        if deleted.get(text):
+            deleted[text] -= 1
+            moved += 1
+    return moved
+
+
 def code_size(files):
+    """Counted code lines (new lines only: a moved line is not counted on either side) and code files."""
     code = [f for f in files if counted_code_file(f)]
-    return sum(f["additions"] + f["deletions"] for f in code), len(code)
+    return sum(f["additions"] + f["deletions"] for f in code) - 2 * moved_lines(code), len(code)
 
 
 def size_numbers(files):

@@ -3634,7 +3634,7 @@ def unreadable_ticket_reason(error, issue, body, title):
     return reason
 
 
-OVER_CAP_LINES = 150
+OVER_CAP_LINES = 300  # Shyam 2026-12-02: rebuild PRs up to 300 counted (new) lines
 OVER_CAP_FILES = 3
 RECUT_RULE = 2
 GATE_WHOLE_LABEL = "gate:whole"
