@@ -1172,6 +1172,74 @@ def install(
         print(note)
 
 
+def coordinator_session(home: Path, terminal: str | None = None) -> dict | None:
+    """The running Coordinator pi session (Herdr terminal t56 by default) and its start time, read from ps."""
+    terminal = terminal or os.environ.get("COORD_SESSION_TERMINAL", "t56")
+    pids = subprocess.run(["pgrep", "-f", f"HC_TERMINAL_ID={terminal}( |$)"], capture_output=True, text=True).stdout.split()
+    for pid in pids:
+        if subprocess.run(["ps", "-o", "comm=", "-p", pid], capture_output=True, text=True).stdout.strip() != "pi":
+            continue
+        started = subprocess.run(["ps", "-p", pid, "-o", "lstart="], capture_output=True, text=True).stdout.strip()
+        try:
+            return {"terminal": terminal, "pid": int(pid), "started": time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y"))}
+        except ValueError:
+            return None
+    return None
+
+
+def session_behind(home: Path, session: dict | None, loaded: list[Path] | None = None) -> dict:
+    """Installed files the Coordinator session loads that changed after it started (symlinks followed).
+    Record only: the session is never told, reloaded or restarted from here (Shyam, 2026-12-02)."""
+    if not session:
+        return {"running": False, "behind": None, "newer": []}
+    root = home / ".pi/agent-coordinator"
+    newer = []
+    for path in sorted(set(loaded if loaded is not None else root.rglob("*"))):
+        try:
+            if path.is_file() and path.stat().st_mtime > session["started"]:
+                newer.append(str(path.relative_to(root)))
+        except OSError:
+            continue
+    return {"running": True, **session, "behind": bool(newer), "newer": newer}
+
+
+def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = None,
+           main_ref: str = "refs/remotes/origin/main", fetch: bool = True, session=coordinator_session) -> dict:
+    """Compare every installed coordinator file with what origin/main renders, byte for byte (sha256).
+
+    The installed sha is origin/main's sha only when nothing differs; otherwise it is the last
+    install receipt's source_sha. A match is recorded on the receipt (verified_sha), so the receipt
+    names the live version even after a no-op install. One journal row per call."""
+    home = home or Path.home()
+    git = lambda *a: subprocess.run(["git", "-C", str(checkout), *a], capture_output=True, text=True, check=True).stdout.strip()
+    if fetch:
+        git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    main_sha, checkout_sha = git("rev-parse", main_ref), git("rev-parse", "HEAD")
+    pending = changes(checkout, home, coordinator)
+    _, kept = split_local_mods(pending, home, recorded_mod_hashes(home))
+    differ = sorted(str(t) for t, _, _ in pending if t not in kept)
+    target = home / ".local/state/mac-ops" / RECEIPT_NAME
+    saved = read_regular(target)
+    receipt = json.loads(saved[0]) if saved is not None else {}
+    matched = not differ and checkout_sha == main_sha
+    installed = main_sha if matched else receipt.get("verified_sha") or receipt.get("source_sha")
+    if matched and saved is not None and receipt.get("verified_sha") != main_sha:
+        atomic_write(target, json.dumps({**receipt, "verified_sha": main_sha, "verified_at": time.time()}).encode(), 0o600)
+    loaded = [t for _, t, _ in plan(checkout, home) if t.is_relative_to(home / ".pi/agent-coordinator")] + [home / ".pi/agent-coordinator/AGENTS.md"]
+    live = session_behind(home, session(home), loaded)
+    result = {"main_sha": main_sha, "checkout_sha": checkout_sha, "installed_sha": installed, "match": matched,
+              "differ": differ, "kept_local": sorted(str(t) for t in kept), "coordinator_session": live}
+    try:
+        sys.path.insert(0, str(checkout / "coordinator/bin"))
+        import journal
+        journal.emit("install_verified", "install_coordinator", main_sha=main_sha, installed_sha=installed,
+                     match=matched, differ=len(differ), session_behind=live["behind"],
+                     data={"differ": differ[:20], "checkout_sha": checkout_sha, "session": live})
+    except Exception as exc:  # the verdict still prints and sets the exit code
+        print(f"install verify: journal row not written: {exc}", file=sys.stderr)
+    return result
+
+
 def flatten_keys(node: dict, prefix: str = "") -> dict:
     flat = {}
     for key, value in node.items():
@@ -1259,7 +1327,7 @@ def status(checkout: Path, coordinator: Path | None = None, smoke: bool = True) 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("install", "status"), nargs="?", default="install"
+        "action", choices=("install", "status", "verify"), nargs="?", default="install"
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-smoke", action="store_true", help="status only: skip the smoke checks")
@@ -1278,6 +1346,10 @@ def main() -> None:
     if args.action == "status":
         status(checkout, coordinator, not args.no_smoke)
         return
+    if args.action == "verify":
+        result = verify(checkout, coordinator=coordinator)
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result["match"] else 1)
     if not args.dry_run and sys.platform != "darwin":
         raise RuntimeError("Coordinator install requires macOS")
     install(
