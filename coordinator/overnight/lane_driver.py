@@ -103,6 +103,7 @@ from lane_fix import (  # noqa: E402
     gate_round_item as gate_round_item,
     cap_waived as cap_waived,
     waive_round_cap as waive_round_cap,
+    round_cap_findings as round_cap_findings,
     extend_round_cap as extend_round_cap,
     bind_round_cap_head as bind_round_cap_head,
     record_round_cap as record_round_cap,
@@ -1324,31 +1325,44 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     extension_key = f"round-cap-extension:{repo}#{number}"
     extra_fixer = False
     if verdict == "FAIL":
-        reviews = record_failed_review(repo, number, head, ledger)
-        if reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger):
-            if extension_key not in ledger and no_open_findings(reply, head):
-                prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
-                if prompt == prompt_paths.UNKNOWN:
-                    return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
-                            f"head {head[:8]}, next run retries")
-                if prompt != prompt_paths.HOLD:
-                    return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
-            if (reviews == GATE_ROUND_CAP and CFG[repo].get("builtBy") != "harness"
-                    and merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend"):
-                extra_fixer = ledger.get(extension_key) == {"from": head, "base": base}
-                if extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
+        record_failed_review(repo, number, head, ledger)
+    reviews, failed_head = failed_reviews(repo, number, ledger)
+    if (reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger)
+            and not (verdict != "FAIL" and bind_round_cap_head(repo, number, head, base, ledger, extension_key))):
+        if verdict == "FAIL" and extension_key not in ledger and no_open_findings(reply, head):
+            prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
+            if prompt == prompt_paths.UNKNOWN:
+                return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
+                        f"head {head[:8]}, next run retries")
+            if prompt != prompt_paths.HOLD:
+                return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
+        lane_managed = merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend"
+        blocking = round_cap_findings(reply) if verdict == "FAIL" else []
+        starting_grant = {"from": failed_head, "fix_head": head, "base": base}
+        pending = ledger.get(extension_key) == starting_grant
+        if (reviews == GATE_ROUND_CAP and failed_head and lane_managed and CFG[repo].get("builtBy") != "harness"
+                and (pending or extension_key not in ledger)):
+            if verdict != "FAIL" and failed_head != head:
+                prior_verdict, prior_gate, prior_reply = gate_verdict(repo, number, failed_head, base, ledger)
+                if (prior_verdict == "FAIL" and prior_gate
+                        and stall_receipts().get(f"base:{prior_gate['threadId']}") == base):
+                    reply, blocking = prior_reply, round_cap_findings(prior_reply)
+            if blocking:
+                if extend_round_cap(repo, number, failed_head, head, base, ledger, extension_key):
                     return f"#{number}: round cap extended, fresh fixer pending"
-            if not extra_fixer:
-                result = gate_round_decision(repo, number, head, ledger, gate)
-                if any(f["severity"] in ("critical", "major")
-                       and re.match(r"(?:the |this )?design is wrong\b", f["text"], re.I)
-                       and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
-                    return result + ". Re-cut proposal: at most two ordered tickets."
-                return result
-        if (reviews < GATE_ROUND_CAP and repo in gate_policy.STRICT_SIZE_REPOS and issue
-                and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
-                and gate_policy.partial_claim(body) is None):
-            return park(repo, number, issue, head, reply, ledger, f"is over the {OVER_CAP_LINES} code line cap")
+                extra_fixer = pending
+        if not extra_fixer:
+            result = gate_round_decision(repo, number, head, ledger, gate)
+            size_finding = dict(FINDING_CLASSES)["size"]
+            if lane_managed and any(re.match(r"(?:the |this )?design is wrong\b", finding, re.I)
+                                    and not (SIZE_BLOCKER.search(finding) or size_finding.search(finding))
+                                    for finding in blocking):
+                return result + ". Re-cut proposal: at most two ordered tickets."
+            return result
+    if (verdict == "FAIL" and not extra_fixer and issue
+            and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
+            and gate_policy.partial_claim(body) is None):
+        return park(repo, number, issue, head, reply, ledger, f"is over the {OVER_CAP_LINES} code line cap")
     if verdict == "FAIL" and CFG[repo].get("build") == "here" and not extra_fixer:
         return (owned_by_live_builder(repo, number, head, body, builder, ledger)
                 or herdr_build_card(repo, number, head, "the gate returned FAIL findings"))
@@ -1367,10 +1381,14 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         # The findings for this head are already with the builder, which is
         # still working them. A second copy is the padding the queue had.
         return f"skip #{number}: gate findings for this head are already with the fixer ({status})"
-    if verdict == "FAIL":
-        msg = (f"The gate on PR #{number} at {head} returned VERDICT: FAIL. Push fixes in this single round: change only the lines a finding names to fix every critical and major finding below (skip minors), "
+    if verdict == "FAIL" or extra_fixer:
+        review_head = failed_head if extra_fixer else head
+        receipt_line = (f"Fix the findings on the current PR head {head}. After pushing and recording a passing check, "
+                        "end your report with `Fixer head: <full checked SHA>` on its own line.\n\n") if extra_fixer else ""
+        msg = (f"The gate on PR #{number} at {review_head} returned VERDICT: FAIL. Push fixes in this single round: change only the lines a finding names to fix every critical and major finding below (skip minors), "
                f"{check_step(repo, proof_path)}, push, set "
                "`Builder check: PASS <full new head sha>` on its own line in the PR body, and report the new head. Do not run an extra self-gate loop. 45 minutes at most.\n\n"
+               + receipt_line
                + ("Device, handset and live-service testing is waived (Shyam 2026-11-14: \"no testing is needed lets just finish backlog building everything\"). Do not run device or live cases; state in the receipt that they were waived, not failed. Findings that only ask for device or live results are resolved by that statement.\n\n") + report_for_builder(reply)[-6000:])
         receipts = stall_receipts()
         recorded = latest_fixer(receipts, fix_key)
@@ -1380,10 +1398,6 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return f"#{number} fix: " + send("" if extra_fixer else builder or "", msg,
                                         message_title(repo, number, "gate findings", head), ledger, fix_key,
                                         pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
-    if gate_rounds_used(repo, number, ledger) and not (
-            waive_round_cap(repo, number, head, pr, ledger)
-            or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):
-        return gate_round_decision(repo, number, head, ledger, gate)
     if verdict == "none" and gatekeep_gave_up(repo, number, head):
         ledger[f"needs-you:{repo}#{number}:{head}"] = "gate ended without verdict after gatekeep retries"
         return f"#{number}: needs-you, gate ended without verdict after gatekeep retries"

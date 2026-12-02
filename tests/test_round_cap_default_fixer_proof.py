@@ -17,7 +17,7 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
     repo = "shyamsivakumar/alpha-agent"
     number = 590
     heads = [digit * 40 for digit in "abcde"]
-    findings = "[major] engine.py:14 The second write loses the first update.\nVERDICT: FAIL"
+    findings = "Major — engine.py:14. The second write loses the first update.\nVERDICT: FAIL"
 
     def setUp(self):
         stack = ExitStack()
@@ -42,8 +42,11 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         stack.enter_context(patch.object(lane, "scope_refused", return_value=False))
         stack.enter_context(patch.object(lane, "gatekeep_gave_up", return_value=False))
         self.receipts = {}
+        self.history = {}
         self.fresh_head = None
+        self.fixer_head = None
         stack.enter_context(patch.object(lane, "stall_receipts", return_value=self.receipts))
+        stack.enter_context(patch.object(lane, "last_reply", side_effect=self.fixer_report))
         stack.enter_context(patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.CLEAR))
         self.merge = stack.enter_context(patch.object(lane, "merge_passed_pr", return_value="would merge"))
         self.park = stack.enter_context(patch.object(lane, "park"))
@@ -51,6 +54,14 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         stack.enter_context(patch.object(lane, "owned_by_live_builder", return_value=None))
         self.sent = stack.enter_context(patch.object(lane, "send", side_effect=self.record_dispatch))
         self.cap_key = f"roundcap:{self.ident}"
+
+    def fixer_report(self, thread):
+        self.assertEqual(thread, "fresh-fixer")
+        return f"Fixer head: {self.fixer_head}" if self.fixer_head else "Still working"
+
+    def finish_fix(self, start, output):
+        self.receipts[f"fix:{self.ident}:{start}"] = "fresh-fixer"
+        self.fixer_head = output
 
     def record_dispatch(self, thread, message, title, ledger, key, **route):
         ledger[key] = "queued #42"
@@ -64,9 +75,12 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         def read_pr(_repo, _number, *, fresh=False):
             return ({**pr, "headRefOid": self.fresh_head} if fresh and self.fresh_head else pr), None
 
+        def gate_at(_repo, _number, reviewed, _base, _ledger):
+            return verdict if reviewed == head else self.history.get(reviewed, ("absent", None, ""))
+
         with patch.object(lane, "SNAPSHOT", snapshot), \
              patch.object(lane, "pr_action_skip", side_effect=read_pr), \
-             patch.object(lane, "gate_verdict", return_value=verdict):
+             patch.object(lane, "gate_verdict", side_effect=gate_at):
             return lane.act_on_pr(self.repo, self.number, self.ledger, allow_merge_repo=True)
 
     def candidates(self, heads, *, targeted=False, base="main"):
@@ -104,6 +118,7 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         args, route = self.sent.call_args
         self.assertEqual(args[0], "")
         self.assertIn(self.findings, args[1])
+        self.assertIn("Fixer head: <full checked SHA>", args[1])
         self.assertTrue(route["force_fresh"])
         self.assertEqual(route["expected_head"], old)
         self.act(old, self.findings)
@@ -111,6 +126,11 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         self.assertNotIn((old, "candidate"), self.candidates([old]))
         self.assertNotIn((new, "candidate"), self.candidates([new]))
         self.receipts[f"fix:{self.ident}:{old}"] = "fresh-fixer"
+        self.act(later)
+        self.assertEqual(self.candidates([later]), [(later, "skip")])
+        self.fixer_head = new
+        self.act(later)
+        self.assertEqual(self.candidates([later]), [(later, "skip")])
         self.fresh_head = later
         self.act(new)
         self.assertEqual(self.candidates([new]), [(new, "skip")])
@@ -127,11 +147,29 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         self.merge.assert_not_called()
         self.park.assert_not_called()
 
+    def test_round_cap_recovers_prior_findings_after_a_checked_push(self):
+        failed, current, fixed = self.heads[2:]
+        self.ledger[f"rounds:{self.ident}"] = {"head": failed, "count": 3}
+        self.history[failed] = ("FAIL", {"threadId": "prior-gate"}, self.findings)
+        self.receipts["base:prior-gate"] = "release"
+        self.assertIn("round cap is on coordq status", self.act(current))
+        self.sent.assert_not_called()
+        self.receipts["base:prior-gate"] = "main"
+        self.assertIn("round cap extended", self.act(current))
+        self.assertIn("queued #42", self.act(current))
+        args, route = self.sent.call_args
+        self.assertIn(f"at {failed} returned VERDICT: FAIL", args[1])
+        self.assertEqual(route["expected_head"], current)
+        self.finish_fix(current, fixed)
+        self.assertIn("waiting for gatekeep", self.act(fixed))
+        self.assertEqual(self.candidates([current, fixed]), [(current, "skip"), (fixed, "candidate")])
+        self.sent.assert_called_once()
+
     def test_round_cap_failed_extra_gate_raises_item_even_with_no_open_findings(self):
         old, new = self.heads[2:4]
         self.act(old, self.findings)
         self.act(old, self.findings)
-        self.receipts[f"fix:{self.ident}:{old}"] = "fresh-fixer"
+        self.finish_fix(old, new)
         self.act(new)
         reply = f"CHECK: PASS {new}\n{lane.OPEN_FINDINGS_NONE}\nVERDICT: FAIL"
         self.assertIn("round cap is on coordq status", self.act(new, reply))
@@ -157,13 +195,21 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         self.assertIn(self.cap_key, self.ledger)
         self.sent.assert_not_called()
 
+    def test_round_cap_preserves_existing_pre_cap_ascend_routing(self):
+        self.ledger.clear()
+        lane.CFG[self.repo].update(build="remote", ascend=True)
+        with patch.object(lane, "fail_size", return_value="recut"):
+            self.act(self.heads[0], self.findings)
+        self.park.assert_called_once()
+        self.sent.assert_not_called()
+
     def test_round_cap_size_only_does_not_propose_a_recut(self):
         old, new = self.heads[2:4]
-        size = "[major] engine.py:1 The design is wrong because the change exceeds the 150-line size cap.\nVERDICT: FAIL"
+        size = "[major] engine.py:1 The design is wrong. The change exceeds the 150-line size cap.\nVERDICT: FAIL"
         with patch.object(lane, "fail_size", return_value="recut"):
             self.act(old, size)
             self.act(old, size)
-            self.receipts[f"fix:{self.ident}:{old}"] = "fresh-fixer"
+            self.finish_fix(old, new)
             self.act(new)
             result = self.act(new, size)
         self.assertIn("round cap is on coordq status", result)
@@ -176,9 +222,9 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         old, new = self.heads[2:4]
         self.act(old, self.findings)
         self.act(old, self.findings)
-        self.receipts[f"fix:{self.ident}:{old}"] = "fresh-fixer"
+        self.finish_fix(old, new)
         self.act(new)
-        reply = "[major] engine.py:14 The design is wrong because both writers own the same row.\nVERDICT: FAIL"
+        reply = "**Major:** `engine.py:14` The design is wrong because both writers own the same row.\nVERDICT: FAIL"
         self.assertIn("at most two ordered tickets", self.act(new, reply))
         self.park.assert_not_called()
 

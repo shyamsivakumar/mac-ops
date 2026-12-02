@@ -10,7 +10,7 @@ if TYPE_CHECKING:
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
         json, last_reply, math, message_title, model_list, orb_bridge,
         os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
-        re, read_json, read_verdict, run, stall_receipts, subprocess, t3,
+        re, read_json, run, stall_receipts, subprocess, t3,
         time,
     )
 
@@ -339,14 +339,23 @@ def waive_round_cap(repo, number, head, pr, ledger):
     return True
 
 
-def extend_round_cap(repo, number, head, base, ledger, key, reply):
+def round_cap_findings(reply):
+    if data := parse_verdict(reply):
+        return [f["text"] for f in data["findings"] if f["severity"].lower() in ("critical", "major")]
+    return re.findall(
+        r"(?im)^[ \t>*_`\[(\-]*(?:\d+[.)][ \t]+)?[<>*_`\[]*(?:critical|major)\b"
+        r"[ \t*_`\]:—–-]+[\w./-]+`?:\d+(?:[–-]\d+)?[ \t*_`.:—–-]*(.*)$",
+        reply,
+    )
+
+
+def extend_round_cap(repo, number, failed_head, head, base, ledger, key):
     if DRY or key in ledger or f"fix:{repo}#{number}:{head}" in ledger:
         return False
-    if not any(f["severity"] in ("critical", "major") for f in read_verdict(reply)[1]):
+    if not journal.emit("round_cap_extended", "lane", repo=repo, pr=number, head=failed_head,
+                        base=base, fix_head=head):
         return False
-    if not journal.emit("round_cap_extended", "lane", repo=repo, pr=number, head=head, base=base):
-        return False
-    ledger[key] = {"from": head, "base": base}
+    ledger[key] = {"from": failed_head, "fix_head": head, "base": base}
     clear_gate_round_decision(repo, number, ledger)
     return True
 
@@ -359,7 +368,13 @@ def bind_round_cap_head(repo, number, head, base, ledger, key):
         return False
     if "head" in grant:
         return grant["head"] == head
-    if DRY or not latest_fixer(stall_receipts(), f"fix:{repo}#{number}:{failed_head}"):
+    fix_head = grant.get("fix_head")
+    if DRY or not fix_head or fix_head == head:
+        return False
+    receipts = stall_receipts()
+    fix_key = f"{repo}#{number}:{fix_head}"
+    fixer = receipts.get(f"continue:{fix_key}:resend") or latest_fixer(receipts, f"fix:{fix_key}")
+    if not fixer or re.findall(r"(?m)^Fixer head: ([0-9a-f]{40})[ \t]*$", last_reply(fixer)) != [head]:
         return False
     pr, skip = pr_action_skip(repo, number, fresh=True)
     if skip or pr.get("headRefOid") != head or (pr.get("baseRefName") or "main") != base:
