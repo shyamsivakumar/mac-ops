@@ -195,6 +195,7 @@ class MergeWatchProof(unittest.TestCase):
                     "actor": "ticket",
                     "repo": self.repo,
                     "ticket": 9,
+                    "thread": "T-1",
                     "item": 5,
                 },
                 {
@@ -400,6 +401,15 @@ class MergeWatchProof(unittest.TestCase):
                 },
                 {
                     "ts": self.now - 7,
+                    "event": "assigned",
+                    "actor": "ticket",
+                    "repo": self.repo,
+                    "ticket": 9,
+                    "thread": "T-a",
+                    "item": 5,
+                },
+                {
+                    "ts": self.now - 6.5,
                     "event": "launched",
                     "actor": "coordq",
                     "repo": other,
@@ -422,9 +432,35 @@ class MergeWatchProof(unittest.TestCase):
             )
         self.assertEqual(report["repos"][self.repo]["launches"], 2)
         self.assertEqual(report["repos"][self.repo]["launches_with_end"], 1)
+        self.assertEqual(report["repos"][self.repo]["launches_with_claim"], 1)
         # Item-only end on self.repo must not credit other repo's same item.
         self.assertEqual(report["repos"][other]["launches"], 1)
         self.assertEqual(report["repos"][other]["launches_with_end"], 0)
+
+    def test_emit_merged_dedupes_across_month_rollover(self):
+        # Watcher writes in prior month; lane settles after UTC month rollover.
+        import calendar
+        y, m = time.gmtime(self.now)[:2]
+        first = calendar.timegm((y, m, 1, 0, 0, 0))
+        prev_now = first - 3600
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            with mock.patch.object(self.mw.journal.time, "time", return_value=prev_now):
+                a = self.mw.journal.emit(
+                    "merged", "merge_watch", repo=self.repo, pr=88, head="h" * 40, ticket=88
+                )
+            with mock.patch.object(self.mw.journal.time, "time", return_value=self.now):
+                lane = self.mw.journal.emit(
+                    "merged", "lane", repo=self.repo, pr=88, head="h" * 40, ticket=88, path="lane"
+                )
+            rows = [
+                r
+                for r in self.mw.journal.recent_rows(self.now)
+                if r.get("event") == "merged" and r.get("pr") == 88
+            ]
+        self.assertIsNotNone(a)
+        self.assertIsNone(lane)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].get("actor"), "merge_watch")
 
 
 if __name__ == "__main__":

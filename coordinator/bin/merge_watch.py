@@ -26,8 +26,7 @@ def classify_path(prior, merged_by, cfg):
     if (cfg or {}).get("builtBy") == "harness" or "harness" in actors: return "harness"
     if isinstance(merged_by, dict) and merged_by.get("login") and not merged_by.get("is_bot"): return "human"
     return "outside"
-def emit_merged_once(repo, number, head, ticket, fields, now):
-    return journal.emit("merged", "merge_watch", repo=repo, pr=number, head=head, ticket=ticket, **fields)
+emit_merged_once = lambda repo, number, head, ticket, fields, now=None: journal.emit("merged", "merge_watch", repo=repo, pr=number, head=head, ticket=ticket, **fields)
 def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None, run=subprocess.run, repos=None):
     now = time.time() if now is None else now
     floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - lookback_days * 86400))
@@ -58,7 +57,7 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
             fields = {"path": classify_path(prior, pr.get("mergedBy"), repo_cfg), "merged_at": at or None}
             if "verdict" in data: fields["verdict"] = data["verdict"]
             ticket = int(found.group(1)) if found else None
-            wrote = True if dry_run else emit_merged_once(repo, int(number), head, ticket, fields, now) is not None
+            wrote = True if dry_run else emit_merged_once(repo, int(number), head, ticket, fields) is not None
             if wrote and not dry_run: prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": int(number)})
             written += int(wrote); newest = max(newest or "", at)
         if newest and not truncated: advanced[repo] = newest
@@ -68,7 +67,6 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
         with open(tmp, "w") as fh: json.dump(advanced, fh, sort_keys=True, indent=2); fh.write("\n"); os.replace(tmp, state_path)
     return total
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__); p.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE))
-    p.add_argument("--lookback-days", type=float, default=LOOKBACK); p.add_argument("--dry-run", action="store_true"); a = p.parse_args(argv)
+    p = argparse.ArgumentParser(description=__doc__); p.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE)); p.add_argument("--lookback-days", type=float, default=LOOKBACK); p.add_argument("--dry-run", action="store_true"); a = p.parse_args(argv)
     print(f"merge_watch: wrote {run_watch(state_path=a.state, lookback_days=a.lookback_days, dry_run=a.dry_run)} merged row(s)"); return 0
 if __name__ == "__main__": sys.exit(main())

@@ -273,18 +273,23 @@ def emit(event, actor, **fields):
     line = json.dumps(row, default=str, separators=(",", ":")) + "\n"
     try:
         os.makedirs(journal_dir(), exist_ok=True)
-        fd = os.open(journal_path(now), os.O_RDWR | os.O_CREAT, 0o644)
+        y, m = time.gmtime(now)[:2]; curr = journal_path(now)
+        paths = sorted({journal_path(calendar.timegm((y, m, 1, 0, 0, 0)) - 86400), curr}) if event == "merged" else [curr]
+        fds = []
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            for p in paths:
+                fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644); fds.append((p, fd)); fcntl.flock(fd, fcntl.LOCK_EX)
             if event == "merged":
-                repo, pr = row.get("repo"), row.get("pr"); os.lseek(fd, 0, os.SEEK_SET)
-                for raw in os.read(fd, 1 << 28).splitlines():
-                    try: existing = json.loads(raw)
-                    except ValueError: continue
-                    if isinstance(existing, dict) and existing.get("event") == "merged" and existing.get("repo") == repo and existing.get("pr") == pr:
-                        return None
-            os.lseek(fd, 0, os.SEEK_END); os.write(fd, line.encode())
-        finally: os.close(fd)
+                repo, pr = row.get("repo"), row.get("pr")
+                for _, fd in fds:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    for raw in os.read(fd, 1 << 28).splitlines():
+                        try: existing = json.loads(raw)
+                        except ValueError: continue
+                        if isinstance(existing, dict) and existing.get("event") == "merged" and existing.get("repo") == repo and existing.get("pr") == pr: return None
+            wfd = next(fd for p, fd in fds if p == curr); os.lseek(wfd, 0, os.SEEK_END); os.write(wfd, line.encode())
+        finally:
+            for _, fd in fds: os.close(fd)
     except OSError as exc:
         print(f"journal: {event} not written: {exc}", file=sys.stderr)
         return None
