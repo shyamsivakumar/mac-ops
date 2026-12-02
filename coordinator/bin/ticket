@@ -622,15 +622,16 @@ def fill_standing_instruction(cfg, body):
     text = cfg.get("templateDefaults", {}).get(STANDING_INSTRUCTION)
     if not text:
         return body
+    block = f"## {STANDING_INSTRUCTION}\n\n{text}\n\n"
     section = markdown_section(body, STANDING_INSTRUCTION)
     if section is None:
-        return f"{body.rstrip()}\n\n## {STANDING_INSTRUCTION}\n\n{text}\n"
-    index, content = section
-    if text in content:
+        return block + body
+    start, stop, content = section
+    if content.startswith(text):
         return body
     lines = body.splitlines(keepends=True)
-    lines[index] = lines[index].rstrip("\r\n") + f"\n\n{text}\n\n"
-    return "".join(lines)
+    notes = "".join(lines[start + 1:stop]).strip()
+    return block + (notes + "\n\n" if notes else "") + "".join(lines[:start] + lines[stop:])
 
 
 def cmd_open(a):
@@ -873,7 +874,7 @@ def template_status(cfg, body):
     texts = section_texts(cfg, body)
     if STANDING_INSTRUCTION in cfg.get("templateDefaults", {}):
         section = markdown_section(body, STANDING_INSTRUCTION)
-        texts[STANDING_INSTRUCTION] = None if section is None else section[1]
+        texts[STANDING_INSTRUCTION] = None if section is None else section[2]
     return {section: "missing" if text is None else "ok" if text else "empty"
             for section, text in texts.items()}
 
@@ -2920,8 +2921,9 @@ def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
                 proof_path = cc.proof_file.path_for(cc.ticket_key(issue.get("title") or ""), number)
                 pstate, ptext = git_local_reader(repo_dir)(proof_path, head_sha)
                 items = cc.checklist(issue["body"], pr_body, changed, pstate, ptext, proof_path, "absent")
-                item = next(i for i in items if i["item"] == "scope")
-                scope_ok, scope_detail = item["status"] == cc.PASS, item["detail"]
+                scope = [item for item in items if item["item"] in ("scope", cc.OPEN_QUESTIONS)]
+                refusal = next(iter(cc.blocking(scope)), None)
+                scope_ok, scope_detail = refusal is None, (refusal or scope[0])["detail"]
         except (OSError, subprocess.SubprocessError) as exc:
             scope_ok, scope_detail = False, f"git diff failed: {exc}"
 

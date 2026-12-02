@@ -4,6 +4,7 @@ import io
 import unittest
 from unittest.mock import patch
 
+from tests import test_ticket_preflight as preflight
 from tests.test_close_check import BIN, close_check, load
 
 REPO = "shyamsivakumar/mac-ops"
@@ -46,8 +47,9 @@ class StandingInstructionProof(unittest.TestCase):
     def test_ticket_open_fills_the_standing_instruction(self):
         cfg = {**self.ticket.load_config(), "template": ["Scope and non-goals"]}
         state = {"number": 0, "unconfirmed": [], "pending": None}
-        for body in (LEGACY_BODY, f"{LEGACY_BODY}\n\n## Standing instruction\n", ACTIVE_BODY):
-            body = f"{body}\n\n## Empirical proof\n\nProof command: none (prose)\n"
+        body_with_proof = f"{LEGACY_BODY}\n\n## Empirical proof\n\nProof command: none (prose)\n"
+        for body in (body_with_proof, f"{body_with_proof}\n## Standing instruction\n",
+                     f"{STANDING}\n\n{body_with_proof}"):
             with self.subTest(body=body[:80]), contextlib.ExitStack() as stack:
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 for name, value in (("load_config", cfg), ("with_open_lock", None),
@@ -64,6 +66,7 @@ class StandingInstructionProof(unittest.TestCase):
                 self.assertEqual(created.count(STANDING), 1, "ticket open must fill the standing instruction")
                 self.assertEqual(created.count("## Standing instruction"), 1)
                 self.assertEqual(self.ticket.template_status(cfg, created).get("Standing instruction"), "ok")
+                self.assertEqual(self.ticket.proof_run.parse_body(created)["cmd"], "none (prose)")
 
     def results(self, ticket_body, pr_body, files=None):
         files = [SOURCE, PROOF] if files is None else files
@@ -80,22 +83,46 @@ class StandingInstructionProof(unittest.TestCase):
             return self.check.run_check(REPO, 1559, reader=reader)["items"]
 
     def test_same_pr_is_refused_then_passes_when_the_heading_is_added(self):
-        refused = self.check.blocking(self.results(ACTIVE_BODY, PR_BODY))
-        self.assertEqual([item["item"] for item in refused], ["scope"],
-                         "scope must refuse a PR missing Open questions and assumptions")
+        items = self.results(ACTIVE_BODY, PR_BODY)
+        self.assertEqual(items[0]["status"], "pass", "file scope must stay independent of the PR body")
+        refused = self.check.blocking(items)
+        self.assertEqual([item["item"] for item in refused], ["Open questions and assumptions"],
+                         "the checklist must refuse a PR missing Open questions and assumptions")
         self.assertIn("Open questions and assumptions", refused[0]["detail"])
-        self.assertEqual(self.check.blocking(self.results(ACTIVE_BODY, f"{PR_BODY}\n\n```html\n<!--\n```\n\n{ANSWERS}")), [])
+        for example in ("```html\n<!--\n```", "Inline code: `<!--`"):
+            with self.subTest(example=example):
+                result = self.results(ACTIVE_BODY, f"{PR_BODY}\n\n{example}\n\n{ANSWERS}")
+                self.assertEqual(self.check.blocking(result), [])
+
+    def test_preflight_accepts_a_pr_body_edit_without_a_new_head(self):
+        fixture = preflight.PreflightTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        scope = preflight.BODY.split("Proof command:", 1)[0]
+        issue = preflight.record(30, "issues", f"{STANDING}\n\n{scope}Proof command: none (prose)\n")
+        original = fixture.pull["body"]
+        head = fixture.git("rev-parse", "HEAD").stdout
+        refused = fixture.preflight({31: preflight.record(31, "pull", original), 30: issue})
+        self.assertEqual(refused[0][:2], ("scope", False), "preflight must require Open questions and assumptions")
+        self.assertIn("Open questions and assumptions", refused[0][2])
+        answered = f"{original}\n\n{ANSWERS}"
+        fixture.pull["body"] = answered
+        checked = fixture.preflight({31: preflight.record(31, "pull", answered), 30: issue})
+        self.assertEqual([(name, ok) for name, ok, _ in checked],
+                         [("scope", True), ("proof", True), ("merge", True)])
+        self.assertEqual(fixture.git("rev-parse", "HEAD").stdout, head)
 
     def test_quoted_hidden_and_fenced_headings_are_not_sections(self):
         for example in (f"> {ANSWERS}", f"<!--\n{ANSWERS}\n-->",
-                        f"```md\n{ANSWERS}\n```", f"~~~~md\n{ANSWERS}\n~~~\n", ANSWERS.replace("## ", "##")):
+                        f"```md\n{ANSWERS}\n```", f"~~~~md\n{ANSWERS}\n~~~\n",
+                        f"<pre>\n{ANSWERS}\n</pre>", ANSWERS.replace("## ", "##")):
             with self.subTest(example=example):
                 blocked = self.check.blocking(self.results(ACTIVE_BODY, f"{PR_BODY}\n\n{example}"))
                 self.assertTrue(blocked, "the visible Open questions and assumptions section is required")
 
     def test_older_ticket_is_exempt_and_unreadable_body_follows_normal_scope(self):
         for body in (LEGACY_BODY, f"{LEGACY_BODY}\n\n```md\n{STANDING}\n```",
-                     f"{LEGACY_BODY}\n\n## Standing instruction\n\nUse a fresh checkout."):
+                     f"{LEGACY_BODY}\n\n## Standing instruction\n\nThe old heading 'Open questions and assumptions' was removed."):
             with self.subTest(body=body):
                 self.assertEqual(self.check.blocking(self.results(body, PR_BODY)), [])
         blocked = self.check.blocking(self.results(None, PR_BODY))

@@ -1,6 +1,6 @@
 """The close checklist: what the coordinator reads before it closes a ticket.
 
-Four items, each answered from the merged pull request and its ticket:
+The checklist reads the pull request and its ticket:
 
 1. scope: every changed file is inside the ticket's stated scope.
 2. proof file: the pull request carries its repo's own check evidence. In
@@ -10,6 +10,8 @@ Four items, each answered from the merged pull request and its ticket:
 3. checks: every check the mac-ops proof file lists is `passed`.
 4. cost note: when the MO-1068 cost report exists, the pull request body
    carries a cost note.
+5. Open questions and assumptions: when the ticket carries the standing
+   instruction, the pull request body carries the named section.
 
 A failing item sends the work back to its builder with the failing item
 named, and leaves the ticket open. The checklist reads the merged pull
@@ -80,6 +82,9 @@ def token_text(text):
 
 STANDING_INSTRUCTION = "Standing instruction"
 OPEN_QUESTIONS = "Open questions and assumptions"
+OPEN_QUESTIONS_DIRECTIVE = (
+    f"Before you build, list every open question and assumption in the PR under '{OPEN_QUESTIONS}'."
+)
 
 PASS = "pass"
 FAIL = "fail"
@@ -127,12 +132,15 @@ def markdown_section(body, name):
         return None
     in_comment = False
     fence = None
+    html_tag = None
     start = None
     level = 0
+    lines = body.splitlines()
     content = []
-    for index, line in enumerate(body.splitlines()):
-        delimiter = CODE_FENCE.match(line)
+    stop = len(lines)
+    for index, line in enumerate(lines):
         if fence is not None:
+            delimiter = CODE_FENCE.match(line)
             if delimiter and delimiter[1].startswith(fence) and not delimiter[2].strip():
                 fence = None
             continue
@@ -140,16 +148,27 @@ def markdown_section(body, name):
             _, end, line = line.partition("-->")
             if not end:
                 continue
-        line = re.sub(r"<!--.*?-->", "", line)
-        line, comment, _ = line.partition("<!--")
-        in_comment = bool(comment)
+            in_comment = False
+        raw = re.match(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>]|$)", line, re.I)
+        tag = html_tag or (raw[1] if raw else None)
+        if tag:
+            html_tag = None if re.search(rf"</{tag}\s*>", line, re.I) else tag
+            continue
         delimiter = CODE_FENCE.match(line)
         if delimiter:
             fence = delimiter[1]
             continue
+        if "<!--" in line:
+            masked = list(line)
+            for left, right in _inline_code_spans(line):
+                masked[left:right] = " " * (right - left)
+            for comment in reversed(list(re.finditer(r"<!--.*?(?:-->|$)", "".join(masked)))):
+                in_comment |= not comment[0].endswith("-->")
+                line = line[:comment.start()] + line[comment.end():]
         heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.*)$", line)
         if heading:
             if start is not None and len(heading[1]) <= level:
+                stop = index
                 break
             title = re.sub(r"[ \t]+#+$", "", heading[2].strip()).rstrip(":").strip()
             if start is None and title.casefold() == name.casefold():
@@ -157,7 +176,7 @@ def markdown_section(body, name):
                 continue
         if start is not None:
             content.append(line)
-    return None if start is None else (start, "\n".join(content).strip())
+    return None if start is None else (start, stop, "\n".join(content).strip())
 
 
 def _inline_code_spans(text):
@@ -739,28 +758,37 @@ def item_cost(body, report_state, detail=""):
             "detail": "the cost report exists, but the pull request body carries no cost note"}
 
 
-def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None):
-    """The four items, in the order the checklist reads them.
+def item_open_questions(body, pr_body):
+    if pr_body is None:
+        return None
+    instruction = markdown_section(body, STANDING_INSTRUCTION)
+    if instruction is None or not any(line.startswith(OPEN_QUESTIONS_DIRECTIVE) for line in instruction[2].splitlines()):
+        return None
+    present = markdown_section(pr_body, OPEN_QUESTIONS) is not None
+    return {"item": OPEN_QUESTIONS, "status": PASS if present else FAIL, "required": True,
+            "detail": (f"the pull request body carries the '{OPEN_QUESTIONS}' section" if present
+                       else f"the pull request body is missing the '{OPEN_QUESTIONS}' section")}
+
+
+def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True):
+    """The required checklist items, in the order the checklist reads them.
 
     Outside mac-ops, repo_items is the (proof, checks) pair that replaces
     the two items read from the proof file.
     """
     proof_item, checks_item = repo_items or (item_proof(proof_state, proof_path, proof_detail),
                                              item_checks(proof_state, proof_text))
-    scope = scope_override or item_scope(body, files if scope_files is None else scope_files,
-                                        evidence_dir(proof_path), scope_error, strict=strict_scope)
-    if scope["status"] == PASS and pr_body is not None:
-        instruction = markdown_section(body, STANDING_INSTRUCTION)
-        if (instruction and f"'{OPEN_QUESTIONS}'" in instruction[1]
-                and markdown_section(pr_body, OPEN_QUESTIONS) is None):
-            scope = {"item": "scope", "status": FAIL, "required": True,
-                     "detail": f"the pull request body is missing the '{OPEN_QUESTIONS}' section"}
-    return [
-        scope,
+    items = [
+        item_scope(body, files if scope_files is None else scope_files,
+                   evidence_dir(proof_path), scope_error, strict=strict_scope),
         proof_item,
         checks_item,
         item_cost(pr_body, report_state, report_detail),
     ]
+    questions = item_open_questions(body, pr_body)
+    if questions is not None:
+        items.append(questions)
+    return items
 
 
 def failures(items):
@@ -1052,13 +1080,12 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
         found, _ = reader(COST_REPORT, merge)
         report = {"found": "exists", "missing": "absent"}.get(found, "unknown")
         report_detail = ""
-    scope_override = None
-    if revert:
-        scope_override = {"item": "scope", "status": PASS, "required": True,
-                          "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
-                      strict_scope=is_mac_ops, scope_override=scope_override)
+                      strict_scope=is_mac_ops)
+    if revert:
+        items[0] = {"item": "scope", "status": PASS, "required": True,
+                    "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
     if proof_unknown:
         for item in items:
             if item["item"] in ("proof file", "checks"):
