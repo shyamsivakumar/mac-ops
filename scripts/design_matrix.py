@@ -109,7 +109,8 @@ def calls(tree, exports):
                 if "sys.executable" in map(ast.unparse, parts[:1]) or any(name.startswith("python") for name in programs):
                     programs = python_program(parts[1:], values)
                 yield "subprocess", programs
-                if ("coordq" in programs and "start" in words(cmd)) or ("t3mcp" in programs and "t3_thread_launch" in words(cmd)):
+                # `coordq start` is a call into the executor (DP3, already a subprocess edge), not a second launcher.
+                if "t3mcp" in programs and "t3_thread_launch" in words(cmd):
                     yield "writer", {"T3 launch"}
         state = WRITE_CALLS.get(name) or WRITE_CALLS.get(method)
         if state or (method in {"call", "t3", "t3_call"} and arg is not None and "t3_thread_launch" in values(arg)):
