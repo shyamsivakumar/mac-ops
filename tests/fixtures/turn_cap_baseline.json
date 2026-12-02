@@ -1,0 +1,7 @@
+{
+  "model_silence_seconds": null,
+  "tool_silence_seconds": null,
+  "wall_cap_seconds": 2700,
+  "warn_seconds": 600,
+  "resume_gap_seconds": 60
+}
