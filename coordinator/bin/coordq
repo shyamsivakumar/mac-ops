@@ -4632,7 +4632,7 @@ def cmd_gatekeep(a):
         only = parse_ref(a.pr) if getattr(a, "pr", None) else None
         if only and only[0] not in config["repos"]:
             die(f"refused: {only[0]} is not on the board")
-        if not a.dry_run and recovery is None:
+        if not a.dry_run:
             # Receipts and queue must be observed under the same lock so a
             # concurrent dispatch that writes a launch receipt and retires its
             # item cannot be mistaken for a receiptless stranded head.

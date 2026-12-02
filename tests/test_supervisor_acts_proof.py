@@ -99,6 +99,7 @@ class SupervisorActsProof(unittest.TestCase):
         self.head = HEADS[1490]
 
         self.build_prs = []
+        self.issue_labels = ["stage:started"]
 
         def github(endpoint, **kwargs):
             if "/pulls?" in endpoint:
@@ -107,7 +108,7 @@ class SupervisorActsProof(unittest.TestCase):
                 number = int(endpoint.rsplit("/", 1)[-1])
                 return [{"number": number, "state": "open", "head": {"sha": self.head}, "body": "Refs #1488"}]
             if "/issues/" in endpoint:
-                return [{"state": "open", "labels": [{"name": "stage:started"}]}]
+                return [{"state": "open", "labels": [{"name": name} for name in self.issue_labels]}]
             raise AssertionError(endpoint)
 
         def candidate(config, ledger):
@@ -236,20 +237,60 @@ class SupervisorActsProof(unittest.TestCase):
         for number in (1489, 1499):
             del self.receipts[f"ticket:{REPO}#{number}:a1"]
         (self.root / "dispatch-receipts.json").write_text(json.dumps(self.receipts))
-        with patch.object(q, "ticket_start", return_value=(0, "queued #10")) as start:
+        with patch.object(q, "builder_thread_for_issue", return_value="builder-1489") as find, patch.object(
+            q, "thread_status_or_none", return_value="completed"
+        ):
             self.sup.dispatch(q)
             self.sup.dispatch(q)
-        start.assert_called_once_with(REPO, 1489, False)
+        find.assert_called_once_with(REPO, 1489)
+        titles = [item["title"] for item in q.load()["items"]]
+        self.assertIn(f"relaunch ticket:{REPO}#1489:a1", titles)
+        self.assertFalse(any("#1499:" in title for title in titles))
 
     def test_fix_without_a_new_head_is_resent_to_the_same_thread(self):
         self.seed()
         head = HEADS[1490]
         self.append("12:01:00", "scope_checked", pr=1490, head=head, kind="gate", data={"refused": 0})
-        self.append("12:03:00", "fix_sent", pr=1490, head=head, kind="fix", thread="builder-1488")
+        self.append("12:03:00", "fix_sent", pr=1490, head=head, kind="fix", thread="builder-1488", item=19770)
         self.state["scopeHeads"] = {}
         self.queue.write_text(json.dumps(self.state))
         q = self.make_dispatcher()
         self.sup.dispatch(q)
+        self.assertFalse(any(item["args"].get("threadId") == "builder-1488" for item in q.load()["items"]))
+        self.append("12:04:00", "launched", repo=None, actor="coordq", item=19770)
+        self.issue_labels = ["stage:hold"]
+        self.sup.dispatch(q)
+        self.assertFalse(any(item["args"].get("threadId") == "builder-1488" for item in q.load()["items"]))
+        self.issue_labels = ["stage:started"]
+        self.sup.dispatch(q)
         self.sup.dispatch(q)
         titles = [item["title"] for item in q.load()["items"] if item["args"].get("threadId") == "builder-1488"]
         self.assertEqual(titles, [f"resend fix:{REPO}#1490:{head}"])
+
+    def test_recovery_skips_ascend_repos_even_when_configured(self):
+        q = self.make_dispatcher()
+        repos = {
+            "digitized/Concerning": {"key": "NG"},
+            "shyamsivakumar/action-underwriting-hub": {"key": "AU"},
+            "shyamsivakumar/configured-ascend": {"key": "AX", "ascend": True, "merge": "manual"},
+        }
+        Path(q.TICKETS_CONFIG).write_text(json.dumps({"repos": repos}))
+        for repo in repos:
+            self.append("11:10:00", "ticket_started", repo=repo, ticket=1, attempt=1, kind="build")
+        with patch.object(q, "gh_json") as github, patch.object(q, "cmd_start") as start:
+            self.sup.dispatch(q)
+        github.assert_not_called()
+        start.assert_not_called()
+
+    def test_late_drop_does_not_repeat_a_resend_of_the_same_attempt(self):
+        self.seed()
+        self.assertEqual(len(self.dispatch_pass()), 7)
+        self.now = at("12:27:56")
+        self.append("12:27:55", "dropped", ticket=1506, attempt=1, kind="build", item=19772)
+        self.assertEqual(self.dispatch_pass(), [])
+
+    def test_partial_merge_does_not_hide_a_later_attempt(self):
+        self.seed()
+        self.append("12:01:00", "partial_merged", pr=1460, ticket=1499, head="a" * 40)
+        self.append("12:08:00", "ticket_started", ticket=1499, attempt=2, kind="build")
+        self.assertIn({"action": "resend", "key": f"ticket:{REPO}#1499:a2"}, self.dispatch_pass())

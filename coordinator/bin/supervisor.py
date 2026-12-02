@@ -49,13 +49,14 @@ def pass_once(queue_path, recover, *, log, now=None):
         log(f"supervisor skipped: {exc}")
         return []
     rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
-    latest, finished, verdicts, acted = {}, set(), set(), set()
+    latest, finished, verdicts, acted = {}, {}, set(), set()
+    delivered = {str(r["item"]) for r in rows if r["event"] == "launched" and r.get("item") is not None}
     for row in rows:
         event, ident = row["event"], subject(row)
         if row.get("actor") == "supervisor":
             acted.add((event, str(row.get("data", {}).get("key"))))
         elif event in MERGED | CLOSED:
-            finished.update((ident, f"ticket:{row.get('repo')}#{row.get('ticket')}"))
+            finished[ident] = finished[f"ticket:{row.get('repo')}#{row.get('ticket')}"] = row["ts"]
         elif event == "gate_verdict":
             verdicts.add((ident, str(row.get("head"))))
         elif ident and (event in {"ticket_started", "gate_queued", "scope_checked", "fix_sent", "fix_resent"}
@@ -64,7 +65,7 @@ def pass_once(queue_path, recover, *, log, now=None):
     build_limit = learned_stuck_limit(rows, "build")
     actions = []
     for ident, row in latest.items():
-        if ident in finished:
+        if finished.get(ident, -math.inf) >= row["ts"]:
             continue
         event, head = row["event"], str(row.get("head") or "")
         if row.get("pr"):
@@ -73,14 +74,15 @@ def pass_once(queue_path, recover, *, log, now=None):
                 action = "scope_to_builder"
             elif key in queue.get("gatedHeads", {}) and (ident, head) not in verdicts:
                 action = "regate"
-            elif event in {"launched", "fix_sent", "fix_resent"} and head:
+            elif head and (event == "launched" or
+                           (event in {"fix_sent", "fix_resent"} and str(row.get("item")) in delivered)):
                 key, action = key.replace("gate:", "fix:", 1), "resend"
             else:
                 continue
         else:
             key = f"{ident}:a{row.get('attempt') or 0}"
             action = "relaunch" if event == "dropped" else "resend"
-        if (action, key) in acted or ("relaunch", key) in acted:
+        if (action, key) in acted or (not row.get("pr") and any((kind, key) in acted for kind in ("resend", "relaunch"))):
             continue
         try:
             if result := recover(action, key, {**row, "stale": now - row["ts"] >= build_limit}, queue):
@@ -89,12 +91,12 @@ def pass_once(queue_path, recover, *, log, now=None):
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, SystemExit) as exc:
             log(f"supervisor {action} {key} deferred: {exc}")
     return actions
-
 def _recover(q, pulls, action, key, row, snapshot):
     repo, pr, issue = row["repo"], row.get("pr"), row.get("ticket")
     with open(q.TICKETS_CONFIG, encoding="utf-8") as handle:
         settings = json.load(handle)["repos"].get(repo)
-    if not settings or "ascend" in repo.lower() or q.kill_switch_on() or q.dispatch_stopped():
+    if (not settings or q.kill_switch_on() or q.dispatch_stopped()
+            or q.merge_mode(repo.lower(), {"ascend": settings.get("ascend")}) == "ascend"):
         return
     if action == "regate":
         item = q.gate_state(snapshot["gatedHeads"][key])["id"]
@@ -107,44 +109,43 @@ def _recover(q, pulls, action, key, row, snapshot):
         if pull["state"] != "open" or pull.get("draft") or pull["head"]["sha"] != row["head"]:
             return
         issue, = q.pr_ticket_refs(pull.get("title"), pull.get("body"), repo)
-    if (receipts := q.read_receipts()) is None:
-        raise RuntimeError("dispatch receipts unreadable")
+    current, = q.gh_json(f"repos/{repo}/issues/{issue}")
+    stages = {label["name"] for label in current["labels"] if label["name"].startswith("stage:")}
+    if current["state"] != "open" or "stage:hold" in stages or (not pr and stages != {"stage:started"}):
+        return
+    if (receipts := q.read_receipts()) is None: raise RuntimeError("dispatch receipts unreadable")
     thread = row.get("thread") if pr and action == "resend" else q.recorded_builder(receipts, repo, issue)
-    if action != "scope_to_builder" and thread and q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES:
+    queued = q.load()
+    if pr and action == "resend" and row.get("item") in q.queue_live_ids(queued):
         return
     if not pr:
         prefix = f"ticket:{repo}#{issue}:a"
-        queued = q.load()
-        if (action == "resend" and thread and receipts.get(key) != thread
-                or any(str(item["args"].get("clientRequestId", "")).startswith(prefix) for item in queued["items"])):
-            return
-        current, = q.gh_json(f"repos/{repo}/issues/{issue}")
-        if current["state"] != "open" or {label["name"] for label in current["labels"]
-                                          if label["name"].startswith("stage:")} != {"stage:started"}:
+        attempts = [int(k[len(prefix):]) for k in receipts if k.startswith(prefix) and k[len(prefix):].isdigit()]
+        pending = (str(item["args"].get("clientRequestId", "")) for item in queued["items"])
+        if max(attempts, default=0) > int(key[len(prefix):]) or any(rid.startswith(prefix) for rid in pending):
             return
         if repo not in pulls:
             pulls[repo] = q.gh_json(f"repos/{repo}/pulls?state=open&per_page=100")
         if any(str(issue) in q.pr_ticket_refs(p.get("title"), p.get("body"), repo) for p in pulls[repo]):
             return
+        if not receipts.get(key):
+            if action != "relaunch" and not row["stale"]:
+                return
+            action = "relaunch"
+            thread = thread or q.builder_thread_for_issue(repo, issue)
     if not thread:
-        if pr or not (action == "relaunch" or row["stale"]):
-            return
-        if refusal := q.harness_only_refusal({**settings, "taskType": "standard"}):
-            raise RuntimeError(refusal)
-        code, detail = q.ticket_start(repo, issue, False)
-        if code:
-            raise RuntimeError(q.one_line(detail)[:200])
-        return "relaunch"
+        raise RuntimeError("no builder thread to resume")
+    if action != "scope_to_builder" and q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES:
+        return
     message = f"Resume ticket {repo}#{issue} using its original brief. Check the current state first."
     if action == "scope_to_builder":
-        if not (refused := q.load().get("scopeHeads", {}).get(key, {}).get("refused")):
+        if not (refused := queued.get("scopeHeads", {}).get(key, {}).get("refused")):
             return
         message = f"Scope check refused {key}. Review the ticket scope. Refusal details: {json.dumps(refused)}"
     q.cmd_start(argparse.Namespace(args=json.dumps({"threadId": thread, "message": message}),
                                    title=f"{action} {key}", priority=800, tool="t3_thread_send",
-                                   action_key=f"supervisor:{action}:{key}"), sync_drain=False)
+                                   action_key=f"supervisor:{action + ':' if pr else ''}{key}"), sync_drain=False)
     return action
-
 def dispatch(q):
     with q.Lock(False, "supervisor.lock") as lock:
         if lock:
