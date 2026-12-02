@@ -80,6 +80,10 @@ class LaunchRefusalProof(unittest.TestCase):
         queue = coordq.load()
         self.assertEqual([(item["id"], item["attempts"]) for item in queue["items"]], [(1, 0)])
         self.assertFalse(queue.get("failed"))
+        with patch.object(coordq.time, "time", return_value=NOW + coordq.PROBE_INTERVAL + 1), \
+             patch.object(coordq, "t3_call") as probe:
+            coordq.probe_one_block()
+            probe.assert_not_called()
         accept = lambda *args: (0, '{"threadId":"started"}')
         self.assertEqual(self.drain(RESET - 1, accept), [])
         self.assertEqual(self.route_ids(self.drain(RESET, accept)), self.models[:1])
@@ -102,26 +106,89 @@ class LaunchRefusalProof(unittest.TestCase):
 
     def test_non_provider_error_still_uses_normal_attempt_accounting(self):
         self.enqueue()
-        calls = self.drain(NOW, lambda *args: (1, "invalid projectId"))
+        failure = json.dumps({"status": 400, "error": {
+            "code": "invalid_argument", "message": "Field rate_limit must be an integer",
+        }})
+        calls = self.drain(NOW, lambda *args: (1, failure))
+        self.assertEqual(coordq.model_list.blocked_identities(), set())
         self.assertEqual(len(calls), coordq.MAX_ATTEMPTS)
         self.assertEqual([item["id"] for item in coordq.load()["failed"]], [1])
 
     def test_limit_headers_accept_dates_and_ignore_invalid_values(self):
         with_header = {"error": {"code": 429, "headers": {"X-RateLimit-Reset": str(RESET)}}}
-        self.assertEqual(coordq.route.rate_limit_response(json.dumps(with_header), NOW), (True, RESET))
+        self.assertEqual(coordq.route.refusal_response(json.dumps(with_header), NOW)[1:], (429, RESET))
         date = formatdate(RESET, usegmt=True)
         for headers in ({"Retry-After": date}, {"Retry-After": str(RESET - NOW)}):
-            self.assertEqual(coordq.route.rate_limit_response({"status": 429, "headers": headers}, NOW),
-                             (True, RESET))
+            self.assertEqual(coordq.route.refusal_response({"status": 429, "headers": headers}, NOW)[1:],
+                             (429, RESET))
         invalid = {"code": 429, "headers": {"x-ratelimit-reset": "nan", "retry-after": "1e100"}}
-        self.assertEqual(coordq.route.rate_limit_response(invalid, NOW), (True, None))
-        self.assertEqual(coordq.route.rate_limit_response({"code": 400, "headers": {"retry-after": "60"}}, NOW),
-                         (False, None))
+        self.assertEqual(coordq.route.refusal_response(invalid, NOW)[1:], (429, None))
+        self.assertEqual(coordq.route.refusal_response({"code": 400, "headers": {"retry-after": "60"}}, NOW)[1:],
+                         (400, None))
 
-    def test_structured_429_with_bad_reset_still_reroutes(self):
+    def test_bad_reset_still_reroutes(self):
         self.enqueue()
-        failure = json.dumps({"status": 429, "headers": {"Retry-After": "1e100"}})
-        answers = iter([(1, failure), (0, '{"threadId":"started"}')])
-        self.assertEqual(self.route_ids(self.drain(NOW, lambda *args: next(answers))), self.models[:2])
+        failures = [
+            json.dumps({"status": 429, "headers": {"Retry-After": "1e100"}}),
+            "429 daily usage limit. Server requested 99999999999999999999s retry delay",
+        ]
+        answers = iter([(1, failure) for failure in failures] + [(0, '{"threadId":"started"}')])
+        self.assertEqual(self.route_ids(self.drain(NOW, lambda *args: next(answers))), self.models[:3])
         self.assertEqual(coordq.load()["items"], [])
         self.assertFalse(coordq.load().get("failed"))
+
+    def test_short_resets_do_not_starve_other_items_in_same_drain(self):
+        self.enqueue()
+        queue = coordq.load()
+        queue["items"].append({"id": 2, "priority": 0, "tool": "t3_thread_send",
+                               "title": "unrelated send", "args": {"threadId": "other"}})
+        coordq.save(queue)
+        clock = [NOW]
+        failure = json.dumps({"status": 429, "headers": {"Retry-After": "1"}})
+        answers = iter([(1, failure)] * len(self.models) + [(0, "{}")])
+
+        def live():
+            clock[0] += 2
+            return 0
+
+        with patch.object(coordq.time, "time", side_effect=lambda: clock[0]), \
+             patch.object(coordq, "live", side_effect=live), \
+             patch.object(coordq, "call", side_effect=lambda *args: next(answers)) as call:
+            coordq.drain()
+        calls = call.call_args_list
+        self.assertEqual(self.route_ids(calls[:-1]), self.models)
+        self.assertEqual(calls[-1].args[:2], ("t3_thread_send", {"threadId": "other"}))
+        self.assertEqual([(item["id"], item["attempts"]) for item in coordq.load()["items"]], [(1, 0)])
+
+    def test_retry_survives_interruption_after_writing_a_provider_block(self):
+        cursor = {"instanceId": "cursor", "model": "default"}
+        self.enqueue(args={"taskType": "standard", "modelSelection": cursor, "title": "build"})
+        block_provider = coordq.model_list.block_provider
+
+        def block_and_interrupt(*args, **kwargs):
+            block_provider(*args, **kwargs)
+            raise OSError("simulated interruption after provider block")
+
+        with patch.object(coordq.model_list, "block_provider", side_effect=block_and_interrupt):
+            with self.assertRaisesRegex(OSError, "simulated interruption"):
+                self.drain(NOW, lambda *args: (1, DAILY_LIMIT))
+        self.assertTrue(coordq.load()["items"][0]["afterRefusal"])
+        calls = self.drain(NOW, lambda *args: (0, '{"threadId":"started"}'))
+        self.assertNotEqual(calls[0].args[1]["modelSelection"], cursor)
+        self.assertEqual(coordq.load()["items"], [])
+
+    def test_in_progress_probe_does_not_clear_a_new_reported_reset(self):
+        cursor = {"instanceId": "cursor", "model": "default"}
+        probe_at = NOW + coordq.PROBE_INTERVAL + 1
+        coordq.model_list.block_provider(cursor, RESET, now=NOW, reason="usage limit")
+
+        def probe_reply(*args):
+            coordq.model_list.block_provider(cursor, RESET + 1, reason="reported reset")
+            return "completed", "ok"
+
+        with patch.object(coordq.time, "time", return_value=probe_at), \
+             patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"probe"}')), \
+             patch.object(coordq, "probe_reply", side_effect=probe_reply):
+            coordq.probe_one_block()
+            self.assertTrue(coordq.model_list.is_blocked(cursor))
+            self.assertEqual(coordq.model_list.block_reason(cursor), "reported reset")

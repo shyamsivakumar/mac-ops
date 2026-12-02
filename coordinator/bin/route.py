@@ -1,25 +1,30 @@
 import json
+import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import models
 
 
-def rate_limit_response(failure, now):
+def refusal_response(failure, now):
     try:
         reply = json.loads(failure) if isinstance(failure, str) else failure
     except ValueError:
-        return False, None
+        return {"error": failure}, None, None
+    if isinstance(reply, str):
+        return {"error": reply}, None, None
     if not isinstance(reply, dict):
-        return False, None
+        return {}, None, None
+    payload = reply if "error" in reply else {"error": reply}
     error = reply.get("error")
-    if not any(str(container.get(key)) == "429"
-               for container in (reply, error if isinstance(error, dict) else {})
-               for key in ("status", "statusCode", "code")):
-        return False, None
+    parts = (reply, error if isinstance(error, dict) else {})
+    codes = [str(part.get(key)) for part in parts for key in ("statusCode", "status", "code")]
+    status = next((int(code) for code in codes if re.fullmatch(r"[1-5][0-9]{2}", code)), None)
+    if status != 429:
+        return payload, status, None
     headers = reply.get("headers") or (error.get("headers") if isinstance(error, dict) else None)
     if not isinstance(headers, dict):
-        return True, None
+        return payload, status, None
     headers = {key.lower(): value for key, value in headers.items() if isinstance(key, str)}
     retry = headers.get("retry-after")
     if isinstance(retry, str) and "," in retry:
@@ -37,8 +42,8 @@ def rate_limit_response(failure, now):
         except (TypeError, ValueError, OverflowError, OSError):
             continue
         if reset > now:
-            return True, reset
-    return True, None
+            return payload, status, reset
+    return payload, status, None
 
 
 def on_refusal(selection, task_type, list_name, *, active_counts, allow):

@@ -10,20 +10,23 @@ Base `7c3f340ef9e81c57892091dd98271af2fe3f6495`, with the new test module copied
 AttributeError: module 'coordq_route_proof' has no attribute 'route'
 AssertionError: Lists differ: ['router', 'cursor', 'terra'] != ['router', 'cursor', 'terra', 'sonnet', 'carbon']
 AssertionError: Lists differ: ['router', 'router'] != ['router', 'cursor']
-Ran 6 tests
-FAILED (failures=4, errors=1)
+Ran 9 tests
+FAILED (failures=5, errors=3)
 ```
 
-On the branch, the same command returns `Ran 6 tests` and `OK`. The test takes the delay from a December 2 Morph refusal format and uses fake launch replies against the real queue and provider block store.
+On the branch, the same command returns `Ran 9 tests` and `OK`. The test takes the delay from a December 2 Morph refusal format and uses fake launch replies against the real queue and provider block store.
 
 | Fixture | Result |
 | --- | --- |
 | Four refusals with a fifth route available | Morph router, Cursor, Terra and Sonnet refuse. Carbon starts. Zero dropped items. |
-| Every route refused | The same item stays queued at 0 attempts. Zero launches before the reset. The Morph router starts at the reset. |
+| Every route refused | The same item stays queued at 0 attempts. No automated probe or launch runs before the reset. The Morph router starts at the reset. |
 | A preceding launch refuses | The completed send runs once. The preceding launch moves from Morph router to Cursor. The final send runs once. |
-| Invalid project ID | The failure still consumes the normal three attempts. |
+| HTTP 400 on a field called rate_limit | The failure consumes the normal three attempts and blocks no provider. |
 | HTTP 429 header | An absolute reset, an HTTP date and relative seconds are accepted. Oversized and malformed resets and a header attached to HTTP 400 are ignored. |
-| HTTP 429 with an oversized reset | The first route refuses and the second starts. Zero dropped items. |
+| Oversized reset values | A 429 header and a named delay are rejected as reset times. The third route starts. Zero dropped items. |
+| One-second resets and two seconds between queue scans | Each provider is tried once in this drain. An unrelated send runs, and the build remains queued at 0 attempts. |
+| Interruption after writing a block | A pinned build resumes through a different provider on the next drain. |
+| Probe in flight when a named reset arrives | A successful probe leaves the new reported reset in the block store. |
 
 ## December 2 records
 

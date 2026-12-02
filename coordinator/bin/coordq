@@ -608,7 +608,7 @@ def entry_at_cap(entry, active_counts):
     return limit is not None and model_list.load_of(entry, active_counts) >= limit
 
 
-def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusal=False):
+def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusal=False, refused=()):
     task_type = args.get("taskType")
     if task_type not in BUILD_TASK_TYPES and task_type != "fix":
         return args
@@ -621,6 +621,9 @@ def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusa
     allowed = model_list.find(selection, (list_name,)) if selection else None
     unsupported = allow is not None and selection is not None and not orb_bridge.supports_selection(selection, list_name=list_name)
     blk = model_list.blocked_identities(table=None) if selection else set(); sel_blocked = bool(selection) and (model_list.identity(selection) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)))
+    sel_blocked = sel_blocked or bool(selection and model_list.identity(selection) in refused)
+    if allowed is not None and refused:
+        sel_blocked = sel_blocked or model_list.entry_blocked(allowed, refused)
     at_cap = allowed is not None and entry_at_cap(allowed, active_counts)
     if selection and not (after_refusal and (sel_blocked or unsupported or at_cap)):
         if sel_blocked or unsupported:
@@ -629,7 +632,9 @@ def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusa
         return None if at_cap else args
     if not after_refusal and (reused := pr_builder_selection(args, task_type, allow=allow)):
         return {**args, "modelSelection": reused}
-    alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
+    blocked = model_list.blocked_identities() | set(refused) if refused else None
+    alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts,
+                                     blocked=blocked, allow=allow)
     if alt is None or entry_at_cap(alt, active_counts):
         return None
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
@@ -1287,27 +1292,34 @@ def reviewer_cooling(selection):
             and not model_list.ended_cooldown(entry, time.time()))
 
 
-def handle_build_launch_failure(item, failed_selection, failure, active_counts):
+def handle_build_launch_failure(item, failed_selection, failure, active_counts, *, queue_step=None):
     task_type = item["args"].get("taskType")
     if task_type not in BUILD_TASK_TYPES + ("fix",) or not model_shape_ok(failed_selection):
         return False
-    payload = {"error": failure} if isinstance(failure, str) else failure
-    q_word = quota_failure(payload)
-    r_word = None if q_word else rate_limit_failure(payload)
-    limited, reset = route.rate_limit_response(failure, time.time())
-    if limited and not (q_word or r_word):
-        r_word = "HTTP 429"
-    if reset is None and (q_word or r_word):
-        reset = reported_reset(payload)
-    if not q_word and not r_word and reset is None:
+    payload, status, reset = route.refusal_response(failure, time.time())
+    if status is not None and 400 <= status < 500 and status not in (402, 403, 429):
         return False
+    q_word = quota_failure(payload)
+    r_word = None if q_word else rate_limit_failure(payload) or ("HTTP 429" if status == 429 else None)
+    if not q_word and not r_word:
+        return False
+    try:
+        if reset is None:
+            reset = reported_reset(payload)
+        reset_stamp = datetime.utcfromtimestamp(reset) if reset is not None else None
+    except (ValueError, OverflowError, OSError):
+        reset, reset_stamp = None, None
+    if queue_step is not None:
+        queue, step = queue_step
+        step.update(args=item["args"], afterRefusal=True)
+        save(queue)
     list_name = task_list(task_type)
     key = item["args"].get("clientRequestId") or f"item:{item['id']}"
     for ident in sorted(model_list.selection_identities(failed_selection, list_name)):
         selection = model_list.selection_of(ident)
         if reset is not None:
             model_list.block_provider(selection, reset, reason="reported reset")
-            log(f"provider {ident} exhausted until {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(reset))} (reported by the refusal)")
+            log(f"provider {ident} exhausted until {reset_stamp:%Y-%m-%d %H:%MZ} (reported by the refusal)")
             journal.emit("provider_exhausted", "coordq", provider=ident, reset_at=reset,
                          **journal.parse_request_id(key))
         elif q_word:
@@ -1335,6 +1347,7 @@ def drain():
 def _drain_loop(q_lock):
     statuses = {}
     launched_models = {}
+    refused_routes = collections.defaultdict(set)
     while True:
         queue = load()
         if dispatch_stopped() or kill_switch_on():
@@ -1418,11 +1431,12 @@ def _drain_loop(q_lock):
                         "afterRefusal": s.get("afterRefusal", False)}
                        for s in [*candidate.get("pre", []), candidate]]
                 resolved = []
-                for s in raw:
+                for index, s in enumerate(raw):
                     proj = []
                     if s["tool"] == "t3_thread_launch":
+                        refused = refused_routes.get((candidate["id"], len(raw) - index - 1), ())
                         args = rebalance_launch_args(s["args"], active_counts, project_out=proj,
-                                                     after_refusal=s.get("afterRefusal", False))
+                                                     after_refusal=s["afterRefusal"], refused=refused)
                         s = {**s, "args": args, "project": proj[0] if proj else None}
                     resolved.append(s)
             except model_list.ModelsError as e:
@@ -1620,8 +1634,10 @@ def _drain_loop(q_lock):
                 target = (item.get("pre") or [item])[0]
                 actual = refused_step["args"]
                 retry = {"id": item_id, "args": {**target["args"], "taskType": actual.get("taskType")}}
-                if handle_build_launch_failure(retry, actual.get("modelSelection"), out, active_counts):
-                    target.update(args=retry["args"], afterRefusal=True)
+                if handle_build_launch_failure(retry, actual.get("modelSelection"), out, active_counts,
+                                               queue_step=(queue, target)):
+                    refused_routes[item_id, len(steps) - index - 1].update(
+                        model_list.selection_identities(actual["modelSelection"], task_list(actual["taskType"])))
                     save(queue)
                     journal_item("launch_deferred", item, model=actual["modelSelection"]["model"],
                                  reason="provider refusal", tries=item.get("attempts", 0))
@@ -3344,6 +3360,10 @@ def probe_one_block():
     due_cooldown = model_list.due_cooldown_probes()
     is_cooldown = bool(due_cooldown)
     due = due_cooldown if is_cooldown else model_list.stale_blocks(PROBE_INTERVAL)
+    if due:
+        blocks = model_list.read_blocked_file(model_list.blocked_path())["blocked"]
+        due = [provider for provider in due if isinstance((entry := blocks.get(provider)), dict)
+               and entry.get("reason") != "reported reset"]
     if not due:
         return
     deadline = time.monotonic() + PROBE_WAIT - PROBE_ARCHIVE_WAIT
@@ -3364,7 +3384,14 @@ def probe_one_block():
         reason = "run did not finish in time" if result is None else f"run {result[0]}"
         t3_call("t3_thread_organize", {"threadId": thread_id, "action": "archive"}, PROBE_ARCHIVE_WAIT)
     if result and result[0] == "completed" and re.search(r"\bok\b", result[1], re.IGNORECASE):
-        model_list.unblock(selection)
+        with model_list.blocked_lock():
+            blocked_path = model_list.blocked_path()
+            data = model_list.read_blocked_file(blocked_path)
+            entry = data["blocked"].get(provider)
+            if not isinstance(entry, dict) or entry.get("reason") == "reported reset":
+                return
+            del data["blocked"][provider]
+            model_list.write_blocked(blocked_path, data)
         log(f"unblocked provider {provider}: probe succeeded")
         journal.emit("provider_unblocked", "coordq", provider=provider)
     else:
