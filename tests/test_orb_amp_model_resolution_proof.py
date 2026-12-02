@@ -31,7 +31,15 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
         self.models_file = self.dir / "models.json"
-        self.models_file.write_text(SEED.read_text())
+        # These cases test rebalance logic at a cap, so they pin the caps they were written for
+        # instead of reading live capacity (raised by #1464, Shyam 2026-12-02).
+        seeded = json.loads(SEED.read_text())
+        pinned = {"router": 3, "sol": 2, "sol-max": 2, "opus": 2, "cursor": 2, "terra": 2, "sonnet": 2, "carbon": 2}
+        for entries in (seeded["build"], seeded["fix"]):
+            for entry in entries:
+                if entry["id"] in pinned and "maxConcurrent" in entry:
+                    entry["maxConcurrent"] = pinned[entry["id"]]
+        self.models_file.write_text(json.dumps(seeded))
         self.tickets_file = self.dir / "tickets.json"
         self.tickets_file.write_text(json.dumps({
             "repos": {
