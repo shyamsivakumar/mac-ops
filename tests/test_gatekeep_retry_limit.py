@@ -33,7 +33,7 @@ BUILDER_RUNS = [{"executedModel": "minimax/MiniMax-M3.1-Flash"}]
 # The gate died for a reviewer-side reason: no message, so no verdict. The
 # thread records the gate model coordq launches, which gatekeep requires before
 # it treats a dead gate as retryable; setUpModule checks it against coordq.
-ASTRA_GATE = {"providerInstanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
+ASTRA_GATE = {"providerInstanceId": "openai-api", "model": "openai/gpt-6.2-sol"}
 LAST_GATE = {"providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5"}
 DEAD_GATE = {"thread": {"status": "failed", **ASTRA_GATE},
              "items": [{"type": "user_message", "text": "review"}],

@@ -159,7 +159,7 @@ def start_routing():
     labels_cfg = {"labels": {"stage": ["todo"], "type": ["standard"], "priority": ["1"]}}
     exact(ticket.label_problems(labels_cfg, {"stage": ["todo"], "type": ["standard"],
                                              "priority": ["1"], "builder": ["kimi"], "reviewer": []}), [])
-    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}
+    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"}
     for kind, walk in [("standard", ["cursor", "terra", "sonnet", "carbon"]), ("risky", ["sol", "neon", "opus", "cursor"])]:
         blocked = set(morph)
         for expected_id in walk:
@@ -5111,11 +5111,11 @@ def router_build():
     # The router entry is blocked only when every Morph identity it covers is.
     router = lane.model_list.router_entry("build")
     exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
-    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}), True)
+    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"}), True)
     exact(lane.model_list.selection_identities({"instanceId": "router", "model": "task/standard"}),
-          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"})
-    # The installer builds the hard route with both DeepSeek models then Kimi.
-    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31"])
+          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"})
+    # The installer builds the hard route with both DeepSeek models, Kimi, then Antigravity Neon.
+    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31", "antigravity-acp/gemini-4-neon"])
     # A review launch still refuses a builder model.
     _, refusal = queue.with_model({"taskType": "review",
                                    "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
@@ -5131,7 +5131,7 @@ def router_blocked():
     """
     import lane_driver as lane
     queue = load_coordq()
-    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31"}
+    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"}
     exact(lane.model_list.first_available("build", None, both, "standard")["id"], "cursor")
     exact(lane.model_list.first_available("build", None, both, "rca")["id"], "sol")
     exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol"}, "rca")["id"], "neon")

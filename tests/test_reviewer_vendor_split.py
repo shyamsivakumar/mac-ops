@@ -20,10 +20,10 @@ def review_selection(q, entry_id):
 
 class ReviewerVendorSplitTest(unittest.TestCase):
     def test_vendor_split(self):
-        # Reviews run on Astra only (2026-11-30): every builder gets Astra,
-        # except an OpenAI builder, which gets Opus.
+        # Reviews run on Sol first (2026-12-02), then Opus, then Gemini: every
+        # builder gets Sol, except an OpenAI builder, which gets Opus.
         q = load_coordq()
-        astra = review_selection(q, "astra-api")
+        astra = review_selection(q, "sol-api")
         opus = review_selection(q, "opus-api")
         for model, expected, excluded_vendor in [
             ('claude-sonnet-5', astra, 'anthropic'),
@@ -49,19 +49,19 @@ class ReviewerVendorSplitTest(unittest.TestCase):
                         {e["vendor"] for e in q.model_list.reviewers([model])},
                     )
                 with patch.object(q, "builder_models", return_value=[model]):
-                    self.assertEqual(q.backstop_model({}, []), review_selection(q, "astra-api"))
-        self.assertEqual({e["vendor"] for e in q.model_list.entries("review")}, {"openai", "anthropic"})
+                    self.assertEqual(q.backstop_model({}, []), review_selection(q, "sol-api"))
+        self.assertEqual({e["vendor"] for e in q.model_list.entries("review")}, {"openai", "anthropic", "google"})
 
     def test_prereview_exclusion_and_vote3_diversity_and_wants_rules(self):
         q = load_coordq()
         key = "gate:o/r#42:" + "c" * 40
         pre_vendor = q.model_list.vendor_of(q.reviewer_model(["gpt-6.2-sol"], key=key))
         gate_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=(pre_vendor,))
-        # With Astra-only reviews an OpenAI builder has one other vendor left
-        # (Anthropic), so the prereview and the fallback share it; neither is OpenAI.
+        # With Sol, Opus and Gemini reviewers, an OpenAI builder prereviews on
+        # Anthropic and excludes Anthropic to pick Google for the gate.
         self.assertEqual(pre_vendor, "anthropic")
-        self.assertEqual(q.model_list.vendor_of(gate_sel), "anthropic")
-        fallback_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=("anthropic",))
+        self.assertEqual(q.model_list.vendor_of(gate_sel), "google")
+        fallback_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=("anthropic", "google"))
         self.assertIsNotNone(fallback_sel)
         self.assertNotEqual(q.model_list.vendor_of(fallback_sel), "openai")
         base_ballots = [
@@ -75,11 +75,11 @@ class ReviewerVendorSplitTest(unittest.TestCase):
         neon = next(e["selection"] for e in q.model_list.entries("build") if e["id"] == "neon")
         self.assertTrue(q.wants_rules({"message": "build", "taskType": "risky", "modelSelection": neon}))
         self.assertFalse(q.wants_rules({"message": "review", "taskType": "review", "modelSelection": neon}))
-        self.assertFalse(q.wants_rules({"message": "legacy gate", "modelSelection": review_selection(q, "astra-sub")}))
+        self.assertFalse(q.wants_rules({"message": "legacy gate", "modelSelection": review_selection(q, "sol-sub")}))
 
     def test_unknown_routes(self):
         q = load_coordq()
-        astra = review_selection(q, "astra-api")
+        astra = review_selection(q, "sol-api")
         for route in (['claude-sonnet-5'],
                       ['claude-sonnet-5', 'gpt-6.1-terra'],
                       ['openai/gpt-6.1-sol'],
@@ -89,7 +89,7 @@ class ReviewerVendorSplitTest(unittest.TestCase):
 
     def test_unknown_builder_fallback(self):
         q = load_coordq()
-        self.assertEqual(q.backstop_model({}, []), review_selection(q, "astra-api"))
+        self.assertEqual(q.backstop_model({}, []), review_selection(q, "sol-api"))
 
     def test_head_refusal(self):
         q = load_coordq()

@@ -21,24 +21,24 @@ class ReviewerQuotaTests(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def test_vendor_routing(self):
-        # Reviews run on Astra only (2026-11-30); an OpenAI builder gets Opus.
+        # Reviews run on Sol first (2026-12-02); an OpenAI builder gets Opus.
         for builder, expected in [
-            ('claude', 'astra-api'),
+            ('claude', 'sol-api'),
             ('gpt-6.1-sol', 'opus-api'),
-            ('morph/morph-kimik31', 'astra-api'),
-            ('gemini-4-neon', 'astra-api'),
-            ('grok-4.7', 'astra-api'),
-            ('minimax/m3', 'astra-api'),
-            ('deepseek/flash', 'astra-api'),
-            ('glm/5', 'astra-api'),
+            ('morph/morph-kimik31', 'sol-api'),
+            ('gemini-4-neon', 'sol-api'),
+            ('grok-4.7', 'sol-api'),
+            ('minimax/m3', 'sol-api'),
+            ('deepseek/flash', 'sol-api'),
+            ('glm/5', 'sol-api'),
         ]:
             self.assertEqual(C['reviewer_model']([builder]), review_selection(expected))
-        self.assertEqual(C['reviewer_model']([]), review_selection('astra-api'))
+        self.assertEqual(C['reviewer_model']([]), review_selection('sol-api'))
 
     def test_quota_exhaustion_excludes_builder(self):
         queue = {}
-        current = review_selection('astra-api')
-        expected_chain = ['opus-api', 'opus-sub']
+        current = review_selection('sol-api')
+        expected_chain = ['opus-api', 'opus-sub', 'neon', 'carbon']
         for entry_id in expected_chain:
             current = C['fallback_reviewer'](queue, 'head', current, ['gpt-6.1-sol'])
             self.assertEqual(current, review_selection(entry_id))
@@ -61,7 +61,7 @@ class ReviewerQuotaTests(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         c = SourceFileLoader('quota_coordq', 'coordinator/bin/coordq').load_module()
         key = 'gate:o/r#1:abc'
-        args = {'modelSelection': review_selection('astra-api'), 'clientRequestId': key, 'title': 'gate'}
+        args = {'modelSelection': review_selection('sol-api'), 'clientRequestId': key, 'title': 'gate'}
         event = {'kind': 'candidate', 'pr': 'o/r#1', 'head': 'abc', 'key': key, 'args': args, 'builderModels': ['minimax/m3']}
         queue = {'gatedHeads': {key: 1}, 'items': [], 'next': 2}
         class Lock:
@@ -78,9 +78,9 @@ class ReviewerQuotaTests(unittest.TestCase):
                     # queue one reviewer, not two.
                     gate_candidates=lambda cfg, rounds=None: [event, event], load_receipts=lambda: receipts,
                     path=lambda name: d + '/' + name,
-                    call=lambda *a: (0, json.dumps({'thread': {'status': 'failed', 'model': 'openai/gpt-6.2-astra', 'providerInstanceId': 'openai-api', 'error': {'code': 'insufficient_quota'}}, 'items': [{'type': 'assistant_message', 'text': 'spend limit'}]}))):
+                    call=lambda *a: (0, json.dumps({'thread': {'status': 'failed', 'model': 'openai/gpt-6.2-sol', 'providerInstanceId': 'openai-api', 'error': {'code': 'insufficient_quota'}}, 'items': [{'type': 'assistant_message', 'text': 'spend limit'}]}))):
                 with redirect_stdout(io.StringIO()):
                     c.cmd_gatekeep(argparse.Namespace(config=config, dry_run=False))
                     c.cmd_gatekeep(argparse.Namespace(config=config, dry_run=False))
             self.assertEqual(len(queue['items']), 1)
-            self.assertEqual(queue['items'][0]['args']['modelSelection'], review_selection('astra-sub'))
+            self.assertEqual(queue['items'][0]['args']['modelSelection'], review_selection('sol-sub'))

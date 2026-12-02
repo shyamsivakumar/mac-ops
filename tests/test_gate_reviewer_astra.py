@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 KIMI = {"instanceId": "pi", "model": "morph/morph-kimik31"}
-ASTRA = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
-ASTRA_SUB = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+ASTRA = {"instanceId": "openai-api", "model": "openai/gpt-6.2-sol"}
+ASTRA_SUB = {"instanceId": "codex", "model": "gpt-6.2-sol"}
 OPUS = {"instanceId": "anthropic-api", "model": "anthropic/claude-opus-5-5"}
+NEON = {"instanceId": "antigravity", "model": "gemini-4-neon"}
+CARBON = {"instanceId": "antigravity", "model": "gemini-4-carbon"}
 LIVE = {"thread": {"latestRunId": "r1", "status": "failed"},
         "recentRuns": [{"runId": "r1", "status": "failed", "error": {"code": 429, "message": "Rate limit exceeded. Limit: 24290 uncached input tokens/minute."}}]}
 
@@ -69,8 +71,10 @@ class GateReviewerTests(unittest.TestCase):
     def test_every_gate_vendor_blocked_falls_back_to_the_rotated_rule(self):
         for sel in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
             self.m.block_provider(sel, time.time() + 600)
-        # No other vendor reviews any more, so the gate defers instead of
-        # falling back to the builder's vendor.
+        # With Sol and Opus blocked, Gemini takes the gate unless it is also blocked.
+        self.assertEqual(self.q.gate_model(["gpt-6.2-sol"]), NEON)
+        for sel in (NEON, CARBON):
+            self.m.block_provider(sel, time.time() + 600)
         self.assertIsNone(self.q.gate_model(["gpt-6.2-sol"]))
 
     def test_unreadable_table_uses_only_last_good_reviewers(self):
@@ -83,7 +87,7 @@ class GateReviewerTests(unittest.TestCase):
             # exclusion were lost; it must be excluded from the cached pick.
             picked = self.q.gate_model([KIMI["model"]], key="gate:o/r#7:" + "a" * 40)
             self.assertIsNotNone(picked)
-            for selection in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
+            for selection in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}, NEON, CARBON):
                 self.m.block_provider(selection, time.time() + 600)
             fallback = self.q.gate_model(["gpt-6.2-sol"])
             unreadable.assert_called()
@@ -95,9 +99,14 @@ class GateReviewerTests(unittest.TestCase):
 
     def test_cached_fallback_keeps_builder_vendor_without_table_reads(self):
         self.q.gate_model([])
-        # Only the other vendor (Anthropic) is blocked; Astra stays available but is
-        # the builder's vendor, so the cached fallback must refuse it.
-        blocked = {self.m.identity(OPUS), self.m.identity({"instanceId": "claudeAgent", "model": "claude-opus-5-5"})}
+        # Every other vendor (Anthropic and Google) is blocked; Sol stays available
+        # but is the builder's vendor, so the cached fallback must refuse it.
+        blocked = {
+            self.m.identity(OPUS),
+            self.m.identity({"instanceId": "claudeAgent", "model": "claude-opus-5-5"}),
+            self.m.identity(NEON),
+            self.m.identity(CARBON),
+        }
         with (patch.object(self.m, "in_order", side_effect=OSError("unreadable")),
               patch.object(self.m, "load", side_effect=OSError("unreadable"))):
             selection = self.q.cached_gate_reviewer(["gpt-6.2-sol"], blocked, "gate:o/r#7:" + "a" * 40, ())
