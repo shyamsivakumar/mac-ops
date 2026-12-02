@@ -15,6 +15,9 @@ import io
 import json
 import os
 import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -666,6 +669,136 @@ class CoordqStartNotBlockedProofTest(unittest.TestCase):
                 redirect_stdout(drop_out), redirect_stderr(io.StringIO()):
             coordq.cmd_start(start_ns(title="dropped-early", thread_id="t-d", req_id="check:o/r#11:ddd"))
         self.assertEqual(drop_out.getvalue().strip(), "dropped #1")
+
+    def test_cli_start_completes_under_10s_with_free_drain_lock_and_slow_pending_launch(self):
+        """Real CLI `coordq start` finishes well under 10 s when drain.lock is free and a slow launch is pending."""
+        started_flag = Path(self.tmp, "launch-started.flag")
+        release_flag = Path(self.tmp, "launch-release.flag")
+        done_flag = Path(self.tmp, "launch-done.flag")
+        fake_t3 = Path(self.tmp, "fake-t3mcp")
+        fake_t3.write_text(
+            f"""#!{sys.executable}
+import json, pathlib, sys, time
+args = sys.argv[1:]
+tool = args[1] if len(args) > 1 else ""
+if tool == "schema" or (args and args[0] == "schema"):
+    print(json.dumps({{"properties": {{"threadId": {{"type": "string"}}, "message": {{"type": "string"}}, "clientRequestId": {{"type": "string"}}}}, "required": ["threadId", "message"]}}))
+    sys.exit(0)
+if tool == "t3_thread_list":
+    print(json.dumps({{"total": 0, "threads": []}}))
+    sys.exit(0)
+if tool == "t3_thread_send":
+    payload = json.loads(sys.stdin.read() or "{{}}")
+    if payload.get("threadId") == "t-slow-pending":
+        pathlib.Path({str(started_flag)!r}).write_text("1")
+        end = time.monotonic() + 15.0
+        while time.monotonic() < end and not pathlib.Path({str(release_flag)!r}).exists():
+            time.sleep(0.05)
+        pathlib.Path({str(done_flag)!r}).write_text("1")
+    print(json.dumps({{"ok": True}}))
+    sys.exit(0)
+print(json.dumps({{"ok": True}}))
+"""
+        )
+        fake_t3.chmod(fake_t3.stat().st_mode | stat.S_IXUSR)
+
+        coordq.save(
+            {
+                "next": 2,
+                "items": [
+                    {
+                        "id": 1,
+                        "tool": "t3_thread_send",
+                        "args": {"threadId": "t-slow-pending", "message": "slow"},
+                        "title": "slow pending",
+                        "priority": 900,
+                    }
+                ],
+                "reserved": {},
+                "reservedThreads": {},
+            }
+        )
+        env = {
+            **os.environ,
+            "COORDQ_DIR": self.tmp,
+            "COORDQ_T3MCP": str(fake_t3),
+            "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+            "COORD_JOURNAL_DIR": JOURNAL_DIR,
+            "ORB_DISPATCH": "0",
+        }
+        payload = json.dumps({"threadId": "t-fast-lane", "message": "check", "clientRequestId": "check:o/r#638:fff"})
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "coordinator" / "bin" / "coordq"), "start", payload, "--priority", "800"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertLess(elapsed, 5.0, f"CLI coordq start took {elapsed:.2f}s with slow pending launch")
+            self.assertIn("queued #2", proc.stdout)
+            # Detached `dispatch --drain-only` runs the slow pending launch asynchronously without touching dispatch.last.
+            wait_end = time.monotonic() + 5.0
+            while time.monotonic() < wait_end and not started_flag.exists():
+                time.sleep(0.05)
+            self.assertTrue(started_flag.exists(), "detached dispatch did not start pending launch")
+            self.assertFalse(Path(self.tmp, "dispatch.last").exists(), "--drain-only must not overwrite dispatch.last")
+        finally:
+            release_flag.write_text("1")
+            wait_end = time.monotonic() + 5.0
+            while time.monotonic() < wait_end and started_flag.exists() and not done_flag.exists():
+                time.sleep(0.05)
+            # Give the detached dispatch a brief moment to save completion before temp dir teardown.
+            wait_end = time.monotonic() + 3.0
+            while time.monotonic() < wait_end and coordq.load().get("items"):
+                time.sleep(0.05)
+
+    def test_multi_step_sync_drain_stops_before_second_step_when_budget_expires(self):
+        """A multi-step item under sync drain must not start further steps after START_DRAIN_BUDGET expires."""
+        coordq.save(
+            {
+                "next": 2,
+                "items": [
+                    {
+                        "id": 1,
+                        "tool": "t3_thread_send",
+                        "args": {"threadId": "t-main", "message": "main"},
+                        "pre": [{"tool": "t3_thread_send", "args": {"threadId": "t-pre", "message": "pre"}}],
+                        "title": "multi-step",
+                        "priority": 900,
+                        "actionKey": "fix:o/r#99:abc",
+                    }
+                ],
+                "reserved": {},
+                "reservedThreads": {},
+                "actionKeys": {"fix:o/r#99:abc": {"id": 1, "state": "queued"}},
+            }
+        )
+        steps_run = []
+
+        def slow_pre(tool, args, rules=None, project=None):
+            steps_run.append(args.get("threadId"))
+            if args.get("threadId") == "t-pre":
+                time.sleep(0.08)
+            return 0, "{}"
+
+        with patch.object(coordq, "START_DRAIN_BUDGET", 0.02, create=True), \
+                patch.object(coordq, "live", return_value=0), \
+                patch.object(coordq, "active_thread_ids", return_value=set()), \
+                patch.object(coordq, "call", side_effect=slow_pre), \
+                patch.object(coordq, "flush_provider_blocks"), \
+                patch.object(coordq.journal, "emit"), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            coordq.cmd_start(start_ns(title="second", thread_id="t-2", req_id="check:o/r#12:eee"))
+        self.assertEqual(steps_run, ["t-pre"], "second step must not start after START_DRAIN_BUDGET expired")
+        after = coordq.load()
+        item1 = next(i for i in after["items"] if i["id"] == 1)
+        self.assertEqual(item1["pre"], [])
+        self.assertNotIn("1", after["reserved"])
+        self.assertEqual(after["actionKeys"]["fix:o/r#99:abc"], {"id": 1, "state": "queued"})
 
 
 if __name__ == "__main__":

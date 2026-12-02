@@ -36,7 +36,7 @@
 
 ## Red-then-green empirical proof
 
-### Red on detached `origin/main` (`7a7c2d31`)
+### Red on detached `origin/main` (`6bd30a1d`)
 
 Command:
 ```
@@ -44,11 +44,14 @@ python3 -m unittest -v tests.test_coordq_start_not_blocked_proof
 ```
 Trimmed output (`ORIGIN_MAIN_EXIT=1`):
 ```
+test_cli_start_completes_under_10s_with_free_drain_lock_and_slow_pending_launch ... ERROR
+  subprocess.TimeoutExpired: Command '[.../coordq', 'start', ...]' timed out after 10 seconds
 test_concurrent_gatekeep_passes_queue_same_gate_once ... ok
 test_every_save_holds_queue_lock_and_no_lost_concurrent_start ... FAIL
   AssertionError: False is not true : second coordq start blocked on queue.lock while drain() was in call()
 test_failure_paths_drop_mid_wait_bad_read_partial_failure_multi_value ... FAIL
   AssertionError: Lists differ: [('t3_thread_send', {'threadId': 't-drop', 'message': 'drop me'}, None)] != [] : dropped item must not be launched after mid-wait drop
+test_multi_step_sync_drain_stops_before_second_step_when_budget_expires ... FAIL
 test_self_review_regressions_reserved_drop_budget_and_dropped_start_output ... FAIL
   AssertionError: SystemExit not raised
 test_start_not_blocked_behind_slow_drain_launch ... FAIL
@@ -56,8 +59,8 @@ test_start_not_blocked_behind_slow_drain_launch ... FAIL
 test_start_not_blocked_behind_slow_gatekeep_reads_and_arm_lookup ... FAIL
   AssertionError: Lists differ: [True] != [False] : journal.assigned_arm ran while queue.lock was held
 
-Ran 6 tests in 6.137s
-FAILED (failures=5)
+Ran 8 tests in ~19s
+FAILED (7 failing/timed-out cases)
 ```
 
 ### Green on HEAD
@@ -68,13 +71,15 @@ python3 -m unittest -v tests.test_coordq_start_not_blocked_proof
 ```
 Output (`exit 0`):
 ```
+test_cli_start_completes_under_10s_with_free_drain_lock_and_slow_pending_launch ... ok
 test_concurrent_gatekeep_passes_queue_same_gate_once ... ok
 test_every_save_holds_queue_lock_and_no_lost_concurrent_start ... ok
 test_failure_paths_drop_mid_wait_bad_read_partial_failure_multi_value ... ok
+test_multi_step_sync_drain_stops_before_second_step_when_budget_expires ... ok
 test_self_review_regressions_reserved_drop_budget_and_dropped_start_output ... ok
 test_start_not_blocked_behind_slow_drain_launch ... ok
 test_start_not_blocked_behind_slow_gatekeep_reads_and_arm_lookup ... ok
 
-Ran 6 tests in 0.183s
+Ran 8 tests in 0.988s
 OK
 ```

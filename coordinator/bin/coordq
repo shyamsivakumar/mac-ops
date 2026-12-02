@@ -867,20 +867,20 @@ class Lock:
 
 START_DRAIN_BUDGET = float(os.environ.get("COORDQ_START_DRAIN_BUDGET", "15"))
 _DRAIN_LOCAL = threading.local()
-
-
 @contextlib.contextmanager
 def _unlocked(lock):
     lock.__exit__(None, None, None)
-    try:
-        yield
-    finally:
-        lock.__enter__()
-
-
+    try: yield
+    finally: lock.__enter__()
 def _drain_expired():
     deadline = getattr(_DRAIN_LOCAL, "deadline", None)
     return deadline is not None and time.monotonic() >= deadline
+def _drop_reservations(queue, keys):
+    for k in keys:
+        queue["reserved"].pop(k, None); queue["reservedThreads"].pop(k, None); queue.get("reservedClass", {}).pop(k, None)
+def _kick_dispatch():
+    try: subprocess.Popen([sys.executable, os.path.abspath(__file__), "dispatch", "--drain-only"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e: log(f"dispatch kick failed: {e}")
 
 
 LAST_ACTIVE_COUNTS = collections.Counter()
@@ -1273,11 +1273,8 @@ def _drain_loop(q_lock):
             queue["items"] = [i for i in queue["items"] if i["id"] not in dropped]
             save(queue)
         snapshot = reservation_snapshot(queue)
-        pending_res = {
-            "reserved": dict(queue.get("reserved") or {}),
-            "reservedThreads": {k: v for k, v in (queue.get("reservedThreads") or {}).items()
-                                if not (isinstance(v, str) and v.startswith(LAUNCH_RECORD) and v[len(LAUNCH_RECORD):] in statuses)},
-        }
+        pending_res = {"reserved": dict(queue.get("reserved") or {}),
+                       "reservedThreads": {k: v for k, v in (queue.get("reservedThreads") or {}).items() if not (isinstance(v, str) and v.startswith(LAUNCH_RECORD) and v[len(LAUNCH_RECORD):] in statuses)}}
         q_lock.__exit__(None, None, None)
         n = live()
         if n is None:
@@ -1376,6 +1373,12 @@ def _drain_loop(q_lock):
         failed_selection = None
         item_id = item["id"]
         for index, (key, step) in enumerate(zip(keys, steps)):
+            if index > 0 and _drain_expired():
+                _drop_reservations(queue, keys[index:])
+                item["pre"] = item.get("pre", [])[index:]
+                if item.get("actionKey"): set_action_key_state(queue, item["actionKey"], "queued", item_id)
+                save(queue)
+                return
             call_err = None
             with _unlocked(q_lock):
                 try:
@@ -1416,10 +1419,7 @@ def _drain_loop(q_lock):
                 except (ValueError, TypeError, AttributeError):
                     log(f"reservation #{key} retained: launch reply has no thread ID")
             if live_item is None and index + 1 < len(keys):
-                for unused in keys[index + 1:]:
-                    queue["reserved"].pop(unused, None)
-                    queue["reservedThreads"].pop(unused, None)
-                    queue.get("reservedClass", {}).pop(unused, None)
+                _drop_reservations(queue, keys[index + 1:])
                 save(queue)
                 code, out = 1, "queue item was removed mid-launch"
                 break
@@ -1825,15 +1825,15 @@ def start_command(a):
     try:
         args = json.loads(a.args)
     except ValueError:
-        cmd_start(a)
+        cmd_start(a, sync_drain=False)
         return
     tool = a.tool or tool_for(args)
     if tool in DISPATCHABLE_TOOLS:
         tool_schema(tool)
-    cmd_start(a)
+    cmd_start(a, sync_drain=False)
 
 
-def cmd_start(a):
+def cmd_start(a, sync_drain=True):
     args = json.loads(a.args)
     tool = a.tool or tool_for(args)
     label = journal_title(a.title or args.get("title") or args.get("threadId"))
@@ -1949,13 +1949,14 @@ def cmd_start(a):
                      taskType=args.get("taskType"), modelSelection=args.get("modelSelection"),
                      model=(args.get("modelSelection") or {}).get("model"), model_source="requested",
                      **journal.parse_request_id(request_id))
-    with Lock(False, "drain.lock") as lock:
-        if lock is not None:
-            _DRAIN_LOCAL.deadline = time.monotonic() + START_DRAIN_BUDGET
-            try:
-                drain()
-            finally:
-                _DRAIN_LOCAL.deadline = None
+    if not sync_drain:
+        _kick_dispatch()
+    else:
+        with Lock(False, "drain.lock") as lock:
+            if lock is not None:
+                _DRAIN_LOCAL.deadline = time.monotonic() + START_DRAIN_BUDGET
+                try: drain()
+                finally: _DRAIN_LOCAL.deadline = None
     after = load()
     if any(i["id"] == item["id"] for i in after["items"]):
         print(f"queued #{item['id']}")
@@ -2575,6 +2576,10 @@ def cmd_dispatch(a):
     if dispatch_stopped():
         log("dispatch.stopped exists, dispatch refused")
         return
+    if getattr(a, "drain_only", False):
+        with Lock(False, "drain.lock") as lock:
+            if lock is not None: drain()
+        return flush_provider_blocks()
     with open(path("dispatch.last"), "w") as f:
         f.write(str(int(time.time())))
     if a.dry_run:
@@ -4541,7 +4546,7 @@ def cmd_gatekeep(a):
                           "modelSelection": model_list.selection_for(entry, "design"),
                           "runtimeMode": "full-access", "workspaceStrategy": {"type": "worktree"}, "message": brief}
                 cmd_start(argparse.Namespace(args=json.dumps(launch), title=title, priority=900,
-                                             tool="t3_thread_launch", action_key=f"recut:{key}"))
+                                             tool="t3_thread_launch", action_key=f"recut:{key}"), sync_drain=False)
                 print(stamped(f"recut #{pr_number}"), flush=True)
                 continue
             if key in attempted:
@@ -5197,6 +5202,7 @@ def main():
     d = sub.add_parser("dispatch")
     d.add_argument("--dry-run", action="store_true",
                    help="start nothing: the queue is left alone and the refill only reports")
+    d.add_argument("--drain-only", action="store_true", help=argparse.SUPPRESS)
     d.set_defaults(fn=cmd_dispatch)
     g = sub.add_parser("gatekeep")
     g.add_argument("--dry-run", action="store_true")
