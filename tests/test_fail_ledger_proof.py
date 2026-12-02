@@ -77,7 +77,7 @@ class FailLedgerProof(unittest.TestCase):
         self.capture(FIRST, "gate", ledger, report)
         self.capture(FIRST, "gate", ledger, report)
         self.capture(FIRST, "gate", {}, report)
-        rows = fail_ledger.ledger_rows()
+        rows = list(fail_ledger.read_rows())
         self.assertEqual([r["data"]["severity"] for r in rows], ["major", "minor", "critical"])
         self.assertEqual([r["data"]["mode"] for r in rows], ["unlabeled", "ROUND_CAP", "POLICY_SCOPE"])
         self.assertEqual(rows[0]["ticket"], 42)
@@ -86,7 +86,7 @@ class FailLedgerProof(unittest.TestCase):
         before = Path(journal.journal_path(time.time())).read_bytes()
         self.capture(NEXT, "fix-gate", ledger, f"CHECK: PASS {NEXT}\nVERDICT: PASS", verdict="PASS")
         journal.emit("merged", "test", repo=REPO, pr=7, ticket=42, head=NEXT)
-        self.assertEqual(fail_ledger.ledger_rows(), rows)
+        self.assertEqual(list(fail_ledger.read_rows()), rows)
         self.assertTrue(Path(journal.journal_path(time.time())).read_bytes().startswith(before))
 
     def test_backfill_skips_unreadable_threads_and_deduplicates_later_head(self):
@@ -118,7 +118,7 @@ class FailLedgerProof(unittest.TestCase):
         rows = self.cli("repeats").splitlines()
         self.assertEqual(rows[-1], "repeats=3")
         self.assertTrue(all(json.loads(row)["count"] == 2 for row in rows[:-1]))
-        self.assertEqual({row["ticket"] for row in fail_ledger.ledger_rows()}, {42})
+        self.assertEqual({row["ticket"] for row in list(fail_ledger.read_rows())}, {42})
         self.assertEqual(self.cli("repeats", "--since", "2999-01-01"), "repeats=0\n")
 
     def test_structured_findings_and_hand_labels(self):
@@ -130,26 +130,38 @@ class FailLedgerProof(unittest.TestCase):
         report = f"```json\n{json.dumps(structured)}\n```\nVERDICT: FAIL"
         self.capture(FIRST, "first", {}, report)
         self.capture(NEXT, "next", {}, report)
-        original = fail_ledger.ledger_rows()
+        original = list(fail_ledger.read_rows())
         labels = self.root / "labels.csv"
         labels.write_text(f"repo,pr,head,finding_index,mode\n{REPO},7,{NEXT},3,LOGIC_STATE\n{REPO},7,{FIRST},3,GUESS\n")
         self.assertEqual(self.cli("label", str(labels)), "added=1 skipped=1\n")
-        self.assertEqual(fail_ledger.ledger_rows()[:-1], original)
+        self.assertEqual(list(fail_ledger.read_rows())[:-1], original)
         self.assertEqual([row["data"]["mode"] for row in original[:3]], ["PROOF_RECEIPT", "SIZE_CAP", "unlabeled"])
         finding = next(json.loads(row) for row in self.cli("repeats").splitlines()[:-1] if "empty result" in row)
-        self.assertEqual([r["mode"] for r in finding["occurrences"]], ["unlabeled", "LOGIC_STATE"])
+        self.assertEqual([r[-1] for r in finding["occurrences"]], ["unlabeled", "LOGIC_STATE"])
 
     def test_two_writers_append_one_copy(self):
         source = self.verdict("first")
         rows = list(fail_ledger.findings(source, REPORT.format(head=FIRST)))
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(fail_ledger.append, [rows, rows]))
+            results = list(pool.map(fail_ledger.append_findings, [rows, rows]))
         self.assertEqual(sorted(results), [(0, 0), (3, 0)])
-        self.assertEqual(len(fail_ledger.ledger_rows()), 3)
+        self.assertEqual(len(list(fail_ledger.read_rows())), 3)
+
+    def test_repeat_counts_distinct_pr_heads(self):
+        reply = "Major: Queue state is lost.\nVERDICT: FAIL"
+        self.capture(FIRST, "trial", {}, reply)
+        self.capture(FIRST, "retry", {}, reply)
+        self.assertEqual(len(list(fail_ledger.read_rows())), 2)
+        self.assertEqual(self.cli("repeats"), "repeats=0\n")
+        other_pr = self.verdict("other-pr", FIRST, pr=9)
+        fail_ledger.append_findings(fail_ledger.findings(other_pr, reply))
+        findings, summary = self.cli("repeats").splitlines()
+        self.assertEqual(summary, "repeats=1")
+        self.assertEqual(json.loads(findings)["count"], 2)
 
     def test_unreadable_journal_counts_one_skip(self):
         self.assertEqual(self.cli("backfill"), "skipped=1 (journal or label file unreadable)\n")
         self.verdict("first")
-        with patch.object(Path, "open", side_effect=PermissionError):
+        with patch.object(Path, "read_bytes", side_effect=PermissionError):
             self.assertEqual(self.cli("backfill"), "skipped=1 (journal or label file unreadable)\n")
-        self.assertEqual(fail_ledger.ledger_rows(), [])
+        self.assertEqual(list(fail_ledger.read_rows()), [])

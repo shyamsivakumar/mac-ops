@@ -1,5 +1,12 @@
 """lane_verdict: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
+import fcntl
+import json as _json
+import os as _os
+import re as _re
+from pathlib import Path
 from typing import TYPE_CHECKING
+import gate_policy as _gate_policy
+import journal as _journal
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
@@ -122,6 +129,62 @@ def verdict_builder_models(thread_id):
     return primary, cleaned or None
 
 
+FINDING = _re.compile(r"^\s*(?:[-*>] +|\d+[.)] +)?(?:#{1,6} +)?\**\[?(critical|major|minor)\b"
+                     r"(?:\]|\*+|[ \t]*(?:\d+[.:)]|[:.,—–·-]|(?=\()))[ \t]*\**[ \t]*", _re.I | _re.M)
+END = _re.compile(r"\n(?:[ \t]*\n|[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|VERDICT):))", _re.I)
+LOCATION = _re.compile(r"[\w./-]+:\d+(?::\d+)?(?:[,–-]\d+)*")
+REFUSALS = {
+    "SIZE_CAP": r"\bover (?:the )?(?:size|line|file) cap\b|\b(?:exceeds?|against) (?:the )?(?:strict )?(?:\d+[- ](?:runtime |code )?(?:lines?|files?)|size) (?:cap|limit)\b",
+    "ROUND_CAP": r"\breached the (?:gate )?round cap\b|\bround cap (?:reached|exhausted)\b",
+    "PROOF_RECEIPT": r"\b(?:missing|invalid) (?:check )?proof receipt\b|\bproof receipt (?:is (?:missing|invalid|stale)|names the wrong head)\b",
+    "POLICY_SCOPE": r"\bout-of-scope (?:edits?|runtime changes?)\b|\boutside (?:the |this )?(?:ticket(?:'s)? |declared |allowed )scope\b|\bscope check refused\b",
+}
+MODES = {*REFUSALS, "LOGIC_STATE", "LOGIC_WRONG_RESULT", "CLAIM_UNMET", "PROOF_GAP", "unlabeled"}
+FINDING_EVENT, LABEL_EVENT = "gate_finding", "gate_finding_label"
+
+def findings(source, report):
+    block, outcome = _gate_policy.parse_verdict(report), _gate_policy.verdict(report)
+    if (block or {}).get("verdict", outcome) != "FAIL" or outcome == "PASS":
+        return
+    parts = FINDING.split(report)
+    records = ((entry["severity"], entry["text"]) for entry in block["findings"]) if block else (
+        (parts[i], END.split(parts[i + 1], maxsplit=1)[0]) for i in range(1, len(parts), 2))
+    for index, (severity, text) in enumerate(records, 1):
+        severity, text = severity.lower(), text.strip()
+        if severity not in {"critical", "major", "minor"} or not text: continue
+        plain = LOCATION.sub(" ", _re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text))
+        fingerprint = " ".join(_re.findall(r"\w+", plain.casefold()))
+        mode = next((name for name, pattern in REFUSALS.items() if _re.search(pattern, plain, _re.I)), "unlabeled")
+        yield {**{k: source.get(k) for k in ("repo", "pr", "head", "thread", "ticket")}, "finding_index": index,
+               "severity": severity, "text": text, "fingerprint": fingerprint,
+               "mode": mode, "reason": source["data"].get("class"), "observed_at": source["ts"]}
+
+def read_rows(path=None):
+    paths = (path,) if path else sorted(p for p in Path(_journal.journal_dir()).iterdir() if p.match("events-*.jsonl"))
+    for file in paths:
+        for line in file.read_bytes().splitlines():
+            try:
+                row = _json.loads(line)
+            except ValueError:
+                row = None
+            row = row if isinstance(row, dict) and isinstance(row.get("data"), dict) else None
+            if path or (row and row.get("event") in (FINDING_EVENT, LABEL_EVENT)):
+                yield row
+
+def key(row): return (row["repo"], row["pr"], row["head"], row.get("data", row)["finding_index"])
+
+def append_findings(rows):
+    fd = _os.open(_journal.journal_dir(), _os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        seen = {(key(row), row["thread"]) for row in read_rows() if row["event"] == FINDING_EVENT}
+        rows = {(key(row), row["thread"]): row for row in rows if (key(row), row["thread"]) not in seen}.values()
+        added = sum(bool(_journal.emit(FINDING_EVENT, "fail_ledger", **row)) for row in rows)
+        return added, len(rows) - added
+    finally:
+        _os.close(fd)
+
+
 def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="ok", prev_lines=None, base=None):
     if verdict in ("PASS", "FAIL", "SPLIT"):
         extra = {"class": failure_class(report, size, prev_lines or {})} if verdict == "FAIL" else {}
@@ -140,19 +203,15 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
         journal_once("gate_verdict", repo, number, head, ledger, key,
                      thread=gate["threadId"], kind="gate", verdict=verdict, **extra)
         if capture:
-            import fail_ledger
+            from lane_verdict import append_findings, findings
             prs = SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", [])
-            body = next((pr.get("body") for pr in prs if pr["number"] == number), "") or ""
-            ref = re.search(r"\bRefs #(\d+)", body)
+            ref = next((re.search(r"\bRefs #(\d+)", pr.get("body") or "") for pr in prs if pr["number"] == number), None)
             source = dict(repo=repo, pr=number, head=head, thread=gate["threadId"],
                           ticket=int(ref[1]) if ref else None, ts=time.time(), data=extra)
-            rows = list(fail_ledger.findings(source, report))
             try:
-                _, skipped = fail_ledger.append(rows)
+                append_findings(findings(source, report))
             except OSError:
-                skipped = len(rows)
-            if skipped or not rows:
-                print(f"fail ledger: {repo}#{number} {head} skipped={skipped or 1}")
+                print(f"fail ledger: {repo}#{number} {head} skipped=1")
     if verdict in ("PASS", "FAIL"):
         settle_read_gate(gate["threadId"], ledger)
 

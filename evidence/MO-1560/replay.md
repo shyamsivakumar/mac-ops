@@ -2,8 +2,9 @@
 
 The replay copied the December 2026 journal into a temporary directory and set
 `COORD_JOURNAL_DIR` to the copy with `COORD_INBOX_HOOK=off`. The input SHA-256
-was `d0bbcf88db43088213459cb1e9dcb57b249f057b0146f0647c2b843fda6f69ec`. The backfill selected verdicts for December 2, 2026 UTC and
-read their original T3 gate threads.
+was `d0bbcf88db43088213459cb1e9dcb57b249f057b0146f0647c2b843fda6f69ec`.
+The backfill selected verdicts for December 2, 2026 UTC and read their original
+T3 gate threads.
 
 ```text
 $ python3 coordinator/bin/fail_ledger.py backfill
@@ -24,10 +25,10 @@ head and verifies three repeat groups with two distinct heads each.
 
 ## Sample findings
 
-All samples are from `shyamsivakumar/mac-ops`. Heads and fingerprints are
-displayed with 12 characters. The finding column shows up to 140 characters.
+All samples are from `shyamsivakumar/mac-ops`. Heads and SHA-256 digests of the normalized
+fingerprints are displayed with 12 characters. The finding column shows up to 140 characters.
 
-| PR | Head | Ticket | Index | Severity | Reason | Mode | Fingerprint | Finding |
+| PR | Head | Ticket | Index | Severity | Reason | Mode | Fingerprint digest | Finding |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1426 | e9f23a1f7f6b | 1416 | 1 | major | logic | unlabeled | 62373e3e31a7 | prior finding 2 remains open. At coordinator/overnight/lane_driver.py:1406, a missing ledger entry skips withdrawal. At coordinator/overn |
 | 1430 | b1def52521b1 | 1418 | 1 | major | logic | unlabeled | e700485cf825 | coordinator/bin/policy_gym.py:89.** A run that starts before the split and ends after it goes into the development set with its full event |
@@ -55,7 +56,7 @@ The implementation passes the same proof command.
 
 ```text
 $ python3 -m unittest tests.test_fail_ledger_proof
-.....
-Ran 5 tests
+......
+Ran 6 tests
 OK
 ```
