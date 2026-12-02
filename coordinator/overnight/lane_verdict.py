@@ -135,9 +135,24 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
             extra["builder_model"] = model
         if models:
             extra["builder_models"] = models
-        journal_once("gate_verdict", repo, number, head, ledger,
-                     f"journal-verdict:{gate['threadId']}:{head}:{verdict}",
+        key = f"journal-verdict:{gate['threadId']}:{head}:{verdict}"
+        capture = verdict == "FAIL" and not DRY and key not in ledger and report
+        journal_once("gate_verdict", repo, number, head, ledger, key,
                      thread=gate["threadId"], kind="gate", verdict=verdict, **extra)
+        if capture:
+            import fail_ledger
+            prs = SNAPSHOT.get("repos", {}).get(repo, {}).get("prs", [])
+            body = next((pr.get("body") for pr in prs if pr["number"] == number), "") or ""
+            ref = re.search(r"\bRefs #(\d+)", body)
+            source = dict(repo=repo, pr=number, head=head, thread=gate["threadId"],
+                          ticket=int(ref[1]) if ref else None, ts=time.time(), data=extra)
+            rows = list(fail_ledger.findings(source, report))
+            try:
+                _, skipped = fail_ledger.append(rows)
+            except OSError:
+                skipped = len(rows)
+            if skipped or not rows:
+                print(f"fail ledger: {repo}#{number} {head} skipped={skipped or 1}")
     if verdict in ("PASS", "FAIL"):
         settle_read_gate(gate["threadId"], ledger)
 
