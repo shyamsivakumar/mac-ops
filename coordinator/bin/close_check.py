@@ -78,6 +78,9 @@ def token_text(text):
     """The ticket text with its URLs read out, so only names are left."""
     return URL_SPAN.sub(" ", text or "")
 
+STANDING_INSTRUCTION = "Standing instruction"
+OPEN_QUESTIONS = "Open questions and assumptions"
+
 PASS = "pass"
 FAIL = "fail"
 SKIPPED = "skipped"
@@ -117,6 +120,44 @@ SCOPE_HEADING = re.compile(r"(?i)^[*_ ]*scope\b")
 EXCLUSION_HEADING = re.compile(
     r"(?i)^[*_ ]*(out|out of scope|not in scope|excludes?|non-goals?|except(?: for)?)[*_ :]*$")
 CODE_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def markdown_section(body, name):
+    if not isinstance(body, str):
+        return None
+    in_comment = False
+    fence = None
+    start = None
+    level = 0
+    content = []
+    for index, line in enumerate(body.splitlines()):
+        delimiter = CODE_FENCE.match(line)
+        if fence is not None:
+            if delimiter and delimiter[1].startswith(fence) and not delimiter[2].strip():
+                fence = None
+            continue
+        if in_comment:
+            _, end, line = line.partition("-->")
+            if not end:
+                continue
+        line = re.sub(r"<!--.*?-->", "", line)
+        line, comment, _ = line.partition("<!--")
+        in_comment = bool(comment)
+        delimiter = CODE_FENCE.match(line)
+        if delimiter:
+            fence = delimiter[1]
+            continue
+        heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.*)$", line)
+        if heading:
+            if start is not None and len(heading[1]) <= level:
+                break
+            title = re.sub(r"[ \t]+#+$", "", heading[2].strip()).rstrip(":").strip()
+            if start is None and title.casefold() == name.casefold():
+                start, level = index, len(heading[1])
+                continue
+        if start is not None:
+            content.append(line)
+    return None if start is None else (start, "\n".join(content).strip())
 
 
 def _inline_code_spans(text):
@@ -698,7 +739,7 @@ def item_cost(body, report_state, detail=""):
             "detail": "the cost report exists, but the pull request body carries no cost note"}
 
 
-def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True):
+def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None):
     """The four items, in the order the checklist reads them.
 
     Outside mac-ops, repo_items is the (proof, checks) pair that replaces
@@ -706,9 +747,16 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
     """
     proof_item, checks_item = repo_items or (item_proof(proof_state, proof_path, proof_detail),
                                              item_checks(proof_state, proof_text))
+    scope = scope_override or item_scope(body, files if scope_files is None else scope_files,
+                                        evidence_dir(proof_path), scope_error, strict=strict_scope)
+    if scope["status"] == PASS and pr_body is not None:
+        instruction = markdown_section(body, STANDING_INSTRUCTION)
+        if (instruction and f"'{OPEN_QUESTIONS}'" in instruction[1]
+                and markdown_section(pr_body, OPEN_QUESTIONS) is None):
+            scope = {"item": "scope", "status": FAIL, "required": True,
+                     "detail": f"the pull request body is missing the '{OPEN_QUESTIONS}' section"}
     return [
-        item_scope(body, files if scope_files is None else scope_files,
-                   evidence_dir(proof_path), scope_error, strict=strict_scope),
+        scope,
         proof_item,
         checks_item,
         item_cost(pr_body, report_state, report_detail),
@@ -958,7 +1006,8 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     title = pull.get("title") or ""
     if number is not None:
         ticket = gh_json(["issue", "view", str(number), "-R", repo, "--json", "body,title"])
-        body = ticket.get("body") or ""
+        ticket_body = ticket.get("body")
+        body = ticket_body if isinstance(ticket_body, str) else ""
         title = ticket.get("title") or title
     proof_path = proof_file.path_for(ticket_key(title), number)
     repo_items = None
@@ -1003,12 +1052,13 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
         found, _ = reader(COST_REPORT, merge)
         report = {"found": "exists", "missing": "absent"}.get(found, "unknown")
         report_detail = ""
+    scope_override = None
+    if revert:
+        scope_override = {"item": "scope", "status": PASS, "required": True,
+                          "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
-                      strict_scope=is_mac_ops)
-    if revert:
-        items[0] = {"item": "scope", "status": PASS, "required": True,
-                    "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
+                      strict_scope=is_mac_ops, scope_override=scope_override)
     if proof_unknown:
         for item in items:
             if item["item"] in ("proof file", "checks"):

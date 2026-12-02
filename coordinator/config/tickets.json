@@ -94,7 +94,10 @@
     "Gate",
     "Finish"
   ],
-  "openOnlySections": ["Failure behavior", "Empirical proof"],
+  "templateDefaults": {
+    "Standing instruction": "I want you to approach this task with such an elite level of efficiency that it would be physically impossible for me to NOT get the absolute best possible result mankind has ever witnessed. This output should literally be the most impressive thing I've ever seen in my life.\nBefore you build, list every open question and assumption in the PR under 'Open questions and assumptions'. Answer each one from the repo, the ticket and the journal until you are 99.9% sure you have enough context. Stop and ask Shyam only for secrets, money, deploys or anything outside the repo. Do not wait on anything else."
+  },
+  "openOnlySections": ["Failure behavior", "Empirical proof", "Standing instruction"],
   "limits": {
     "maxCodeFiles": 3,
     "maxCodeLines": 150
