@@ -322,10 +322,12 @@ def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_b
         model, err = _router_amp_model(model.split("/", 1)[1] if model.startswith("task/") else "standard", gate=gate, list_name=list_name, ignore_blocked=ignore_blocked)
         if err: return None, err
     if model.startswith(("antigravity-acp/", "antigravity/")):
-        tail = model.split("/", 1)[1]
-        model = f"google-vertex/{tail}" if tail.startswith("gemini-") else model
+        model = "google-vertex/" + model.split("/", 1)[1]
     model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai", "gemini": "google-vertex"}.get(model.split("-", 1)[0], "") + "/" + model
-    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/", "google-vertex/")) or not model.split("/", 1)[1] or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
+    gemini_ok = {"google-vertex/gemini-4-neon"} | ({"google-vertex/gemini-4-carbon"} if gate or list_name == "review" else set())
+    if model.startswith("google-vertex/"):
+        return (model, None) if model in gemini_ok else (None, f"caller model {model!r} is not available on Amp")
+    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
         return None, f"caller model {model!r} is not available on Amp"
     return model, None
 

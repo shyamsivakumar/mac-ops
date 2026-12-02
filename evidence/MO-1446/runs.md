@@ -41,3 +41,16 @@ test_vendor_distinct_reviewers_and_multi_vendor_builds (tests.test_sol_gates_neo
 Ran 7 tests in 0.278s
 OK
 ```
+
+## Amp model catalog check
+
+Command: `amp plugin show-agent-options | grep -E "google-vertex/gemini-4-(neon|carbon)|openai/gpt-6\.2-sol|morph/morph-"`
+```
+  google-vertex/gemini-4-carbon (Gemini 4 Carbon)
+  google-vertex/gemini-4-neon (Gemini 4 Neon)
+  morph/morph-dsv41flash (DeepSeek V4.1 Flash)
+  morph/morph-dsv41flash-1017 (DeepSeek V4.1 Flash 1017)
+  morph/morph-kimik31 (Kimi K3.1 Pro)
+  openai/gpt-6.2-sol (GPT-6.2 Sol)
+```
+

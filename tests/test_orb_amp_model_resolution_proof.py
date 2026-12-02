@@ -208,23 +208,15 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             orb_bridge.remember(tid, "mcp:alpha", f"AT-s{i}", "running",
                                 model="anthropic/claude-sonnet-5-5", instance="claudeAgent", selection_model="claude-sonnet-5-5")
             receipts[f"ticket:s{i}"] = tid
-        for i in range(2):
-            tid = f"T-c{i}"
-            orb_bridge.remember(tid, "mcp:alpha", f"AT-c{i}", "running",
-                                model="google-vertex/gemini-4-carbon", instance="antigravity", selection_model="gemini-4-carbon")
-            receipts[f"ticket:c{i}"] = tid
 
         running = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
         with patch.object(orb_bridge, "call", side_effect=running):
             merged = orb_bridge.with_orbs('{"total":0,"threads":[]}', receipts, {"allProjects": True})
         with patch.object(self.q, "call", return_value=(0, merged)):
             ids = self.q.active_thread_ids()
-        self.assertEqual(len(ids), 7)
-        self.assertEqual(
-            dict(self.q.LAST_ACTIVE_COUNTS),
-            {"router:standard": 3, "claudeAgent:claude-sonnet-5-5": 2, "antigravity:gemini-4-carbon": 2},
-        )
-        # Fresh drain sees router (3/3), sonnet (2/2), and carbon (2/2) at cap and defers instead of launching a 4th router.
+        self.assertEqual(len(ids), 5)
+        self.assertEqual(dict(self.q.LAST_ACTIVE_COUNTS), {"router:standard": 3, "claudeAgent:claude-sonnet-5-5": 2})
+        # Fresh drain sees both router (3/3) and sonnet (2/2) at cap and defers instead of launching a 4th router.
         self.assertIsNone(self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, self.q.LAST_ACTIVE_COUNTS))
 
     def test_orb_bridge_router_chain_skips_cooled_exhausts_cleanly_and_uses_fix_list(self):
@@ -290,10 +282,9 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             self.assertEqual(picked.call_args.args[1], "anthropic/claude-sonnet-5-5")
 
     def test_cooling_all_amp_models_still_queues_at_enqueue_and_defers_at_drain(self):
-        # Finding 4: cool router, sonnet, and carbon; enqueue (with_model) accepts valid request, drain defers.
+        # Finding 4: cool both router and sonnet; enqueue (with_model) accepts valid request, drain defers.
         self._cool_router()
         models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="service_overloaded")
-        models.cool_provider({"instanceId": "antigravity", "model": "gemini-4-carbon"}, reason="service_overloaded")
         resolved, refusal = self.q.with_model({"projectId": "mcp:sts", "taskType": "standard"})
         self.assertIsNone(refusal)
         self.assertIn("modelSelection", resolved)

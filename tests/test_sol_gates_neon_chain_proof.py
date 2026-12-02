@@ -179,23 +179,27 @@ class SolGatesNeonChainProofTests(unittest.TestCase):
         self.assertFalse(orb_bridge.supports_selection({"instanceId": "router", "model": "task/standard"}))
 
     def test_amp_gemini_selections_and_bad_inputs(self):
-        for sel, expected in (
-            ({"instanceId": "antigravity", "model": "gemini-4-neon"}, "google-vertex/gemini-4-neon"),
-            ({"instanceId": "antigravity", "model": "gemini-4-carbon"}, "google-vertex/gemini-4-carbon"),
-            ({"model": "antigravity-acp/gemini-4-neon"}, "google-vertex/gemini-4-neon"),
-            ({"model": "antigravity/gemini-4-neon"}, "google-vertex/gemini-4-neon"),
-            ({"model": "google-vertex/gemini-4-neon"}, "google-vertex/gemini-4-neon"),
+        for sel, kwargs, expected in (
+            ({"instanceId": "antigravity", "model": "gemini-4-neon"}, {}, "google-vertex/gemini-4-neon"),
+            ({"instanceId": "antigravity", "model": "gemini-4-carbon"}, {"gate": True}, "google-vertex/gemini-4-carbon"),
+            ({"instanceId": "antigravity", "model": "gemini-4-carbon"}, {"list_name": "review"}, "google-vertex/gemini-4-carbon"),
+            ({"model": "antigravity-acp/gemini-4-neon"}, {}, "google-vertex/gemini-4-neon"),
+            ({"model": "antigravity/gemini-4-neon"}, {}, "google-vertex/gemini-4-neon"),
+            ({"model": "google-vertex/gemini-4-neon"}, {}, "google-vertex/gemini-4-neon"),
         ):
-            model, err = orb_bridge.amp_model(sel, explicit=True)
-            self.assertIsNone(err, sel)
-            self.assertEqual(model, expected, sel)
+            model, err = orb_bridge.amp_model(sel, explicit=True, **kwargs)
+            self.assertIsNone(err, (sel, kwargs))
+            self.assertEqual(model, expected, (sel, kwargs))
 
+        # Carbon stays review-only on Amp; unknown/misspelled Vertex names are rejected.
         for bad in (
             {"model": ""},
             {"model": "default"},
             {"model": "gpt-6.1-terra"},
+            {"instanceId": "antigravity", "model": "gemini-4-carbon"},
             {"model": "antigravity-acp/not-gemini"},
             {"model": "google-vertex/"},
+            {"model": "google-vertex/typo"},
         ):
             model, err = orb_bridge.amp_model(bad, explicit=True)
             self.assertIsNone(model, bad)
