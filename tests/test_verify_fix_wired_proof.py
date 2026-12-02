@@ -383,7 +383,6 @@ class VerifyFixWiredProofTest(unittest.TestCase):
              patch.object(lane, "SNAPSHOT", {"repos": {REPO: {"issues": [{"number": 300, "labels": []}]}}}), \
              patch.object(lane, "run", return_value=json.dumps(merged_prs)), \
              patch.object(lane, "gate_verdict", return_value=("PASS", {"threadId": "g-settle"}, "")), \
-             patch.object(lane, "journal_merged"), \
              patch.object(lane, "after_merge"), \
              patch.object(lane, "settle_ticket_threads"), \
              patch.object(lane, "fast_forward_main"), \
