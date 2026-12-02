@@ -49,7 +49,8 @@ class ReviewerVendorSplitTest(unittest.TestCase):
                         {e["vendor"] for e in q.model_list.reviewers([model])},
                     )
                 with patch.object(q, "builder_models", return_value=[model]):
-                    self.assertEqual(q.backstop_model({}, []), review_selection(q, "sol-api"))
+                    # MO-1447 Provides 3: backstop_model excludes builder executed vendor before picking reviewer.
+                    self.assertEqual(q.backstop_model({}, []), expected)
         self.assertEqual({e["vendor"] for e in q.model_list.entries("review")}, {"openai", "anthropic", "google"})
 
     def test_prereview_exclusion_and_vote3_diversity_and_wants_rules(self):

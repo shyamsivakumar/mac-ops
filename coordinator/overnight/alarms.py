@@ -259,7 +259,7 @@ def board_update(target, alarm_id, action, item=None, attempts=5, create=False):
 
 OWNER_IDS = re.compile(
     r"factory-zero-merge|factory-overnight-stall"
-    r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|.+-MO-\d+")
+    r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+")
 
 
 OWNER_SESSION = "t1j"

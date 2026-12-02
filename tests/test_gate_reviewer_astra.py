@@ -47,8 +47,9 @@ class GateReviewerTests(unittest.TestCase):
         return self.m.read_blocked_file(self.m.blocked_path())["blocked"]
 
     def test_gate_is_astra_whatever_the_builder_vendor(self):
+        # MO-1447 Provides 3: exclude builder executed vendor before picking reviewer (Sol-built PR gets Opus, not OpenAI).
         sol = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
-        self.assertEqual(self.q.gate_model(sol), ASTRA)
+        self.assertEqual(self.q.gate_model(sol), OPUS)
         self.assertEqual(self.q.gate_model([{"providerInstanceId": "pi", "model": "morph/morph-dsv41flash"}]), ASTRA)
 
     def test_opus_only_when_astra_is_blocked(self):

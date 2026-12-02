@@ -1761,18 +1761,25 @@ BEST_OF_25_SKILL_LINE = (
 BEST_OF_25_TYPES = frozenset(("design", "large"))
 
 
-def brief_prefix():
-    return "\n\n".join([ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE])
+def brief_prefix(t=None):
+    parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE]
+    if isinstance(t, dict):
+        if t.get("type") == "research":
+            parts.append(RESEARCH_SKILL_LINE)
+        if t.get("type") in BEST_OF_25_TYPES:
+            parts.append(BEST_OF_25_SKILL_LINE)
+    return "\n\n".join(parts)
 
 
-def brief_prefix_sha():
-    return hashlib.sha256(brief_prefix().encode()).hexdigest()
+def brief_prefix_sha(t=None):
+    return hashlib.sha256(brief_prefix(t).encode()).hexdigest()
 
 
 def assemble_brief(cfg, t, request_id, issue):
-    """The brief the builder receives. The static prefix comes first and is
-    byte-identical for every ticket, so prompt caches hit. The arm-dependent
-    severity bar follows it, then the card text: ticket, body, decisions."""
+    """The brief the builder receives. Every stable section (rules, task-type
+    skills) comes first as `brief_prefix(t)` and is byte-identical across
+    tickets of the same repo and type, so prompt caches hit; the arm-dependent
+    severity bar follows it, then per-ticket metadata, body and decisions."""
     body = fill_run_ids(t["body"], request_id)
     filled = request_id in body
     head = [f"Ticket: {t['url']}", f"Reviewer for the gate: {brief_reviewer(cfg, t)}"]
@@ -1780,11 +1787,7 @@ def assemble_brief(cfg, t, request_id, issue):
         head.insert(1, f"Size check: `ticket size --repo {t['repo']} --issue {t['number']}`")
     if not filled:
         head.append(f"Run id: `{request_id}`")
-    if t.get("type") == "research":
-        head.append(RESEARCH_SKILL_LINE)
-    if t.get("type") in BEST_OF_25_TYPES:
-        head.append(BEST_OF_25_SKILL_LINE)
-    parts = [brief_prefix()]
+    parts = [brief_prefix(t)]
     if bar_visible(t):
         parts.append(builder_bar_section())
     decisions = coordinator_decisions(issue)
@@ -1934,7 +1937,7 @@ def cmd_start(a):
         print("command:\n" + shlex.join(command) + "\n")
         print(f"receipt comment (after coordq):\n<!-- coordinator-ticket {{\"kind\":\"receipt\",\"attempt\":{attempt},\"requestId\":\"{request_id}\",\"coordq\":\"<coordq output>\"}} -->\n")
         print(f"then swap label stage:{t['stage']} for {STARTED_LABEL} in one edit")
-        print(f"brief prefix sha256: {brief_prefix_sha()}")
+        print(f"brief prefix sha256: {brief_prefix_sha(t)}")
         if a.print_brief:
             print("brief:\n" + brief)
         return
@@ -1951,7 +1954,7 @@ def cmd_start(a):
     print(output)
     journal.end_attempt(repo, n, "superseded")
     journal.emit("ticket_started", "ticket", builder=t["builderAlias"], reviewer=t["reviewerAlias"],
-                 taskType=payload.get("taskType"), coordq=output, promptPrefixSha=brief_prefix_sha(), **arms, **journal.parse_request_id(request_id))
+                 taskType=payload.get("taskType"), coordq=output, promptPrefixSha=brief_prefix_sha(t), **arms, **journal.parse_request_id(request_id))
     receipt = {"kind": "receipt", "attempt": attempt, "requestId": request_id, "coordq": output}
     receipt_text = f"{t['key']} attempt {attempt}: coordq says \"{output}\".\n\n{machine_line(receipt)}"
     posted = False

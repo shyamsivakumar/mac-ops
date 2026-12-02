@@ -1162,8 +1162,8 @@ def turncap(early_interrupt=False):
     if early_interrupt:
         path = Path(cap.__file__)
         source = path.read_text()
-        exact(source.count("age > CAP_SECONDS"), 1)
-        exec(compile(source.replace("age > CAP_SECONDS", "age > 0"), str(path), "exec"), cap.__dict__)
+        exact(source.count("silence > limit"), 1)
+        exec(compile(source.replace("silence > limit", "silence >= 0"), str(path), "exec"), cap.__dict__)
     now = datetime(2026, 11, 15, tzinfo=timezone.utc)
 
     class Clock:
@@ -1172,19 +1172,30 @@ def turncap(early_interrupt=False):
             return now
 
     failures = []
-    for seconds, waiting in [(600, False), (601, False), (2700, False),
-                             (2701, False), (3000, True)]:
+    for age_s, silence_s, tool, waiting, expect_cut, detail in [
+        (7200, 180, False, False, False, None),
+        (600, 600, False, False, False, None),
+        (601, 601, False, False, True, "model-silence 10.0 min"),
+        (3600, 2940, True, False, False, None),
+        (3600, 3000, True, False, False, None),
+        (3600, 3060, True, False, True, "tool-silence 51.0 min"),
+        (2701, None, False, False, False, None),
+        (8100, None, False, False, False, None),
+        (8101, None, False, False, True, "backstop 135.0 min"),
+        (3000, 1200, False, True, False, None),
+    ]:
         state = dict(handled=[], wrapped={}, wrapped_at={}, finalized=[])
         thread = dict(threadId="fixture", title="ticket:fixture/repo#1:a1",
                       status="running", message="WAITING: heavy busy" if waiting else "")
-        started = now - timedelta(seconds=seconds)
+        started = now - timedelta(seconds=age_s)
+        last_item = None if silence_s is None else now - timedelta(seconds=silence_s)
         actions = []
         logs = mock_open()
-        def call(cli, tool, args):
-            actions.append((tool, args))
+        def call(cli, tool_name, args):
+            actions.append((tool_name, args))
             return {"delivery": "started"}
         with patch.object(cap, "datetime", Clock), \
-             patch.object(cap, "current_run", return_value=("run", 1, started, started, False)), \
+             patch.object(cap, "current_run", return_value=("run", 1, started, last_item, tool)), \
              patch.object(cap, "call", side_effect=call), \
              patch.object(cap, "save_state"), patch.object(cap.time, "sleep"), \
              patch.object(cap.time, "time", return_value=now.timestamp()), \
@@ -1193,20 +1204,19 @@ def turncap(early_interrupt=False):
             cap.handle_thread("t3", thread, state, False)
 
         try:
-            expected = [] if waiting or seconds <= 2700 else [
-                ("t3_thread_interrupt", {"threadId": "fixture", "runId": "run"})]
+            expected = [("t3_thread_interrupt", {"threadId": "fixture", "runId": "run"})] if expect_cut else []
             exact(actions, expected)
             lines = [entry.args[0] for entry in logs().write.call_args_list]
-            expected_lines = [] if waiting or seconds <= 600 else [
-                f"- cap mis-sized 2026-11-15T00:00Z | t3 | {thread['title']} | run | {seconds / 60:.1f} min\n"] * 2
-            if seconds > 2700 and not waiting:
+            expected_lines = [] if waiting or age_s <= 600 else [
+                f"- cap mis-sized 2026-11-15T00:00Z | t3 | {thread['title']} | run | {age_s / 60:.1f} min\n"] * 2
+            if expect_cut:
                 expected_lines += [
-                    f"- cap hit 2026-11-15T00:00Z | t3 | {thread['title']} | run | {seconds / 60:.1f} min\n"] * 2
+                    f"- cap hit 2026-11-15T00:00Z | t3 | {thread['title']} | run | {age_s / 60:.1f} min | {detail}\n"] * 2
             exact(lines, expected_lines)
-            exact(state.get("parked", []), ["fixture"] if seconds > 2700 and not waiting else [])
+            exact(state.get("parked", []), ["fixture"] if expect_cut else [])
             exact(state.get("attempts", 0), 0)
         except AssertionError as exc:
-            failures.append(f"runtime={seconds}, heavy_wait={waiting}: {exc}")
+            failures.append(f"age={age_s}, silence={silence_s}, tool={tool}, heavy_wait={waiting}: {exc}")
     state = dict(handled=[], wrapped={}, wrapped_at={}, finalized=[], attempts=7)
     thread = dict(threadId="paused", title="ticket:fixture/repo#2:a1", message="")
     origin = datetime(2026, 11, 15, tzinfo=timezone.utc)
@@ -1222,24 +1232,20 @@ def turncap(early_interrupt=False):
             (2390, False, 1800, None),
             (2400, False, 1800, None),
             (2401, False, 1800, None),
-            (4500, False, 1800, None),
-            (4501, False, 1800, None),
-            (4502, False, 1800, None),
+            (2402, False, 1800, None),
         ]:
             now = origin + timedelta(seconds=seconds)
             thread["message"] = "WAITING: heavy busy" if waiting else ""
             cap.handle_thread("t3", thread, state, False)
-            exact(state["clocks"]["paused:paused-run"],
-                  {"paused": paused, "waiting_since": waiting_since})
+            clk = state["clocks"]["paused:paused-run"]
+            exact((clk["paused"], clk["waiting_since"]), (paused, waiting_since))
             exact(state["attempts"], 7)
-            exact(actions, [] if seconds <= 4500 else [
+            exact(actions, [] if seconds <= 2400 else [
                 ("t3mcp", "t3_thread_interrupt", {"threadId": "paused", "runId": "paused-run"})])
-            exact(state.get("parked", []), [] if seconds <= 4500 else ["paused"])
+            exact(state.get("parked", []), [] if seconds <= 2400 else ["paused"])
             expected_lines = [] if seconds <= 2400 else [
-                "- cap mis-sized 2026-11-15T00:40Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 10.0 min\n"] * 2
-            if seconds > 4500:
-                expected_lines += [
-                    "- cap hit 2026-11-15T01:15Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 45.0 min\n"] * 2
+                "- cap mis-sized 2026-11-15T00:40Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 10.0 min\n"] * 2 + [
+                "- cap hit 2026-11-15T00:40Z | t3 | ticket:fixture/repo#2:a1 | paused-run | 10.0 min | model-silence 10.0 min\n"] * 2
             exact([c.args[0] for c in logs().write.call_args_list], expected_lines)
     if failures:
         raise AssertionError("; ".join(failures))
@@ -5087,27 +5093,27 @@ def router_build():
         resolved, refusal = queue.with_model({"taskType": task_type})
         exact(refusal, None)
         exact(resolved["modelSelection"], expected)
-    # A payload that still names a direct `pi` Morph model is mapped, not refused.
-    for task_type, model, expected in [("standard", "morph/morph-dsv41flash", "task/standard"),
-                                       ("rca", "morph/morph-dsv41flash-1017", "task/rca"),
-                                       ("fix", "morph/morph-dsv41flash", "task/standard")]:
+    # MO-1447: an explicit direct `pi` Morph model is kept as given, not rewritten to the router.
+    for task_type, model in [("standard", "morph/morph-dsv41flash"),
+                             ("rca", "morph/morph-dsv41flash-1017"),
+                             ("fix", "morph/morph-dsv41flash")]:
         resolved, refusal = queue.with_model({"taskType": task_type,
                                               "modelSelection": {"instanceId": "pi", "model": model}})
         exact(refusal, None)
-        exact(resolved["modelSelection"], {"instanceId": "router", "model": expected})
-    # A router selection is accepted and resolved for the task type.
+        exact(resolved["modelSelection"], {"instanceId": "pi", "model": model})
+    # MO-1447: an explicit configured router route is preserved as supplied, not overwritten with the task default.
     resolved, refusal = queue.with_model({"taskType": "rca",
                                           "modelSelection": {"instanceId": "router", "model": "task/standard"}})
     exact(refusal, None)
-    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/rca"})
+    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/standard"})
     # A route the entry does not configure is refused, not silently defaulted.
     _, refusal = queue.with_model({"taskType": "standard",
                                    "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
     exact(refusal is not None, True)
-    # A model of another instance is not mapped to the router.
-    _, refusal = queue.with_model({"taskType": "standard",
-                                   "modelSelection": {"instanceId": "cursor", "model": "morph/morph-kimik31"}})
-    exact(refusal is not None, True)
+    # A model of another instance is kept as explicit selection, not mapped to the router (MO-1447).
+    resolved, refusal = queue.with_model({"taskType": "standard",
+                                          "modelSelection": {"instanceId": "cursor", "model": "morph/morph-kimik31"}})
+    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "cursor", "model": "morph/morph-kimik31"}))
     # The router entry is blocked only when every Morph identity it covers is.
     router = lane.model_list.router_entry("build")
     exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
@@ -5116,10 +5122,10 @@ def router_build():
           {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017", "pi:morph-kimik31", "pi:gemini-4-neon"})
     # The installer builds the hard route with both DeepSeek models, Kimi, then Antigravity Neon.
     exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31", "antigravity-acp/gemini-4-neon"])
-    # A review launch still refuses a builder model.
-    _, refusal = queue.with_model({"taskType": "review",
-                                   "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
-    exact(refusal is not None, True)
+    # MO-1447: an explicit model is kept for review launches too unless blocked or refused by guards.
+    resolved, refusal = queue.with_model({"taskType": "review",
+                                          "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
+    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "pi", "model": "morph/morph-dsv41flash"}))
 
 
 def router_blocked():
@@ -5840,8 +5846,9 @@ def provider_until():
             Path(scratch, model_list.BLOCKED_FILE).write_text(json.dumps({"blocked": {name: entry}}))
             return model_list.blocked_identities()
 
-    exact(key in blocked(key, {"by": "provider_block", "until": "2001-09-08T00:00:00Z"}), True)
-    exact(key in blocked(key, {"by": "provider_block", "until": "2001-09-10T00:00:00Z"}), True)
+    # MO-1447: expired blocks are dropped on read; active future blocks and recent manual blocks still block.
+    exact(key in blocked(key, {"by": "provider_block", "until": "2001-09-08T00:00:00Z"}), False)
+    exact(key in blocked(key, {"by": "provider_block", "until": "2099-09-10T00:00:00Z"}), True)
     exact(key in blocked(key, {"by": "manual"}), True)
     exact("gone:retired-model" in blocked("gone:retired-model", {"expires_at": 4102444800}), False)
 
@@ -5883,7 +5890,7 @@ def provider_until():
             probe.timeouts = timeouts
             return [name for name, _ in calls], stored.get(key, {}).get("blocked_at"), [label for name, label in calls if name != "t3_thread_read"]
 
-    lapsed = {"by": "provider_block", "until": "2001-09-08T00:00:00Z"}
+    lapsed = {"by": "provider_block", "until": "2099-09-08T00:00:00Z"}
     started = (0, json.dumps({"thread": {"threadId": "probe-1"}}))
     archived = ["t3_thread_launch", "t3_thread_read", "t3_thread_organize"]
     names, at, labels = probe(lapsed, started, ("completed", "ok"))
@@ -7241,14 +7248,17 @@ def close_check_card():
                     pass
                 else:
                     raise AssertionError("failed close check did not refuse")
-            exact((len(json.loads(board.read_text())["items"]), len(sends), len(comments)), (1, 0, 2))
+            # A mac-ops close-check card goes to the harness owner board, not Shyam's decisions board.
+            owner = Path(scratch, "mac-ops-owner.json")
+            exact((len(json.loads(owner.read_text())["items"]), len(json.loads(board.read_text())["items"]),
+                   len(sends), len(comments)), (1, 0, 0, 2))
             dry = argparse.Namespace(ref="shyamsivakumar/mac-ops#524", pr=12, head=head, gate_thread="g1", dry_run=True)
-            before = board.read_text()
+            before = owner.read_text()
             try:
                 ticket.cmd_close(dry)
             except ticket.Refuse:
                 pass
-            exact((board.read_text(), len(comments)), (before, 2))
+            exact((owner.read_text(), len(comments)), (before, 2))
             with patch.object(ticket.alarms, "route_update", return_value="failed"), contextlib.redirect_stderr(io.StringIO()):
                 try:
                     ticket.cmd_close(args)

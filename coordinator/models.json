@@ -7,7 +7,7 @@
         "model": "task/standard"
       },
       "vendor": "morph",
-      "maxConcurrent": 3,
+      "maxConcurrent": 12,
       "routes": {
         "quick": "standard",
         "chore": "standard",
@@ -56,7 +56,7 @@
         "model": "default"
       },
       "vendor": "cursor",
-      "maxConcurrent": 2
+      "maxConcurrent": 3
     },
     {
       "id": "terra",
@@ -65,7 +65,7 @@
         "model": "gpt-6.1-terra"
       },
       "vendor": "openai",
-      "maxConcurrent": 2,
+      "maxConcurrent": 3,
       "only": [
         "quick",
         "chore",
@@ -78,14 +78,14 @@
       "id": "sonnet",
       "selection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
       "vendor": "anthropic",
-      "maxConcurrent": 2,
+      "maxConcurrent": 3,
       "only": ["quick", "chore", "standard", "ui", "research"]
     },
     {
       "id": "carbon",
       "selection": {"instanceId": "antigravity", "model": "gemini-4-carbon"},
       "vendor": "google",
-      "maxConcurrent": 2,
+      "maxConcurrent": 3,
       "only": ["quick", "chore", "standard", "ui", "research"]
     },
     {
@@ -101,7 +101,7 @@
         ]
       },
       "vendor": "openai",
-      "maxConcurrent": 2,
+      "maxConcurrent": 4,
       "leads": [
         "rca",
         "risky",
@@ -139,7 +139,7 @@
       "id": "opus",
       "selection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"},
       "vendor": "anthropic",
-      "maxConcurrent": 2,
+      "maxConcurrent": 3,
       "leads": ["rca", "risky", "design", "hard"],
       "only": ["rca", "risky", "design", "hard"]
     }
@@ -158,7 +158,7 @@
         ]
       },
       "vendor": "openai",
-      "maxConcurrent": 2
+      "maxConcurrent": 4
     },
     {
       "id": "router",
@@ -167,7 +167,7 @@
         "model": "task/standard"
       },
       "vendor": "morph",
-      "maxConcurrent": 3,
+      "maxConcurrent": 12,
       "routes": {
         "quick": "standard",
         "chore": "standard",
@@ -216,19 +216,19 @@
         "model": "default"
       },
       "vendor": "cursor",
-      "maxConcurrent": 2
+      "maxConcurrent": 3
     },
     {
       "id": "sonnet",
       "selection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
       "vendor": "anthropic",
-      "maxConcurrent": 2
+      "maxConcurrent": 3
     },
     {
       "id": "carbon",
       "selection": {"instanceId": "antigravity", "model": "gemini-4-carbon"},
       "vendor": "google",
-      "maxConcurrent": 2
+      "maxConcurrent": 3
     }
   ],
   "review": [

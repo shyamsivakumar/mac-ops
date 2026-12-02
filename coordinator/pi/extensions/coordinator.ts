@@ -615,6 +615,72 @@ export function flushMirrors(): Promise<unknown> {
   return mirrorQueue;
 }
 
+// ---------- status ----------
+const STATUS_KEY = "coordinator-status";
+const STATUS_BIN = process.env.COORD_STATUS_BIN || path.join(HOME, ".local/bin/status_line.py");
+const STATUS_TIMEOUT_MS = posInt(process.env.COORD_STATUS_TIMEOUT_MS, 5000);
+const STATUS_MIN_MS = posInt(process.env.COORD_STATUS_MIN_MS, 60_000);
+const CONTINUE_PROMPT = "Continue.", AUTOCONTINUE_ON = process.env.COORD_AUTOCONTINUE !== "0" && process.env.COORD_TICK_RUN !== "1";
+const AUTOCONTINUE_MAX_STALLS = posInt(process.env.COORD_AUTOCONTINUE_MAX_STALLS, 3), AUTOCONTINUE_MAX_TURNS = posInt(process.env.COORD_AUTOCONTINUE_MAX_TURNS, 12);
+const AUTOCONTINUE_LOG = process.env.COORD_AUTOCONTINUE_LOG || path.join(HOME, ".local/state/coordinator/autocontinue.jsonl");
+const DECISION_QUEUE_MOD = process.env.COORD_DECISION_QUEUE_MOD || path.join(HOME, ".local/bin/decision_queue.py");
+const DQ_ENQUEUE_PY = "import importlib.util,json,sys; s=importlib.util.spec_from_file_location('decision_queue',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.enqueue(json.loads(sys.argv[2])),default=str))";
+type StatusSnapshot = { merges: number; open_prs_at_gate: number; round_cap_prs: number; stalled_attempts: number; blocked_providers: number; unreadable_lines: number; oldest_waiting_on_shyam: { id: string; age_minutes: number } | null };
+const nonNegInt = (v: any): number | null => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
+const cleanText = (s: string) => s.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
+
+function parseStatusLine(stdout: string): string {
+  const first = (stdout || "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+  return first.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
+}
+export function parseStatusJson(stdout: string): StatusSnapshot | null {
+  try {
+    const raw = JSON.parse(String(stdout || "").trim());
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const merges = nonNegInt(raw.merges), gate = nonNegInt(raw.open_prs_at_gate), roundCap = nonNegInt(raw.round_cap_prs), stalled = nonNegInt(raw.stalled_attempts);
+    if (merges === null || gate === null || roundCap === null || stalled === null) return null;
+    const ow = raw.oldest_waiting_on_shyam, oid = ow && typeof ow === "object" && typeof ow.id === "string" ? cleanText(ow.id).slice(0, 80) : "";
+    const oldest = oid && nonNegInt(ow.age_minutes) !== null ? { id: oid, age_minutes: ow.age_minutes } : null;
+    return { merges, open_prs_at_gate: gate, round_cap_prs: roundCap, stalled_attempts: stalled, blocked_providers: nonNegInt(raw.blocked_providers) ?? 0, unreadable_lines: nonNegInt(raw.unreadable_lines) ?? 0, oldest_waiting_on_shyam: oldest };
+  } catch { return null; }
+}
+const formatStatusLine = (s: StatusSnapshot): string => {
+  const o = s.oldest_waiting_on_shyam, wait = !o ? "none" : (() => { const h = Math.floor(o.age_minutes / 60), r = o.age_minutes % 60; return `${o.id}(${!h ? `${r}m` : (r ? `${h}h${r}m` : `${h}h`)})`; })();
+  return `merges=${s.merges} gate=${s.open_prs_at_gate} round_cap=${s.round_cap_prs} stalled=${s.stalled_attempts} blocked=${s.blocked_providers} waiting_shyam=${wait} unreadable=${s.unreadable_lines}`;
+};
+const readyWorkCount = (s: StatusSnapshot): number => s.open_prs_at_gate + s.round_cap_prs + s.stalled_attempts;
+const extractWorkRefs = (t: string): string[] => [...new Set(((t || "").match(/\b(?:[A-Z]{2,8}-\d+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+|(?:PR|issue|ticket)\s*#\d+)\b/gi) || []).map((x) => cleanText(x).replace(/\s+#/, "#")))].slice(0, 3);
+const describeReadyWork = (s: StatusSnapshot): string => [
+  s.stalled_attempts > 0 ? `stalled=${s.stalled_attempts}` : "", s.open_prs_at_gate > 0 ? `gate=${s.open_prs_at_gate}` : "",
+  s.round_cap_prs > 0 ? `round_cap=${s.round_cap_prs}` : "", s.oldest_waiting_on_shyam?.id ? `waiting=${s.oldest_waiting_on_shyam.id}` : "",
+].filter(Boolean).join(" ") || `ready=${readyWorkCount(s)}`;
+const IRREVERSIBLE_PATTERNS: Array<[string, RegExp]> = [
+  ["merge", /\b(?:merge|merging|land|landing|(?:be|get)\s+merged|merge[\s_-]?(?:authority|hold)|merge:shyam-review)\b/i],
+  ["push_to_main", /\b(?:push(?:ed|ing)?[`'"]?(?:\s+\S+){0,4}\s+(?:to\s+)?[`'"]?(?:[^\s`'"]+[:/])?(?:refs\/heads\/)?main(?=$|[\s`'".,!?;:)])|force[\s-]?push(?:ed|ing)?\b)/i],
+  ["close_issue", /\bclos(?:e|ing)\s+(?:(?:an?|the|this|these|all)\s+)?(?:issue|ticket|pr|pull\s+request)s?(?:\s*#\d+)?\b|\bclos(?:e|ing)\s+#\d+\b|\b(?:issue|ticket|pr|pull\s+request)s?(?:\s*#\d+)?\s+(?:be|get)\s+closed\b/i],
+  ["spend", /\b(?:spend(?:ing)?|budget|billing|credits?|pay(?:ing|ment)?)\b|\$\d+(?:\.\d+)?/i],
+  ["permissions", /\b(?:permissions?|grant(?:ing)?\s+access|elevat(?:e|ing)\s+privileges?|sudo|deny[\s_-]?rules?)\b/i],
+  ["delete_data", /\b(?:delet(?:e|ing)|(?:be|get)\s+deleted|wipe|wiping|purg(?:e|ing)|truncat(?:e|ing)|drop(?:ping)?\s+(?:the\s+)?(?:table|db|database)|rm\s+-[a-z]*r[a-z]*f?)\b/i],
+];
+const ASK_LINE_RE = /\?|\b(?:please\s+(?:approve|confirm|decide|advise|ok)|(?:do\s+you|would\s+you)\s+(?:approve|confirm|want|like)|ok(?:ay)?\s+to|go\s+ahead|proceed\s+with|permission\s+(?:to|required|needed)|(?:can|should|may)\s+(?:i|we)|(?:need(?:s|ed)?|awaiting)\s+(?:your\s+|shyam['’]?s\s+)?(?:ok|approval|permission|confirmation|decision|sign-?off)|decision\s+(?:needed|required)|waiting\s+(?:on|for)\s+shyam|without\s+(?:your|shyam['’]?s)\s+(?:ok|approval))\b/i;
+const DIRECT_ASK_RE = /(?:^|\n)\s*shyam[,:]|\(recommended:|\b(?:please\s+(?:approve|confirm|decide)|do\s+you\s+(?:approve|confirm)|ok(?:ay)?\s+to\s+(?:proceed|go\s+ahead)|go\s+ahead|(?:can|should|may)\s+(?:i|we)\s+(?:proceed|go\s+ahead)|permission\s+(?:to|required|needed)|needs?\s+shyam|waiting\s+(?:on|for)\s+shyam|decision\s+(?:needed|required)|(?:need(?:s|ed)?|awaiting)\s+(?:your\s+|shyam['’]?s\s+)?(?:ok|approval|permission|confirmation|decision|sign-?off))\b/i;
+export function detectIrreversibleAsk(text: string): string | null {
+  const s = (text || "").trim();
+  if (!s) return null;
+  const direct = DIRECT_ASK_RE.test(s), chunks = s.split(/\n+|(?<=[.!?])\s+/);
+  for (const [kind, re] of IRREVERSIBLE_PATTERNS) if ((direct && re.test(s)) || chunks.some((c) => re.test(c) && ASK_LINE_RE.test(c))) return kind;
+  return null;
+}
+const logAutoContinue = (entry: Record<string, any>): void => {
+  try { fs.mkdirSync(path.dirname(AUTOCONTINUE_LOG), { recursive: true }); fs.appendFileSync(AUTOCONTINUE_LOG, JSON.stringify({ ts: Date.now() / 1000, ...entry }) + "\n"); } catch {}
+};
+
+function hasStatusUi(ctx: any): boolean {
+  if (!ctx || ctx.hasUI === false) return false;
+  if (ctx.mode && ctx.mode !== "tui" && ctx.mode !== "rpc") return false;
+  return typeof ctx.ui?.setStatus === "function";
+}
+
 // ---------- wake ----------
 const WAKE_MIN = Number(process.env.COORD_WAKE_MIN || 30);
 const TICK_PROMPT = process.env.COORD_TICK_PROMPT ||
@@ -650,7 +716,7 @@ export default function (pi: any) {
 
   const touch = (_e: any, ctx: any) => { lastActivity = Date.now(); if (ctx) ctxRef = ctx; };
   pi.on("session_start", touch);
-  pi.on("agent_start", touch);
+  pi.on("agent_start", (e: any, ctx: any) => { touch(e, ctx); settleGen += 1; });
   pi.on("input", touch);
 
   // The newest user input, which names the mirror, and the prompt that
@@ -661,18 +727,27 @@ export default function (pi: any) {
   let runPrompt = "";
   // The custom message that started a run with no prompt of its own.
   let runCustom: CustomMessage = undefined;
+  let lastAssistantText = "", settleGen = 0, noProgress = 0, continueTurns = 0, parkedWork = "", parkInFlight = false;
+  let prevContinue: { ready: number; merges: number } | null = null, pendingContinue: { ctx: any; settleId: number; msgText: string } | undefined, dqChild: any;
+  const resetAutoContinue = () => { prevContinue = null; noProgress = 0; continueTurns = 0; parkedWork = ""; };
+  const isAutoPrompt = (t: string) => { const s = t.trim(); return s === CONTINUE_PROMPT || s === TICK_PROMPT; };
   pi.on("input", (event: any) => {
     if (typeof event?.text === "string" && event.text.trim()) {
       latestInput = event.text;
       recordApprovals(event.text);
+      settleGen += 1;
+      if (!isAutoPrompt(event.text)) resetAutoContinue();
     }
   });
   pi.on("before_agent_start", (event: any) => {
+    lastAssistantText = "";
+    settleGen += 1;
     if (event?.messageType === "user" && typeof event.prompt === "string" && event.prompt.trim()) {
       runPrompt = event.prompt;
       latestInput = event.prompt;
       runCustom = undefined;
       recordApprovals(event.prompt);
+      if (!isAutoPrompt(event.prompt)) resetAutoContinue();
       return;
     }
     // A run that no user message started (a custom message such as a
@@ -683,12 +758,14 @@ export default function (pi: any) {
       runPrompt = "";
       latestInput = "";
       runCustom = event.message as CustomMessage;
+      resetAutoContinue();
       return;
     }
     if (event?.messageType) {
       runPrompt = "";
       latestInput = "";
       runCustom = undefined;
+      resetAutoContinue();
     }
   });
 
@@ -699,6 +776,7 @@ export default function (pi: any) {
     // Only the interactive coordinator session mirrors. A headless tick run
     // (pi -p) is not a coordinator turn Shyam is watching.
     if (ctx?.mode && ctx.mode !== "tui") return;
+    lastAssistantText = text;
     const mirror = mirrorText(latestInput || runPrompt, text, runCustom);
     if (!mirror) return;
     // Fire and forget: the turn never waits on the relay.
@@ -723,18 +801,125 @@ export default function (pi: any) {
     handler: async (_args: string, ctx: any) => { await ctx.reload(); return; },
   });
 
+  let statusCtx: any;
+  let lastStatus = "";
+  let lastStatusAt = 0;
+  let statusInFlight = false;
+  let statusPending = false;
+  let statusGen = 0;
+  let statusChild: any;
+  let closed = false;
+
+  const setFooterStatus = (text: string) => {
+    if (closed || !hasStatusUi(statusCtx)) return;
+    try { statusCtx.ui.setStatus(STATUS_KEY, text); } catch {}
+  };
+
+  function enqueueStuckWork(snap: StatusSnapshot, statusKey: string, work: string, baseLine: string): void {
+    if (parkInFlight) return;
+    parkInFlight = true;
+    const gen = statusGen, item = {
+      subject: `autocontinue-stuck:${statusKey.replace(/\s+/g, ",")}`, category: "merge_hold", group: "autocontinue",
+      title: `Auto-continue stuck after ${AUTOCONTINUE_MAX_STALLS} tries without progress: ${work}`,
+      default: "hold", deadline: Math.floor(Date.now() / 1000) + 86_400, options: ["Hold and inspect", "Resume auto-continue"],
+    };
+    const child = execFile("python3", ["-c", DQ_ENQUEUE_PY, DECISION_QUEUE_MOD, JSON.stringify(item)],
+      { timeout: STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
+        if (dqChild === child) dqChild = undefined;
+        parkInFlight = false;
+        if (closed || gen !== statusGen) return;
+        let st = ""; if (!err) { try { st = String(JSON.parse(String(stdout || "").trim())?.status || ""); } catch {} }
+        const ok = st === "queued" || st === "duplicate" || st === "fallback";
+        if (ok) parkedWork = statusKey;
+        logAutoContinue(!ok
+          ? { action: "park_failed", subject: item.subject, work, error: cleanText(String(err?.message || err || "invalid enqueue response")).slice(0, 120) }
+          : { action: st === "fallback" ? "parked_fallback" : "parked", status: st, subject: item.subject, work, ready: readyWorkCount(snap), merges: snap.merges, stalls: noProgress });
+        setFooterStatus(!ok ? `${baseLine} (auto-continue stopped: decision_queue failed)` : `${baseLine} (auto-continue parked${st === "fallback" ? " via fallback" : ""}: ${work})`);
+      });
+    dqChild = child;
+  }
+  function evaluateAutoContinue(snap: StatusSnapshot, baseLine: string, ctx: any, settleId: number, msgText: string): void {
+    if (!wakeOn || settleId !== settleGen) { logAutoContinue({ action: "skip", reason: !wakeOn ? "wake_off" : "superseded" }); return; }
+    let busy = false; try { busy = ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true; } catch { busy = true; }
+    if (busy) { logAutoContinue({ action: "skip", reason: "busy_or_pending" }); return; }
+    const ready = readyWorkCount(snap);
+    if (ready <= 0) { resetAutoContinue(); logAutoContinue({ action: "skip", reason: "no_ready_work", ready: 0, merges: snap.merges }); return; }
+    const statusKey = describeReadyWork(snap), work = [...extractWorkRefs(msgText), statusKey].join(" ");
+    const progressed = prevContinue === null || ready < prevContinue.ready || snap.merges > prevContinue.merges;
+    if (parkedWork === statusKey && !progressed) { logAutoContinue({ action: "skip", reason: "already_parked", ready, merges: snap.merges, work }); return; }
+    let reason = "";
+    if (progressed && continueTurns < AUTOCONTINUE_MAX_TURNS) {
+      reason = prevContinue === null ? "ready_work" : "gate_pass"; prevContinue = { ready, merges: snap.merges }; noProgress = 0; parkedWork = "";
+    } else {
+      prevContinue = { ready, merges: snap.merges }; noProgress += 1;
+      if (noProgress < AUTOCONTINUE_MAX_STALLS && continueTurns < AUTOCONTINUE_MAX_TURNS) reason = "gate_retry";
+    }
+    if (reason) {
+      continueTurns += 1; logAutoContinue({ action: "continue", reason, ready, merges: snap.merges, stalls: noProgress, work });
+      settleGen += 1; lastActivity = Date.now(); pi.sendUserMessage(CONTINUE_PROMPT); return;
+    }
+    logAutoContinue({ action: "skip", reason: "gate_cap_parked", ready, merges: snap.merges, stalls: noProgress, work });
+    if (parkedWork !== statusKey) enqueueStuckWork(snap, statusKey, work, baseLine);
+  }
+
+  function refreshStatus(ctx: any, force: boolean, settleId = 0, msgText = ""): void {
+    if (closed) return;
+    if (hasStatusUi(ctx)) statusCtx = ctx;
+    const checkContinue = settleId > 0;
+    if (!checkContinue && !hasStatusUi(statusCtx)) return;
+    const now = Date.now();
+    if (!force && lastStatusAt > 0 && now >= lastStatusAt && now - lastStatusAt < STATUS_MIN_MS) return;
+    if (statusInFlight) {
+      if (force) { statusPending = true; if (checkContinue) pendingContinue = { ctx, settleId, msgText }; }
+      return;
+    }
+    statusInFlight = true;
+    lastStatusAt = now;
+    const gen = statusGen;
+    const child = execFile(STATUS_BIN, ["--json"], { timeout: STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
+      if (statusChild === child) statusChild = undefined;
+      if (closed || gen !== statusGen) return;
+      statusInFlight = false;
+      const rawOut = String(stdout || ""), snap = err ? null : parseStatusJson(rawOut);
+      const line = snap ? formatStatusLine(snap) : (err ? "" : parseStatusLine(rawOut));
+      if (checkContinue && !snap) {
+        const why = err ? ((err as any).killed ? "status_line timed out" : "status_line failed") : "status_line invalid json";
+        setFooterStatus(`${lastStatus || "status unavailable"} (stale; no auto-continue: ${why})`);
+        logAutoContinue({ action: "skip", reason: "status_line_failed", detail: why });
+      } else if (line) {
+        lastStatus = line;
+        setFooterStatus(line);
+        if (checkContinue && snap) evaluateAutoContinue(snap, line, ctx, settleId, msgText);
+      } else {
+        setFooterStatus(lastStatus ? `${lastStatus} (stale)` : "status unavailable (stale)");
+      }
+      if (statusPending) {
+        const pc = pendingContinue; statusPending = false; pendingContinue = undefined;
+        refreshStatus(pc?.ctx || statusCtx, true, pc && pc.settleId === settleGen ? pc.settleId : 0, pc?.msgText || "");
+      }
+    });
+    statusChild = child;
+  }
+
   pi.on("agent_settled", async (event: any, ctx: any) => {
     touch(event, ctx);
-    if (!ctx?.mode || ctx.mode === "tui") reloadIfChanged();
+    if ((!ctx?.mode || ctx.mode === "tui") && reloadIfChanged()) return;
+    if (!wakeOn || !AUTOCONTINUE_ON || (ctx?.mode && ctx.mode !== "tui")) { refreshStatus(ctx, true); return; }
+    const msgText = lastAssistantText || assistantText(event?.lastMessage || event?.message);
+    const askKind = detectIrreversibleAsk(msgText);
+    if (askKind) { resetAutoContinue(); logAutoContinue({ action: "skip", reason: "irreversible_ask", kind: askKind }); refreshStatus(ctx, true); return; }
+    refreshStatus(ctx, true, ++settleGen, msgText);
   });
 
   function arm() {
     clearInterval(timer);
     timer = setInterval(() => {
-      if (!wakeOn || !ctxRef) return;
+      if (!ctxRef) return;
       try {
         if (!ctxRef.isIdle() || ctxRef.hasPendingMessages()) return;
       } catch { return; }
+      refreshStatus(ctxRef, false);
+      if (!wakeOn) return;
       if (reloadIfChanged()) return;
       if (Date.now() - lastActivity < WAKE_MIN * 60_000) return;
       lastActivity = Date.now();
@@ -742,19 +927,35 @@ export default function (pi: any) {
     }, 60_000);
     timer.unref?.();
   }
-  pi.on("session_start", () => { arm(); try { if (!pi.getSessionName?.()) pi.setSessionName("Pi - Coordinator"); } catch {} });
-  pi.on("session_shutdown", () => clearInterval(timer));
+  pi.on("session_start", (_e: any, ctx: any) => {
+    closed = false;
+    refreshStatus(ctx || ctxRef, true);
+    arm();
+    try { if (!pi.getSessionName?.()) pi.setSessionName("Pi - Coordinator"); } catch {}
+  });
+  pi.on("session_shutdown", () => {
+    closed = true;
+    statusGen += 1;
+    statusInFlight = false;
+    statusPending = false;
+    statusCtx = undefined;
+    clearInterval(timer);
+    statusChild?.kill();
+    statusChild = undefined;
+    settleGen += 1; pendingContinue = undefined; parkInFlight = false; resetAutoContinue();
+    dqChild?.kill(); dqChild = undefined;
+  });
 
   pi.registerCommand("tick", {
     description: "Run one coordinator tick now",
-    handler: async () => { lastActivity = Date.now(); pi.sendUserMessage(TICK_PROMPT); },
+    handler: async () => { lastActivity = Date.now(); resetAutoContinue(); pi.sendUserMessage(TICK_PROMPT); },
   });
   pi.registerCommand("wake", {
     description: "Auto-wake: /wake on | off | status",
     handler: async (args: string, ctx: any) => {
       const a = (args || "").trim();
       if (a === "on") wakeOn = true;
-      if (a === "off") wakeOn = false;
+      if (a === "off") { wakeOn = false; settleGen += 1; resetAutoContinue(); }
       ctx.ui.notify(`auto-wake ${wakeOn ? "on" : "off"}, every ${WAKE_MIN} min when idle`, "info");
     },
   });
