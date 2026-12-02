@@ -52,7 +52,7 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.replace(lane.model_list, "in_order", return_value=MODELS)
         self.blocked = self.replace(lane.model_list, "blocked_identities", return_value=set())
         for name in ("watchdog", "drift_ff", "settle_merged_prs", "settle_idle_completed", "busy",
-                     "recover_dead_runs", "check_experiments", "check_verify_fixes", "stall_markers", "start_next"):
+                     "recover_dead_runs", "check_experiments", "check_verify_fixes", "stall_markers", "start_next", "unstick"):
             self.replace(lane, name, return_value={} if name == "stall_markers" else "")
         self.replace(lane, "board_snapshot", return_value=self.snapshot)
 
@@ -71,6 +71,8 @@ class LaneResendAndFloorProof(unittest.TestCase):
 
     def thread_read(self, tool, args):
         if tool == "t3_thread_list":
+            if args.get("projectId"):
+                return {"threads": []}
             self.assertTrue(args["allProjects"])
             self.assertFalse(args["includeSubagents"])
             return self.page
@@ -79,6 +81,7 @@ class LaneResendAndFloorProof(unittest.TestCase):
 
     def launched(self, launch, thread_id, status):
         self.receipts[launch["clientRequestId"]] = thread_id
+        self.receipts[f"model:{thread_id}"] = launch["modelSelection"]
         self.threads[thread_id] = {"threadId": thread_id, "status": status, **launch["modelSelection"]}
 
     def run_pass(self):
@@ -144,16 +147,72 @@ class LaneResendAndFloorProof(unittest.TestCase):
             self.pr(n)
         self.page = {"total": 5, "threads": [{"threadId": str(n), "model": "fixer-a",
                                              "providerInstanceId": "fixture"} for n in range(5)]}
-        self.queue.write_text(json.dumps({"items": [{"tool": "t3_thread_launch", "args": {"taskType": "fix",
-                         "modelSelection": MODELS[1]["selection"]}} for _ in range(2)]}))
+        self.queue.write_text(json.dumps({"items": [{"id": n, "tool": "t3_thread_launch", "args": {"taskType": "fix",
+                         "modelSelection": MODELS[1]["selection"]}} for n in range(2)]}))
         self.run_pass()
         self.assertEqual([job["modelSelection"]["model"] for job in self.launches], ["fixer-b"] * 3)
         self.events.assert_any_call("floor_topup", "lane", live=5, queued=2, dispatched=3, floor=10)
 
     def test_bad_live_counts_skip_topup(self):
-        self.pr(20)
+        self.pr(20, repo=SRW)
         self.page = {"threads": [], "total": None}
         self.assertIn("FLOOR TOPUP skipped: cannot read live counts", self.run_pass())
+        self.assertEqual(self.launches, [])
+
+    def test_regular_fixes_continue_when_the_floor_is_occupied_or_unreadable(self):
+        self.pr(20)
+        self.pr(21, repo=SRW)
+        self.page = {"total": 9, "threads": [{"threadId": str(n)} for n in range(9)]}
+        self.queue.write_text(json.dumps({"items": [], "reserved": {"42": 1},
+                                         "reservedThreads": {"42": "launch:not-in-thread-list"}}))
+        self.run_pass()
+        self.assertEqual([job["projectId"] for job in self.launches], ["alpha"])
+        self.assertNotIn("floor_topup", [call.args[0] for call in self.events.call_args_list])
+        self.launched(self.launches[0], "original", "completed")
+        self.page = None
+        self.run_pass()
+        self.assertEqual([job["modelSelection"]["model"] for job in self.launches], ["fixer-a", "fixer-b"])
+
+    def test_receipt_only_original_and_dropped_replacement(self):
+        self.pr(20)
+        self.launched({"clientRequestId": f"fix:{REPO}#20:{HEAD}", "modelSelection": MODELS[0]["selection"]},
+                      "external-fixer", "running")
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertEqual(self.launches, [])
+        self.threads["external-fixer"]["status"] = "failed"
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.queue.write_text('{"items": [], "failed": [{"id": 1}]}')
+        for _ in range(2):
+            self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.card.assert_called_once()
+        self.assertEqual(len(self.launches), 1)
+
+    def test_cleared_conflict_on_same_head_is_skipped(self):
+        pr = self.pr(20, mergeable="CONFLICTING")
+
+        def list_after_resolution(tool, args):
+            pr["mergeable"] = "MERGEABLE"
+            return self.thread_read(tool, args)
+
+        self.lane.t3.side_effect = list_after_resolution
+        self.assertIn("PR check already passed", self.run_pass())
+        self.assertEqual(self.launches, [])
+
+    def test_review_threads_without_receipts_do_not_consume_the_floor(self):
+        self.pr(21, repo=SRW)
+        self.page = {"threads": [{"threadId": str(n), "title": f"Gate review {n}"} for n in range(10)], "total": 10}
+        self.run_pass()
+        self.events.assert_any_call("floor_topup", "lane", live=0, queued=0, dispatched=1, floor=10)
+
+    def test_amp_resend_excludes_original_route_and_effective_model(self):
+        self.pr(20)
+        route = {"id": "router", "selection": {"instanceId": "router", "model": "task/standard"}}
+        self.lane.model_list.in_order.return_value = [route]
+        self.replace(self.lane.orb_bridge, "amp_model", return_value=("morph/fixer-a", None))
+        self.launched({"clientRequestId": f"fix:{REPO}#20:{HEAD}", "modelSelection": route["selection"]},
+                      "T-original", "completed")
+        self.threads["T-original"]["model"] = "morph/fixer-a"
+        self.assertIn("no eligible fix model", self.lane.act_on_pr(REPO, 20, self.ledger))
         self.assertEqual(self.launches, [])
 
     def test_head_change_before_dispatch_skips_stale_work(self):
