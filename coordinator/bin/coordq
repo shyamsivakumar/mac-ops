@@ -76,6 +76,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
+import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
 TASK_TYPES = BUILD_TASK_TYPES + ("fix", "review", "panel")
@@ -607,8 +608,7 @@ def entry_at_cap(entry, active_counts):
     return limit is not None and model_list.load_of(entry, active_counts) >= limit
 
 
-def rebalance_launch_args(args, active_counts, *, project_out=None):
-    """Spread unpinned build/fix launches and reroute blocked or at-cap selections; return None if all are at cap."""
+def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusal=False):
     task_type = args.get("taskType")
     if task_type not in BUILD_TASK_TYPES and task_type != "fix":
         return args
@@ -621,18 +621,17 @@ def rebalance_launch_args(args, active_counts, *, project_out=None):
     allowed = model_list.find(selection, (list_name,)) if selection else None
     unsupported = allow is not None and selection is not None and not orb_bridge.supports_selection(selection, list_name=list_name)
     blk = model_list.blocked_identities(table=None) if selection else set(); sel_blocked = bool(selection) and (model_list.identity(selection) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)))
-    if not selection and (reused := pr_builder_selection(args, task_type, allow=allow)): return {**args, "modelSelection": reused}
-    if selection and (sel_blocked or unsupported): log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp"); return None
-    if selection: return None if allowed is not None and entry_at_cap(allowed, active_counts) else args
+    at_cap = allowed is not None and entry_at_cap(allowed, active_counts)
+    if selection and not (after_refusal and (sel_blocked or unsupported or at_cap)):
+        if sel_blocked or unsupported:
+            log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp")
+            return None
+        return None if at_cap else args
+    if not after_refusal and (reused := pr_builder_selection(args, task_type, allow=allow)):
+        return {**args, "modelSelection": reused}
     alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
     if alt is None or entry_at_cap(alt, active_counts):
         return None
-    if allowed and alt["id"] == allowed["id"]:
-        return args
-    if allowed or unsupported or sel_blocked:
-        src = allowed["id"] if allowed else (model_list.identity(selection) or selection)
-        reason = "not available on Amp" if unsupported else ("blocked" if sel_blocked else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}")
-        log(f"rerouted {task_type} launch from {src} ({reason}) to {alt['id']}")
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
@@ -1289,40 +1288,41 @@ def reviewer_cooling(selection):
 
 
 def handle_build_launch_failure(item, failed_selection, failure, active_counts):
-    """Cool or block a build/fix provider on launch rate-limit/overload/quota failure and pick the next healthy subscription."""
     task_type = item["args"].get("taskType")
-    if task_type not in BUILD_TASK_TYPES and task_type != "fix":
-        return
-    if not isinstance(failed_selection, dict):
-        return
+    if task_type not in BUILD_TASK_TYPES + ("fix",) or not model_shape_ok(failed_selection):
+        return False
     payload = {"error": failure} if isinstance(failure, str) else failure
     q_word = quota_failure(payload)
     r_word = None if q_word else rate_limit_failure(payload)
-    if not q_word and not r_word:
-        return
+    reset = route.header_reset(failure, time.time())
+    if reset is None and (q_word or r_word):
+        reset = reported_reset(payload)
+    if not q_word and not r_word and reset is None:
+        return False
     list_name = task_list(task_type)
-    identities = sorted(model_list.selection_identities(failed_selection, list_name))
     key = item["args"].get("clientRequestId") or f"item:{item['id']}"
-    for ident in identities:
-        sel = model_list.selection_of(ident)
-        if q_word:
-            model_list.block_provider(sel, time.time() + PROVIDER_BLOCK_SECONDS, reason=q_word)
-            log(f"blocked provider {ident} for 1h: {q_word}")
-            journal.emit("provider_blocked", "coordq", provider=ident, reason=q_word,
-                         seconds=PROVIDER_BLOCK_SECONDS, **journal.parse_request_id(key))
+    for ident in sorted(model_list.selection_identities(failed_selection, list_name)):
+        selection = model_list.selection_of(ident)
+        if reset is not None:
+            model_list.block_provider(selection, reset, reason="reported reset")
+            log(f"provider {ident} exhausted until {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(reset))} (reported by the refusal)")
+            journal.emit("provider_exhausted", "coordq", provider=ident, reset_at=reset,
+                         **journal.parse_request_id(key))
+        elif q_word:
+            block_quota_provider(selection, payload, key)
         else:
-            delay = model_list.cool_provider(sel, reason=r_word)
+            delay = model_list.cool_provider(selection, reason=r_word)
             log(f"cooled provider {ident} for {int(delay or 0)}s: {r_word}")
             journal.emit("provider_rate_limited", "coordq", provider=ident, reason=r_word,
                          seconds=int(delay or 0), **journal.parse_request_id(key))
-    nxt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts,
-                                     allow=amp_allow(item["args"], task_type))
+    nxt = route.on_refusal(failed_selection, task_type, list_name,
+                           active_counts=active_counts, allow=amp_allow(item["args"], task_type))
     if nxt is None:
-        return
-    next_sel = model_list.selection_for(nxt, task_type)
-    if not model_list.same_selection(next_sel, failed_selection):
-        item["args"]["modelSelection"] = next_sel
+        item["args"].pop("modelSelection", None)
+    else:
+        item["args"]["modelSelection"] = model_list.selection_for(nxt, task_type)
         log(f"build retry #{item['id']}: switched from {model_list.identity(failed_selection)} to {nxt['id']}")
+    return True
 
 
 def drain():
@@ -1412,12 +1412,17 @@ def _drain_loop(q_lock):
         item, steps, saturated = None, None, 0
         for candidate in candidates:
             try:
-                raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"])}
-                       for s in candidate.get("pre", []) + [{"tool": candidate["tool"], "args": candidate["args"]}]]
+                raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"]),
+                        "afterRefusal": s.get("afterRefusal", False)}
+                       for s in [*candidate.get("pre", []), candidate]]
                 resolved = []
                 for s in raw:
                     proj = []
-                    resolved.append({**s, "args": rebalance_launch_args(s["args"], active_counts, project_out=proj), "project": proj[0] if proj else None} if s["tool"] == "t3_thread_launch" else s)
+                    if s["tool"] == "t3_thread_launch":
+                        args = rebalance_launch_args(s["args"], active_counts, project_out=proj,
+                                                     after_refusal=s.get("afterRefusal", False))
+                        s = {**s, "args": args, "project": proj[0] if proj else None}
+                    resolved.append(s)
             except model_list.ModelsError as e:
                 log(f"#{candidate['id']} not started, the model files cannot be read: {e}")
                 return
@@ -1460,7 +1465,7 @@ def _drain_loop(q_lock):
             set_action_key_state(queue, item["actionKey"], "reserved", item["id"])
         save(queue)
         code, out = 0, ""
-        failed_selection = None
+        refused_step = None
         item_id = item["id"]
         for index, (key, step) in enumerate(zip(keys, steps)):
             if index > 0 and _drain_expired():
@@ -1516,7 +1521,8 @@ def _drain_loop(q_lock):
                 log(f"#{item['id']} not started, the model files cannot be read: {call_err}")
                 return
             if code != 0:
-                failed_selection = step["args"].get("modelSelection") if step["tool"] == "t3_thread_launch" else None
+                if attempt and attempt.get("rejected"):
+                    refused_step = step
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
                     queue["reservedThreads"].pop(unused, None)
@@ -1608,6 +1614,18 @@ def _drain_loop(q_lock):
                 save(queue)
                 log(f"gate #{item['id']}: waiting for reviewer cooldown")
                 return
+            if refused_step is not None and not (request_id or "").startswith("gate:"):
+                target = (item.get("pre") or [item])[0]
+                actual = refused_step["args"]
+                retry = {"id": item_id, "args": {**target["args"], "taskType": actual.get("taskType")}}
+                if handle_build_launch_failure(retry, actual.get("modelSelection"), out, active_counts):
+                    target.update(args=retry["args"], afterRefusal=True)
+                    save(queue)
+                    journal_item("launch_deferred", item, model=actual["modelSelection"]["model"],
+                                 reason="provider refusal", tries=item.get("attempts", 0))
+                    if _drain_expired():
+                        return
+                    continue
             item["attempts"] = item.get("attempts", 0) + 1
             item["last_error"] = out[:200]
             if request_id and request_id.startswith("gate:"):
@@ -1621,8 +1639,6 @@ def _drain_loop(q_lock):
                     log(f"gate retry {key}: {model['model']}")
                 else:
                     item["attempts"] = MAX_ATTEMPTS
-            else:
-                handle_build_launch_failure(item, failed_selection or item["args"].get("modelSelection"), out, active_counts)
             save(queue)
             log(f"FAILED #{item['id']} attempt {item['attempts']}: {out[:200]}")
             journal_item("launch_failed", item, tries=item["attempts"], error=out[:200])
