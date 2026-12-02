@@ -590,17 +590,22 @@ def run_proof_on_main(rcfg, body, repo_dir):
         re.compile(spec["signature"])
     except re.error as e:
         raise Refuse(f"the expected red signature is not a valid regex: {e}")
-    fetch = subprocess.run(["git", "-C", repo_dir, "fetch", "origin", "main"], capture_output=True, text=True)
+    try:
+        fetch = subprocess.run(["git", "-C", repo_dir, "fetch", "origin", "main"],
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refuse(f"cannot fetch origin/main in {repo_dir}: {e}") from e
     if fetch.returncode:
         raise Refuse(f"cannot fetch origin/main in {repo_dir}: {fetch.stderr.strip()[-200:]}")
-    fd, record = tempfile.mkstemp(prefix="proof-record-")
-    os.close(fd)
     try:
-        result = proof_run.run("red", repo_dir, "origin/main", spec["cmd"], spec["signature"], record)
-        with open(record, encoding="utf-8") as handle:
-            tail = handle.read()[-600:]
-    finally:
-        os.unlink(record)
+        with tempfile.TemporaryDirectory(prefix="proof-record-") as directory:
+            record = os.path.join(directory, "red.md")
+            result = proof_run.run("red", repo_dir, "origin/main", spec["cmd"], spec["signature"], record)
+            with open(record, encoding="utf-8") as handle:
+                tail = handle.read()[-600:]
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+        detail = getattr(e, "stderr", None) or str(e)
+        raise Refuse(f"cannot run proof on origin/main: {detail.strip()[-200:]}") from e
     if result["state"] == "red":
         return "red"
     if result["exit"] == 0:
@@ -712,6 +717,42 @@ def cmd_open(a):
     journal.emit("ticket_opened", "ticket", repo=repo, ticket=int(number) if number.isdigit() else None,
                  key=key, labels=labels, proof=proof, proofSha=proof_sha)
     print(json.dumps({"repo": repo, "key": key, "title": title, "labels": labels, "proof": proof, "url": url}))
+
+
+def cmd_rescope(a):
+    from orb_bridge import _coordq
+
+    repo, number = parse_ref(a.ref)
+    rcfg = repo_config(load_config(), repo)
+    if not rcfg.get("proofOnOpen"):
+        raise Refuse(f"{repo} does not check proofs on ticket open")
+    ref = f"{repo}#{number}"
+    with with_ticket_lock(repo, number):
+        try:
+            issue = gh_json(["api", f"repos/{repo}/issues/{number}"], fresh=True)
+        except (GhError, OSError, ValueError) as e:
+            raise Refuse(f"cannot read ticket {ref}: {e}") from e
+        if not isinstance(issue, dict) or "pull_request" in issue or not isinstance(issue.get("body"), str):
+            raise Refuse(f"{ref} must be a ticket with a readable body")
+        author = issue.get("user")
+        login = gh(["api", "user", "-q", ".login"], fresh=True).strip()
+        if not login or not isinstance(author, dict) or author.get("login") != login:
+            raise Refuse("the ticket must be by the signed-in account")
+        body = issue["body"]
+        if run_proof_on_main(rcfg, body, None) != "red":
+            raise Refuse("rescope needs a proof command that is red on origin/main")
+        proof_sha = hashlib.sha256(proof_run.parse_body(body)["cmd"].encode()).hexdigest()
+        try:
+            red, previous_sha = _coordq().opened_proof(repo, number)
+        except (OSError, UnicodeError) as e:
+            raise Refuse(f"cannot read the previous proof for {ref}: {e}") from e
+        if red and previous_sha == proof_sha:
+            print(f"the proof for {ref} is already recorded")
+            return
+        if journal.emit("proof_rescoped", "ticket", repo=repo, ticket=number,
+                        proofSha=proof_sha, previousSha=previous_sha) is None:
+            raise Refuse(f"cannot record the new proof for {ref}")
+    print(f"recorded the new proof for {ref} after it failed on origin/main")
 
 
 def cmd_list(a):
@@ -1884,7 +1925,7 @@ def with_ticket_lock(repo, n):
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise Refuse("another ticket start for this issue is running")
+        raise Refuse("another ticket operation for this issue is running")
     return f
 
 
@@ -2938,6 +2979,9 @@ def main():
     s.add_argument("--dry-run", action="store_true", help="print the title this would use and stop")
     s.add_argument("--repo-dir", help="checkout that holds origin/main for the proof run (overrides the repo checkout in tickets.json)")
     s.set_defaults(fn=cmd_open)
+    s = sub.add_parser("rescope", help="record a changed proof after it fails on origin/main")
+    s.add_argument("ref", help="the ticket to rescope, owner/repo#number")
+    s.set_defaults(fn=cmd_rescope)
     s = sub.add_parser("list")
     s.add_argument("--json", action="store_true")
     s.add_argument("--fresh", action="store_true")
