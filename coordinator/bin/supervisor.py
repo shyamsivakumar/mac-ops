@@ -2,12 +2,14 @@
 import argparse, fcntl, json, math, os, re, runpy, sys, time
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
+import claims as claim_board
 import decision_queue, journal
+from pr_refs import pr_ticket_refs
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
 REPEAT_STUCK, TS_MAX = 3, 10 ** 18
 MERGED = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 CLOSED, ASK = frozenset(("ticket_closed",)), frozenset(("merge_held", "approval_wait_started"))
-PROGRESS = frozenset(("attempt_started", "ticket_started", "fix_sent", "launched", "gate_verdict", "pr_new_head", "attempt_ended"))
+PROGRESS = claim_board.PROGRESS
 READY, START = frozenset(("ticket_opened", "assigned", "attempt_ended")), frozenset(("ticket_started", "attempt_started"))
 MONTH = re.compile(r"^events-\d{4}-\d{2}\.jsonl$")
 def cursor_path(path=None):
@@ -33,7 +35,93 @@ def learned_stuck_limit(rows, kind=None):
                 gaps.append(gap)
     return sorted(gaps)[math.ceil(len(gaps) * 0.95) - 1] if gaps else math.inf
 
-def pass_once(queue_path, recover, *, log, now=None):
+def _open_refs(repo, prs):
+    return {int(number) for pr in prs if pr.get("state", "open") == "open"
+            for number in pr_ticket_refs(pr.get("title"), pr.get("body"), repo)}
+
+def claim_actions(rows, claims, prs, *, now=None, inactive=None):
+    now = time.time() if now is None else now
+    latest, closed, types, running = {}, {}, {}, {}
+    rows = sorted((row for row in rows if row["ts"] <= now), key=lambda row: row["ts"])
+    for row in rows:
+        ids = journal.parse_request_id(row.get("attempt"))
+        key = (row.get("repo") or ids["repo"], row.get("ticket") or ids["ticket"])
+        event = row["event"]
+        if event in MERGED | CLOSED | {"ticket_abandoned"}:
+            closed[key] = row["ts"]
+        if event in PROGRESS:
+            latest[key] = row["ts"]
+        if event in START | {"attempt_ended"}:
+            running[key] = event in START
+            if task := row.get("data", {}).get("taskType"):
+                types[key] = task
+    actions = []
+    for claim in claims:
+        repo, ticket = key = claim["repo"], claim["ticket"]
+        if ticket in _open_refs(repo, prs[repo]) or (running.get(key) if inactive is None else key not in inactive):
+            continue
+        last = max(claim["ts"], latest.get(key, claim["ts"]))
+        if closed.get(key, -math.inf) >= claim["ts"]:
+            action = "release"
+        elif (limit := claim_board.learned_claim_limit(rows, types.get(key))) is not None and now - last > limit:
+            action = "release_relaunch"
+        else:
+            continue
+        actions.append({"action": action, "key": claim["data"]["owner"], "claim": claim})
+    return actions
+
+def _claim_pass(q, pulls, rows, queue, now):
+    held = [r for r in claim_board.live(expire=False) if claim_board.supervised(r)]
+    managed = {subject(r) for r in held}
+    if not held:
+        return [], managed
+    with open(q.TICKETS_CONFIG, encoding="utf-8") as handle:
+        repos = {repo.lower(): cfg for repo, cfg in json.load(handle)["repos"].items()}
+    held = [r for r in held if r["repo"] in repos and
+            q.merge_mode(r["repo"], {"ascend": repos[r["repo"]].get("ascend")}) != "ascend"]
+    if (receipts := q.read_receipts()) is None:
+        return [], managed
+    inactive, observed = {}, list(rows)
+    for claim in held:
+        repo, number = key = claim["repo"], claim["ticket"]
+        thread = q.recorded_builder(receipts, repo, number) or q.builder_thread_for_issue(repo, number)
+        prefix = f"ticket:{repo}#{number}:a"
+        if (any(rid.startswith(prefix) and not attempt.get("outcome")
+                for rid, attempt in queue.get("launchAttempts", {}).items())
+                or any((thread and item["args"].get("threadId") == thread) or
+                       str(item["args"].get("clientRequestId", "")).startswith(prefix)
+                       for item in queue["items"])):
+            continue
+        if not thread or q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES:
+            continue
+        inactive[key] = thread
+        issue, = q.gh_json(f"repos/{repo}/issues/{number}", fresh=True)
+        if issue["state"] == "closed":
+            observed.append({"repo": repo, "ticket": number, "ts": now, "event": "ticket_closed", "data": {}})
+    for repo in {r["repo"] for r in held}:
+        prs = q.gh_json(f"repos/{repo}/pulls?state=open&per_page=100", fresh=True)
+        if not isinstance(prs, list) or any(not isinstance(pr, dict) or
+                pr.get("state", "open") != "open" or type(pr.get("number")) is not int or
+                any(value is not None and not isinstance(value, str) for value in (pr.get("title"), pr.get("body")))
+                or not (pr.get("title") or pr.get("body")) for pr in prs):
+            raise ValueError("open PR list unreadable")
+        pulls[repo] = prs
+    actions = []
+    for result in claim_actions(observed, held, pulls, now=now, inactive=inactive):
+        action, key, claim = result["action"], result["key"], result["claim"]
+        try:
+            if action == "release_relaunch":
+                if _recover(q, pulls, "relaunch", key, claim, queue) != "relaunch":
+                    continue
+            elif q.thread_status_or_none(inactive[(claim["repo"], claim["ticket"])]) not in q.TERMINAL_STATUSES:
+                continue
+            claim_board.release(claim["data"]["claim_id"], reason=action)
+            actions.append({"action": action, "key": key})
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError, SystemExit) as exc:
+            q.log(f"supervisor {action} {key} deferred: {exc}")
+    return actions, managed
+
+def pass_once(queue_path, recover, *, log, now=None, handle_claims=None):
     now = time.time() if now is None else now
     try:
         with open(queue_path, encoding="utf-8") as handle:
@@ -45,7 +133,8 @@ def pass_once(queue_path, recover, *, log, now=None):
         rows, unreadable, state = read_since(now=now)
         if unreadable or os.path.basename(journal.journal_path(now)) not in state["files"]:
             raise ValueError("journal missing or unreadable")
-    except (OSError, ValueError) as exc:
+        actions, managed = handle_claims(rows, queue, now) if handle_claims else ([], set())
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
         log(f"supervisor skipped: {exc}")
         return []
     rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
@@ -55,6 +144,8 @@ def pass_once(queue_path, recover, *, log, now=None):
         event, ident = row["event"], subject(row)
         if row.get("actor") == "supervisor":
             acted.add((event, str(row.get("data", {}).get("key"))))
+        elif event == "claim" and (data := row.get("data", {})).get("reason") in {"release", "release_relaunch"}:
+            acted.add(("relaunch", data.get("owner")))
         elif event in MERGED | CLOSED:
             finished[ident] = finished[f"ticket:{row.get('repo')}#{row.get('ticket')}"] = row["ts"]
         elif event == "gate_verdict":
@@ -63,9 +154,8 @@ def pass_once(queue_path, recover, *, log, now=None):
                         or (event, row.get("kind")) in (("dropped", "build"), ("launched", "fix"))):
             latest[ident] = row
     build_limit = learned_stuck_limit(rows, "build")
-    actions = []
     for ident, row in latest.items():
-        if finished.get(ident, -math.inf) >= row["ts"]:
+        if ident in managed or finished.get(ident, -math.inf) >= row["ts"]:
             continue
         event, head = row["event"], str(row.get("head") or "")
         if row.get("pr"):
@@ -150,8 +240,14 @@ def dispatch(q):
     with q.Lock(False, "supervisor.lock") as lock:
         if lock:
             pulls = {}
+            def handle_claims(*args):
+                with q.Lock(False, "drain.lock") as drained:
+                    if not drained:
+                        raise RuntimeError("dispatch draining")
+                    return _claim_pass(q, pulls, *args)
             q.cmd_dispatch(argparse.Namespace(dry_run=False), supervise=lambda: pass_once(
-                q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log))
+                q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log,
+                handle_claims=handle_claims))
 def _ask_item(row, now):
     data, ev = (row.get("data") if isinstance(row.get("data"), dict) else {}), row["event"]
     if ev == "merge_held":

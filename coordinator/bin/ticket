@@ -1465,10 +1465,16 @@ def ledger_of(issue, login):
     return entries
 
 
-def ticket_claim(repo, issue, owner, *, preview=False):
+def ticket_claim(repo, issue, owner, *, preview=False, supervised=True):
     scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(issue["body"], True))
     files = close_check_module().scope_tokens(issue["body"]) | set(re.findall(r"`([^`\n]+)`", scope))
-    return claims.claim(f"{repo}#{issue['number']}", files, owner, 4 * 3600, None, preview=preview)
+    lease = None
+    if supervised:
+        lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT
+        if not preview:
+            lease = claims.learned_claim_limit(journal.recent_rows(), issue.get("type")) or lease
+    return claims.claim(f"{repo}#{issue['number']}", files, owner, lease, None,
+                        preview=preview, supervised=supervised)
 
 def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):
@@ -1993,7 +1999,7 @@ def cmd_start(a):
         if a.print_brief:
             print("brief:\n" + brief)
         return
-    claim_id = ticket_claim(repo, t, request_id)["data"]["claim_id"]
+    claim_id = ticket_claim(repo, t, request_id, supervised=not ascend_repo(repo, cfg["repos"][repo]))["data"]["claim_id"]
     if attempt == 1:
         journal.emit("assigned", "ticket", repo=repo, ticket=n, attempt=attempt, **arms)
     try:
