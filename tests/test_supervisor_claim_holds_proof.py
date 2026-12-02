@@ -188,6 +188,20 @@ class SupervisorClaimHoldsProof(unittest.TestCase):
         self.assertEqual(held["data"]["expires_at"] - self.clock, 259)
 
 
+    def test_ascend_ticket_start_uses_learned_lease(self):
+        fixture = board_proof.TicketClaimsProof()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.prepare_ticket_commands()
+        board_proof.ticket.load_config()["repos"][board_proof.REPO]["ascend"] = True
+        board_proof.journal.emit("claim_lease_learned", "supervisor", limits={"quick": 259, "": 600})
+
+        fixture.start(board_proof.FIRST)
+
+        held, = self.board.live()
+        self.assertEqual(held["data"]["expires_at"] - held["ts"], 259)
+        fixture.launch.assert_called_once()
+
     def test_use_task_samples_when_sufficient_and_pool_sparse_types(self):
         rows = []
         for n in range(20):

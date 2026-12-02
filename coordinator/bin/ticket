@@ -1465,11 +1465,11 @@ def ledger_of(issue, login):
     return entries
 
 
-def ticket_claim(repo, issue, owner, *, preview=False, supervised=True):
+def ticket_claim(repo, issue, owner, *, preview=False):
     scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(issue["body"], True))
     files = close_check_module().scope_tokens(issue["body"]) | set(re.findall(r"`([^`\n]+)`", scope))
-    lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT if supervised else 4 * 3600
-    if supervised and not preview:
+    lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT
+    if not preview:
         for row in journal.recent_rows():
             if isinstance(row, dict) and row.get("event") == "claim_lease_learned":
                 limits = row["data"]["limits"]
@@ -1999,7 +1999,7 @@ def cmd_start(a):
         if a.print_brief:
             print("brief:\n" + brief)
         return
-    claim_id = ticket_claim(repo, t, request_id, supervised=not ascend_repo(repo, cfg["repos"][repo]))["data"]["claim_id"]
+    claim_id = ticket_claim(repo, t, request_id)["data"]["claim_id"]
     if attempt == 1:
         journal.emit("assigned", "ticket", repo=repo, ticket=n, attempt=attempt, **arms)
     try:
