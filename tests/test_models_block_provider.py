@@ -193,14 +193,14 @@ class RiskyRoutingOrderTest(unittest.TestCase):
             ordered = models.in_order("fix", task_type=task_type)
             self.assertEqual([e["id"] for e in ordered], ["sol-max", "router", "cursor", "sonnet", "carbon"])
             self.assertEqual(ordered[0]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
-        # Reviews run on Astra only (2026-11-30); Opus is the fallback.
+        # The review catalog includes each eligible route.
         self.assertEqual(
             [e["id"] for e in models.entries("review")],
-            ["astra-api", "astra-sub", "opus-api", "opus-sub"],
+            ["astra-api", "astra-sub", "opus-api", "opus-sub", "neon", "sol"],
         )
         self.assertEqual(
             [e["id"] for e in models.reviewers(["gpt-6.2-sol"], blocked=set())],
-            ["opus-api", "opus-sub"],
+            ["opus-api", "opus-sub", "neon"],
         )
         for builder in ("gemini-4-neon", "morph/morph-kimik31", "grok-4.7"):
             self.assertEqual(models.reviewers([builder], blocked=set())[0]["id"], "astra-api")

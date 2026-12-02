@@ -51,17 +51,15 @@ class ReviewerVendorSplitTest(unittest.TestCase):
                 with patch.object(q, "builder_models", return_value=[model]):
                     # MO-1447 Provides 3: backstop_model excludes builder executed vendor before picking reviewer.
                     self.assertEqual(q.backstop_model({}, []), expected)
-        self.assertEqual({e["vendor"] for e in q.model_list.entries("review")}, {"openai", "anthropic"})
+        self.assertEqual({e["vendor"] for e in q.model_list.entries("review")}, {"openai", "anthropic", "google"})
 
     def test_prereview_exclusion_and_vote3_diversity_and_wants_rules(self):
         q = load_coordq()
         key = "gate:o/r#42:" + "c" * 40
         pre_vendor = q.model_list.vendor_of(q.reviewer_model(["gpt-6.2-sol"], key=key))
         gate_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=(pre_vendor,))
-        # With Astra-only reviews an OpenAI builder has one other vendor left
-        # (Anthropic), so the prereview and the fallback share it; neither is OpenAI.
         self.assertEqual(pre_vendor, "anthropic")
-        self.assertEqual(q.model_list.vendor_of(gate_sel), "anthropic")
+        self.assertEqual(q.model_list.vendor_of(gate_sel), "google")
         fallback_sel = q.reviewer_model(["gpt-6.2-sol"], key=key, exclude_vendors=("anthropic",))
         self.assertIsNotNone(fallback_sel)
         self.assertNotEqual(q.model_list.vendor_of(fallback_sel), "openai")

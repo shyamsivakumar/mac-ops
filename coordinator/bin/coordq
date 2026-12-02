@@ -77,6 +77,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
+import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
 TASK_TYPES = BUILD_TASK_TYPES + ("fix", "review", "panel")
@@ -184,7 +185,7 @@ def launch_fields(item, args, request):
     fields["head"] = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
     model = args.get("modelSelection") or {}
     return {**fields, "attempt": request, "item": item, "started": time.time(),
-            "model": model.get("model"), "provider": model.get("instanceId")}
+            "model": model.get("model"), "provider": model.get("instanceId"), "taskType": args.get("taskType")}
 
 
 def launch_events(requests):
@@ -598,8 +599,8 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
             return None, "refused: a panel launch names its model from the panel list"
         if (reused := pr_builder_selection(resolved, task_type, allow=allow)): return {**resolved, "modelSelection": reused}, None
         ln = task_list(task_type)
-        entry = (model_list.first_available(ln, task_type=task_type, active_counts=active_counts, allow=allow)
-                 or (defer and model_list.first_available(ln, blocked=set(), task_type=task_type, allow=amp_allow(resolved, task_type, project=project, ignore_blocked=True))))
+        entry = (route.available(ln, task_type, active_counts=active_counts, allow=allow)
+                 or (defer and route.available(ln, task_type, blocked=set(), allow=amp_allow(resolved, task_type, project=project, ignore_blocked=True))))
         if not entry:
             return None, f"refused: every model for taskType {task_type!r} is blocked"
         resolved["modelSelection"] = model_list.selection_for(entry, task_type)
@@ -627,13 +628,7 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
     return resolved, None
 
 
-def entry_at_cap(entry, active_counts):
-    limit = entry.get("maxConcurrent")
-    return limit is not None and model_list.load_of(entry, active_counts) >= limit
-
-
-def rebalance_launch_args(args, active_counts, *, project_out=None):
-    """Spread unpinned build/fix launches and reroute blocked or at-cap selections; return None if all are at cap."""
+def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusal=False, refused=()):
     task_type = args.get("taskType")
     if task_type not in BUILD_TASK_TYPES and task_type != "fix":
         return args
@@ -646,18 +641,20 @@ def rebalance_launch_args(args, active_counts, *, project_out=None):
     allowed = model_list.find(selection, (list_name,)) if selection else None
     unsupported = allow is not None and selection is not None and not orb_bridge.supports_selection(selection, list_name=list_name)
     blk = model_list.blocked_identities(table=None) if selection else set(); sel_blocked = bool(selection) and (model_list.identity(selection) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)))
-    if not selection and (reused := pr_builder_selection(args, task_type, allow=allow)): return {**args, "modelSelection": reused}
-    if selection and (sel_blocked or unsupported): log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp"); return None
-    if selection: return None if allowed is not None and entry_at_cap(allowed, active_counts) else args
-    alt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts, allow=allow)
-    if alt is None or entry_at_cap(alt, active_counts):
-        return None
-    if allowed and alt["id"] == allowed["id"]:
+    sel_blocked = sel_blocked or bool(selection and model_list.identity(selection) in refused)
+    if allowed is not None and refused:
+        sel_blocked = sel_blocked or model_list.entry_blocked(allowed, refused)
+    if selection and not (after_refusal and (sel_blocked or unsupported)):
+        if sel_blocked or unsupported:
+            log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp")
+            return None
         return args
-    if allowed or unsupported or sel_blocked:
-        src = allowed["id"] if allowed else (model_list.identity(selection) or selection)
-        reason = "not available on Amp" if unsupported else ("blocked" if sel_blocked else f"at cap {model_list.load_of(allowed, active_counts)}/{allowed.get('maxConcurrent')}")
-        log(f"rerouted {task_type} launch from {src} ({reason}) to {alt['id']}")
+    if not after_refusal and (reused := pr_builder_selection(args, task_type, allow=allow)):
+        return {**args, "modelSelection": reused}
+    blocked = model_list.blocked_identities() | set(refused) if refused else None
+    alt = route.available(list_name, task_type, active_counts=active_counts, blocked=blocked, allow=allow)
+    if alt is None:
+        return None
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
@@ -1321,41 +1318,58 @@ def reviewer_cooling(selection):
             and not model_list.ended_cooldown(entry, time.time()))
 
 
-def handle_build_launch_failure(item, failed_selection, failure, active_counts):
-    """Cool or block a build/fix provider on launch rate-limit/overload/quota failure and pick the next healthy subscription."""
+def handle_build_launch_failure(item, failed_selection, failure, active_counts, *, queue_step=None):
     task_type = item["args"].get("taskType")
-    if task_type not in BUILD_TASK_TYPES and task_type != "fix":
-        return
-    if not isinstance(failed_selection, dict):
-        return
-    payload = {"error": failure} if isinstance(failure, str) else failure
+    if task_type not in BUILD_TASK_TYPES + ("fix",) or not model_shape_ok(failed_selection):
+        return False
+    payload, status, reset = route.refusal_response(failure, time.time())
+    if status is not None and 400 <= status < 500 and status not in (402, 403, 429):
+        return False
     q_word = quota_failure(payload)
-    r_word = None if q_word else rate_limit_failure(payload)
+    r_word = None if q_word else rate_limit_failure(payload) or ("HTTP 429" if status == 429 else None)
     if not q_word and not r_word:
-        return
+        return False
+    try:
+        if reset is None:
+            reset = reported_reset(payload)
+        reset_stamp = datetime.utcfromtimestamp(reset) if reset is not None else None
+    except (ValueError, OverflowError, OSError):
+        reset, reset_stamp = None, None
+    if queue_step is not None:
+        queue, step = queue_step
+        step.update(args=item["args"], afterRefusal=True)
+        save(queue)
     list_name = task_list(task_type)
-    identities = sorted(model_list.selection_identities(failed_selection, list_name))
     key = item["args"].get("clientRequestId") or f"item:{item['id']}"
-    for ident in identities:
-        sel = model_list.selection_of(ident)
-        if q_word:
-            model_list.block_provider(sel, time.time() + PROVIDER_BLOCK_SECONDS, reason=q_word)
-            log(f"blocked provider {ident} for 1h: {q_word}")
-            journal.emit("provider_blocked", "coordq", provider=ident, reason=q_word,
-                         seconds=PROVIDER_BLOCK_SECONDS, **journal.parse_request_id(key))
+    for ident in sorted(model_list.selection_identities(failed_selection, list_name)):
+        selection = model_list.selection_of(ident)
+        if reset is not None:
+            model_list.block_provider(selection, reset, reason="reported reset")
+            log(f"provider {ident} exhausted until {reset_stamp:%Y-%m-%d %H:%MZ} (reported by the refusal)")
+            journal.emit("provider_exhausted", "coordq", provider=ident, reset_at=reset,
+                         **journal.parse_request_id(key))
+        elif q_word:
+            block_quota_provider(selection, payload, key)
         else:
-            delay = model_list.cool_provider(sel, reason=r_word)
+            delay = model_list.cool_provider(selection, reason=r_word)
             log(f"cooled provider {ident} for {int(delay or 0)}s: {r_word}")
             journal.emit("provider_rate_limited", "coordq", provider=ident, reason=r_word,
                          seconds=int(delay or 0), **journal.parse_request_id(key))
-    nxt = model_list.first_available(list_name, task_type=task_type, active_counts=active_counts,
-                                     allow=amp_allow(item["args"], task_type))
+    observe_route(failed_selection, active_counts, False)
+    nxt = route.on_refusal(failed_selection, task_type, list_name,
+                           active_counts=active_counts, allow=amp_allow(item["args"], task_type))
     if nxt is None:
-        return
-    next_sel = model_list.selection_for(nxt, task_type)
-    if not model_list.same_selection(next_sel, failed_selection):
-        item["args"]["modelSelection"] = next_sel
+        item["args"].pop("modelSelection", None)
+    else:
+        item["args"]["modelSelection"] = model_list.selection_for(nxt, task_type)
         log(f"build retry #{item['id']}: switched from {model_list.identity(failed_selection)} to {nxt['id']}")
+    return True
+
+
+def observe_route(selection, active_counts, success):
+    if model_shape_ok(selection):
+        journal.emit("route_observed", "coordq", provider=selection["instanceId"], model=selection["model"],
+                     demand=route.provider_load(selection["instanceId"], active_counts) + 1, success=success)
 
 
 def drain():
@@ -1366,6 +1380,7 @@ def drain():
 def _drain_loop(q_lock):
     statuses = {}
     launched_models = {}
+    refused_routes = collections.defaultdict(set)
     while True:
         queue = load()
         if dispatch_stopped() or kill_switch_on():
@@ -1436,6 +1451,7 @@ def _drain_loop(q_lock):
                                                and all(used[kind] + count <= slot_limit(kind) for kind, count in item_costs(i).items()))
         eligible = [i for i in ready
                     if not ((i["args"].get("clientRequestId") or "").startswith("gate:")
+                            and not i.get("reviewAfterRefusal")
                             and reviewer_cooling(i["args"].get("modelSelection")))]
         if not eligible:
             log(f"{len(ready)} gates waiting for reviewer cooldown")
@@ -1456,12 +1472,22 @@ def _drain_loop(q_lock):
                     item, steps = candidate, []
                     break
             try:
-                raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"])}
-                       for s in candidate.get("pre", []) + [{"tool": candidate["tool"], "args": candidate["args"]}]]
+                raw = [{"tool": s["tool"], "args": queued_launch_args(s["tool"], s["args"]),
+                        "afterRefusal": s.get("afterRefusal", False)}
+                       for s in [*candidate.get("pre", []), candidate]]
                 resolved = []
-                for s in raw:
+                for index, s in enumerate(raw):
                     proj = []
-                    resolved.append({**s, "args": rebalance_launch_args(s["args"], active_counts, project_out=proj), "project": proj[0] if proj else None} if s["tool"] == "t3_thread_launch" else s)
+                    if s["tool"] == "t3_thread_launch":
+                        refused = refused_routes.get((candidate["id"], len(raw) - index - 1), ())
+                        args = rebalance_launch_args(s["args"], active_counts, project_out=proj,
+                                                     after_refusal=s["afterRefusal"], refused=refused)
+                        if args is not None and candidate.get("reviewAfterRefusal"):
+                            key = ":".join(args["clientRequestId"].split(":")[:3])
+                            selection = gate_model(candidate.get("builderModels"), key=key, blocked=refused)
+                            args = {**args, "modelSelection": selection} if selection else None
+                        s = {**s, "args": args, "project": proj[0] if proj else None}
+                    resolved.append(s)
             except model_list.ModelsError as e:
                 log(f"#{candidate['id']} not started, the model files cannot be read: {e}")
                 return
@@ -1471,7 +1497,7 @@ def _drain_loop(q_lock):
             item, steps = candidate, resolved
             break
         if item is None:
-            log(f"all eligible subscriptions at maxConcurrent cap, {saturated} waiting" if saturated else
+            log(f"no eligible model route, {saturated} waiting" if saturated else
                 f"at cap {sum(used.values())}/{cap()} (builds {used['build']}, reviews {used['review']}), {len(ready)} waiting")
             return
         try:
@@ -1523,7 +1549,7 @@ def _drain_loop(q_lock):
             set_action_key_state(queue, item["actionKey"], "reserved", item["id"])
         save(queue)
         code, out = 0, ""
-        failed_selection = None
+        refused_step = None
         item_id = item["id"]
         for index, (key, step) in enumerate(zip(keys, steps)):
             if index > 0 and _drain_expired():
@@ -1591,7 +1617,8 @@ def _drain_loop(q_lock):
                 log(f"#{item['id']} not started, the model files cannot be read: {call_err}")
                 return
             if code != 0:
-                failed_selection = step["args"].get("modelSelection") if step["tool"] == "t3_thread_launch" else None
+                if attempt and attempt.get("rejected"):
+                    refused_step = step
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
                     queue["reservedThreads"].pop(unused, None)
@@ -1604,6 +1631,7 @@ def _drain_loop(q_lock):
                     result = json.loads(out)
                     thread = result.get("thread", result).get("threadId")
                     if isinstance(thread, str) and thread:
+                        observe_route(step["args"].get("modelSelection"), active_counts, True)
                         queue["reservedThreads"][key] = LAUNCH_RECORD + thread
                         if attempt is not None:
                             attempt["thread"] = thread
@@ -1679,16 +1707,40 @@ def _drain_loop(q_lock):
             queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
                 set_action_key_state(queue, item["actionKey"], "queued", item_id)
+            if request_id and request_id.startswith("gate:") and refused_step is not None and gate_limited(out):
+                key = ":".join(request_id.split(":")[:3])
+                selection = refused_step["args"]["modelSelection"]
+                item["reviewAfterRefusal"] = True
+                item["args"]["clientRequestId"] = f"{key}:limit:{time.time_ns()}"
+                refused_routes[item_id, 0].add(model_list.identity(selection))
+                save(queue)
+                observe_route(selection, active_counts, False)
+                pending_blocks.append((selection, out, key))
+                continue
             if request_id and request_id.startswith("gate:") and reviewer_cooling(item["args"]["modelSelection"]):
                 save(queue)
                 log(f"gate #{item['id']}: waiting for reviewer cooldown")
                 return
+            if refused_step is not None and not (request_id or "").startswith("gate:"):
+                target = (item.get("pre") or [item])[0]
+                actual = refused_step["args"]
+                retry = {"id": item_id, "args": {**target["args"], "taskType": actual.get("taskType")}}
+                if handle_build_launch_failure(retry, actual.get("modelSelection"), out, active_counts,
+                                               queue_step=(queue, target)):
+                    refused_routes[item_id, len(steps) - index - 1].update(
+                        model_list.selection_identities(actual["modelSelection"], task_list(actual["taskType"])))
+                    save(queue)
+                    journal_item("launch_deferred", item, model=actual["modelSelection"]["model"],
+                                 reason="provider refusal", tries=item.get("attempts", 0))
+                    if _drain_expired():
+                        return
+                    continue
             item["attempts"] = item.get("attempts", 0) + 1
             item["last_error"] = out[:200]
             if request_id and request_id.startswith("gate:"):
                 key = ":".join(request_id.split(":")[:3])
                 pending_blocks.append((item["args"]["modelSelection"], {"error": out}, key))
-                model = failed_gate_reviewer(queue, key, item["args"]["modelSelection"], out)
+                model = failed_gate_reviewer(queue, key, item["args"]["modelSelection"], out, item.get("builderModels", []))
                 if model:
                     item["args"]["modelSelection"] = model
                     item["args"]["clientRequestId"] = key + ":" + model["model"] + ":retry"
@@ -1696,8 +1748,6 @@ def _drain_loop(q_lock):
                     log(f"gate retry {key}: {model['model']}")
                 else:
                     item["attempts"] = MAX_ATTEMPTS
-            else:
-                handle_build_launch_failure(item, failed_selection or item["args"].get("modelSelection"), out, active_counts)
             save(queue)
             log(f"FAILED #{item['id']} attempt {item['attempts']}: {out[:200]}")
             journal_item("launch_failed", item, tries=item["attempts"], error=out[:200])
@@ -3176,23 +3226,17 @@ def builder_models(thread, runs):
 
 
 def reviewer_model(models, key=None, exclude_vendors=()):
-    """The first unblocked review model of a vendor other than the builder's, or None."""
-    reviewers = model_list.reviewers(models, key=key, exclude_vendors=exclude_vendors)
-    if not reviewers and exclude_vendors:
-        reviewers = model_list.reviewers(models, key=key)
-    return reviewers[0]["selection"] if reviewers else None
-
+    return gate_model(models, key=key, exclude_vendors=exclude_vendors, _direct=True)
 
 _DEFAULT_REVIEWER_MODEL = reviewer_model
 
 
-GATE_ORDER = ("openai", "anthropic")
 LAST_REVIEW_MODELS = None
 LAST_MODEL_TABLE = None
 
 
 def cached_gate_reviewer(models, blocked, key, exclude_vendors):
-    excluded = set(exclude_vendors)
+    builder_vendors = set()
     named_vendors = {}
     for group in model_list.LISTS:
         for entry in (LAST_MODEL_TABLE or {}).get(group, ()):
@@ -3205,18 +3249,16 @@ def cached_gate_reviewer(models, blocked, key, exclude_vendors):
             (vendor for prefix, vendor in model_list.VENDOR_PREFIXES if name.lower().startswith(prefix)), None
         )
         if vendor:
-            excluded.add(vendor)
-    eligible = [entry for entry in LAST_REVIEW_MODELS or ()
-                if entry["vendor"] not in excluded and model_list.identity(entry["selection"]) not in blocked]
-    return eligible[0]["selection"] if eligible else None
+            builder_vendors.add(vendor)
+    rows = route.signals()
+    candidates = LAST_REVIEW_MODELS or ()
+    return (route.reviewer(builder_vendors | set(exclude_vendors), rows, candidates=candidates, blocked=blocked)
+            or (exclude_vendors and route.reviewer(builder_vendors, rows, candidates=candidates, blocked=blocked))
+            or None)
 
 
-def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
-    """The merge gate reviewer: Astra for every PR whatever the builder's vendor,
-    Opus only when Astra is blocked, then the rotated rule. `exclude_vendors` is
-    honoured only on that last fallback, so a prereview vendor never keeps Astra
-    from gating."""
-    if reviewer_model is not _DEFAULT_REVIEWER_MODEL:
+def gate_model(models=None, key=None, exclude_vendors=(), blocked=(), *, _direct=False):
+    if not _direct and reviewer_model is not _DEFAULT_REVIEWER_MODEL:
         return _pick_reviewer(models or [], key=key, exclude_vendors=exclude_vendors)
     global LAST_REVIEW_MODELS, LAST_MODEL_TABLE
     blocked = set(blocked) | {model_list.identity(pending[0]) for pending in pending_blocks}
@@ -3236,16 +3278,7 @@ def gate_model(models=None, key=None, exclude_vendors=(), blocked=()):
             return None
         LAST_REVIEW_MODELS = model_list.in_order("review", table=table)
         LAST_MODEL_TABLE = table
-    review = LAST_REVIEW_MODELS or ()
-    if not review:
-        return None
-    named = {e["selection"]["model"].rsplit("/", 1)[-1]: e["vendor"] for g in model_list.LISTS for e in (LAST_MODEL_TABLE or {}).get(g, ())}
-    bvendors = {named.get(n) or next((v for p, v in model_list.VENDOR_PREFIXES if n.lower().startswith(p)), None) for m in (models or ()) for n in (str((m.get("model") if isinstance(m, dict) else m) or "").rsplit("/", 1)[-1].split(":")[0],)} - {None}
-    for vendor in GATE_ORDER:
-        for entry in review:
-            if entry["vendor"] == vendor and vendor not in bvendors and not model_list.entry_blocked(entry, blocked):
-                return entry["selection"]
-    return cached_gate_reviewer(models or [], blocked, key, exclude_vendors)
+    return cached_gate_reviewer(models or (), blocked, key, exclude_vendors)
 
 
 def _pick_reviewer(models, key=None, exclude_vendors=()):
@@ -3357,12 +3390,31 @@ def reported_reset(failure, now=None):
     return None
 
 
+def gate_refusal(failure):
+    now = time.time()
+    payload, status, reset = route.refusal_response(failure, now)
+    if isinstance(payload.get("thread"), dict):
+        thread = payload["thread"]
+        run = next((r for r in payload.get("recentRuns") or () if r.get("runId") == thread.get("latestRunId")), thread)
+        if run.get("status") != "failed":
+            return {}, None, None
+        _, status, reset = route.refusal_response(run, now)
+    return payload, status, reset
+
+
+def gate_limited(failure):
+    payload, status, _ = gate_refusal(failure)
+    return status == 429 or status not in (400, 422) and (quota_failure(payload) or rate_limit_failure(payload))
+
+
 def block_failed_provider(selection, failure, key):
-    """Block until the reset a refusal reports; else a spent quota for 1h and a per-minute
-    rate limit for the short cooldown. Morph's per-minute 429s only cool down; its daily
-    spend refusal blocks it until the reset it names, and the blocked-provider probe
-    confirms it is back before work shifts to it again."""
-    reset = reported_reset(failure)
+    payload, status, reset = gate_refusal(failure)
+    try:
+        reset = reset or reported_reset(payload)
+        if reset is not None:
+            datetime.utcfromtimestamp(reset)
+    except (OSError, ValueError, OverflowError):
+        reset = None
     if reset is not None:
         model_list.block_provider(selection, reset, reason="reported reset")
         provider = model_list.identity(selection)
@@ -3370,9 +3422,9 @@ def block_failed_provider(selection, failure, key):
         journal.emit("provider_exhausted", "coordq", provider=provider, reset_at=reset, **journal.parse_request_id(key))
         return
     morph = minute_limited(selection)
-    if quota_failure(failure) and not morph:
-        return block_quota_provider(selection, failure, key)
-    word = rate_limit_failure(failure) or (morph and quota_failure(failure))
+    if quota_failure(payload) and not morph:
+        return block_quota_provider(selection, payload, key)
+    word = rate_limit_failure(payload) or (morph and quota_failure(payload)) or ("HTTP 429" if status == 429 else None)
     if not word:
         return
     model_list.block_provider(selection, time.time() + RATE_LIMIT_COOLDOWN_SECONDS, cooldown=True, reason=word)
@@ -3413,6 +3465,10 @@ def probe_one_block():
     due_cooldown = model_list.due_cooldown_probes()
     is_cooldown = bool(due_cooldown)
     due = due_cooldown if is_cooldown else model_list.stale_blocks(PROBE_INTERVAL)
+    if due:
+        blocks = model_list.read_blocked_file(model_list.blocked_path())["blocked"]
+        due = [provider for provider in due if isinstance((entry := blocks.get(provider)), dict)
+               and entry.get("reason") != "reported reset"]
     if not due:
         return
     deadline = time.monotonic() + PROBE_WAIT - PROBE_ARCHIVE_WAIT
@@ -3433,7 +3489,14 @@ def probe_one_block():
         reason = "run did not finish in time" if result is None else f"run {result[0]}"
         t3_call("t3_thread_organize", {"threadId": thread_id, "action": "archive"}, PROBE_ARCHIVE_WAIT)
     if result and result[0] == "completed" and re.search(r"\bok\b", result[1], re.IGNORECASE):
-        model_list.unblock(selection)
+        with model_list.blocked_lock():
+            blocked_path = model_list.blocked_path()
+            data = model_list.read_blocked_file(blocked_path)
+            entry = data["blocked"].get(provider)
+            if not isinstance(entry, dict) or entry.get("reason") == "reported reset":
+                return
+            del data["blocked"][provider]
+            model_list.write_blocked(blocked_path, data)
         log(f"unblocked provider {provider}: probe succeeded")
         journal.emit("provider_unblocked", "coordq", provider=provider)
     else:
@@ -3448,21 +3511,13 @@ def thread_selection(data):
 
 
 def fallback_reviewer(queue, key, current, models=()):
-    listed = [model_list.identity(e["selection"]) for e in model_list.entries("review")]
-    cur = model_list.identity(current)
-    if cur not in listed:
+    if not model_list.find(current, ("review",)):
         return None
-    idx = listed.index(cur)
-    later = listed[idx + 1:] + listed[:idx]
     tried = queue.setdefault("gateReviewers", {}).setdefault(key, [])
-    if cur not in tried:
-        tried.append(cur)
-    eligible = {model_list.identity(e["selection"]): e["selection"] for e in model_list.reviewers(models)}
-    for identity in later:
-        if identity in eligible and identity not in tried:
-            tried.append(identity)
-            return eligible[identity]
-    return None
+    identity = model_list.identity(current)
+    if identity not in tried:
+        tried.append(identity)
+    return gate_model(models, key=key, blocked=tried)
 
 
 def failed_gate_reviewer(queue, key, current, failure, models=()):
@@ -4783,7 +4838,7 @@ def cmd_gatekeep(a):
                 if a.dry_run:
                     print(stamped(f"would recut #{pr_number}"), flush=True)
                     continue
-                entry = model_list.first_available("build", preferred="sol", task_type="design")
+                entry = route.available("build", "design")
                 if entry is None:
                     print(stamped(f"recut #{pr_number}: waits, every builder is blocked"), flush=True)
                     continue
@@ -4888,7 +4943,7 @@ def cmd_gatekeep(a):
                     if has_verdict(report):
                         continue
                     current = thread_selection(data)
-                    if rate_limit_failure(data) and not quota_failure(data):
+                    if gate_limited(data):
                         new_cooldown = state.get("cooldownOf") != thread_id
                         blocked = (model_list.identity(current),) if new_cooldown else ()
                         if new_cooldown and not a.dry_run and not reviewer_cooling(current):
