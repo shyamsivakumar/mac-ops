@@ -3893,22 +3893,27 @@ def write_replay(root, key, body, cmd, head):
 
 
 def opened_proof(repo, issue):
-    red, sha = False, None
+    number = int(issue)
     folder = journal.journal_dir()
-    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+    for name in sorted(os.listdir(folder), reverse=True) if os.path.isdir(folder) else []:
         if not name.startswith("events-"):
             continue
         with open(os.path.join(folder, name), encoding="utf-8") as handle:
-            for line in handle:
+            for line in reversed(handle.readlines()):
                 try:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if (isinstance(row, dict) and row.get("event") == "ticket_opened" and row.get("repo") == repo
-                        and row.get("ticket") == int(issue) and isinstance(row.get("data"), dict)):
-                    red = red or row["data"].get("proof") == "red"
-                    sha = row["data"].get("proofSha") or sha
-    return red, sha
+                if (isinstance(row, dict) and row.get("repo") == repo
+                        and row.get("ticket") == number and isinstance(row.get("data"), dict)):
+                    data = row["data"]
+                    if row.get("event") == "ticket_opened":
+                        return data.get("proof") == "red", data.get("proofSha")
+                    if row.get("event") == "proof_rescoped":
+                        proof_sha = data.get("proofSha")
+                        if isinstance(proof_sha, str) and re.fullmatch(r"[0-9a-f]{64}", proof_sha):
+                            return True, proof_sha
+    return False, None
 
 
 def proof_changed(opened_sha, cmd):
@@ -3960,8 +3965,8 @@ PROOF_CARD = {
     "unresolved": ("does not pass", "Fix the head and push it again, or correct the proof command in the ticket."),
     "untrusted": ("will not run", "The ticket or the pull request is by another account than the signed-in one. "
                                   "Re-open it under the signed-in account."),
-    "changed": ("will not run", "The ticket's proof command is not the one it opened with. "
-                                "Put the opened command back in the ticket."),
+    "changed": ("will not run", "The ticket's proof command differs from the recorded command. "
+                                "For an intentional change, run ticket rescope {ticket}."),
 }
 
 
@@ -3997,7 +4002,7 @@ def proof_state(settings, repo, number, event, key, author, body, failure, ran):
     except ValueError:
         cmd = ""
     if proof_changed(opened_sha, cmd):
-        return "changed", "the proof command differs from the one the ticket opened with", cmd
+        return "changed", "the proof command differs from the last recorded command", cmd
     if not cmd or cmd.lower().startswith("none (prose)"):
         return "prose", "", cmd
     if len(ran) >= proofs_per_run():
@@ -4038,6 +4043,15 @@ def proof_gate(settings, repo, number, event, key, dry_run, ran):
         "\n".join(map(str, [event["login"], event["prAuthor"], author, body])).encode()).hexdigest()[:16]
     hold = blocked and (failure or (kept["body"] == digest and not (
         kept.get("fetched") and time.time() - kept["at"] > PROOF_RETRY_SECONDS)))
+    if hold and not failure and kept["state"] == "changed":
+        import proof_run
+        opened, lookup_failure = read_or_failure(opened_proof, repo, event["scopeIssue"])
+        if not lookup_failure and opened[1]:
+            try:
+                cmd = proof_run.parse_body(body)["cmd"]
+            except ValueError:
+                cmd = ""
+            hold = proof_changed(opened[1], cmd)
     if not hold:
         if dry_run:
             print(stamped(f"would run the proof of {event['pr']}"), flush=True)
@@ -4075,10 +4089,11 @@ def proof_gate(settings, repo, number, event, key, dry_run, ran):
     rec = kept
     print(stamped(f"no proof record for {event['pr']} ({rec['state']})"), flush=True)
     if not dry_run and not rec["carded"]:
+        why = PROOF_CARD[rec["state"]][1].format(ticket=f"{repo}#{event['scopeIssue']}")
         item = {"id": card_id, "group": "Coordinator", "kind": "ask",
                 "title": f"{repo}#{number} head {head[:8]}: the proof {PROOF_CARD[rec['state']][0]}",
                 "cause": rec["tail"][-600:] or "the proof could not run",
-                "why": PROOF_CARD[rec["state"]][1] + " The head is checked again.",
+                "why": why + " The head is checked again.",
                 "options": [{"label": "Fix it", "detail": "", "recommended": True}]}
         if alarms.route_update(DECISIONS_PATH, card_id, "raise", item) == "wrote":
             with Lock(True):
