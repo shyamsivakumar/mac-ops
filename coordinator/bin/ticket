@@ -17,7 +17,6 @@ from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary
 import claims
 import gh_gateway
 import journal
-import orb_bridge
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
@@ -1525,13 +1524,13 @@ def cell_scope(root):
         raise Refuse(f"fr_dp: {exc}") from exc
 
     def for_files(files):
-        scope = claims._narrowed({os.path.normpath(path) + (f"::{members}" if sep else "")
-                                 for file in files for path, sep, members in [file.partition("::")]})
+        parts = (file.partition("::") for file in files)
+        scope = claims._narrowed({os.path.normpath(path) + sep + members for path, sep, members in parts})
         jobs = set()
         for file in scope:
             token, functions = claims._entry(file)
             for path, members in owners.items():
-                if token == "." or close_check_module().token_matches(path, token):
+                if token == "." or close_check_module().token_matches(path, token, match_dir=True):
                     jobs.update(members.get(name.split(".")[0], members.get("")) for name in functions)
                     if not functions:
                         jobs.update(members.values())
@@ -1548,7 +1547,10 @@ def active_builder_requests(project_id, scopes):
             return default
 
     try:
-        queued = {item["args"].get("clientRequestId") for item in data("queue.json", {"items": []})["items"]}
+        queue = data("queue.json", {"items": []})
+        queued = {item["args"].get("clientRequestId") for item in queue["items"]}
+        queued.update(request for request, attempt in queue.get("launchAttempts", {}).items()
+                      if attempt.get("thread") and not attempt.get("outcome"))
         receipts = data("dispatch-receipts.json", {})
         if not queued and not receipts and not scopes:
             return set()
@@ -1556,8 +1558,6 @@ def active_builder_requests(project_id, scopes):
         live = set()
         while True:
             result = t3_call("t3_thread_list", args)
-            if orb_bridge.on():
-                result = json.loads(orb_bridge.with_orbs(json.dumps(result), receipts, args))
             for thread in result["threads"]:
                 live.add(thread["threadId"])
                 queued.add(thread.get("clientRequestId"))
@@ -1582,10 +1582,10 @@ def cell_overlaps(locks, repo, issue, settings):
             key = hashlib.sha256(repr((repo, cell)).encode()).hexdigest()
             lock = locks.enter_context(open(os.path.join(CACHE_DIR, f"cell-{key}.lock"), "a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-    history = claims.claim(f"{repo}#{issue['number']}", [], "ticket", 1, None, preview=True)
-    scopes = {row["data"]["owner"]: row["data"]["files"]
-              for row in history if row["data"]["action"] == "acquire"}
     prefix = f"ticket:{repo}#"
+    scopes = {f"{prefix}{row['ticket']}:a{row['attempt']}": row["data"]["scope"]
+              for row in journal.recent_rows() if isinstance(row, dict) and row.get("repo") == repo
+              and row.get("event") == "ticket_started" and "scope" in (row.get("data") or {})}
     hits = []
     for request in active_builder_requests(settings["projectId"], scopes):
         if not isinstance(request, str) or not request.startswith(prefix):
@@ -2086,7 +2086,7 @@ def start_ticket(a, locks):
     if getattr(a, "force_text_blockers", False):
         print("text blocker checks skipped (--force-text-blockers)", flush=True)
     try:
-        repo_config(cfg, repo)
+        rcfg = repo_config(cfg, repo)
         lock = with_ticket_lock(repo, n)
         if lock is not None:
             locks.enter_context(lock)
@@ -2162,8 +2162,10 @@ def start_ticket(a, locks):
     output = result.stdout.strip()
     print(output)
     journal.end_attempt(repo, n, "superseded")
+    scope = {"scope": sorted(ticket_scope(t["body"]))} if rcfg.get("key") == "MO" and rcfg.get("checkout") else {}
     journal.emit("ticket_started", "ticket", builder=t["builderAlias"], reviewer=t["reviewerAlias"],
-                 taskType=payload.get("taskType"), coordq=output, promptPrefixSha=brief_prefix_sha(t), **arms, **journal.parse_request_id(request_id))
+                 taskType=payload.get("taskType"), coordq=output, promptPrefixSha=brief_prefix_sha(t),
+                 **scope, **arms, **journal.parse_request_id(request_id))
     receipt = {"kind": "receipt", "attempt": attempt, "requestId": request_id, "coordq": output}
     receipt_text = f"{t['key']} attempt {attempt}: coordq says \"{output}\".\n\n{machine_line(receipt)}"
     posted = False

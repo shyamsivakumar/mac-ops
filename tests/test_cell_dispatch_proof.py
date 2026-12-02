@@ -55,6 +55,8 @@ class CellDispatchProof(unittest.TestCase):
         self.issues = {}
         self.queued = []
         self.receipts = {}
+        self.attempts = {}
+        self.unlisted = set()
         self.cfg = {
             "repos": {REPO: {"key": "MO", "checkout": str(self.root), "projectId": "fixture"}},
             "template": [],
@@ -109,7 +111,7 @@ class CellDispatchProof(unittest.TestCase):
     def write_queue(self):
         path = self.queue / "queue.json"
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"items": self.queued}))
+        tmp.write_text(json.dumps({"items": self.queued, "launchAttempts": self.attempts}))
         tmp.replace(path)
 
     def launch(self, number):
@@ -124,7 +126,8 @@ class CellDispatchProof(unittest.TestCase):
 
     def read_threads(self, tool, args):
         self.assertEqual(tool, "t3_thread_list")
-        return {"threads": [thread for thread in self.threads.values() if thread["status"] in args["statuses"]]}
+        return {"threads": [thread for key, thread in self.threads.items()
+                            if key not in self.unlisted and thread["status"] in args["statuses"]]}
 
     def start(self, n, *, dry_run=False):
         self.ticket.cmd_start(argparse.Namespace(
@@ -170,6 +173,56 @@ class CellDispatchProof(unittest.TestCase):
         self.launch(3)
         self.assertEqual([t["status"] for t in self.threads.values()], ["running"] * 3)
         print("cell proof: A x B and C x D in one block ran together; uncoupled scope also ran")
+
+    def test_unlisted_accepted_launch_holds_cell_until_reconciled(self):
+        self.issue(1, "coordinator/bin/alpha.py")
+        self.issue(2, "coordinator/bin/beta.py")
+        self.start(1)
+        self.launch(1)
+        request = self.requests[0]
+        self.unlisted.add("fixture-1")
+        self.attempts[request] = {"thread": "fixture-1"}
+        self.write_queue()
+        self.refused(2, r"overlaps #1 on coupled cell A x B")
+        self.threads["fixture-1"]["status"] = "completed"
+        self.attempts[request]["outcome"] = "completed"
+        self.write_queue()
+        self.start(2)
+        self.assertEqual(self.requests, [f"ticket:{REPO}#1:a1", f"ticket:{REPO}#2:a1"])
+
+    def test_exact_scope_survives_broad_file_claim_and_issue_edit(self):
+        self.issue(1, "coordinator/bin/*notes*.py")
+        self.issue(2, "coordinator/bin/beta.py")
+        self.start(1)
+        self.launch(1)
+        claim = self.ticket.claims.live()[0]["data"]
+        self.assertEqual(claim["files"], ["coordinator/bin"])
+        self.ticket.claims.release(claim["claim_id"])
+        self.issues[1]["body"] = self.issues[2]["body"]
+        self.start(2)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_root_directory_scope_maps_its_files_to_cells(self):
+        self.issue(1, "coordinator/bin/beta.py")
+        self.issue(2, "coordinator/")
+        self.start(1)
+        self.launch(1)
+        self.ticket.claims.release(self.ticket.claims.live()[0]["data"]["claim_id"])
+        self.refused(2, r"overlaps #1 on coupled cell A x B")
+
+    def test_dry_run_checks_local_threads_without_touching_amp_or_cell_locks(self):
+        self.issue(1, "coordinator/bin/alpha.py")
+        self.issue(2, "coordinator/bin/delta.py::coupled")
+        self.start(1)
+        files = set(Path(self.ticket.CACHE_DIR).glob("cell-*.lock"))
+        rows = list(self.ticket.journal.recent_rows())
+        with patch.dict(os.environ, {"ORB_DISPATCH": "1"}), patch(
+            "orb_bridge.with_orbs", side_effect=AssertionError("local start must not inspect Amp threads"),
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.start(2, dry_run=True)
+        self.assertEqual(set(Path(self.ticket.CACHE_DIR).glob("cell-*.lock")), files)
+        self.assertEqual(list(self.ticket.journal.recent_rows()), rows)
+        self.assertEqual(len(self.requests), 1)
 
     def test_multiple_functions_map_to_their_cells(self):
         self.issue(1, "coordinator/bin/gamma.py")
