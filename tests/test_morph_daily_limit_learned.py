@@ -30,10 +30,19 @@ class MorphDailyLearned(unittest.TestCase):
         self.assertEqual(events[0][0], "provider_exhausted")
         self.assertEqual(events[0][1]["reset_at"], now + 63718)
 
+    def test_daily_refusal_with_a_short_delay_still_blocks_until_that_reset(self):
+        now = calendar.timegm((2026, 12, 2, 23, 58, 30))
+        short = {"error": {"code": "429", "message": "Server requested 90s retry delay. 429 You've reached your Ultra daily usage limit."}}
+        calls, events = self.run_block(MORPH, short, now)
+        self.assertEqual(calls, [now + 90])
+        self.assertEqual([e for e, _ in events], ["provider_exhausted"])
+
     def test_reset_from_clock_text_only(self):
         now = calendar.timegm((2026, 12, 2, 6, 18, 0))
         midnight = calendar.timegm((2026, 12, 3, 0, 0, 0))
-        self.assertEqual(coordq.reported_reset({"error": {"message": "It resets at 00:00 UTC"}}, now), midnight)
+        calls, events = self.run_block(MORPH, {"error": {"code": "429", "message": "429 Ultra daily usage limit. It resets at 00:00 UTC."}}, now)
+        self.assertEqual(calls, [midnight])
+        self.assertEqual(events[0][1]["reset_at"], midnight)
 
     def test_per_minute_429_on_morph_only_cools_down(self):
         now = 1_800_000_000.0

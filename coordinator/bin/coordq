@@ -3259,7 +3259,8 @@ def reported_reset(failure, now=None):
     now = time.time() if now is None else now
     text = json.dumps(failure) if not isinstance(failure, str) else failure
     m = re.search(r"requested\s+(\d+)\s*s\s+retry delay", text)
-    if m and int(m.group(1)) > RATE_LIMIT_COOLDOWN_SECONDS:
+    # A daily-limit refusal blocks until the delay it names, however short (two minutes before the reset too).
+    if m and (int(m.group(1)) > RATE_LIMIT_COOLDOWN_SECONDS or re.search(r"daily (usage )?limit", text, re.I)):
         return now + int(m.group(1))
     m = re.search(r"resets at\s+(\d{1,2}):(\d{2})\s*UTC", text)
     if m:
