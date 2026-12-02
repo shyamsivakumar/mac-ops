@@ -213,36 +213,42 @@ class BoardViewProof(unittest.TestCase):
         self.assertEqual(by_id["d-1"]["title"], "Ask?")
         self.assertEqual(by_id["c-1"]["title"], "CLI")
 
-    def test_alarm_title_from_board_card(self):
+    def test_alarm_title_from_journal_group_not_board_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             board = Path(tmp) / "owner.json"
             board.write_text(json.dumps({
-                "items": [{"id": "a-1", "title": "Owner card title", "group": "G"}],
+                "items": [{"id": "a-1", "title": "File card title", "group": "G"}],
             }))
-            rows = [
-                {"event": "alarm_raised",
-                 "data": {"alarm": "a-1", "group": "G", "board": str(board)}},
-            ]
-            result = self.views.board_view(rows)
-            self.assertEqual(result["items"][0]["title"], "Owner card title")
+            rows = [{"event": "alarm_raised",
+                     "data": {"alarm": "a-1", "group": "Coordinator", "board": str(board)}}]
+            first = self.views.board_view(rows)
+            self.assertEqual(first["items"][0]["title"], "Coordinator")
+            board.write_text(json.dumps({
+                "items": [{"id": "a-1", "title": "Edited card title", "group": "G"}],
+            }))
+            second = self.views.board_view(rows)
+            self.assertEqual(second["items"][0]["title"], "Coordinator")
+            self.assertEqual(first["items"][0]["title"], second["items"][0]["title"])
 
-    def test_alarm_title_from_later_decision_shown(self):
+    def test_decision_shown_title_does_not_cross_boards(self):
         rows = [
             {"event": "alarm_raised",
-             "data": {"alarm": "a-1", "group": "G", "board": "/tmp/missing.json"}},
-            {"event": "decision_shown", "item": "a-1", "kind": "G",
-             "data": {"title": "Shown later"}},
+             "data": {"alarm": "a-1", "group": "OwnerGroup", "board": "/owner.json"}},
+            {"event": "decision_shown", "item": "a-1", "kind": "ops",
+             "data": {"title": "Shown on decisions"}},
         ]
         result = self.views.board_view(rows)
         by_board = {(i["board"], i["id"]): i for i in result["items"]}
-        self.assertEqual(by_board[("/tmp/missing.json", "a-1")]["title"], "Shown later")
-
+        self.assertEqual(by_board[("/owner.json", "a-1")]["title"], "OwnerGroup")
+        default = self.views._board(self.views.DEFAULT_BOARD)
+        self.assertEqual(by_board[(default, "a-1")]["title"], "Shown on decisions")
 
     def test_alarm_title_fallback_without_board_file(self):
         rows = [{"event": "alarm_raised",
                  "data": {"alarm": "ghost", "group": "Ops", "board": "/no/such/board.json"}}]
         result = self.views.board_view(rows)
         self.assertEqual(result["items"][0]["title"], "Ops")
+
 
 
 if __name__ == "__main__":

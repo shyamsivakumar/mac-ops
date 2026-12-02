@@ -1,6 +1,20 @@
 # MO-1507 board view parity
 
-Command (head of this evidence tree):
+## Origin/main failure (acceptance red)
+
+```
+python3 -m unittest tests.test_board_view_proof
+    module = __import__(module_name)
+ModuleNotFoundError: No module named 'tests.test_board_view_proof'
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (errors=1)
+```
+
+## Head command
 
 ```
 python3 coordinator/bin/views.py --diff
@@ -10,49 +24,32 @@ Full stdout: `evidence/MO-1507/views-diff.txt`.
 
 ## Counts (selected board = decisions.json)
 
-`--diff` scopes the journal view to the selected `--decisions` path before
-comparing ids, so owner-board and scratch-board opens are not mismatches.
-
 | Side | Count |
 | --- | ---: |
-| Open items in journal view (all boards) | 305 |
+| Open items in journal view (all boards) | 312 |
 | Open items on selected decisions.json board | 229 |
-| Items in `decisions.json` | 4 |
 | In scoped view, not in `decisions.json` | 225 |
 | In `decisions.json`, not in scoped view | 0 |
 | Unreadable board-event rows | 0 |
 
-File-only ids: (none).
-View-only on decisions.json (sample up to 20): close-3-superseded-1505, close-check-alpha-agent-414-541, close-check-alpha-agent-428-543, close-check-alpha-agent-474-492, close-check-alpha-agent-529-545, close-check-alpha-agent-530-602, close-check-alpha-agent-553-577, close-check-alpha-agent-554-580, close-check-alpha-agent-562-590, close-check-alpha-agent-566-601, close-check-alpha-agent-567-599, close-check-mac-ops-1408-1442, close-check-mac-ops-524-12, closed-not-planned-AT-481, closed-not-planned-AT-486, closed-not-planned-AT-534, closed-not-planned-AT-537, closed-not-planned-AT-570, closed-not-planned-AT-576, closed-not-planned-FFBT-579….
+## Title reconstruction (Provides, journal only)
+
+Title is rebuilt only from journal rows, keyed by `(board, id)` like
+withdrawals: a `decision_shown` / `board_cli` title applies to that board
+only. An `alarm_raised` without a journaled title uses that row's `group`
+or `id`. The view never reads the board file for titles, so editing a
+card cannot change replay of the same rows.
 
 ## Mismatch class (scoped view not in decisions.json)
 
-**Live decisions.json raises with no journaled clear (225)** — last board
-event for the id on this path is `alarm_raised` / `board_cli` raise, but the
-file no longer holds it. A remove through `alarms.board_update` /
-`route_update` would append `alarm_withdrawn` for that board. Coupled-cell
-writers today: `lane_driver.py`, `coordq`, `ticket`, `alarms.py`, `board.py`,
-`decision_queue.py`. This slice only reads.
-
-## Board isolation
-
-Withdrawals are keyed by `(board, id)`. A scratch `alarm_withdrawn` no longer
-clears the same id on the owner board. Owner-board opens remaining in the
-view: 22. Owner-board ids still absent from the view:
-lane-print-flush-crash — raise missing
-from the recent journal window, or never journaled on the live owner path.
-
-## Title reconstruction (Provides)
-
-Title prefers a journaled `decision_shown` / `board_cli` title for the id;
-otherwise the card on the journaled board path (read-only); otherwise
-`kind` or `id`. Live view: titled=310,
-title empty=0, scoped decisions opens=229, view-only=225,
-file-only=0.
-
+Live decisions.json raises with no journaled clear (225): writers
+cleared the file without `alarm_withdrawn` for that board path
+(`lane_driver.py`, `coordq`, `ticket`, `alarms.py`, `board.py`,
+`decision_queue.py`).
 
 ## Acceptance (unit)
 
-`tests/test_board_view_proof.py`: raise/withdraw, raise×2, answered not open,
-per-board withdraw, --diff board filter, journaled titles, unreadable counted,
-CLI does not write the board.
+`tests/test_board_view_proof.py`: raise/withdraw, raise×2, answered not
+open, per-board withdraw, --diff board filter, journaled titles, title
+stable if board file changes, decision_shown title does not cross boards,
+unreadable counted, CLI does not write the board.

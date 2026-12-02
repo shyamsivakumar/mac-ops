@@ -32,18 +32,13 @@ def _upsert(items, key, item_id, board, **fields):
     items[key] = cur
 
 
-def _title_on_board(board, item_id):
-    try: data = json.loads(Path(board).read_text())
-    except (OSError, ValueError): return None
-    entries = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(entries, list): return None
-    for e in entries:
-        if isinstance(e, dict) and _text(e.get("id")) == item_id: return _text(e.get("title"))
-    return None
-
-
 def board_view(rows):
-    """Open items (id, title, kind, board) from journal; title from journal or board card."""
+    """Open items (id, title, kind, board) from journal rows only.
+
+    Open state and journaled titles are keyed by (board, id). Alarm rows
+    without a journaled title use group or id from that row. Never reads
+    the board file for titles.
+    """
     items, titles, unreadable = {}, {}, 0
     for row in rows:
         if not isinstance(row, dict):
@@ -58,8 +53,9 @@ def board_view(rows):
             if item_id is None: unreadable += 1; continue
             board = _board(data.get("board")); key = (board, item_id)
             if event == "alarm_raised":
-                _upsert(items, key, item_id, board, kind=_text(data.get("group")),
-                        title=titles.get(item_id))
+                kind = _text(data.get("group"))
+                _upsert(items, key, item_id, board, kind=kind,
+                        title=titles.get(key) or kind or item_id)
             else: items.pop(key, None)
         elif event == "board_cli":
             item_id, verb = _text(data.get("id")), _text(data.get("verb"))
@@ -67,10 +63,11 @@ def board_view(rows):
             if item_id is None or verb is None: unreadable += 1; continue
             board = _board(DEFAULT_BOARD); key = (board, item_id)
             title = _text(card.get("title"))
-            if title: titles[item_id] = title
+            if title: titles[key] = title
             kind = _text(card.get("kind")) or _text(card.get("group"))
             if verb == "raise":
-                _upsert(items, key, item_id, board, title=title or titles.get(item_id), kind=kind)
+                _upsert(items, key, item_id, board,
+                        title=title or titles.get(key) or kind or item_id, kind=kind)
             elif verb == "remove": items.pop(key, None)
             elif verb == "patch" and key in items:
                 _upsert(items, key, item_id, board, title=title, kind=kind)
@@ -81,17 +78,11 @@ def board_view(rows):
             board = _board(DEFAULT_BOARD); key = (board, item_id)
             if event == "decision_shown":
                 title = _text(data.get("title"))
-                if title:
-                    titles[item_id] = title
-                    for b, i in list(items):
-                        if i == item_id: _upsert(items, (b, i), i, b, title=title)
-                _upsert(items, key, item_id, board, title=title or titles.get(item_id),
-                        kind=_text(row.get("kind")))
+                kind = _text(row.get("kind"))
+                if title: titles[key] = title
+                _upsert(items, key, item_id, board,
+                        title=title or titles.get(key) or kind or item_id, kind=kind)
             else: items.pop(key, None)
-    for cur in items.values():
-        if not cur.get("title"):
-            cur["title"] = (titles.get(cur["id"]) or _title_on_board(cur["board"], cur["id"])
-                            or cur.get("kind") or cur["id"])
     return {"items": [items[k] for k in sorted(items)], "unreadable": unreadable}
 
 
