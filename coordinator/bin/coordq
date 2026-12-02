@@ -3043,11 +3043,22 @@ def block_quota_provider(selection, failure, key):
                  seconds=PROVIDER_BLOCK_SECONDS, **journal.parse_request_id(key))
 
 
+def minute_limited(selection):
+    """True for Morph models and the router: they only rate-limit per minute."""
+    instance = (selection or {}).get("instanceId")
+    model = str((selection or {}).get("model") or "")
+    return instance in ("morph", "router") or "morph-" in model
+
+
 def block_failed_provider(selection, failure, key):
-    """Block a spent quota for 1h, and a per-minute rate limit for the short cooldown."""
-    if quota_failure(failure):
+    """Block a spent quota for 1h, and a per-minute rate limit for the short cooldown.
+
+    Morph (and the router that runs it) only has per-minute limits (Shyam, 2026-12-02),
+    so any Morph failure, whatever its message says, gets only the short cooldown."""
+    morph = minute_limited(selection)
+    if quota_failure(failure) and not morph:
         return block_quota_provider(selection, failure, key)
-    word = rate_limit_failure(failure)
+    word = rate_limit_failure(failure) or (morph and quota_failure(failure))
     if not word:
         return
     model_list.block_provider(selection, time.time() + RATE_LIMIT_COOLDOWN_SECONDS, cooldown=True, reason=word)
