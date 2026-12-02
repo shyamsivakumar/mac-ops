@@ -8,15 +8,15 @@ Measured directly against `origin/main` (`7c658844`) vs branch HEAD using `coord
 
 | Brief class | Shared stable prefix before (`origin/main`) | Shared stable prefix after (HEAD) | `brief_prefix_sha` / `gate_brief_prefix_sha` (HEAD) |
 | --- | --- | --- | --- |
-| Builder (`standard`) | 2,554 bytes (rules only; bar unhashed) | 2,554 bytes (rules; bar included & hashed when visible) | `57a2effc7a1acdc3...` |
+| Builder (`standard`) | 2,554 bytes (rules only) | 2,554 bytes (rules; arm-dependent bar follows common prefix) | `57a2effc7a1acdc3...` |
 | Builder (`research`) | 2,554 bytes (`RESEARCH_SKILL_LINE` after `Ticket:`/`Run id:`) | 2,685 bytes (`RESEARCH_SKILL_LINE` before `Ticket:`) | `f4ea83593684adb8...` |
 | Builder (`design` / `large`) | 2,554 bytes (`BEST_OF_25_SKILL_LINE` after `Ticket:`/`Run id:`) | 2,711 bytes (`BEST_OF_25_SKILL_LINE` before `Ticket:`) | `abd8ee452a6ba881...` |
-| Gate (default) | 0 bytes (line 1 starts with `<KEY>-<issue> review and merge · #<pr> <head>`) | 7,554 bytes (`GATE_REVIEW_RULES` + `GATE_BAR` + `ANSWER_FORMAT` + standing line before `<KEY>-<issue>`) | `da6e9b5b22924e65...` |
-| Gate (`json_verdict=True`) | 0 bytes | 8,418 bytes (adds `JSON_VERDICT_ASK` before `<KEY>-<issue>`) | `03597046b397c3a5...` |
+| Gate (default) | 0 bytes (line 1 starts with `<KEY>-<issue> review and merge · #<pr> <head>`) | 7,597 bytes (`GATE_REVIEW_RULES` + `GATE_BAR` + `ANSWER_FORMAT` + standing line before `<KEY>-<issue>`) | `94855fb39650802d...` |
+| Gate (`json_verdict=True`) | 0 bytes | 8,461 bytes (adds `JSON_VERDICT_ASK` before `<KEY>-<issue>`) | `1b25e2929f6465cc...` |
 
 ## Before Change: 10 Real Gate Turns (2026-12-02, Codex `gpt-6.2-astra`)
 
-Source: first `token_usage_record` (`usage.cached_input_tokens / usage.input_tokens`) from `~/.codex/sessions/2026/12/02/rollout-*.jsonl` for real `Type: review gate` threads launched before this change. Note that every warm gate turn hits **exactly 16,896 cached tokens** (the static Codex system/tools prefix only), with **0 cached tokens** from the ~7.5 KB gate brief because line 1 immediately varies per PR/head.
+Source: first `token_usage_record` (`usage.cached_input_tokens / usage.input_tokens`) from `~/.codex/sessions/2026/12/02/rollout-*.jsonl` for real `Type: review gate` threads launched before this change. Every warm turn reports **16,896 cached input tokens** identically across distinct repos/PRs; because provider usage reports aggregate cached input tokens rather than a per-section breakdown, attributing those 16,896 tokens to the static system/tools prefix (and inferring 0 cached tokens from the gate brief whose line 1 varies per PR/head) is an inference from the identical constant across different briefs.
 
 | # | UTC timestamp | Model | Gate brief line 1 (pre-change) | Input tokens | Cached input tokens | Cached share | Session file |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- |
@@ -33,7 +33,7 @@ Source: first `token_usage_record` (`usage.cached_input_tokens / usage.input_tok
 
 Summary (10 real gate turns before change):
 - Mean first-request cached share: **35.0%** (8/10 warm at 16,896 cached tokens, 2/10 cold at 0).
-- Median first-request cached share: **43.4%** (warm range: 42.9%–44.9%).
+- Median first-request cached share: **43.4%** (average of the 5th and 6th sorted values `43.2%` and `43.6%`; warm range: 42.9%–44.9%).
 
 ### Reference: Real Builder Turns Before Change (2026-12-02, Claude & Codex)
 

@@ -108,20 +108,25 @@ class BuilderStablePrefixProofTests(unittest.TestCase):
         t_std = _builder_ticket("shyamsivakumar/mac-ops", 10, "standard")
         t_res = _builder_ticket("shyamsivakumar/mac-ops", 11, "research")
         t_des = _builder_ticket("shyamsivakumar/mac-ops", 12, "design")
-        with patch.object(ticket, "bar_visible", return_value=False):
-            sha_std = ticket.brief_prefix_sha(t_std)
-            sha_res = ticket.brief_prefix_sha(t_res)
-            sha_des = ticket.brief_prefix_sha(t_des)
-            sha_base = ticket.brief_prefix_sha()
-            self.assertEqual(sha_std, sha_base)
-            self.assertEqual(len({sha_std, sha_res, sha_des}), 3)
-        with patch.object(ticket, "bar_visible", return_value=True):
-            sha_std_bar = ticket.brief_prefix_sha(t_std)
-            prefix_bar = ticket.brief_prefix(t_std)
-            self.assertIn(SEVERITY_BAR, prefix_bar)
-            self.assertNotEqual(sha_std_bar, sha_std)
-            b_bar = self._assemble(t_std, "ticket:shyamsivakumar/mac-ops#10:a1", bar=True)
-            self.assertTrue(b_bar.startswith(prefix_bar + "\n\nTicket: "))
+        sha_std = ticket.brief_prefix_sha(t_std)
+        sha_res = ticket.brief_prefix_sha(t_res)
+        sha_des = ticket.brief_prefix_sha(t_des)
+        sha_base = ticket.brief_prefix_sha()
+        self.assertEqual(sha_std, sha_base)
+        self.assertEqual(len({sha_std, sha_res, sha_des}), 3)
+        # Opposite experiment arms for the same repo/type share identical brief_prefix and sha;
+        # only the treatment-arm ticket receives SEVERITY_BAR immediately after the common prefix.
+        t_ctrl = _builder_ticket("shyamsivakumar/mac-ops", 13, "research", arm="control")
+        t_treat = _builder_ticket("shyamsivakumar/mac-ops", 14, "research", arm="treatment")
+        self.assertEqual(ticket.brief_prefix(t_ctrl), ticket.brief_prefix(t_treat))
+        self.assertEqual(ticket.brief_prefix_sha(t_ctrl), ticket.brief_prefix_sha(t_treat))
+        b_ctrl = self._assemble(t_ctrl, "ticket:shyamsivakumar/mac-ops#13:a1", bar=False)
+        b_treat = self._assemble(t_treat, "ticket:shyamsivakumar/mac-ops#14:a1", bar=True)
+        pref = ticket.brief_prefix(t_ctrl)
+        self.assertTrue(b_ctrl.startswith(pref + "\n\nTicket: "))
+        self.assertTrue(b_treat.startswith(pref + "\n\n" + SEVERITY_BAR + "\n\nTicket: "))
+        self.assertNotIn(SEVERITY_BAR, b_ctrl)
+        self.assertIn(SEVERITY_BAR, b_treat)
 
     def test_no_arg_brief_prefix_and_bad_input_fail_safe(self):
         base = ticket.brief_prefix()
@@ -208,6 +213,7 @@ class GateStablePrefixProofTests(unittest.TestCase):
         # Every stable section is inside the prefix before any per-PR line.
         for section in (
             "Type: review gate",
+            "Check out nothing. Do NOT rerun the suite.",
             "Re-read prior gate findings and say whether each is resolved.",
             "Tag findings critical, major, minor with file:line.",
             "Exception (deletion-only PRs):",
@@ -219,8 +225,9 @@ class GateStablePrefixProofTests(unittest.TestCase):
         # Zero per-PR or per-ticket facts in the stable prefix.
         for leak in (h1, h2, "1460", "1462", "1463", "1470", "MO-", "evidence/MO-", "Computed counts", "release"):
             self.assertNotIn(leak, expected)
-        # No per-PR sections were lost in the tail.
+        # No per-PR sections were lost in the tail, and standing rules do not repeat there.
         tail1 = g1[len(expected):]
+        self.assertNotIn("Check out nothing. Do NOT rerun the suite.", tail1)
         for kept in ("MO-1460 review and merge", f"#{1462} {h1}", "Task: https://github.com/shyamsivakumar/mac-ops/issues/1460",
                      f"git diff origin/main...{h1}", f"Builder check: PASS {h1}", "evidence/MO-1460/check-proof.md",
                      f"Reconfirm the PR head is {h1}", f"PROVIDES: PASS {h1}"):

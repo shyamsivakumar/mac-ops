@@ -1764,8 +1764,6 @@ BEST_OF_25_TYPES = frozenset(("design", "large"))
 def brief_prefix(t=None):
     parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE]
     if isinstance(t, dict):
-        if bar_visible(t):
-            parts.append(builder_bar_section())
         if t.get("type") == "research":
             parts.append(RESEARCH_SKILL_LINE)
         if t.get("type") in BEST_OF_25_TYPES:
@@ -1778,10 +1776,10 @@ def brief_prefix_sha(t=None):
 
 
 def assemble_brief(cfg, t, request_id, issue):
-    """The brief the builder receives. Every stable section (rules, arm bar,
-    task-type skills) comes first as `brief_prefix(t)` and is byte-identical
-    across tickets of the same repo and type, so prompt caches hit; per-ticket
-    metadata, body and decisions follow."""
+    """The brief the builder receives. Every stable section (rules, task-type
+    skills) comes first as `brief_prefix(t)` and is byte-identical across
+    tickets of the same repo and type, so prompt caches hit; the arm-dependent
+    severity bar follows it, then per-ticket metadata, body and decisions."""
     body = fill_run_ids(t["body"], request_id)
     filled = request_id in body
     head = [f"Ticket: {t['url']}", f"Reviewer for the gate: {brief_reviewer(cfg, t)}"]
@@ -1790,6 +1788,8 @@ def assemble_brief(cfg, t, request_id, issue):
     if not filled:
         head.append(f"Run id: `{request_id}`")
     parts = [brief_prefix(t)]
+    if bar_visible(t):
+        parts.append(builder_bar_section())
     decisions = coordinator_decisions(issue)
     if short_context_active(t):
         sliced, hist_path = _slice_short_context(body, decisions, request_id)
