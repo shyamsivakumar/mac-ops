@@ -1,12 +1,26 @@
-# MO-1523 check proof
+# Check proof
 
-| Run | Command | Result |
-|---|---|---|
-| origin/main 794ec92a | proof: `design_matrix.rebound()` | AttributeError (no fold) |
-| this branch | proof | OK: lane_dead.py, lane_merge.py fold into lane_driver.py |
-| this branch | `python3 -m unittest tests.test_design_matrix` | OK, baseline unchanged |
-| planted: new board writer in claims.py | same | RED: writer coordinator/bin/claims.py -> decisions.json |
-| planted: lane_fix.py imports status_line (tier 5) | same | RED: import coordinator/overnight/lane_driver.py -> coordinator/bin/status_line.py |
-| with split 2b+2c applied | `/usr/bin/python3 -m unittest` | OK, 1315 tests, no test changed |
+Command: `python3 scripts/mac_ops_fast_check.py`
+Host: Shyams-M4.local
+Checked commit: `a613dc1340bd1495d5c563731b8b93a0c43023a3`
+Working tree clean when the checks ran: yes
+Run result: passed
 
-Fold membership is read from lane_driver._bind_lane_actions (the modules whose functions run in lane_driver's globals), not declared.
+Wall seconds: 79
+
+| Check | Command | Result | Detail | Seconds |
+| --- | --- | --- | --- | --- |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 13669 -> 13887; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1315 tests ran (unittest exited 0, selftest exited 0) | 78.9 |
+| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 37.5 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 72 findings, all in the baseline | 0.2 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.7 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.0 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-4x_8w0p9 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-4x_8w0p9/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.6 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
+| python syntax: scripts/design_matrix.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' scripts/design_matrix.py` | passed |  | 0.0 |
+
+A result is `passed`, `failed` or `not run`. The checks run at once, so a
+failed check does not stop the others. A tool that is not on this machine
+is recorded as `not run` too, and leaves the run incomplete: the run is
+then not a pass.
