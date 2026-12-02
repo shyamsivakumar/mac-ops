@@ -239,6 +239,20 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
             kept_rb = coordq.rebalance_launch_args(kept_wm, {})
             self.assertEqual(kept_rb["modelSelection"], pi_sel)
 
+        # 1a2. Healthy explicit configured router route on a different taskType is preserved (not overwritten with task default),
+        # and a model-less fix reusing a recorded builder router route preserves that exact route too.
+        rca_route = {"instanceId": "router", "model": "task/rca"}
+        with patch.object(coordq.orb_bridge, "on", return_value=False):
+            r_wm, r_ref = coordq.with_model({"taskType": "standard", "modelSelection": rca_route})
+            self.assertIsNone(r_ref)
+            self.assertEqual(r_wm["modelSelection"], rca_route)
+            self.assertEqual(coordq.rebalance_launch_args(r_wm, {})["modelSelection"], rca_route)
+            h = "c" * 40
+            self.receipts_file.write_text(json.dumps({"ticket:shyamsivakumar/mac-ops#1447:a3": "b-rca", "model:b-rca": rca_route}))
+            rf_wm, rf_ref = coordq.with_model({"taskType": "fix", "clientRequestId": f"fix:shyamsivakumar/mac-ops#88:{h}", "message": "Refs #1447 fix"})
+            self.assertIsNone(rf_ref)
+            self.assertEqual(rf_wm["modelSelection"], rca_route)
+
         # 1b. Healthy explicit model at maxConcurrent cap defers (returns None) instead of substituting another model.
         sol_sel = {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}
         with patch.object(coordq.orb_bridge, "on", return_value=False):

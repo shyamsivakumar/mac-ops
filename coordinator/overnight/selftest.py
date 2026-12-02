@@ -5095,11 +5095,11 @@ def router_build():
                                               "modelSelection": {"instanceId": "pi", "model": model}})
         exact(refusal, None)
         exact(resolved["modelSelection"], {"instanceId": "pi", "model": model})
-    # A router selection is accepted and resolved for the task type.
+    # MO-1447: an explicit configured router route is preserved as supplied, not overwritten with the task default.
     resolved, refusal = queue.with_model({"taskType": "rca",
                                           "modelSelection": {"instanceId": "router", "model": "task/standard"}})
     exact(refusal, None)
-    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/rca"})
+    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/standard"})
     # A route the entry does not configure is refused, not silently defaulted.
     _, refusal = queue.with_model({"taskType": "standard",
                                    "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
