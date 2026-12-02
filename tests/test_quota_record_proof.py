@@ -7,6 +7,7 @@ import unittest
 from importlib.machinery import SourceFileLoader
 from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "coordinator/bin/quota.py"
@@ -20,7 +21,9 @@ def load_quota():
     return module
 
 
-def turn(ts, provider, model, spend, inp=10, out=2, cache=100):
+def turn(ts, provider, model, spend, inp=10, out=2, cache=100, **usage_extra):
+    usage = {"input": inp, "output": out, "cacheRead": cache, "cost": {"total": spend}}
+    usage.update(usage_extra)
     return {
         "type": "message",
         "timestamp": ts,
@@ -28,12 +31,7 @@ def turn(ts, provider, model, spend, inp=10, out=2, cache=100):
             "role": "assistant",
             "provider": provider,
             "model": model,
-            "usage": {
-                "input": inp,
-                "output": out,
-                "cacheRead": cache,
-                "cost": {"total": spend},
-            },
+            "usage": usage,
         },
     }
 
@@ -68,37 +66,65 @@ class QuotaRecordProofTest(unittest.TestCase):
             {"type": "session", "cwd": "/tmp"},
             [],
             {"type": "message", "timestamp": "2026-12-02T02:00:00Z", "message": []},
+            {"type": "message", "timestamp": 1796176800, "message": {
+                "role": "assistant", "provider": "morph", "model": "numts",
+                "usage": {"input": 1, "output": 1, "cacheRead": 0, "cost": {"total": 0.25}},
+            }},
+            {"type": "message", "timestamp": "2026-12-02T02:10:00Z", "message": {
+                "role": "assistant", "provider": "morph", "model": "badcost",
+                "usage": {"input": 1, "output": 1, "cacheRead": 0, "cost": ["x"]},
+            }},
         ])
         unreadable = self.write_session("locked.jsonl", [turn("2026-12-02T02:45:00Z", "morph", "late", 9.0)])
         os.chmod(unreadable, 0)
         outside = Path(self.tmp.name) / "outside.jsonl"
         outside.write_text(json.dumps(turn("2026-12-02T02:50:00Z", "morph", "linked", 99.0)) + "\n")
         os.symlink(outside, self.sessions / "link.jsonl")
-        sampled = self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon, journal_dir=self.journal)
-        self.assertGreaterEqual(sampled["malformed"], 2)
+        writes = []
+        real_open = open
+
+        def counting_open(path, mode="r", *a, **k):
+            fh = real_open(path, mode, *a, **k)
+            if Path(path) == self.quota and "a" in mode:
+                orig = fh.write
+                def tracked(data, *args, **kwargs):
+                    writes.append(data)
+                    return orig(data, *args, **kwargs)
+                fh.write = tracked
+            return fh
+
+        with mock.patch("builtins.open", counting_open):
+            sampled = self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon, journal_dir=self.journal)
+        self.assertEqual(len(writes), 1)
+        self.assertIn('"kind":"cursor"', writes[0])
+        self.assertIn('"kind":"usage"', writes[0])
+        self.assertGreaterEqual(sampled["malformed"], 3)
         self.assertEqual(sampled["skipped"], 1)
-        self.assertEqual(sampled["rows"], 4)
+        self.assertEqual(sampled["rows"], 5)
         self.assertNotIn("linked", self.quota.read_text())
         st = self.mod.state("morph", path=self.quota, now=self.noon)
-        self.assertAlmostEqual(st["spend"], 23.5)
+        self.assertAlmostEqual(st["spend"], 23.75)
         self.assertAlmostEqual(st["models"]["morph-kimik31"]["spend"], 22.0)
         self.assertEqual(st["models"]["morph-dsv41flash"]["output"], 3)
         refused = self.mod.refusal("morph", at=self.refuse_at, path=self.quota)
-        self.assertAlmostEqual(refused["spend"], 16.5)
+        self.assertAlmostEqual(refused["spend"], 16.75)
         st = self.mod.state("morph", path=self.quota, now=self.noon)
-        self.assertAlmostEqual(st["limit"], 16.5)
+        self.assertAlmostEqual(st["limit"], 16.75)
         first, second = self.noon + 100, self.noon + 200
         self.mod.reset_event("codex", first, "announced", path=self.quota)
         self.mod.reset_event("codex", second, "announced", path=self.quota)
+        self.assertEqual(self.mod.state("codex", path=self.quota, now=self.noon)["next_reset"], second)
+        # Expired later announcement must not hide an earlier still-future one.
+        self.mod.reset_event("codex", self.noon - 10, "expired-announcement", path=self.quota)
         self.assertEqual(self.mod.state("codex", path=self.quota, now=self.noon)["next_reset"], second)
         self.assertIsNone(self.mod.state("codex", path=self.quota, now=second + 1)["next_reset"])
         self.assertEqual(self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon + 60, journal_dir=self.journal)["rows"], 0)
         os.chmod(unreadable, 0o644)
         self.assertEqual(self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon + 120, journal_dir=self.journal)["rows"], 1)
-        self.assertAlmostEqual(self.mod.state("morph", path=self.quota, now=self.noon)["spend"], 32.5)
+        self.assertAlmostEqual(self.mod.state("morph", path=self.quota, now=self.noon)["spend"], 32.75)
         (self.sessions / "early.jsonl").write_text(json.dumps(turn("2026-12-02T03:00:00Z", "morph", "backfill", 3.0)) + "\n")
         self.assertEqual(self.mod.sample(pi_root=self.pi, path=self.quota, now=self.noon + 180, journal_dir=self.journal)["rows"], 1)
-        self.assertAlmostEqual(self.mod.state("morph", path=self.quota, now=self.noon)["spend"], 35.5)
+        self.assertAlmostEqual(self.mod.state("morph", path=self.quota, now=self.noon)["spend"], 35.75)
         (self.journal / "events-2026-12.jsonl").write_text(json.dumps({
             "event": "provider_exhausted", "ts": self.refuse_at,
             "data": {"provider": "morph", "reset_at": self.noon + 500},
@@ -106,15 +132,15 @@ class QuotaRecordProofTest(unittest.TestCase):
         fresh = Path(self.tmp.name) / "quota2.jsonl"
         self.mod.sample(pi_root=self.pi, path=fresh, now=self.noon, journal_dir=self.journal)
         st = self.mod.state("morph", path=fresh, now=self.noon)
-        self.assertAlmostEqual(st["limit"], 28.5)
+        self.assertAlmostEqual(st["limit"], 28.75)
         self.assertEqual(st["next_reset"], self.noon + 500)
         with open(self.quota, "a", encoding="utf-8") as fh:
-            fh.write("{bad" + "\n")
+            fh.write("{bad\n")
         self.assertEqual(self.mod.state("morph", path=self.quota, now=self.noon)["malformed"], 1)
         buf = StringIO()
         self.mod.report(path=self.quota, now=self.noon, file=buf)
         self.assertIn("morph-kimik31", buf.getvalue())
-        self.assertIn("limit=16.5000", buf.getvalue())
+        self.assertIn("limit=16.7500", buf.getvalue())
 
 
 if __name__ == "__main__":

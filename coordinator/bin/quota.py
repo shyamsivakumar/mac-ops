@@ -5,15 +5,9 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PATH = ROOT / "policy/quota.jsonl"
-PI_ROOT = Path(os.environ.get("COORD_PI_ROOT", Path.home() / ".pi"))
-JOURNAL_DIR = Path(os.environ.get("COORD_JOURNAL_DIR", Path.home() / ".local/state/coordinator/journal"))
-def quota_path(path=None):
-    return Path(path or os.environ.get("COORD_QUOTA_PATH") or DEFAULT_PATH)
-def day_of(ts):
-    return time.strftime("%Y-%m-%d", time.gmtime(ts))
-def parse_iso(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+def quota_path(path=None): return Path(path or os.environ.get("COORD_QUOTA_PATH") or (ROOT / "policy/quota.jsonl"))
+def day_of(ts): return time.strftime("%Y-%m-%d", time.gmtime(ts))
+def parse_iso(text): return float(text) if isinstance(text, (int, float)) and not isinstance(text, bool) else datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
 def _num(v, cast=float):
     if isinstance(v, bool) or not isinstance(v, (int, float, str)): raise ValueError
     return cast(v)
@@ -26,8 +20,7 @@ def _load(text):
         if isinstance(row, dict): rows.append(row)
         else: bad += 1
     return rows, bad
-def read_rows(path):
-    return _load(Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else "")
+def read_rows(path): return _load(Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else "")
 def _cursor(rows):
     for row in reversed(rows):
         if row.get("kind") == "cursor" and isinstance(row.get("files"), dict):
@@ -47,25 +40,26 @@ def _locked(path, build):
     with open(path, "a+", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX); fh.seek(0)
         rows, bad = _load(fh.read()); new, result = build(rows, bad)
-        fh.seek(0, os.SEEK_END)
-        for row in new: fh.write(json.dumps(row, separators=(",", ":")) + "\n")
-        fh.flush(); return result
+        blob = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in new)
+        if blob: fh.seek(0, os.SEEK_END); fh.write(blob); fh.flush()
+        return result
 def _turn(rec):
     if not isinstance(rec, dict): return "bad"
     msg = rec.get("message")
     if rec.get("type") != "message" or not isinstance(msg, dict) or msg.get("role") != "assistant": return None
     usage = msg.get("usage")
     if not isinstance(usage, dict): return None
+    cost = {} if usage.get("cost") is None else usage.get("cost")
+    if not isinstance(cost, dict): return "bad"
     try:
-        ts = parse_iso(rec["timestamp"]); cost = (usage.get("cost") or {}).get("total") or 0
-        return (ts, msg.get("provider") or "unknown", msg.get("model") or "unknown", _num(cost),
-                _num(usage.get("input") or 0, int), _num(usage.get("output") or 0, int),
-                _num(usage.get("cacheRead") or 0, int))
-    except (KeyError, TypeError, ValueError):
+        ts = parse_iso(rec["timestamp"])
+        return (ts, msg.get("provider") or "unknown", msg.get("model") or "unknown", _num(cost.get("total") or 0),
+                _num(usage.get("input") or 0, int), _num(usage.get("output") or 0, int), _num(usage.get("cacheRead") or 0, int))
+    except (KeyError, TypeError, ValueError, AttributeError):
         return "bad"
 def sample(pi_root=None, path=None, now=None, journal_dir=None):
-    root, path, now = Path(pi_root or PI_ROOT), quota_path(path), time.time() if now is None else float(now)
-    jdir = Path(journal_dir or JOURNAL_DIR)
+    root, path, now = Path(pi_root or os.environ.get("COORD_PI_ROOT", Path.home() / ".pi")), quota_path(path), time.time() if now is None else float(now)
+    jdir = Path(journal_dir or os.environ.get("COORD_JOURNAL_DIR", Path.home() / ".local/state/coordinator/journal"))
     def build(rows, bad):
         files, jts = _cursor(rows); buckets = defaultdict(lambda: [0.0, 0, 0, 0]); skipped = malformed = 0
         for session in sorted(glob.glob(str(root / "*" / "sessions" / "**" / "*.jsonl"), recursive=True)):
@@ -105,12 +99,10 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
                     prov = data.get("provider") or ev.get("provider")
                     if ev.get("event") == "provider_exhausted" and prov:
                         at = float(ev["ts"]); day = day_of(at)
-                        new.append({"kind": "limit", "provider": prov, "day": day,
-                                    "spend": spend_through(merged, prov, day, at),
-                                    "at": at, "source": "journal", "ts": now})
+                        new += [{"kind": "limit", "provider": prov, "day": day, "spend": spend_through(merged, prov, day, at),
+                                 "at": at, "source": "journal", "ts": now}]
                         if isinstance(data.get("reset_at"), (int, float)):
-                            new.append({"kind": "reset", "provider": prov, "at": float(data["reset_at"]),
-                                        "source": "journal", "ts": now})
+                            new += [{"kind": "reset", "provider": prov, "at": float(data["reset_at"]), "source": "journal", "ts": now}]
         new.append({"kind": "cursor", "files": files, "journal_ts": newest, "skipped": skipped,
                     "malformed": malformed + bad, "sampled_at": now})
         return new, {"rows": len(buckets), "skipped": skipped, "malformed": malformed + bad, "journal_ts": newest}
@@ -128,38 +120,30 @@ def reset_event(provider, at, source, path=None):
         row = {"kind": "reset", "provider": provider, "at": at, "source": source, "ts": time.time()}
         return [row], row
     return _locked(quota_path(path), build)
-def _models(rows, provider, day):
-    models = defaultdict(lambda: {"spend": 0.0, "input": 0, "output": 0, "cacheRead": 0})
-    for r in rows:
-        if r.get("kind") == "usage" and r.get("provider") == provider and r.get("day") == day:
-            m = models[r.get("model") or "unknown"]
-            try:
-                m["spend"] += _num(r.get("spend") or 0); m["input"] += _num(r.get("input") or 0, int)
-                m["output"] += _num(r.get("output") or 0, int); m["cacheRead"] += _num(r.get("cacheRead") or 0, int)
-            except ValueError: pass
-    return dict(models)
 def state(provider, path=None, now=None):
     path, now = quota_path(path), time.time() if now is None else float(now)
     day, rows, malformed = day_of(now), *read_rows(path)
     spend = spend_through(rows, provider, day, None)
     limits = [r for r in rows if r.get("kind") == "limit" and r.get("provider") == provider and r.get("day") == day]
     limit = float(limits[-1]["spend"]) if limits else None
-    resets = [r for r in rows if r.get("kind") == "reset" and r.get("provider") == provider and isinstance(r.get("at"), (int, float))]
-    next_reset = float(resets[-1]["at"]) if resets and float(resets[-1]["at"]) >= now else None
+    future = [float(r["at"]) for r in rows if r.get("kind") == "reset" and r.get("provider") == provider
+              and isinstance(r.get("at"), (int, float)) and float(r["at"]) >= now]
+    models = defaultdict(lambda: {"spend": 0.0, "input": 0, "output": 0, "cacheRead": 0})
+    for r in rows:
+        if r.get("kind") == "usage" and r.get("provider") == provider and r.get("day") == day:
+            m = models[r.get("model") or "unknown"]
+            try: m["spend"] += _num(r.get("spend") or 0); m["input"] += _num(r.get("input") or 0, int); m["output"] += _num(r.get("output") or 0, int); m["cacheRead"] += _num(r.get("cacheRead") or 0, int)
+            except ValueError: pass
     remaining = None if not limit else max(0.0, (limit - spend) / limit)
     return {"provider": provider, "day": day, "spend": spend, "limit": limit, "remaining": remaining,
-            "next_reset": next_reset, "models": _models(rows, provider, day), "malformed": malformed}
+            "next_reset": (future[-1] if future else None), "models": dict(models), "malformed": malformed}
 def report(path=None, now=None, file=None):
     path, now, out = quota_path(path), time.time() if now is None else float(now), file or sys.stdout
     day, rows, malformed = day_of(now), *read_rows(path)
-    providers = sorted({r.get("provider") for r in rows if r.get("kind") == "usage" and r.get("day") == day})
     print("quota day %s (UTC)" % day, file=out)
-    for provider in providers:
+    for provider in sorted({r.get("provider") for r in rows if r.get("kind") == "usage" and r.get("day") == day}):
         st = state(provider, path=path, now=now)
         for model, v in sorted(st["models"].items(), key=lambda kv: -kv[1]["spend"]):
             print("%s %s spend=%.4f in=%d out=%d cache=%d" % (provider, model, v["spend"], v["input"], v["output"], v["cacheRead"]), file=out)
-        lim = "none" if st["limit"] is None else "%.4f" % st["limit"]
-        rem = "n/a" if st["remaining"] is None else "%.2f%%" % (100 * st["remaining"])
-        nxt = "none" if st["next_reset"] is None else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(st["next_reset"]))
-        print("  state spend=%.4f limit=%s remaining=%s next_reset=%s" % (st["spend"], lim, rem, nxt), file=out)
+        print("  state spend=%.4f limit=%s remaining=%s next_reset=%s" % (st["spend"], "none" if st["limit"] is None else "%.4f" % st["limit"], "n/a" if st["remaining"] is None else "%.2f%%" % (100 * st["remaining"]), "none" if st["next_reset"] is None else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(st["next_reset"]))), file=out)
     print("malformed_lines=%d" % malformed, file=out)
