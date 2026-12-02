@@ -192,3 +192,77 @@ class LaunchRefusalProof(unittest.TestCase):
             coordq.probe_one_block()
             self.assertTrue(coordq.model_list.is_blocked(cursor))
             self.assertEqual(coordq.model_list.block_reason(cursor), "reported reset")
+
+    def test_gate_refusal_routes_to_an_independent_reviewer(self):
+        key = "gate:fixture/repo#7:" + "a" * 40
+        self.enqueue(args={"taskType": "review", "clientRequestId": key, "title": "Gate: fixture"})
+        queue = coordq.load()
+        queue["items"][0]["args"]["modelSelection"] = coordq.gate_model(["gpt-6.2-sol"])
+        queue["items"][0]["builderModels"] = ["gpt-6.2-sol"]
+        coordq.save(queue)
+        refusal = json.dumps({"status": 429, "headers": {"Retry-After": "30"}})
+        answers = iter([(1, refusal), (0, '{"threadId":"gate-started"}')])
+        with patch.object(coordq, "pending_blocks", []):
+            calls = self.drain(NOW, lambda *args: next(answers))
+            self.assertEqual(len(coordq.pending_blocks), 1)
+        reviewers = [call.args[1]["modelSelection"] for call in calls if call.args[0] == "t3_thread_launch"]
+        self.assertEqual(len(reviewers), 2)
+        self.assertNotEqual(reviewers[0], reviewers[1])
+        self.assertTrue(all(coordq.model_list.vendor_of(model) != "openai" for model in reviewers))
+        self.assertEqual(coordq.load()["items"], [])
+
+
+class LearnedRouteProof(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, {"COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_task_value_and_provider_pressure_change_the_pick(self):
+        route = coordq.route
+        entries = [e for e in coordq.model_list.in_order("build", task_type="standard")
+                   if e["id"] in ("cursor", "terra")]
+        rows = [
+            {"event": "route_result", "kind": "standard", "model": "default",
+             "data": {"provider": "cursor", "verified": True, "cost_usd": 4, "seconds": 20}},
+            {"event": "route_result", "kind": "standard", "model": "gpt-6.1-terra",
+             "data": {"provider": "codex", "verified": True, "cost_usd": 1, "seconds": 10}},
+            {"event": "route_observed", "data": {"provider": "codex", "demand": 3, "success": True}},
+            {"event": "route_observed", "data": {"provider": "codex", "demand": 3, "success": False}},
+        ]
+        self.assertEqual(route.choose("standard", entries, rows, now=NOW)["id"], "terra")
+        self.assertEqual(route.choose("standard", entries, rows, active_counts={"codex:gpt-6.2-sol": 2},
+                                      now=NOW)["id"], "cursor")
+        rows.append({"event": "route_observed", "data": {"provider": "codex", "demand": 3, "success": True}})
+        self.assertEqual(route.choose("standard", entries, rows, active_counts={"codex:gpt-6.2-sol": 2},
+                                      now=NOW)["id"], "terra")
+
+    def test_reviewer_recovers_after_reset_and_excludes_builder_vendor(self):
+        catalog = coordq.model_list.load()
+        candidates = [e for e in catalog["review"] if e["id"] in ("neon", "opus-sub", "sol")]
+        route = coordq.route
+        rows = [
+            {"event": "route_result", "kind": "review", "model": name,
+             "data": {"verified": True, "cost_usd": cost, "seconds": latency}}
+            for name, cost, latency in (("gemini-4-neon", 2, 30), ("gpt-6.2-sol", 1, 10), ("claude-opus-5-5", 4, 100))
+        ]
+        rows.append({"kind": "reset", "provider": "codex:gpt-6.2-sol", "at": RESET})
+        for order in (candidates, list(reversed(candidates))):
+            self.assertEqual(route.reviewer("anthropic", rows, candidates=order, now=RESET - 1)["model"],
+                             "gemini-4-neon")
+            self.assertEqual(route.reviewer("anthropic", rows, candidates=order, now=RESET)["model"],
+                             "gpt-6.2-sol")
+            self.assertEqual(route.reviewer("openai", rows, candidates=order, now=RESET)["model"],
+                             "gemini-4-neon")
+        with patch.object(coordq.model_list, "load", return_value={**catalog, "review": candidates}), \
+             patch.object(coordq.model_list, "blocked_identities", return_value=set()), \
+             patch.object(route, "signals", return_value=rows), \
+             patch.object(route.time, "time", return_value=RESET - 1):
+            self.assertEqual(coordq.gate_model(["claude-opus-5-5"])["model"], "gemini-4-neon")
+
+    def test_unreadable_signal_falls_back_to_task_chain(self):
+        route = coordq.route
+        entries = coordq.model_list.in_order("build", task_type="standard")
+        with patch.object(route.quota, "read_rows", side_effect=OSError), \
+             patch.object(route.journal, "recent_rows", return_value=iter(())):
+            self.assertEqual(route.choose("standard", entries, route.signals()), entries[0])

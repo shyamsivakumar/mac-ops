@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KIMI = {"instanceId": "pi", "model": "morph/morph-kimik31"}
 ASTRA = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
 ASTRA_SUB = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+NEON = {"instanceId": "antigravity", "model": "gemini-4-neon"}
 OPUS = {"instanceId": "anthropic-api", "model": "anthropic/claude-opus-5-5"}
 LIVE = {"thread": {"latestRunId": "r1", "status": "failed"},
         "recentRuns": [{"runId": "r1", "status": "failed", "error": {"code": 429, "message": "Rate limit exceeded. Limit: 24290 uncached input tokens/minute."}}]}
@@ -44,7 +45,7 @@ class GateReviewerTests(unittest.TestCase):
     def blocked(self):
         return self.m.read_blocked_file(self.m.blocked_path())["blocked"]
 
-    def test_gate_is_astra_whatever_the_builder_vendor(self):
+    def test_no_signals_use_the_independent_cold_start_chain(self):
         # MO-1447 Provides 3: exclude builder executed vendor before picking reviewer (Sol-built PR gets Opus, not OpenAI).
         sol = [{"providerInstanceId": "codex", "model": "gpt-6.2-sol"}]
         self.assertEqual(self.q.gate_model(sol), OPUS)
@@ -56,8 +57,8 @@ class GateReviewerTests(unittest.TestCase):
         self.m.block_provider(ASTRA_SUB, time.time() + 600)
         self.assertEqual(self.q.gate_model([]), OPUS)
 
-    def test_prereview_vendor_does_not_keep_astra_from_gating(self):
-        self.assertEqual(self.q.gate_model([], exclude_vendors=("openai",)), ASTRA)
+    def test_prereview_vendor_is_avoided_when_another_is_available(self):
+        self.assertEqual(self.q.gate_model([], exclude_vendors=("openai",)), OPUS)
 
     def test_prereview_still_rotates_and_skips_the_builder_vendor(self):
         # Astra-only reviews (2026-11-30): an OpenAI builder's prereview is Opus,
@@ -70,8 +71,8 @@ class GateReviewerTests(unittest.TestCase):
     def test_every_gate_vendor_blocked_falls_back_to_the_rotated_rule(self):
         for sel in (ASTRA, ASTRA_SUB, OPUS, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}):
             self.m.block_provider(sel, time.time() + 600)
-        # No other vendor reviews any more, so the gate defers instead of
-        # falling back to the builder's vendor.
+        self.assertEqual(self.q.gate_model(["gpt-6.2-sol"]), NEON)
+        self.m.block_provider(NEON, time.time() + 600)
         self.assertIsNone(self.q.gate_model(["gpt-6.2-sol"]))
 
     def test_unreadable_table_uses_only_last_good_reviewers(self):
@@ -90,7 +91,7 @@ class GateReviewerTests(unittest.TestCase):
             unreadable.assert_called()
         # Vendor lookups need a readable table; the choices were made without one.
         self.assertNotEqual(self.m.vendor_of(picked), "moonshot")
-        self.assertIsNone(fallback)
+        self.assertEqual(fallback, NEON)
         with patch.object(self.q, "LAST_REVIEW_MODELS", None), patch.object(self.m, "load", side_effect=OSError("unreadable")):
             self.assertIsNone(self.q.gate_model([]))
 
@@ -103,7 +104,7 @@ class GateReviewerTests(unittest.TestCase):
               patch.object(self.m, "load", side_effect=OSError("unreadable"))):
             selection = self.q.cached_gate_reviewer(["gpt-6.2-sol"], blocked, "gate:o/r#7:" + "a" * 40, ())
             open_pick = self.q.cached_gate_reviewer(["gpt-6.2-sol"], set(), "gate:o/r#7:" + "a" * 40, ())
-        self.assertIsNone(selection)
+        self.assertEqual(selection, NEON)
         self.assertEqual(open_pick, OPUS)
 
     def test_table_failure_does_not_hide_a_persisted_block(self):

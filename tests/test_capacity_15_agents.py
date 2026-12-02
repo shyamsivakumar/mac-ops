@@ -1,4 +1,4 @@
-"""Shyam (2026-12-02): up to 15 agents at once; Kimi and DeepSeek (Morph router) at least 6 each."""
+"""The live route learns capacity instead of reading catalog caps."""
 import importlib.machinery, importlib.util, json, unittest
 from pathlib import Path
 
@@ -15,19 +15,23 @@ def entry(lst, eid):
 
 
 class Capacity(unittest.TestCase):
-    def test_router_runs_twelve(self):
-        router = entry("build", "router")
-        self.assertFalse(coordq.entry_at_cap(router, {coordq.model_list.identity(router["selection"]): 11}) if hasattr(coordq.model_list, "identity") else False)
-        self.assertGreaterEqual(router["maxConcurrent"], 12)
+    def test_catalog_declares_no_capacity_limits(self):
+        for group in ("build", "fix", "review", "panel"):
+            self.assertTrue(MODELS[group])
+            for candidate in MODELS[group]:
+                self.assertNotIn("maxConcurrent", candidate)
 
-    def test_codex_runs_ten_before_its_reset(self):
-        self.assertGreaterEqual(entry("build", "sol")["maxConcurrent"], 10)
-        self.assertGreaterEqual(entry("build", "terra")["maxConcurrent"], 10)
+    def test_success_extends_observed_capacity(self):
+        rows = [{"event": "route_observed", "data": {"provider": "router", "demand": count, "success": True}}
+                for count in (3, 5, 12)]
+        capacity, _, _ = coordq.route.evidence("standard", rows, 0)
+        self.assertEqual(capacity["router"], 12)
 
-    def test_total_build_capacity_at_least_fifteen(self):
-        caps = [e.get("maxConcurrent") for e in MODELS["build"]]
-        self.assertTrue(None in caps or sum(caps) >= 15, caps)
-        self.assertGreaterEqual(sum(c for c in caps if c), 15)
+    def test_refusal_reduces_observed_capacity(self):
+        rows = [{"event": "route_observed", "data": {"provider": "codex", "demand": 10, "success": success}}
+                for success in (True, False)]
+        capacity, _, _ = coordq.route.evidence("standard", rows, 0)
+        self.assertEqual(capacity["codex"], 9)
 
 
 if __name__ == "__main__":

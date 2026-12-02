@@ -85,14 +85,14 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
 
     def test_orb_fix_rebalance_skips_cursor_and_carbon(self):
         self._cool_router()
-        # MO-1447: model-less fix skips non-Amp entries; explicit sol-max at cap waits (never substituted).
+        # MO-1447: model-less fix skips non-Amp entries; explicit sol-max stays pinned.
         args = {"projectId": "mcp:alpha", "taskType": "fix", "title": "AT#590 gate findings"}
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertIsNotNone(rebalanced)
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
         self.assertTrue(orb_bridge.supports_selection(rebalanced["modelSelection"], list_name="fix"))
         explicit = {**args, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}}
-        self.assertIsNone(self.q.rebalance_launch_args(explicit, {"codex:gpt-6.2-sol": 2}))
+        self.assertEqual(self.q.rebalance_launch_args(explicit, {"codex:gpt-6.2-sol": 2}), explicit)
 
     def test_orb_risky_rebalance_skips_neon_and_cursor(self):
         args = {"projectId": "mcp:alpha", "taskType": "risky", "title": "SRW-2006 build"}
@@ -104,7 +104,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             args,
             {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2, "router:risky": 3},
         )
-        self.assertIsNone(saturated)
+        self.assertTrue(orb_bridge.supports_selection(saturated["modelSelection"], list_name="build"))
 
     def test_orb_standard_with_model_and_rebalance_skip_non_amp_and_reroute_explicit_cursor(self):
         resolved, refusal = self.q.with_model(
@@ -216,8 +216,8 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             ids = self.q.active_thread_ids()
         self.assertEqual(len(ids), 5)
         self.assertEqual(dict(self.q.LAST_ACTIVE_COUNTS), {"router:standard": 3, "claudeAgent:claude-sonnet-5-5": 2})
-        # Fresh drain sees both router (3/3) and sonnet (2/2) at cap and defers instead of launching a 4th router.
-        self.assertIsNone(self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, self.q.LAST_ACTIVE_COUNTS))
+        # A fresh drain routes toward the less-loaded Amp route.
+        self.assertEqual(self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, self.q.LAST_ACTIVE_COUNTS)["modelSelection"]["instanceId"], "claudeAgent")
 
     def test_orb_bridge_router_chain_skips_cooled_exhausts_cleanly_and_uses_fix_list(self):
         project = {"id": "mcp:alpha", "title": "alpha-agent", "workspaceRoot": str(Path.home())}

@@ -71,9 +71,12 @@ class RateLimitCooldownTests(unittest.TestCase):
         self.block(PER_MINUTE)
         self.assertEqual(self.expiry(), quota)
 
-    def test_a_429_without_a_rate_limit_marker_is_left_alone(self):
-        for failure in [{"error": {"code": "429", "message": "HTTP 429"}},
-                        {"error": {"message": "upstream 429"}}, {"error": "429"}]:
+    def test_structured_429_cools_even_without_rate_limit_text(self):
+        self.block({"error": {"code": "429", "message": "HTTP 429"}})
+        self.assertIsNotNone(self.expiry())
+
+    def test_unstructured_429_without_a_rate_limit_marker_is_left_alone(self):
+        for failure in [{"error": {"message": "upstream 429"}}, {"error": "429"}]:
             self.assertFalse(C["rate_limit_failure"](failure), failure)
             self.assertFalse(C["quota_failure"](failure), failure)
             self.block(failure)
