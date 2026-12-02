@@ -942,5 +942,137 @@ class TestMainSourcePin(unittest.TestCase):
             self.assertEqual(receipt["source_sha"], "a" * 40)
 
 
+class FastForwardBehindMain(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.upstream = self.root / "upstream"
+        self.checkout = self.root / "checkout"
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.git(self.root, "init", "-q", "-b", "main", str(self.upstream))
+        config = self.upstream / "coordinator/config"
+        config.mkdir(parents=True)
+        (config / "factory.json").write_text('{"arms": {}}')
+        (self.upstream / "payload").write_text("before")
+        self.git(self.upstream, "add", ".")
+        self.git(self.upstream, "commit", "-qm", "initial")
+        self.git(self.root, "clone", "-q", str(self.upstream), str(self.checkout))
+        self.before = self.git(self.checkout, "rev-parse", "HEAD")
+        (self.upstream / "payload").write_text("after")
+        self.git(self.upstream, "commit", "-qam", "update")
+        self.target = self.git(self.upstream, "rev-parse", "HEAD")
+        self.installed = self.home / ".coordinator/payload"
+        self.receipt = self.home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "-c", "user.name=Installer Test",
+             "-c", "user.email=installer@example.invalid", "-c", "commit.gpgsign=false", *args],
+            text=True, stderr=subprocess.PIPE, timeout=15,
+        ).strip()
+
+    def invoke(self, *, dry_run=False, checkout=None):
+        checkout = checkout or self.checkout
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            redirect_stdout(stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            mock.patch.object(install_coordinator, "plan",
+                              return_value=[(checkout / "payload", self.installed, 0o644)]),
+            mock.patch.object(install_coordinator, "render_plists", return_value=[]),
+            mock.patch.object(install_coordinator, "manual_monitors", return_value=[]),
+            mock.patch.object(install_coordinator, "require_real_home"),
+            mock.patch.object(install_coordinator, "require_healthy"),
+        ):
+            try:
+                install_coordinator.install(checkout, dry_run, self.home, self.root / "runtime")
+            except RuntimeError as exc:
+                print(f"mac-ops: {exc}", file=sys.stderr)
+                return 1, stdout.getvalue(), stderr.getvalue()
+        return 0, stdout.getvalue(), stderr.getvalue()
+
+    def assert_refused(self, message, *, checkout=None):
+        checkout = checkout or self.checkout
+        head = self.git(checkout, "rev-parse", "HEAD")
+        status = self.git(checkout, "status", "--porcelain")
+        code, stdout, stderr = self.invoke(checkout=checkout)
+        self.assertEqual((code, stdout, stderr), (1, "", f"mac-ops: {message}\n"))
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git(checkout, "status", "--porcelain"), status)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_install_fast_forwards_and_installs_from_the_fetched_commit(self):
+        self.assertEqual(self.git(self.checkout, "rev-parse", "origin/main"), self.before)
+        code, stdout, stderr = self.invoke()
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(
+            [line for line in stdout.splitlines() if "Fast-forwarded" in line],
+            [f"Fast-forwarded main to {self.target}."],
+        )
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.target)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "origin/main"), self.target)
+        self.assertEqual(self.installed.read_text(), "after")
+        self.assertEqual(json.loads(self.receipt.read_text())["source_sha"], self.target)
+        self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
+
+    def test_dry_run_notices_the_update_without_moving_head(self):
+        code, stdout, stderr = self.invoke(dry_run=True)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, f"Would fast-forward main to {self.target}.\n")
+        self.assertEqual(json.loads(stdout)["would_write"], [str(self.installed)])
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.before)
+        self.assertEqual((self.checkout / "payload").read_text(), "before")
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_diverged_main_is_refused(self):
+        self.git(self.checkout, "commit", "--allow-empty", "-qm", "local commit")
+        self.assert_refused("Installation requires HEAD matching fetched origin/main")
+
+    def test_dirty_main_is_refused(self):
+        (self.checkout / "payload").write_text("local edit")
+        self.assert_refused("Installation requires a clean checkout")
+
+    def test_wrong_branch_is_refused(self):
+        self.git(self.checkout, "checkout", "-qb", "other")
+        self.assert_refused("Installation requires branch main")
+
+    def test_linked_worktree_is_refused(self):
+        self.git(self.checkout, "checkout", "-qb", "other")
+        worktree = self.root / "linked"
+        self.git(self.checkout, "worktree", "add", "-q", str(worktree), "main")
+        self.assert_refused("Installation requires the canonical checkout, not a linked worktree",
+                            checkout=worktree)
+
+    def test_dirty_during_fetch_is_refused(self):
+        check_output = subprocess.check_output
+
+        def dirty_after_fetch(argv, **kwargs):
+            output = check_output(argv, **kwargs)
+            if argv[:4] == ["git", "-C", str(self.checkout), "fetch"]:
+                (self.checkout / "payload").write_text("edit during fetch")
+            return output
+
+        with mock.patch.object(subprocess, "check_output", side_effect=dirty_after_fetch):
+            code, stdout, stderr = self.invoke()
+        self.assertEqual((code, stdout, stderr),
+                         (1, "", "mac-ops: Installation requires a clean checkout\n"))
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.before)
+        self.assertEqual((self.checkout / "payload").read_text(), "edit during fetch")
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_merge_failure_is_refused_without_checkout_or_install_writes(self):
+        for name in ("index.lock", "refs/heads/main.lock"):
+            with self.subTest(lock=name):
+                lock = self.checkout / ".git" / name
+                lock.touch()
+                try:
+                    self.assert_refused("Installation requires HEAD matching fetched origin/main")
+                    self.assertEqual((self.checkout / "payload").read_text(), "before")
+                finally:
+                    lock.unlink()
+
 if __name__ == "__main__":
     unittest.main()
