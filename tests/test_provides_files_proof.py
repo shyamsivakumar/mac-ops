@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tests import test_pure_revert_scope_proof as revert_proof
 from tests.test_close_check import close_check
 
 REPO = "shyamsivakumar/mac-ops"
@@ -112,6 +113,26 @@ class ProvidesFilesProof(unittest.TestCase):
         self.assertFalse(any("/git/trees/" in call.args[0][1] for call in api.call_args_list))
         print(f"Pathless Provides scope {item['status']}: {item['detail']}", flush=True)
 
+    def test_commands_extensions_and_refs_do_not_name_files(self):
+        examples = {
+            "commands": "`coordinator/bin/ticket rescope`, `coordinator/bin/coordq dispatch`, "
+                        "`scripts/mac_ops_fast_check.py --quick`, `./scripts/check.sh --quick`",
+            "extensions": "`.py`, `.jsonl`",
+            "refs": "`origin/main`, `mo/agent-check`, `shyamsivakumar/mac-ops`, `pass/fail`, `p95/p99`",
+        }
+        for kind, code in examples.items():
+            with self.subTest(kind=kind):
+                item, api = self.scope(self.missing, f"## Provides\nUses {code}.")
+                self.assertEqual(item["status"], "pass", item)
+                self.assertFalse(any("/git/trees/" in call.args[0][1] for call in api.call_args_list))
+                print(f"{kind} scope {item['status']}: no tree lookup", flush=True)
+
+    def test_bare_filename_can_match_a_tracked_file_in_a_subdirectory(self):
+        item, api = self.scope(self.missing, "## Provides\nPreserve `keep.md`.")
+        self.assertEqual(item["status"], "pass", item)
+        api.assert_any_call(["api", f"repos/{REPO}/git/trees/{self.missing}?recursive=1"])
+        print(f"Nested basename scope {item['status']}: docs/keep.md exists", flush=True)
+
     def test_repository_paths_and_external_references(self):
         claims = """## Provides
 - `keep.md` stays available and `required.md` is added.
@@ -132,6 +153,30 @@ class ProvidesFilesProof(unittest.TestCase):
                 self.assertEqual(item["detail"], "could not read the PR head tree to check Provides files")
                 print(f"{error} tree scope {item['status']} (unknown): {item['detail']}", flush=True)
 
+
+class ProvidesFilesRevertProof(unittest.TestCase):
+    def test_only_a_verified_inverse_skips_original_file_claims(self):
+        fixture = revert_proof.PureRevertScopeProof()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source, old, new = revert_proof.SOURCE, revert_proof.OLD_BINARY, revert_proof.NEW_BINARY
+        ticket = {"title": "MO-1530 · Routing",
+                  "body": f"In: `{source}`, `{old}`, `{new}`\n\n## Provides\nAdd `./{new}`."}
+
+        def github(args):
+            return ticket if args[:2] == ["issue", "view"] else fixture.github(args)
+
+        fixture.api.side_effect = github
+        scope = fixture.items()["scope"]
+        self.assertEqual(scope["status"], "pass", scope)
+        self.assertEqual(scope["detail"], "the diff reverses the merged changes from PR #1543")
+        print(f"Exact revert scope {scope['status']}: {scope['detail']}", flush=True)
+
+        fixture.trees[revert_proof.REVERT][source] = revert_proof.blob("f")
+        scope = fixture.items()["scope"]
+        self.assertEqual(scope["status"], "fail", scope)
+        self.assertEqual(scope["detail"], f"missing Provides files at the PR head: {new}")
+        print(f"Inexact revert scope {scope['status']}: {scope['detail']}", flush=True)
 
 if __name__ == "__main__":
     unittest.main()

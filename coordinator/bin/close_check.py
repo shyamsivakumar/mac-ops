@@ -1030,8 +1030,7 @@ def _check_provided_files(scope, body, repo, head):
         if path.startswith("./") or any(token_matches(path, spec) for spec in declarations)
         or ("/" not in path and (token_matches_any(path, declarations)
                                 or BARE_EXCLUSION_FILE.fullmatch(path)
-                                or DOCKERFILE_TOKEN.fullmatch(path)
-                                or DOTFILE_TOKEN.fullmatch(path)))
+                                or DOCKERFILE_TOKEN.fullmatch(path)))
     }
     unscoped_paths = {path for path in provided - required if "/" in path and "." in path.rsplit("/", 1)[1]}
     if not required and not unscoped_paths:
@@ -1146,7 +1145,7 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
                       strict_scope=is_mac_ops, scope_override=scope_override)
-    if is_mac_ops:
+    if is_mac_ops and not revert:
         _check_provided_files(items[0], body, repo, head)
     if proof_unknown:
         for item in items:
