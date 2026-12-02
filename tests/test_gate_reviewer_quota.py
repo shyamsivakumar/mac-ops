@@ -58,8 +58,12 @@ class ReviewerQuotaTests(unittest.TestCase):
         from unittest.mock import patch
         from contextlib import redirect_stdout
         import io
+        import importlib.util
         from importlib.machinery import SourceFileLoader
-        c = SourceFileLoader('quota_coordq', 'coordinator/bin/coordq').load_module()
+        loader = SourceFileLoader('quota_coordq', 'coordinator/bin/coordq')
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        c = importlib.util.module_from_spec(spec)
+        loader.exec_module(c)
         key = 'gate:o/r#1:abc'
         args = {'modelSelection': review_selection('astra-api'), 'clientRequestId': key, 'title': 'gate'}
         event = {'kind': 'candidate', 'pr': 'o/r#1', 'head': 'abc', 'key': key, 'args': args, 'builderModels': ['minimax/m3']}

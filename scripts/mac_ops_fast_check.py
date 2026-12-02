@@ -528,6 +528,7 @@ class Proof:
             "",
             "Command: `python3 scripts/mac_ops_fast_check.py`",
             f"Host: {socket.gethostname()}",
+            f"Python: `{sys.executable}`",
             f"Checked commit: `{head}`",
             f"Working tree clean when the checks ran: {'no' if dirty else 'yes'}",
             f"Run result: {result}",
@@ -698,6 +699,19 @@ def main():
     parser.add_argument("--write-ruff-baseline", action="store_true",
                         help="write the Ruff baseline file and stop")
     args = parser.parse_args()
+    pinned = os.environ.get("MAC_OPS_CHECK_PYTHON", "/usr/bin/python3")
+    resolved = shutil.which(pinned)
+    if not resolved:
+        print(f"fast-check: incomplete; pinned Python not found: {pinned}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        actual = subprocess.check_output([resolved, "-c", "import sys; print(sys.executable)"],
+                                         text=True, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError):
+        print(f"fast-check: incomplete; pinned Python cannot run: {pinned}", file=sys.stderr)
+        sys.exit(1)
+    if os.path.realpath(sys.executable) != os.path.realpath(actual):
+        os.execv(resolved, [resolved, *sys.argv])
     if args.write_ruff_baseline:
         write_baseline(ruff_counts())
         print(f"fast-check: wrote {RUFF_BASELINE}", flush=True)
