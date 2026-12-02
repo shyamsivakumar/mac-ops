@@ -45,8 +45,6 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.replace(lane, "fail_size", return_value="ok")
         self.replace(lane, "prereview_findings", return_value=None)
         self.replace(lane, "stall_receipts", side_effect=self.receipts.copy)
-        self.replace(lane, "watch_merges", side_effect=lambda: set(lane.CFG))
-        self.replace(lane, "claim_options", return_value=[])
         self.replace(lane, "run", side_effect=self.queue_start)
         self.replace(lane, "t3", side_effect=self.thread_read)
         self.events = self.replace(lane.journal, "emit")

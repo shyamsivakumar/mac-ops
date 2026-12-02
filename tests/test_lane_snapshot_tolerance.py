@@ -32,9 +32,6 @@ class SnapshotToleranceTests(unittest.TestCase):
         for p in self.patches:
             p.start()
         self.lane = load_lane()
-        watcher = patch.object(self.lane, "watch_merges", side_effect=lambda: set(self.lane.CFG))
-        watcher.start()
-        self.patches.append(watcher)
         self.slept = []
         p = patch.object(self.lane.time, "sleep", side_effect=lambda s: self.slept.append(s))
         p.start(); self.patches.append(p)

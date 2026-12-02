@@ -40,9 +40,6 @@ class TwoLanesProofTests(unittest.TestCase):
         })
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
-        watcher = patch.object(lane, "watch_merges", side_effect=lambda: set(lane.CFG))
-        watcher.start()
-        self.addCleanup(watcher.stop)
         self.gates = []
         self.addCleanup(self._release_gates)
 

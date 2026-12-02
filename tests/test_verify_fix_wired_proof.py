@@ -354,7 +354,6 @@ class VerifyFixWiredProofTest(unittest.TestCase):
         with patch.object(lane, "LANE_REPOS", [REPO, REPO2]), patch.object(lane, "MERGE_REPOS", []), \
              patch.object(lane, "CFG", cfg), \
              patch.object(lane, "watchdog"), patch.object(lane, "drift_ff"), \
-             patch.object(lane, "watch_merges", return_value=set(cfg)), \
              patch.object(lane, "board_snapshot", return_value=snapshot), \
              patch.object(lane, "busy", return_value=""), \
              patch.object(lane, "settle_merged_prs"), \

@@ -1102,19 +1102,6 @@ def branch_on_origin(repo, branch):
     return bool(listing.strip())
 
 
-def claim_options(repo, number, pr, owner):
-    query = ["gh", "pr", "view", str(number), "-R", repo, "--json", "headRefOid,baseRefName,baseRefOid,state"]
-    current = read_json(query, fresh=True)
-    pages = read_json(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"], fresh=True)
-    entries = prompt_paths.page_entries(pages)
-    head, base, base_sha = current["headRefOid"], current["baseRefName"], current["baseRefOid"]
-    if (not head or not base_sha or current["state"] != "OPEN" or (head, base) != (pr["headRefOid"], pr["baseRefName"])
-            or entries is None or not prompt_paths.list_is_complete(entries, pr.get("changedFiles"))
-            or current != read_json(query, fresh=True)):
-        raise ValueError("PR head, base or files could not be verified")
-    return ["--claim", json.dumps([repo, number, prompt_paths.entries_paths(entries), owner, head, base, base_sha])]
-
-
 def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_number=None,
          worktree_only=False, force_fresh=False, excluded_models=(), expected_head=None, active_counts=None):
     """Send work to a thread, or start a fresh one when it cannot take it.
@@ -1211,18 +1198,11 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         options = ["--priority", str(priority)]
     if DRY:
         return f"DRY {lkey}: {json.dumps(workspace) if workspace else 'send existing thread'}"
-    if pr is not None:
-        try:
-            options += claim_options(repo, pr_number, pr, lkey)
-        except (ValueError, OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            return f"skip {lkey}: claims: {exc}"
     try:
         receipt = run([COORDQ, "start", json.dumps(args), *options]).strip()
     except subprocess.CalledProcessError as exc:
         if duplicate_refusal(exc):
             return f"skip {lkey}: the queue already holds this message"
-        if (detail := (exc.stderr or "").strip()).startswith("claims:"):
-            return f"skip {lkey}: {detail}"
         raise
     if not receipt:
         raise RuntimeError(f"Empty dispatch receipt for {lkey}")
@@ -3098,12 +3078,11 @@ def watch_merges():
     return ready
 
 
-def run_pass(ledger):
+def run_pass(ledger, *, watched=()):
     global SNAPSHOT, STALL_STATE
     ledger.pop("_item_failures", None)
     PASS_PRS.clear()
     PASS_WORKTREES.clear()
-    watched = watch_merges() if CFG else set()
     watchdog()
     drift_ff(ledger)
     if not isinstance(STALL_STATE, dict):
@@ -3262,7 +3241,7 @@ def main():
     before = None
     try:
         before = api_remaining()
-        run_pass(ledger)
+        run_pass(ledger, watched=watch_merges() if CFG else ())
         if not DRY:
             zero_merge(SNAPSHOT)
             prune_round_caps(SNAPSHOT, ledger)

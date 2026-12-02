@@ -107,7 +107,6 @@ class ReplayTests(unittest.TestCase):
              patch.object(self.lane, "DRY", False), \
              patch.object(self.lane, "builder_thread", return_value=("10", builder)), \
              patch.object(self.lane, "gate_verdict", return_value=(verdict, {"threadId": "gate"}, reply)), \
-             patch.object(self.lane, "claim_options", return_value=[]), \
              patch.object(self.lane, "run", run), patch.object(self.lane, "t3", threads), \
              patch.dict(self.lane.PASS_PRS, {REPO: {
                  pr["number"]: {**pr, "headRefName": "builder/fixture", "baseRefName": "main"}
