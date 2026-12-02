@@ -350,6 +350,35 @@ STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
 EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e", "and", "or", "/"})
 
 
+_REMOVE_BEFORE = re.compile(r"\b(?:deletes?|removes?|drops?)\s+(?:the\s+)?(?:files?\s+)?$", re.I)
+_REMOVE_AFTER = re.compile(r"^\s+(?:is|are|was|were|will be)\s+(?:deleted|removed|dropped)\b", re.I)
+_PATH_PART = r"[\w.@+()\[\]-]+"
+
+
+def _provides_tokens(body):
+    section = markdown_section(body, "Provides")
+    if section is None:
+        return set()
+    paths = set()
+    for line in section[1].splitlines():
+        previous, removing = 0, False
+        for start, end in _inline_code_spans(line):
+            before = line[previous:start]
+            removing = bool(_REMOVE_BEFORE.search(before)) or (
+                removing and before.strip().casefold() in (",", "and", ", and")
+            )
+            previous = end
+            if removing or _REMOVE_AFTER.match(line[end:]):
+                continue
+            token = line[start:end].strip("`").strip()
+            path = token.removeprefix("./")
+            if (path.startswith("-") or not re.fullmatch(fr"{_PATH_PART}(?:/{_PATH_PART})*", path)
+                    or any(part in (".", "..") for part in path.split("/"))):
+                continue
+            paths.add(token)
+    return paths
+
+
 def exclusion_tokens(text):
     """The files and paths the ticket excludes."""
     tokens, prose_lines = set(), []
@@ -986,6 +1015,63 @@ def _revert_proof(repo, head, path, state, change, status_reader):
             item_checks(state, None))
 
 
+def _check_provided_files(scope, body, repo, head):
+    provided = _provides_tokens(body)
+    if not provided:
+        return
+    permission, _ = scope_texts(body)
+    declarations = {
+        field.strip().strip("`")
+        for line in permission.splitlines()
+        for field in re.sub(r"^\s*[-*+]\s+", "", line).split(": ", 1)[0].split(",")
+    }
+    required = {
+        path for path in provided
+        if path.startswith("./") or any(token_matches(path, spec) for spec in declarations)
+        or ("/" not in path and (token_matches_any(path, declarations)
+                                or BARE_EXCLUSION_FILE.fullmatch(path)
+                                or DOCKERFILE_TOKEN.fullmatch(path)))
+    }
+    unscoped_paths = {path for path in provided - required if "/" in path and "." in path.rsplit("/", 1)[1]}
+    if not required and not unscoped_paths:
+        return
+
+    def fetch(endpoint):
+        listing = gh_json(["api", endpoint])
+        if not isinstance(listing, dict) or not isinstance(listing.get("truncated"), bool):
+            raise ValueError("invalid Git tree response")
+        if not listing["truncated"]:
+            entries = listing.get("tree")
+            if not isinstance(entries, list) or any(
+                not isinstance(row, dict) or row.get("type") not in ("blob", "commit", "tree")
+                or not isinstance(row.get("path"), str) or not row["path"]
+                for row in entries
+            ):
+                raise ValueError("invalid Git tree entries")
+        return listing
+
+    try:
+        tree = prompt_paths.tree_paths(fetch, repo, head) if FULL_SHA.fullmatch(head or "") else None
+    except (OSError, RuntimeError, ValueError):
+        tree = None
+    if tree is None:
+        if scope["status"] == PASS:
+            scope.update(status=FAIL, unknown=True,
+                         detail="could not read the PR head tree to check Provides files")
+        return
+    roots = {path.split("/", 1)[0] for path in tree if "/" in path}
+    basenames = {path.rsplit("/", 1)[-1] for path in tree}
+    required.update(path for path in unscoped_paths if path.split("/", 1)[0] in roots)
+    exact_paths = {path.removeprefix("./") for path in required if "/" in path}
+    bare_names = {path for path in required if "/" not in path}
+    missing = sorted((exact_paths - tree.keys()) | (bare_names - basenames))
+    if missing:
+        detail = "missing Provides files at the PR head: " + ", ".join(missing)
+        if scope["status"] == FAIL:
+            detail = f'{scope["detail"]}. {detail}'
+        scope.update(status=FAIL, unknown=False, detail=detail)
+
+
 def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     """Run the checklist on a merged pull request.
 
@@ -1059,6 +1145,8 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
                       strict_scope=is_mac_ops, scope_override=scope_override)
+    if is_mac_ops and not revert:
+        _check_provided_files(items[0], body, repo, head)
     if proof_unknown:
         for item in items:
             if item["item"] in ("proof file", "checks"):
