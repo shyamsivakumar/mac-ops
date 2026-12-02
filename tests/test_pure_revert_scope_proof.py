@@ -27,7 +27,9 @@ def receipt(checked):
     )
 
 
-class PureRevertScopeProof(unittest.TestCase):
+class _PureRevertFixture(unittest.TestCase):
+    ticket_body = "In: unrelated.py"
+
     def setUp(self):
         self.check = close_check()
         self.pull = {"title": "Revert #1543: main red", "state": "OPEN", "body": "Refs #1530",
@@ -53,7 +55,7 @@ class PureRevertScopeProof(unittest.TestCase):
         if args[:2] == ["pr", "view"]:
             return self.pull
         if args[:2] == ["issue", "view"]:
-            return {"title": "MO-1530 · Routing", "body": "In: unrelated.py"}
+            return {"title": "MO-1530 · Routing", "body": self.ticket_body}
         path = args[1].removeprefix(f"repos/{REPO}/")
         if path == "pulls/1543":
             return self.original
@@ -79,6 +81,8 @@ class PureRevertScopeProof(unittest.TestCase):
             result = self.check.run_check(REPO, 1552, reader=self.read, status_reader=self.statuses)
         return {item["item"]: item for item in result["items"]}
 
+
+class PureRevertScopeProof(_PureRevertFixture):
     def test_pure_revert_passes_scope_and_uses_the_revert_commit_status(self):
         items = self.items()
         self.assertEqual(items["scope"]["status"], "pass", self.check.report(list(items.values())))
@@ -175,3 +179,51 @@ class PureRevertScopeProof(unittest.TestCase):
         self.assertEqual(items["scope"]["status"], "pass")
         self.assertEqual(items["proof file"]["status"], "fail")
         self.statuses.assert_not_called()
+
+
+class PureRevertOpenQuestions(_PureRevertFixture):
+    def setUp(self):
+        super().setUp()
+        paths = ", ".join(f"`{path}`" for path in self.scope_paths)
+        self.ticket_body = (
+            f"In: {paths}\n\n"
+            "## Standing instruction\n\n"
+            "List each open question and assumption in the PR under 'Open questions and assumptions'."
+        )
+
+    def assert_section_required(self):
+        scope = self.items()["scope"]
+        self.assertEqual(scope["status"], "fail", scope)
+        self.assertIn("Open questions and assumptions", scope["detail"])
+
+    def test_exact_revert_passes_without_the_section(self):
+        items = list(self.items().values())
+        self.assertEqual(self.check.blocking(items), [], self.check.report(items))
+
+    def test_exact_revert_with_its_own_receipt_passes_without_the_section(self):
+        self.pull["headRefOid"] = WITH_RECEIPT
+        self.read.side_effect = lambda path, ref: (
+            ("found", receipt(REVERT)) if (path, ref) == (PROOF, WITH_RECEIPT) else ("missing", None)
+        )
+        items = list(self.items().values())
+        self.assertEqual(self.check.blocking(items), [], self.check.report(items))
+
+    def test_non_revert_requires_the_section(self):
+        self.pull["title"] = "Adjust routing"
+        self.assert_section_required()
+
+    def test_modified_revert_requires_the_section(self):
+        self.trees[REVERT][SOURCE] = blob("f")
+        self.assert_section_required()
+
+    def test_unmerged_source_requires_the_section(self):
+        self.original["merged"] = False
+        self.assert_section_required()
+
+    def test_unreadable_source_tree_requires_the_section(self):
+        del self.trees[PARENT]
+        self.assert_section_required()
+
+    def test_mismatched_changed_paths_require_the_section(self):
+        self.scope_paths.remove(NEW_BINARY)
+        self.assert_section_required()

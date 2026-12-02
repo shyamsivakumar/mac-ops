@@ -778,7 +778,7 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
                                              item_checks(proof_state, proof_text))
     scope = scope_override or item_scope(body, files if scope_files is None else scope_files,
                                         evidence_dir(proof_path), scope_error, strict=strict_scope)
-    if scope["status"] == PASS and pr_body is not None:
+    if scope_override is None and scope["status"] == PASS and pr_body is not None:
         instruction = markdown_section(body, STANDING_INSTRUCTION)
         if (instruction and f"'{OPEN_QUESTIONS}'" in instruction[1]
                 and markdown_section(pr_body, OPEN_QUESTIONS) is None):
