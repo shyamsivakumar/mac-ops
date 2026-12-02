@@ -1,5 +1,5 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
-import fcntl, json, os, re, sys, threading, time
+import fcntl, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
@@ -346,7 +346,7 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
     if head and any(line.strip().startswith("VERDICT: ") for line in text.splitlines()[-3:]):
         if not verdict_checks_head(text, head):
             return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
-        if persist:
+        if persist and status == "completed":
             try:
                 remember(thread, info.get("projectId"), info.get("title"), "completed", gate_report=text,
                          wait=max(0.0, timeout - (time.monotonic() - start)))
@@ -356,6 +356,36 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
     if persist and info and not saved_gate:
         _cache_put(thread, status, text)
     return thread_result(thread, status, text, **known)
+
+
+def archive_amp_thread(threads):
+    try:
+        try:
+            subprocess.run([os.environ.get("AMP_BIN") or "amp", "top", "--stream-jsonl"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            snapshots = []
+        except subprocess.TimeoutExpired as exc:
+            snapshots = (exc.output or b"").split(b"\n")
+        snapshot = json.loads(snapshots[-2]) if len(snapshots) >= 3 else {}
+        if snapshot.get("reconnecting") is not False or not isinstance(snapshot.get("threads"), list):
+            raise ValueError("no connected Amp snapshot")
+        idle = {row["id"]: row["working"] is False and row["executorConnected"] is False
+                for row in snapshot["threads"]}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        print("Amp archive deferred: active thread list unavailable; retry next pass")
+        return []
+
+    def archive(thread):
+        try:
+            orb._run(["threads", "archive", thread], timeout=10)
+        except orb.OrbError as exc:
+            print(f"Amp archive {thread} failed: {exc}; retry next pass")
+            return None
+        return thread
+
+    eligible = [thread for thread in threads if idle.get(thread, True) and re.fullmatch(r"T-[0-9A-Za-z-]+", thread)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(filter(None, pool.map(archive, eligible)))
 
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):

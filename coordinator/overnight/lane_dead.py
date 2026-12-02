@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from lane_driver import (
         ApiBudgetExhausted, CFG, COORDQ, DRY, LANE_CALLER, LANE_REPOS, MERGE_REPOS, PATHS,
-        gh_gateway, item_boundary, last_reply, model_list, pr_action_skip, read_json,
+        _check_cancelled, gate_policy, gh_gateway, item_boundary, journal, last_reply, model_list, orb_bridge, pr_action_skip, read_json,
         require_api_budget, run, stall_receipts, t3,
     )
-    from lane_driver import DECISIONS_PATH, LIVE_THREAD_STATUSES, alarms, journal_event, orb_bridge
+    from lane_driver import DECISIONS_PATH, LIVE_THREAD_STATUSES, alarms, journal_event
 
 
 def settle_dead_run(thread_id, ledger=None):
@@ -39,12 +39,12 @@ IDLE_SETTLE_UNTIL_SECS = 3600
 IDLE_SETTLE_PER_PASS = 25
 
 
-def idle_completed_threads():
+def idle_completed_threads(immediate=(), statuses=("completed",)):
     now = time.time()
     found = []
     cursor = None
     while True:
-        args = {"allProjects": True, "statuses": ["completed"], "settled": False, "limit": 100}
+        args = {"allProjects": True, "statuses": list(statuses), "settled": False, "limit": 100}
         if cursor is not None:
             args["cursor"] = cursor
         page = t3("t3_thread_list", args)
@@ -52,40 +52,102 @@ def idle_completed_threads():
             print("IDLE-SETTLE refused: invalid thread list")
             return []
         for thread in page["threads"]:
-            idle = now - local_datetime.fromisoformat(thread["updatedAt"].replace("Z", "+00:00")).timestamp()
+            if not isinstance(thread, dict):
+                continue
             held = thread.get("pinned") or thread.get("blockedOnThreadWait") or thread.get("pendingBackgroundTasks")
-            if IDLE_SETTLE_AFTER_SECS <= idle <= IDLE_SETTLE_UNTIL_SECS and not held and "ascend" not in thread["title"].lower():
+            if held or re.search(r"ascend|herdr|coordinator", str(thread.get("title") or ""), re.I):
+                continue
+            if thread.get("threadId") in immediate:
                 found.append(thread)
+            elif statuses == ("completed",) and isinstance(thread.get("updatedAt"), str):
+                idle = now - local_datetime.fromisoformat(thread["updatedAt"].replace("Z", "+00:00")).timestamp()
+                if IDLE_SETTLE_AFTER_SECS <= idle <= IDLE_SETTLE_UNTIL_SECS:
+                    found.append(thread)
         cursor = page.get("nextCursor")
-        if cursor is None or page["threads"] and idle > IDLE_SETTLE_UNTIL_SECS:
+        if cursor is None:
             return found
 
 
 def settle_idle_completed(ledger):
-    """Settle a completed T3 thread 15 minutes after its run, so Codex unloads it and closes its MCP servers.
-
-    Codex unloads a thread only when no client is subscribed, and T3 stays subscribed to a completed
-    thread until it is settled. Codex idle-evicts a thread after about 30 minutes, so threads idle
-    over an hour are already unloaded and are left as they are."""
-    builder_ids = {v for k, v in stall_receipts().items()
-                   if isinstance(k, str) and k.startswith("ticket:")}
+    receipts = stall_receipts()
+    owned = {}
+    for key, thread in receipts.items():
+        match = re.fullmatch(r"(ticket|gate|vote|regate|review|prereview|fix|check|continue|prereview-fix):([^#:\s]+)#\d+(?::[^:\s]+)*", key)
+        if match and isinstance(thread, str) and (orb_bridge.is_amp_thread(thread) or receipts.get(f"model:{thread}")):
+            kind, repo = match.groups()
+            if repo in CFG and gate_policy.merge_mode(repo, {"ascend": CFG[repo].get("ascend")}) != "ascend":
+                owned[thread] = (kind, key)
+    amp_on = orb_bridge.on() and not DRY
+    saved_gates = {thread for thread, row in (orb_bridge.registry()[1] if amp_on else {}).items()
+                   if isinstance(row, dict) and row.get("gateReport")}
+    native = idle_completed_threads(owned)
+    if owned and not DRY:
+        native += idle_completed_threads(owned, ("failed", "interrupted"))
+    terminal = ("completed", "failed", "interrupted")
+    orbs = orb_bridge.registry()[1] if amp_on else {}
+    amp = [{"threadId": thread} for thread, info in orbs.items()
+           if thread in owned and isinstance(info, dict) and info.get("state") in terminal]
+    verdicts = {key.split(":")[1] for key in ledger if key.startswith("journal-verdict:")}
+    builder_ids = {v for k, v in receipts.items() if k.startswith("ticket:") and isinstance(v, str)}
+    archive = []
     settled_count = 0
-    for thread in idle_completed_threads():
-        if settled_count >= IDLE_SETTLE_PER_PASS:
-            break
-        thread_id = thread["threadId"]
-        if thread_id in builder_ids:
+    for thread in native + amp:
+        _check_cancelled()
+        thread_id = thread.get("threadId")
+        is_amp = orb_bridge.is_amp_thread(thread_id)
+        if thread_id in builder_ids and not is_amp:
             if not thread.get("pullRequests"):
                 print(f"IDLE-SETTLE {thread_id}: skip, builder ended without PR")
             continue
-        settled_count += 1
-        print(f"IDLE-SETTLE {thread_id}: completed and idle, settle")
-        if DRY:
+        if DRY or not thread_id or thread.get("settled") or f"thread_archived:{thread_id}" in ledger:
             continue
+        if thread_id in owned:
+            kind, key = owned[thread_id]
+            head = orb_bridge.gate_head("gate:" + key.split(":", 1)[1]) if kind in {"gate", "vote", "regate"} else ""
+            if head is None:
+                continue
+            try:
+                result = orb_bridge.read_thread(thread_id, head, timeout=10) if is_amp else t3("t3_thread_read", {"threadId": thread_id, "limit": 1})
+                run = result.get("thread") if isinstance(result, dict) else None
+                if (not isinstance(run, dict) or run.get("status") not in terminal or run.get("activeRunId")
+                        or run.get("pendingRequestCount") or run.get("pinned") or run.get("pendingBackgroundTasks")
+                        or run.get("blockedOnThreadWait") or run.get("settled") or str(run.get("branch") or "").startswith("herdr/")):
+                    continue
+                run_id = run.get("latestRunId") or run["status"]
+                report = next((item["text"] for item in (result.get("items") or []) if isinstance(item, dict)
+                               and item.get("type") == "assistant_message" and isinstance(item.get("text"), str)
+                               and item.get("runId", run_id) == run_id), "")
+                receipt = f"finished-thread:{thread_id}"
+                if head and thread_id not in saved_gates:
+                    valid = orb_bridge.verdict_checks_head(report, head)
+                    if valid and is_amp:
+                        info = orbs[thread_id]
+                        orb_bridge.remember(thread_id, info.get("projectId"), info.get("title"), "completed", gate_report=report, wait=1)
+                    if thread_id not in verdicts and ledger.get(receipt) != run_id:
+                        if valid or run["status"] != "completed":
+                            ledger[receipt] = run_id
+                        continue
+                if not head and not (report or run.get("error") or run.get("pullRequests") or run["status"] != "completed"):
+                    continue
+            except (subprocess.SubprocessError, OSError, orb_bridge.orb.OrbError) as exc:
+                print(f"IDLE-SETTLE {thread_id}: {exc}; left for the next pass")
+                continue
+            if is_amp:
+                archive.append(thread_id)
+                continue
+        else:
+            if settled_count >= IDLE_SETTLE_PER_PASS:
+                continue
+            settled_count += 1
+        print(f"IDLE-SETTLE {thread_id}: completed and idle, settle")
         with item_boundary("t3", thread_id, ledger):
             reply = t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
             if not (isinstance(reply, dict) and "sequence" in reply):
                 print(f"IDLE-SETTLE {thread_id}: refused ({str(reply)[:160]}); left for the next pass")
+    _check_cancelled()
+    for thread_id in orb_bridge.archive_amp_thread(archive) if archive else ():
+        if journal.emit("thread_archived", "lane", thread=thread_id):
+            ledger[f"thread_archived:{thread_id}"] = "archived"
 
 
 def dead_run_model(thread, limit_failure):

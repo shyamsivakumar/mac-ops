@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from lane_driver import (
-        CFG, DRY, LANDED_ELSEWHERE, LIVE_THREAD_STATUSES, LOOP_RELEASE_LABEL, LOOP_REPO,
+        CFG, DRY, LANDED_ELSEWHERE, LOOP_RELEASE_LABEL, LOOP_REPO,
         MERGE_WAIT_PASSES, PASS_PRS, SNAPSHOT, _check_cancelled, clear_gate_round_decision,
         close_check, close_failed_item, fail_size, fast_forward_main, gate_policy,
         gate_split_decision, gate_verdict, issue_record, journal_merged,
         journal_once, journal_verdict, loop_merge_item, manual_merge_ask, merge_mode,
         merge_on_reviewed_base, merge_wait_item, merged_without_gate_item, pr_action_skip,
         prompt_paths, prompt_pull,
-        publish_decision, publisher_status, read_json, record_verify_fix, run, settle_dead_run,
+        orb_bridge, publish_decision, publisher_status, read_json, record_verify_fix, run, settle_dead_run,
         stall_receipts, t3, withdraw_decision,
     )
 
@@ -171,16 +171,18 @@ def failed_checklist_lines(repo, number, issue, exc):
 
 def settle_ticket_threads(repo, number, issue, ledger):
     owned = re.compile(rf"(?:fix|check|continue|gate|vote|regate):{re.escape(repo)}#{number}:|ticket:{re.escape(repo)}#{re.escape(str(issue))}(?::a\d+)?$")
-    for key, thread in sorted(stall_receipts().items()):
+    receipts = stall_receipts()
+    for key, thread in sorted(receipts.items()):
         lkey = f"ticket-settled:{thread}"
-        if DRY or lkey in ledger or not isinstance(thread, str) or not owned.match(key):
+        if (DRY or lkey in ledger or not isinstance(thread, str) or not owned.match(key)
+                or orb_bridge.is_amp_thread(thread) or receipts.get(f"model:{thread}")):
             continue
         try:
             status = (t3("t3_thread_read", {"threadId": thread, "limit": 1}).get("thread") or {}).get("status")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             print(f"CLOSE {thread}: thread unread ({exc}); left for the next pass")
             continue
-        if status not in LIVE_THREAD_STATUSES and settle_dead_run(thread):
+        if status in ("completed", "failed", "interrupted") and settle_dead_run(thread):
             ledger[lkey] = "settled"
 
 
