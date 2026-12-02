@@ -146,7 +146,9 @@ def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
     if merged or landed:
         fields = {"path": "lane", "thread": gate["threadId"], "base": base, "landed_base": landed or base,
                   "verdict": "PASS", **({"prompt": True} if prompt == prompt_paths.HOLD else {})}
-        if not merge_watch.emit_merged_once(repo, number, head, int(issue) if issue else None, fields):
+        recorded = merge_watch.emit_merged_once(repo, number, head, int(issue) if issue else None, fields)
+        if not recorded and not any(r.get("event") == "merged" and r.get("repo") == repo and r.get("pr") == number
+                                    for r in journal.recent_rows() if isinstance(r, dict)):
             print(f"merge_watch: #{number} write unconfirmed, the next pass reconciles it")
             return note
     if not merged:
