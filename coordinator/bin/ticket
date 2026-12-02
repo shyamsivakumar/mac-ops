@@ -10,6 +10,7 @@ from gate_bar import GATE_BAR, SEVERITY_BAR
 from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
                          edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
                          recorded_pass, size_numbers, size_text, thread_is_gone)
+import claims
 import gh_gateway
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
@@ -1423,6 +1424,11 @@ def ledger_of(issue, login):
     return entries
 
 
+def ticket_claim(repo, issue, owner, *, preview=False):
+    scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(issue["body"], True))
+    files = close_check_module().scope_tokens(issue["body"]) | set(re.findall(r"`([^`\n]+)`", scope))
+    return claims.claim(f"{repo}#{issue['number']}", files, owner, 4 * 3600, None, preview=preview)
+
 def scope_overlap(repo, issue, alongside=False, hot_files=()):
     def matches(name, other):
         return name == other or alongside and (name.endswith("/") and other.startswith(name)
@@ -1434,9 +1440,11 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     own = scope_files(issue["body"], alongside)
     if not own:
         if not alongside:
+            ticket_claim(repo, issue, "ticket", preview=True)
             return []
         if not is_evidence_or_docs_only(issue["body"]):
             raise Refuse("--alongside needs a Scope In that names a readable file")
+    history = ticket_claim(repo, issue, "ticket", preview=True)
     hot = {p.removeprefix("./") for p in (hot_files or ())}
     own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
     try:
@@ -1468,7 +1476,7 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
         raise Refuse(f"{repo} has 100 or more open started tickets or pull requests")
     hits = set()
     for other in started:
-        if other["number"] != issue["number"]:
+        if other["number"] != issue["number"] and not any(r["ticket"] == other["number"] for r in history):
             other_body = other.get("body") or ""
             files = scope_files(other_body, alongside)
             if (alongside and not files
@@ -1480,7 +1488,10 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
         if references_issue(pull.get("body"), issue["number"], repo):
             continue
         paths = [f["path"] for f in pull.get("files") or []]
-        hits.update((pull["number"], p) for p in paths if any(matches(p, o) for o in own))
+        refs = pr_ticket_refs(None, pull.get("body"), repo)
+        covered = [p for r in history if refs == [str(r["ticket"])] for p in r["data"]["files"]]
+        hits.update((pull["number"], p) for p in paths
+                    if any(matches(p, o) for o in own) and not any(claims.matches(p, c) for c in covered))
     return sorted(hits)
 
 
@@ -1893,7 +1904,7 @@ def cmd_start(a):
         refusal = None
         try:
             t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside)
-        except Refuse as e:
+        except (Refuse, claims.Refused) as e:
             refusal = e
             t = parse_ticket(cfg, repo, issue)
         if isinstance(refusal, Overlap) and not a.dry_run:
@@ -1941,15 +1952,22 @@ def cmd_start(a):
         if a.print_brief:
             print("brief:\n" + brief)
         return
+    claim_id = ticket_claim(repo, t, request_id)["data"]["claim_id"]
     if attempt == 1:
         journal.emit("assigned", "ticket", repo=repo, ticket=n, attempt=attempt, **arms)
-    post_comment(repo, n, intent_text)
     try:
+        post_comment(repo, n, intent_text)
         result = run(command, COORDQ_TIMEOUT)
+    except GhError:
+        claims.release(claim_id)
+        raise
     except subprocess.TimeoutExpired:
         die(f"coordq start timed out after {COORDQ_TIMEOUT}s; intent attempt {attempt} is on the issue, check coordq list before retrying")
-    if result.returncode != 0:
-        die(f"coordq start failed: {result.stderr.strip()}; intent attempt {attempt} is on the issue, stage label kept")
+    dropped = result.stdout.strip().startswith("dropped #")
+    if dropped or result.stderr.lstrip().startswith("refused:"):
+        claims.release(claim_id)
+    if result.returncode != 0 or dropped:
+        die(f"coordq start failed: {result.stderr.strip() or result.stdout.strip()}; intent attempt {attempt} is on the issue, stage label kept")
     output = result.stdout.strip()
     print(output)
     journal.end_attempt(repo, n, "superseded")
@@ -2476,6 +2494,7 @@ def keep_open_partial(repo, number, pr, head, merge, left):
             "why": f"The pull request says `Partial: yes`, so {repo}#{number} stays open. Left for later: {left[:500]}"}
     if alarms.route_update(decisions_path(), item["id"], "raise", item) != "wrote":
         die(f"{repo}#{number} is partial but the decisions item could not be raised; run ticket close again")
+    claims.release(ticket=f"{repo.lower()}#{number}")
     gh(["issue", "comment", str(number), "-R", repo, "--body",
         f"Merged via #{pr} ({merge}) as a partial pull request, so this issue stays open.\n\n"
         f"## Left for later\n\n{left or 'The pull request lists nothing.'}\n\n{marker}"])
@@ -2493,6 +2512,7 @@ def cmd_close(a):
             or refs_issue(repo, pull.get("body")) != number
             or not (pull.get("mergeCommit") or {}).get("oid")):
         raise Refuse("completion requires the referenced merged PR on the exact reviewed head")
+    _lock = with_ticket_lock(repo, number)
     left = partial_claim(pull.get("body"))
     if left is not None:
         keep_open_partial(repo, number, a.pr, a.head, pull["mergeCommit"]["oid"], left)
@@ -2547,6 +2567,7 @@ def cmd_close(a):
     journal.end_attempt(repo, number, "completed", pr=a.pr, head=a.head)
     journal.emit("ticket_closed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
                  thread=a.gate_thread, merge=merge)
+    claims.release(ticket=f"{repo.lower()}#{number}")
     print(f"closed {repo}#{number} via {merge}")
 
 
@@ -2555,18 +2576,20 @@ def cmd_abandon(a):
     repo, n = parse_ref(a.ref)
     try:
         repo_config(cfg, repo)
+        _lock = with_ticket_lock(repo, n)
         issue = fetch_issue(repo, n)
         t = parse_ticket(cfg, repo, issue)
-        if t["state"] != "OPEN":
-            raise Refuse(f"issue is {t['state'].lower()}")
         ledger = ledger_of(issue, authed_login())
+        if t["state"] != "OPEN" and not any(row.get("kind") == "abandon" for row in ledger):
+            raise Refuse(f"issue is {t['state'].lower()}")
+        queued = queue_items(repo, n)
         threads = [thread_for_attempt(cfg, t, [attempt]) for attempt in intents(ledger)] if t["key"] else []
         live_threads = {thread["threadId"]: thread for thread in threads
                         if thread and thread["status"] in LIVE_STATUSES}
-        queued = queue_items(repo, n)
         entry = {"kind": "abandon", "reason": a.reason, "at": now()}
-        gh(["issue", "close", str(n), "-R", repo, "--reason", "not planned",
-            "--comment", f"Abandoned: {a.reason}\n\n{machine_line(entry)}"])
+        if t["state"] == "OPEN":
+            gh(["issue", "close", str(n), "-R", repo, "--reason", "not planned",
+                "--comment", f"Abandoned: {a.reason}\n\n{machine_line(entry)}"])
     except Refuse as e:
         die(f"refused: {e}", 2)
     except GhError as e:
@@ -2575,13 +2598,15 @@ def cmd_abandon(a):
     journal.emit("ticket_abandoned", "ticket", repo=repo, ticket=n)
     print(f"closed {repo}#{n} as not planned")
     for thread in live_threads.values():
-        t3_call("t3_thread_interrupt", {"threadId": thread["threadId"], "stop": True})
+        if t3_call("t3_thread_interrupt", {"threadId": thread["threadId"], "stop": True}).get("status") == "interrupt_requested":
+            raise Refuse("thread stop is pending; retry ticket abandon")
         print(f"interrupted thread {thread['threadId']} (was {thread['status']})")
     for item in queued:
         result = run([COORDQ, "drop", str(item["id"])], CALL_TIMEOUT)
         if result.returncode != 0:
             die(f"coordq drop #{item['id']} failed: {result.stderr.strip()}")
         print(result.stdout.strip())
+    claims.release(ticket=f"{repo.lower()}#{n}")
     if not queued and not live_threads:
         print("no live thread or queued item to stop")
 
@@ -2972,7 +2997,7 @@ def main():
     a = p.parse_args()
     try:
         a.fn(a)
-    except Refuse as e:
+    except (Refuse, claims.Refused) as e:
         die(f"refused: {e}", 2)
     except GhError as e:
         die(f"gh failed ({e.kind}): {e}")
