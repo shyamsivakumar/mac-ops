@@ -1083,7 +1083,9 @@ def require_main_source(checkout: Path, *, dry_run: bool = False) -> str:
         raise
     if git("rev-parse", "HEAD") != target:
         raise RuntimeError(refusal)
-    print(f"Fast-forwarded main to {target}.")
+    print(f"Fast-forwarded main to {target}.", flush=True)
+    if __name__ == "__main__" and git("diff", "--name-only", head, target, "--", "install_coordinator.py"):
+        os.execv(sys.executable, [sys.executable, "-I", __file__, *sys.argv[1:]])
     return target
 
 

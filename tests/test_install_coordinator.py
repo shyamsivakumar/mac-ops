@@ -1018,6 +1018,44 @@ class FastForwardBehindMain(unittest.TestCase):
         self.assertEqual(json.loads(self.receipt.read_text())["source_sha"], self.target)
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
 
+    def test_cli_uses_the_fetched_installer_when_its_source_changes(self):
+        name = "install_coordinator.py"
+        source = (ROOT / name).read_text()
+        entry = '\nif __name__ == "__main__":\n'
+        self.assertEqual(source.count(entry), 1)
+
+        def commit_installer(target):
+            fixture = f"""
+install_files = install
+def install(checkout, dry_run, *, overwrite_local_mods, **_kwargs):
+    assert overwrite_local_mods
+    install_files(checkout, dry_run, Path({str(self.home)!r}), Path({str(self.root / "runtime")!r}),
+                  overwrite_local_mods=overwrite_local_mods)
+
+plan = lambda checkout, home: [(checkout / "payload", home / ".coordinator" / {target!r}, 0o644)]
+render_plists = lambda *_: []
+manual_monitors = lambda: []
+require_real_home = require_healthy = lambda *_: None
+"""
+            (self.upstream / name).write_text(source.replace(entry, fixture + entry))
+            self.git(self.upstream, "add", name)
+            self.git(self.upstream, "commit", "-qm", f"install {target}")
+
+        commit_installer("old-plan")
+        self.git(self.checkout, "fetch", "origin")
+        self.git(self.checkout, "merge", "--ff-only", "origin/main")
+        commit_installer("new-plan")
+        target = self.git(self.upstream, "rev-parse", "HEAD")
+        result = subprocess.run(
+            [sys.executable, "-I", str(self.checkout / name), "install", "--overwrite-local-mods"],
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count(f"Fast-forwarded main to {target}."), 1)
+        self.assertFalse((self.home / ".coordinator/old-plan").exists())
+        self.assertEqual((self.home / ".coordinator/new-plan").read_text(), "after")
+        self.assertEqual(json.loads(self.receipt.read_text())["source_sha"], target)
+
     def test_dry_run_notices_the_update_without_moving_head(self):
         code, stdout, stderr = self.invoke(dry_run=True)
         self.assertEqual(code, 0, stderr)
