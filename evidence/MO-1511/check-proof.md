@@ -1,9 +1,12 @@
 # MO-1511 check proof
 
+Head dc6eed48b40abb0edc6e637d4f80cee577b31e25 (origin/main merged in).
+
 | Run | Command | Result |
 |---|---|---|
-| origin/main 39bd2530 | `python3 -m unittest tests.test_harness_queued_launch_proof` | 2 errors, 1 failure (no harness mark at drain) |
-| this branch | same | OK (4 tests) |
-| this branch | `/usr/bin/python3 -m unittest` | only the main-red Amp tests fixed by #1512 fail (plus the known flaky test_fast_check_quick) |
+| this head | `/usr/bin/python3 -m unittest` | OK, Ran 1314 in 171.7 s |
+| this head | `python3 -m unittest tests.test_harness_queued_launch_proof` | OK (3 tests, through cmd_start and drain with the real guard) |
+| origin/main | same proof test | FAIL: the queued item carries no harness mark and drain refuses it |
+| mutation: drain stops copying the mark | same proof test | FAIL: (0, ['refused: ... built only by the Harness tab']) != (1, []) |
 
-Live evidence of the bug: dispatch.log 2026-12-02 12:27:52-55, #19772 FAILED 3 times then DROPPED: "refused: shyamsivakumar/mac-ops is built only by the Harness tab". The ticket had been queued by `COORD_HARNESS=1 ticket start`; the dispatch service drained it without the variable.
+Live bug: dispatch.log 2026-12-02 12:27:52-55, #19772 refused 3 times then DROPPED.
