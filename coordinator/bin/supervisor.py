@@ -21,23 +21,26 @@ def subject(row):
     pr, ticket = row.get("pr"), row.get("ticket")
     if repo is not None and pr is not None and not isinstance(pr, bool): return f"pr:{repo}#{pr}"
     if repo is not None and ticket is not None and not isinstance(ticket, bool): return f"ticket:{repo}#{ticket}"
-    data = row.get("data") if isinstance(row.get("data"), dict) else {}
-    wait = data.get("wait_id") or row.get("item")
+    wait = (row.get("data") if isinstance(row.get("data"), dict) else {}).get("wait_id") or row.get("item")
     return f"item:{wait.strip()}" if isinstance(wait, str) and wait.strip() else None
 def learned_stuck_limit(rows, floor=DEFAULT_STUCK):
     starts, durs = {}, []
     for row in rows:
-        key = subject(row)
-        if key is None: continue
+        if (key := subject(row)) is None: continue
         if row["event"] in START: starts[key] = row["ts"]
         elif row["event"] == "attempt_ended" and key in starts: durs.append(float(row["ts"]) - float(starts.pop(key)))
     return float(floor) if len(durs) < 3 else max(float(floor), sorted(durs)[len(durs) // 2] * 2.0)
 def _ask_item(row, now):
-    if row["event"] != "merge_held": return None
-    data, repo, pr = (row.get("data") if isinstance(row.get("data"), dict) else {}), row.get("repo"), row.get("pr")
-    return {"subject": f"merge_hold:{repo}#{pr}", "category": "merge_hold", "title": f"Merge hold for {repo}#{pr}: {data.get('reason') or 'held'}",
-            "default": "hold", "deadline": now + 86400, "options": ["merge", "hold", "close"]}
-def _blank(): return {"merged": False, "closed": False, "ready": False, "fix_head": None, "fix_count": 0, "last_progress": None}
+    data, ev = (row.get("data") if isinstance(row.get("data"), dict) else {}), row["event"]
+    if ev == "merge_held":
+        repo, pr = row.get("repo"), row.get("pr")
+        return {"subject": f"merge_hold:{repo}#{pr}", "category": "merge_hold", "title": f"Merge hold for {repo}#{pr}: {data.get('reason') or 'held'}",
+                "default": "hold", "deadline": now + 86400, "options": ["merge", "hold", "close"]}
+    if ev != "approval_wait_started" or str(data.get("owner") or "").lower() != "shyam": return None
+    wait = data.get("wait_id") or row.get("item") or "approval"
+    return {"subject": str(wait), "category": "merge_hold", "title": f"Approval wait {wait}", "default": "hold",
+            "deadline": now + 86400, "options": ["approve", "hold", "close"]}
+def _blank(): return {"merged": False, "closed": False, "ready": False, "fix_head": None, "fix_count": 0, "last_progress": None, "stuck_reported": False}
 def _apply(mem, row):
     ev = row["event"]
     if ev in MERGED: mem["merged"] = True
@@ -48,8 +51,8 @@ def _apply(mem, row):
     if ev == "fix_sent":
         head = row.get("head") if isinstance(row.get("head"), str) else None
         if head and head == mem.get("fix_head"): mem["fix_count"] = int(mem.get("fix_count") or 0) + 1
-        else: mem["fix_head"], mem["fix_count"] = head, (1 if head else 0)
-    elif ev in PROGRESS: mem["fix_head"], mem["fix_count"] = None, 0
+        else: mem["fix_head"], mem["fix_count"] = head, (1 if head else 0); mem["stuck_reported"] = False
+    elif ev in PROGRESS: mem["fix_head"], mem["fix_count"] = None, 0; mem["stuck_reported"] = False
 def next_steps(rows, *, now=None, enqueue=None, stuck_limit=None, free_capacity=0, history=None, memory=None):
     now = time.time() if now is None else float(now)
     enqueue = decision_queue.enqueue if enqueue is None else enqueue
@@ -65,7 +68,7 @@ def next_steps(rows, *, now=None, enqueue=None, stuck_limit=None, free_capacity=
         cur = mem.setdefault(key, _blank())
         for r in by[key]: _apply(cur, r)
     for key, cur in list(mem.items()):
-        if key in by or cur.get("last_progress") is None: continue
+        if key in by or cur.get("last_progress") is None or cur.get("stuck_reported"): continue
         if now - float(cur["last_progress"]) >= limit and not (cur.get("merged") or cur.get("closed")): order.append(key)
     out = []
     for key in order:
@@ -76,9 +79,10 @@ def next_steps(rows, *, now=None, enqueue=None, stuck_limit=None, free_capacity=
                 if r["event"] in ASK and (ask := _ask_item(r, now)): break
             if ask is not None:
                 if enqueue(ask, now=now).get("status") != "duplicate": decision = "blocked_on_shyam"
-            elif int(cur.get("fix_count") or 0) >= REPEAT_STUCK or (
+            elif (not cur.get("stuck_reported")) and (int(cur.get("fix_count") or 0) >= REPEAT_STUCK or (
                 cur.get("last_progress") is not None and now - float(cur["last_progress"]) >= limit
-                and not (cur.get("merged") or cur.get("closed"))): decision = "stuck"
+                and not (cur.get("merged") or cur.get("closed")))):
+                decision = "stuck"; cur["stuck_reported"] = True
             elif free_capacity > 0 and cur.get("ready"): decision = "next"
         out.append({"subject": key, "decision": decision})
         if decision == "done": mem.pop(key, None)
@@ -127,21 +131,17 @@ def run_once(*, path=None, now=None, free_capacity=0, stuck_limit=None):
     os.makedirs(os.path.dirname(os.path.abspath(cpath)) or ".", exist_ok=True)
     fd = os.open(cpath + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        state = load_state(cpath)
+        fcntl.flock(fd, fcntl.LOCK_EX); state = load_state(cpath)
         rows, unreadable, new_state = read_since(state, now=now)
         decisions = next_steps(rows, now=now, stuck_limit=stuck_limit, free_capacity=free_capacity,
-                               history=list(journal.recent_rows(now)), memory=new_state["subjects"])
-        save_state(new_state, cpath)
+                               history=list(journal.recent_rows(now)), memory=new_state["subjects"]); save_state(new_state, cpath)
     finally: os.close(fd)
     return decisions, unreadable
 def main(argv=None):
     p = argparse.ArgumentParser(); p.add_argument("--once", action="store_true"); p.add_argument("--cursor", default=None)
-    p.add_argument("--now", type=float, default=None); p.add_argument("--capacity", type=int, default=0); p.add_argument("--stuck-limit", type=float, default=None)
-    a = p.parse_args(argv)
+    p.add_argument("--now", type=float, default=None); p.add_argument("--capacity", type=int, default=0); p.add_argument("--stuck-limit", type=float, default=None); a = p.parse_args(argv)
     if not a.once: p.error("only --once is supported in this step")
-    if a.capacity < 0 or (a.now is not None and not _finite(a.now)) or (
-        a.stuck_limit is not None and (not _finite(a.stuck_limit) or a.stuck_limit < 0)):
+    if a.capacity < 0 or (a.now is not None and not _finite(a.now)) or (a.stuck_limit is not None and (not _finite(a.stuck_limit) or a.stuck_limit < 0)):
         print("supervisor: invalid numeric option", file=sys.stderr); return 2
     try: decisions, unreadable = run_once(path=a.cursor, now=a.now, free_capacity=a.capacity, stuck_limit=a.stuck_limit)
     except RuntimeError as exc: print(exc, file=sys.stderr); return 1

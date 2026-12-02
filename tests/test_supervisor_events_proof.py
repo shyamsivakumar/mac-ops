@@ -128,6 +128,9 @@ class SupervisorEventsProof(unittest.TestCase):
         code2, text2 = self.once(now=NOW + 100, stuck_limit=50)
         self.assertEqual(code2, 0)
         self.assertEqual(json.loads(text2)["decisions"], [{"subject": "pr:o/r#9", "decision": "stuck"}])
+        code3, text3 = self.once(now=NOW + 200, stuck_limit=50)
+        self.assertEqual(code3, 0)
+        self.assertEqual(text3, "", "repeat idle wake must not re-emit stuck")
 
     def test_empty_window_yields_nothing(self):
         self.assertEqual(self.sup.next_steps([], now=1, enqueue=self.enqueue, memory={}), [])
@@ -192,15 +195,17 @@ class SupervisorEventsProof(unittest.TestCase):
 
         def worker():
             barrier.wait(timeout=5)
-            results.append(self.once(now=NOW))
+            results.append(self.sup.run_once(path=str(self.cursor), now=NOW, stuck_limit=9999))
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(self.sup.journal, "recent_rows", return_value=[]), \
+                ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(lambda _: worker(), range(2)))
-        texts = [text for code, text in results]
-        decided = [t for t in texts if t.strip()]
-        self.assertEqual(len(decided), 1, texts)
-        self.assertEqual(json.loads(decided[0])["decisions"], [{"subject": "pr:o/r#12", "decision": "done"}])
-        self.assertEqual(sum(1 for t in texts if not t.strip()), 1)
+        actionable = [[d for d in decisions if d["decision"] != "nothing"] for decisions, _ in results]
+        decided = [a for a in actionable if a]
+        self.assertEqual(len(decided), 1, actionable)
+        self.assertEqual(decided[0], [{"subject": "pr:o/r#12", "decision": "done"}])
+        self.assertEqual(sum(1 for a in actionable if not a), 1)
 
     def test_partial_merged_alone_is_not_done(self):
         got = self.sup.next_steps(
@@ -250,6 +255,29 @@ class SupervisorEventsProof(unittest.TestCase):
         self.assertEqual(second, [{"subject": "pr:o/r#9", "decision": "nothing"}])
         self.assertEqual(len(self.enqueued), 1)
 
+
+    def test_approval_wait_started_for_shyam_enqueues(self):
+        rows = [row(35, "approval_wait_started", data={"wait_id": "mo-approval", "owner": "shyam"})]
+        got = self.sup.next_steps(rows, now=36, enqueue=self.enqueue, stuck_limit=9999, memory={})
+        self.assertEqual(got, [{"subject": "item:mo-approval", "decision": "blocked_on_shyam"}])
+        self.assertEqual(self.enqueued[0]["subject"], "mo-approval")
+        self.assertEqual(self.enqueued[0]["category"], "merge_hold")
+
+    def test_progress_after_three_fixes_clears_stuck(self):
+        head, mem = "b" * 40, {}
+        stuck = self.sup.next_steps(
+            [row(ts, "fix_sent", repo="o/r", pr=8, head=head) for ts in (20, 21, 22)],
+            now=23, enqueue=self.enqueue, stuck_limit=9999, memory=mem)
+        self.assertEqual(stuck, [{"subject": "pr:o/r#8", "decision": "stuck"}])
+        for ev in ("pr_new_head", "attempt_started"):
+            mem2 = dict(mem)
+            mem2["pr:o/r#8"] = dict(mem["pr:o/r#8"])
+            got = self.sup.next_steps(
+                [row(30, ev, repo="o/r", pr=8, head="c" * 40)],
+                now=31, enqueue=self.enqueue, stuck_limit=9999, memory=mem2)
+            self.assertEqual(got, [{"subject": "pr:o/r#8", "decision": "nothing"}], ev)
+            self.assertEqual(mem2["pr:o/r#8"]["fix_count"], 0, ev)
+            self.assertFalse(mem2["pr:o/r#8"].get("stuck_reported"), ev)
 
 
 if __name__ == "__main__":
