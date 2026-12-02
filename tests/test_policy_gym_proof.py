@@ -76,10 +76,13 @@ class PolicyGymProofTest(unittest.TestCase):
 
         incumbent = policy_gym.load_policy(policy_gym.DEFAULT_POLICY)
         self.assertAlmostEqual(policy_gym.hours_lost(held, incumbent, restart), 14.6, places=1)
+        # Prototype-compat check (unclamped failed-run tails, matching capgym.py): reproduces 19.3 h vs 14.1 h
+        self.assertAlmostEqual(policy_gym.hours_lost(held, incumbent, restart, clamp_wall=False), 19.3, places=1)
 
         proto_best = (300, 1800, None)
         self.assertAlmostEqual(policy_gym.hours_lost(dev, proto_best, restart), 26.0, places=1)
         self.assertAlmostEqual(policy_gym.hours_lost(held, proto_best, restart), 14.1, places=1)
+        self.assertAlmostEqual(policy_gym.hours_lost(held, proto_best, restart, clamp_wall=False), 14.1, places=1)
 
         with tempfile.TemporaryDirectory() as tmp:
             best_path = _write_json(

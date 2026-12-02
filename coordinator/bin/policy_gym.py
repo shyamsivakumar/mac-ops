@@ -95,7 +95,7 @@ def load_replay(data_path, split_iso=DEFAULT_SPLIT):
     if not held or not held_ev: raise ValueError("no held-out runs with item events in replay data")
     return {"dev": dev, "held": held, "restart": restart, "dev_restart": dev_restart}
 
-def run_cost(case, policy, restart):
+def run_cost(case, policy, restart, clamp_wall=True):
     t0, ok, end, _, gaps, tail = case
     ml, ul, w = (float("inf") if policy[0] is None else policy[0]), (float("inf") if policy[1] is None else policy[1]), policy[2]
     for start, gap, tool in gaps:
@@ -106,11 +106,11 @@ def run_cost(case, policy, restart):
     if w is not None and end - t0 > w and (any(s + g > t0 + w for s, g, _ in gaps) or ok): return restart
     if not ok and tail[1] >= 120:
         lim = ul if tail[2] else ml
-        return min(tail[1], lim if w is None else min(lim, max(0.0, t0 + w - tail[0]))) / 60.0
+        return min(tail[1], lim if (w is None or not clamp_wall) else min(lim, max(0.0, t0 + w - tail[0]))) / 60.0
     return 0.0
 
-def hours_lost(cases, policy, restart):
-    return sum(run_cost(c, policy, restart) for c in cases) / 60.0
+def hours_lost(cases, policy, restart, clamp_wall=True):
+    return sum(run_cost(c, policy, restart, clamp_wall) for c in cases) / 60.0
 
 def pick_dev(dev, restart, grid=DEV_GRID):
     if not dev or restart is None: raise ValueError("no dev runs or restart waits for candidate selection")

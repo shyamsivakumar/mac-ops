@@ -1,10 +1,45 @@
 # MO-1418 Policy Gym Replay Evidence
 
-Data: `~/Code/artifacts/self-healing-harness/cap-raw.tgz` (dev 2026-11-14..2026-11-25 TRT, n=4599 after excluding 3 split-crossing runs; held-out 2026-11-26..2026-12-01 TRT, n=1610; split `2026-11-25T21:00:00Z`; measured median restart cost 4.1 min, dev-only restart median 2.4 min; Ascend keys excluded).
+## 1. Prototype inputs and side-by-side reproduction (`capgym.py` / `t2_bandit.py` vs `policy_gym.py`)
 
-Note on incumbent held-out total: the prototype (`capgym.py`) reported 19.3 h for the 45-min wall cap because 7 held-out failed runs stalled across the 2700 s wall deadline and were charged +4.7 h of silent tail past the wall cap. Clamping failed tails to the wall deadline gives 14.6 h for the 45-min wall cap incumbent, while `(300, 1800, None)` remains 14.1 h (accepted) and silence-only `(60, 300, None)` remains 29.1 h (rejected).
+Running the prototype scripts directly on this Mac fails because their unpacked input folder (`~/Code/coordinator/five-pass/tests/raw/cap/runs.csv`) is absent (and `/workspace/rea-6aw0ron0k/Harness-Learning` is not present here):
 
-## 1. Incumbent vs prototype best candidate on held-out days
+```text
+$ (cd ~/Code/coordinator/five-pass/tests && python3 proto/capgym.py)
+FileNotFoundError: [Errno 2] No such file or directory: '/Users/shyamsivakumar/Code/coordinator/five-pass/tests/proto/../raw/cap/runs.csv'
+EXIT:1
+
+$ (cd ~/Code/coordinator/five-pass/tests && python3 t2_bandit.py)
+FileNotFoundError: [Errno 2] No such file or directory: '/Users/shyamsivakumar/Code/coordinator/five-pass/tests/proto/../raw/cap/runs.csv'
+EXIT:1
+```
+
+The same raw snapshot archive exists at `~/Code/artifacts/self-healing-harness/cap-raw.tgz` (`runs.csv.gz`, `items.csv.gz`, `caps.log`), using the exact same split (`2026-11-25T21:00:00Z`, dev 2026-11-14..2026-11-25 TRT, held-out 2026-11-26..2026-12-01 TRT, `n=1610` held-out runs, `n=4599` dev runs after excluding 3 split-crossing runs, measured median restart 4.1 min, dev-only restart median 2.4 min, Ascend keys excluded).
+
+Side-by-side on `cap-raw.tgz` (`split=2026-11-25T21:00:00Z`):
+
+| Scoring mode | Incumbent 45-min wall cap | Candidate `(300, 1800, None)` | Silence-only `(60, 300, None)` | Note |
+| --- | --- | --- | --- | --- |
+| Prototype (`clamp_wall=False`, matches `capgym.py:39-45`) | **19.3 h** | **14.1 h** | **29.1 h** | Exact match to `results/capgym.txt` and `results/t2.txt` |
+| Corrected `--gate` (`clamp_wall=True`, default) | **14.6 h** | **14.1 h** (`ACCEPT`) | **29.1 h** (`REJECT`) | Clamps 7 failed runs stalling across 2700 s wall deadline (`-4.7 h` post-wall silence removed) |
+
+```text
+$ python3 -c '
+import sys; sys.path.insert(0, "coordinator/bin")
+import policy_gym as pg
+r = pg.load_replay(pg.DEFAULT_DATA, pg.DEFAULT_SPLIT)
+inc = pg.load_policy(pg.DEFAULT_POLICY)
+for mode, cw in (("prototype-unclamped (clamp_wall=False)", False), ("corrected-gate (clamp_wall=True)", True)):
+    ih = pg.hours_lost(r["held"], inc, r["restart"], clamp_wall=cw)
+    bh = pg.hours_lost(r["held"], (300, 1800, None), r["restart"], clamp_wall=cw)
+    sh = pg.hours_lost(r["held"], (60, 300, None), r["restart"], clamp_wall=cw)
+    print(f"{mode}: incumbent={ih:.1f} h | best(300,1800,None)={bh:.1f} h | silence(60,300,None)={sh:.1f} h")
+'
+prototype-unclamped (clamp_wall=False): incumbent=19.3 h | best(300,1800,None)=14.1 h | silence(60,300,None)=29.1 h
+corrected-gate (clamp_wall=True): incumbent=14.6 h | best(300,1800,None)=14.1 h | silence(60,300,None)=29.1 h
+```
+
+## 2. Corrected `--gate` CLI runs on held-out days
 
 ```text
 $ printf '{"model_silence_seconds": 300, "tool_silence_seconds": 1800, "wall_cap_seconds": null}\n' > "$TMPD/best.json"
@@ -14,8 +49,6 @@ incumbent .../policy/turn_cap.json: held-out 14.6 h lost
 candidate .../best.json (300.0, 1800.0, None): held-out 14.1 h lost (-0.5 h) -> ACCEPT
 EXIT:0
 ```
-
-## 2. Silence-only reward candidate rejected by `--gate` (29.1 h rejected)
 
 ```text
 $ printf '{"model_silence_seconds": 60, "tool_silence_seconds": 300, "wall_cap_seconds": null}\n' > "$TMPD/silence.json"
@@ -59,7 +92,7 @@ EXIT:1
 On branch head:
 
 ```text
-Ran 12 tests in 8.312s
+Ran 12 tests in 6.921s
 OK
 EXIT:0
 ```
