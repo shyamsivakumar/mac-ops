@@ -1,7 +1,5 @@
 import unittest
-
 from scripts import ellis_trial
-
 
 class EllisTrialTests(unittest.TestCase):
     def test_refuses_the_checkout_and_bypass_flags(self):
