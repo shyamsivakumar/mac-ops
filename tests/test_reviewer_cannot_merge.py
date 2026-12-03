@@ -12,11 +12,19 @@ class ReviewerMergeTests(unittest.TestCase):
         self.repo = "shyamsivakumar/mo1620-fixture"
         self.head = "a" * 40
 
-    def test_review_requests_supervision_and_hands_merge_to_launcher(self):
-        args = self.q.gate_args({"key": "T", "projectId": "fixture"}, self.repo, 1, 2,
-                               self.head, False, {})
+    def test_lane_keeps_runtime_and_fallback_hands_merge_to_launcher(self):
+        settings = {"key": "T", "projectId": "fixture"}
+        lane = self.q.gate_args(settings, "shyamsivakumar/mac-ops", 1, 2, self.head, False, {})
+        args = self.q.gate_args(settings, self.repo, 1, 2, self.head, False, {})
         from gate_policy import brief_merger
-        self.assertEqual(args["runtimeMode"], "approval-required")
+        self.assertEqual(lane["runtimeMode"], "full-access")
+        with patch.object(self.q, "load", return_value={}), patch.object(self.q, "load_receipts", return_value={}), \
+             patch.object(self.q, "_pick_reviewer", return_value={"model": "fixture"}), \
+             patch.object(self.q, "queued_gate_refusal", return_value="fixture") as checked:
+            event = {"head": self.head, "paths": ["coordinator/bin/coordq"], "args": lane}
+            self.q.prereview_gate(settings, "shyamsivakumar/mac-ops", 2, event, lane["clientRequestId"], True)
+        self.assertEqual(checked.call_args.args[0]["runtimeMode"], "full-access")
+        self.assertEqual(args["runtimeMode"], "full-access")
         self.assertEqual(brief_merger(args["message"]), "launcher-merges")
         self.assertIn("Do not merge, close or fast-forward main. The launcher owns the merge.", args["message"])
         self.assertNotIn("run `gh pr merge", args["message"])

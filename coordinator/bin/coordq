@@ -1007,7 +1007,6 @@ def call(tool, args, rules=None, project=None, *, runner=None):
         from gate_policy import brief_merger
         if brief_merger(args.get("message", "")) == "reviewer-merges":
             return 1, "refused: queued brief still assigns the merge to the reviewer"
-        args = {**args, "runtimeMode": "approval-required"}
     if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
         if refusal := queued_gate_refusal(args):
             return 1, f"refused: {refusal}"
@@ -1064,8 +1063,7 @@ def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow
     refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
     if refusal:
         return 1, refusal
-    if orb_bridge.on() and not (tool == "t3_thread_launch" and (
-            gate_trust_applies(args) or gate_job(args) and args.get("runtimeMode") == "approval-required")):
+    if orb_bridge.on() and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
         extra = {"list_name": list_name} if tool == "t3_thread_launch" and list_name != "build" else {}
         proj = (project if project is not None else orb_project(args.get("projectId"))) if tool == "t3_thread_launch" else None
         routed = orb_bridge.call(tool, args, proj, **extra)
@@ -4072,7 +4070,7 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
     backstop build the same request here, so a gate reads the same
     whichever way it was queued."""
     key = f"gate:{repo}#{number}:{head}"
-    from gate_policy import build_gate_brief, merge_mode
+    from gate_policy import build_gate_brief
     message = build_gate_brief(settings, repo, issue, number, head, publisher, base=base,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
                                prompt=prompt, partial=partial, sizes=sizes, manual=manual)
@@ -4086,9 +4084,7 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
                                    "user": {"login": user.get("login")}, "reviewerLogin": pr.get("reviewerLogin"),
                                    "builderThreadId": pr.get("builderThreadId")}}
     return {"projectId": settings["projectId"], "title": f"{settings['key']}-{issue if issue is not None else 'PR'} review #{number} {head[:8]}",
-            "taskType": "review", "modelSelection": model,
-            "runtimeMode": "full-access" if merge_mode(repo, settings) == "ascend" else "approval-required",
-            "workspaceStrategy": strategy,
+            "taskType": "review", "modelSelection": model, "runtimeMode": "full-access", "workspaceStrategy": strategy,
             "clientRequestId": key, "message": message, **trust}
 
 
@@ -4785,8 +4781,7 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
     if model is None:
         return prereview_skip(key, "every reviewer of another vendor is blocked", dry_run)
     args = {"projectId": settings["projectId"], "title": f"{settings['key']} prereview #{number} {event['head'][:8]}",
-            "taskType": "review", "modelSelection": model,
-            "runtimeMode": "full-access" if merge_mode(repo, settings) == "ascend" else "approval-required",
+            "taskType": "review", "modelSelection": model, "runtimeMode": "full-access",
             "workspaceStrategy": {"type": "worktree"}, "clientRequestId": key,
             "message": PREREVIEW_BRIEF.format(repo=repo, number=number, head=event["head"])}
     if gate_trust_applies(args):
