@@ -118,6 +118,39 @@ class GateFailingTestProof(unittest.TestCase):
         self.assertEqual(rows[0]["failing_test"], self.attachment())
         self.assertEqual(rows[3]["test_result"]["output"], "none (needs a device)")
 
+    def test_long_gate_reply_reaches_the_verdict_with_its_attachment(self):
+        attachment = self.attachment(TEST + "\n# " + "f" * 12000)
+        finding = dict(severity="major", path="sample.py", line=1, text="Wrong result.", failing_test=attachment)
+        report = ("```json\n" + json.dumps({"verdict": "FAIL", "findings": [finding]}) +
+                  f"\n```\nCHECK: PASS {self.bad}\nVERDICT: FAIL")
+        thread_id = "gate-long-report"
+        item_id = "assistant-reply"
+        receipt = self.root / "receipts.json"
+        receipt.write_text(json.dumps({f"gate:{REPO}#1:{self.bad}": thread_id}))
+        offsets = []
+
+        def read(params, fallback):
+            if params.get("view") != "messages":
+                return {"thread": {"status": "completed"}}
+            offset = params.get("textOffset", 0)
+            offsets.append(offset)
+            if offset:
+                self.assertEqual(params["itemId"], item_id)
+            end = offset + params["maxCharsPerItem"]
+            return {"items": [{"type": "assistant_message", "itemId": item_id, "text": report[offset:end],
+                               "textTruncated": end < len(report), "nextTextOffset": end}]}
+
+        with patch.object(lane, "RECEIPTS", str(receipt)), \
+             patch.object(lane, "CFG", {REPO: {"gateWritesTests": "on"}}), \
+             patch.object(lane, "read_thread", side_effect=read), \
+             patch.object(lane, "gate_score_on", return_value=False):
+            outcome, _, reply = lane.gate_verdict(REPO, 1, self.bad, "main", {})
+
+        self.assertEqual(offsets, [0, 12000])
+        self.assertEqual(outcome, "FAIL")
+        self.assertEqual(reply, report)
+        self.assertEqual(gate_policy.parse_verdict(reply)["findings"][0]["failing_test"], attachment)
+
     def test_kill_switch_skips_execution_and_still_records_majors(self):
         with patch.object(proof_run, "finding_test_red", side_effect=AssertionError("test ran")):
             rows = self.record(switch="off")
