@@ -220,6 +220,13 @@ class IOSOneBuilderProof(unittest.TestCase):
         self.refused(OPN, 32, "maxBuilders=2")
         self.assertEqual(self.launches, [f"ticket:{OPN}#31:a1"])
 
+    def test_zero_pauses_builders_without_an_error(self):
+        # maxBuilders 0 = builders paused on this Mac (iOS on the M4, 2026-12-03); it must not read as unreadable config.
+        self.cfg["repos"][OPN]["maxBuilders"] = 0
+        self.issue(OPN, 31, "OPN-24")
+        self.refused(OPN, 31, "builders are paused on this Mac (maxBuilders=0)")
+        self.assertEqual(self.launches, [])
+
 
 if __name__ == "__main__":
     unittest.main()
