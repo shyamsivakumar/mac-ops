@@ -14,7 +14,7 @@ from pr_refs import pr_ticket_refs
 
 MARKER = re.compile(r"<!-- gym:([0-9a-f]{64}) -->")
 RECORD_URL = re.compile(r"https://(?:api[.])?github[.]com/(?:repos/)?([\w.-]+/[\w.-]+)/(issues|pulls?)/(\d+)")
-CANARY, PROPOSED = "canary_verdict", "gym_proposed"
+CANARY, PROPOSED, EARLY_END = "canary_verdict", "gym_proposed", "run_early_end"
 
 def cache_rows(root):
     etag = root / "etag"
@@ -57,23 +57,29 @@ def candidates(rows, day):
         if source == CANARY and (data.get("known"), data.get("returned")) in (("PASS", "FAIL"), ("FAIL", "PASS")):
             finding = json.dumps([row.get(k) for k in ("repo", "pr", "head", "model")] +
                                  [data.get(k) for k in ("provider", "known", "returned")])
-        if isinstance(finding, str) and finding and (head := row.get("head")):
+        if source == EARLY_END:
+            finding = data.get("signature")
+        head = data.get("run") if source == EARLY_END else row.get("head")
+        if isinstance(finding, str) and finding not in ("", "unreadable") and isinstance(head, str) and head:
             groups.setdefault((source, finding), {}).setdefault(head, row)
     for (source, finding), heads in groups.items():
-        if source == FINDING_EVENT and len(heads) < 2:
+        if len(heads) < {FINDING_EVENT: 2, EARLY_END: 3}.get(source, 1):
             continue
         fp = hashlib.sha256((source + finding).encode()).hexdigest()
         row = next(iter(heads.values()))
         refs = [{**{k: r.get(k) for k in ("repo", "pr", "head", "thread", "ts")},
-                 "finding_index": r["data"].get("finding_index")} for r in heads.values()]
+                 ("run" if source == EARLY_END else "finding_index"): (key if source == EARLY_END else r["data"].get("finding_index"))} for key, r in heads.items()]
         title, test = (("Investigate a judge canary mismatch", "judge_canary") if source == CANARY else
                        ("Prevent a recurring gate finding", "fail_ledger"))
+        if source == EARLY_END:
+            title, test = f"Investigate recurring early ends ({finding})", "early_end_events"
         locations = [set(LOCATION.findall(r["data"].get("text") or "")) for r in heads.values()]
         files = max(len({location.partition(":")[0] for location in points}) for points in locations)
         size = dict(runtime_lines=35 * max(1, *map(len, locations)), files=max(1, files))
         design = size["runtime_lines"] > 150 or size["files"] > 3
         yield dict(fp=fp, day=day, source=source, evidence_refs=refs,
-                   draft_title=f"{title} from {row['repo']}#{row['pr']} ({fp[:12]})",
+                   draft_title=(f"{title} ({fp[:12]})" if source == EARLY_END else
+                                f"{title} from {row['repo']}#{row['pr']} ({fp[:12]})"),
                    draft_proof_command=f"python3 -m unittest tests.test_{test}_proof", size_guess=size,
                    type="design" if design else "standard", deliverable="best-of-25 plan" if design else "regression proof and fix")
 
@@ -92,7 +98,7 @@ def run(day):
         fd = os.open(root, os.O_RDONLY)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rows = [r for p in sorted(root.iterdir()) if p.match("events-????-??.jsonl")
-                for r in read_rows(p) if r and r.get("event") in {FINDING_EVENT, CANARY, "merged", PROPOSED}]
+                for r in read_rows(p) if r and r.get("event") in {FINDING_EVENT, CANARY, EARLY_END, "merged", PROPOSED}]
         old = {r["fp"]: r for r in map(json.loads, path.read_text(encoding="utf-8").splitlines())} if path.exists() else {}
         known = old | {r["data"]["fp"]: r["data"]["proposal"] for r in rows if r["event"] == PROPOSED}
         merged = {(r["pr"], r["head"]): r["repo"] for r in rows if r["event"] == "merged"}

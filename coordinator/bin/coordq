@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, threading, time
+import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -193,6 +193,57 @@ def launch_events(requests):
             if isinstance(row, dict) and row.get("actor") == "coordq"
             and isinstance(row.get("attempt"), str) and row["attempt"] in requests}
 
+
+def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
+    path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
+    cursor = queue.get("t3EndSequence")
+    deadline = time.monotonic() + 3
+    try:
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            high, = db.execute("SELECT coalesce(max(sequence), 0) FROM orchestration_events").fetchone()
+            ends = db.execute("""
+                SELECT e.sequence, t.thread_id, t.project_id, json_extract(e.payload_json, '$.id'),
+                       json_extract(e.payload_json, '$.modelSelection.model'), json_extract(t.payload_json, '$.worktreePath'),
+                       round((julianday(e.occurred_at)-julianday(json_extract(e.payload_json, '$.startedAt')))*86400, 3),
+                       json_extract(prior.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref')
+                FROM orchestration_events e JOIN orchestration_v2_projection_threads t ON t.thread_id=e.stream_id
+                JOIN orchestration_v2_projection_checkpoints final ON final.checkpoint_id=json_extract(e.payload_json, '$.checkpointId')
+                JOIN orchestration_v2_projection_checkpoints prior ON prior.scope_id=final.scope_id AND prior.ordinal_within_scope=final.ordinal_within_scope-1
+                WHERE e.sequence>? AND e.sequence<=? AND e.event_type='run.updated' AND prior.status=final.status AND final.status='ready'
+                  AND json_extract(e.payload_json, '$.status')='completed' AND t.archived_at IS NULL AND t.deleted_at IS NULL
+                ORDER BY e.sequence LIMIT 12
+            """, (high if cursor is None else cursor, high)).fetchall()
+        if not ends:
+            queue["t3EndSequence"] = high
+            return cursor != high
+        with open(TICKETS_CONFIG, encoding="utf-8") as handle:
+            projects = {cfg["projectId"]: repo for repo, cfg in json.load(handle)["repos"].items()
+                        if cfg.get("projectId") and merge_mode(repo.lower(), cfg) != "ascend"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error) as exc:
+        log(f"thread ends deferred ({type(exc).__name__})")
+        return False
+    rows = [r for r in journal.recent_rows() if isinstance(r, dict) and isinstance(r.get("data"), dict)]
+    receipts = read_receipts()
+    requests = {thread: cid for cid, thread in (receipts or {}).items() if isinstance(thread, str)}
+    requests.update((r["thread"], cid) for cid, r in attempts.items() if r.get("thread"))
+    seen = {str(r["data"].get("run")) for r in rows if r.get("event") in ("run_early_end", "backstop_catch")}
+    held = live_holds(rows)
+    for seq, thread, project, run, model, worktree, seconds, before, after in ends:
+        if time.monotonic() >= deadline:
+            break
+        request = requests.get(thread, "")
+        kind = {"ticket": "ticket", "fix": "fix", "prereview-fix": "fix", "gate": "gate",
+                "review": "gate", "prereview": "gate", "vote": "gate"}.get(request.partition(":")[0], "direct")
+        can_send = (thread not in active and thread not in queue.get("cardStops", {})
+                    and not any(i["args"].get("threadId") == thread for i in queue["items"])
+                    and not (held and (receipts is None or held_gate_thread(thread, receipts, held))))
+        if project in projects and not on_thread_ended(
+                t3_call, log, seen, active, (thread, run, model, projects[project], kind, request, seconds, worktree, before, after),
+                lambda: can_send and len(active) < cap() and not kill_switch_on() and not dispatch_stopped()):
+            break
+        queue["t3EndSequence"] = seq
+    return queue.get("t3EndSequence") != cursor
 
 def reconcile_launch_attempts(queue, active, statuses, snapshot):
     attempts = queue.get(LAUNCH_ATTEMPTS) or {}
@@ -1442,6 +1493,8 @@ def _drain_loop(q_lock):
         q_lock.__enter__()
         queue = load()
         reconcile_reservations(queue, active, statuses, snapshot, pending_res[LAUNCH_ATTEMPTS])
+        if (ended := getattr(_DRAIN_LOCAL, "thread_ended", None)) and reconcile_thread_ends(queue, active, pending_res[LAUNCH_ATTEMPTS], ended):
+            save(queue)
         if prune_messages(queue, active):
             save(queue)
         note_slots(queue, max(n, len(active)))
@@ -3007,7 +3060,11 @@ def cmd_dispatch(a, *, supervise=None):
         if lock is None:
             log("lock held by another run, skipping")
             return
-        drain()
+        _DRAIN_LOCAL.thread_ended = getattr(a, "thread_ended", None)
+        try:
+            drain()
+        finally:
+            del _DRAIN_LOCAL.thread_ended
     if supervise is not None:
         supervise()
     flush_provider_blocks()
