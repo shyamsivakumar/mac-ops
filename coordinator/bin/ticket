@@ -256,7 +256,10 @@ def t3_call(tool, args):
             if missing:
                 return {"thread": {"threadId": args["threadId"], "status": "not running (thread not found)"}}
         raise Refuse(f"t3 call {tool} failed: {result.stderr.strip()}")
-    return json.loads(result.stdout)
+    reply = json.loads(result.stdout)
+    if tool == "t3_thread_list" and args.get("includeSubagents") and type(reply.get("total")) is not int:
+        raise Refuse("cannot read live builder activity (invalid thread list total)")
+    return reply
 
 
 def parse_ref(ref):
@@ -1675,11 +1678,10 @@ def _admission_threads(call, ticket_prefix, maximum):
         if not isinstance(page["threads"], list):
             raise ValueError("invalid thread list")
         for row in page["threads"]:
-            tid = row["threadId"]
-            if not isinstance(tid, str) or not tid or not isinstance(row.get("title", ""), str):
+            tid, title = row["threadId"], row.get("title", "" if maximum is None and "total" not in page else None)
+            if (not isinstance(tid, str) or not tid or not isinstance(title, str)
+                    or maximum is not None and not isinstance(row.get("projectId"), str)):
                 raise ValueError("invalid thread entry")
-            if maximum is not None and not isinstance(row.get("projectId"), str):
-                raise ValueError("thread has no project")
             threads[tid] = row
         cursor = page.get("nextCursor")
         if cursor is None:
@@ -1757,10 +1759,8 @@ def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", pre
 
 
 def live_ticket_thread(repo, settings, key, locks, preview):
-    reason = locks.enter_context(repo_builder_slot(
-        repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
-        ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=preview,
-    ))
+    reason = locks.enter_context(repo_builder_slot(repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
+                                                   ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=preview))
     if reason:
         raise Refuse(reason)
 

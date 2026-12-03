@@ -25,6 +25,7 @@ class IOSOneBuilderProof(unittest.TestCase):
         self.ticket = load(BIN / "ticket", "ios_one_builder_ticket")
         self.lane = load(ROOT / "coordinator/overnight/lane_driver.py", "ios_one_builder_lane")
         self.cfg = self.ticket.load_config()
+        self.t3_transport = self.ticket.t3_call
         self.cfg["template"] = []
         self.threads = []
         self.items = []
@@ -160,6 +161,17 @@ class IOSOneBuilderProof(unittest.TestCase):
                 failure = {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": reply}
                 with patch.object(self.ticket, "t3_call", **failure):
                     self.refused(OPN, 30, "cannot read live builder activity")
+        self.assertEqual(self.launches, [])
+
+    def test_uncapped_repo_refuses_missing_thread_title_or_total(self):
+        self.issue(SCR, 42, "SCR-23")
+        row = self.live(SCR, "SCR-23 · TestFlight prep")
+        del row["title"]
+        with patch.object(self.ticket, "t3_call", return_value={"threads": [row], "total": 1}):
+            self.refused(SCR, 42, "cannot read live builder activity")
+        malformed = subprocess.CompletedProcess(["t3mcp"], 0, json.dumps({"threads": [row]}), "")
+        with patch.multiple(self.ticket, t3_call=self.t3_transport, run=lambda *_: malformed):
+            self.refused(SCR, 42, "cannot read live builder activity")
         self.assertEqual(self.launches, [])
 
     def test_duplicate_on_later_page_refuses(self):
