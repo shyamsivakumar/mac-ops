@@ -4,9 +4,11 @@ import subprocess
 import time
 from typing import TYPE_CHECKING
 
+import tickets_config
+
 if TYPE_CHECKING:
     from lane_driver import (
-        CFG, DRY, LANDED_ELSEWHERE, LOOP_RELEASE_LABEL, LOOP_REPO,
+        CFG, COORDQ, DRY, LANDED_ELSEWHERE, LOOP_RELEASE_LABEL, LOOP_REPO,
         MERGE_WAIT_PASSES, PASS_PRS, SNAPSHOT, _check_cancelled, clear_gate_round_decision,
         close_check, close_failed_item, fail_size, fast_forward_main, gate_policy,
         gate_split_decision, gate_verdict, issue_record, journal, merge_watch, _WORKER_CANCEL,
@@ -176,7 +178,40 @@ def failed_checklist_lines(repo, number, issue, exc):
     return [line.strip() for line in f"{exc.output or ''}\n{exc.stderr or ''}".splitlines() if line.strip()]
 
 
+def job_query(thread, limit=1, **params):
+    return {"threadId": thread, "limit": limit, **params}
+
+
+def runner_reader(run, coordq, gone=None):
+    try:
+        if tickets_config.load().get("RUNNER_PORT") is not True:
+            return None
+    except (OSError, ValueError):
+        return None
+
+    def read(query, fallback=None):
+        command = [coordq, "runner", "read", "job", json.dumps(query)]
+        try:
+            reply = json.loads(run(command))
+            job, items = reply["thread"], reply.get("items") or []
+            if (job["threadId"] != query["threadId"] or not isinstance(job["status"], str)
+                    or not isinstance(items, list) or any(not isinstance(item, dict) for item in items)):
+                raise ValueError("invalid runner job response")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if gone and gone(exc):
+                return fallback
+            raise
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+            raise subprocess.CalledProcessError(1, command, stderr="unreadable runner job response") from exc
+        return reply
+
+    return read
+
+
 def settle_ticket_threads(repo, number, issue, ledger):
+    from lane_merge import job_query, runner_reader
+
+    read = runner_reader(run, COORDQ)
     owned = re.compile(rf"(?:fix|check|continue|gate|vote|regate):{re.escape(repo)}#{number}:|ticket:{re.escape(repo)}#{re.escape(str(issue))}(?::a\d+)?$")
     receipts = stall_receipts()
     for key, thread in sorted(receipts.items()):
@@ -185,7 +220,9 @@ def settle_ticket_threads(repo, number, issue, ledger):
                 or orb_bridge.is_amp_thread(thread) or receipts.get(f"model:{thread}")):
             continue
         try:
-            status = (t3("t3_thread_read", {"threadId": thread, "limit": 1}).get("thread") or {}).get("status")
+            query = job_query(thread)
+            reply = read(query) if read else t3("t3_thread_read", query)
+            status = (reply.get("thread") or {}).get("status")
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
             print(f"CLOSE {thread}: thread unread ({exc}); left for the next pass")
             continue
