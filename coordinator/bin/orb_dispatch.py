@@ -147,7 +147,12 @@ class LiveRunner:
             return self._call("t3_thread_list", options, timeout=timeout)
         return self._call("t3_thread_read", {"threadId": handle, **options}, timeout=timeout)
 
-    def send(self, handle, message, *, request_id=None, timeout=None):
+    def start(self, job, **options):
+        return self._call("t3_thread_launch", job, **options)
+
+    def send(self, handle=None, message=None, *, request_id=None, timeout=None, prepared=None):
+        if prepared is not None:
+            return self._call("t3_thread_send", prepared)
         args = {"threadId": handle, "message": message}
         if request_id is None:
             return self._call("t3_thread_send", args)

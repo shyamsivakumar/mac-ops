@@ -991,7 +991,9 @@ def unsettle_before_send(thread_id):
             log(f"thread {thread_id} not unsettled before the send: {out[:200]}")
 
 
-def call(tool, args, rules=None, project=None):
+def call(tool, args, rules=None, project=None, *, runner=None):
+    is_launch = tool == "t3_thread_launch"
+    is_send = tool == "t3_thread_send"
     args = coerce_launch_args(tool, args)
     if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
         if refusal := queued_gate_refusal(args):
@@ -999,7 +1001,7 @@ def call(tool, args, rules=None, project=None):
         args = dict(args)
         pr = args.pop("gateTrust")
         ids = journal.parse_request_id("gate:" + args["clientRequestId"].partition(":")[2])
-        if tool != "t3_thread_launch" or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
+        if not is_launch or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
             return 1, "refused: review request does not name the PR head"
         try:
             current, = gh_json(f"repos/{GATE_TRUST_REPO}/pulls/{ids['pr']}", fresh=True)
@@ -1017,7 +1019,7 @@ def call(tool, args, rules=None, project=None):
             return 1, "refused: review PR base changed while queued"
         project = {}
     list_name = "build"
-    if tool == "t3_thread_launch":
+    if is_launch:
         task_type = args.get("taskType")
         list_name = task_list(task_type)
         args, refusal = with_model(args, require_unblocked=True, project=project)
@@ -1030,12 +1032,18 @@ def call(tool, args, rules=None, project=None):
             args = with_rules(args, rules)
     args = worktree_base(tool, args)
     args = {key: value for key, value in args.items() if key != "taskType"}
-    if tool == "t3_thread_send" and args.get("threadId"):
+    if is_send and args.get("threadId"):
         unsettle_before_send(args["threadId"])
-    if (tool == "t3_thread_launch" and task_type in BUILD_TASK_TYPES + ("fix",)
+    options = {"list_name": list_name, "project": project}
+    if (is_launch and task_type in BUILD_TASK_TYPES + ("fix",)
             and args["modelSelection"]["model"] == "default"):
-        return t3_call(tool, args, list_name=list_name, project=project, shadow_task_type=task_type)
-    return t3_call(tool, args, list_name=list_name, project=project)
+        options["shadow_task_type"] = task_type
+    if runner is not None:
+        if is_launch:
+            return runner.start(args, **options)
+        if is_send:
+            return runner.send(prepared=args)
+    return t3_call(tool, args, **options)
 
 
 def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow_task_type=None):
@@ -1533,6 +1541,8 @@ def drain():
 
 
 def _drain_loop(q_lock):
+    from orb_dispatch import live_runner
+
     statuses = {}
     launched_models = {}
     refused_routes = collections.defaultdict(set)
@@ -1669,6 +1679,7 @@ def _drain_loop(q_lock):
             except RuntimeError as e:
                 log(f"{e}, nothing started")
                 return
+        runner = live_runner(t3_call)
         q_lock.__enter__()
         queue = load()
         if dispatch_stopped() or kill_switch_on() or _drain_expired():
@@ -1716,9 +1727,11 @@ def _drain_loop(q_lock):
                 save(queue)
                 return
             call_err, attempt, uncertain = None, None, False
-            if step["tool"] == "t3_thread_launch" or item.get("claim"):
-                args = step["args"]
-                request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+            args = step["args"]
+            request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+            previous = queue.get(LAUNCH_ATTEMPTS, {}).get(request)
+            resuming_send = previous and previous.get("send") and previous["fields"]["item"] == item_id
+            if step["tool"] == "t3_thread_launch" or item.get("claim") or runner is not None or resuming_send:
                 step["args"] = {**args, "clientRequestId": request}
                 attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
                 attempt = attempts.get(request)
@@ -1727,10 +1740,12 @@ def _drain_loop(q_lock):
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
                     if item.get("runnerJob"):
                         attempt["runnerJob"] = True
+                if runner is not None:
+                    attempt["runnerJob"] = True
                 if claim:
                     attempt.update(claim=claim["claim_id"], claimExpiry=claim["expires_at"])
-                    if step["tool"] == "t3_thread_send":
-                        attempt.update(send=True, thread=args["threadId"])
+                if step["tool"] == "t3_thread_send":
+                    attempt.update(send=True, thread=queue["reservedThreads"][key])
                 save(queue)
             with _unlocked(q_lock):
                 if attempt is not None and not attempt.get("logged"):
@@ -1740,7 +1755,10 @@ def _drain_loop(q_lock):
                     _HARNESS_LAUNCH.on = bool(item.get("harness"))
                     _HARNESS_LAUNCH.active_counts = active_counts
                     try:
-                        code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
+                        options = {"project": step["project"]} if step.get("project") is not None else {}
+                        if runner is not None:
+                            options["runner"] = runner
+                        code, out = call(step["tool"], step["args"], rules, **options)
                     finally:
                         _HARNESS_LAUNCH.on = False
                         del _HARNESS_LAUNCH.active_counts
@@ -1765,7 +1783,10 @@ def _drain_loop(q_lock):
                                 raise ValueError("invalid send run ID")
                             attempt["run"] = run_id
                         except (ValueError, KeyError, TypeError):
-                            log(f"claims: #{item_id} send has no run ID, claim retained")
+                            if attempt.get("runnerJob"):
+                                code, out = 1, "invalid send reply: missing run ID"
+                            else:
+                                log(f"claims: #{item_id} send has no run ID, claim retained")
             if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
