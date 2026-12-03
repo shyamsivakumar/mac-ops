@@ -409,7 +409,7 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         event, ident = row["event"], subject(row)
         if row.get("actor") == "supervisor":
             acted.add((event, str(row.get("data", {}).get("key"))))
-        elif event == "claim" and (data := row.get("data", {})).get("reason") in {"release", "release_relaunch"}:
+        elif event == "claim" and (data := row.get("data", {})).get("reason") in {"release", "release_relaunch", "wait_cycle"}:
             acted.add(("relaunch", data.get("owner")))
         elif event in MERGED | CLOSED:
             finished[ident] = finished[f"ticket:{row.get('repo')}#{row.get('ticket')}"] = row["ts"]

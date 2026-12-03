@@ -44,7 +44,7 @@ class WaitGraphProof(unittest.TestCase):
 
     def github(self, endpoint, **kwargs):
         self.assertTrue(kwargs["fresh"])
-        return self.pulls if "/pulls?" in endpoint else self.issues
+        return self.pulls if "/pulls?" in endpoint else [*self.issues, *({**pr, "pull_request": {}} for pr in self.pulls)]
 
     def claim(self, number, files):
         self.now += 1
@@ -214,3 +214,45 @@ class WaitGraphProof(unittest.TestCase):
         self.assertEqual(self.held(), {1, 4})
         self.assertEqual(self.events("wait_cycle_broken"), [])
         self.assertEqual(self.events("wait_source_unreadable")[0]["data"]["source"], "release")
+
+    def test_pull_outage_does_not_make_pr_owner_a_start_waiter(self):
+        self.cycle()
+        self.issues[0] = self.issue(1, blocked="#2")
+        self.pulls.append(self.pull(40, 3, "already-built", "main"))
+
+        def missing(endpoint, **kwargs):
+            if "/pulls?" in endpoint:
+                raise OSError("offline")
+            return self.github(endpoint, **kwargs)
+
+        with patch.object(self.q, "gh_json", side_effect=missing):
+            self.tick()
+        self.assertEqual(self.held(), {1, 2, 4})
+        self.assertEqual(self.events("wait_cycle_broken"), [])
+
+    def test_glob_waits_use_the_claim_board_scope(self):
+        self.cycle()
+        self.issues[2] = self.issue(3, "src/*.py")
+        self.tick()
+        self.assertEqual(self.held(), {2, 4})
+
+    def test_malformed_repo_config_preserves_other_supervisor_work(self):
+        self.cycle()
+        self.config.write_text(json.dumps({**self.settings, "repos": {REPO: None}}))
+        self.qpath.write_text(json.dumps({"items": [], "gatedHeads": {f"gate:{REPO}#99:" + "a" * 40: 7}}))
+        self.journal.emit("gate_queued", "test", repo=REPO, pr=99, head="a" * 40)
+        with patch.object(self.sup, "_recover", return_value="regate") as recover:
+            self.sup.dispatch(self.q)
+        self.assertEqual(recover.call_args.args[2], "regate")
+        self.assertEqual(self.held(), {1, 2, 4})
+        self.assertEqual(self.events("wait_source_unreadable")[0]["data"]["source"], "repos")
+
+    def test_released_attempt_is_not_resumed_on_following_tick(self):
+        self.cycle()
+        self.journal.emit("ticket_started", "test", repo=REPO, ticket=1, attempt=1)
+        self.tick()
+        self.pulls.pop(0)
+        with patch.object(self.sup, "_recover") as recover:
+            self.sup.dispatch(self.q)
+        recover.assert_not_called()
+        self.assertEqual(self.held(), {2, 4})

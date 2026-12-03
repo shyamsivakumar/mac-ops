@@ -105,16 +105,19 @@ def _append(repo, ticket, **data):
         raise Refused("cannot write claims journal")
     return row
 
-def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
-    ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
-    if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
-        raise Refused("claim needs a ticket reference and a positive finite lease")
+def scope_paths(files):
     if not isinstance(files, (list, tuple, set)) or any(
         not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
         or os.path.normpath(p) == "." for p in files):
         raise Refused("files must be paths relative to the repository")
-    paths = _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
+    return _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
                        + (("::" + ",".join(sorted(_entry(path)[1]))) if _entry(path)[1] else "") for path in files})
+
+def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
+    ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
+    if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
+        raise Refused("claim needs a ticket reference and a positive finite lease")
+    paths = scope_paths(files)
     repo = ref["repo"]
     with _board(not preview, expire=not preview) as rows:
         history = [r for r in rows if r["repo"] == repo]

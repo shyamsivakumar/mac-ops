@@ -3,7 +3,6 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 from itertools import chain
 import json
-import os
 from pathlib import Path
 import re
 import runpy
@@ -78,7 +77,7 @@ def stack_edges(repo, pulls, held, rows):
 
 def claim_edges(ticket, waiting, held):
     for node, issue in waiting.items():
-        paths = board._narrowed({os.path.normpath(path) for path in ticket["ticket_scope"](issue["body"] or "")})
+        paths = board.scope_paths(ticket["ticket_scope"](issue["body"] or ""))
         for key, claim in held.items():
             if node[0] == key[0] and any(board._overlap(a, b) for a in paths for b in claim["data"]["files"]):
                 yield node, key
@@ -118,24 +117,34 @@ def tick(q, pulls, rows):
     held_rows, acquired = read("claims", snapshot, ([], {}))
     held = {(r["repo"], r["ticket"]): r for r in held_rows if r["data"]["owner"].lower().startswith(f"ticket:{r['repo']}#{r['ticket']}:a")}
     config["repos"] = read("repos", lambda: {repo.lower(): cfg for repo, cfg in config["repos"].items()}, {})
-    repos = {repo for repo, _ in held if repo in config["repos"] and
-             q.merge_mode(repo, {"ascend": config["repos"][repo].get("ascend")}) != "ascend"}
+    repos = set()
+    for repo in {repo for repo, _ in held} & config["repos"].keys():
+        settings = config["repos"][repo]
+        if not isinstance(settings, dict):
+            journal.emit("wait_source_unreadable", "supervisor", repo=repo, source="repos")
+        elif q.merge_mode(repo, {"ascend": settings.get("ascend")}) != "ascend":
+            repos.add(repo)
     if not repos:
         return
     ticket = read("ticket", lambda: runpy.run_path(str(Path(__file__).with_name("ticket"))), {})
     if not ticket:
         return
     issues, stacks, in_review = {}, [], set()
+    def open_items(repo):
+        records = q.gh_json(f"repos/{repo}/issues?state=open&per_page=100", fresh=True)
+        return (
+            {(repo, r["number"]): r for r in records if r["state"] == "open" and "pull_request" not in r},
+            {(repo, int(num)) for r in records if r["state"] == "open" and "pull_request" in r
+             for num in pr_ticket_refs(r["title"], r["body"], repo)},
+        )
+
     for repo in sorted(repos):
-        issues.update(read("issues", lambda repo=repo: {(repo, r["number"]): r for r in
-                    q.gh_json(f"repos/{repo}/issues?state=open&per_page=100", fresh=True)
-                    if "pull_request" not in r and r["state"] == "open" and type(r["number"]) is int}, {}, repo))
+        open_issues, reviewed = read("issues", lambda repo=repo: open_items(repo), ({}, set()), repo)
+        issues.update(open_issues)
+        in_review.update(reviewed)
         prs = read("pulls", lambda repo=repo: pulls[repo] if repo in pulls else
-                   q.gh_json(f"repos/{repo}/pulls?state=open&per_page=100", fresh=True), None, repo)
-        if prs is not None:
-            in_review.update(read("PR references", lambda repo=repo, prs=prs: {(repo, int(num)) for pr in prs
-                                  for num in pr_ticket_refs(pr["title"], pr["body"], repo)}, set(), repo))
-            stacks.extend(read("stacks", lambda repo=repo, prs=prs: list(stack_edges(repo, prs, held, rows)), [], repo))
+                   q.gh_json(f"repos/{repo}/pulls?state=open&per_page=100", fresh=True), [], repo)
+        stacks.extend(read("stacks", lambda repo=repo, prs=prs: list(stack_edges(repo, prs, held, rows)), [], repo))
     held = {node: claim for node, claim in held.items() if node in issues}
     blocked = read("blocked_by", lambda: list(blocked_edges(ticket, config, issues)), [])
     excluded = held.keys() | in_review | {node for node, _ in blocked}
