@@ -198,6 +198,7 @@ _ETAG_DIR = None
 _REMAINING = {}
 _REMAINING_TTL = 30.0
 _PRIORITY_READS = ContextVar("gh_priority_reads", default=False)
+_PRIORITY_JOURNAL = None
 
 
 class ApiBudgetExhausted(RuntimeError):
@@ -1199,13 +1200,16 @@ def _merge_scores(now, log, journal_rows, _journal_dir):
     return {key: len(matches) for key, matches in votes.items()}
 
 
+def set_priority_journal(reader):
+    global _PRIORITY_JOURNAL
+    _PRIORITY_JOURNAL = reader
+
+
 def priority(call, *, journal_rows=None, caller_name=None, now=None):
     """Count distinct merged heads with this call type in the 30s before a gate or merge."""
-    if journal_rows is None:
-        return 0
     at = int(time.time() // 60) * 60 if now is None else now
     try:
-        scores = _merge_scores(at, USAGE_LOG, journal_rows, os.environ.get("COORD_JOURNAL_DIR"))
+        scores = _merge_scores(at, USAGE_LOG, _PRIORITY_JOURNAL, os.environ.get("COORD_JOURNAL_DIR")) if _PRIORITY_JOURNAL else {}
     except (OSError, UnicodeError):
         return 0
     return scores.get((caller_name or caller(), route(call)), 0)

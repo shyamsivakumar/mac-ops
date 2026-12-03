@@ -73,6 +73,44 @@ class FloorPriorityTest(unittest.TestCase):
             q.cmd_gatekeep(args)
             self.assertEqual(reads, [])
 
+    def test_local_receipts_survive_missing_list_and_failed_status(self):
+        q = load_coordq()
+        gh, repo = q.gh_gateway, q.GATE_TRUST_REPO
+        pulls = f"repos/{repo}/pulls"
+        prs = [dict(number=n, draft=False, head={"sha": str(n) * 40}) for n in (1, 2)]
+        heads = {f"gate:{repo}#{n}:{str(n) * 40}": n for n in (1, 2)}
+        receipts = {key: str(n) for key, n in heads.items()}
+        queue = dict(gatedHeads=heads, started=[{"id": 1}, {"id": 2}])
+        checked = []
+
+        def read(endpoint, **kwargs):
+            gh.guard_floor()
+            if endpoint in (pulls + "/1", pulls + "/2"):
+                self.assertTrue(kwargs["fresh"])
+                return [prs[int(endpoint[-1]) - 1]]
+            for n in (1, 2):
+                if endpoint == f"repos/{repo}/commits/{str(n) * 40}/statuses?per_page=100":
+                    checked.append(n)
+                    if n == 1:
+                        raise q.GhReadError(endpoint, "503")
+                    return [{"context": "srw/agent-check", "state": "success"}]
+            self.fail(f"unexpected read {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(
+            q, DIR=tmp, lane_ledger=dict, gh_json=read, load=lambda: queue,
+            load_receipts=lambda: receipts, gate_request=Mock(return_value=None),
+            read_live_login=Mock(return_value="owner"),
+        ), patch.multiple(
+            gh, cached_login=Mock(return_value="owner"), cached=Mock(return_value=None),
+            priority=Mock(side_effect=lambda argv, **kwargs: int(argv[-1].endswith("/1"))),
+            remaining_or_none=Mock(return_value={"core": 1400, "graphql": 5000}),
+        ):
+            config = Path(tmp) / "gate.json"
+            config.write_text(json.dumps({"repos": {repo: {"macPublisher": True}}}))
+            q.cmd_gatekeep(argparse.Namespace(config=config, dry_run=True))
+            self.assertEqual(checked, [1, 2])
+            self.assertEqual(q.gate_request.call_count, 1)
+
     def test_receipted_gate_retries_at_1400(self):
         fixture.setUpModule()
         self.addCleanup(fixture.tearDownModule)
@@ -122,11 +160,11 @@ class FloorPriorityTest(unittest.TestCase):
                 dict(caller="coordq", ts=199, route=gh.route(board)),
             ]
             log.write_text("{\n" + "".join(json.dumps(row) + "\n" for row in entries))
-            with patch.object(gh, "USAGE_LOG", log):
-                self.assertEqual(gh.priority(pull, caller_name="coordq", journal_rows=q.journal.recent_rows, now=300), 1)
-                self.assertEqual(gh.priority(board, caller_name="coordq", journal_rows=q.journal.recent_rows, now=300), 0)
+            with patch.multiple(gh, USAGE_LOG=log, _CALLER="coordq"), patch.object(gh.time, "time", return_value=300):
+                self.assertEqual(gh.priority(pull), 1)
+                self.assertEqual(gh.priority(board), 0)
             with patch.object(gh, "USAGE_LOG", Path(tmp)):
-                self.assertEqual(gh.priority(pull, caller_name="coordq", journal_rows=q.journal.recent_rows, now=300), 0)
+                self.assertEqual(gh.priority(pull, caller_name="coordq", now=300), 0)
 
 
 def replay():
@@ -137,8 +175,8 @@ def replay():
     cutoff = window.timestamp()
     gh.USAGE_LOG = Path.home() / "Library/Logs/coordinator/gh-usage.jsonl"
     os.environ["COORD_JOURNAL_DIR"] = str(Path.home() / ".local/state/coordinator/journal")
-    target_score = gh.priority([*board[:-1], board[-1] + "/1754"], caller_name="coordq", journal_rows=q.journal.recent_rows, now=cutoff)
-    board_score = gh.priority(board, caller_name="coordq", journal_rows=q.journal.recent_rows, now=cutoff)
+    target_score = gh.priority([*board[:-1], board[-1] + "/1754"], caller_name="coordq", now=cutoff)
+    board_score = gh.priority(board, caller_name="coordq", now=cutoff)
     logs = Path.home() / "Code/coordinator/queue"
     pattern = re.compile(r"gatekeep skipped: below the API floor (\d+) \{'core': (\d+), 'graphql': (\d+)\}")
     print(f"Training through {window.isoformat()}: targeted PR score={target_score}, board scan score={board_score}")
