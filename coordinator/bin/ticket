@@ -1696,7 +1696,7 @@ def _admission_threads(call, project, ticket_prefix, maximum):
 def _review_slot(payload):
     task = str(payload.get("taskType") or "").lower()
     return task in {"review", "gate", "prereview", "pre-review", "self-review", "panel", "vote", "audit"} or bool(
-        re.fullmatch(r"[\w-]+ review #\d+ [a-f0-9]{8}", payload.get("title", ""), re.I))
+        re.fullmatch(r"[\w-]+ (?:review|prereview) #\d+ [a-f0-9]{8}(?: vote \d+)?", payload.get("title", ""), re.I))
 
 
 def _queued_builders(repo, settings, queue):

@@ -152,6 +152,8 @@ class IOSOneBuilderProof(unittest.TestCase):
 
     def test_floor_counts_pending_launches_per_repo_and_excludes_reviews(self):
         self.live(OPN, "OPN-20 review #29 aaaaaaaa")
+        self.live(OPN, "OPN prereview #29 aaaaaaaa")
+        self.live(OPN, "OPN-20 review #29 aaaaaaaa vote 1")
         ledger = self.floor((OPN, 31), (OPN, 32), (JAR, 81))
         self.assertEqual(set(ledger), {f"fix:{OPN}#31:{HEAD}", f"fix:{JAR}#81:{HEAD}"})
         self.assertEqual(len(self.launches), 2)
