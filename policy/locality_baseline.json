@@ -2,5 +2,5 @@
   "dates": ["2026-11-15", "2026-12-02"], "squash_only": true,
   "range": "9f6f73a1ec12969d0feec29287ad4edd633d8ce2..609f86bd76fb8d4982cf656635a06cc9aaeeaa91",
   "totals": {"code_prs": 349, "median_frs": 1, "multi_fr_prs": 157, "multi_fr_pct": 44.99, "coordq_prs": 126, "coordq_pct": 36.1},
-  "gate_seam": {"selectors": ["cmd_gatekeep", "gate_candidates", "build_gate_brief", "gate_request", "drain", "gate_policy.py"], "code_prs": 85, "multi_fr_prs": 72, "multi_fr_pct": 84.71}
+  "gate_seam": {"selectors": ["cmd_gatekeep", "gate_candidates", "build_gate_brief", "gate_request", "drain", "_drain_loop", "gate_policy.py"], "code_prs": 89, "multi_fr_prs": 75, "multi_fr_pct": 84.27}
 }
