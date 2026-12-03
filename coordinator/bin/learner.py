@@ -38,10 +38,10 @@ def _signals(row, queued):
                 continue
             blocker = str(overlap["ref"])
             yield "slow_steps", f"blocked:{blocker}", f"Land #{blocker} first", ()
-            if overlap.get("path") == "coordinator/bin/runner.py":
+            if (path := overlap.get("path")) == "coordinator/bin/runner.py":
                 yield "slow_steps", "runner", "Split runner.py", ()
-    elif event == "cell_rule_shadow" and data.get("new") == "allow":
-        yield "slow_steps", "function_locks", "Use function locks", ()
+            elif isinstance(path, str) and path.startswith("coupled cell "):
+                yield "slow_steps", "function_locks", "Review function locks for coupled-cell deferrals", ()
     elif event == "stack_base_unreadable":
         yield "slow_steps", "stacking", "Restore stacking on readable bases", ()
     elif event == "merged" and isinstance(data.get("files"), list):
@@ -99,7 +99,7 @@ def score(previous, rows):
         predicted = finding["predicted"]
         end = predicted["end"]
         checked = None
-        if predicted["baseline"] and rows and rows[-1]["ts"] >= end + DAY:
+        if rows and rows[-1]["ts"] >= end + DAY:
             if end not in observed:
                 observed[end] = _groups(row for row in rows if row["ts"] <= end + DAY)
             matches = observed[end].get(tuple(predicted["metric"]), {})
