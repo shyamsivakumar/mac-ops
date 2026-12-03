@@ -1,4 +1,9 @@
 """lane_fix: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
+from contextlib import ExitStack, contextmanager
+import fcntl
+import json
+import re
+import subprocess
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -8,9 +13,9 @@ if TYPE_CHECKING:
         Path, QUEUE, RECEIPTS, SNAPSHOT, _NON_BUILDER_TYPES, _WORKER_CANCEL,
         builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, gate_verdict, herdr_build_card,
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
-        json, last_reply, math, message_title, model_list, orb_bridge,
+        last_reply, math, message_title, model_list, orb_bridge,
         open_prs, os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
-        re, read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
+        read_json, read_verdict, report_for_builder, run, stall_receipts, t3,
         time,
     )
 
@@ -545,6 +550,103 @@ def read_queue():
         return {"items": []}
 
 
+def _admission_threads(call, project, ticket_prefix, maximum):
+    args = {"statuses": ["preparing", "queued", "starting", "running", "waiting"],
+            "includeSubagents": False, "limit": 100}
+    args.update({"allProjects": True} if ticket_prefix else {"projectId": project})
+    if ticket_prefix and maximum is None:
+        args["titleContains"] = ticket_prefix
+    threads = {}
+    while True:
+        page = call("t3_thread_list", args.copy())
+        if not isinstance(page["threads"], list):
+            raise ValueError("invalid thread list")
+        for row in page["threads"]:
+            tid = row["threadId"]
+            if not isinstance(tid, str) or not tid or not isinstance(row.get("title", ""), str):
+                raise ValueError("invalid thread entry")
+            if ticket_prefix and maximum is not None and not isinstance(row.get("projectId"), str):
+                raise ValueError("thread has no project")
+            threads[tid] = row
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            total = page.get("total", len(threads))
+            if type(total) is not int or total != len(threads):
+                raise ValueError("incomplete thread list")
+            return threads
+        if type(cursor) is not int or cursor <= args.get("cursor", 0) or not page["threads"]:
+            raise ValueError("thread list pagination did not advance")
+        args["cursor"] = cursor
+
+
+def _review_slot(payload):
+    return (str(payload.get("taskType") or "").lower() in
+            {"review", "gate", "prereview", "pre-review", "self-review", "panel", "vote", "audit"}
+            or bool(re.fullmatch(r"[\w-]+ review #\d+ [a-f0-9]{8}", payload.get("title", ""), re.I)))
+
+
+def _queued_builders(repo, settings, queue):
+    pending = {}
+    for item in queue["items"]:
+        args = item["args"]
+        if (item.get("tool") == "t3_thread_launch" and args.get("projectId") == settings["projectId"]
+                and not _review_slot(args)):
+            pending[item["id"]] = f"queue #{item['id']}"
+        elif item.get("tool") == "t3_thread_send" and (item.get("claim") or [None])[0] == repo:
+            pending[item["id"]] = args["threadId"]
+    for attempt in queue.get("launchAttempts", {}).values():
+        if not attempt.get("thread") or attempt.get("outcome") or attempt.get("rejected"):
+            continue
+        fields = attempt["fields"]
+        if fields.get("repo") == repo and fields["kind"] not in {"review", "gate"}:
+            pending[fields["item"]] = attempt["thread"]
+    for row in queue.get("started", []):
+        if (row.get("thread") and row.get("title", "").startswith(settings["key"] + "#")
+                and str(row["id"]) in queue.get("reserved", {})):
+            pending[row["id"]] = row["thread"]
+    return set(pending.values())
+
+
+@contextmanager
+def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", preview=False):
+    maximum = settings.get("maxBuilders")
+    if maximum is None and not ticket_prefix:
+        yield None
+        return
+    with ExitStack() as locks:
+        reason = None
+        try:
+            if maximum is not None:
+                if type(maximum) is not int or maximum < 1:
+                    raise ValueError("maxBuilders must be a positive integer")
+                if not preview:
+                    queue_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock = locks.enter_context(queue_path.with_name(f"builders-{settings['key']}.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    queue = json.loads(queue_path.read_bytes())
+                except FileNotFoundError:
+                    queue = {"items": []}
+                pending = _queued_builders(repo, settings, queue)
+            threads = _admission_threads(call, settings["projectId"], ticket_prefix, maximum)
+            duplicate = next((tid for tid, row in threads.items()
+                              if ticket_prefix and row.get("title", "").startswith(ticket_prefix)), None)
+            if duplicate:
+                reason = f"already started: thread {duplicate} ({threads[duplicate]['title']})"
+            elif maximum is not None:
+                active = {tid for tid, row in threads.items()
+                          if row.get("projectId", settings["projectId"]) == settings["projectId"]
+                          and not _review_slot(row)}
+                occupied = len(active | pending)
+                if occupied >= maximum:
+                    reason = f"{repo} maxBuilders={maximum} reached ({occupied} live or queued builders)"
+        except BlockingIOError:
+            reason = f"{repo} builder admission is busy"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+            reason = f"cannot read live builder activity for {repo} ({exc})"
+        yield reason
+
+
 def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     key = f"continue:{repo}#{number}:{head}"
     retry = f"{key}:resend"
@@ -573,12 +675,17 @@ def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     models = {model.split("/")[-1] for model in (thread.get("model"), recorded_model) if model}
     if not models:
         return f"skip #{number}: the last fixer's model is unknown"
-    return f"#{number} resend: " + send(thread_id, message, message_title(repo, number, "continue", head), ledger,
-                                        retry, repo=repo, pr_number=number, force_fresh=True, worktree_only=True,
-                                        excluded_models=models, expected_head=head)
+    from lane_fix import repo_builder_slot
+    with repo_builder_slot(repo, CFG[repo], Path(QUEUE), t3, preview=DRY) as reason:
+        if reason:
+            return f"skip #{number}: {reason}"
+        return f"#{number} resend: " + send(thread_id, message, message_title(repo, number, "continue", head), ledger,
+                                            retry, repo=repo, pr_number=number, force_fresh=True, worktree_only=True,
+                                            excluded_models=models, expected_head=head)
 
 
 def top_up_fixes(ledger, fixes):
+    from lane_fix import repo_builder_slot
     if not fixes:
         return
     room = dispatched = 0
@@ -615,8 +722,12 @@ def top_up_fixes(ledger, fixes):
                         and publisher_status(repo, pr) in ("missing", "pending", "error")):
                 continue
             previous = ledger.get(key)
-            result = send(thread, message, title, ledger, key, repo=repo, pr_number=number, force_fresh=bool(room) or not isolated,
-                          worktree_only=isolated, expected_head=head, active_counts=counts if room else None)
+            with repo_builder_slot(repo, CFG[repo], Path(QUEUE), t3, preview=DRY) as reason:
+                if reason:
+                    print(f"{CFG[repo]['key']:5} #{number} floor: deferred: {reason}")
+                    continue
+                result = send(thread, message, title, ledger, key, repo=repo, pr_number=number, force_fresh=bool(room) or not isolated,
+                              worktree_only=isolated, expected_head=head, active_counts=counts if room else None)
             dispatched += ledger.get(key) != previous
             print(f"{CFG[repo]['key']:5} #{number} floor: {result}")
     if room and dispatched:

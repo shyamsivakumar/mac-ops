@@ -21,6 +21,7 @@ from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
 import alarms
+from lane_fix import repo_builder_slot
 import prompt_paths
 
 T3MCP = os.environ.get("TICKET_T3MCP", "t3mcp")
@@ -1666,7 +1667,17 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     return sorted(hits)
 
 
-def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_cells=None):
+def live_ticket_thread(repo, settings, key, locks):
+    with ExitStack() as preview:
+        reason = (locks or preview).enter_context(repo_builder_slot(
+            repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
+            ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=locks is None,
+        ))
+        if reason:
+            raise Refuse(reason)
+
+
+def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_cells=None, check_live=None):
     rcfg = repo_config(cfg, repo)
     t = parse_ticket(cfg, repo, issue)
     # The pull request guard comes before the other checks so the refusal
@@ -1722,6 +1733,8 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_
         raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
     if reasons:
         raise Refuse("text blockers: " + "; ".join(reasons))
+    if check_live is not None:
+        check_live(repo, rcfg, t["key"])
     overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
         raise Overlap(overlaps)
@@ -2095,8 +2108,10 @@ def start_ticket(a, locks):
         issue = fetch_issue(repo, n)
         refusal = None
         try:
-            check_cells = partial(cell_overlaps, None if a.dry_run or a.print_brief else locks)
-            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=check_cells)
+            admission_locks = None if a.dry_run or a.print_brief else locks
+            check_cells = partial(cell_overlaps, admission_locks)
+            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=check_cells,
+                               check_live=partial(live_ticket_thread, locks=admission_locks))
         except (Refuse, claims.Refused) as e:
             refusal = e
             t = parse_ticket(cfg, repo, issue)
