@@ -1358,7 +1358,7 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
         return result.stdout.strip()
 
     def receive(number):
-        fields = "number,state,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,mergeCommit"
+        fields = "number,state,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit"
         pr = json.loads(gh("pr", "view", str(number), "-R", repo, "--json", fields))
         if (pr["number"] != number or pr["baseRefName"] != "main" or pr["headRefName"] != branch
                 or pr["isCrossRepository"] is not False or pr["state"] not in ("OPEN", "MERGED")):
@@ -1389,18 +1389,19 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
                 return subprocess.check_output(["git", *args], cwd=checkout, stderr=subprocess.PIPE,
                                                timeout=60).removesuffix(b"\n")
 
-            def delta(old, new):
-                return git("diff-tree", "--no-commit-id", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", old, new)
+            def reverted_tree(base_commit):
+                tree = git("merge-tree", "--write-tree", "--no-messages", "--merge-base", sha, base_commit, f"{sha}^1")
+                if tree == git("rev-parse", f"{base_commit}^{{tree}}"):
+                    raise RuntimeError("target has no changes to revert on this base")
+                return tree
 
             git("clone", "--quiet", "--no-tags", "--single-branch", "--branch", "main",
                 f"https://github.com/{repo}.git", ".")
             base = git("rev-parse", "HEAD").decode("ascii")
             if sha.encode() not in git("rev-list", "--first-parent", base).splitlines():
                 raise RuntimeError("target is outside main's first-parent history")
-            inverse = delta(sha, f"{sha}^1")
-            if not inverse:
-                raise RuntimeError("target merge has no changes")
             if not pr or pr["state"] == "OPEN":
+                expected = reverted_tree(base)
                 pushed = bool(git("ls-remote", "--refs", "origin", ref))
                 if pushed:
                     git("fetch", "--no-tags", "origin", ref)
@@ -1411,8 +1412,8 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
                     parents = git("show", "-s", "--format=%P", sha).split()
                     git("revert", "--no-edit", *(["-m", "1"] if len(parents) > 1 else []), sha)
                     head = git("rev-parse", "HEAD").decode("ascii")
-                if delta(base, git("merge-tree", "--write-tree", base, head).decode("ascii")) != inverse:
-                    raise RuntimeError("revert would change more than the target merge")
+                if git("merge-tree", "--write-tree", "--no-messages", base, head) != expected:
+                    raise RuntimeError("proposed tree differs from the expected inverse")
                 if not pushed:
                     git("-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no",
                         "origin", f"{head}:{ref}")
@@ -1424,9 +1425,12 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
                         raise RuntimeError("revert pull request URL unreadable")
                     number = int(match[1])
                 pr = receive(number)
-                if pr["headRefOid"] != head or (pr["state"] == "OPEN" and pr["baseRefOid"] != base):
-                    raise RuntimeError("revert pull request head or base moved")
+                if pr["headRefOid"] != head:
+                    raise RuntimeError("revert pull request head moved")
                 if pr["state"] == "OPEN":
+                    live_ref = git("ls-remote", "--refs", "origin", "refs/heads/main").split()
+                    if live_ref != [base.encode(), b"refs/heads/main"]:
+                        raise RuntimeError("main moved after checking the proposed inverse")
                     gh("pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", head)
                     pr = receive(number)
             landed = (pr["mergeCommit"] or {}).get("oid", "")
@@ -1434,7 +1438,7 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
                 raise RuntimeError("revert merge unconfirmed")
             git("fetch", "--no-tags", "origin", "refs/heads/main")
             if (landed.encode() not in git("rev-list", "--first-parent", "FETCH_HEAD").splitlines()
-                    or delta(f"{landed}^1", landed) != inverse):
+                    or git("rev-parse", f"{landed}^{{tree}}") != reverted_tree(f"{landed}^1")):
                 raise RuntimeError("landed pull request is not the exact inverse on main")
         subprocess.run([sys.executable, "-I", str(installer), "install"], cwd=installer.parent,
                        capture_output=True, timeout=300, check=True)

@@ -38,9 +38,10 @@ class RevertMerge(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.git(self.checkout, "init", "-b", "test-base")
-        self.commit("selftest.py", "raise SystemExit(0)\n")
+        selftest = "marker = 'seed'\n" + "\n" * 12 + "raise SystemExit({})\n"
+        self.commit("selftest.py", selftest.format(0))
         self.git(self.checkout, "switch", "-c", "seed-failure")
-        self.commit("selftest.py", "raise SystemExit(1)\n")
+        self.commit("selftest.py", selftest.format(1))
         self.git(self.checkout, "switch", "test-base")
         self.git(self.checkout, "merge", "--no-ff", "seed-failure")
         self.bad = self.git(self.checkout, "rev-parse", "HEAD")
@@ -64,6 +65,8 @@ class RevertMerge(unittest.TestCase):
         self.number = None
         self.landed = None
         self.move_head = False
+        self.advance_main = False
+        self.base_when_created = None
         self.lose_merge_reply = False
         gh = patch.object(gh_gateway, "run", side_effect=self.gh)
         gh.start()
@@ -97,10 +100,17 @@ class RevertMerge(unittest.TestCase):
             self.assertEqual(args[args.index("--title") + 1], "Revert #7")
             self.assertIsNone(self.number)
             self.number = 8
+            self.base_when_created = self.git(self.remote, "rev-parse", "main")
             return subprocess.CompletedProcess(argv, 0, f"https://github.com/{REPO}/pull/8\n", "")
         elif args[:3] == ["pr", "view", "8"]:
+            if self.advance_main:
+                base = self.git(self.remote, "rev-parse", "main")
+                tree = self.git(self.remote, "rev-parse", f"{base}^{{tree}}")
+                newest = self.git(self.remote, "commit-tree", tree, "-p", base, "-m", "Concurrent change")
+                self.git(self.remote, "update-ref", "refs/heads/main", newest, base)
+                self.advance_main = False
             result = {
-                "number": 8, "baseRefName": "main", "baseRefOid": self.git(self.remote, "rev-parse", "main"),
+                "number": 8, "baseRefName": "main", "baseRefOid": self.base_when_created,
                 "headRefName": self.branch,
                 "headRefOid": "f" * 40 if self.move_head else self.git(self.remote, "rev-parse", self.branch),
                 "isCrossRepository": False, "state": "MERGED" if self.landed else "OPEN",
@@ -136,7 +146,12 @@ class RevertMerge(unittest.TestCase):
 
         baseline = sample(f"{self.bad}^1", 9)
         first_tick = sample(self.bad, 11)
-        self.assertNotEqual(self.bad, self.git(self.remote, "rev-parse", "main"))
+        newer = self.git(self.remote, "rev-parse", "main")
+        self.assertNotEqual(self.bad, newer)
+        later_edit = self.git(self.remote, "show", "main:selftest.py").replace("'seed'", "'keep this edit'")
+        self.commit("selftest.py", later_edit + "\n")
+        self.git(self.remote, "fetch", str(self.checkout), "test-base")
+        self.git(self.remote, "update-ref", "refs/heads/main", self.git(self.remote, "rev-parse", "FETCH_HEAD"), newer)
         [regression] = merge_watch.post_merge_watch(
             [baseline, first_tick], {"sha": self.bad, "parent": baseline["head"], "ts": 10},
         )
@@ -147,6 +162,7 @@ class RevertMerge(unittest.TestCase):
         self.assertFalse(any(arg.startswith(("--force", "-f", "+")) for arg in pushed))
         self.assertTrue(pushed[-1].endswith(f":refs/heads/{self.branch}"))
         self.assertTrue(sample("main", 12)["data"]["selftest"])
+        self.assertIn("marker = 'keep this edit'", self.git(self.remote, "show", "main:selftest.py"))
         self.assertEqual(self.git(self.remote, "show", "main:unrelated"), "keep me")
         self.assertEqual(self.git(self.remote, "diff-tree", "--no-commit-id", "--name-only", "-r", self.landed), "selftest.py")
         self.assertTrue((self.checkout / "installed").is_file())
@@ -173,6 +189,15 @@ class RevertMerge(unittest.TestCase):
         self.assertEqual(self.git(self.remote, "rev-parse", "main"), base)
         self.assertFalse((self.checkout / "installed").exists())
         self.assertEqual(list(merge_watch.journal.recent_rows()), [])
+
+    def test_moved_main_refuses_merge_and_resumes_with_the_recorded_base_stale(self):
+        self.advance_main = True
+        self.assertFalse(self.revert())
+        self.assertEqual(self.number, 8)
+        self.assertIsNone(self.landed)
+        self.assertNotEqual(self.base_when_created, self.git(self.remote, "rev-parse", "main"))
+        self.assertTrue(self.revert())
+        self.assertEqual(sum(args[:2] == ["pr", "merge"] for args in self.commands), 1)
 
     def test_off_target_branch_refuses_to_open_a_pr(self):
         base = self.git(self.remote, "rev-parse", "main")
