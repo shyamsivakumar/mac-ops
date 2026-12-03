@@ -27,3 +27,13 @@ A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
 is recorded as `not run` too, and leaves the run incomplete: the run is
 then not a pass.
+
+## Scope refusal reproduction
+
+In a detached checkout of `bf92d7b8564c3de18788cda3be851e715ddfc0d3`, restore each registration file individually from `977294e1744c5de0d6f3885b4cc7e5ce223be837` with `git show <base>:<path>`. Restore the candidate file after each run.
+
+- Restore `scripts/design_matrix.py` and run `python3 -m unittest tests.test_design_matrix.DesignMatrixTests.test_baseline_can_only_shrink`. Exit 1 with `import coordinator/bin/coordq -> coordinator/bin/request_id.py`.
+- Restore `policy/fr_dp.json` and run `python3 scripts/part_map_check.py`. Exit 1 with `part map: no part owns: coordinator/bin/request_id.py`.
+- Restore `coordinator/PARTS.md` and run `python3 scripts/part_map_check.py`. Exit 1 with `part map: coordinator/PARTS.md differs from source; regenerate with --print`.
+
+With all three registrations present, `python3 -m unittest tests.test_request_id_grammar tests.test_design_matrix tests.test_part_map` exits 0 with `Ran 8 tests`, `OK`, and `part map: 15 parts, 77 files, 0 unowned, callers match the graph`.
