@@ -176,9 +176,8 @@ def early_end_signature(items, run):
 
 def on_thread_ended(t3_call, log, seen, active, event, can_send):
     thread, run, model, repo, kind, request, seconds, *checkpoints = event
-    if not isinstance(run, str) or not run or run in seen or seconds is None or not 0 < seconds < 180:
-        return True
-    if not route._same_checkpoint_head(*checkpoints, 0.25):
+    if (not isinstance(run, str) or not run or run in seen or seconds is None or not 0 < seconds < 180
+            or not route._same_checkpoint_head(*checkpoints, 0.25)):
         return True
     try:
         code, raw = t3_call("t3_thread_read", dict(threadId=thread, view="activity", limit=100,
@@ -193,12 +192,12 @@ def on_thread_ended(t3_call, log, seen, active, event, can_send):
                                  "parentThreadId", "blockedOnThreadWait", "pendingBackgroundTasks"))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         signature, resume = "unreadable", False
-    if not signature:
+    if signature is None:
         return True
     resume = resume and can_send()
     if not journal.emit("run_early_end", "supervisor", thread=thread, run=run, model=model, repo=repo,
                         kind=kind, signature=signature, seconds=seconds, resume=resume,
-                        key=request if resume or signature == "unreadable" else None):
+                        key=request if resume or signature == "unreadable" else ""):
         return False
     seen.add(run)
     if not resume or not can_send():
@@ -494,7 +493,7 @@ def dispatch(q):
                     if not drained:
                         raise RuntimeError("dispatch draining")
                     return _claim_pass(q, pulls, *args)
-            q.cmd_dispatch(argparse.Namespace(dry_run=False), supervise=lambda: pass_once(
+            q.cmd_dispatch(argparse.Namespace(dry_run=False, thread_ended=on_thread_ended), supervise=lambda: pass_once(
                 q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log,
                 handle_claims=handle_claims, handle_background=lambda rows, now: _background_pass(q, rows, now)))
 def _ask_item(row, now):

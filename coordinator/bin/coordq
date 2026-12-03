@@ -78,7 +78,6 @@ RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
 import route
-from supervisor import on_thread_ended
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
 TASK_TYPES = BUILD_TASK_TYPES + ("fix", "review", "panel")
@@ -195,10 +194,8 @@ def launch_events(requests):
             and isinstance(row.get("attempt"), str) and row["attempt"] in requests}
 
 
-def reconcile_thread_ends(queue, active, attempts):
-    if not (state := os.environ.get("T3_STATE_DB")) and DIR != os.path.expanduser("~/Code/coordinator/queue"):
-        return False
-    path = Path(state or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
+def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
+    path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
     cursor = queue.get("t3EndSequence")
     deadline = time.monotonic() + 3
     try:
@@ -212,9 +209,8 @@ def reconcile_thread_ends(queue, active, attempts):
                        json_extract(prior.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref')
                 FROM orchestration_events e JOIN orchestration_v2_projection_threads t ON t.thread_id=e.stream_id
                 JOIN orchestration_v2_projection_checkpoints final ON final.checkpoint_id=json_extract(e.payload_json, '$.checkpointId')
-                JOIN orchestration_v2_projection_checkpoints prior ON prior.scope_id=final.scope_id
-                  AND prior.ordinal_within_scope=final.ordinal_within_scope-1 AND prior.status='ready' AND final.status='ready'
-                WHERE e.sequence>? AND e.sequence<=? AND e.event_type='run.updated'
+                JOIN orchestration_v2_projection_checkpoints prior ON prior.scope_id=final.scope_id AND prior.ordinal_within_scope=final.ordinal_within_scope-1
+                WHERE e.sequence>? AND e.sequence<=? AND e.event_type='run.updated' AND prior.status=final.status AND final.status='ready'
                   AND json_extract(e.payload_json, '$.status')='completed' AND t.archived_at IS NULL AND t.deleted_at IS NULL
                 ORDER BY e.sequence LIMIT 12
             """, (high if cursor is None else cursor, high)).fetchall()
@@ -231,8 +227,7 @@ def reconcile_thread_ends(queue, active, attempts):
     receipts = read_receipts()
     requests = {thread: cid for cid, thread in (receipts or {}).items() if isinstance(thread, str)}
     requests.update((r["thread"], cid) for cid, r in attempts.items() if r.get("thread"))
-    seen = {r["data"].get("run") for r in rows if r.get("event") in ("run_early_end", "backstop_catch")
-            and isinstance(r["data"].get("run"), str)}
+    seen = {str(r["data"].get("run")) for r in rows if r.get("event") in ("run_early_end", "backstop_catch")}
     held = live_holds(rows)
     for seq, thread, project, run, model, worktree, seconds, before, after in ends:
         if time.monotonic() >= deadline:
@@ -1498,7 +1493,7 @@ def _drain_loop(q_lock):
         q_lock.__enter__()
         queue = load()
         reconcile_reservations(queue, active, statuses, snapshot, pending_res[LAUNCH_ATTEMPTS])
-        if reconcile_thread_ends(queue, active, pending_res[LAUNCH_ATTEMPTS]):
+        if (ended := getattr(_DRAIN_LOCAL, "thread_ended", None)) and reconcile_thread_ends(queue, active, pending_res[LAUNCH_ATTEMPTS], ended):
             save(queue)
         if prune_messages(queue, active):
             save(queue)
@@ -3065,7 +3060,11 @@ def cmd_dispatch(a, *, supervise=None):
         if lock is None:
             log("lock held by another run, skipping")
             return
-        drain()
+        _DRAIN_LOCAL.thread_ended = getattr(a, "thread_ended", None)
+        try:
+            drain()
+        finally:
+            del _DRAIN_LOCAL.thread_ended
     if supervise is not None:
         supervise()
     flush_provider_blocks()

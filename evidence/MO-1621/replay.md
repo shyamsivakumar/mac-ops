@@ -6,7 +6,7 @@ The December 2 parity replay and December 3 Opus wake-loss replay produced eight
 
 I read `run.updated` events from T3's local SQLite database in read-only mode. The activity read used `t3_thread_read` with `view=activity`, `beforePosition=9007199254740991`, and `limit=100`. Git returned equal parents for the two adjacent checkpoints in each case below. The original EXP worktrees had been cleaned up, so I resolved their checkpoint refs in this mac-ops worktree, which shares the Git objects and refs.
 
-I copied each completion and its run activity into a temporary queue and journal. The Opus replay stopped at the recorded run end and removed the native notification and follow-up turn to model a lost wake. I replayed the eligible threads as idle and used a fake T3 send. The T3 histories now show the later wakes and completed turns. [Recorded EXP history](../MO-1617/experiment.md)
+I copied each completion and its run activity into a temporary queue and journal and passed it through the supervised dispatch drain. The Opus replay stopped at the recorded run end and removed the native notification and follow-up turn to model a lost wake. I replayed the eligible threads as idle and used a fake T3 send. The T3 histories now show the later wakes and completed turns. [Recorded EXP history](../MO-1617/experiment.md)
 
 | Run | T3 event sequence | Seconds | Final reply position | Signature | Continues |
 | --- | ---: | ---: | ---: | --- | ---: |

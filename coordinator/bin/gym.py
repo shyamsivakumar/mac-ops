@@ -68,8 +68,7 @@ def candidates(rows, day):
         fp = hashlib.sha256((source + finding).encode()).hexdigest()
         row = next(iter(heads.values()))
         refs = [{**{k: r.get(k) for k in ("repo", "pr", "head", "thread", "ts")},
-                 **({"run": key} if source == EARLY_END else {"finding_index": r["data"].get("finding_index")})}
-                for key, r in heads.items()]
+                 ("run" if source == EARLY_END else "finding_index"): (key if source == EARLY_END else r["data"].get("finding_index"))} for key, r in heads.items()]
         title, test = (("Investigate a judge canary mismatch", "judge_canary") if source == CANARY else
                        ("Prevent a recurring gate finding", "fail_ledger"))
         if source == EARLY_END:

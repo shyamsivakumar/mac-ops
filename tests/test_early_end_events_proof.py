@@ -113,8 +113,13 @@ class EarlyEndEventsProof(unittest.TestCase):
         self.fail(tool)
 
     def drain(self):
-        with patch.object(self.q, "live", return_value=0), patch.object(self.q, "active_thread_ids", return_value=set()):
-            self.q.drain()
+        from argparse import Namespace
+        import supervisor
+
+        with patch.object(self.q, "live", return_value=0), patch.object(self.q, "active_thread_ids", return_value=set()), \
+                patch.object(self.q, "safe_refill"), patch.object(self.q, "probe_one_block"), \
+                patch.object(self.q, "cmd_archive_failed"):
+            self.q.cmd_dispatch(Namespace(dry_run=False, thread_ended=getattr(supervisor, "on_thread_ended", None)))
 
     def rows(self, event=EARLY_END):
         return [row for row in self.q.journal.recent_rows() if row["event"] == event]
