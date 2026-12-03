@@ -780,6 +780,11 @@ def coerce_launch_args(tool, args):
     return fixed
 
 
+def gate_job(args):
+    kind, _, ref = str(args.get("clientRequestId") or "").lower().partition(":")
+    return kind in ("gate", "prereview", "review", "vote") and merge_mode(ref.split("#")[0], {}) != "ascend"
+
+
 def gate_trust_applies(args):
     return str(args.get("clientRequestId") or "").lower().startswith(GATE_TRUST_PREFIXES)
 
@@ -809,6 +814,8 @@ def gate_trust_refusal(args, pr):
         return "review policy requires a fresh worktree at the PR base"
     if args.get("runtimeMode") not in ("approval-required", "auto-accept-edits", "auto", "full-access"):
         return "review runtime mode is unreadable"
+    if not model_list.nonempty_string(user.get("login")):
+        return "PR author is unreadable"
     # Reviewer independence is the reviewer thread and model, not the GitHub account: every agent here pushes and
     # reviews as the same login, so a login test refused every gate (2026-12-03, no mac-ops merge after 12:13Z).
     if (builder := pr.get("builderThreadId")) and builder in (args.get("threadId"), pr.get("reviewerThreadId")):
@@ -994,6 +1001,13 @@ def call(tool, args, rules=None, project=None, *, runner=None):
     is_launch = tool == "t3_thread_launch"
     is_send = tool == "t3_thread_send"
     args = coerce_launch_args(tool, args)
+    if is_launch and args.get("taskType") == "review" and gate_job(args):
+        if args.get("runtimeMode") not in ("approval-required", "auto-accept-edits", "auto", "full-access"):
+            return 1, "refused: review runtime mode is unreadable"
+        from gate_policy import brief_merger
+        if brief_merger(args.get("message", "")) == "reviewer-merges":
+            return 1, "refused: queued brief still assigns the merge to the reviewer"
+        args = {**args, "runtimeMode": "approval-required"}
     if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
         if refusal := queued_gate_refusal(args):
             return 1, f"refused: {refusal}"
@@ -1050,7 +1064,8 @@ def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow
     refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
     if refusal:
         return 1, refusal
-    if orb_bridge.on() and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
+    if orb_bridge.on() and not (tool == "t3_thread_launch" and (
+            gate_trust_applies(args) or gate_job(args) and args.get("runtimeMode") == "approval-required")):
         extra = {"list_name": list_name} if tool == "t3_thread_launch" and list_name != "build" else {}
         proj = (project if project is not None else orb_project(args.get("projectId"))) if tool == "t3_thread_launch" else None
         routed = orb_bridge.call(tool, args, proj, **extra)
@@ -4057,7 +4072,7 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
     backstop build the same request here, so a gate reads the same
     whichever way it was queued."""
     key = f"gate:{repo}#{number}:{head}"
-    from gate_policy import build_gate_brief
+    from gate_policy import build_gate_brief, merge_mode
     message = build_gate_brief(settings, repo, issue, number, head, publisher, base=base,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
                                prompt=prompt, partial=partial, sizes=sizes, manual=manual)
@@ -4071,7 +4086,9 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
                                    "user": {"login": user.get("login")}, "reviewerLogin": pr.get("reviewerLogin"),
                                    "builderThreadId": pr.get("builderThreadId")}}
     return {"projectId": settings["projectId"], "title": f"{settings['key']}-{issue if issue is not None else 'PR'} review #{number} {head[:8]}",
-            "taskType": "review", "modelSelection": model, "runtimeMode": "full-access", "workspaceStrategy": strategy,
+            "taskType": "review", "modelSelection": model,
+            "runtimeMode": "full-access" if merge_mode(repo, settings) == "ascend" else "approval-required",
+            "workspaceStrategy": strategy,
             "clientRequestId": key, "message": message, **trust}
 
 
@@ -4768,7 +4785,8 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
     if model is None:
         return prereview_skip(key, "every reviewer of another vendor is blocked", dry_run)
     args = {"projectId": settings["projectId"], "title": f"{settings['key']} prereview #{number} {event['head'][:8]}",
-            "taskType": "review", "modelSelection": model, "runtimeMode": "full-access",
+            "taskType": "review", "modelSelection": model,
+            "runtimeMode": "full-access" if merge_mode(repo, settings) == "ascend" else "approval-required",
             "workspaceStrategy": {"type": "worktree"}, "clientRequestId": key,
             "message": PREREVIEW_BRIEF.format(repo=repo, number=number, head=event["head"])}
     if gate_trust_applies(args):
@@ -5215,6 +5233,64 @@ def gate_candidates(config, rounds=None):
                            **pr_size(repo, number, pr)}
 
 
+def launcher_merge(repo, pr, head, settings=None, *, dry_run=False):
+    from gate_policy import complete_pass
+
+    settings = settings or {}
+    if (not re.fullmatch(r"shyamsivakumar/[A-Za-z0-9_.-]+", repo) or type(pr) is not int or pr < 1
+            or not re.fullmatch(r"[0-9a-f]{40}", head) or merge_mode(repo, settings) != "reviewer"
+            or kill_switch_on() or dispatch_stopped()):
+        return None
+    key = f"gate:{repo}#{pr}:{head}"
+    receipts = load_receipts()
+    thread = receipts.get(key)
+    base = receipts.get(f"base:{thread}")
+    if (not thread or not base or receipts.get(f"brief:{thread}") != "launcher-merges"
+            or receipts.get(f"voters:{thread}", 1) != 1 or gate_vote.vote_threads(receipts, key)):
+        return None
+    try:
+        code, raw = t3_call("t3_thread_read", {"threadId": thread, "view": "messages", "runLimit": 1,
+                                             "beforePosition": 2**53 - 1, "limit": 20, "maxCharsPerItem": 20000})
+        if code:
+            return "refused: could not read reviewer thread"
+        review = json.loads(raw)
+        state = review["thread"]
+        run = state.get("latestRunId")
+        if (state.get("threadId") != thread or state.get("status") != "completed" or not run
+                or state.get("activeRunId") or state.get("pendingRequestCount")):
+            return None
+        last = next((item for item in reversed(review["items"])
+                     if item.get("type") == "assistant_message" and item.get("runId") == run), {})
+        report = last.get("text")
+        if (not isinstance(report, str) or last.get("textTruncated") or verdict(report) != "PASS"
+                or not complete_pass(report, head)
+                or re.search(r"(?m)^\s*(CHECK|PROVIDES):\s*FAIL\b", re.sub(r"[*`_]", "", report))):
+            return None
+        fields = "author,baseRefName,body,headRefOid,isDraft,labels,state,statusCheckRollup,title"
+        summary = gh_gateway.read_json(["pr", "view", str(pr), "-R", repo, "--json", fields], timeout=40, fresh=True)
+        checks = summary["statusCheckRollup"]
+        if (summary.get("state") != "OPEN" or summary.get("isDraft") is not False
+                or summary.get("headRefOid") != head or summary.get("baseRefName") != base
+                or not (summary.get("author") or {}).get("login") or not isinstance(summary.get("labels"), list)
+                or not isinstance(checks, list) or not checks
+                or any(c.get("state") != "SUCCESS" and (c.get("status"), c.get("conclusion")) != ("COMPLETED", "SUCCESS")
+                       for c in checks)):
+            return None
+        refs = pr_ticket_refs(summary.get("title") or "", summary["body"], repo)
+        if (shyam_review_hold_any(repo, summary, refs, settings) is not False
+                or (latest := load_receipts()).get(key) != thread or gate_vote.vote_threads(latest, key)
+                or kill_switch_on() or dispatch_stopped()):
+            return None
+        if dry_run:
+            return "would merge"
+        result = gh_gateway.run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{pr}/merge",
+                                 "-f", f"sha={head}", "-f", "merge_method=squash"], timeout=40)
+        merged = json.loads(result.stdout) if not result.returncode else {}
+        return f"merged {merged['sha']}" if merged.get("merged") is True else "refused: merge unconfirmed"
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, gh_gateway.GhError, subprocess.SubprocessError):
+        return "refused: unreadable merge evidence"
+
+
 def cmd_gatekeep(a):
     recovery = getattr(a, "recovery", None)
     with open(a.config) as f:
@@ -5332,6 +5408,11 @@ def cmd_gatekeep(a):
             dead = read_dead_gate(observed, key, persist=not a.dry_run) if key in observed.get("gatedHeads", {}) or adopted else None
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
+            if dead and not recovery and merge_mode(repo_name, settings) == "reviewer":
+                result = launcher_merge(repo_name, int(pr_number), event["head"], settings, dry_run=a.dry_run)
+                if result:
+                    print(stamped(f"{event['pr']} {event['head']}: {result}"), flush=True)
+                    continue
             ids = journal.parse_request_id(key)
             gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
