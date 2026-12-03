@@ -1,3 +1,4 @@
+from unittest import mock
 import contextlib
 import datetime as dt
 import io
@@ -469,6 +470,9 @@ class AlarmHealProofTest(unittest.TestCase):
     def test_unreadable_board_keeps_behavior_and_logs(self):
         """Failure behavior: unreadable board keeps existing failure return, touches nothing, logs."""
         self.board.write_text("{corrupt json")
+        # factory-watchdog routes to the owner board (#1788); point it at the same unreadable file so the case holds.
+        owner = mock.patch.dict(os.environ, {"COORDINATOR_OWNER_BOARD": str(self.board)})
+        owner.start(); self.addCleanup(owner.stop)
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             res_update = alarms.board_update(
