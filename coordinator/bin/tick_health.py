@@ -9,6 +9,7 @@ import time
 
 import journal
 
+TICK_JOB = "dev.coordinator.tick"
 HOLD_REASONS = ("loop code hold", "prompt hold")
 MERGED = ("merged", "merged_outside_lane")
 STOP_DAYS = 7 * 86400
@@ -21,23 +22,38 @@ TICK_LINE = re.compile(
 )
 
 
+def tick_hold_reason():
+    try:
+        holds = json.loads((Path.home() / ".coordinator/job-holds.json").read_text())
+    except (OSError, ValueError):
+        return None
+    tick = holds.get(TICK_JOB) if isinstance(holds, dict) else None
+    reason = tick.get("reason") if isinstance(tick, dict) else None
+    return " ".join(reason.splitlines()) if isinstance(reason, str) else None
+
+
 def stale_log_alarm():
     log = Path.home() / "Library/Logs/coordinator/tick.log"
     try:
         age = max(0, time.time() - log.stat().st_mtime)
     except OSError:
         age = None
+    reason = tick_hold_reason()
+    if reason is not None:
+        return f"held: {TICK_JOB} ({reason})"
     if age is not None and age <= 65 * 60:
         return ""
-    loaded = "path = unavailable"
+    loaded = "launchd state unavailable"
     try:
         result = subprocess.run(
-            ["launchctl", "print", f"gui/{os.getuid()}/dev.coordinator.tick"],
-            capture_output=True, text=True, timeout=5,
+            ["launchctl", "print", f"gui/{os.getuid()}/{TICK_JOB}"],
+            capture_output=True, text=True, errors="replace", timeout=5,
         )
         match = re.search(r"^\s*(path = .+)$", result.stdout, re.MULTILINE)
         if result.returncode == 0 and match:
             loaded = match.group(1).strip()
+        elif result.returncode != 0 and "Could not find service" in result.stderr:
+            loaded = "launchd job is unloaded"
     except (OSError, subprocess.TimeoutExpired):
         pass
     elapsed = "unavailable (missing or unreadable)" if age is None else f"{age / 60:.1f} minutes"
