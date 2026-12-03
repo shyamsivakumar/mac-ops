@@ -167,6 +167,53 @@ def evidence(task_type, rows, now, *, runner=None):
     return capacity, resets, stats
 
 
+def place(job, manifests, *, live_local, slots, load, cpus, local_repos=(), rows=None, active_counts=None, now=None):
+    pins = {name.casefold().rstrip("/").rsplit("/", 1)[-1] for name in local_repos}
+    pinned = pins.intersection(name.casefold().rstrip("/").rsplit("/", 1)[-1]
+                               for name in job.get("identities", ()) if isinstance(name, str) and name)
+    required = set(job.get("enforces", ()))
+    preferred = "local"
+    local_only = True
+    if pinned:
+        reason = "local repository"
+    elif type(slots) is not int or slots <= 0:
+        reason = "slots unread"
+    elif type(load) not in (int, float) or not 0 <= load < float("inf"):
+        reason = "load unread"
+    elif type(live_local) is not int or live_local < 0:
+        reason = "live unread"
+    else:
+        local_only = False
+        limit = 0.75 * cpus
+        preferred = "remote" if live_local >= slots or load >= limit else "local"
+        reason = f"load {load:.1f}" if load >= limit else f"{live_local}/{slots} slots, load {load:.1f}"
+    candidates = [(name, manifest) for name, manifest in manifests.items()
+                  if manifest["workspace"] in (("local",) if local_only else ("local", "remote"))
+                  and all(manifest.get(key) == value for key, value in job.get("requires", {}).items())
+                  and required.issubset(manifest.get("enforces", ()))]
+    if not candidates:
+        return None, "no compatible runner"
+    if rows is None:
+        try:
+            rows = signals() if any(manifest.get("provider") for _, manifest in candidates) else ()
+        except (OSError, ValueError, RecursionError):
+            rows = ()
+    capacity_rows = (row for row in rows if isinstance(row, dict)
+                     and (row.get("kind") == "reset" or row.get("event") in ("provider_exhausted", "route_observed")))
+    capacity, resets, _ = evidence("placement", capacity_rows, time.time() if now is None else now)
+
+    def score(candidate):
+        _, manifest = candidate
+        provider = manifest.get("provider")
+        pressure = provider_load(provider, active_counts) / capacity[provider] if provider in capacity else 0
+        return provider in resets, pressure >= 1, manifest["workspace"] != preferred, pressure
+
+    chosen, manifest = min(candidates, key=score)
+    if manifest["workspace"] != preferred and any(m["workspace"] == preferred for _, m in candidates):
+        reason = "learned provider pressure"
+    return chosen, reason
+
+
 def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=None, why=None):
     capacity, resets, stats = evidence(task_type, rows, time.time() if now is None else now, runner=live_runner(None))
     blocked = set(blocked) | resets

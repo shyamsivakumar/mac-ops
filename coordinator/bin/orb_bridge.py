@@ -180,6 +180,32 @@ def _log_placement(where, reason):
 
 def place(project, live_local, load):
     """Return local or amp. Unreadable live/load/slots stay local and log why."""
+    overflow = "amp"
+    try:
+        settings = orb.read_settings()
+    except (OSError, ValueError, RecursionError):
+        settings = {}
+    if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
+        from route import place as route_place
+
+        policy = settings.get("placement", {})
+        pins = policy.get("localRepos", []) if isinstance(policy, dict) else None
+        providers = policy.get("providers", {}) if isinstance(policy, dict) else None
+        if (not isinstance(pins, list) or any(not isinstance(name, str) or not name.strip() for name in pins)
+                or not isinstance(providers, dict) or any(not isinstance(value, str) for value in providers.values())):
+            return _log_placement("local", "placement config unread")
+        repo = project.get("repositoryIdentity")
+        identities = [project.get(key) for key in ("id", "title", "workspaceRoot")]
+        identities.append(repo.get("displayName") if isinstance(repo, dict) else None)
+        manifests = {name: {"workspace": workspace, "provider": providers.get(name)}
+                     for name, workspace in (("local", "local"), (overflow, "remote"))}
+        try:
+            slots = local_slots()
+        except OverflowError:
+            slots = None
+        where, reason = route_place({"identities": identities}, manifests, live_local=live_local, slots=slots,
+                                    load=load, cpus=os.cpu_count() or 1, local_repos=LOCAL.union(pins))
+        return _log_placement(where, reason)
     name = _project_name(project) or project.get("id") or "?"
     if project.get("id") in LOCAL or _project_name(project) in LOCAL:
         return _log_placement("local", f"LOCAL {name}")
@@ -194,8 +220,8 @@ def place(project, live_local, load):
     if live_local < slots and load < limit:
         return _log_placement("local", f"{live_local}/{slots} slots, load {load:.1f}")
     if load >= limit:
-        return _log_placement("amp", f"load {load:.1f}")
-    return _log_placement("amp", f"{live_local}/{slots} slots, load {load:.1f}")
+        return _log_placement(overflow, f"load {load:.1f}")
+    return _log_placement(overflow, f"{live_local}/{slots} slots, load {load:.1f}")
 
 
 def eligible(project, live_local=None, load=None):
