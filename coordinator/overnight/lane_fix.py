@@ -543,22 +543,21 @@ def latest_fixer(receipts, key):
 
 
 def read_queue():
-    try:
-        return json.loads(Path(QUEUE).read_text())
-    except FileNotFoundError:
-        return {"items": []}
+    from lane_fix import _ticket_cli
+
+    return _ticket_cli()["read_queue_snapshot"](Path(QUEUE).parent).data
 
 
 @cache
-def _ticket_builder_slot():
+def _ticket_cli():
     from pathlib import Path
     installed = Path(__file__).resolve().with_name("ticket")
-    return runpy.run_path(str(installed if installed.is_file() else installed.parent.parent / "bin/ticket"))["repo_builder_slot"]
+    return runpy.run_path(str(installed if installed.is_file() else installed.parent.parent / "bin/ticket"))
 
 
 def repo_builder_slot(repo, settings, queue_path, call, *, preview):
     if settings.get("maxBuilders") is not None:
-        return _ticket_builder_slot()(repo, settings, queue_path, call, preview=preview)
+        return _ticket_cli()["repo_builder_slot"](repo, settings, queue_path, call, preview=preview)
     return nullcontext()
 
 
