@@ -164,6 +164,71 @@ def revert_to_red(repo_dir, base, head, tests):
     return outcomes
 
 
+def finding_test_red(repo_dir, head, test):
+    from pathlib import Path
+    from coord_logs import redact
+
+    state, output = "error", "expected path, content and command for one new unittest module"
+    if not isinstance(test, dict) or not all(isinstance(test.get(k), str) for k in ("path", "content", "command")):
+        return {"state": state, "output": output}
+    path, content = test["path"], test["content"]
+    if not re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path) or not content.strip() or len(content) > 16000:
+        return {"state": state, "output": "expected a non-empty tests/test_*.py attachment (at most 16000 characters)"}
+    module = path[:-3].replace("/", ".")
+    if test["command"] != f"python3 -m unittest {module}":
+        return {"state": state, "output": f"expected python3 -m unittest {module}"}
+    if not repo_dir or not isinstance(head, str) or not SHA.fullmatch(head):
+        return {"state": state, "output": "a repository checkout and full commit SHA are required"}
+
+    try:
+        with _checkout(repo_dir, head) as (checkout, env):
+            root = Path(checkout).resolve()
+            target = root / path
+            if target.parent.is_symlink() or not target.parent.is_dir():
+                return {"state": state, "output": "the checked-out tests directory is missing or is a symlink"}
+            with target.open("x", encoding="utf-8") as file:
+                file.write(content)
+            python = Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
+            if not python.is_file():
+                python = Path(sys.executable).resolve()
+            scratch = json.dumps(str(root.parent))
+            libraries = " ".join(f"(subpath {json.dumps(str(p))})" for p in (
+                sys.base_prefix, "/System/Library", "/usr/lib", "/usr/share", "/opt/homebrew/Cellar",
+            ))
+            profile = f"""(version 1)(deny default)(deny network*)(allow file-read-metadata sysctl-read)
+(allow process-exec (literal {json.dumps(str(python))}))
+(allow file-read* file-map-executable {libraries} (subpath {scratch})
+  (literal "/") (literal "/dev/null") (literal "/dev/urandom"))
+(allow file-write* (subpath {scratch}))
+(deny file-write* (literal {json.dumps(str(root / ".git"))}))"""
+            limit = ("import os, resource, sys\n"
+                     "resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))\n"
+                     "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])")
+            argv = ["/usr/bin/sandbox-exec", "-p", profile, str(python), "-I", "-c", limit, "-m", "unittest", module]
+            with tempfile.TemporaryFile(dir=env["TMPDIR"]) as stream:
+                try:
+                    result = subprocess.run(argv, cwd=checkout, env=env, stdout=stream,
+                                            stderr=subprocess.STDOUT, timeout=10)
+                finally:
+                    stream.seek(max(0, stream.tell() - 4000))
+                    output = stream.read().decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        return {"state": state, "output": redact("the attachment timed out\n" + output)}
+    except (OSError, subprocess.CalledProcessError, UnicodeError) as exc:
+        return {"state": state, "output": redact(str(getattr(exc, "stderr", None) or exc)[-4000:])}
+
+    ran = re.search(r"^Ran ([1-9]\d*) tests? in ", output, re.M)
+    skipped = re.search(r"\bskipped=(\d+)", output)
+    if ran and not (skipped and skipped[1] == ran[1]):
+        if result.returncode == 0:
+            state = "green"
+        elif result.returncode == 1:
+            summary = re.search(r"^FAILED \((.*)\)$", output, re.M)
+            if summary and "failures=" in summary[1] and "errors=" not in summary[1]:
+                state = "red"
+    return {"state": state, "output": redact(output or f"test exited {result.returncode} without output")}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("red", "green"))

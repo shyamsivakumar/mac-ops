@@ -7,6 +7,7 @@
     },
     "shyamsivakumar/mac-ops": {
       "key": "MO",
+      "gateWritesTests": "on",
     "builtBy": "harness",
       "build": "here",
       "lanes": 2,
