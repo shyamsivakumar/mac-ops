@@ -2,6 +2,7 @@
 a ticket with no function claim keeps the whole-cell refusal."""
 import importlib.machinery, importlib.util, unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("ticket_cell_fn", str(ROOT / "coordinator/bin/ticket"))
@@ -24,6 +25,28 @@ class FunctionAwareCells(unittest.TestCase):
 
     def test_no_function_claim_keeps_the_whole_cell_refusal(self):
         self.assertIs(ticket.function_overlap(["coordinator/bin/runner.py"], [f"{Q}::gate_args"]), True)
+
+    def test_unqualified_ticket_is_refused_and_journaled(self):
+        repo = "owner/repo"
+        request = f"ticket:{repo}#2:a1"
+        issue = {"number": 1, "body": ""}
+        for mode in ("shadow", "function"):
+            settings = {"checkout": ".", "projectId": "test", "cellRule": mode}
+            for own, other in ((["a.py::run"], ["a.py"]), (["a.py"], ["a.py::run"])):
+                row = {"repo": repo, "ticket": 2, "attempt": 1, "event": "ticket_started", "data": {"scope": other}}
+                with self.subTest(mode=mode, own=own), \
+                        patch.object(ticket, "cell_scope", return_value=lambda files: {("job", "target")}), \
+                        patch.object(ticket, "ticket_scope", return_value=own), \
+                        patch.object(ticket, "active_builder_requests", return_value=[request]), \
+                        patch.object(ticket.journal, "recent_rows", return_value=[row]), \
+                        patch.object(ticket.journal, "emit") as emit:
+                    hits = ticket.cell_overlaps(None, repo, issue, settings)
+                    self.assertEqual(hits, [(2, "coupled cell job x target")])
+                    emit.assert_called_once_with(
+                        "cell_rule_shadow", "ticket", repo=repo, ticket=1,
+                        data={"other": 2, "cells": [["job", "target"]], "old": "refuse",
+                              "new": "refuse", "functions": []},
+                    )
 
     def test_default_mode_is_the_old_job_rule(self):
         self.assertEqual(ticket.CONFIG_CELL_RULE.__doc__, None)
