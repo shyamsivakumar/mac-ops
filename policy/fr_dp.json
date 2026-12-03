@@ -8,7 +8,7 @@
       "coordq:cmd_gatekeep", "coordq:cmd_gate", "coordq:scope_gate", "coordq:proof_gate", "coordq:prereview_gate", "coordq:gate_candidates", "coordq:gate_proof", "coordq:gate_args"]},
   "Inbox": {"fr": "Ingest events and deliver work and timers", "units": ["inbox", "inbox_worker", "inbox_outbox", "inbox_poll", "inbox_replay"]},
   "Intake": {"fr": "Read, validate and admit tickets", "units": ["ticket", "ticket_spec", "tickets_config", "coordq:ticket_start", "coordq:ticket_keys"]},
-  "Journal": {"fr": "Record and retrieve coordinator events", "units": ["journal", "request_id"]},
+  "Journal": {"fr": "Record and retrieve coordinator events", "units": ["history_store", "journal", "request_id"]},
   "Model": {"fr": "Maintain model availability and provider quota", "units": ["models", "quota", "gate_reviewers"], "state": ["providers-blocked.json"]},
   "Recover": {"fr": "Recover stale work and release dead runs", "units": ["lane_dead", "supervisor", "turn_cap", "lane_driver:unstick", "coordq:reconcile_launch_attempts"]},
   "Report": {"fr": "Summarize progress, incidents and experiment outcomes", "units": ["scorecard", "coord_logs", "journal_coverage", "status_line", "turn_summary", "script_results", "board_integrity",
