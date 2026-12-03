@@ -8,14 +8,7 @@ from coord_logs import redact
 WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
 
-def read_rows(filename):
-    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
-    try:
-        rows = json.loads(path.read_text())
-        return path, rows if isinstance(rows, dict) else {}
-    except (OSError, ValueError):
-        return path, {}
-
+read_rows = orb.read_rows
 
 def receipts(): return read_rows("dispatch-receipts.json")[1]
 def registry(): return read_rows("orb-projects.json")
@@ -212,7 +205,7 @@ def eligible(project, live_local=None, load=None):
 
 
 def is_amp_thread(thread):
-    return str(thread).startswith("T-")
+    return orb.amp_thread_detector()(thread)
 
 
 def gate_head(key):
@@ -390,8 +383,9 @@ def archive_amp_thread(threads):
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     rows, projects, seen, jobs = [], registry()[1], set(), []
+    is_amp = orb.amp_thread_detector(projects)
     for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
-        if not isinstance(thread, str) or not thread.startswith("T-") or thread in seen:
+        if not isinstance(thread, str) or not is_amp(thread) or thread in seen:
             continue
         seen.add(thread)
         info = projects.get(thread) or {}
@@ -399,7 +393,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
             continue
         jobs.append((title, thread, info))
     for thread, info in projects.items():
-        if isinstance(thread, str) and thread.startswith("T-") and thread not in seen and isinstance(info, dict) and info.get("state") not in {"completed", "failed"}:
+        if isinstance(thread, str) and is_amp(thread) and thread not in seen and isinstance(info, dict) and info.get("state") not in {"completed", "failed"}:
             seen.add(thread); jobs.append((info.get("title") or thread, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
         responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1], "head": gate_head(job[0])})), jobs)
