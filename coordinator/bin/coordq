@@ -25,6 +25,7 @@ from pr_refs import pr_ticket_refs
 import prompt_paths
 from tick_health import stale_log_alarm, tick_alarm
 import alarms
+import gate_state as gate_rounds
 import gate_vote
 import gh_gateway
 import journal
@@ -123,12 +124,7 @@ STUCK_FILE = "gatekeep-stuck.txt"
 # A gate that dies without a verdict moves once to the next reviewer, and a
 # head whose moved gate dies too is given up until its head changes.
 GATE_RETRY_LIMIT = 1
-# The failed gate reviews one pull request gets before it goes to Shyam.
-# The lane owns this rule (lane_driver.GATE_ROUND_CAP) and counts the rounds
-# in its ledger; gatekeep reads that same ledger, so a pull request at the cap
-# is not gated again. The number is repeated here because the lane driver is
-# not on gatekeep's path in the installed layout.
-GATE_ROUND_CAP = 3
+gate_rounds_used = gate_rounds.used
 # The lane's ledger, where the failed gate reviews of a pull request are
 # counted. The path comes from the environment, so a test reads a scratch
 # ledger and never the live one.
@@ -4241,24 +4237,6 @@ def read_pr_comments(repo, number):
     return rows
 
 
-def gate_rounds_count(repo, number, ledger):
-    """Failed review rounds for a PR, or None if a present rounds row is damaged."""
-    key, count = f"rounds:{repo}#{number}", 0
-    if key in ledger:
-        state = ledger[key]
-        if not isinstance(state, dict) or not is_int(state.get("count")) or state["count"] < 0:
-            return None
-        count = state["count"]
-    return max(count, sum(1 for k in ledger if k.startswith(f"fix:{repo}#{number}:")))
-
-
-def gate_rounds_used(repo, number, ledger, extra=0):
-    count = gate_rounds_count(repo, number, ledger)
-    if count is None:
-        return True
-    return count >= GATE_ROUND_CAP + (extra if is_int(extra) and extra > 0 else 0)
-
-
 def unreadable_ticket_reason(error, issue, body, title):
     if "HTTP 404" not in error.stderr:
         return error.stderr.strip().splitlines()[0] if error.stderr.strip() else "request failed"
@@ -5039,14 +5017,13 @@ def gate_candidates(config, rounds=None):
         number, head = pr["number"], pr["head"]["sha"]
         if cap_waived(pr):
             return None, None
-        count = gate_rounds_count(repo, number, rounds)
+        count, failed_head = gate_rounds.failed_reviews(repo, number, rounds)
         if count is None:
             return "at the gate round cap (round count unreadable)", None
-        if count < GATE_ROUND_CAP:
+        if count < gate_rounds.GATE_ROUND_CAP:
             return None, None
         grant = rounds.get(f"round-cap-extension:{repo}#{number}")
-        failed_head = rounds.get(f"rounds:{repo}#{number}", {}).get("head")
-        if (count == GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
+        if (count == gate_rounds.GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
                 and failed_head and failed_head != head and grant.get("base")
                 and grant.get("from") == failed_head and grant.get("head") == head
                 and grant.get("base") == (pr.get("base") or {}).get("ref")):
@@ -5071,7 +5048,7 @@ def gate_candidates(config, rounds=None):
         bound = next((k for k in gkeys if grants.get(k) == head), None)
         if bound:
             return None, bound
-        if count < GATE_ROUND_CAP + len(ids):
+        if count < gate_rounds.GATE_ROUND_CAP + len(ids):
             free = next((k for k in gkeys if k not in grants), None)
             if free:
                 return None, free
