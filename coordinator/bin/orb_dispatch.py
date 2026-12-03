@@ -4,12 +4,16 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 
 from __future__ import annotations
 
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -135,12 +139,112 @@ class Bucket:
         return True
 
 
+_FIRST_RUN_CHECKPOINTS = """
+    SELECT run.thread_id, run.requested_at, json_extract(run.payload_json, '$.startedAt'),
+           run.completed_at, json_extract(thread.payload_json, '$.worktreePath'),
+           json_extract(initial.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref'),
+           json_extract(run.payload_json, '$.modelSelection.model')
+    FROM json_each(?) AS ids
+    JOIN orchestration_v2_projection_runs AS run ON run.thread_id = ids.value AND run.ordinal = 1
+    JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+    JOIN orchestration_v2_projection_checkpoints AS final
+      ON final.checkpoint_id = json_extract(run.payload_json, '$.checkpointId')
+     AND final.thread_id = run.thread_id AND final.run_id = run.run_id
+     AND final.app_run_ordinal = run.ordinal AND final.status = 'ready'
+    JOIN orchestration_v2_projection_checkpoints AS initial
+      ON initial.thread_id = run.thread_id AND initial.scope_id = final.scope_id
+     AND initial.ordinal_within_scope = 0 AND initial.run_id IS NULL AND initial.status = 'ready'
+    WHERE run.status = 'completed'
+    ORDER BY run.completed_at DESC
+"""
+
+
+def _checkpoint_rows(threads, deadline):
+    try:
+        path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            return db.execute(_FIRST_RUN_CHECKPOINTS, (json.dumps(list(threads)),)).fetchall()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return []
+
+
+def checkpoint_heads(path, initial, final, timeout):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None, None
+    if not all(isinstance(ref, str) and re.fullmatch(r"refs/t3/orchestration-v2/checkpoints/[A-Za-z0-9_/-]+", ref)
+               for ref in (initial, final)):
+        return None, None
+    try:
+        parents = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", path, "show", "-s", "--no-notes", "--format=%P", initial, final, "--"],
+            stderr=subprocess.DEVNULL, timeout=timeout,
+        ).splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+    if not 1 <= len(parents) <= 2 or not all(re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", head) for head in parents):
+        return None, None
+    return parents[0].decode(), parents[-1].decode()
+
+
+def first_run_matches(attempts, deadline, max_seconds):
+    if not attempts:
+        return
+    for thread, requested, started, completed, path, initial, final, model in _checkpoint_rows(attempts, deadline):
+        if not all(isinstance(value, str) for value in (requested, started, completed)):
+            continue
+        try:
+            times = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (requested, started, completed)]
+            if any(stamp.tzinfo is None for stamp in times):
+                continue
+            request_at, start_at, end_at = (stamp.timestamp() for stamp in times)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if not (request_at <= start_at and 0 < end_at - start_at < max_seconds):
+            continue
+        matches = [stats for launch, seen, stats in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if len(matches) == 1:
+            yield matches[0], path, initial, final, model, min(remaining, 0.25)
+
+
+def _run_evidence(attempts, completions, deadline, max_seconds):
+    receipts, checkpoints = defaultdict(list), defaultdict(list)
+    for row in completions:
+        job, head, time_seen = row["data"].get("job_id"), row.get("head"), row.get("ts")
+        cost = row["data"].get("cost_usd")
+        if (isinstance(job, str) and job and "head" in row and (head is None or isinstance(head, str))
+                and row["data"].get("outcome") in ("finished", "completed", "failed", "stopped", "early_end")
+                and type(time_seen) in (int, float) and type(cost) in (int, float) and 0 <= cost < float("inf")):
+            receipts[job, head].append((time_seen, cost))
+    readings = []
+    for attempt in attempts:
+        launch, seen = attempt["launched_at"], attempt["seen_at"]
+        prices = {cost for at, cost in receipts.get((attempt["job_id"], attempt["head"]), ()) if 0 < launch < at <= seen}
+        price = prices.pop() if len(prices) == 1 else attempt["cost_usd"]
+        evidence = dict(head_before=None, head_after=None, models=[attempt["model"]],
+                        cost_usd=price if type(price) in (int, float) and 0 <= price < float("inf") else None)
+        readings.append(evidence)
+        if handle := attempt["handle"]:
+            checkpoints[handle].append((launch, seen, evidence))
+    for evidence, path, initial, final, model, remaining in first_run_matches(checkpoints, deadline, max_seconds):
+        evidence["head_before"], evidence["head_after"] = checkpoint_heads(path, initial, final, remaining)
+        if isinstance(model, str) and model:
+            evidence["models"] = [model]
+    return readings
+
+
 class LiveRunner:
     def __init__(self, transport, status):
         self._call = transport
         self._status = status
 
-    def read(self, handle=None, *, status_only=False, timeout=None, **options):
+    def read(self, handle=None, *, status_only=False, timeout=None, attempts=None, completions=(),
+             max_seconds=float("inf"), **options):
+        if attempts is not None:
+            return _run_evidence(attempts, completions, time.monotonic() + (timeout if timeout is not None else 1), max_seconds)
         if status_only:
             return self._status(handle)
         if handle is None:

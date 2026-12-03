@@ -2,13 +2,11 @@ import fcntl
 import json
 import os
 import re
-import sqlite3
 import stat
-import subprocess
+import subprocess as subprocess
 import sys
 import time
 from collections import defaultdict
-from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -16,6 +14,7 @@ from pathlib import Path
 import journal
 import models
 import quota
+from orb_dispatch import checkpoint_heads, first_run_matches as _first_run_checkpoints, live_runner
 
 
 def refusal_response(failure, now):
@@ -74,78 +73,20 @@ def number(value):
     return value if type(value) in (int, float) and 0 <= value < float("inf") else 0
 
 
-_FIRST_RUN_CHECKPOINTS = """
-    SELECT run.thread_id, run.requested_at, json_extract(run.payload_json, '$.startedAt'),
-           run.completed_at, json_extract(thread.payload_json, '$.worktreePath'),
-           json_extract(initial.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref')
-    FROM json_each(?) AS ids
-    JOIN orchestration_v2_projection_runs AS run ON run.thread_id = ids.value AND run.ordinal = 1
-    JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
-    JOIN orchestration_v2_projection_checkpoints AS final
-      ON final.checkpoint_id = json_extract(run.payload_json, '$.checkpointId')
-     AND final.thread_id = run.thread_id AND final.run_id = run.run_id
-     AND final.app_run_ordinal = run.ordinal AND final.status = 'ready'
-    JOIN orchestration_v2_projection_checkpoints AS initial
-      ON initial.thread_id = run.thread_id AND initial.scope_id = final.scope_id
-     AND initial.ordinal_within_scope = 0 AND initial.run_id IS NULL AND initial.status = 'ready'
-    WHERE run.status = 'completed'
-    ORDER BY run.completed_at DESC
-"""
-
-
-def _first_run_checkpoints(threads, deadline):
-    try:
-        path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
-            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            return db.execute(_FIRST_RUN_CHECKPOINTS, (json.dumps(list(threads)),)).fetchall()
-    except (OSError, RuntimeError, ValueError, sqlite3.Error):
-        return []
-
-
 def _same_checkpoint_head(path, initial, final, timeout):
-    if not isinstance(path, str) or not os.path.isabs(path):
-        return False
-    if not all(isinstance(ref, str) and re.fullmatch(r"refs/t3/orchestration-v2/checkpoints/[A-Za-z0-9_/-]+", ref)
-               for ref in (initial, final)):
-        return False
-    try:
-        parents = subprocess.check_output(
-            ["git", "--no-replace-objects", "-C", path, "show", "-s", "--no-notes", "--format=%P", initial, final, "--"],
-            stderr=subprocess.DEVNULL, timeout=timeout,
-        ).splitlines()
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
-    # A T3 checkpoint's parent is the worktree HEAD when T3 captured it.
-    return len(set(parents)) == 1 and re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", parents[0]) is not None
+    before, after = checkpoint_heads(path, initial, final, timeout)
+    return before is not None and before == after
 
 
 def _count_early_ends(attempts):
-    if not attempts:
-        return
-    deadline = time.monotonic() + 1
-    for thread, requested, started, completed, path, initial, final in _first_run_checkpoints(attempts, deadline):
-        if not all(isinstance(value, str) for value in (requested, started, completed)):
-            continue
-        try:
-            times = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (requested, started, completed)]
-            if any(stamp.tzinfo is None for stamp in times):
-                continue
-            request_at, start_at, end_at = (stamp.timestamp() for stamp in times)
-        except (ValueError, OverflowError, OSError):
-            continue
-        if not (request_at <= start_at and 0 < end_at - start_at < 180):
-            continue
-        matches = [stats for launch, seen, stats in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if len(matches) == 1 and _same_checkpoint_head(path, initial, final, min(remaining, 0.25)):
-            matches[0][2] -= 1
-            matches[0][5] += 1
+    for stats, path, initial, final, _, timeout in _first_run_checkpoints(attempts, time.monotonic() + 1, 180):
+        if _same_checkpoint_head(path, initial, final, timeout):
+            stats[2] -= 1
+            stats[5] += 1
 
 
-def evidence(task_type, rows, now):
+def evidence(task_type, rows, now, *, runner=None):
+    completions = []
     capacity, resets, starts, verdicts, results = {}, set(), {}, {}, []
     for row in rows:
         if not isinstance(row, dict):
@@ -159,6 +100,8 @@ def evidence(task_type, rows, now):
                 or event == "provider_exhausted" and number(data.get("reset_at")) > now):
             if isinstance(provider, str):
                 resets.add(provider)
+        if runner is not None and event == "job_ended":
+            completions.append(row)
         if event == "route_observed" and isinstance(provider, str) and (demand := number(data.get("demand"))):
             previous = capacity.get(provider, demand)
             capacity[provider] = max(previous, demand) if data.get("success") else max(1, min(previous, demand - 1))
@@ -179,6 +122,7 @@ def evidence(task_type, rows, now):
                     results.append({"model": model, "kind": "build", "data": {"verified": data.get("verdict") == "PASS"}})
     stats = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
     build_attempts = defaultdict(list)
+    observations, aggregates = [], []
     for row in results:
         start = starts.get(row.get("attempt") if isinstance(row.get("attempt"), str) else None) or row
         data, fields = row.get("data") or {}, start.get("data") or {}
@@ -196,20 +140,38 @@ def evidence(task_type, rows, now):
         aggregate[0] += 1
         aggregate[1] += int(passed)
         aggregate[2] += int(passed or data.get("outcome") == "completed")
-        aggregate[3] += number(data.get("cost_usd"))
         aggregate[4] += number(data.get("seconds"))
         thread = row.get("thread")
-        if (not passed and start.get("event") == "attempt_started" and start.get("kind") == "build"
-                and row.get("event") == "attempt_ended" and data.get("outcome") == "completed"
-                and isinstance(thread, str) and thread):
-            launch = number(fields.get("started", start.get("ts")))
-            build_attempts[thread].append((launch, number(row.get("ts")), aggregate))
-    _count_early_ends(build_attempts)
+        completed_attempt = start.get("event") == "attempt_started" and row.get("event") == "attempt_ended"
+        checkpoint = (completed_attempt and not passed and start.get("kind") == "build"
+                      and data.get("outcome") == "completed" and isinstance(thread, str) and thread)
+        launch = number(fields.get("started", start.get("ts")))
+        seen = number(row.get("ts"))
+        if runner is not None:
+            head = start.get("head")
+            job = row.get("attempt") if completed_attempt and (head is None or isinstance(head, str)) else None
+            observations.append(dict(handle=thread if checkpoint else None, model=model, cost_usd=data.get("cost_usd"),
+                                     job_id=job if isinstance(job, str) else None, head=head if job else None,
+                                     launched_at=launch, seen_at=seen))
+            aggregates.append(aggregate)
+        else:
+            aggregate[3] += number(data.get("cost_usd"))
+            if checkpoint:
+                build_attempts[thread].append((launch, seen, aggregate))
+    if runner is None:
+        _count_early_ends(build_attempts)
+    elif observations:
+        for index, measured in enumerate(runner.read(attempts=observations, completions=completions, timeout=1, max_seconds=180)):
+            aggregate = aggregates[index]
+            aggregate[3] += number(measured["cost_usd"])
+            if measured["head_before"] is not None and measured["head_before"] == measured["head_after"]:
+                aggregate[2] -= 1
+                aggregate[5] += 1
     return capacity, resets, stats
 
 
 def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=None, why=None):
-    capacity, resets, stats = evidence(task_type, rows, time.time() if now is None else now)
+    capacity, resets, stats = evidence(task_type, rows, time.time() if now is None else now, runner=live_runner(None))
     blocked = set(blocked) | resets
 
     def score(entry, explanation=None):
