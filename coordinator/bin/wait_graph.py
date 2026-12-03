@@ -115,7 +115,9 @@ def tick(q, pulls, rows):
     if not any(r["event"] == "claim" for r in rows or ()):
         return
     held_rows, acquired = read("claims", snapshot, ([], {}))
-    held = {(r["repo"], r["ticket"]): r for r in held_rows if r["data"]["owner"].lower().startswith(f"ticket:{r['repo']}#{r['ticket']}:a")}
+    live_claims = {(r["repo"], r["ticket"]): r for r in held_rows}
+    held = {node: r for node, r in live_claims.items()
+            if r["data"]["owner"].lower().startswith(f"ticket:{node[0]}#{node[1]}:a")}
     config["repos"] = read("repos", lambda: {repo.lower(): cfg for repo, cfg in config["repos"].items()}, {})
     repos = set()
     for repo in {repo for repo, _ in held} & config["repos"].keys():
@@ -161,7 +163,7 @@ def tick(q, pulls, rows):
             continue
         victim = max(candidates, key=lambda node: (acquired[held[node]["data"]["claim_id"]], node))
         claim_id = held[victim]["data"]["claim_id"]
-        expected = {node: held.get(node) for node in members}
+        expected = {node: live_claims.get(node) for node in members}
         if read("release", lambda claim_id=claim_id, expected=expected: board.release(
                 claim_id, reason="wait_cycle", expected=expected), [], victim[0]):
             journal.emit("wait_cycle_broken", "supervisor", repo=victim[0], ticket=victim[1],

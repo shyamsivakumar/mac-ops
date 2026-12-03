@@ -385,15 +385,14 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
             raise ValueError("invalid queue shape")
         rows, unreadable, state = read_since(now=now)
         if unreadable or os.path.basename(journal.journal_path(now)) not in state["files"]:
-            if handle_waits:
-                list(handle_waits(None))
-            raise ValueError("journal missing or unreadable")
+            rows = None
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
         log(f"supervisor skipped: {exc}")
         return []
-    rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
+    if rows is not None:
+        rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
     actions, managed = [], set()
-    if handle_claims:
+    if handle_claims and rows is not None:
         try:
             held = [r for r in claim_board.live([r for r in rows if r["event"] == "claim"])
                     if r["data"]["owner"].lower().startswith(f"ticket:{r['repo']}#{r['ticket']}:a")]
@@ -402,7 +401,13 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             log(f"supervisor skipped claim hold actions: {exc}")
     if handle_waits:
-        actions.extend(handle_waits(rows))
+        try:
+            actions.extend(handle_waits(rows))
+        except wait_graph.READ_ERRORS as exc:
+            log(f"supervisor skipped wait graph actions: {type(exc).__name__}")
+    if rows is None:
+        log("supervisor skipped: journal missing or unreadable")
+        return []
     latest, finished, verdicts, acted = {}, {}, set(), set()
     delivered = {str(r["item"]) for r in rows if r["event"] == "launched" and r.get("item") is not None}
     for row in rows:
