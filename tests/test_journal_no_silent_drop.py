@@ -7,7 +7,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from tests.test_journal import load_journal
+from coordinator.bin import journal
 
 
 class JournalSpoolTest(unittest.TestCase):
@@ -17,7 +17,7 @@ class JournalSpoolTest(unittest.TestCase):
         enter = stack.enter_context
         scratch = enter(tempfile.TemporaryDirectory())
         self.config = Path(scratch, "tickets.json")
-        self.journal = load_journal()
+        self.journal = journal
         self.spool = Path(scratch, "journal.spool")
         self.err = enter(redirect_stderr(StringIO()))
         enter(patch.dict(os.environ, COORDQ_TICKETS_CONFIG=str(self.config),

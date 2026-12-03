@@ -254,12 +254,8 @@ def _replay_job_spool(row, line, append, delivered, spool):
             return {**row, "spooled": True}
 
 
-def write_journal_row(row, line, append, notify, default_dir):
-    root = os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(default_dir)
-    spool = os.path.abspath(root) + ".spool"
+def write_journal_row(row, line, append, notify, spool):
     job_ended = row["event"] == "job_ended"
-    if not job_ended and not os.path.isfile(spool):
-        return append(row, line)
     config = os.environ.get("COORDQ_TICKETS_CONFIG") or os.path.expanduser("~/.coordinator/tickets.json")
     try:
         with open(config, encoding="utf-8") as handle:

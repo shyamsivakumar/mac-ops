@@ -303,11 +303,11 @@ def emit(event, actor, **fields):
         return row
 
 def replay_spool(row, line, append):
-    try:
-        from inbox import write_journal_row
-    except ModuleNotFoundError:
-        from coordinator.bin.inbox import write_journal_row
-    return write_journal_row(row, line, append, _record_inbox, DEFAULT_DIR)
+    spool = os.path.abspath(os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(DEFAULT_DIR)) + ".spool"
+    if row["event"] != "job_ended" and not os.path.isfile(spool):
+        return append(row, line)
+    storage = __import__(f"{__package__}.inbox" if __package__ else "inbox", fromlist=["write_journal_row"])
+    return storage.write_journal_row(row, line, append, _record_inbox, spool)
 
 
 def _nonempty_text(value):
