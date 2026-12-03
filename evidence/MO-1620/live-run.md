@@ -1,39 +1,44 @@
 # MO-1620 verification
 
-## Reviewer launch
+## Reviewer permissions
 
-At origin/main `b9f5988c9be0a7eef39c7cf8de20d6d8300dce05`, a mock T3 launch received
-`runtimeMode: full-access` for both gate and prereview. The non-lane personal repository
-brief assigned the merge to the reviewer. The launch guard refused an unreadable base SHA
-and mode. An unreadable PR author reached the mocked endpoint.
+`t3mcp schema t3_thread_launch` on T3 Code 0.1.11 lists
+`approval-required`, `auto-accept-edits`, `auto`, and `full-access`. A
+local schema probe refused `runtimeMode: read-only` and found no
+`toolDenyList`, `approvalPolicy`, or `sandboxPolicy` launch argument.
+The installed merge handler checks MCP client access independently of a
+thread's runtime mode. Codex's approval-required mode uses a read-only
+filesystem sandbox with approvals. Claude's approval-required mode maps
+to its default permission mode when there is no separate sandbox policy.
 
-T3 Code 0.1.11 publishes four launch modes in `t3mcp schema t3_thread_launch`. Local schema
-validation refused `read-only`, `toolDenyList`, `sandboxPolicy`, and `approvalPolicy`.
-The published T3 merge handler checks MCP client access separately from provider runtime mode.
-The existing Claude and pi guards do not supply a thread-specific boundary across both surfaces.
-The gate found that supervised mode could park gates on shell approvals. The fix preserves the
-existing `full-access` mode at gate and prereview dispatch. The local fixture covers the lane
-payload. The non-lane brief puts the merge and landing checklist outside the reviewer role.
-T3 merge and push rights still require a separate enforced reviewer policy.
+A mocked launch probe on main returned `full-access` for both gate and
+prereview. The generated brief for a personal repository outside the
+configured merge set included `gh pr merge`. Reviewer permission
+denial remains unverified. No gate was launched for either probe.
 
-- [T3 Code 0.1.11 merge tool](https://github.com/pingdotgg/t3code/blob/v0.1.11/apps/server/src/mcp/toolkits/pullRequests/handlers.ts#L1128)
-- [T3 Code 0.1.11 MCP write access](https://github.com/pingdotgg/t3code/blob/v0.1.11/apps/server/src/mcp/McpToolAccess.ts#L113)
+## Trusted launcher verdicts
 
-## Trusted launcher
+The fixture calls the existing trusted lane's verdict reader with local
+receipts. It also passes three fixture ballots through the gate's vote
+aggregator. The fixture makes no GitHub calls.
 
-`python3 -m unittest tests.test_reviewer_cannot_merge` was red against origin/main with the new
-test present. The initial fixture saw `'full-access' != 'approval-required'` and no
-`launcher_merge` entry point. The revised proof checks the preserved lane runtime and the new
-merge owner. It exercises one accepted write and five refused cases. It covers a
-stale verdict, a changed PR head, a pending check among multiple checks, absent checks, and
-unreadable verdict evidence.
+`python3 -m unittest -v tests.test_gate_no_merge_access` in a detached
+worktree at `bd1ab338143f36f8f627d77f491b9f9cfe3b1439` with only the new
+fixture present returned `FAILED (failures=5)`. The lane accepted both
+contradictory replies, minor-only normalization lost an indented CHECK
+failure, and a contradictory ballot supplied the second vote for PASS
+with each of the two verdict labels.
 
-The launcher uses a fresh PR check rollup and the GitHub merge endpoint's `sha` parameter.
-The successful fixture records one squash request with `sha` equal to the reviewed head.
-GitHub documents HTTP 409 for a mismatched head. [Merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+On the branch the command returned `Ran 4 tests` and `OK`. A clean
+PASS is still accepted for its own head. An older head and a verdict
+missing both evidence lines are refused. The lane reports `SPLIT`
+when a PASS contradicts a FAIL marker. Minor-only normalization keeps
+an explicit failure from becoming a PASS. The vote aggregator excludes
+contradictory ballots and accepts two clean ballots under the existing
+quorum rule.
 
 ## Unverified
 
-The command and MCP write denials inside a live T3 reviewer remain unverified. A real non-lane
-merge after a pinned PASS and a live stale-head refusal remain unverified. The proof used
-mock endpoints and changed no GitHub resources or T3 threads.
+Live merge, actual reviewer tool denials, and green GitHub checks at
+merge time remain unverified. The remaining ticket work requires an
+enforceable T3 reviewer policy and the non-lane launcher handoff.
