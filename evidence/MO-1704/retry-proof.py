@@ -28,6 +28,7 @@ VOTE = f"vote:{REPO}#{NUMBER}:{HEAD}:2"
 SETTINGS = {"key": "MO"}
 NAMES = {"installed selftest", "ruff findings"}
 VERIFY_RECEIPT = lane.gate_receipt_names
+VERIFY_QUEUE_RECEIPT = getattr(queue, 'retry_receipt_names', None)
 PASS_JSON = '```json\n{"verdict":"PASS","findings":[]}\n```'
 FAIL_JSON = '```json\n{"verdict":"FAIL","findings":[]}\n```'
 
@@ -54,6 +55,8 @@ class GateRetryProof(unittest.TestCase):
         self.replies = {"primary": reply()}
         self.active = set()
         self.read_names = stack.enter_context(patch.object(lane, "gate_receipt_names", return_value=NAMES))
+        stack.enter_context(patch.object(queue, "retry_receipt_names", side_effect=self.read_names, create=True))
+        stack.enter_context(patch.object(queue, "call", side_effect=self.read_thread))
         for target, value in (
             ("RECEIPTS", str(self.receipt_file)),
             ("gate_in_flight", lambda thread: thread in self.active),
@@ -68,6 +71,12 @@ class GateRetryProof(unittest.TestCase):
         self.receipt_file.write_text(json.dumps(self.receipts), encoding="utf-8")
         with lane.lane_config({REPO: settings}):
             return lane.gate_verdict(REPO, NUMBER, HEAD, "main", {})
+
+    def read_thread(self, _tool, payload, **_kwargs):
+        thread = payload["threadId"]
+        status = "running" if thread in self.active else "completed"
+        return 0, json.dumps({"thread": {"status": status},
+                              "items": [{"type": "assistant_message", "text": self.replies.get(thread, "")}]})
 
     def queue_finished(self, settings=SETTINGS):
         return queue_finished(self.replies[self.receipts[KEY]], self.receipts, settings)
@@ -94,8 +103,15 @@ class GateRetryProof(unittest.TestCase):
     def test_receipt_read_and_git_comparison_control_retry(self):
         checked = "b" * 40
         proof_path = "evidence/MO-1704/check-proof.md"
-        receipt = (ROOT / proof_path).read_text(encoding="utf-8")
-        receipt = lane.close_check.CHECKED_COMMIT.sub(f"Checked commit: `{checked}`", receipt)
+        receipt = f"""Command: `python3 scripts/mac_ops_fast_check.py`
+Checked commit: `{checked}`
+Working tree clean when the checks ran: yes
+Run result: passed
+
+| Check | Command | Result | Detail | Seconds |
+| --- | --- | --- | --- | --- |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0 | 1.0 |
+"""
         pr = {"headRefOid": HEAD, "body": "Refs #1704",
               "statusCheckRollup": [{"context": "mac-ops/size", "state": "SUCCESS"}]}
         compare = {"merge_base_commit": {"sha": checked}, "files": [{"filename": proof_path, "status": "modified"}]}
@@ -103,13 +119,20 @@ class GateRetryProof(unittest.TestCase):
         with patch.object(lane, "gate_receipt_names", VERIFY_RECEIPT), \
              patch.object(lane, "pr_action_skip", return_value=(pr, None)), \
              patch.object(lane.proof_file, "fetch", return_value=("found", receipt)) as fetch, \
-             patch.object(lane, "api_json", return_value=compare):
+             patch.object(lane, "api_json", return_value=compare), \
+             patch.object(queue, "retry_receipt_names", VERIFY_QUEUE_RECEIPT), \
+             patch.object(queue.gh_gateway, "read_json", return_value=pr), \
+             patch.object(queue, "gh_json", return_value=[compare]):
             self.assertEqual(self.verdict()[0], "PASS")
             self.assertTrue(self.queue_finished())
             compare["files"].append({"filename": "coordinator/bin/coordq", "status": "modified"})
             self.assertEqual(self.verdict()[0], "none")
             self.assertFalse(self.queue_finished())
+            compare["files"].pop()
             fetch.return_value = ("unreadable", "read timed out")
+            self.assertFalse(self.queue_finished())
+            fetch.return_value = ("found", receipt)
+            pr["statusCheckRollup"] = []
             self.assertFalse(self.queue_finished())
 
     def test_alternate_is_eligible_after_uncited_or_invented_primary(self):

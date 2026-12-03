@@ -15,10 +15,10 @@ if _OVERNIGHT_DIR not in sys.path:
     sys.path.append(_OVERNIGHT_DIR)
 
 from gate_bar import GATE_BAR
-from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, code_size,
-                         brief_base, check_records_required, complete_pass, has_shyam_review_label, is_deletion_only,
-                         is_new_web_only, merge_mode, minor_only_pass, parse_verdict, partial_state,
-                         pass_lines, read_verdict, verdict)
+from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, brief_base, check_record_count,
+                         check_records_required, code_size, complete_pass, has_shyam_review_label,
+                         is_deletion_only, is_new_web_only, merge_mode, minor_only_pass, parse_verdict,
+                         partial_state, read_verdict, verdict)
 import claims
 import close_check
 import lane_briefs
@@ -537,27 +537,65 @@ def has_verdict(report, head=None, *, check_names=None):
     if head is None:
         return verdict(report) is not None or parse_verdict(report) is not None
     if complete_pass(report, head):
-        return verdict(pass_lines(report, head), head, check_names=check_names) == "PASS"
+        return bool(check_record_count(report, head, check_names))
     return read_verdict(report, head)[0] in ("FAIL", "CONFLICT")
 
 
-def gate_retry_decided(report, repo, number, head, base, settings, receipts, ledger=None):
+def retry_receipt_names(repo, number, head, settings):
+    pull, _ = read_or_failure(gh_gateway.read_json,
+                              ["pr", "view", str(number), "-R", repo, "--json", "headRefOid,statusCheckRollup,body"],
+                              timeout=40, fresh=True)
+    rows = pull.get("statusCheckRollup") if isinstance(pull, dict) and pull.get("headRefOid") == head else None
+    if not isinstance(rows, list) or not rows or any(
+        not isinstance(row, dict) or not (row.get("context") or row.get("name"))
+        or (row.get("conclusion") or row.get("state")) not in ("SUCCESS", "success") for row in rows
+    ):
+        return set()
+    state, receipt, path = gate_proof(settings, repo, close_check.issue_of(pull.get("body")), head)
+    checked, checks = close_check._revert_receipt(receipt if state == close_check.proof_file.FOUND else None)
+    if not checks:
+        return set()
+    if checked != head:
+        response, _ = read_or_failure(gh_json, f"repos/{repo}/compare/{checked}...{head}")
+        comparison = response[0] if response and isinstance(response[0], dict) else {}
+        base, files = comparison.get("merge_base_commit"), comparison.get("files")
+        if (not isinstance(base, dict) or base.get("sha") != checked or not isinstance(files, list)
+                or len(files) != 1 or not isinstance(files[0], dict)
+                or files[0].get("filename") != path or files[0].get("status") not in ("added", "modified")):
+            return set()
+    return {name for name, _ in close_check.proof_rows(receipt, headers=close_check.REVERT_PROOF_HEADERS)}
+
+
+def gate_report(data):
+    return next((i.get("text") or "" for i in reversed(data.get("items") or [])
+                 if i.get("type") == "assistant_message"), "").rstrip()
+
+
+def gate_retry_decided(report, repo, number, head, base, settings, receipts):
     if not check_records_required(repo, settings):
         return has_verdict(report)
-    from lane_driver import _read_gate_verdict, gate_receipt_names, lane_config
-
     key = request_id.gate(repo, number, head)
-    alternate = any(k.startswith(key + ":") and t != receipts.get(key) and receipts.get(f"base:{t}") == base
-                    for k, t in receipts.items())
-    if alternate or gate_vote.vote_threads(receipts, key):
-        with lane_config({repo: settings}):
-            outcome, _, _ = _read_gate_verdict(repo, number, head, base, ledger if ledger is not None else {},
-                                               receipts=receipts, score=False)
-        return outcome in ("PASS", "FAIL", "SPLIT", "running")
-    decided = has_verdict(report, head)
-    if decided and complete_pass(report, head):
-        return has_verdict(report, head, check_names=gate_receipt_names(repo, number, head, settings))
-    return decided
+    current = receipts.get(key)
+    voters = gate_vote.vote_threads(receipts, key, base=base)
+    alternates = {thread for name, thread in receipts.items() if name.startswith(key + ":")
+                  and receipts.get(f"base:{thread}") == base} - {current, *voters}
+    replies = {current: report}
+    for thread in sorted(alternates.union(voters) - {current}):
+        read = read_gate_thread(thread, key)
+        if read is None:
+            return True
+        if read[0] is not GATE_THREAD_MISSING:
+            data = read[1]
+            if (data.get("thread") or {}).get("status") not in TERMINAL_STATUSES:
+                return True
+            replies[thread] = gate_report(data)
+    names = (retry_receipt_names(repo, number, head, settings)
+             if any(check_record_count(text, head) for text in replies.values()) else set())
+    if voters or receipts.get(f"voters:{current}", 1) > 1:
+        report = gate_vote.merge_reports([report, *(replies.get(t, "") for t in voters if t != current)],
+                                         head, check_names=names)
+    return any(has_verdict(text, head, check_names=names)
+               for text in (report, *(replies.get(t, "") for t in alternates)))
 
 
 def gate_thread_to_judge(queue, key, receipts):
@@ -618,6 +656,10 @@ def read_dead_gate(queue, key, *, persist=False):
     thread_id = gate_thread_to_judge(queue, key, load_receipts())
     if thread_id is None:
         return None
+    return read_gate_thread(thread_id, key, persist=persist)
+
+
+def read_gate_thread(thread_id, key, *, persist=False):
     if orb_bridge.is_amp_thread(thread_id):
         return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "", timeout=T3MCP_TIMEOUT, persist=persist)
     code, out = call("t3_thread_read", {"threadId": thread_id, "maxCharsPerItem": 20000})
@@ -5423,8 +5465,7 @@ def gatekeep_run(a, config, only):
         stuck = []
         attempted = set()
         ran, backstop_emitted = set(), set()
-        ledger = lane_ledger()
-        for event in gate_candidates({**config, "only": only}, ledger):
+        for event in gate_candidates({**config, "only": only}, lane_ledger()):
             if recovery and (event.get("key") != recovery[0] or event.get("size") == "recut"):
                 continue
             args = event.get("args") or {}
@@ -5517,11 +5558,9 @@ def gatekeep_run(a, config, only):
             if isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING:
                 data = dead[1]
                 if (data.get("thread") or {}).get("status") in {"failed", "interrupted", "completed"}:
-                    texts = [i.get("text") or "" for i in (data.get("items") or [])
-                             if i.get("type") == "assistant_message"]
                     base = brief_base(args.get("message", ""), event["head"]) or settings.get("defaultBranch", "main")
-                    reply_decided = gate_retry_decided(texts[-1].rstrip() if texts else "", repo_name, int(pr_number),
-                                                       event["head"], base, settings, load_receipts(), ledger)
+                    reply_decided = gate_retry_decided(gate_report(data), repo_name, int(pr_number),
+                                                       event["head"], base, settings, load_receipts())
             ids = journal.parse_request_id(key)
             gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
             with timed("queue"), model_list.blocked_lock(), Lock(True):

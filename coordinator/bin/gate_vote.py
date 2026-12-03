@@ -35,11 +35,18 @@ def overdue(since):
     return time.time() - since >= VOTER_WAIT_HOURS * 3600
 
 
-def vote_threads(receipts, key):
+def vote_threads(receipts, key, *, base=None):
     prefix = "vote:" + key.removeprefix("gate:") + ":"
-    return [
+    voters = [
         thread for name, thread in sorted(receipts.items()) if name.startswith(prefix)
     ]
+    if base is not None:
+        current = receipts.get(key)
+        if any(name.startswith(key + ":") and ":retry:" in name and thread == current
+               for name, thread in receipts.items()):
+            return []
+        voters = [thread for thread in dict.fromkeys(voters) if receipts.get(f"base:{thread}") == base]
+    return voters
 
 
 def same(a, b):
