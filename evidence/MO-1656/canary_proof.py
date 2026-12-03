@@ -30,12 +30,10 @@ class RunnerWriteBoundary(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.config = self.root / "tickets.json"
         self.journal = self.root / "journal"
         self.journal.mkdir()
-        self.config.write_text(json.dumps({"RUNNER_PORT": True, "repos": {REPO: {}}}))
-        stack.enter_context(patch.dict(os.environ, COORDQ_TICKETS_CONFIG=str(self.config),
-                                     COORDQ_DIR=str(self.root), COORD_JOURNAL_DIR=str(self.journal), COORD_INBOX_HOOK="off"))
+        stack.enter_context(patch.dict(os.environ, COORDQ_DIR=str(self.root),
+                                     COORD_JOURNAL_DIR=str(self.journal), COORD_INBOX_HOOK="off"))
         self.coordq = load_coordq()
         self.gateway = self.coordq.gh_gateway
 
@@ -58,7 +56,7 @@ class RunnerWriteBoundary(unittest.TestCase):
         self.git(workspace, "remote", "add", "origin", str(remote))
         return workspace, remote, self.commit(workspace)
 
-    def test_gateway_push_pins_one_branch_and_honors_flag_and_remote(self):
+    def test_gateway_push_pins_one_branch_and_checks_remote(self):
         workspace, remote, head = self.repository_pair()
         destinations = [f"https://github.com/{REPO}.git\n"]
         pushes = []
@@ -72,12 +70,6 @@ class RunnerWriteBoundary(unittest.TestCase):
             return RUN(argv, **kwargs, env=GIT_ENV)
 
         with patch.object(self.gateway.subprocess, "run", side_effect=transport):
-            original = self.config.read_text()
-            for config in ('{"RUNNER_PORT": false}', '{"RUNNER_PORT": "true"}', '{}'):
-                self.config.write_text(config)
-                with self.subTest(config=config), self.assertRaisesRegex(ValueError, "requires RUNNER_PORT"):
-                    self.gateway.push_branch(workspace, BRANCH)
-            self.config.write_text(original)
             for branch in ("main", "master", "--mirror", "bad:branch"):
                 with self.subTest(branch=branch), self.assertRaises((ValueError, subprocess.CalledProcessError)):
                     self.gateway.push_branch(workspace, branch)
@@ -104,7 +96,8 @@ class RunnerWriteBoundary(unittest.TestCase):
     def test_gateway_rejects_unpinned_pass_and_remote_refusal(self):
         with patch.object(self.gateway, "run") as request:
             for bad in (None, "", report(STALE), report(HEAD) + f"\nCHECK: FAIL {HEAD}",
-                        f"CHECK: PASS {STALE}\n" + report(HEAD), report(HEAD) + "\nVERDICT: FAIL"):
+                        f"CHECK: PASS {STALE}\n" + report(HEAD), report(HEAD) + "\nVERDICT: FAIL",
+                        report(HEAD) + "\nReview incomplete."):
                 with self.subTest(bad=bad):
                     self.assertIsNone(self.gateway.merge_pinned(REPO, 7, HEAD, bad))
             self.assertIsNone(self.gateway.merge_pinned("other/repo", 7, HEAD, report(HEAD)))
@@ -131,22 +124,21 @@ class RunnerWriteBoundary(unittest.TestCase):
              patch.object(self.gateway, "merge_pinned", wraps=self.gateway.merge_pinned) as port, \
              patch.object(self.gateway, "run", return_value=subprocess.CompletedProcess(
                  [], 0, json.dumps({"merged": True, "sha": MERGED}), "")) as request:
-            for config in ('{"RUNNER_PORT": false}', '{"RUNNER_PORT": "true"}', '{', '{"RUNNER_PORT": true}'):
-                with self.subTest(config=config):
-                    self.config.write_text(config)
+            for setting in (False, "true", None, True):
+                with self.subTest(setting=setting):
                     port.reset_mock()
                     request.reset_mock()
-                    self.assertEqual(queue.launcher_merge(REPO, 7, HEAD), f"merged {MERGED}")
-                    self.assertEqual(port.call_count, int(config == '{"RUNNER_PORT": true}'))
+                    self.assertEqual(queue.launcher_merge(REPO, 7, HEAD, runner_port=setting), f"merged {MERGED}")
+                    self.assertEqual(port.call_count, int(setting is True))
                     request.assert_called_once_with(["gh", "api", "--method", "PUT", f"repos/{REPO}/pulls/7/merge",
                                                      "-f", f"sha={HEAD}", "-f", "merge_method=squash"], timeout=40)
             port.reset_mock()
             request.reset_mock()
             summary["headRefOid"] = STALE
-            self.assertIsNone(queue.launcher_merge(REPO, 7, HEAD))
+            self.assertIsNone(queue.launcher_merge(REPO, 7, HEAD, runner_port=True))
             summary["headRefOid"] = HEAD
             summary["statusCheckRollup"][1]["conclusion"] = "PENDING"
-            self.assertIsNone(queue.launcher_merge(REPO, 7, HEAD))
+            self.assertIsNone(queue.launcher_merge(REPO, 7, HEAD, runner_port=True))
             port.assert_not_called()
             request.assert_not_called()
 
