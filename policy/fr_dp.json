@@ -1,5 +1,5 @@
 {
-  "Cards": {"fr": "Publish, reconcile and withdraw decision cards", "units": ["alarms", "board", "decision_queue", "views", "lane_cards", "curator", "lane_driver:board_snapshot", "lane_driver:reconcile_prompt_items"], "state": ["decisions.json"]},
+  "Cards": {"fr": "Publish, reconcile and withdraw decision cards", "units": ["alarms", "board", "decision_queue", "views", "lane_cards", "curator"], "state": ["decisions.json"]},
   "Claims": {"fr": "Reserve file scopes and release or transfer leases", "units": ["claims", "ticket:ticket_claim", "lane_driver:claim_options"]},
   "Close": {"fr": "Land accepted changes and settle their tickets", "units": ["lane_merge", "close_check", "merge_watch", "ticket:cmd_close", "overnight:cmd_close", "lane_driver:merge_on_reviewed_base"]},
   "Dispatch": {"fr": "Queue and launch builder, fixer and reviewer work", "units": ["coordq", "runner", "cli_runner", "t3_runner", "orb_bridge", "orb_dispatch", "lane_driver:start"], "state": ["queue.json", "T3 launch"]},

@@ -119,6 +119,7 @@ from lane_fix import (  # noqa: E402
 from lane_cards import (  # noqa: E402
     board_items as board_items,
     board_keys as board_keys,
+    board_snapshot as board_snapshot,
     card_on_board as card_on_board,
     round_cap_to_board as round_cap_to_board,
     gate_round_decision as gate_round_decision,
@@ -127,6 +128,7 @@ from lane_cards import (  # noqa: E402
     loop_merge_item as loop_merge_item,
     herdr_build_card as herdr_build_card,
     withdraw_decision as withdraw_decision,
+    reconcile_prompt_items as reconcile_prompt_items,
     close_failed_ticket as close_failed_ticket,
     card_candidate as card_candidate,
     message_title as message_title,
@@ -297,67 +299,6 @@ def open_prs(repo):
                           "--json", PR_FIELDS], fresh=True)
         PASS_PRS[repo] = {row["number"]: row for row in rows}
     return PASS_PRS[repo]
-
-
-def board_snapshot(ledger, force=False, _pipeline=None):
-    cached = ledger.get("_board_snapshot")
-    current_pass = ledger.get("_pass", 0) + 1
-    ledger["_pass"] = current_pass
-    cached_repos = cached.get("repos") if isinstance(cached, dict) else None
-    refreshed_pass = cached.get("refreshed_pass") if isinstance(cached, dict) else None
-    if (
-        not isinstance(cached_repos, dict)
-        or not isinstance(refreshed_pass, int) or isinstance(refreshed_pass, bool)
-        or any(
-            not isinstance(cached_repos.get(repo), dict)
-            or not isinstance(cached_repos[repo].get("prs"), list)
-            or not isinstance(cached_repos[repo].get("issues"), list)
-            for repo in LANE_REPOS
-        )
-        or any(
-            not isinstance(pr, dict) or "headRefName" not in pr or "baseRefName" not in pr
-            for data in cached_repos.values() if isinstance(data, dict)
-            for pr in (data.get("prs") if isinstance(data.get("prs"), list) else ())
-        )
-    ):
-        force = True
-    if not force and isinstance(cached, dict) and 0 <= current_pass - refreshed_pass < BOARD_REFRESH_PASSES:
-        return cached
-    read_backoff(ledger)
-    snapshot = {"tickets": read_json(["ticket", "list", "--json", "--fresh"]).get("issues", []), "repos": {}}
-    PASS_PRS.clear()
-    failed = []
-    previous = cached_repos if isinstance(cached_repos, dict) else {}
-    fresh_done, (after, extra, busy_out) = set(), _pipeline or (None, (), None)
-    if after: global SNAPSHOT; SNAPSHOT = snapshot
-    def _read_repo(repo, wl):
-        if repo in LANE_REPOS:
-            try:
-                data = {"prs": list(open_prs(repo).values()), "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"])}
-                _check_cancelled(); snapshot["repos"][repo] = data; fresh_done.add(repo)
-            except (RuntimeError, ValueError, subprocess.SubprocessError):
-                if isinstance(k := previous.get(repo), dict) and isinstance(k.get("prs"), list) and isinstance(k.get("issues"), list): snapshot["repos"][repo] = {**k, "stale": True}
-        return after(repo, wl) if after else None
-    if (res := run_repo_workers(list(LANE_REPOS) + list(extra), "lane" if after else "snapshot", _read_repo, ledger)) is not None and busy_out is not None: busy_out.update(res, _ran=True)
-    for repo in LANE_REPOS:
-        if repo not in fresh_done:
-            # One unreadable repository never stops the pass. Its last good
-            # entry is kept and marked stale, so nothing reads it as "nothing
-            # open"; a stale PR is still re-read before any merge.
-            failed.append(repo)
-            kept = previous.get(repo)
-            if isinstance(kept, dict) and isinstance(kept.get("prs"), list) and isinstance(kept.get("issues"), list):
-                snapshot["repos"][repo] = {**kept, "stale": True}
-    if failed:
-        ledger["_read_failures"] = ledger.get("_read_failures", 0) + 1
-        print(f"BOARD READ FAILED for {', '.join(failed)}: kept the last good snapshot; "
-              f"{len(LANE_REPOS) - len(failed)} repositories read fresh")
-    else:
-        ledger.pop("_read_failures", None)
-    snapshot["refreshed_at"] = time.time()
-    snapshot["refreshed_pass"] = current_pass
-    ledger["_board_snapshot"] = snapshot
-    return snapshot
 
 
 READ_BACKOFF_SECONDS = 60
@@ -1029,56 +970,6 @@ def ticket_closed(repo, number):
 def unreviewed_ticket(item, key):
     match = re.search(rf"\(ticket {re.escape(key)}-(\d+)\)", str(item.get("title") or ""))
     return int(match.group(1)) if match else None
-
-
-def reconcile_prompt_items(snapshot):
-    """Take settled asks off the board.
-
-    This is the one place a card is withdrawn, and it owns these kinds: a
-    prompt merge ask whose pull request Shyam merged or closed, a gate-rounds
-    ask whose pull request is settled, a re-cut, proof or herdr-build card
-    whose pull request is merged or closed, and a close-failed or merged-unreviewed
-    card whose ticket is closed. A pull request Shyam settled between two passes is not in the
-    snapshot any more, so no per-pull-request action ever reaches its item:
-    the board would keep asking for work that is done. The items are read
-    once here and the stale ones are removed by the key and number their id
-    carries. A request that left the capped open list without being settled
-    is still open, so each candidate's own state is read before its card
-    goes. Return how many were removed.
-    """
-    boards = []
-    for path in (Path(DECISIONS_PATH), alarms.board_for(DECISIONS_PATH, "prompt-merge-MO-0")):
-        try:
-            boards.append(alarms.read_board(path)[1])
-        except OSError:
-            continue
-    items = {str(i.get("id")): i for b in boards if isinstance(b, dict)
-             for i in b.get("items") or [] if isinstance(i, dict)}.values()
-    repos_by_key = {CFG[repo]["key"]: repo for repo in CFG if repo in LANE_REPOS}
-    all_by_key = {CFG[repo]["key"]: repo for repo in CFG}
-    repos_by_dashed = {repo.replace("/", "-"): repo for repo in CFG if repo in LANE_REPOS}
-    open_prs = {(repo, pull["number"]) for repo, data in snapshot["repos"].items()
-                for pull in data["prs"]}
-    removed = 0
-    for item in items:
-        item_id = str(item.get("id") or "")
-        candidate = card_candidate(item, repos_by_key, all_by_key, repos_by_dashed, open_prs)
-        if candidate is None:
-            continue
-        if DRY:
-            continue
-        kind, repo, number = candidate
-        # Absent from the capped list is not settled: confirm it on the pull
-        # request or the ticket, and leave the card when the state cannot be
-        # read.
-        if kind == "pull":
-            if not pull_settled(repo, number):
-                continue
-        elif not ticket_closed(repo, number):
-            continue
-        if withdraw_decision(item_id) == "wrote":
-            removed += 1
-    return removed
 
 
 LANDED_ELSEWHERE = {}
