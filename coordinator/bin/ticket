@@ -2438,40 +2438,7 @@ def check_ticket_key(repo, rcfg, title):
         raise Refuse(f"key prefix {match.group(1)} does not match repo key {rcfg['key']}")
 
 
-def router_chain(route):
-    """The models a router route can run, in order.
-
-    The route table lives in the pi extension, so a builder thread that
-    stores only a route still says which models it could have run.
-    """
-    try:
-        with open(os.path.expanduser("~/.pi/agent/extensions/task-router.ts")) as f:
-            source = f.read()
-    except OSError:
-        return []
-    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
-    if not routes:
-        return []
-    chain = re.search(r"^\s*" + re.escape(route.removeprefix("task/")) + r":\s*\[([^\]]*)\]",
-                      routes.group(1), re.M)
-    if not chain:
-        return []
-    try:
-        entries = json.loads("[" + chain.group(1).rstrip().rstrip(",") + "]")
-    except ValueError:
-        return []
-    return [entry for entry in entries if isinstance(entry, str)]
-
-
-def builder_models(issue, login):
-    """The model the builder thread of the issue ran, and whether it is live.
-
-    The builder thread is the one the ledger of the issue names and the
-    queue receipt points at. The newest attempt that the queue dispatched
-    wins, and its newest run names the model that ran. A builder that
-    stored only a router route names the models that route can run. A
-    builder whose model cannot be read at all leaves the models empty.
-    """
+def read_builder_evidence(issue, login):
     try:
         with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
             receipts = json.load(f)
@@ -2485,19 +2452,11 @@ def builder_models(issue, login):
         result = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 5})
         thread = result.get("thread") or {}
         live = thread.get("status") in LIVE_STATUSES
-        runs = sorted(result.get("recentRuns") or [],
-                      key=lambda run: run.get("ordinal") or 0, reverse=True)
-        for run in runs:
-            model = run.get("executedModel")
-            if isinstance(model, str) and model:
-                return [model], live
-        stored, instance = thread.get("model"), thread.get("providerInstanceId")
-        if instance == "router" and isinstance(stored, str) and stored:
-            return router_chain(stored), live
-        if isinstance(stored, str) and stored and instance:
-            return ["claude" if instance == "claudeAgent" else stored], live
-        return [], live
+        return model_list.builder_evidence(thread, result.get("recentRuns")), live
     return [], False
+
+
+builder_models = read_builder_evidence
 
 
 def gate_reviewer(builder_models):

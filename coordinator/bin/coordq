@@ -141,7 +141,6 @@ LANE_LEDGER = os.environ.get(
 ACTION_KEYS = "actionKeys"
 TITLE_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
 REVIEW_TITLE = re.compile(r"\breview\b", re.IGNORECASE)
-ROUTER_SOURCE = os.path.expanduser("~/.pi/agent/extensions/task-router.ts")
 
 
 def path(name):
@@ -3597,25 +3596,7 @@ def record_builder(repo, issue):
     return thread
 
 
-def router_chain(route):
-    """The fallback chain of a pi task route, in the order the router tries it."""
-    try:
-        with open(ROUTER_SOURCE) as f:
-            source = f.read()
-    except OSError:
-        return None
-    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
-    name = route.removeprefix("task/")
-    chain = re.search(r"^\s*" + re.escape(name) + r":\s*\[([^\]]*)\]", routes[1], re.M) if routes and route.startswith("task/") else None
-    if not chain:
-        return None
-    try:
-        entries = json.loads("[" + chain[1].rstrip().rstrip(",") + "]")
-    except ValueError:
-        return None
-    if not entries or not all(isinstance(m, str) and "/" in m for m in entries):
-        return None
-    return entries
+router_chain = model_list.router_chain
 
 
 def read_builder_thread(thread_id):
@@ -3640,32 +3621,11 @@ def read_builder_thread(thread_id):
     return thread, runs
 
 
-def is_anthropic(model):
-    lowered = model.lower()
-    return "claude" in lowered or "anthropic" in lowered
+def gate_builder_evidence(thread, runs):
+    return model_list.builder_evidence(thread, runs, read_chain=router_chain)
 
 
-def builder_models(thread, runs):
-    """The models the builder run executed.
-
-    The run reports the model it executed. A run that reports none gives no
-    evidence, and a router route is no evidence either: its chain says what
-    the router would run, not what it ran. A block that expired since the
-    build hides which model the router fell back to, so a route that can run
-    an Anthropic model gives no evidence at all.
-    """
-    models = executed_models(runs[0]) if runs else []
-    if models:
-        return models
-    instance, stored = thread.get("providerInstanceId"), thread.get("model")
-    if instance == "router" or (isinstance(stored, str) and stored.startswith("task/")):
-        entries = router_chain(stored if isinstance(stored, str) else "")
-        if not entries or any(is_anthropic(m) for m in entries):
-            return []
-        return entries
-    if not isinstance(stored, str) or not stored or not instance:
-        return []
-    return ["claude" if instance == "claudeAgent" else stored]
+builder_models = gate_builder_evidence
 
 
 def reviewer_model(models, key=None, exclude_vendors=()):
@@ -5236,15 +5196,6 @@ def gate_candidates(config, rounds=None):
                            "prAuthor": (pr.get("user") or {}).get("login"),
                            **({"escalationGrant": cap_grant} if cap_grant else {}),
                            **pr_size(repo, number, pr)}
-
-
-def executed_models(value):
-    if isinstance(value, dict):
-        found = [value["executedModel"]] if isinstance(value.get("executedModel"), str) else []
-        return found + [m for child in value.values() for m in executed_models(child)]
-    if isinstance(value, list):
-        return [m for child in value for m in executed_models(child)]
-    return []
 
 
 def cmd_gatekeep(a):

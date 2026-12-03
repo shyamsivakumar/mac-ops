@@ -175,6 +175,48 @@ def chain_models(entry):
     return models
 
 
+def router_chain(route):
+    if not isinstance(route, str) or not route.startswith(ROUTE_PREFIX):
+        return None
+    try:
+        with open(os.path.expanduser("~/.pi/agent/extensions/task-router.ts"), encoding="utf-8") as f:
+            source = f.read()
+    except (OSError, UnicodeError):
+        return None
+    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
+    name = re.escape(route.removeprefix(ROUTE_PREFIX))
+    chain = re.search(r"^\s*" + name + r":\s*\[([^\]]*)\]", routes[1], re.M) if routes else None
+    if not chain:
+        return None
+    try:
+        entries = json.loads("[" + chain[1].rstrip().rstrip(",") + "]")
+    except ValueError:
+        return None
+    return entries if entries and all(isinstance(m, str) and "/" in m for m in entries) else None
+
+
+def _executed_models(value):
+    if isinstance(value, dict):
+        found = [value["executedModel"]] if nonempty_string(value.get("executedModel")) else []
+        return found + [model for child in value.values() for model in _executed_models(child)]
+    if isinstance(value, list):
+        return [model for child in value for model in _executed_models(child)]
+    return []
+
+
+def builder_evidence(thread, runs, *, read_chain=None) -> list[str]:
+    executed = _executed_models(runs[0]) if runs else []
+    if executed:
+        return executed
+    instance, stored = thread.get("providerInstanceId"), thread.get("model")
+    if instance == ROUTER_INSTANCE or (isinstance(stored, str) and stored.startswith(ROUTE_PREFIX)):
+        entries = (read_chain or router_chain)(stored) or []
+        return [] if any("claude" in m.lower() or "anthropic" in m.lower() for m in entries) else entries
+    if not nonempty_string(stored) or not instance:
+        return []
+    return ["claude" if instance == "claudeAgent" else stored]
+
+
 def pi_identity(model):
     """The blocked-store identity of a model the `pi` instance runs."""
     return identity({"instanceId": "pi", "model": model})
