@@ -63,6 +63,25 @@ def run_watch(state_path=STATE, lookback_days=LOOKBACK, dry_run=False, now=None,
         total += written; print(f"merge_watch: {repo}: wrote {written}, cursor {advanced.get(repo) or cursor or floor}")
     if not dry_run: os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True); tmp = state_path + ".tmp"; open(tmp, "w").write(json.dumps(advanced, sort_keys=True, indent=2) + "\n"); os.replace(tmp, state_path)
     return total
+def post_merge_watch(rows, merge):
+    if not isinstance(merge, dict) or type(merge.get("ts")) not in (int, float):
+        return []
+    ticks = {r["ts"]: r for r in rows if isinstance(r, dict) and r.get("event") == "merge_health_tick"
+             and type(r.get("ts")) in (int, float) and 0 <= r["ts"] < float("inf")}
+    before = ticks.get(max((ts for ts in ticks if ts < merge["ts"]), default=None), {})
+    if (not merge.get("sha") or not merge.get("parent") or before.get("head") != merge["parent"]
+            or not isinstance(before.get("data"), dict)):
+        return []
+    after = [ticks[ts]["data"] for ts in sorted(ts for ts in ticks if ts >= merge["ts"])[:2]
+             if ticks[ts].get("head") == merge["sha"] and isinstance(ticks[ts].get("data"), dict)]
+    regressions = []
+    required_ticks = {"selftest": 1, "journal_writes": 1, "gate_runs": 2, "builder_starts": 2, "load": 2}
+    for signal, required in required_ticks.items():
+        if before["data"].get(signal) is True and sum(tick.get(signal) is False for tick in after) >= required:
+            regressions.append(dict(merge=merge["sha"], signal=signal, before=True, after=False))
+    return regressions
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE)); p.add_argument("--lookback-days", type=float, default=LOOKBACK); p.add_argument("--dry-run", action="store_true"); a = p.parse_args(argv)
     print(f"merge_watch: wrote {run_watch(state_path=a.state, lookback_days=a.lookback_days, dry_run=a.dry_run)} merged row(s)"); return 0
