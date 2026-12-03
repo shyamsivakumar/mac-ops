@@ -29,6 +29,7 @@ import gate_vote
 import gh_gateway
 import journal
 import coord_logs
+import request_id
 
 # Every gh call here goes through the helper, and the helper uses this
 # module's launcher, so a test that replaces `subprocess` still sees them.
@@ -2083,9 +2084,6 @@ def held_merge(action_key, title, rows, keys):
     return None
 
 
-GATE_KEY = re.compile(r"gate:([^#\s]+)#(\d+):([0-9a-f]{40})(?::.*)?", re.IGNORECASE)
-
-
 def live_holds(rows):
     return [row for row in rows
             if isinstance(row, dict) and row.get("event") == "merge_held"
@@ -2098,13 +2096,15 @@ def held_gate_thread(thread, receipts, rows):
         return None
     holds = live_holds(rows)
     for key, value in receipts.items():
-        match = GATE_KEY.fullmatch(key) if isinstance(key, str) else None
-        if match is None or value != thread:
+        if value != thread:
             continue
-        repo, number, head = match.group(1).lower(), str(int(match.group(2))), match.group(3).lower()
+        gate_id = request_id.parse(key)
+        if gate_id.kind != "gate":
+            continue
+        repo, number = gate_id.repo.lower(), str(gate_id.pr)
         for row in holds:
             if (row["repo"].lower() == repo and str(row.get("pr")) == number
-                    and row["head"].lower() == head):
+                    and row["head"].lower() == gate_id.head):
                 return f"{row['repo']}#{number}", row["data"]["reason"]
     return None
 
