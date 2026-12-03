@@ -271,14 +271,15 @@ def emit(event, actor, **fields):
     if os.environ.get("COORD_TICK_RUN"):
         row["data"]["via_tick"] = True
     line = json.dumps(row, default=str, separators=(",", ":")) + "\n"
-    try:
+    def append(row, line, write=os.write, lock=fcntl.LOCK_EX):
+        now, event = row["ts"], row["event"]
         os.makedirs(journal_dir(), exist_ok=True)
         y, m = time.gmtime(now)[:2]; curr = journal_path(now)
         paths = sorted({journal_path(calendar.timegm((y, m, 1, 0, 0, 0)) - 86400), curr}) if event == "merged" else [curr]
         fds = []
         try:
             for p in paths:
-                fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644); fds.append((p, fd)); fcntl.flock(fd, fcntl.LOCK_EX)
+                fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644); fds.append((p, fd)); fcntl.flock(fd, lock)
             if event == "merged":
                 repo, pr = row.get("repo"), row.get("pr")
                 for _, fd in fds:
@@ -287,16 +288,26 @@ def emit(event, actor, **fields):
                         try: existing = json.loads(raw)
                         except ValueError: continue
                         if isinstance(existing, dict) and existing.get("event") == "merged" and existing.get("repo") == repo and existing.get("pr") == pr: return None
-            wfd = next(fd for p, fd in fds if p == curr); os.lseek(wfd, 0, os.SEEK_END); os.write(wfd, line.encode())
+            wfd = next(fd for p, fd in fds if p == curr); os.lseek(wfd, 0, os.SEEK_END); write(wfd, line.encode())
         finally:
             for _, fd in fds: os.close(fd)
+        return row
+    try:
+        row = replay_spool(row, line, append)
     except OSError as exc:
         print(f"journal: {event} not written: {exc}", file=sys.stderr)
         return None
     else:
-        if os.environ.get("COORD_INBOX_HOOK") == "on":
+        if row is not None and not row.get("spooled") and os.environ.get("COORD_INBOX_HOOK") == "on":
             _record_inbox(row)
         return row
+
+def replay_spool(row, line, append):
+    try:
+        from inbox import write_journal_row
+    except ModuleNotFoundError:
+        from coordinator.bin.inbox import write_journal_row
+    return write_journal_row(row, line, append, _record_inbox, DEFAULT_DIR)
 
 
 def _nonempty_text(value):
