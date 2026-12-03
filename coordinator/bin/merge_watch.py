@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse, json, os, re, subprocess, sys, time
 import journal
+from gh_gateway import revert_merge as revert_merge
 REFS = re.compile(r"\bRefs #(\d+)")
 LANE_EV = frozenset(("gate_queued", "gate_verdict", "merge_held"))
 STATE = os.path.expanduser("~/.local/state/coordinator/merge-watch-cursors.json")
@@ -80,7 +81,6 @@ def post_merge_watch(rows, merge):
         if before["data"].get(signal) is True and sum(tick.get(signal) is False for tick in after) >= required:
             regressions.append(dict(merge=merge["sha"], signal=signal, before=True, after=False))
     return regressions
-
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE)); p.add_argument("--lookback-days", type=float, default=LOOKBACK); p.add_argument("--dry-run", action="store_true"); a = p.parse_args(argv)
