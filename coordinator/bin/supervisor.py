@@ -4,7 +4,7 @@ from datetime import datetime
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import claims as claim_board
-import decision_queue, journal
+import decision_queue, journal, route
 from pr_refs import pr_ticket_refs
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
 REPEAT_STUCK, TS_MAX = 3, 10 ** 18
@@ -155,6 +155,68 @@ BACKGROUND_RESEND = "background_wake_resend"
 ACTIVITY_END = 2**53 - 1
 
 
+def early_end_signature(items, run):
+    activity = sorted((i for i in items if i["runId"] == run and i["visibility"] == "local"
+                       and i["type"] not in ("checkpoint", "reasoning")), key=lambda i: i["position"])
+    if not activity or activity[-1]["type"] != "assistant_message":
+        return None
+    text = activity[-1]["text"]
+    if len(text) > 1000 or re.search(r"(?im)^(?:\s*[-*#] |\s*\d+[.)] |\s*(?:CHECK|VERDICT|PROVIDES):|DONE\b)", text):
+        return None
+    if not re.search(r"(?i)\b(couldn['’]t complete|could not complete|didn['’]t finish|did not finish|"
+                     r"no PR (?:was )?opened|not yet finished|in progress|still running|now running|waiting for|underway|I['’]ll continue)\b", text):
+        return None
+    tools = [i for i in activity if i["type"] in ("dynamic_tool", "command_execution", "tool_call")]
+    if tools and tools[-1]["status"] == "failed":
+        return "tool_error"
+    if tools and BACKGROUND_WAIT in (tools[-1]["text"] or ""):
+        return ("background_command_then_wait" if any(BACKGROUND_START.search(i["text"] or "") for i in tools[:-1])
+                else "wait_without_notification")
+    return "status_line"
+
+def on_thread_ended(t3_call, log, seen, active, event, can_send):
+    thread, run, model, repo, kind, request, seconds, *checkpoints = event
+    if not isinstance(run, str) or not run or run in seen or seconds is None or not 0 < seconds < 180:
+        return True
+    if not route._same_checkpoint_head(*checkpoints, 0.25):
+        return True
+    try:
+        code, raw = t3_call("t3_thread_read", dict(threadId=thread, view="activity", limit=100,
+                            maxCharsPerItem=2048, beforePosition=ACTIVITY_END, runLimit=1), timeout=1)
+        report = json.loads(raw) if code == 0 else {}
+        current = report["thread"] if report["thread"]["threadId"] == thread else {}
+        if current["latestRunId"] != run:
+            return True
+        signature = early_end_signature(report["items"], run)
+        resume = current["status"] == "completed" and not any(
+            current[k] for k in ("activeRunId", "pendingRequestCount", "archived", "settled", "snoozed",
+                                 "parentThreadId", "blockedOnThreadWait", "pendingBackgroundTasks"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        signature, resume = "unreadable", False
+    if not signature:
+        return True
+    resume = resume and can_send()
+    if not journal.emit("run_early_end", "supervisor", thread=thread, run=run, model=model, repo=repo,
+                        kind=kind, signature=signature, seconds=seconds, resume=resume,
+                        key=request if resume or signature == "unreadable" else None):
+        return False
+    seen.add(run)
+    if not resume or not can_send():
+        return True
+    try:
+        code, raw = t3_call("t3_thread_send", dict(threadId=thread, mode="queue", clientRequestId=f"supervisor:early:{run}",
+                            message="Continue the previous run. Check the current state and resume the original brief."), timeout=1)
+        reply = json.loads(raw) if code == 0 else {}
+        if reply.get("delivery") == "queued":
+            code, _ = t3_call("t3_queue", dict(threadId=thread, action="cancel", queuedRunId=reply["runId"]), timeout=1)
+        if reply.get("delivery") == "started":
+            active.add(thread)
+        elif code or reply.get("delivery") != "queued":
+            raise ValueError("continuation not confirmed")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        log(f"early end {run}: continuation not confirmed")
+    return True
+
 def _background_tasks(report, run_id, now):
     run = report["recentRuns"][0]
     if run["runId"] != run_id or run["status"] != "completed":
@@ -229,6 +291,8 @@ def _background_pass(q, rows, now):
         q.log(f"supervisor background wake scan deferred ({type(exc).__name__})")
         return actions
     sent = {str(row["data"].get("key")) for row in rows if row["event"] == BACKGROUND_RESEND}
+    sent.update(f"supervisor:background:{r['data'].get('run')}" for r in rows if r["event"] == "run_early_end"
+                and (r["data"].get("resume") or r["data"].get("signature") == "unreadable"))
     with q.Lock(False, "drain.lock") as lock:
         if not lock:
             return actions
@@ -278,6 +342,7 @@ def _background_pass(q, rows, now):
                         call("t3_queue", {"threadId": thread, "action": "cancel", "queuedRunId": continuation}, limit=1)
                     else:
                         actions.append({"action": BACKGROUND_RESEND, "key": key})
+                        journal.emit("backstop_catch", "supervisor_backstop", thread=thread, run=run, action=BACKGROUND_RESEND)
                 finally:
                     journal.emit(BACKGROUND_RESEND, "supervisor", thread=thread, key=key, delivery=delivery)
             except failures as exc:
@@ -344,11 +409,14 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         else:
             key, action = f"{ident}:a{row.get('attempt') or 0}", "relaunch" if event == "dropped" else "resend"
         recorded_events = (action,) if row.get("pr") else ("resend", "relaunch", "issue_already_closed")
+        recorded_events += ("run_early_end",) if action == "resend" else ()
         if any((kind, key) in acted for kind in recorded_events):
             continue
         try:
             if result := recover(action, key, {**row, "stale": now - row["ts"] >= build_limit}, queue):
                 journal.emit(result, "supervisor", key=key, **journal.parse_request_id(key))
+                if result in ("resend", "regate", "relaunch"):
+                    journal.emit("backstop_catch", "supervisor_backstop", action=result, key=key, **journal.parse_request_id(key))
                 actions.append({"action": result, "key": key})
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, SystemExit) as exc:
             log(f"supervisor {action} {key} deferred: {exc}")
