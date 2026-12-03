@@ -3660,7 +3660,7 @@ router_chain = model_list.router_chain
 
 
 def read_builder_thread(thread_id):
-    is_orb = str(thread_id).startswith("T-")
+    is_orb = orb_bridge.is_amp_thread(thread_id)
     thread, runs = {}, []
     if is_orb and orb_bridge.on():
         model = orb_bridge.read_builder_model(thread_id)

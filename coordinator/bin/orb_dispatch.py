@@ -237,10 +237,36 @@ def _record_launch_refusal(job, reply):
                                                           kind=kind, provider=identity, reset=reset))
 
 
+def read_rows(filename):
+    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
+    try:
+        rows = json.loads(path.read_text())
+        return path, rows if isinstance(rows, dict) else {}
+    except (OSError, ValueError):
+        return path, {}
+
+
+def legacy_amp_thread(handle):
+    return str(handle).startswith("T-")
+
+
 class LiveRunner:
     def __init__(self, transport, status):
         self._call = transport
         self._status = status
+
+    def backend_of(self, job_id, *, native=False):
+        if not isinstance(job_id, str) or not job_id:
+            return None
+        if native or not job_id.startswith(("ticket:", "gate:")):
+            return "amp" if legacy_amp_thread(job_id) else None
+        try:
+            handle = read_rows("dispatch-receipts.json")[1].get(job_id)
+        except RecursionError:
+            return None
+        if not isinstance(handle, str) or not handle:
+            return None
+        return "amp" if legacy_amp_thread(handle) else "t3"
 
     def read(self, handle=None, *, status_only=False, timeout=None, **options):
         if status_only:
@@ -289,3 +315,10 @@ def live_runner(transport, *, status=None):
     if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
         return LiveRunner(transport, status)
     return None
+
+
+def amp_thread_detector():
+    runner = live_runner(None)
+    if runner is None:
+        return legacy_amp_thread
+    return lambda handle: runner.backend_of(handle, native=True) == "amp"
