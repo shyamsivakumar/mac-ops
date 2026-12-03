@@ -68,18 +68,18 @@ def post_merge_watch(rows, merge):
         return []
     ticks = {r["ts"]: r for r in rows if isinstance(r, dict) and r.get("event") == "merge_health_tick"
              and type(r.get("ts")) in (int, float) and 0 <= r["ts"] < float("inf")}
-    before = ticks.get(max((ts for ts in ticks if ts < merge["ts"]), default=None), {})
-    if (not merge.get("sha") or not merge.get("parent") or before.get("head") != merge["parent"]
-            or not isinstance(before.get("data"), dict)):
-        return []
-    after = [ticks[ts]["data"] for ts in sorted(ts for ts in ticks if ts >= merge["ts"])[:2]
-             if ticks[ts].get("head") == merge["sha"] and isinstance(ticks[ts].get("data"), dict)]
-    regressions = []
+    before, after = {}, []
+    for ts, tick in sorted(ticks.items()):
+        data = tick["data"] if isinstance(tick.get("data"), dict) else {}
+        if ts >= merge["ts"]:
+            after.append(data if merge.get("sha") and tick.get("head") == merge["sha"] else {})
+        else:
+            last_test = before.get("selftest") if data.get("selftest") == "not-due" else data.get("selftest")
+            before = {**data, "selftest": last_test} if tick.get("head") and tick["head"] == merge.get("parent") else {}
     required_ticks = {"selftest": 1, "journal_writes": 1, "gate_runs": 2, "builder_starts": 2, "load": 2}
-    for signal, required in required_ticks.items():
-        if before["data"].get(signal) is True and sum(tick.get(signal) is False for tick in after) >= required:
-            regressions.append(dict(merge=merge["sha"], signal=signal, before=True, after=False))
-    return regressions
+    return [dict(merge=merge["sha"], signal=signal, before=True, after=False)
+            for signal, required in required_ticks.items() if before.get(signal) is True
+            and sum(tick.get(signal) is False for tick in after[:2]) >= required]
 
 
 def main(argv=None):

@@ -59,7 +59,7 @@ class PostMergeHeal(unittest.TestCase):
             self.assertEqual(merge_watch.post_merge_watch([self.before, first, second, self.sample(13, rows=())], MERGE), [])
 
     def test_unreadable_signals_are_journaled_and_other_signals_still_count(self):
-        sample = self.sample(11, rows="unreadable", load=float("nan"), journal_write=None, pending=None, selftest="FAIL")
+        sample = self.sample(11, rows=[None], load=float("nan"), journal_write=None, selftest="FAIL")
         [event] = tick_health.journal.recent_rows(11)
         self.assertEqual(event["event"], "merge_health_unreadable")
         self.assertCountEqual(event["data"]["signals"], ["gate_runs", "builder_starts", "load", "journal_writes"])
@@ -83,7 +83,7 @@ class PostMergeHeal(unittest.TestCase):
         git("add", "health.py")
         git("commit", "-qm", "Healthy baseline")
         parent = git("rev-parse", "HEAD")
-        before = self.sample(9, parent, selftest=selftest())
+        before = self.sample(8, parent, selftest=selftest())
         git("switch", "-qc", "seed-failure")
         script.write_text("raise SystemExit(1)\n")
         git("commit", "-qam", "Seed failing selftest")
@@ -91,7 +91,7 @@ class PostMergeHeal(unittest.TestCase):
         git("merge", "--no-ff", "-qm", "Seed a bad merge", "seed-failure")
         sha = git("rev-parse", "HEAD")
         self.assertEqual(git("rev-parse", "HEAD^1"), parent)
-        after = self.sample(11, sha, selftest=selftest())
-        self.assertEqual(merge_watch.post_merge_watch([before, after], dict(sha=sha, parent=parent, ts=10)),
+        rows = [before, self.sample(9, parent, selftest="not-due"), self.sample(11, sha, selftest=selftest())]
+        self.assertEqual(merge_watch.post_merge_watch(rows, dict(sha=sha, parent=parent, ts=10)),
                          [dict(merge=sha, signal="selftest", before=True, after=False)])
         print(f"test-base {sha}: selftest PASS -> FAIL, regression on tick 1")
