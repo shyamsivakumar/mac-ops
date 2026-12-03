@@ -4,15 +4,18 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 
 TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
@@ -169,6 +172,60 @@ class Bucket:
         return True
 
 
+QUOTA_REFUSAL = re.compile(
+    r"spend limit|usage limit|quota (?:exhausted|exceeded)|insufficient_quota|exceeded your current quota|"
+    r"no credits remaining|credit balance|insufficient balance", re.I,
+)
+
+
+def _record_launch_refusal(job, reply):
+    import journal
+    from route import refusal_response
+
+    request = job.get("clientRequestId")
+    selection = job.get("modelSelection")
+    if not isinstance(selection, dict):
+        return
+    provider, model = selection.get("instanceId"), selection.get("model")
+    if not all(isinstance(value, str) and value for value in (request, provider, model)):
+        return
+    payload, status, reset = refusal_response(reply, time.time())
+    if status and 400 <= status < 500 and status not in (402, 403, 429):
+        return
+    error = payload.get("error")
+    message = error if isinstance(error, str) else json.dumps(error)
+    if QUOTA_REFUSAL.search(message):
+        kind = "quota_or_billing"
+    elif status == 429 or RATE_LIMIT.search(message):
+        kind = "rate_limit"
+    else:
+        return
+    identity = f"{provider}:{model}"
+    job_id = f"{request}:refused:{identity}"
+    fields = journal.parse_request_id(request)
+    workspace = job.get("workspaceStrategy")
+    base = workspace.get("baseRef") if isinstance(workspace, dict) else None
+    head = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
+    directory = Path(journal.journal_dir()).absolute()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "runner-refusals.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spool = directory.with_name(directory.name + ".spool")
+        def matches(row):
+            return (isinstance(row, dict) and row.get("event") == "job_ended" and row.get("head") == head
+                    and isinstance(data := row.get("data"), dict) and data.get("job_id") == job_id
+                    and data.get("outcome") == "refused")
+        if spool.is_file():
+            with closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='pending'").fetchone() and any(
+                        matches(json.loads(line)) for line, in db.execute("SELECT line FROM pending")):
+                    return
+        if not any(matches(row) for row in journal.recent_rows()):
+            journal.emit("job_ended", "orb_dispatch", repo=fields["repo"], ticket=fields["ticket"], pr=fields["pr"],
+                         head=head, model=model, data=dict(job_id=job_id, request=request, outcome="refused",
+                                                          kind=kind, provider=identity, reset=reset))
+
+
 class LiveRunner:
     def __init__(self, transport, status):
         self._call = transport
@@ -182,7 +239,13 @@ class LiveRunner:
         return self._call("t3_thread_read", {"threadId": handle, **options}, timeout=timeout)
 
     def start(self, job, **options):
-        return self._call("t3_thread_launch", job, **options)
+        code, reply = self._call("t3_thread_launch", job, **options)
+        if code and isinstance(reply, str):
+            try:
+                _record_launch_refusal(job, reply)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"runner refusal receipt unavailable ({type(exc).__name__})", file=sys.stderr)
+        return code, reply
 
     def send(self, handle=None, message=None, *, request_id=None, timeout=None, prepared=None):
         if prepared is not None:
