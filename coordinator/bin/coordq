@@ -888,10 +888,13 @@ def call(tool, args, rules=None, project=None):
     args = {key: value for key, value in args.items() if key != "taskType"}
     if tool == "t3_thread_send" and args.get("threadId"):
         unsettle_before_send(args["threadId"])
+    if (tool == "t3_thread_launch" and task_type in BUILD_TASK_TYPES + ("fix",)
+            and args["modelSelection"]["model"] == "default"):
+        return t3_call(tool, args, list_name=list_name, project=project, shadow_task_type=task_type)
     return t3_call(tool, args, list_name=list_name, project=project)
 
 
-def t3_call(tool, args, timeout=None, list_name="build", project=None):
+def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow_task_type=None):
     timeout = T3MCP_TIMEOUT if timeout is None else timeout
     refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
     if refusal:
@@ -903,7 +906,12 @@ def t3_call(tool, args, timeout=None, list_name="build", project=None):
         if routed is not None:
             return routed if isinstance(routed, tuple) else (0, json.dumps(routed))
     try:
-        run = subprocess.run([T3MCP, "call", tool, "-"], input=json.dumps(args),
+        payload = json.dumps(args)
+        if shadow_task_type is not None:
+            counts = getattr(_HARNESS_LAUNCH, "active_counts", LAST_ACTIVE_COUNTS)
+            route.shadow_default(shadow_task_type, args["modelSelection"]["model"], None,
+                                 request_id=args.get("clientRequestId"), active_counts=counts)
+        run = subprocess.run([T3MCP, "call", tool, "-"], input=payload,
                              capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 1, f"t3 call {tool} timed out after {timeout:g}s"
@@ -1579,10 +1587,12 @@ def _drain_loop(q_lock):
                                          or journal.emit("attempt_started", "coordq", **attempt["fields"]) is not None)
                 try:
                     _HARNESS_LAUNCH.on = bool(item.get("harness"))
+                    _HARNESS_LAUNCH.active_counts = active_counts
                     try:
                         code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
                     finally:
                         _HARNESS_LAUNCH.on = False
+                        del _HARNESS_LAUNCH.active_counts
                 except model_list.ModelsError as e:
                     call_err = e
                 except (OSError, subprocess.SubprocessError, ValueError) as e:

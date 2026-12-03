@@ -1,4 +1,5 @@
 {
+  "routerShadow": "on",
   "repos": {
     "shyamsivakumar/strategy-replay-workbench": {
       "key": "SRW",
