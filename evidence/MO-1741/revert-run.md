@@ -2,17 +2,17 @@
 
 `python3 -m unittest tests.test_merge_watch` ran against
 `11480e246273d8c1eee3cfe905fc4601e549f5ce` in a detached worktree with
-the new test module copied in. It exited 1.
+the new test module and its evidence fixture copied in. It exited 1.
 
 ```text
 AttributeError: module 'merge_watch' has no attribute 'revert_merge'
-FAILED (errors=5)
+FAILED (failures=1, errors=5)
 ```
 
 The same command on the change exited 0.
 
 ```text
-Ran 5 tests
+Ran 6 tests
 OK
 test-base: tick 1 detected the older bad SHA, PR #8 restored selftest, one auto_revert receipt
 ```
