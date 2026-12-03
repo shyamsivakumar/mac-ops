@@ -2608,9 +2608,11 @@ def gate_round_cap():
             result, _ = at_cap(34, none_line)
         exact("changed-file list could not be read" in result, True)
         exact(merged[-1], (30, heads[2]))
-        # Loop code keeps its hold: without the release label it merges
-        # nothing and one item asks Shyam to merge it.
-        with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.LOOP_HOLD):
+        # Loop code merges loose (Shyam 2026-12-03, no protected core); the hold
+        # comes back only when the config sets loopCodeHold, and then one item asks Shyam.
+        import tickets_config as _tc
+        with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.LOOP_HOLD), \
+             patch.object(_tc, "load", return_value={"loopCodeHold": True}):
             result, _ = at_cap(36, none_line)
         exact(result, "skip #36: gate PASS, loop code change, Shyam merges")
         exact(merged[-1], (30, heads[2]))
