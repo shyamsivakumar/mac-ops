@@ -2698,7 +2698,7 @@ def clip(text: str, width: int = 120) -> str:
 
 
 def read_bodies(
-    issues: list[dict], deadline: float
+    issues: list[dict], deadline: float, *, ticket_labels: dict[tuple[str, int], object] | None = None
 ) -> tuple[dict[tuple[str, int], str], list[str], dict[str, set[int]]]:
     """Return the board tickets' bodies, the repositories that failed and
     the open issue numbers of each repository.
@@ -2718,12 +2718,9 @@ def read_bodies(
         if repo and number:
             wanted.setdefault(repo, set()).add(number)
 
-    def read_one(repo: str) -> tuple[dict[int, str], set[int], str]:
-        """Return the bodies and the open numbers of one repository.
+    fields = "number,title,body,labels" if ticket_labels is not None else "number,title,body"
 
-        The empty string is the reason the text is unknown: a repository
-        whose list could not be read leaves its text unknown, and the
-        caller says so instead of reading it as empty."""
+    def read_one(repo: str) -> tuple[dict[int, dict], str]:
         try:
             raw = run(
                 [
@@ -2737,7 +2734,7 @@ def read_bodies(
                     "--limit",
                     str(ISSUE_LIMIT),
                     "--json",
-                    "number,title,body",
+                    fields,
                 ],
                 GH_TIMEOUT,
                 deadline,
@@ -2745,34 +2742,25 @@ def read_bodies(
             )
         except (RepoError, ValueError) as exc:
             emit(f"overnight: {repo}: {exc}", err=True)
-            return {}, set(), str(exc)
+            return {}, str(exc)
         if raw is None:
-            return {}, set(), "the open issue list could not be read"
+            return {}, "the open issue list could not be read"
         try:
             rows = json.loads(raw)
         except ValueError as exc:
             emit(f"overnight: {repo}: {exc}", err=True)
-            return {}, set(), str(exc)
+            return {}, str(exc)
         if not isinstance(rows, list):
-            return {}, set(), "the open issue list did not return a list"
+            return {}, "the open issue list did not return a list"
         if len(rows) >= ISSUE_LIMIT:
             emit(
                 f"overnight: {repo}: the open issue list was cut off at "
                 f"{ISSUE_LIMIT}, so the ticket text is not known",
                 err=True,
             )
-            return {}, set(), "the open issue list was cut off"
-        found: dict[int, str] = {}
-        numbers: set[int] = set()
-        for row in rows:
-            number = row.get("number")
-            if isinstance(number, int):
-                numbers.add(number)
-                if number in wanted[repo]:
-                    found[number] = (row.get("body") or "") + "\n" + (
-                        row.get("title") or ""
-                    )
-        return found, numbers, ""
+            return {}, "the open issue list was cut off"
+        return {row["number"]: row for row in rows
+                if isinstance(row, dict) and isinstance(row.get("number"), int)}, ""
 
     # The repositories are read at the same time: one stalled repository
     # must not cost the tick a timeout for every repository in turn.
@@ -2781,13 +2769,16 @@ def read_bodies(
             repo: pool.submit(read_one, repo) for repo in sorted(wanted)
         }
         for repo, future in futures.items():
-            found, numbers, reason = future.result()
+            rows, reason = future.result()
             if reason:
                 unread.append(repo)
                 continue
-            for number, text in found.items():
-                bodies[(repo, number)] = text
-            open_numbers[repo] = numbers
+            for number, row in rows.items():
+                if ticket_labels is not None:
+                    ticket_labels[(repo, number)] = row.get("labels")
+                if number in wanted[repo]:
+                    bodies[(repo, number)] = (row.get("body") or "") + "\n" + (row.get("title") or "")
+            open_numbers[repo] = set(rows)
     return bodies, unread, open_numbers
 
 
@@ -3970,6 +3961,8 @@ def collect_items(
     drops: list[tuple[dict, str]],
     receipts: dict[str, str],
     budget: dict | None = None,
+    *,
+    ticket_labels: dict[tuple[str, int], object] | None = None,
 ) -> dict:
     """Return the board's items in the order the shift works them.
 
@@ -4374,12 +4367,33 @@ def collect_items(
             gate_live=gate.get("threadId") in live["ids"], builder_live=builder in live["ids"],
             repo=repo if (not unread or build_here) else None,
             scope_failed=lane_driver.scope_refused(repo, number, item["head"], queue_state))
+        action_reason = state.replace("-", " ")
+        ticket_note = ""
+        if ticket_labels is not None:
+            refs = [int(ref) for ref in re.findall(r"\bRefs #(\d+)", pull.get("body") or "")]
+            if refs:
+                candidates = [ref for ref in refs if (repo, ref) in ticket_labels] or refs
+                ticket = candidates[0]
+                if len(candidates) > 1:
+                    ticket = next((ref for ref in candidates if builder_thread(receipts, repo, ref)[0]), ticket)
+                labels = ticket_labels.get((repo, ticket))
+                if not isinstance(labels, list) or any(
+                    not isinstance(label, dict) or not isinstance(label.get("name"), str) for label in labels
+                ):
+                    ticket_note = f"; ticket #{ticket} was unreadable"
+                else:
+                    hold = next((label["name"] for label in labels if lane_driver.issue_held({"labels": [label]})), "")
+                    if hold:
+                        state, action, issue = "held", "none", ticket
+                        action_reason = f"held: ticket #{ticket} is {hold}"
         if verdict == "FAIL" and action == "fix":
+            if ticket_note:
+                item["actionReason"] = (item["actionReason"] or action_reason) + ticket_note
             item.update(state=state, updatedAt=pull.get("updatedAt") or "",
                         builderLive=builder in live["ids"], gateThreadLive=gate.get("threadId") in live["ids"],
                         builder={"threadId": builder, "attempt": attempt, "live": builder in live["ids"]})
             continue
-        item.update(state=state, action=action, actionReason=state.replace("-", " "), updatedAt=pull.get("updatedAt") or "",
+        item.update(state=state, action=action, actionReason=action_reason + ticket_note, updatedAt=pull.get("updatedAt") or "",
                     builderLive=builder in live["ids"], gateThreadLive=gate.get("threadId") in live["ids"], issue=issue, builder={"threadId": builder, "attempt": attempt, "live": builder in live["ids"]}, gate=gate)
         item["actionCommand"] = ""
         if action == "gate":
@@ -5975,7 +5989,8 @@ def cmd_board(args: argparse.Namespace) -> int:
             err=True,
         )
         return 1
-    bodies, unread, open_numbers = read_bodies(issues, deadline)
+    ticket_labels: dict[tuple[str, int], object] = {}
+    bodies, unread, open_numbers = read_bodies(issues, deadline, ticket_labels=ticket_labels)
     decisions_path, lines = read_decisions()
     problems: list[str] = []
     if not lines:
@@ -5999,7 +6014,7 @@ def cmd_board(args: argparse.Namespace) -> int:
         return 1
     receipts, receipt_error = read_receipts()
     result = collect_items(
-        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget
+        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget, ticket_labels=ticket_labels
     )
     if result.get("pr_error"):
         emit(f"overnight: REFUSED: {result['pr_error']}", err=True)
