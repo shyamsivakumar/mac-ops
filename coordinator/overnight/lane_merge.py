@@ -310,12 +310,19 @@ def settle_merged_prs(repo, ledger):
 
 
 def merge_candidates(repo, ledger):
+    import request_id
+
     receipts = stall_receipts()
     for key, thread in sorted(receipts.items()):
-        found = re.fullmatch(r"gate:(.+)#(\d+):([0-9a-f]{40})", key)
-        if (found and found[1] == repo and receipts.get(f"brief:{thread}") == "lane-merges"
-                and f"merge-pass:{key[5:]}:{thread}" not in ledger):
-            yield int(found[2]), found[3], thread, receipts.get(f"base:{thread}")
+        if not key.startswith("gate:") or receipts.get(f"brief:{thread}") != "lane-merges":
+            continue
+        gate_id = request_id.parse(key)
+        if (gate_id.kind != "gate" or gate_id.repo != repo
+                or key != request_id.gate(repo, gate_id.pr, gate_id.head)):
+            continue
+        settled = f"merge-pass:{repo}#{gate_id.pr}:{gate_id.head}:{thread}"
+        if settled not in ledger:
+            yield gate_id.pr, gate_id.head, thread, receipts.get(f"base:{thread}")
 
 
 def merge_pass(repo, ledger):
