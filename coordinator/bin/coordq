@@ -1552,6 +1552,22 @@ def drain():
         return _drain_loop(q_lock)
 
 
+def _gate_receipt_fields(args):
+    request = args.get("clientRequestId") or ""
+    message = args.get("message", "")
+    if not isinstance(request, str) or not isinstance(message, str):
+        return {}
+    parts = request.split(":", 3)
+    if len(parts) < 3 or parts[0] not in ("gate", "vote") or not parts[2]:
+        return {}
+    from gate_policy import brief_base, brief_merger
+
+    fields = {"base:": brief_base(message, parts[2])}
+    if parts[0] == "gate":
+        fields["brief:"] = brief_merger(message)
+    return fields
+
+
 def _drain_loop(q_lock):
     from orb_dispatch import live_runner
 
@@ -1718,6 +1734,8 @@ def _drain_loop(q_lock):
                 item.update(attempts=MAX_ATTEMPTS, last_error=f"claims: {exc}")
                 save(queue)
                 continue
+        if item["tool"] == "t3_thread_launch" and "base:" not in item:
+            item.update(_gate_receipt_fields(item["args"]))
         reservation = str(item["id"])
         keys = [f"{reservation}:pre:{time.time_ns()}:{i}" for i in range(len(steps) - 1)] + [reservation]
         for key, step in zip(keys, steps):
@@ -1870,17 +1888,15 @@ def _drain_loop(q_lock):
                         receipts = json.load(f)
                 receipts[request_id] = thread_id
                 if steps[-1]["args"].get("modelSelection"): receipts["model:" + thread_id] = steps[-1]["args"]["modelSelection"]
+                if request_id.startswith(("gate:", "vote:")) and "base:" in item:
+                    receipts["base:" + thread_id] = item["base:"]
                 if request_id.startswith("gate:"):
                     receipts[":".join(request_id.split(":")[:3])] = thread_id
-                    from gate_policy import brief_base, brief_merger
-                    receipts["base:" + thread_id] = brief_base(item["args"].get("message", ""), request_id.split(":")[2])
-                    receipts["brief:" + thread_id] = brief_merger(item["args"].get("message", ""))
+                    if "brief:" in item:
+                        receipts["brief:" + thread_id] = item["brief:"]
                     if item.get("voters"):
                         receipts["voters:" + thread_id] = item["voters"]
                     record_gate_builder_models(receipts, thread_id, item)
-                elif request_id.startswith("vote:"):
-                    from gate_policy import brief_base
-                    receipts["base:" + thread_id] = brief_base(item["args"].get("message", ""), request_id.split(":")[2])
                 with open(receipts_path + ".tmp", "w") as f:
                     json.dump(receipts, f)
                 os.replace(receipts_path + ".tmp", receipts_path)
@@ -5540,6 +5556,7 @@ def cmd_gatekeep(a):
                 for ballot in ballots:
                     items.append({"id": queue["next"], "tool": "t3_thread_launch", "args": ballot,
                                   "title": ballot["title"], "priority": 5000, "builderModels": builders,
+                                  **_gate_receipt_fields(ballot),
                                   **({"arm": gate_arm} if gate_arm else {})})
                     queue["next"] += 1
                 item = items[0]
