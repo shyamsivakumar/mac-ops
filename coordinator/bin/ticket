@@ -201,13 +201,17 @@ def gh_json(args, fresh=False, optional=False):
     return gh_gateway.decode_json(gh(args, fresh=fresh, optional=optional))
 
 
-def t3_call(tool, args):
+def t3_call(tool, args, *, runner_read=False):
+    job = tool == "t3_thread_read"
+    command = [T3MCP, "call", tool, "-"]
+    if runner_read:
+        command = [COORDQ, "runner", "read", "job" if job else "list", "-"]
     try:
-        result = run([T3MCP, "call", tool, "-"], CALL_TIMEOUT, json.dumps(args))
+        result = run(command, CALL_TIMEOUT, json.dumps(args))
     except subprocess.TimeoutExpired:
         raise Refuse(f"t3 call {tool} timed out after {CALL_TIMEOUT}s")
     if result.returncode != 0:
-        if tool == "t3_thread_read":
+        if job:
             try:
                 errors = json.loads(result.stderr)
                 missing = any(json.loads(e["text"]).get("code") == "thread_not_found"
@@ -1502,6 +1506,17 @@ def cell_scope(root):
     return for_files
 
 
+def runner_enabled():
+    try:
+        return tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError):
+        return False
+
+
+def builder_reader():
+    return partial(t3_call, runner_read=True) if runner_enabled() else t3_call
+
+
 def active_builder_requests(project_id, scopes):
     def data(name, default):
         try:
@@ -1517,6 +1532,15 @@ def active_builder_requests(project_id, scopes):
         receipts = data("dispatch-receipts.json", {})
         if not queued and not receipts and not scopes:
             return set()
+        if runner_enabled():
+            query = {"project": project_id, "receipts": receipts}
+            reply = run([COORDQ, "runner", "read", "requests", "-"], CALL_TIMEOUT, json.dumps(query))
+            if reply.returncode:
+                raise Refuse(f"coupled cell check: {reply.stderr.strip()}")
+            requests = json.loads(reply.stdout)
+            if not isinstance(requests, list) or any(not isinstance(key, str) for key in requests):
+                raise ValueError("invalid runner activity")
+            return queued | set(requests)
         args = {"projectId": project_id, "statuses": LIVE_STATUSES, "limit": 100, "includeSubagents": False}
         live = set()
         while True:
@@ -1531,7 +1555,7 @@ def active_builder_requests(project_id, scopes):
                 raise Refuse("coupled cell check: builder list pagination did not advance")
             args["cursor"] = cursor
         return queued | {request for request, thread in receipts.items() if isinstance(thread, str) and thread in live}
-    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired) as exc:
         raise Refuse(f"coupled cell check: cannot read builder activity ({exc})") from exc
 
 
@@ -1724,7 +1748,7 @@ def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", pre
 
 def live_ticket_thread(repo, settings, key, locks, preview):
     reason = locks.enter_context(repo_builder_slot(
-        repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
+        repo, settings, Path(QUEUE_DIR) / "queue.json", builder_reader(),
         ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=preview,
     ))
     if reason:
@@ -1856,7 +1880,7 @@ def assert_not_active(cfg, t, ledger):
     if queued:
         raise Refuse(f"already started: queued as coordq #{queued[0]['id']}")
     for attempt in prior:
-        thread = thread_for_attempt(cfg, t, [attempt])
+        thread = thread_for_attempt(cfg, t, [attempt], admission=True)
         if thread is None:
             continue
         if thread["status"] in LIVE_STATUSES:
@@ -2133,7 +2157,8 @@ def build_start(cfg, t, attempt, issue):
     title_rest = t["title"][len(t["key"]):].lstrip(" ·-:·").strip()
     title = f"{t['key']} · {title_rest}"
     priority = COORDQ_PRIORITY[int(t["priority"])] if t["priority"] else NO_PRIORITY
-    command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(priority)]
+    start = ["runner", "start"] if cfg.get("RUNNER_PORT") is True else ["start"]
+    command = [COORDQ, *start, json.dumps(payload), "--title", title, "--priority", str(priority)]
     return request_id, command, payload
 
 
@@ -2725,7 +2750,7 @@ def cmd_gate(a):
     print(result.stdout.strip())
 
 
-def thread_for_attempt(cfg, t, ledger):
+def thread_for_attempt(cfg, t, ledger, *, admission=False):
     prior = sorted(intents(ledger), key=lambda e: e["attempt"])
     if not prior:
         return None
@@ -2738,7 +2763,8 @@ def thread_for_attempt(cfg, t, ledger):
     thread_id = receipts.get(f"ticket:{t['repo']}#{t['number']}:a{latest['attempt']}")
     if not thread_id:
         return None
-    result = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 1})
+    read = builder_reader() if admission else t3_call
+    result = read("t3_thread_read", {"threadId": thread_id, "limit": 1})
     thread = result["thread"]
     if thread["threadId"] != thread_id:
         raise Refuse("thread identity mismatch")
