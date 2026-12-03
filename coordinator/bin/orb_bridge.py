@@ -190,15 +190,12 @@ def place(project, live_local, load):
 
         policy = settings.get("placement", {})
         pins = policy.get("localRepos", []) if isinstance(policy, dict) else None
-        providers = policy.get("providers", {}) if isinstance(policy, dict) else None
-        if (not isinstance(pins, list) or any(not isinstance(name, str) or not name.strip() for name in pins)
-                or not isinstance(providers, dict) or any(not isinstance(value, str) for value in providers.values())):
+        if not isinstance(pins, list) or any(not isinstance(name, str) or not name.strip() for name in pins):
             return _log_placement("local", "placement config unread")
         repo = project.get("repositoryIdentity")
         identities = [project.get(key) for key in ("id", "title", "workspaceRoot")]
         identities.append(repo.get("displayName") if isinstance(repo, dict) else None)
-        manifests = {name: {"workspace": workspace, "provider": providers.get(name)}
-                     for name, workspace in (("local", "local"), (overflow, "remote"))}
+        manifests = {"local": {"workspace": "local"}, overflow: {"workspace": "remote"}}
         try:
             slots = local_slots()
         except OverflowError:

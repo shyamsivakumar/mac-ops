@@ -80,15 +80,16 @@ class RoutePlacementTests(unittest.TestCase):
         observed = {"event": "route_observed", "data": {"provider": "overflow", "demand": 2, "success": True}}
         self.assertEqual(route.place({}, manifests, **load, rows=[observed], active_counts={"overflow:work": 2})[0], "t3")
 
-    def test_switched_bridge_reads_learned_provider_resets(self):
+    def test_bridge_placement_does_not_change_across_provider_reset(self):
         self.config.write_text('{"RUNNER_PORT": true, "placement": {"providers": {"amp": "overflow"}}}')
         reset = {"kind": "reset", "at": 11, "provider": "overflow"}
-        with patch.object(route, "signals", return_value=[reset]) as signals, patch.object(route.time, "time", return_value=10):
-            self.assertEqual(bridge.place(self.project, 4, 0.0), "local")
-        signals.assert_called_once()
-        self.logged.assert_called_with("local", "learned provider pressure")
-        with patch.object(route, "signals", side_effect=OSError("fixture unavailable")):
-            self.assertEqual(bridge.place(self.project, 4, 0.0), "amp")
+        with patch.object(route, "signals", return_value=[reset]) as signals:
+            with patch.object(route.time, "time", return_value=10):
+                before = bridge.eligible(self.project, live_local=4, load=0.0)
+            with patch.object(route.time, "time", return_value=12):
+                after = bridge.eligible(self.project, live_local=4, load=0.0)
+        self.assertEqual((before, after), (True, True))
+        signals.assert_not_called()
 
 
 class PlacementQueueProof(unittest.TestCase):
