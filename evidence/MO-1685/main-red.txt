@@ -1,0 +1,3 @@
+FAIL: test_zero_pauses_builders_without_an_error (tests.test_ios_one_builder_proof.IOSOneBuilderProof)
+AssertionError: 'builders are paused on this Mac (maxBuilders=0)' not found in 'refused: cannot read live builder activity for shyamsivakumar/openscan (maxBuilders must be a positive integer)\n'
+FAILED (failures=1)

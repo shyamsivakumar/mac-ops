@@ -1688,8 +1688,9 @@ def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", pre
         reason = None
         try:
             if maximum is not None:
-                if type(maximum) is not int or maximum < 1:
-                    raise ValueError("maxBuilders must be a positive integer")
+                # 0 is a pause: no builders for this repo on this Mac (gates and merges still run).
+                if type(maximum) is not int or maximum < 0:
+                    raise ValueError("maxBuilders must be a non-negative integer")
                 if not preview:
                     queue_path.parent.mkdir(parents=True, exist_ok=True)
                     lock = locks.enter_context(queue_path.with_name(f"builders-{settings['key']}.lock").open("a"))
@@ -1708,7 +1709,9 @@ def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", pre
                           if row.get("projectId", settings["projectId"]) == settings["projectId"]
                           and not _review_slot(row)}
                 occupied = len(active | pending)
-                if occupied >= maximum:
+                if maximum == 0:
+                    reason = f"{repo} builders are paused on this Mac (maxBuilders=0)"
+                elif occupied >= maximum:
                     reason = f"{repo} maxBuilders={maximum} reached ({occupied} live or queued builders)"
         except BlockingIOError:
             reason = f"{repo} builder admission is busy"
