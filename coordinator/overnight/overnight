@@ -169,6 +169,7 @@ import alarms
 import gh_gateway
 import orb_bridge
 import stall
+from tickets_config import load as load_tickets, path as config_path
 
 from typing import NoReturn
 
@@ -637,26 +638,9 @@ def plural(count: int, one: str, many: str) -> str:
     return one if count == 1 else many
 
 
-def config_path() -> Path:
-    """Return the coordinator's board config.
-
-    The checkout layout and the installed layout both resolve: the script
-    sits in `coordinator/overnight/` next to `coordinator/config/`, and the
-    installer copies the config to `~/.coordinator/`."""
-    here = Path(__file__).resolve().parent
-    for candidate in (
-        here.parent / "config" / "tickets.json",
-        Path.home() / ".coordinator" / "tickets.json",
-    ):
-        if candidate.is_file():
-            return candidate
-    die("tickets.json not found next to the module or in ~/.coordinator")
-
-
 def load_config() -> dict:
     try:
-        with open(config_path()) as stream:
-            return json.load(stream)
+        return load_tickets()
     except (OSError, ValueError) as exc:
         die(f"cannot read the board config: {exc}")
 
