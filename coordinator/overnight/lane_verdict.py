@@ -43,8 +43,9 @@ def gatekeep_gave_up(repo, number, head):
 
 
 def gate_in_flight(thread_id, reader=None):
-    from lane_merge import job_query
-    status = ((reader or read_thread)(job_query(thread_id), {}).get("thread") or {}).get("status")
+    from lane_merge import job_query, runner_reader
+    read = reader or runner_reader(run, COORDQ, thread_gone) or read_thread
+    status = (read(job_query(thread_id), {}).get("thread") or {}).get("status")
     return status in ("running", "queued", "starting", "preparing")
 
 
