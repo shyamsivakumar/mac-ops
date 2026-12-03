@@ -6,6 +6,10 @@ The command exited 1 on `origin/main` at
 `1c63970bd7880ba3ba3e2835639054cc73ee7960` with
 `ModuleNotFoundError: No module named 'tests.test_post_merge_heal'`.
 
+The same test module run in a detached worktree at that commit also
+exited 1. All four cases raised
+`AttributeError: module 'tick_health' has no attribute 'merge_health_tick'`.
+
 The command passed on the detector branch.
 
 ```text
