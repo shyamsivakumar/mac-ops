@@ -1733,7 +1733,7 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_
         raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
     if reasons:
         raise Refuse("text blockers: " + "; ".join(reasons))
-    if check_live is not None:
+    if check_live is not None and rcfg.get("projectId"):
         check_live(repo, rcfg, t["key"])
     overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
     if overlaps:
