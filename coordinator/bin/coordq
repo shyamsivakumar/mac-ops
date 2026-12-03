@@ -30,6 +30,7 @@ import gate_vote
 import gh_gateway
 import journal
 import coord_logs
+import request_id
 
 # Every gh call here goes through the helper, and the helper uses this
 # module's launcher, so a test that replaces `subprocess` still sees them.
@@ -80,6 +81,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
+from orb_dispatch import live_runner
 import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
@@ -273,12 +275,14 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
               if step["tool"] == "t3_thread_launch"}
     waiting = {item["id"] for item in queue["items"]}
     retry = {key for key, record in attempts.items() if record.get("outcome")}
+    use_events = live_runner(_read_transport) is not None
     finished, changed = set(), False
     for key, record in attempts.items():
         if key in retry or (snapshot is not None and snapshot.get(key) != record):
             continue
         thread = record.get("thread") or LAST_ACTIVE_REQUESTS.get(key)
-        status = statuses.get(record.get("run")) if record.get("send") else statuses.get(thread)
+        receipt = statuses.get((key, record["fields"].get("head"))) if record.get("runnerJob") else None
+        status = receipt or statuses.get(record.get("run") if record.get("send") else thread)
         if record.get("claim") and (record["fields"]["item"] in waiting or status not in TERMINAL_STATUSES
                                     and not record.get("rejected")):
             now = time.time()
@@ -298,9 +302,11 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
         outcome = status
         if outcome is None and record.get("rejected") and key not in queued and (record.get("send") or not thread):
             outcome = "failed"
-        if (not record.get("send") and thread in active) or outcome not in TERMINAL_STATUSES:
+        if (not receipt and not record.get("send") and thread in active) or outcome not in TERMINAL_STATUSES:
             continue
         record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
+        if receipt:
+            record["jobEnded"] = True
         finished.add(key)
     if finished:
         save(queue)
@@ -308,14 +314,18 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
     receipts = launch_events(review) if review else set()
     for key in retry | finished:
         record = attempts[key]
-        if (key, "attempt_ended") not in receipts:
-            if not (record.get("logged") or (key, "attempt_started") in receipts):
-                if not journal.emit("attempt_started", "coordq", **record["fields"]):
-                    continue
-            if not journal.emit("attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
-                                thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
+        needs_attempt_end = (key, "attempt_ended") not in receipts
+        if needs_attempt_end and not (record.get("logged") or (key, "attempt_started") in receipts):
+            if not journal.emit("attempt_started", "coordq", **record["fields"]):
                 continue
-        if record.get("runnerJob") and not record_runner_completion(key, record, key in retry):
+        needs_job_end = record.get("runnerJob") and not record.get("jobEnded")
+        if use_events and needs_job_end and not record_runner_completion(key, record, key in retry):
+            continue
+        if needs_attempt_end and not journal.emit(
+                "attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
+                thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
+            continue
+        if not use_events and needs_job_end and not record_runner_completion(key, record, key in retry):
             continue
         if record.get("claim"):
             try:
@@ -1077,10 +1087,22 @@ def orb_project(project_id):
         return {}
 
 
+def _read_transport(tool, args, *, timeout=None):
+    return call(tool, args) if timeout is None else t3_call(tool, args, timeout=timeout)
+
+
 def live():
-    code, out = call("t3_thread_list", {"allProjects": True, "limit": 1, "statuses": LIVE_STATUSES,
-                                        "includeSubagents": False})
-    return json.loads(out)["total"] if code == 0 else None
+    args = {"allProjects": True, "limit": 1, "statuses": LIVE_STATUSES, "includeSubagents": False}
+    runner = live_runner(_read_transport)
+    if runner is None:
+        code, out = call(BOARD_READS[0], args)
+        return json.loads(out)["total"] if code == 0 else None
+    try:
+        code, out = runner.read(**args)
+        total = json.loads(out)["total"] if code == 0 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return total if type(total) is int and total >= 0 else None
 
 
 def tool_for(args):
@@ -1131,6 +1153,9 @@ LAST_ACTIVE_REQUESTS = {}
 def active_thread_ids(project_id=None, statuses=LIVE_STATUSES):
     ids = set()
     counts = collections.Counter()
+    runner = live_runner(_read_transport)
+    requests = {} if runner is not None else LAST_ACTIVE_REQUESTS
+    strict_page = runner is not None or project_id is not None
     LAST_ACTIVE_REQUESTS.clear()
     cursor = None
     while True:
@@ -1138,16 +1163,19 @@ def active_thread_ids(project_id=None, statuses=LIVE_STATUSES):
         args.update({"allProjects": True} if project_id is None else {"projectId": project_id})
         if cursor is not None:
             args["cursor"] = cursor
-        code, out = call("t3_thread_list", args)
+        code, out = runner.read(**args) if runner is not None else call(BOARD_READS[0], args)
         if code:
             raise RuntimeError("cannot read active thread IDs")
         result = json.loads(out)
-        if project_id is not None and not isinstance(result["threads"], list):
+        if strict_page and not isinstance(result["threads"], list):
             raise ValueError("invalid runner activity page")
         for row in result["threads"]:
-            ids.add(row["threadId"])
+            handle = row["threadId"]
+            if runner is not None and (not isinstance(handle, str) or not handle):
+                raise ValueError("invalid runner activity handle")
+            ids.add(handle)
             if isinstance(row.get("clientRequestId"), str):
-                LAST_ACTIVE_REQUESTS[row["clientRequestId"]] = row["threadId"]
+                requests[row["clientRequestId"]] = handle
             ident = model_list.identity({"instanceId": row.get("providerInstanceId"), "model": row.get("model")})
             if ident:
                 counts[ident] += 1
@@ -1155,20 +1183,24 @@ def active_thread_ids(project_id=None, statuses=LIVE_STATUSES):
         if next_cursor is None:
             LAST_ACTIVE_COUNTS.clear()
             LAST_ACTIVE_COUNTS.update(counts)
+            LAST_ACTIVE_REQUESTS.update(requests)
             return ids
-        if ((project_id is not None and (type(next_cursor) is not int or next_cursor <= 0 or not result["threads"]))
+        if ((strict_page and (type(next_cursor) is not int or next_cursor <= 0 or not result["threads"]))
                 or (cursor is not None and next_cursor <= cursor)):
             raise RuntimeError("active thread pagination did not advance")
         cursor = next_cursor
 
 
 def thread_status(thread_id, timeout=None, *, run_id=None):
-    args = {"threadId": thread_id, "limit": 1}
+    def read_special(handle):
+        return orb_bridge.read_thread(handle, timeout=timeout or T3MCP_TIMEOUT)
+
+    runner = live_runner(_read_transport, status=read_special)
     if orb_bridge.is_amp_thread(thread_id):
-        result = orb_bridge.read_thread(thread_id, timeout=timeout or T3MCP_TIMEOUT)
+        result = runner.read(thread_id, status_only=True) if runner is not None else read_special(thread_id)
     else:
-        code, out = (call("t3_thread_read", args) if timeout is None
-                     else t3_call("t3_thread_read", args, timeout=timeout))
+        code, out = (runner.read(thread_id, limit=1, timeout=timeout) if runner is not None else
+                     _read_transport(BOARD_READS[1], {"threadId": thread_id, "limit": 1}, timeout=timeout))
         if code:
             raise RuntimeError(f"cannot read thread {thread_id}")
         result = json.loads(out)
@@ -1387,9 +1419,22 @@ def launch_statuses(queue, live_ids, known=()):
         if not thread or thread in live_ids:
             continue
         statuses[thread] = thread_status_or_none(thread)
+    attempts = queue.get(LAUNCH_ATTEMPTS) or {}
+    jobs = {key: record["fields"].get("head") for key, record in attempts.items()
+            if record.get("runnerJob") and not record.get("outcome")}
+    if jobs and live_runner(_read_transport) is not None:
+        outcomes = {"finished": "completed", "failed": "failed", "early_end": "failed", "stopped": "interrupted"}
+        for row in journal.recent_rows():
+            if not isinstance(row, dict) or row.get("event") != "job_ended" or not isinstance(data := row.get("data"), dict):
+                continue
+            job, outcome = data.get("job_id"), data.get("outcome")
+            if (isinstance(job, str) and job in jobs and "head" in row and jobs[job] == row["head"]
+                    and isinstance(outcome, str) and outcome in outcomes):
+                statuses[(job, jobs[job])] = outcomes[outcome]
     deadline = time.monotonic() + 3
-    pending = sorted((queue.get(LAUNCH_ATTEMPTS) or {}).values(), key=lambda record: record.get("checked", 0))
-    for record in pending:
+    for key, record in sorted(attempts.items(), key=lambda pair: pair[1].get("checked", 0)):
+        if key in jobs and (key, jobs[key]) in statuses:
+            continue
         thread = record.get("thread")
         run_id = record.get("run")
         if not thread or record.get("outcome") or record.get("send") and not run_id:
@@ -1536,7 +1581,6 @@ def drain():
 
 
 def _drain_loop(q_lock):
-    from orb_dispatch import live_runner
 
     statuses = {}
     launched_models = {}
@@ -2036,9 +2080,6 @@ def held_merge(action_key, title, rows, keys):
     return None
 
 
-GATE_KEY = re.compile(r"gate:([^#\s]+)#(\d+):([0-9a-f]{40})(?::.*)?", re.IGNORECASE)
-
-
 def live_holds(rows):
     return [row for row in rows
             if isinstance(row, dict) and row.get("event") == "merge_held"
@@ -2051,13 +2092,15 @@ def held_gate_thread(thread, receipts, rows):
         return None
     holds = live_holds(rows)
     for key, value in receipts.items():
-        match = GATE_KEY.fullmatch(key) if isinstance(key, str) else None
-        if match is None or value != thread:
+        if value != thread:
             continue
-        repo, number, head = match.group(1).lower(), str(int(match.group(2))), match.group(3).lower()
+        gate_id = request_id.parse(key)
+        if gate_id.kind != "gate":
+            continue
+        repo, number = gate_id.repo.lower(), str(gate_id.pr)
         for row in holds:
             if (row["repo"].lower() == repo and str(row.get("pr")) == number
-                    and row["head"].lower() == head):
+                    and row["head"].lower() == gate_id.head):
                 return f"{row['repo']}#{number}", row["data"]["reason"]
     return None
 
@@ -4924,6 +4967,7 @@ def gate_candidates(config, rounds=None):
     request alone and runs it through the same checks as the full scan.
     """
     only = config.get("only")
+    receipt_only = config.get("receiptOnly", False)
     def read_login():
         login_run = gh_gateway.run(["gh", "api", "user", "--jq", ".login"],
                                    timeout=40, limit=FLOOR)
@@ -4931,21 +4975,42 @@ def gate_candidates(config, rounds=None):
             raise RuntimeError("cannot identify authenticated GitHub user")
         return login_run.stdout.strip()
 
-    login = gh_gateway.cached_login(DIR, read_login)
     receipts = load_receipts()
     queue = load()
     rounds = rounds or {}
     skipped = set()
+    def has_receipt(repo, pr):
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int or not isinstance(pr.get("head"), dict):
+            return False
+        key = f"gate:{repo}#{pr['number']}:{pr['head'].get('sha')}"
+        if receipts.get(retarget_key(key, pr, receipts)) or lane_gated(receipts, key):
+            return True
+        refs = pr_ticket_refs(pr.get("title"), pr.get("body"), repo)
+        return any(recorded_builder(receipts, repo, issue) for issue in refs)
+
     def read_pulls(repo):
+        endpoint = f"repos/{repo}/pulls?state=open&per_page=100"
         try:
+            if not receipt_only:
+                return (gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True) if only else gh_json(endpoint)), None
             if only:
-                return gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True), None
-            return gh_json(f"repos/{repo}/pulls?state=open&per_page=100"), None
+                numbers = [only[1]]
+            else:
+                # The cached list supplies numbers only. All gate decisions use fresh PRs.
+                hint = gh_gateway.cached(["gh", "api", "--paginate", "--slurp", endpoint], allow_stale=True)
+                numbers = dict.fromkeys(pr["number"] for page in json.loads(hint or "[]") if isinstance(page, list)
+                                        for pr in page if has_receipt(repo, pr) and not pr.get("draft"))
+            rows = []
+            for number in numbers:
+                try:
+                    rows.extend(gh_json(f"repos/{repo}/pulls/{number}", fresh=True))
+                except (GhReadError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(stamped(f"defer {repo}#{number}: {error}"), file=sys.stderr)
+            return [pr for pr in rows if has_receipt(repo, pr)], None
         except Exception as e:
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
-    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     cap_decisions = {}
 
     def _eval_round_cap(repo, pr):
@@ -5007,8 +5072,16 @@ def gate_candidates(config, rounds=None):
         return not ((key in queue.get("gatedHeads", {}) or lane_gated(receipts, key))
                     and gate_thread_to_judge(queue, key, receipts) is None)
 
-    with timed("pr_list"), ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
-        pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    with timed("pr_list"):
+        if receipt_only:
+            pulls = {repo: read_pulls(repo) for repo in scanned}
+            if not any(rows or error for rows, error in pulls.values()):
+                return
+        else:
+            with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+                pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    login = gh_gateway.cached_login(DIR, read_login)
+    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     targets = []
     for repo in config["repos"]:
         if repo in pulls:
@@ -5023,7 +5096,7 @@ def gate_candidates(config, rounds=None):
                 if active_pr(repo, pr):
                     targets.append((repo, pr))
     with timed("pr_reads"):
-        prefetched = prefetch_gate_reads(targets)
+        prefetched = None if receipt_only else prefetch_gate_reads(targets)
     for repo, settings in config["repos"].items():
         if repo not in pulls:
             continue
@@ -5193,20 +5266,31 @@ def gate_candidates(config, rounds=None):
 
 
 def cmd_gatekeep(a):
-    recovery = getattr(a, "recovery", None)
     with open(a.config) as f:
         config = json.load(f)
-    # The gate is an optional read: below the shared floor it waits for the
-    # quota instead of spending the last calls and stalling every caller.
+    only = parse_ref(a.pr) if getattr(a, "pr", None) else None
+    if only and only[0] not in config["repos"]:
+        die(f"refused: {only[0]} is not on the board")
     remaining = gh_gateway.remaining_or_none()
-    if remaining and min(remaining.values()) < FLOOR:
-        print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
-        return
+    if remaining and gh_gateway.below_floor(FLOOR, remaining=remaining):
+        repos = {repo: settings for repo, settings in config["repos"].items()
+                 if merge_mode(repo, {**settings, "merge": None}) != "ascend"}
+        endpoint = f"repos/{only[0] if only else GATE_TRUST_REPO}/pulls"
+        evidence = {"caller_name": "coordq", "journal_rows": journal.recent_rows}
+        if (not repos or (only and only[0] not in repos)
+                or gh_gateway.priority(["gh", "api", endpoint + "/1"], **evidence)
+                <= gh_gateway.priority(["gh", "api", endpoint], **evidence)):
+            print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
+            return
+        with gh_gateway.priority_reads():
+            return gatekeep_run(a, {**config, "repos": repos, "receiptOnly": True}, only)
+    return gatekeep_run(a, config, only)
+
+
+def gatekeep_run(a, config, only):
+    recovery = getattr(a, "recovery", None)
     started = time.monotonic()
     try:
-        only = parse_ref(a.pr) if getattr(a, "pr", None) else None
-        if only and only[0] not in config["repos"]:
-            die(f"refused: {only[0]} is not on the board")
         if not a.dry_run:
             # Receipts and queue must be observed under the same lock so a
             # concurrent dispatch that writes a launch receipt and retires its
@@ -5466,7 +5550,7 @@ def cmd_gatekeep(a):
                                   f"(orb/common); using gate reviewer {args['modelSelection']['instanceId']} "
                                   f"{args['modelSelection']['model']}"), file=sys.stderr)
                     backstop_emitted.add(key)
-        if not only:
+        if not only and not config.get("receiptOnly"):
             write_counts(counts, seen, stuck, a.dry_run)
     except gh_gateway.ApiBudgetExhausted as e:
         # The quota fell below the floor mid-run: the gate is optional, so

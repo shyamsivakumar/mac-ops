@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIRS = ("coordinator/bin", "coordinator/overnight")
 BASELINE = "policy/design_matrix_baseline.json"
 TIERS = (
-    "journal merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs gate_state",
+    "journal merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs queue_file request_id gate_state",
     "route models executor coordq turn_cap orb_bridge orb_dispatch handoff_check",
     "gate gate_policy gate_bar gate_score gate_vote gate_reviewers lane_gate ticket ticket_spec tickets_config proof_file proof_run verify_fix close_check",
     "lane_driver lane_fix lane_merge lane_dead lane_cards lane_verdict lane_watch gym lane_briefs",
@@ -24,7 +24,7 @@ RUN = "run Popen call check_call check_output health_run run_read run_write".spl
 WRITES = {
     "decisions.json": "board_update route_update write_board migrate_stale",
     "lanes-ledger.json": "save_ledger",
-    "queue.json": "coordq.save",
+    "queue.json": "coordq.save queue_file.save",
     "providers-blocked.json": "write_blocked block_provider cool_provider unblock probe_started",
     "T3 launch": "t3_thread_launch orb_dispatch.launch lane_driver.main lane_driver.act_on_pr",
 }

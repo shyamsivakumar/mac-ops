@@ -431,20 +431,38 @@ def run_repo_workers(repos, phase, worker, ledger, deadline=None):
     if raised is not None: raise raised
     return completed
 def t3(tool, args):
+    from orb_dispatch import live_runner
+
     _check_cancelled()
-    if orb_bridge.on():
-        if tool == "t3_thread_launch":
-            project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
-            routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
-        else:
-            routed = orb_bridge.call(tool, args)
-        if routed is not None:
-            return routed if isinstance(routed, dict) else {}
-    try:
-        text = run(["t3mcp", "call", tool, json.dumps(args)]) or "{}"
-        return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
-    except ValueError:
-        return {}
+
+    def transport(tool, args, *, timeout=None):
+        if orb_bridge.on():
+            if tool == "t3_thread_launch":
+                project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
+                routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
+            else:
+                routed = orb_bridge.call(tool, args)
+            if routed is not None:
+                return routed if isinstance(routed, dict) else {}
+        try:
+            text = run(["t3mcp", "call", tool, json.dumps(args)]) or "{}"
+            return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
+        except ValueError:
+            return {}
+
+
+    operation = tool.removeprefix("t3_thread_")
+    if operation != tool and operation in {"list", "read", "send"} and (runner := live_runner(transport)):
+        if operation == "send":
+            return runner.send(prepared=args)
+        options = dict(args)
+        if operation == "list":
+            return runner.read(**options)
+        handle = options.pop("threadId", None)
+        if not isinstance(handle, str) or not handle:
+            raise ValueError("a thread id is required")
+        return runner.read(handle, **options)
+    return transport(tool, args)
 
 
 def thread_gone(exc):

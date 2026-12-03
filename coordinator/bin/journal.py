@@ -51,6 +51,21 @@ _HEADED = re.compile(
 _ATTEMPT = re.compile(r"^(?P<work>.+):a(?P<attempt>\d+)$")
 _WORK_REF = re.compile(_REPO)
 
+_JOB_REPO = r"[\w-]+/[\w.-]+#[1-9]\d*"
+JOB_KEY = re.compile(
+    rf"(?:ticket:{_JOB_REPO}:a[1-9]\d*|gate:{_JOB_REPO}:(?P<head>[0-9a-f]{{40}}))"
+    r"(?::(?P<runner>[a-z0-9-]+))?", re.ASCII
+)
+
+
+def runner_port_enabled():
+    config = os.environ.get("COORDQ_TICKETS_CONFIG") or os.path.expanduser("~/.coordinator/tickets.json")
+    try:
+        with open(config, encoding="utf-8") as handle:
+            return json.load(handle)["RUNNER_PORT"] is True
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
 
 def _merge_file(src, dest):
     with open(src) as fh:
@@ -266,6 +281,10 @@ def emit(event, actor, **fields):
     for key in COMMON:
         row[key] = fields.pop(key, None)
     row["data"] = {**(fields.pop("data", None) or {}), **fields}
+    job_id = row["data"].get("job_id")
+    if event == "job_ended" and isinstance(job_id, str) and JOB_KEY.fullmatch(job_id) and runner_port_enabled():
+        row["job"] = job_id
+        row["thread"] = None
     row["data"]["sha"] = installed_sha()
     row["data"]["manifest"] = installation_receipt().get("manifest", {}).get(row["arm"] or "control")
     if os.environ.get("COORD_TICK_RUN"):

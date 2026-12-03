@@ -698,6 +698,20 @@ class CoordqGateTest(unittest.TestCase):
         self.assertIn("unreadable", events[0]["reason"])
 
 
+class LoopCodeLooseTest(unittest.TestCase):
+    """Loop code merges loose (Shyam 2026-12-03 20:10, no protected core); mac-ops#1761 was held at gate PASS."""
+
+    def test_loop_code_merges_by_default(self):
+        import lane_driver as lane
+        import tickets_config
+        from unittest import mock
+        with mock.patch.object(tickets_config, "load", return_value={}), \
+             mock.patch.object(lane, "publish_decision", return_value="wrote"), \
+             mock.patch.object(lane, "DRY", False), \
+             mock.patch.object(lane, "CFG", {lane.LOOP_REPO: {"key": "MO", "projectId": "fixture"}}):
+            self.assertIsNone(lane.prompt_pass(lane.LOOP_REPO, 1761, "2253ab93", prompt_paths.LOOP_HOLD))
+
+
 class LanePassTest(unittest.TestCase):
     """A passing prompt change merges; loop code still waits for its label."""
 
@@ -708,6 +722,10 @@ class LanePassTest(unittest.TestCase):
         lane_driver.CFG = {"shyamsivakumar/mac-ops": {"key": "MO", "projectId": "fixture"}}
         self.addCleanup(lambda: setattr(lane_driver, "CFG", self.saved_cfg))
         self.item = self.lane.loop_merge_item("shyamsivakumar/mac-ops", 544, "a" * 40)
+        import tickets_config
+        from unittest import mock as _mock
+        hold = _mock.patch.object(tickets_config, "load", return_value={"loopCodeHold": True})  # these cases test the opt-in hold
+        hold.start(); self.addCleanup(hold.stop)
 
     def test_the_item_is_one_action_for_shyam(self):
         self.assertEqual(self.item["id"], "prompt-merge-MO-544")

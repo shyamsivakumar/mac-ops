@@ -23,17 +23,37 @@ class Runner:
                 or os.environ.get("COORD_INBOX_HOOK") == "on"):
             raise ValueError("an isolated shadow journal directory with inbox disabled is required")
 
-    def start(self, backend, *, repo, pr, head, prompt):
+    def start(self, backend, *, repo=None, pr=None, head, prompt, request_id=None):
         self._require_shadow_journal()
-        if (not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII) or type(pr) is not int or pr < 1
-                or not re.fullmatch(r"[0-9a-f]{40}", head) or not re.fullmatch(r"[a-z0-9-]+", backend.name)):
+        name = getattr(backend, "name", None)
+        if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not isinstance(name, str) or not re.fullmatch(r"[a-z0-9-]+", name)):
             raise ValueError("invalid shadow gate identity")
-        job_id = f"gate:{repo}#{pr}:{head}:{backend.name}"
-        if job_id not in self.jobs:
+        if request_id is None:
+            if (not isinstance(repo, str) or not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII)
+                    or type(pr) is not int or pr < 1):
+                raise ValueError("invalid shadow gate identity")
+            request_id = f"gate:{repo}#{pr}:{head}"
+        else:
+            if not journal.runner_port_enabled():
+                raise ValueError("request identity requires RUNNER_PORT")
+            key = journal.JOB_KEY.fullmatch(request_id) if isinstance(request_id, str) else None
+            if (key is None or key["runner"] is not None or key["head"] not in (None, head)
+                    or repo is not None or pr is not None):
+                raise ValueError("invalid runner request identity")
+        job_id = f"{request_id}:{name}"
+        if job_id in self.jobs:
+            if self.jobs[job_id][1] != head:
+                raise ValueError("job already has a different head")
+        else:
             task = asyncio.ensure_future(backend.run(head, prompt))
             self.jobs[job_id] = (backend, head, task)
             task.add_done_callback(lambda done: done.get_loop().run_in_executor(None, self.job_ended, job_id))
         return job_id
+
+    def backend_of(self, job_id):
+        job = self.jobs.get(job_id) if isinstance(job_id, str) else None
+        return getattr(job[0], "name", None) if job else None
 
     def send(self, job_id, prompt):
         backend, _, task = self.jobs[job_id]
