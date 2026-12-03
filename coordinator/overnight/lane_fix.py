@@ -1,4 +1,7 @@
 """lane_fix: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
+from contextlib import nullcontext
+from functools import cache
+import runpy
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -545,6 +548,19 @@ def read_queue():
         return {"items": []}
 
 
+@cache
+def _ticket_builder_slot():
+    from pathlib import Path
+    installed = Path(__file__).resolve().with_name("ticket")
+    return runpy.run_path(str(installed if installed.is_file() else installed.parent.parent / "bin/ticket"))["repo_builder_slot"]
+
+
+def repo_builder_slot(repo, settings, queue_path, call, *, preview):
+    if settings.get("maxBuilders") is not None:
+        return _ticket_builder_slot()(repo, settings, queue_path, call, preview=preview)
+    return nullcontext()
+
+
 def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     key = f"continue:{repo}#{number}:{head}"
     retry = f"{key}:resend"
@@ -573,12 +589,17 @@ def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     models = {model.split("/")[-1] for model in (thread.get("model"), recorded_model) if model}
     if not models:
         return f"skip #{number}: the last fixer's model is unknown"
-    return f"#{number} resend: " + send(thread_id, message, message_title(repo, number, "continue", head), ledger,
-                                        retry, repo=repo, pr_number=number, force_fresh=True, worktree_only=True,
-                                        excluded_models=models, expected_head=head)
+    from lane_fix import repo_builder_slot
+    with repo_builder_slot(repo, CFG[repo], Path(QUEUE), t3, preview=DRY) as reason:
+        if reason:
+            return f"skip #{number}: {reason}"
+        return f"#{number} resend: " + send(thread_id, message, message_title(repo, number, "continue", head), ledger,
+                                            retry, repo=repo, pr_number=number, force_fresh=True, worktree_only=True,
+                                            excluded_models=models, expected_head=head)
 
 
 def top_up_fixes(ledger, fixes):
+    from lane_fix import repo_builder_slot
     if not fixes:
         return
     room = dispatched = 0
@@ -615,8 +636,12 @@ def top_up_fixes(ledger, fixes):
                         and publisher_status(repo, pr) in ("missing", "pending", "error")):
                 continue
             previous = ledger.get(key)
-            result = send(thread, message, title, ledger, key, repo=repo, pr_number=number, force_fresh=bool(room) or not isolated,
-                          worktree_only=isolated, expected_head=head, active_counts=counts if room else None)
+            with repo_builder_slot(repo, CFG[repo], Path(QUEUE), t3, preview=DRY) as reason:
+                if reason:
+                    print(f"{CFG[repo]['key']:5} #{number} floor: deferred: {reason}")
+                    continue
+                result = send(thread, message, title, ledger, key, repo=repo, pr_number=number, force_fresh=bool(room) or not isolated,
+                              worktree_only=isolated, expected_head=head, active_counts=counts if room else None)
             dispatched += ledger.get(key) != previous
             print(f"{CFG[repo]['key']:5} #{number} floor: {result}")
     if room and dispatched:

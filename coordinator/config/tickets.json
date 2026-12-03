@@ -31,6 +31,7 @@
     },
     "shyamsivakumar/CineJar": {
       "key": "JAR",
+      "maxBuilders": 1,
       "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67"
     },
     "shyamsivakumar/fantasy-football-toolkit": {
@@ -39,6 +40,7 @@
     },
     "shyamsivakumar/openscan": {
       "key": "OPN",
+      "maxBuilders": 1,
       "projectId": "mcp:443142ae-f2b3-4c2e-8d12-8774042fd47c"
     },
     "shyamsivakumar/recoup": {
@@ -47,10 +49,12 @@
     },
     "shyamsivakumar/catalouge": {
       "key": "CTL",
+      "maxBuilders": 1,
       "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1"
     },
     "shyamsivakumar/tunerise": {
       "key": "TNR",
+      "maxBuilders": 1,
       "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5"
     },
     "digitized/Concerning": {
