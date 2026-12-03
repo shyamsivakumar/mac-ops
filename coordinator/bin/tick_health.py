@@ -385,3 +385,37 @@ def tick_alarm():
         )
         if part
     )
+
+
+def merge_health_tick(rows, *, head, selftest, journal_write, pending, load):
+    """Build a tick receipt from one window of journal rows and measured health."""
+    rows = rows if isinstance(rows, (list, tuple)) else None
+    activity = {"gate_runs": False, "builder_starts": False}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("event") == "gate_verdict":
+            activity["gate_runs"] = True
+        if (row.get("event") == "launched" and row.get("kind") == "build"
+                and isinstance(row.get("thread"), str) and row["thread"]):
+            activity["builder_starts"] = True
+    selftest_status = {"PASS": True, "FAIL": False, "not-due": "not-due"}
+    signals = {
+        "selftest": selftest_status.get(selftest) if isinstance(selftest, str) else None,
+        "journal_writes": journal_write if isinstance(journal_write, bool) else None,
+        "load": None,
+    }
+    if type(load) in (int, float) and 0 <= load < math.inf:
+        signals["load"] = load < 0.75 * (os.cpu_count() or 1)
+    for signal, active in activity.items():
+        demand = pending.get(signal) if isinstance(pending, dict) else None
+        if rows is None:
+            signals[signal] = None
+        elif active or demand is True:
+            signals[signal] = active
+        else:
+            signals[signal] = "idle" if demand is False else None
+    unreadable = [signal for signal, value in signals.items() if value is None]
+    if unreadable:
+        journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable)
+    return {"event": "merge_health_tick", "ts": time.time(), "head": head, "data": signals}
