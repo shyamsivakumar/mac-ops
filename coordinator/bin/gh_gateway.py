@@ -43,6 +43,8 @@ from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
+import journal
+
 # The core calls the callers should leave in reserve. Below this floor an
 # optional read is skipped: the board keeps moving on what it already read
 # instead of spending the last calls and stalling every caller at once.
@@ -1342,6 +1344,110 @@ def merge_pinned(repo, pr, head, report, *, dry_run=False):
     sha = merged.get("sha") if isinstance(merged, dict) and merged.get("merged") is True else None
     return f"merged {sha}" if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "refused: merge unconfirmed"
 
+
+def revert_merge(repo, sha, *, signal=None, before=None, after=None):
+    if repo != "shyamsivakumar/mac-ops" or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return False
+    branch = f"auto-revert-{sha}"
+    ref = f"refs/heads/{branch}"
+
+    def gh(*args):
+        result = run(["gh", *args], timeout=30, fresh=True, caller_name="merge_watch")
+        if result.returncode:
+            raise RuntimeError(f"gh {' '.join(args[:2])} exited {result.returncode}")
+        return result.stdout.strip()
+
+    def receive(number):
+        fields = "number,state,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,mergeCommit"
+        pr = json.loads(gh("pr", "view", str(number), "-R", repo, "--json", fields))
+        if (pr["number"] != number or pr["baseRefName"] != "main" or pr["headRefName"] != branch
+                or pr["isCrossRepository"] is not False or pr["state"] not in ("OPEN", "MERGED")):
+            raise RuntimeError("revert pull request identity changed")
+        return pr
+
+    try:
+        if any(row.get("event") == "auto_revert" and row.get("repo") == repo and row["data"].get("merge") == sha
+               for row in journal.recent_rows() if isinstance(row, dict) and isinstance(row.get("data"), dict)):
+            return True
+        installer = Path(journal.installation_receipt()["checkout"]) / "install_coordinator.py"
+        if not installer.is_absolute() or not installer.is_file():
+            raise RuntimeError("canonical installer unavailable")
+        pulls = json.loads(gh("api", f"repos/{repo}/commits/{sha}/pulls"))
+        matches = [pr["number"] for pr in pulls if pr["merge_commit_sha"] == sha
+                   and pr["merged_at"] and pr["base"]["ref"] == "main"]
+        if len(matches) != 1 or type(matches[0]) is not int or matches[0] < 1:
+            raise RuntimeError("no unique pull request merged at that SHA")
+        existing = json.loads(gh("pr", "list", "-R", repo, "--state", "all", "--head", branch, "--json", "number"))
+        if not isinstance(existing, list) or len(existing) > 1:
+            raise RuntimeError("ambiguous revert pull request")
+        number = existing[0]["number"] if existing else None
+        if existing and (type(number) is not int or number < 1):
+            raise RuntimeError("invalid revert pull request number")
+        pr = receive(number) if number else None
+        with tempfile.TemporaryDirectory(prefix="mac-ops-revert-") as checkout:
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=checkout, stderr=subprocess.PIPE,
+                                               timeout=60).removesuffix(b"\n")
+
+            def delta(old, new):
+                return git("diff-tree", "--no-commit-id", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", old, new)
+
+            git("clone", "--quiet", "--no-tags", "--single-branch", "--branch", "main",
+                f"https://github.com/{repo}.git", ".")
+            base = git("rev-parse", "HEAD").decode("ascii")
+            if sha.encode() not in git("rev-list", "--first-parent", base).splitlines():
+                raise RuntimeError("target is outside main's first-parent history")
+            inverse = delta(sha, f"{sha}^1")
+            if not inverse:
+                raise RuntimeError("target merge has no changes")
+            if not pr or pr["state"] == "OPEN":
+                pushed = bool(git("ls-remote", "--refs", "origin", ref))
+                if pushed:
+                    git("fetch", "--no-tags", "origin", ref)
+                    head = git("rev-parse", "FETCH_HEAD").decode("ascii")
+                elif pr:
+                    raise RuntimeError("revert branch is missing")
+                else:
+                    parents = git("show", "-s", "--format=%P", sha).split()
+                    git("revert", "--no-edit", *(["-m", "1"] if len(parents) > 1 else []), sha)
+                    head = git("rev-parse", "HEAD").decode("ascii")
+                if delta(base, git("merge-tree", "--write-tree", base, head).decode("ascii")) != inverse:
+                    raise RuntimeError("revert would change more than the target merge")
+                if not pushed:
+                    git("-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "--recurse-submodules=no",
+                        "origin", f"{head}:{ref}")
+                if not number:
+                    url = gh("pr", "create", "-R", repo, "--base", "main", "--head", branch,
+                             "--title", f"Revert #{matches[0]}", "--body", f"Reverts {sha}.")
+                    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]*)", url)
+                    if not match:
+                        raise RuntimeError("revert pull request URL unreadable")
+                    number = int(match[1])
+                pr = receive(number)
+                if pr["headRefOid"] != head or (pr["state"] == "OPEN" and pr["baseRefOid"] != base):
+                    raise RuntimeError("revert pull request head or base moved")
+                if pr["state"] == "OPEN":
+                    gh("pr", "merge", str(number), "-R", repo, "--squash", "--match-head-commit", head)
+                    pr = receive(number)
+            landed = (pr["mergeCommit"] or {}).get("oid", "")
+            if pr["state"] != "MERGED" or not re.fullmatch(r"[0-9a-f]{40}", landed):
+                raise RuntimeError("revert merge unconfirmed")
+            git("fetch", "--no-tags", "origin", "refs/heads/main")
+            if (landed.encode() not in git("rev-list", "--first-parent", "FETCH_HEAD").splitlines()
+                    or delta(f"{landed}^1", landed) != inverse):
+                raise RuntimeError("landed pull request is not the exact inverse on main")
+        subprocess.run([sys.executable, "-I", str(installer), "install"], cwd=installer.parent,
+                       capture_output=True, timeout=300, check=True)
+        journal.installation_receipt.cache_clear()
+        receipt = journal.emit("auto_revert", "merge_watch", repo=repo, pr=number, merge=sha,
+                               signal=signal, before=before, after=after, revert=landed)
+        if receipt is None or receipt.get("spooled"):
+            raise RuntimeError("auto_revert journal write unconfirmed")
+        return True
+    except (OSError, subprocess.SubprocessError, RuntimeError, AttributeError, KeyError, TypeError, ValueError) as exc:
+        reason = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+        print(f"merge_watch: revert {sha} incomplete: {reason}", file=sys.stderr)
+        return False
 
 def usage_rows(hours, now=None, by="caller"):
     """Count paid calls per hour and caller (or per route) over the last `hours` hours.

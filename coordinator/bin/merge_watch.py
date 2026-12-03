@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse, json, os, re, subprocess, sys, time
 import journal
-from tick_health import revert_merge as revert_merge
+from gh_gateway import revert_merge as revert_merge
 REFS = re.compile(r"\bRefs #(\d+)")
 LANE_EV = frozenset(("gate_queued", "gate_verdict", "merge_held"))
 STATE = os.path.expanduser("~/.local/state/coordinator/merge-watch-cursors.json")
