@@ -67,6 +67,8 @@ LAUNCH_RECORD = "launch:"
 LAUNCH_ATTEMPTS = "launchAttempts"
 ATTEMPT_PR = re.compile(r"^(check|fix|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::([0-9a-f]{7,40}))?(?::|$)")
 REVIEW_PREFIXES = ("gate:", "prereview:")
+GATE_TRUST_REPO = "shyamsivakumar/mac-ops"
+GATE_TRUST_PREFIXES = tuple(f"{kind}:{GATE_TRUST_REPO}#" for kind in ("gate", "prereview", "review", "vote"))
 REVIEW_RESERVE = 1
 # One message is one item. A started item is recorded for this long, so the
 # same message is refused while the thread that took it still works it, while
@@ -755,6 +757,54 @@ def coerce_launch_args(tool, args):
     return fixed
 
 
+def gate_trust_applies(args):
+    return str(args.get("clientRequestId") or "").lower().startswith(GATE_TRUST_PREFIXES)
+
+
+def review_workspace(ref):
+    return {"type": "worktree", "baseRef": ref, "startFromOrigin": True}
+
+
+def gate_trust_refusal(args, pr):
+    pr = pr if isinstance(pr, dict) else {}
+    base, head, user = (pr[k] if isinstance(pr.get(k), dict) else {} for k in ("base", "head", "user"))
+    for name, sha in (("base", base.get("sha")), ("head", head.get("sha"))):
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return f"PR {name} SHA is unreadable"
+    workspace = args.get("workspaceStrategy")
+    if not isinstance(workspace, dict) or not workspace.get("baseRef"):
+        return "review workspace has no baseRef"
+    ref = workspace["baseRef"]
+    if head["sha"] in (ref, base["sha"]):
+        return "review workspace would start from the PR head"
+    branch = base.get("ref")
+    if not isinstance(branch, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", branch):
+        return "PR base ref is unreadable"
+    if (ref not in (base["sha"], f"origin/{branch}") or workspace != review_workspace(ref)
+            or workspace.get("startFromOrigin") is not True or args.get("taskType") != "review"
+            or any(key in args for key in ("attachments", "environmentId", "scratch"))):
+        return "review policy requires a fresh worktree at the PR base"
+    if args.get("runtimeMode") not in ("approval-required", "auto-accept-edits", "auto", "full-access"):
+        return "review runtime mode is unreadable"
+    login, reviewer = user.get("login"), pr.get("reviewerLogin")
+    for label, value in (("PR author", login), ("reviewer GitHub", reviewer)):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?", value):
+            return f"{label} login is unreadable"
+    if login.casefold() == reviewer.casefold():
+        return "PR author is the reviewer"
+    if (builder := pr.get("builderThreadId")) and builder in (args.get("threadId"), pr.get("reviewerThreadId")):
+        return "reviewer is the recorded builder thread"
+    if "threadId" in args:
+        return "review policy requires a new reviewer thread"
+    return None
+
+
+def queued_gate_refusal(args):
+    pr = args.get("gateTrust")
+    pr = pr if isinstance(pr, dict) else {}
+    return gate_trust_refusal(args, {**pr, "reviewerThreadId": load_receipts().get(args.get("clientRequestId"))})
+
+
 def worktree_base(tool, args):
     """A worktree launch always names the ref it branches from.
 
@@ -923,6 +973,29 @@ def unsettle_before_send(thread_id):
 
 def call(tool, args, rules=None, project=None):
     args = coerce_launch_args(tool, args)
+    if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
+        if refusal := queued_gate_refusal(args):
+            return 1, f"refused: {refusal}"
+        args = dict(args)
+        pr = args.pop("gateTrust")
+        ids = journal.parse_request_id("gate:" + args["clientRequestId"].partition(":")[2])
+        if tool != "t3_thread_launch" or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
+            return 1, "refused: review request does not name the PR head"
+        try:
+            current, = gh_json(f"repos/{GATE_TRUST_REPO}/pulls/{ids['pr']}", fresh=True)
+            login = read_live_login()
+        except (GhReadError, ValueError, OSError, subprocess.TimeoutExpired, gh_gateway.ApiBudgetExhausted):
+            return 1, "refused: could not read the current PR and reviewer login"
+        if not isinstance(current, dict) or current.get("state") != "open" or current.get("draft"):
+            return 1, "refused: current PR is unreadable, closed or draft"
+        if not isinstance(current.get("head"), dict) or current["head"].get("sha") != ids["head"]:
+            return 1, "refused: review PR head changed while queued"
+        args["workspaceStrategy"] = review_workspace(pr["base"]["sha"])
+        if refusal := gate_trust_refusal(args, {**current, "reviewerLogin": login}):
+            return 1, f"refused: {refusal}"
+        if current["base"]["ref"] != pr["base"]["ref"]:
+            return 1, "refused: review PR base changed while queued"
+        project = {}
     list_name = "build"
     if tool == "t3_thread_launch":
         task_type = args.get("taskType")
@@ -950,7 +1023,7 @@ def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow
     refusal = harness_only_refusal(args) if tool == "t3_thread_launch" else None
     if refusal:
         return 1, refusal
-    if orb_bridge.on():
+    if orb_bridge.on() and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
         extra = {"list_name": list_name} if tool == "t3_thread_launch" and list_name != "build" else {}
         proj = (project if project is not None else orb_project(args.get("projectId"))) if tool == "t3_thread_launch" else None
         routed = orb_bridge.call(tool, args, proj, **extra)
@@ -2149,6 +2222,8 @@ def cmd_start(a, sync_drain=True):
     label = journal_title(a.title or args.get("title") or args.get("threadId"))
     if tool not in DISPATCHABLE_TOOLS:
         refuse_start(f"refused: {tool_refusal(tool)}", args, tool, label)
+    if gate_trust_applies(args):
+        refuse_start("refused: use coordq gate for a base-pinned review", args, tool, label)
     action_key = (getattr(a, "action_key", None) or "").strip()
     asked = str(a.title or args.get("title") or "")
     held = None
@@ -3902,7 +3977,7 @@ def shyam_review_hold_any(repo, pr, issues, settings):
     return None if unknown else False
 
 
-def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False):
+def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False, pr=None):
     """The launch arguments of the gate for one pull request.
 
     One brief for every gate: the queue's own gatekeeper and the tick's
@@ -3913,9 +3988,18 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
     message = build_gate_brief(settings, repo, issue, number, head, publisher, base=base,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
                                prompt=prompt, partial=partial, sizes=sizes, manual=manual)
+    strategy, trust = {"type": "worktree"}, {}
+    if repo == GATE_TRUST_REPO:
+        strategy = review_workspace(f"origin/{base}")
+        if pr is not None:
+            base_data, user = (pr[k] if isinstance(pr.get(k), dict) else {} for k in ("base", "user"))
+            strategy = review_workspace(base_data.get("sha"))
+            trust = {"gateTrust": {"head": {"sha": head}, "base": {k: base_data.get(k) for k in ("ref", "sha")},
+                                   "user": {"login": user.get("login")}, "reviewerLogin": pr.get("reviewerLogin"),
+                                   "builderThreadId": pr.get("builderThreadId")}}
     return {"projectId": settings["projectId"], "title": f"{settings['key']}-{issue if issue is not None else 'PR'} review #{number} {head[:8]}",
-            "taskType": "review", "modelSelection": model, "runtimeMode": "full-access", "workspaceStrategy": {"type": "worktree"},
-            "clientRequestId": key, "message": message}
+            "taskType": "review", "modelSelection": model, "runtimeMode": "full-access", "workspaceStrategy": strategy,
+            "clientRequestId": key, "message": message, **trust}
 
 
 def gate_proof(settings, repo, issue, head):
@@ -4610,13 +4694,18 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
     model = _pick_reviewer(event.get("builderModels", []), key=key)
     if model is None:
         return prereview_skip(key, "every reviewer of another vendor is blocked", dry_run)
-    print(stamped(("would queue " if dry_run else "queued ") + key + " reviewer " + model["instanceId"] + " " + model["model"]), flush=True)
-    if dry_run:
-        return False
     args = {"projectId": settings["projectId"], "title": f"{settings['key']} prereview #{number} {event['head'][:8]}",
             "taskType": "review", "modelSelection": model, "runtimeMode": "full-access",
             "workspaceStrategy": {"type": "worktree"}, "clientRequestId": key,
             "message": PREREVIEW_BRIEF.format(repo=repo, number=number, head=event["head"])}
+    if gate_trust_applies(args):
+        gate = event.get("args") or {}
+        args.update(workspaceStrategy=gate.get("workspaceStrategy"), gateTrust=gate.get("gateTrust"))
+        if refusal := queued_gate_refusal(args):
+            return prereview_skip(key, refusal, dry_run)
+    print(stamped(("would queue " if dry_run else "queued ") + key + " reviewer " + model["instanceId"] + " " + model["model"]), flush=True)
+    if dry_run:
+        return False
     with model_list.blocked_lock(), Lock(True):
         queue = load()
         if key in queue.get("prereviewHeads", {}):
@@ -4805,6 +4894,7 @@ def gate_candidates(config, rounds=None):
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
+    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     cap_decisions = {}
 
     def _eval_round_cap(repo, pr):
@@ -4875,7 +4965,13 @@ def gate_candidates(config, rounds=None):
             prs, error = pulls[repo]
             if error:
                 break
-            targets.extend((repo, pr) for pr in prs if active_pr(repo, pr))
+            for pr in prs:
+                if repo == GATE_TRUST_REPO:
+                    for part in ("base", "user"):
+                        if not isinstance(pr.get(part), dict):
+                            pr[part] = {}
+                if active_pr(repo, pr):
+                    targets.append((repo, pr))
     with timed("pr_reads"):
         prefetched = prefetch_gate_reads(targets)
     for repo, settings in config["repos"].items():
@@ -5016,13 +5112,14 @@ def gate_candidates(config, rounds=None):
                                          prompt=prompt == prompt_paths.HOLD,
                                          base=(pr.get("base") or {}).get("ref") or "main",
                                          partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                                         manual=shyam_hold)
+                                         manual=shyam_hold,
+                                         pr={**pr, "reviewerLogin": reviewer_login, "builderThreadId": thread_id})
                                          | {"clientRequestId": key}}
                 break
             else:
                 with timed("pr_reads"):
                     try:
-                        found = gate_request(repo, pr, settings, config, receipts, login, prefetched=prefetched)
+                        found = gate_request(repo, pr, settings, config, receipts, reviewer_login, prefetched=prefetched)
                     except orb_bridge.BuilderReadDeferred as error:
                         print(stamped(f"skip {repo}#{number}: {error}"), file=sys.stderr)
                         yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head, "reason": str(error)}
@@ -5091,11 +5188,20 @@ def cmd_gatekeep(a):
         for event in gate_candidates({**config, "only": only}, lane_ledger()):
             if recovery and (event.get("key") != recovery[0] or event.get("size") == "recut"):
                 continue
+            args = event.get("args") or {}
+            refusal = (queued_gate_refusal(args) if gate_trust_applies(args)
+                       and event.get("size") != "recut" else None)
+            if refusal:
+                event.update(kind="skip", reason=refusal)
             if event["kind"] == "skip":
                 pr = event["pr"]
                 previous = counts.get(pr)
                 count = previous["count"] + 1 if previous and previous.get("head") == event["head"] else 1
                 counts[pr] = {"head": event["head"], "count": count, "reason": event["reason"]}
+                if refusal and (count == 1 or previous.get("reason") != refusal):
+                    print(stamped(f"refused {pr}: {refusal}"), file=sys.stderr)
+                    if not a.dry_run:
+                        journal.emit("refused", "gatekeep", reason=refusal, **journal.parse_request_id(event["key"]))
                 seen.add(pr)
                 if count >= STUCK_COUNT:
                     stuck.append((pr, event["head"], event["reason"]))
@@ -5524,9 +5630,11 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
     from then on. The gate model follows the builder's own rule."""
     head, number = pr["head"]["sha"], pr["number"]
     body = pr.get("body") or ""
-    ref_issues = list(dict.fromkeys(re.findall(r"\bRefs #(\d+)\b", body)))
+    ref_issues = (pr_ticket_refs(pr.get("title") or "", body, repo) if repo == GATE_TRUST_REPO
+                  else list(dict.fromkeys(re.findall(r"\bRefs #(\d+)\b", body))))
     for issue in ref_issues:
-        thread_id = builder_thread_for_issue(repo, issue)
+        thread_id = recorded_builder(receipts, repo, issue) if repo == GATE_TRUST_REPO else None
+        thread_id = thread_id or builder_thread_for_issue(repo, issue)
         if not thread_id:
             continue
         key = f"gate:{repo}#{number}:{head}"
@@ -5551,7 +5659,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
                                prompt=prompt == prompt_paths.HOLD,
                                base=(pr.get("base") or {}).get("ref") or "main",
                                partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                               manual=shyam_hold), models
+                               manual=shyam_hold, pr={**pr, "reviewerLogin": login, "builderThreadId": thread_id}), models
     checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
     publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
     if not check_names_head(body, head, publisher, checks):
@@ -5572,7 +5680,7 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
                            prompt=prompt == prompt_paths.HOLD,
                            base=(pr.get("base") or {}).get("ref") or "main",
                            partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                           manual=shyam_hold), []
+                           manual=shyam_hold, pr={**pr, "reviewerLogin": login}), []
 
 
 def parse_ref(ref):
@@ -5602,8 +5710,11 @@ def cmd_gate(a):
     run = gh_gateway.run(["gh", "api", f"repos/{repo}/pulls/{number}"], timeout=40)
     if run.returncode:
         die(f"refused: {repo}#{number} could not be read: {run.stderr.strip()[:200]}")
-    pr = json.loads(run.stdout)
-    if pr.get("state") != "open":
+    try:
+        pr = json.loads(run.stdout)
+    except ValueError:
+        die(f"refused: {repo}#{number} PR reply is unreadable")
+    if not isinstance(pr, dict) or pr.get("state") != "open":
         die(f"refused: {repo}#{number} is not open")
     if pr.get("draft"):
         die(f"refused: {repo}#{number} is a draft")
@@ -5623,7 +5734,9 @@ def cmd_gate(a):
             die("refused: the authenticated GitHub user is unknown")
         return login_run.stdout.strip()
 
-    login = gh_gateway.cached_login(DIR, read_login)
+    login = read_live_login() if repo == GATE_TRUST_REPO else gh_gateway.cached_login(DIR, read_login)
+    if repo == GATE_TRUST_REPO and not isinstance(pr.get("base"), dict):
+        pr["base"] = {}
     # An explicit gate is a required read: the floor applies to polling.
     try:
         found = gate_request(repo, pr, settings, config, load_receipts(), login,
@@ -5645,6 +5758,8 @@ def cmd_gate(a):
             "to push the check for this head."
         )
     key, args, models = found
+    if gate_trust_applies(args) and (refusal := queued_gate_refusal(args)):
+        refuse_start(f"refused: {refusal}", args, "t3_thread_launch", args["title"])
     with Lock(True):
         queue = load()
         heads = queue.setdefault("gatedHeads", {})

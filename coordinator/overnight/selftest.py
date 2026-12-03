@@ -2138,7 +2138,7 @@ def consolidation_guard():
     queue_path = Path(__file__).resolve().parents[1] / "bin" / "coordq"
     tree = ast.parse(queue_path.read_text())
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "gate_args")
-    namespace = {"GATE_BAR": ticket.GATE_BAR}
+    namespace = {"GATE_BAR": ticket.GATE_BAR, "GATE_TRUST_REPO": load_coordq().GATE_TRUST_REPO}
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(queue_path), "exec"), namespace)
     for ascend in (False, True):
         settings = {"key": "FIX", "projectId": "fixture", "ascend": ascend}
@@ -2767,7 +2767,7 @@ def gatekeep_retarget():
     repo = "shyamsivakumar/mac-ops"
     head = "a" * 40
     pr = {"draft": False, "number": 20, "head": {"sha": head}, "body": f"Refs #10\nBuilder check: PASS {head}\n",
-          "changed_files": 1, "base": {"ref": "other"}}
+          "changed_files": 1, "base": {"ref": "other", "sha": "c" * 40}, "user": {"login": "contributor"}}
     plain = f"gate:{repo}#20:{head}"
     receipt = {"kind": "receipt", "attempt": 1, "requestId": "req-1"}
     comment = {"user": {"login": "me"}, "body": "attempt 1\n<!-- coordinator-ticket " + json.dumps(receipt) + " -->"}
@@ -2803,7 +2803,6 @@ def gatekeep_retarget():
              patch.object(coordq, "gate_proof", return_value=("none", "", "path")), \
              patch.object(coordq, "gate_prompt_state", return_value=coordq.prompt_paths.CLEAR), \
              patch.object(coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}), \
-             patch.object(coordq, "gate_args", return_value={"clientRequestId": plain, "modelSelection": {"instanceId": "fixture", "model": "m"}, "title": "t"}), \
              patch.object(coordq.model_list, "is_blocked", return_value=False), \
              contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             settings = Path(scratch) / "gatekeep-config.json"
@@ -2828,7 +2827,8 @@ def gatekeep_single_pr():
     coordq = load_coordq()
     repo = "shyamsivakumar/mac-ops"
     prs = {n: {"draft": False, "number": n, "head": {"sha": c * 40}, "body": f"Refs #10\nBuilder check: PASS {c * 40}\n",
-               "changed_files": 1, "base": {"ref": "main"}} for n, c in ((20, "a"), (21, "b"))}
+               "changed_files": 1, "base": {"ref": "main", "sha": "c" * 40}, "user": {"login": "contributor"}}
+           for n, c in ((20, "a"), (21, "b"))}
     receipt = {"kind": "receipt", "attempt": 1, "requestId": "req-1"}
     comment = {"user": {"login": "me"}, "body": "attempt 1\n<!-- coordinator-ticket " + json.dumps(receipt) + " -->"}
     receipts = {"req-1": "builder-1", "base:gate": "main"}
@@ -2874,8 +2874,6 @@ def gatekeep_single_pr():
              patch.object(coordq, "gate_proof", return_value=("none", "", "path")), \
              patch.object(coordq, "gate_prompt_state", return_value=coordq.prompt_paths.CLEAR), \
              patch.object(coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}), \
-             patch.object(coordq, "gate_args", lambda settings, r, issue, number, head, *rest, **kw: {
-                 "clientRequestId": f"gate:{r}#{number}:{head}", "modelSelection": {"instanceId": "fixture", "model": "m"}, "title": "t"}), \
              patch.object(coordq.model_list, "is_blocked", return_value=False), \
              contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             Path(scratch, "lanes-ledger.json").write_text("{}")
@@ -2904,6 +2902,9 @@ def prereview_gate_cases():
     loop = {"head": head, "paths": ["coordinator/bin/coordq", "docs/x.md"], "builderModels": ["claude"]}
     other = {"head": head, "paths": ["coordinator/bin/journal.py"], "builderModels": ["claude"]}
     selection = {"instanceId": "codex", "model": "gpt-x"}
+    facts = {"head": {"sha": head}, "base": {"ref": "main", "sha": "a" * 40},
+             "user": {"login": "contributor"}, "reviewerLogin": "me"}
+    loop["args"] = coordq.gate_args(settings, repo, 10, 30, head, False, selection, pr=facts)
     thread = {"status": "running"}
 
     def gate(event=loop, dry=False):
@@ -5580,7 +5581,8 @@ def close_evidence():
 
     def drive(pr_text, scope, receipt=False):
         pr = {"draft": False, "number": 7, "head": {"sha": sha}, "title": "x", "changed_files": 2,
-              "body": f"{pr_text}\nBuilder check: PASS {sha}\n", "base": {"ref": "main"}}
+              "body": f"{pr_text}\nBuilder check: PASS {sha}\n", "base": {"ref": "main", "sha": "d" * 40},
+              "user": {"login": "contributor"}}
         stamp = {"kind": "receipt", "attempt": 1, "requestId": "req-1"}
         comment = {"user": {"login": "me"}, "body": "<!-- coordinator-ticket " + json.dumps(stamp) + " -->"}
         counts, cards, rows = {"checks": 0, "proof": 0}, [], []
@@ -5622,7 +5624,6 @@ def close_evidence():
                     patch.object(coordq, "gate_proof", return_value=("none", "", "path")),
                     patch.object(coordq, "gate_prompt_state", return_value=coordq.prompt_paths.CLEAR),
                     patch.object(coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}),
-                    patch.object(coordq, "gate_args", return_value={"clientRequestId": f"gate:{mac_ops}#7:{sha}", "modelSelection": {"instanceId": "fixture", "model": "m"}, "title": "t", "message": "m"}),
                     patch.object(coordq.model_list, "is_blocked", return_value=False),
                     patch.object(coordq.close_check, "run_check", checked),
                     patch.object(coordq, "proof_gate", no_proof),
@@ -5661,7 +5662,7 @@ def close_evidence():
     def arena(*pulls):
         world = {"prs": [{"draft": False, "number": n, "head": {"sha": h}, "title": "x", "changed_files": 2,
                           "user": {"login": "me"}, "body": f"Refs #{n + 944}\nBuilder check: PASS {h}\n",
-                          "base": {"ref": "main"}} for n, h in pulls],
+                          "base": {"ref": "main", "sha": "d" * 40}} for n, h in pulls],
                  "issues": {n + 944: {"body": proof_body("true"), "user": {"login": "me"}} for n, _ in pulls},
                  "result": "green", "git": 0, "moved": None, "realgit": False, "pull": 0,
                  "removal": "wrote", "ran": [], "cards": [], "rows": []}
@@ -5737,7 +5738,7 @@ def close_evidence():
                     patch.object(coordq, "gate_proof", return_value=("none", "", "path")),
                     patch.object(coordq, "gate_prompt_state", return_value=coordq.prompt_paths.CLEAR),
                     patch.object(coordq, "backstop_model", return_value={"instanceId": "fixture", "model": "m"}),
-                    patch.object(coordq, "gate_args", lambda *a, **k: {"modelSelection": {"instanceId": "fixture", "model": "m"}, "title": "t", "message": "m"}),
+                    patch.object(coordq, "read_live_login", return_value="reviewer"),
                     patch.object(coordq.model_list, "is_blocked", return_value=False),
                     patch.object(coordq.close_check, "run_check", checked),
                     patch.object(coordq.journal, "emit", lambda name, *rest, **fields: world["rows"].append(name)),
