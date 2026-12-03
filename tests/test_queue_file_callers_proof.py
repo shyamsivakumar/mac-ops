@@ -52,3 +52,27 @@ class QueueFileCallersProof(unittest.TestCase):
         with patch.object(shared, "load", side_effect=replace_during_load):
             self.run_without_recovery()
         self.log.assert_called_once_with("supervisor skipped: queue changed during read")
+
+    def test_restored_corrupt_primary_cannot_validate_an_empty_default(self):
+        self.primary.write_text("{")
+        saved = self.primary.with_suffix(".saved")
+        shared = self.supervisor.queue_file
+        load = shared.load
+
+        def move_during_load(directory):
+            self.primary.rename(saved)
+            try:
+                return load(directory)
+            finally:
+                saved.rename(self.primary)
+
+        with patch.object(shared, "load", side_effect=move_during_load):
+            self.run_without_recovery()
+        self.log.assert_called_once()
+
+    def test_alternate_filename_does_not_read_neighboring_queue(self):
+        self.primary.write_text('{"items": [{"id": 1}]}')
+        self.primary = self.primary.with_name("alternate.json")
+        self.primary.write_text("{")
+        self.run_without_recovery()
+        self.log.assert_called_once_with("supervisor skipped: unexpected queue filename")

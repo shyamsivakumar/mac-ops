@@ -366,14 +366,18 @@ def _background_pass(q, rows, now):
 
 def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None):
     now = time.time() if now is None else now
-    path = Path(queue_path)
     try:
+        path = Path(queue_path)
+        if path.name != queue_file._QUEUE_FILE:
+            raise queue_file.Unreadable("unexpected queue filename")
         with path.open("rb") as primary:
             snapshot = queue_file.load(path.parent)
             if isinstance(snapshot, queue_file.Unreadable):
                 raise snapshot
             queue = snapshot.data
-            if queue == {"items": []} and not os.path.samestat(os.fstat(primary.fileno()), path.stat()):
+            if queue == {"items": []} and (
+                not os.path.samestat(os.fstat(primary.fileno()), path.stat()) or json.load(primary) != queue
+            ):
                 raise queue_file.Unreadable("queue changed during read")
         if any(not isinstance(queue.get(section, {}), dict) for section in ("gatedHeads", "scopeHeads")
         ) or any(not isinstance(row, dict) for row in queue.get("scopeHeads", {}).values()):
