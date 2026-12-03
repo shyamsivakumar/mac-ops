@@ -1,4 +1,3 @@
-import errno
 import json
 import os
 import tempfile
@@ -32,7 +31,7 @@ class JournalSpoolTest(unittest.TestCase):
         return self.journal.emit("job_ended", "fixture", job_id=job_id, outcome="finished")
 
     def test_replays_in_order_after_partial_write_and_month_rollover(self):
-        with patch.object(os, "write", side_effect=OSError(errno.ENOSPC, "fixture")):
+        with patch.object(os, "write", side_effect=OSError("fixture disk full")):
             old = [self.job(job) for job in ("a", "b")]
         self.assertTrue(all(row.pop("spooled") for row in old))
         self.inbox.assert_not_called()

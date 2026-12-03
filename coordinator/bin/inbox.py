@@ -229,9 +229,7 @@ def _durable_append(fd, line):
     os.fsync(fd)
 
 
-def _replay_job_spool(row, line, append, delivered, default_dir):
-    root = os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(default_dir)
-    spool = os.path.abspath(root) + ".spool"
+def _replay_job_spool(row, line, append, delivered, spool):
     os.makedirs(os.path.dirname(spool), exist_ok=True)
     job_ended = row["event"] == "job_ended"
     lock = fcntl.LOCK_EX | fcntl.LOCK_NB
@@ -257,29 +255,33 @@ def _replay_job_spool(row, line, append, delivered, default_dir):
 
 
 def write_journal_row(row, line, append, notify, default_dir):
+    root = os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(default_dir)
+    spool = os.path.abspath(root) + ".spool"
+    job_ended = row["event"] == "job_ended"
+    if not job_ended and not os.path.isfile(spool):
+        return append(row, line)
     config = os.environ.get("COORDQ_TICKETS_CONFIG") or os.path.expanduser("~/.coordinator/tickets.json")
     try:
         with open(config, encoding="utf-8") as handle:
             enabled = json.load(handle)["RUNNER_PORT"] is True
     except (OSError, ValueError, KeyError, TypeError):
         enabled = False
+    if not enabled:
+        return append(row, line)
+
     delivered = []
-    result = None
     try:
-        if enabled:
-            try:
-                result = _replay_job_spool(row, line, append, delivered, default_dir)
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                if row["event"] == "job_ended":
-                    raise OSError(f"spool operation failed: {exc}") from exc
-                print(f"journal: spool replay deferred: {exc}", file=sys.stderr)
-        if not enabled or row["event"] != "job_ended":
-            result = append(row, line)
-        return result
+        result = _replay_job_spool(row, line, append, delivered, spool)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if job_ended:
+            raise OSError(f"spool operation failed: {exc}") from exc
+        print(f"journal: spool replay deferred: {exc}", file=sys.stderr)
+        result = None
     finally:
         if os.environ.get("COORD_INBOX_HOOK") == "on":
             for written in delivered:
                 notify(written)
+    return result if job_ended else append(row, line)
 
 
 FALLBACK_ID = "fallback"
