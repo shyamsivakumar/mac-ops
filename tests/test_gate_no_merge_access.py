@@ -56,6 +56,19 @@ class GateMergeEvidenceTest(unittest.TestCase):
         self.assertFalse(gate_policy.complete_pass(mixed, HEAD))
         self.assertFalse(gate_policy.complete_pass(gate_policy.pass_lines(mixed, HEAD), HEAD))
 
+    def test_current_pass_survives_quoted_and_older_failure_evidence(self):
+        clean = gate_reply(HEAD)
+        examples = (f"CHECK: FAIL {OLD_HEAD}\n", f"```text\nCHECK: FAIL {HEAD}\n```\n")
+        for context in examples:
+            with self.subTest(context=context):
+                report = context + clean
+                self.assertTrue(gate_policy.complete_pass(report, HEAD))
+                minor = {"severity": "minor", "path": "example.py", "line": 1, "text": "wording"}
+                reply = context + gate_reply(HEAD, verdict="FAIL", findings=[minor])
+                self.assertTrue(gate_policy.complete_pass(gate_policy.pass_lines(reply, HEAD), HEAD))
+        historical = f"CHECK: FAIL {OLD_HEAD}\n{clean}"
+        self.assertTrue(gate_policy.complete_pass(gate_vote.merge_reports([clean, historical, ""], HEAD), HEAD))
+
     def test_vote_cannot_hide_failed_checks_from_the_launcher(self):
         clean = gate_reply(HEAD)
         for verdict in ("PASS", "FAIL"):
