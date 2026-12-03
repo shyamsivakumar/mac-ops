@@ -200,14 +200,13 @@ def first_run_matches(attempts, deadline, max_seconds):
             request_at, start_at, end_at = (stamp.timestamp() for stamp in times)
         except (ValueError, OverflowError, OSError):
             continue
-        if not (request_at <= start_at and 0 < end_at - start_at < max_seconds):
+        if not (request_at <= start_at and 0 < (seconds := end_at - start_at) < max_seconds):
             continue
-        matches = [stats for launch, seen, stats in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        matches = [reading for launch, seen, reading in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
+        if time.monotonic() >= deadline:
             break
         if len(matches) == 1:
-            yield matches[0], path, initial, final, model, min(remaining, 0.25)
+            yield matches[0], path, initial, final, model, seconds
 
 
 def _run_evidence(attempts, completions, deadline, max_seconds):
@@ -222,17 +221,20 @@ def _run_evidence(attempts, completions, deadline, max_seconds):
     readings = []
     for attempt in attempts:
         launch, seen = attempt["launched_at"], attempt["seen_at"]
-        prices = {cost for at, cost in receipts.get((attempt["job_id"], attempt["head"]), ()) if 0 < launch < at <= seen}
+        prices = {cost for at, cost in receipts.get(attempt["receipt_key"], ()) if 0 < launch < at <= seen}
         price = prices.pop() if len(prices) == 1 else attempt["cost_usd"]
-        evidence = dict(head_before=None, head_after=None, models=[attempt["model"]],
-                        cost_usd=price if type(price) in (int, float) and 0 <= price < float("inf") else None)
+        evidence = dict(head_before=None, head_after=None, models=[attempt["model"]], seconds=None,
+                        cost_usd=price if type(price) in (int, float) and 0 <= price < float("inf") else None,
+                        early_candidate=attempt["early_candidate"])
         readings.append(evidence)
         if handle := attempt["handle"]:
             checkpoints[handle].append((launch, seen, evidence))
-    for evidence, path, initial, final, model, remaining in first_run_matches(checkpoints, deadline, max_seconds):
-        evidence["head_before"], evidence["head_after"] = checkpoint_heads(path, initial, final, remaining)
-        if isinstance(model, str) and model:
-            evidence["models"] = [model]
+    matches = sorted(first_run_matches(checkpoints, deadline, float("inf")),
+                     key=lambda run: not (run[0]["early_candidate"] and run[-1] < max_seconds))
+    for evidence, path, initial, final, model, seconds in matches:
+        if (remaining := deadline - time.monotonic()) > 0:
+            evidence["head_before"], evidence["head_after"] = checkpoint_heads(path, initial, final, min(remaining, 0.25))
+        evidence.update(seconds=seconds, models=[model] if isinstance(model, str) and model else evidence["models"])
     return readings
 
 
@@ -241,8 +243,7 @@ class LiveRunner:
         self._call = transport
         self._status = status
 
-    def read(self, handle=None, *, status_only=False, timeout=None, attempts=None, completions=(),
-             max_seconds=float("inf"), **options):
+    def read(self, handle=None, *, status_only=False, timeout=None, attempts=None, completions=(), max_seconds=180, **options):
         if attempts is not None:
             return _run_evidence(attempts, completions, time.monotonic() + (timeout if timeout is not None else 1), max_seconds)
         if status_only:

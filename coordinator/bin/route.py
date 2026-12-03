@@ -78,13 +78,6 @@ def _same_checkpoint_head(path, initial, final, timeout):
     return before is not None and before == after
 
 
-def _count_early_ends(attempts):
-    for stats, path, initial, final, _, timeout in _first_run_checkpoints(attempts, time.monotonic() + 1, 180):
-        if _same_checkpoint_head(path, initial, final, timeout):
-            stats[2] -= 1
-            stats[5] += 1
-
-
 def evidence(task_type, rows, now, *, runner=None):
     completions = []
     capacity, resets, starts, verdicts, results = {}, set(), {}, {}, []
@@ -100,7 +93,7 @@ def evidence(task_type, rows, now, *, runner=None):
                 or event == "provider_exhausted" and number(data.get("reset_at")) > now):
             if isinstance(provider, str):
                 resets.add(provider)
-        if runner is not None and event == "job_ended":
+        if runner is not None and event == "job_ended" and isinstance(row.get("data"), dict):
             completions.append(row)
         if event == "route_observed" and isinstance(provider, str) and (demand := number(data.get("demand"))):
             previous = capacity.get(provider, demand)
@@ -145,26 +138,30 @@ def evidence(task_type, rows, now, *, runner=None):
         completed_attempt = start.get("event") == "attempt_started" and row.get("event") == "attempt_ended"
         checkpoint = (completed_attempt and not passed and start.get("kind") == "build"
                       and data.get("outcome") == "completed" and isinstance(thread, str) and thread)
-        launch = number(fields.get("started", start.get("ts")))
-        seen = number(row.get("ts"))
+        launch, seen = number(fields.get("started", start.get("ts"))), number(row.get("ts"))
         if runner is not None:
-            head = start.get("head")
-            job = row.get("attempt") if completed_attempt and (head is None or isinstance(head, str)) else None
-            observations.append(dict(handle=thread if checkpoint else None, model=model, cost_usd=data.get("cost_usd"),
-                                     job_id=job if isinstance(job, str) else None, head=head if job else None,
-                                     launched_at=launch, seen_at=seen))
+            job, head = row.get("attempt"), start.get("head")
+            key = (job, head) if completed_attempt and isinstance(job, str) and (head is None or isinstance(head, str)) else None
+            observations.append(dict(handle=thread if completed_attempt and isinstance(thread, str) else None,
+                                     early_candidate=checkpoint, model=model, cost_usd=data.get("cost_usd"),
+                                     receipt_key=key, launched_at=launch, seen_at=seen))
             aggregates.append(aggregate)
         else:
             aggregate[3] += number(data.get("cost_usd"))
             if checkpoint:
                 build_attempts[thread].append((launch, seen, aggregate))
-    if runner is None:
-        _count_early_ends(build_attempts)
-    elif observations:
+    if runner is None and build_attempts:
+        deadline = time.monotonic() + 1
+        for aggregate, path, initial, final, _, _ in _first_run_checkpoints(build_attempts, deadline, 180):
+            if _same_checkpoint_head(path, initial, final, min(deadline - time.monotonic(), 0.25)):
+                aggregate[2] -= 1
+                aggregate[5] += 1
+    elif runner is not None and observations:
         for index, measured in enumerate(runner.read(attempts=observations, completions=completions, timeout=1, max_seconds=180)):
             aggregate = aggregates[index]
             aggregate[3] += number(measured["cost_usd"])
-            if measured["head_before"] is not None and measured["head_before"] == measured["head_after"]:
+            if (observations[index]["early_candidate"] and measured["head_before"] is not None
+                    and measured["head_before"] == measured["head_after"] and measured["seconds"] < 180):
                 aggregate[2] -= 1
                 aggregate[5] += 1
     return capacity, resets, stats

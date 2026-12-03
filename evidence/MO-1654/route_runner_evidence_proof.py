@@ -25,9 +25,12 @@ class RunnerEvidenceTest(unittest.TestCase):
         case.completed("commit", 30, ref="changed")
         case.completed("missing", 30, ref="missing")
         case.completed("bad-clock", 30, started_at="invalid")
+        case.completed("slow", 181)
+        case.completed("verified", 30)
+        case.rows[-1]["data"]["verified"] = True
         case.git("update-ref", "HEAD", case.new_head)
         case.con.execute("UPDATE orchestration_v2_projection_runs SET payload_json = "
-                         "json_set(payload_json, '$.modelSelection.model', 'recorded') WHERE run_id = 'attempt-0'")
+                         "json_set(payload_json, '$.modelSelection.model', 'recorded')")
         case.con.commit()
         start, end = case.rows[:2]
         end["data"]["cost_usd"] = 4
@@ -35,7 +38,7 @@ class RunnerEvidenceTest(unittest.TestCase):
             for head, cost in ((None, 2), ("a" * 40, 90), (None, "invalid")):
                 self.assertTrue(route.journal.emit("job_ended", "test", job_id=start["attempt"], head=head, outcome="finished", cost_usd=cost))
         saved = list(route.journal.recent_rows(end["ts"]))
-        case.rows.extend(saved)
+        case.rows.extend([*saved, {"event": "job_ended"}, {"event": "job_ended", "data": None}])
         self.config.write_text(json.dumps({"RUNNER_PORT": True}))
         why, readings = {}, []
 
@@ -52,9 +55,14 @@ class RunnerEvidenceTest(unittest.TestCase):
         self.assertEqual(len(saved), 3)
         self.assertEqual(saved, list(route.journal.recent_rows(end["ts"])))
         self.assertEqual([(r["head_before"], r["head_after"]) for r in readings],
-                         [(case.base, case.base), (case.base, case.new_head), (None, None), (None, None)])
+                         [(case.base, case.base), (case.base, case.new_head), (None, None), (None, None),
+                          (case.base, case.base), (case.base, case.base)])
         self.assertEqual((readings[0]["models"], why["cost_usd"], why["early_ends"]), (["recorded"], 2, 1))
-        print("4 attempts, 3 persisted job_ended rows, 0 lost or duplicated by Route reads")
+        self.assertEqual([(r["seconds"], r["models"]) for r in readings[-2:]], [(181, ["recorded"]), (30, ["recorded"])])
+        for model in ("slow", "verified"):
+            case.pick(model, why=why)
+            self.assertEqual((why["early_ends"], why["completed"]), (0, 1))
+        print("6 attempts, 2 malformed completion inputs ignored, 3 persisted job_ended rows, 0 lost or duplicated")
 
     def test_flag_off_keeps_checkpoint_and_cost_behavior(self):
         from orb_dispatch import LiveRunner
