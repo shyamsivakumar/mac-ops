@@ -21,13 +21,14 @@ class StartLockReplayTests(unittest.TestCase):
             run(root, *GIT, "add", ".")
             run(root, *GIT, "commit", "-m", "baseline")
             base = run(root, *GIT, "rev-parse", "HEAD").stdout.strip()
-
             def commit_patch(order, path, value):
                 run(root, *GIT, "reset", "--hard", base)
                 (root / path).write_text(value + "\n")
-                run(root, *GIT, "commit", "-am", path)
+                if path == "right":
+                    (root / "tests/test_smoke.py").write_text("from unittest import TestCase\nclass Smoke(TestCase):\n    def test_smoke(self):\n        pass\n")
+                run(root, *GIT, "add", ".")
+                run(root, *GIT, "commit", "-m", path)
                 return (order, order + 10, run(root, *GIT, "rev-parse", "HEAD").stdout.strip(), base)
-
             blocker = commit_patch(1, "left", "1")
             for path, value, want in (("left", "2", "conflict: Git"), ("extra", "1", "none"),
                                       ("right", "1", "conflict: unittest")):

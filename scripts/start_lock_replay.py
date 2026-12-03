@@ -15,9 +15,9 @@ ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_CONFIG_GLOBAL": "/dev/null"
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
 GIT = ("git", "-c", "user.name=Start lock replay", "-c", "user.email=replay@example.invalid")
 
-def run(root, *args, env=ENV, check=True):
+def run(root, *args, env=ENV, check=True, timeout=90):
     return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True,
-                          errors="replace", timeout=90, check=check)
+                          errors="replace", timeout=timeout, check=check)
 
 def refusals(files, until):
     rows = []
@@ -41,15 +41,15 @@ def landings(root):
     log = run(root, *GIT, "log", "--first-parent", "-z", "--format=%H%x1f%P%x1f%s%x1f%b").stdout
     for order, entry in enumerate(log.rstrip("\0").split("\0")):
         sha, parents, title, body = entry.split("\x1f", 3)
-        if parents and (match := re.search(r"\(#([1-9]\d*)\)$", title)):
-            landing = (order, int(match[1]), sha, parents.split()[0])
+        if parents and (match := re.search(r"\(#([1-9]\d*)\)$|^Merge pull request #([1-9]\d*) ", title)):
+            landing = (order, int(match[1] or match[2]), sha, parents.split()[0])
             pulls[landing[1]] = landing
             refs = "\n".join(line for line in body.splitlines() if line.lstrip().lower().startswith("refs "))
-            for issue in pr_ticket_refs(title, refs, REPO):
+            for issue in pr_ticket_refs(body.partition("\n")[0] if match[2] else title, refs, REPO):
                 issues[int(issue)].append(landing)
     return log.split("\x1f", 1)[0], {**{n: refs[0] for n, refs in issues.items() if len(refs) == 1}, **pulls}
 
-def test_tree(root, tree, tests):
+def test_tree(root, tree):
     run(root, *GIT, "reset", "--hard", tree)
     run(root, *GIT, "clean", "-ffdx")
     with tempfile.TemporaryDirectory(dir=root.parent) as trial:
@@ -57,9 +57,8 @@ def test_tree(root, tree, tests):
         profile = f'''(version 1)(allow default)(deny network*)
           (deny file-write* (require-not (subpath {json.dumps(str(root.parent))})))
           (deny file-read-data (subpath {json.dumps(str(Path.home()))}) (regex #"/[.]env([.]|$)"))'''
-        modules = [name for name in tests if (root / name).is_file()]
         result = run(root, "/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/python3", "-m", "unittest",
-                     *(modules or ["discover", "-t", ".", "-s", "tests"]), env=env, check=False)
+                     "discover", "-t", ".", "-s", "tests", env=env, check=False, timeout=240)
     if result.returncode not in (0, 1) or not re.search(r"(?m)^Ran [1-9]\d* tests? in .+\n\n(?:OK|FAILED)", result.stderr):
         raise ValueError("unittest incomplete")
     return result.returncode
@@ -83,10 +82,11 @@ def replay(root, refused, blocker):
         combined = transplant(root, refused, other, base)
         if not combined:
             return "conflict: Git"
-        tests = run(root, *GIT, "diff", "--name-only", base, combined, "--", ":(glob)tests/test_*.py").stdout.splitlines()
-        if any(test_tree(root, head, tests) for head in (own, other)):
-            return "unknown: unittest control failed"
-        return "conflict: unittest" if test_tree(root, combined, tests) else "none"
+        run(root, *GIT, "update-ref", "refs/remotes/origin/main", base)
+        if test_tree(root, combined):
+            controls_pass = not any(test_tree(root, head) for head in (own, other))
+            return "conflict: unittest" if controls_pass else "unknown: unittest control failed"
+        return "none"
     except (OSError, ValueError, subprocess.SubprocessError):
         return "unknown: Git or unittest unavailable"
 
