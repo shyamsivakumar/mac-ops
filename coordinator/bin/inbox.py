@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import time
 import uuid
 
@@ -216,6 +217,67 @@ def record_journal(row, *, wait):
     deadline = time.monotonic() + wait
     with txn(deadline) as conn:
         apply_journal(conn, row)
+
+
+def _durable_append(fd, line):
+    offset = os.lseek(fd, 0, os.SEEK_CUR)
+    if offset and os.pread(fd, 1, offset - 1) != b"\n":
+        line = b"\n" + line
+    if os.write(fd, line) != len(line):
+        os.ftruncate(fd, offset)
+        raise OSError("short journal write")
+    os.fsync(fd)
+
+
+def _replay_job_spool(row, line, append, delivered, spool):
+    os.makedirs(os.path.dirname(spool), exist_ok=True)
+    job_ended = row["event"] == "job_ended"
+    lock = fcntl.LOCK_EX | fcntl.LOCK_NB
+    with contextlib.closing(sqlite3.connect(spool, timeout=2 if job_ended else 0)) as db, db:
+        _begin(db, None)
+        db.execute("CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, line TEXT NOT NULL)")
+        try:
+            for seq, pending in db.execute("SELECT seq, line FROM pending ORDER BY seq").fetchall():
+                outcome = json.loads(pending)
+                append(outcome, pending, _durable_append, lock)
+                db.execute("DELETE FROM pending WHERE seq = ?", (seq,))
+                delivered.append(outcome)
+            if job_ended:
+                return append(row, line, _durable_append, lock)
+        except OSError as exc:
+            if not job_ended:
+                print(f"journal: spool replay deferred: {exc}", file=sys.stderr)
+                return None
+            db.execute("INSERT INTO pending (line) VALUES (?)", (line,))
+            db.commit()
+            print(f"journal: job_ended spooled: {exc}", file=sys.stderr)
+            return {**row, "spooled": True}
+
+
+def write_journal_row(row, line, append, notify, spool):
+    job_ended = row["event"] == "job_ended"
+    config = os.environ.get("COORDQ_TICKETS_CONFIG") or os.path.expanduser("~/.coordinator/tickets.json")
+    try:
+        with open(config, encoding="utf-8") as handle:
+            enabled = json.load(handle)["RUNNER_PORT"] is True
+    except (OSError, ValueError, KeyError, TypeError):
+        enabled = False
+    if not enabled:
+        return append(row, line)
+
+    delivered = []
+    try:
+        result = _replay_job_spool(row, line, append, delivered, spool)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if job_ended:
+            raise OSError(f"spool operation failed: {exc}") from exc
+        print(f"journal: spool replay deferred: {exc}", file=sys.stderr)
+        result = None
+    finally:
+        if os.environ.get("COORD_INBOX_HOOK") == "on":
+            for written in delivered:
+                notify(written)
+    return result if job_ended else append(row, line)
 
 
 FALLBACK_ID = "fallback"
