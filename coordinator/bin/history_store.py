@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import sqlite3
 import warnings
 from contextlib import closing
@@ -24,7 +23,7 @@ _SQLITE_READ = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCT
 
 def _journal_rows(root):
     for path in sorted(root.iterdir()):
-        if not re.fullmatch(r"events-[0-9]{4}-[0-9]{2}\.jsonl", path.name):
+        if not path.match("events-[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl"):
             continue
         with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
@@ -76,7 +75,6 @@ def _load(db, table, fields, rows, use_duckdb, types):
 
 
 def query(sql, parameters=(), *, config=None, journal_dir=None, seshi_dir=None):
-    """Return rows from a read-only SQL query over `journal` and `sessions`."""
     backend = (tickets_config.load() if config is None else config).get("historyStore", "seshi")
     if backend not in ("seshi", "sqlite", "duckdb", "off"):
         raise ValueError(f"Unknown historyStore backend {backend!r}")

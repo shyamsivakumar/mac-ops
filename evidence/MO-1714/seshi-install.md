@@ -105,7 +105,7 @@ The query counted 7,719 journal rows across 65 event types and six stored Seshi 
 
 ### Second attempt
 
-`seshi capture install --dry-run` reported all 12 listed files unchanged. The idempotent `seshi capture install --json` exited 0. `seshi capture status --json` reported the serverless `file://` target at `~/.local/share/seshi/store`, five hook integrations, and no uploader service. Capture was already live from the first attempt.
+`seshi capture install --dry-run` reported 13 unchanged paths, including the capture state file. The idempotent `seshi capture install --json` exited 0. `seshi capture status --json` reported the serverless `file://` target at `~/.local/share/seshi/store`, five hook integrations, and no uploader service. Capture was already live from the first attempt.
 
 Repeating the UTC-day query above against the live folders returned:
 
@@ -126,7 +126,7 @@ The three columns are journal rows, distinct event types and stored Seshi sessio
 
 ## Repository ownership
 
-`policy/fr_dp.json` assigns `history_store.py` to Journal. The generated `coordinator/PARTS.md` records that owner and the import of the existing tickets config loader. The part-map check requires both files for every new coordinator module.
+`policy/fr_dp.json` assigns `history_store.py` to Report. The generated `coordinator/PARTS.md` records the owner. Report already depends on Journal and Intake, and the dependency check verifies that the query adds no coupled cells. The part-map check requires both files for every new coordinator module.
 
 `python3 scripts/part_map_check.py` reported `15 parts, 78 files, 0 unowned, callers match the graph`.
 

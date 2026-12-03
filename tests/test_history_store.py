@@ -27,10 +27,9 @@ class HistoryStoreTest(unittest.TestCase):
                 backends["duckdb"] = (duckdb.Error, ValueError)
             for backend, errors in backends.items():
                 options = dict(sources, config={"historyStore": backend})
-                with self.subTest(backend=backend):
-                    self.assertEqual(query("SELECT event, ticket, session_id FROM journal "
-                                           "JOIN sessions ON thread=native_session_id ORDER BY row_id",
-                                           **options), [("load", "1714", "one"), ("new_type", "alarm", "one")])
+                self.assertEqual(query("SELECT event, ticket, session_id FROM journal "
+                                       "JOIN sessions ON thread=native_session_id ORDER BY row_id",
+                                       **options), [("load", "1714", "one"), ("new_type", "alarm", "one")], backend)
                 for sql in ("INSERT INTO journal(event) VALUES ('x')", "UPDATE sessions SET source='x'",
                             "DELETE FROM journal", "ATTACH DATABASE ':memory:' AS other", "SELECT 1; SELECT 2"):
                     with self.subTest(backend=backend, sql=sql), self.assertRaises(errors):
