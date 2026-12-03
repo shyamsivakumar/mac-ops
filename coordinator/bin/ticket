@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse, fcntl, hashlib, json, os, re, runpy, shlex, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -21,7 +21,6 @@ from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
 import alarms
-from lane_fix import repo_builder_slot
 import prompt_paths
 
 T3MCP = os.environ.get("TICKET_T3MCP", "t3mcp")
@@ -1667,14 +1666,103 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     return sorted(hits)
 
 
-def live_ticket_thread(repo, settings, key, locks):
-    with ExitStack() as preview:
-        reason = (locks or preview).enter_context(repo_builder_slot(
-            repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
-            ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=locks is None,
-        ))
-        if reason:
-            raise Refuse(reason)
+def _admission_threads(call, project, ticket_prefix, maximum):
+    args = {"statuses": LIVE_STATUSES, "includeSubagents": False, "limit": 100}
+    args.update({"allProjects": True} if ticket_prefix else {"projectId": project})
+    if ticket_prefix and maximum is None:
+        args["titleContains"] = ticket_prefix
+    threads = {}
+    while True:
+        page = call("t3_thread_list", args.copy())
+        if not isinstance(page["threads"], list):
+            raise ValueError("invalid thread list")
+        for row in page["threads"]:
+            tid = row["threadId"]
+            if not isinstance(tid, str) or not tid or not isinstance(row.get("title", ""), str):
+                raise ValueError("invalid thread entry")
+            if ticket_prefix and maximum is not None and not isinstance(row.get("projectId"), str):
+                raise ValueError("thread has no project")
+            threads[tid] = row
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            if (total := page.get("total", len(threads))) != len(threads) or type(total) is not int:
+                raise ValueError("incomplete thread list")
+            return threads
+        if type(cursor) is not int or cursor <= args.get("cursor", 0) or not page["threads"]:
+            raise ValueError("thread list pagination did not advance")
+        args["cursor"] = cursor
+
+
+def _review_slot(payload):
+    task = str(payload.get("taskType") or "").lower()
+    return task in {"review", "gate", "prereview", "pre-review", "self-review", "panel", "vote", "audit"} or bool(
+        re.fullmatch(r"[\w-]+ review #\d+ [a-f0-9]{8}", payload.get("title", ""), re.I))
+
+
+def _queued_builders(repo, settings, queue):
+    pending = {}
+    for item in queue["items"]:
+        args = item["args"]
+        if (item.get("tool") == "t3_thread_launch" and args.get("projectId") == settings["projectId"]
+                and not _review_slot(args)):
+            pending[item["id"]] = f"queue #{item['id']}"
+        elif item.get("tool") == "t3_thread_send" and (item.get("claim") or [None])[0] == repo:
+            pending[item["id"]] = args["threadId"]
+    for attempt in queue.get("launchAttempts", {}).values():
+        if not attempt.get("thread") or attempt.get("outcome") or attempt.get("rejected"):
+            continue
+        fields = attempt["fields"]
+        if fields.get("repo") == repo and fields["kind"] not in {"review", "gate"}:
+            pending[fields["item"]] = attempt["thread"]
+    pending.update({row["id"]: row["thread"] for row in queue.get("started", [])
+                    if row.get("thread") and row.get("title", "").startswith(settings["key"] + "#")
+                    and str(row["id"]) in queue.get("reserved", {})})
+    return set(pending.values())
+
+
+@contextmanager
+def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", preview=False):
+    maximum = settings.get("maxBuilders")
+    with ExitStack() as locks:
+        reason = None
+        try:
+            if maximum is not None:
+                if type(maximum) is not int or maximum < 1:
+                    raise ValueError("maxBuilders must be a positive integer")
+                if not preview:
+                    queue_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock = locks.enter_context(queue_path.with_name(f"builders-{settings['key']}.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    queue = json.loads(queue_path.read_bytes())
+                except FileNotFoundError:
+                    queue = {"items": []}
+                pending = _queued_builders(repo, settings, queue)
+            threads = _admission_threads(call, settings["projectId"], ticket_prefix, maximum)
+            if duplicate := next((tid for tid, row in threads.items()
+                                  if ticket_prefix and row.get("title", "").startswith(ticket_prefix)), None):
+                reason = f"already started: thread {duplicate} ({threads[duplicate]['title']})"
+            elif maximum is not None:
+                active = {tid for tid, row in threads.items()
+                          if row.get("projectId", settings["projectId"]) == settings["projectId"]
+                          and not _review_slot(row)}
+                occupied = len(active | pending)
+                if occupied >= maximum:
+                    reason = f"{repo} maxBuilders={maximum} reached ({occupied} live or queued builders)"
+        except BlockingIOError:
+            reason = f"{repo} builder admission is busy"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+            reason = f"cannot read live builder activity for {repo} ({exc})"
+        yield reason
+
+
+def live_ticket_thread(repo, settings, key, locks, preview):
+    reason = locks.enter_context(repo_builder_slot(
+        repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
+        ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=preview,
+    ))
+    if reason:
+        raise Refuse(reason)
 
 
 def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_cells=None, check_live=None):
@@ -2108,10 +2196,10 @@ def start_ticket(a, locks):
         issue = fetch_issue(repo, n)
         refusal = None
         try:
-            admission_locks = None if a.dry_run or a.print_brief else locks
-            check_cells = partial(cell_overlaps, admission_locks)
+            preview = a.dry_run or a.print_brief
+            check_cells = partial(cell_overlaps, None if preview else locks)
             t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=check_cells,
-                               check_live=partial(live_ticket_thread, locks=admission_locks))
+                               check_live=partial(live_ticket_thread, locks=locks, preview=preview))
         except (Refuse, claims.Refused) as e:
             refusal = e
             t = parse_ticket(cfg, repo, issue)
