@@ -2835,6 +2835,133 @@ def safe_refill(a):
         log(f"refill failed: {e}")
 
 
+def cmd_archive_failed(a, *, daily=False):
+    ref_pattern = re.compile(
+        r"(ticket|gate|fix|continue|check|review|prereview|prereview-fix|vote):"
+        r"([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)#([1-9][0-9]{0,9})(?::[^\s]+)?")
+
+    def failed_queue():
+        if dispatch_stopped():
+            raise ValueError("dispatch is stopped")
+        try:
+            queue = json.loads(Path(path("queue.json")).read_bytes())
+        except FileNotFoundError:
+            return {}
+        if not isinstance(queue, dict) or not isinstance(queue.get("failed", []), list):
+            raise ValueError("queue.json has no readable failed list")
+        return queue
+
+    def work_ref(item):
+        args = item.get("args")
+        keys = [args.get("clientRequestId") if isinstance(args, dict) else None, item.get("actionKey")]
+        claim = item.get("claim")
+        if isinstance(claim, list) and len(claim) == 7 and isinstance(claim[0], str) and type(claim[1]) is int:
+            keys.append(f"check:{claim[0]}#{claim[1]}")
+        refs = set()
+        for key in keys:
+            if isinstance(key, str) and (match := ref_pattern.fullmatch(key)):
+                kind, repo, number = match.groups()
+                if repo.rsplit("/", 1)[1] not in (".", ".."):
+                    refs.add(("issues" if kind == "ticket" else "pulls", repo.lower(), number))
+        return next(iter(refs)) if len(refs) == 1 else None
+
+    def closure(ref):
+        kind, repo, number = ref
+        try:
+            row, = gh_json(f"repos/{repo}/{kind}/{number}")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return ref, None
+        if not isinstance(row, dict) or str(row.get("number")) != number:
+            return ref, None
+        if (kind == "issues" and "pull_request" in row) or (kind == "pulls" and type(row.get("merged")) is not bool):
+            return ref, None
+        if row.get("state") != "closed":
+            return ref, "" if row.get("state") == "open" else None
+        state = "merged" if kind == "pulls" and row["merged"] else "closed"
+        return ref, f"{'ticket' if kind == 'issues' else 'PR'} {repo}#{number} {state}"
+
+    def persist(selected):
+        with Lock(True):
+            queue = failed_queue()
+            kept, batch = [], {}
+            for item in queue.get("failed", []):
+                key = item.get("id") if isinstance(item, dict) else None
+                match = selected.get(key) if type(key) is int else None
+                if match is not None and match[0] == item:
+                    batch[key] = match
+                else:
+                    kept.append(item)
+            if not batch:
+                return 0
+            count, pending, terminated = len(batch), batch.copy(), True
+            with open(path("failed-archive.jsonl"), "a+b") as archive:
+                archive.seek(0)
+                for line in archive:
+                    terminated = line.endswith(b"\n")
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    key = row.get("id") if isinstance(row, dict) else None
+                    match = pending.get(key) if type(key) is int else None
+                    if (match is not None and type(row.get("archivedAt")) in (int, float)
+                            and isinstance(row.get("why"), str) and match[0].items() <= row.items()):
+                        pending.pop(key)
+                if not terminated:
+                    archive.write(b"\n")
+                now = time.time()
+                for item, why in pending.values():
+                    archive.write((json.dumps({**item, "archivedAt": now, "why": why}) + "\n").encode())
+                archive.flush()
+                os.fsync(archive.fileno())
+            directory = os.open(DIR, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            queue["failed"] = kept
+            save(queue)
+            return count
+
+    try:
+        with (contextlib.nullcontext(True) if a.dry_run else Lock(False, "archive-failed.lock")) as lock:
+            if lock is None:
+                if not daily:
+                    die("archive-failed: another pass is running")
+                return
+            day = time.strftime("%Y-%m-%d", time.gmtime(time.time()))
+            marker = Path(path("archive-failed.last"))
+            if daily and marker.exists() and marker.read_bytes() == day.encode():
+                return
+            queue = failed_queue()
+            if daily:
+                marker.write_text(day, encoding="ascii")
+            work = [(item, work_ref(item)) for item in queue.get("failed", [])
+                    if isinstance(item, dict) and type(item.get("id")) is int
+                    and "archivedAt" not in item and "why" not in item]
+            refs = dict.fromkeys(ref for _, ref in work if ref is not None)
+            states = {}
+            if refs:
+                with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+                    states = dict(pool.map(closure, refs))
+            unreadable = sum(state is None for state in states.values())
+            if unreadable:
+                print(f"archive-failed: could not read {unreadable} work states; left those items in the queue", file=sys.stderr)
+            selected = {item["id"]: (item, states[ref]) for item, ref in work if states.get(ref)}
+            if a.dry_run:
+                for item, why in selected.values():
+                    print(f"#{item['id']} {why}")
+                print(f"archive-failed: would archive {len(selected)} failed items")
+            else:
+                count = persist(selected) if selected else 0
+                print(f"archive-failed: archived {count} failed items")
+    except (OSError, ValueError) as exc:
+        message = f"archive-failed: {exc}"
+        if not daily:
+            die(message)
+        print(message, file=sys.stderr)
+
+
 def cmd_dispatch(a, *, supervise=None):
     drain_only = getattr(a, "drain_only", False)
     if supervise is not None and not a.dry_run and not drain_only:
@@ -2886,6 +3013,7 @@ def cmd_dispatch(a, *, supervise=None):
     flush_provider_blocks()
     safe_refill(a)
     probe_one_block()
+    cmd_archive_failed(a, daily=True)
 
 
 def cmd_create(a):
@@ -5597,6 +5725,9 @@ def main():
     d = sub.add_parser("drop")
     d.add_argument("id", type=int)
     d.set_defaults(fn=cmd_drop)
+    archive = sub.add_parser("archive-failed", help="archive failed items for closed tickets or PRs")
+    archive.add_argument("--dry-run", action="store_true", help="list items without moving them")
+    archive.set_defaults(fn=cmd_archive_failed)
     sub.add_parser("status").set_defaults(fn=cmd_status)
     sp = sub.add_parser("spend", help="stop a ticket thread over its token cap or idle past the stall limit")
     sp.add_argument("--dry-run", action="store_true")
