@@ -1,4 +1,6 @@
 from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from collections.abc import MutableMapping
 import argparse  # noqa: F401
 from collections import Counter  # noqa: F401
 import contextlib  # noqa: F401
@@ -215,7 +217,44 @@ SCORECARD_LOG = "/Users/shyamsivakumar/Library/Logs/coordinator/scorecard.log"
 SCORECARD_MAX_SECONDS = 600
 SCORECARD_TRIES = 3
 LEDGER = "/Users/shyamsivakumar/Code/coordinator/loop/lanes-ledger.json"
-CFG = {}
+_PASS_CFG = ContextVar("lane_repo_config")
+
+
+class _LaneConfig(MutableMapping):
+    def __init__(self):
+        self._default = {}
+
+    def _current(self):
+        return _PASS_CFG.get(self._default)
+
+    def __getitem__(self, repo):
+        return self._current()[repo]
+
+    def __setitem__(self, repo, settings):
+        self._current()[repo] = settings
+
+    def __delitem__(self, repo):
+        del self._current()[repo]
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __len__(self):
+        return len(self._current())
+
+
+CFG = _LaneConfig()
+
+
+@contextmanager
+def lane_config(cfg):
+    token = _PASS_CFG.set(cfg)
+    try:
+        yield
+    finally:
+        _PASS_CFG.reset(token)
+
+
 LANE_FLOOR = 10
 QUEUE_DIR = os.environ.get("COORDQ_DIR", "/Users/shyamsivakumar/Code/coordinator/queue")
 RECEIPTS = os.path.join(QUEUE_DIR, "dispatch-receipts.json")
@@ -378,7 +417,13 @@ def run_repo_workers(repos, phase, worker, ledger, deadline=None):
         except _WorkerCancelled: pass
         except BaseException as exc: errors[repo] = exc
         finally: _WORKER_CANCEL.event = None
-    end, threads, completed, raised = time.monotonic() + limit, [(r, threading.Thread(target=target, args=(r,), name=f"lane-{phase}-{r}", daemon=True)) for r in repos], {}, None
+    end = time.monotonic() + limit
+    threads = [
+        (repo, threading.Thread(target=copy_context().run, args=(target, repo),
+                                name=f"lane-{phase}-{repo}", daemon=True))
+        for repo in repos
+    ]
+    completed, raised = {}, None
     [t.start() for _, t in threads]; [t.join(max(0.0, end - time.monotonic())) for _, t in threads]
     for repo, t in threads:
         if t.is_alive():
@@ -652,8 +697,8 @@ def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id
     return direct
 
 
-def publisher_status(repo, pr):
-    settings = CFG.get(repo, {})
+def publisher_status(repo, pr, *, cfg=None):
+    settings = (CFG if cfg is None else cfg).get(repo, {})
     checks = [c for c in pr.get("statusCheckRollup") or []
               if "agent-check" in (c.get("context") or c.get("name") or "")]
     if settings.get("build") == "here" or not (settings.get("macPublisher", repo == SRW_REPO) or checks):
@@ -669,13 +714,13 @@ def publisher_status(repo, pr):
     return "error" if state in {"ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} else "pending"
 
 
-def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False):
+def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False, *, cfg=None):
     head = pr.get("headRefOid") or ""
     body = pr.get("body") or ""
     checks = pr.get("statusCheckRollup") or []
     failed = any((c.get("conclusion") or c.get("state") or "").upper()
                  in {"FAIL", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} for c in checks)
-    status = publisher_status(repo, pr)
+    status = publisher_status(repo, pr, cfg=cfg)
     check_ok = (status == "success" if status
                 else bool(head and re.search(rf"(?m)^Builder check: PASS {re.escape(head)}\s*$", body)))
     if pr.get("isDraft"):
@@ -702,7 +747,7 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
         return "ready-for-gate", "gate"
     if builder_live:
         return state, "none"
-    if repo and CFG.get(repo, {}).get("build") == "here":
+    if repo and (CFG if cfg is None else cfg).get(repo, {}).get("build") == "here":
         return state, "none"
     return (state, action) if builder else ("needs-you", "needs-you")
 
@@ -1672,7 +1717,14 @@ def watch_merges():
     return ready
 
 
-def run_pass(ledger, *, watched=()):
+def run_pass(ledger, *, watched=(), cfg=None):
+    if cfg is None:
+        return _run_pass(ledger, watched)
+    with lane_config(cfg):
+        return _run_pass(ledger, watched)
+
+
+def _run_pass(ledger, watched):
     global SNAPSHOT, STALL_STATE
     ledger.pop("_item_failures", None)
     PASS_PRS.clear()
@@ -1784,17 +1836,23 @@ def save_ledger(ledger):
 
 
 def main():
-    global CFG, LANE_FLOOR
+    global LANE_FLOOR
     STALL_EVENTS.clear()
     ledger = load_ledger()
     with open("/Users/shyamsivakumar/.coordinator/tickets.json") as handle:
         config = json.load(handle)
-    CFG = config["repos"]
+    cfg = config["repos"]
     LANE_FLOOR = floor if type(floor := (config.get("lanes") or {}).get("floor", 10)) is int and floor >= 0 else 10
+    with lane_config(cfg):
+        _run_main(ledger, cfg)
+    return cfg
+
+
+def _run_main(ledger, cfg):
     before = None
     try:
         before = api_remaining()
-        run_pass(ledger, watched=watch_merges() if CFG else ())
+        run_pass(ledger, watched=watch_merges() if cfg else (), cfg=cfg)
         if not DRY:
             zero_merge(SNAPSHOT)
             prune_round_caps(SNAPSHOT, ledger)
