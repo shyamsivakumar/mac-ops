@@ -11,7 +11,7 @@ import models as model_list
 from answer_format import ANSWER_FORMAT
 from close_check import STANDING_INSTRUCTION, markdown_section
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
+from gate_policy import (STRICT_SIZE_REPOS, partial_claim, complete_pass, deletion_only_summary, diff_files,
                          edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
                          recorded_pass, size_numbers, size_text, thread_is_gone)
 import claims
@@ -1115,6 +1115,7 @@ def referencing_pulls(repo, number):
             "mergedAt": pull.get("merged_at"),
             "createdAt": pull.get("created_at"),
             "changedFiles": pull.get("changed_files"),
+            "partial": partial_claim(pull.get("body")) is not None,
         }
     return sorted(found.values(), key=lambda pull: pull["number"])
 
@@ -1220,6 +1221,9 @@ def pull_guard_reasons(repo, issue, notices=None):
             continue
         merged_at = iso_time(pull["mergedAt"])
         if restart is not None and merged_at is not None and merged_at <= restart:
+            continue
+        if pull.get("partial"):  # `Partial: yes` delivered only a part; the rest of the ticket still starts
+            notices.append(f"merged PR #{pull['number']} says Partial: yes; not treated as delivery")
             continue
         files = pull_files(repo, pull["number"], pull.get("changedFiles"))
         if files and not any(delivers_ticket(name) for name in files) and not gate_merge_comment(issue, pull["number"]):
