@@ -3616,14 +3616,6 @@ def latest_run_id(data: dict) -> str:
     return str(best.get("runId") or "") if best else ""
 
 
-def check_line_passes(lines: list[str], head: str) -> bool:
-    """Return True when the gate checked this head and it passed.
-
-    The gate's own rule is `CHECK: PASS <head>` before the verdict, so a
-    verdict without that line is a verdict for a head nobody checked."""
-    return f"CHECK: PASS {head}" in lines
-
-
 def read_thread_data(thread_id: str, deadline: float, *, head=None, run_limit=None) -> dict:
     if orb_bridge.is_amp_thread(thread_id):
         timeout = min(T3_TIMEOUT, deadline - time.monotonic())
@@ -3642,16 +3634,9 @@ def read_thread_data(thread_id: str, deadline: float, *, head=None, run_limit=No
 
 
 def read_gate_report(
-    thread_id: str, deadline: float, head: str = ""
+    thread_id: str, deadline: float, head: str = "", *, provides: bool = False
 ) -> tuple[str, str, str]:
-    """Return the verdict, the report and the update time of a gate thread.
-
-    The verdict is the last line of the gate's own last message in the
-    thread's latest run. A thread that cannot be read, a latest run with
-    no message, and a message that ends with anything else, are all no
-    verdict. When the head is known, the gate must also have checked that
-    head: the line `CHECK: PASS <head>` has to be there. The report is
-    that same message: it holds the findings the builder has to fix."""
+    from gate_reply import read
     from orb_dispatch import live_runner
 
     def transport(_operation, query, *, timeout=None):
@@ -3676,26 +3661,21 @@ def read_gate_report(
     updated = str(thread.get("updatedAt") or "")
     items = data.get("items") or []
     run_id = latest_run_id(data)
-    texts = [
-        item.get("text") or ""
+    messages = [
+        item
         for item in items
         if item.get("type") == "assistant_message"
         and (not run_id or str(item.get("runId") or "") == run_id)
     ]
-    if not texts:
+    if not messages:
         return "", "", updated
-    text = texts[-1]
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    report = text
-    if not lines:
-        return "", report, updated
-    if lines[-1] == "VERDICT: PASS":
-        if head and not check_line_passes(lines, head):
-            return "", report, updated
-        return "PASS", report, updated
-    if lines[-1] == "VERDICT: FAIL":
-        return "FAIL", report, updated
-    return "", report, updated
+    message = messages[-1]
+    text = message.get("text") or ""
+    if not isinstance(text, str):
+        return "", "", updated
+    if message.get("textTruncated"):
+        return "", text, updated
+    return read(text, head, provides=provides).verdict or "", text, updated
 
 
 def read_verdict(thread_id: str, deadline: float) -> str:
@@ -3818,7 +3798,7 @@ def gate_verdict(
     thread_id = receipts.get(f"gate:{repo}#{number}:{head}")
     if not thread_id:
         return ""
-    return read_gate_report(thread_id, deadline, head)[0]
+    return read_gate_report(thread_id, deadline, head, provides=True)[0]
 
 
 def blockers_for(
@@ -4195,7 +4175,7 @@ def collect_items(
                     gate_updated = ""
                     if thread_id:
                         verdict, report, gate_updated = read_gate_report(
-                            thread_id, deadline, head
+                            thread_id, deadline, head, provides=True
                         )
                     status = "none"
                     if verdict == "PASS":
@@ -4382,7 +4362,7 @@ def collect_items(
         gate = item.get("gate") or {}
         if not gate:
             thread = receipts.get(f"gate:{repo}#{number}:{item['head']}", "")
-            verdict = read_gate_report(thread, deadline, item["head"])[0] if thread else ""
+            verdict = read_gate_report(thread, deadline, item["head"], provides=True)[0] if thread else ""
             gate = {"threadId": thread, "status": verdict.lower() if verdict else "running" if thread in live["ids"] else "none" if thread else "absent"}
         status = gate.get("status") or "absent"
         verdict = {"pass": "PASS", "fail": "FAIL", "queued": "running"}.get(status, status)
