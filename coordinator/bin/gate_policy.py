@@ -241,11 +241,28 @@ def partial_state(body, read_files):
     return bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
 
 
+EVIDENCE_STATUS = re.compile(r"(?m)^[ \t]*(CHECK|PROVIDES):[ \t]+(PASS|FAIL)\b(?:[ \t]+([0-9a-f]{40})\b)?")
+
+
+def evidence_lines(reply):
+    from pr_refs import FENCED_BLOCK
+
+    return [line.rstrip() for line in FENCED_BLOCK.sub("\n", reply or "").splitlines()]
+
+
+def evidence_statuses(lines, head=None):
+    markers = EVIDENCE_STATUS.findall(re.sub(r"[*`_]", "", "\n".join(lines)))
+    if head is None:
+        passed_heads = {sha for _, outcome, sha in markers if outcome == "PASS" and sha}
+        head = next(iter(passed_heads)) if len(passed_heads) == 1 else None
+    return {(tag, outcome) for tag, outcome, sha in markers if not head or not sha or sha == head}
+
+
 def minor_only_pass(reply, head, provides=True):
     """True when a gate reply fails only with minor findings on a verified CHECK (and PROVIDES) PASS head."""
-    lines = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines() if line.strip()]
+    lines = [re.sub(r"[*`_]", "", line.rstrip()) for line in evidence_lines(reply) if line.strip()]
     if (verdict(reply) != "FAIL" or f"CHECK: PASS {head}" not in lines
-            or any(line.startswith(("CHECK: FAIL", "PROVIDES: FAIL")) for line in lines)):
+            or any(status == "FAIL" for _, status in evidence_statuses(lines, head))):
         return False
     if provides and f"PROVIDES: PASS {head}" not in lines:
         return False
@@ -256,8 +273,8 @@ def minor_only_pass(reply, head, provides=True):
 
 def complete_pass(reply, head, provides=True):
     """True when a gate reply carries every line `ticket close` requires on this head."""
-    lines = [line.rstrip() for line in reply.splitlines()]
-    return ((bool(lines) and verdict(reply) == "PASS" and read_verdict(reply)[0] == "PASS"
+    lines = evidence_lines(reply)
+    return ((bool(lines) and verdict(reply) == "PASS" and read_verdict(reply, head)[0] == "PASS"
              and f"CHECK: PASS {head}" in lines and (not provides or f"PROVIDES: PASS {head}" in lines))
             or minor_only_pass(reply, head, provides=provides))
 
@@ -271,7 +288,7 @@ def thread_is_gone(report):
 
 def pass_lines(reply, head=None):
     """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
-    plain = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines()]
+    plain = [re.sub(r"[*`_]", "", line.rstrip()) for line in evidence_lines(reply)]
     lines = [line for line in plain if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line)]
     if head and minor_only_pass(reply, head, provides=False):
         lines = ["VERDICT: PASS" if line.startswith("VERDICT:") else line for line in lines]
@@ -340,14 +357,20 @@ def parse_verdict(report):
     return None
 
 
-def read_verdict(report):
+def read_verdict(report, head=None):
     data = parse_verdict(report)
     outcome = verdict(report)
     if data:
-        return (data["verdict"] if outcome in (None, data["verdict"]) else "CONFLICT", data["findings"])
-    findings = [{"severity": s, "path": p, "line": int(l), "text": t.strip()}
-                for s, p, l, t in re.findall(r"\[(critical|major|minor)\]\s+(\S+?):(\d+)(.*)", report)]
-    return (outcome, findings)
+        outcome, findings = (data["verdict"] if outcome in (None, data["verdict"]) else "CONFLICT", data["findings"])
+    else:
+        findings = [{"severity": s, "path": p, "line": int(l), "text": t.strip()}
+                    for s, p, l, t in re.findall(r"\[(critical|major|minor)\]\s+(\S+?):(\d+)(.*)", report)]
+    if outcome in ("PASS", "FAIL"):
+        statuses = evidence_statuses(evidence_lines(report), head)
+        if any(status == "FAIL" and (outcome == "PASS" or (tag, "PASS") in statuses)
+               for tag, status in statuses):
+            outcome = "CONFLICT"
+    return outcome, findings
 
 
 def report_for_builder(report):

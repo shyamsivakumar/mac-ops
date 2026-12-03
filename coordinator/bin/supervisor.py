@@ -2,10 +2,11 @@
 import argparse, fcntl, json, math, os, re, runpy, sys, time
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import claims as claim_board
-import decision_queue, journal, route
+import decision_queue, journal, queue_file, route
 from pr_refs import pr_ticket_refs
 from orb_dispatch import live_runner
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
@@ -366,10 +367,19 @@ def _background_pass(q, rows, now):
 def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None):
     now = time.time() if now is None else now
     try:
-        with open(queue_path, encoding="utf-8") as handle:
-            queue = json.load(handle)
-        if not isinstance(queue, dict) or not isinstance(queue.get("items"), list) or any(
-            not isinstance(queue.get(section, {}), dict) for section in ("gatedHeads", "scopeHeads")
+        path = Path(queue_path)
+        if path.name != queue_file._QUEUE_FILE:
+            raise queue_file.Unreadable("unexpected queue filename")
+        with path.open("rb") as primary:
+            snapshot = queue_file.load(path.parent)
+            if isinstance(snapshot, queue_file.Unreadable):
+                raise snapshot
+            queue = snapshot.data
+            if queue == {"items": []} and (
+                not os.path.samestat(os.fstat(primary.fileno()), path.stat()) or json.load(primary) != queue
+            ):
+                raise queue_file.Unreadable("queue changed during read")
+        if any(not isinstance(queue.get(section, {}), dict) for section in ("gatedHeads", "scopeHeads")
         ) or any(not isinstance(row, dict) for row in queue.get("scopeHeads", {}).values()):
             raise ValueError("invalid queue shape")
         rows, unreadable, state = read_since(now=now)

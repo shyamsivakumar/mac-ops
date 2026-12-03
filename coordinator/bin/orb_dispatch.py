@@ -4,15 +4,19 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 
 TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
@@ -69,16 +73,50 @@ def final_text(export):
         return ""
     return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
 
-def launch(brief, model=None, cwd=None, timeout=300):
-    """Start one orb thread and return its id; `amp -x` returns before the work ends."""
+def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None, orb_provider=None):
     if not isinstance(brief, str) or not brief.strip():
         raise OrbError("a launch needs a brief")
+    import journal
+
+    settings = None
+    if repo is not None and platform is None:
+        try:
+            settings = read_settings()["repos"][repo]
+            platform = settings.get("platform")
+        except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+            journal.emit("refused", "orb_dispatch", repo=repo, reason="launch_settings_unreadable")
+            raise OrbError("cannot read repository launch settings") from None
     chosen = model or model_for("build")
-    out = _run(["--executor", "orb", "--model", chosen, "-x", brief], cwd, timeout)
-    found = THREAD_URL.search(out)
-    if not found:
-        raise OrbError("no thread URL in the launch output, so the job would be lost")
+    args = ["--executor", "orb", "--model", chosen]
+    failure_reason = "ios_orb_launch_failed"
+    if platform == "ios":
+        if settings is not None:
+            runner = settings.get("ampRunner")
+            directory = settings.get("ampRunnerDir")
+            if (runner != "m1" or not isinstance(directory, str) or not directory.isprintable()
+                    or not Path(directory).is_absolute() or ".." in Path(directory).parts
+                    or Path(directory).name != repo.rsplit("/", 1)[-1]):
+                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_runner_invalid")
+                raise OrbError("iOS dispatch needs the M1 runner and an absolute checkout path")
+            args = ["--executor", f"runner:{runner}", "--runner-dir", directory, "--model", chosen]
+            failure_reason = "ios_runner_launch_failed"
+        else:
+            if (not isinstance(orb_provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", orb_provider)
+                    or orb_provider.lower() == "builtin" or orb_provider.lower().startswith("aop_")):
+                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_provider_invalid")
+                raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
+            args += ["--orb-execute", "--orb-provider", orb_provider]
+    try:
+        out = _run([*args, "-x", brief], cwd, timeout)
+        found = THREAD_URL.search(out)
+        if not found:
+            raise OrbError("no thread URL in the launch output, so the job would be lost")
+    except OrbError:
+        if platform == "ios":
+            journal.emit("refused", "orb_dispatch", repo=repo, reason=failure_reason)
+        raise
     return {"threadId": found.group(1), "url": found.group(0), "model": chosen}
+
 
 def transcript(thread_id, cwd=None, timeout=120):
     """Read one thread through its JSON export: `running`, `done`, or `failed`, plus the text."""
@@ -135,6 +173,70 @@ class Bucket:
         return True
 
 
+QUOTA_REFUSAL = re.compile(
+    r"spend limit|usage limit|quota (?:exhausted|exceeded)|insufficient_quota|exceeded your current quota|"
+    r"no credits remaining|credit balance|insufficient balance", re.I,
+)
+
+
+def _record_launch_refusal(job, reply):
+    import journal
+    from route import refusal_response
+
+    request = job.get("clientRequestId")
+    selection = job.get("modelSelection")
+    if not isinstance(selection, dict):
+        return
+    provider, model = selection.get("instanceId"), selection.get("model")
+    if not all(isinstance(value, str) and value for value in (request, provider, model)):
+        return
+    now = time.time()
+    payload, status, reset = refusal_response(reply, now)
+    if status and 400 <= status < 500 and status not in (402, 403, 429):
+        return
+    error = payload.get("error")
+    failure = error if isinstance(error, dict) else {"message": error}
+    message, code = str(failure.get("message", "")), failure.get("code")
+    if code == "insufficient_quota" or QUOTA_REFUSAL.search(message):
+        kind = "quota_or_billing"
+    elif status == 429 or code == "rate_limit_exceeded" or RATE_LIMIT.search(message):
+        kind = "rate_limit"
+    else:
+        return
+    if reset is None and (delay := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", message, re.I)):
+        reset = now + int(delay[1])
+    if reset is None and (clock := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", message, re.I)):
+        reset = now // 86400 * 86400 + int(clock[1]) * 3600 + int(clock[2]) * 60
+        if reset <= now:
+            reset += 86400
+    identity = f"{provider}:{model}"
+    fields = journal.parse_request_id(request)
+    key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request
+    route_key = hashlib.sha256(json.dumps([request, provider, model]).encode()).hexdigest()[:24]
+    job_id = f"{key}:refused-{route_key}"
+    workspace = job.get("workspaceStrategy")
+    base = workspace.get("baseRef") if isinstance(workspace, dict) else None
+    head = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
+    directory = Path(journal.journal_dir()).absolute()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "runner-refusals.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spool = directory.with_name(directory.name + ".spool")
+        def matches(row):
+            return (isinstance(row, dict) and row.get("event") == "job_ended" and row.get("head") == head
+                    and isinstance(data := row.get("data"), dict) and data.get("job_id") == job_id
+                    and data.get("outcome") == "refused")
+        if spool.is_file():
+            with closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='pending'").fetchone() and any(
+                        matches(json.loads(line)) for line, in db.execute("SELECT line FROM pending")):
+                    return
+        if not any(matches(row) for row in journal.recent_rows()):
+            journal.emit("job_ended", "orb_dispatch", repo=fields["repo"], ticket=fields["ticket"], pr=fields["pr"],
+                         head=head, model=model, data=dict(job_id=job_id, request=request, outcome="refused",
+                                                          kind=kind, provider=identity, reset=reset))
+
+
 class LiveRunner:
     def __init__(self, transport, status):
         self._call = transport
@@ -148,7 +250,13 @@ class LiveRunner:
         return self._call("t3_thread_read", {"threadId": handle, **options}, timeout=timeout)
 
     def start(self, job, **options):
-        return self._call("t3_thread_launch", job, **options)
+        code, reply = self._call("t3_thread_launch", job, **options)
+        if code and isinstance(reply, str):
+            try:
+                _record_launch_refusal(job, reply)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"runner refusal receipt unavailable ({type(exc).__name__})", file=sys.stderr)
+        return code, reply
 
     def send(self, handle=None, message=None, *, request_id=None, timeout=None, prepared=None):
         if prepared is not None:
@@ -165,13 +273,17 @@ class LiveRunner:
         return self._call("t3_thread_interrupt", {"threadId": handle, "runId": run})
 
 
-def live_runner(transport, *, status=None):
+def read_settings():
     override = os.environ.get("COORDQ_TICKETS_CONFIG")
     config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
+    if not override and not config.exists():
+        config = Path(__file__).resolve().parents[1] / "config/tickets.json"
+    return json.loads(config.read_text(encoding="utf-8"))
+
+
+def live_runner(transport, *, status=None):
     try:
-        if not override and not config.exists():
-            config = Path(__file__).resolve().parents[1] / "config/tickets.json"
-        settings = json.loads(config.read_text(encoding="utf-8"))
+        settings = read_settings()
     except (OSError, ValueError, RecursionError):
         return None
     if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:

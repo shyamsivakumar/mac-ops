@@ -20,6 +20,7 @@ from gh_gateway import GhError
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
+from queue_file import Queue, Unreadable, load as load_primary_queue, load_for_dispatch
 import tickets_config
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
 import alarms
@@ -1903,14 +1904,44 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_
     return t
 
 
-def queue_items(repo, n):
+def read_queue_snapshot(directory):
+    primary = load_primary_queue(directory)
+    if not isinstance(primary, Unreadable):
+        return primary
+
+    reading_backup = False
+
+    def record_backup(reason):
+        nonlocal reading_backup
+        reading_backup = reason == "queue.json is not valid JSON, read queue.json.prev"
+
     try:
-        with open(os.path.join(QUEUE_DIR, "queue.json")) as f:
-            items = json.load(f)["items"]
-    except FileNotFoundError:
-        return []
+        data = load_for_dispatch(directory, record_backup)
+    except (OSError, ValueError) as exc:
+        raise primary from exc
+    if not reading_backup or not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise primary
+    if any(not isinstance(item, dict) or type(item.get("id")) is not int
+           or not isinstance(item.get("args", {}), dict) for item in data["items"]):
+        raise primary
+    heads = data.get("gatedHeads")
+    if heads is not None and (not isinstance(heads, dict) or any(
+            type(record.get("id") if isinstance(record, dict) else record) not in (int, type(None))
+            for record in heads.values())):
+        raise primary
+    return Queue(Path(directory), data)
+
+
+def load_queue():
+    try:
+        return read_queue_snapshot(QUEUE_DIR)
+    except Unreadable as exc:
+        raise Refuse(str(exc)) from exc
+
+
+def queue_items(repo, n):
     prefix = f"ticket:{repo}#{n}:a"
-    return [i for i in items if str(i["args"].get("clientRequestId", "")).startswith(prefix)]
+    return [i for i in load_queue().items if str(i.get("args", {}).get("clientRequestId", "")).startswith(prefix)]
 
 
 def intents(ledger):
@@ -2537,21 +2568,11 @@ def gate_live(title, gate_id, threads=None):
     one matters because a gate that finished leaves nothing live, and a
     second gate on the same head would try to merge it again.
     """
-    try:
-        with open(os.path.join(QUEUE_DIR, "queue.json")) as f:
-            queue = json.load(f)
-    except (FileNotFoundError, ValueError):
-        queue = {}
-    for item in queue.get("items") or []:
-        if (item.get("args") or {}).get("clientRequestId") == gate_id:
-            return f"queued as coordq #{item['id']}"
-    heads = queue.get("gatedHeads") or {}
-    if gate_id in heads:
-        # A head records its queue item, or the record that also carries the
-        # retry count once a gate for it died without a verdict.
-        entry = heads[gate_id]
-        item = entry.get("id") if isinstance(entry, dict) else entry
-        return f"a gate for this head is already recorded as coordq #{item}"
+    queue = load_queue()
+    if item := queue.item_for(gate_id):
+        return f"queued as coordq #{item['id']}"
+    if gate_id in queue.gated_heads:
+        return f"a gate for this head is already recorded as coordq #{queue.gated_head(gate_id)}"
     try:
         with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
             receipts = json.load(f)

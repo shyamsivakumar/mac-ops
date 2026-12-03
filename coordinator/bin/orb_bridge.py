@@ -473,7 +473,8 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
     project = project or {}
-    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [(project.get("repositoryIdentity") or {}).get("displayName")]
+    repo = (project.get("repositoryIdentity") or {}).get("displayName")
+    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [repo]
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
@@ -489,8 +490,22 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     sel = args.get("modelSelection") if isinstance(args.get("modelSelection"), dict) else {}
     model, err = amp_model(args.get("modelSelection"), gate=gate, explicit="modelSelection" in args, list_name=list_name or ("fix" if args.get("taskType") == "fix" else "build"))
     if err: return 1, err
+    project_id = project.get("id") or args.get("projectId")
+    if not repo and project_id:
+        try:
+            rows = orb.read_settings()["repos"]
+            repo = next((name for name, row in rows.items()
+                         if isinstance(row, dict) and row.get("projectId") == project_id), None)
+            if repo is None and str(project_id).startswith("mcp:"):
+                raise KeyError("project is missing from the ticket config")
+        except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+            import journal
+
+            journal.emit("refused", "orb_bridge", reason="launch_settings_unreadable", projectId=project_id)
+            return 1, "cannot read repository launch settings"
+    launch_identity = {"repo": repo} if repo else {}
     try:
-        result = orb.launch(str(args.get("message", "")), model, root)
+        result = orb.launch(str(args.get("message", "")), model, root, **launch_identity)
         thread = result["threadId"]
         remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
                  instance=sel.get("instanceId"), selection_model=sel.get("model"))
