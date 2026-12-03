@@ -161,8 +161,6 @@ print(json.dumps({
             ({"runtimeMode": None}, "runtime mode"),
             ({"runtimeMode": "malformed"}, "runtime mode"),
             ({"threadId": "builder"}, "builder thread"),
-            ({"gateTrust": {**self.pr(), "user": {"login": "REVIEWER"}}}, "author is the reviewer"),
-            ({"gateTrust": {**self.pr(), "user": {}}}, "author login"),
             ({"gateTrust": {**self.pr(), "base": {"sha": 5}}}, "base SHA"),
         ):
             with self.subTest(reason=reason):
@@ -176,8 +174,6 @@ print(json.dumps({
             ({**pr, "base": {**pr["base"], "sha": "c" * 40}}, "worktree at the PR base"),
             ({**pr, "base": {**pr["base"], "sha": 7}}, "base SHA"),
             ({**pr, "base": {**pr["base"], "ref": "other"}}, "base changed"),
-            ({**pr, "user": {"login": "reviewer"}}, "author is the reviewer"),
-            ({**pr, "user": ["bad reply"]}, "author login"),
         ):
             with self.subTest(reason=reason):
                 self.fresh.return_value = [current]
@@ -223,7 +219,7 @@ print(json.dumps({
 
     def test_gatekeep_refuses_one_candidate_and_retries_after_correction(self):
         args = self.queued()
-        conflicted = {**args, "gateTrust": {**self.pr(), "user": {"login": "reviewer"}}}
+        conflicted = {**args, "gateTrust": {**self.pr(), "base": {**self.pr()["base"], "sha": self.head}}}
         good_head = "f" * 40
         accepted = {**args, "clientRequestId": f"gate:{REPO}#92:{good_head}",
                     "gateTrust": {**self.pr(), "head": {"sha": good_head}}}
@@ -243,14 +239,14 @@ print(json.dumps({
                                       [event(NUMBER, self.head, args)]]
             self.q.cmd_gatekeep(options)
             self.assertEqual(list(self.q.load()["gatedHeads"]), [accepted["clientRequestId"]])
-            self.assertEqual(self.q.load()["gatekeepSkips"][f"{REPO}#{NUMBER}"]["reason"], "PR author is the reviewer")
+            self.assertEqual(self.q.load()["gatekeepSkips"][f"{REPO}#{NUMBER}"]["reason"], "review workspace would start from the PR head")
             self.q.cmd_gatekeep(options)
             self.q.cmd_gatekeep(options)
         self.assertEqual(list(self.q.load()["gatedHeads"]), [accepted["clientRequestId"], self.key])
         self.assertEqual(self.q.load()["gatekeepSkips"], {})
         self.assertEqual(sum(call.args[0] == "refused" for call in self.emit.call_args_list), 1)
 
-    def test_explicit_gate_checks_author_after_vendor_selection(self):
+    def test_explicit_gate_allows_the_shared_github_login(self):
         config = self.root / "gatekeep-config.json"
         config.write_text(json.dumps({"repos": {REPO: SETTINGS}}))
         models_path = Path(__file__).resolve().parents[1] / "coordinator" / "models.json"
@@ -269,14 +265,8 @@ print(json.dumps({
              patch.object(self.q, "shyam_review_hold_any", return_value=False), \
              patch.object(self.q, "partial_head", return_value=None), patch.object(self.q, "gate_sizes", return_value=None), \
              patch.dict(os.environ, {"COORDINATOR_MODELS": str(models_path)}), redirect_stdout(StringIO()):
-            original_user = pr["user"]
+            # Same GitHub login for author and reviewer is normal here (one account for all agents): it gates.
             pr["user"] = {"login": "reviewer"}
-            stderr = StringIO()
-            with self.assertRaises(SystemExit), redirect_stderr(stderr):
-                self.q.cmd_gate(options)
-            self.assertIn("PR author is the reviewer", stderr.getvalue())
-            self.assertEqual(self.q.load()["items"], [])
-            pr["user"] = original_user
             self.q.cmd_gate(options)
         accepted, = self.q.load()["items"]
         self.assertNotEqual(self.q.model_list.vendor_of(accepted["args"]["modelSelection"]), "openai")
