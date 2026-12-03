@@ -344,10 +344,13 @@ def read_verdict(report):
     data = parse_verdict(report)
     outcome = verdict(report)
     if data:
-        return (data["verdict"] if outcome in (None, data["verdict"]) else "CONFLICT", data["findings"])
-    findings = [{"severity": s, "path": p, "line": int(l), "text": t.strip()}
-                for s, p, l, t in re.findall(r"\[(critical|major|minor)\]\s+(\S+?):(\d+)(.*)", report)]
-    return (outcome, findings)
+        outcome, findings = (data["verdict"] if outcome in (None, data["verdict"]) else "CONFLICT", data["findings"])
+    else:
+        findings = [{"severity": s, "path": p, "line": int(l), "text": t.strip()}
+                    for s, p, l, t in re.findall(r"\[(critical|major|minor)\]\s+(\S+?):(\d+)(.*)", report)]
+    if outcome == "PASS" and re.search(r"(?m)^[ \t]*(?:CHECK|PROVIDES):[ \t]+FAIL\b", re.sub(r"[*`_]", "", report)):
+        outcome = "CONFLICT"
+    return outcome, findings
 
 
 def report_for_builder(report):
