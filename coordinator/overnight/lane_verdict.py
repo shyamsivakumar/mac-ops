@@ -10,9 +10,9 @@ import journal as _journal
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
-        CFG, COORDQ, DRY, FINDING_CLASSES, OVER_CAP_FILES, OVER_CAP_LINES, QUEUE,
+        CFG, COORDQ, DRY, FINDING_CLASSES, OVER_CAP_FILES, OVER_CAP_LINES, QUEUE, _PASS_CFG,
         RECEIPTS, SIZE_BLOCKER, SNAPSHOT, api_json_pages, complete_pass, gate_policy,
-        gate_score, gate_vote, issue_record, journal, journal_once, json,
+        gate_receipt_names, gate_score, gate_vote, issue_record, journal, journal_once, json,
         last_reply, open_prs, os, publish_decision, re, read_json,
         read_thread, read_verdict, reply_updated_at, run, settle_dead_run, subprocess, thread_gone, thread_missing,
         time,
@@ -313,13 +313,21 @@ def vote_wait_start(finished, key, ledger, reader=None):
     return ledger.get(f"vote-wait:{key}", time.time())
 
 
-def gate_verdict(repo, number, head, base, ledger):
+def gate_verdict(repo, number, head, base, ledger, *, receipts=None, score=True):
+    from functools import cache
     from lane_merge import job_query, runner_reader
 
-    receipts = json.load(open(RECEIPTS)) if os.path.exists(RECEIPTS) else {}
+    if receipts is None:
+        receipts = json.loads(Path(RECEIPTS).read_text(encoding="utf-8")) if os.path.exists(RECEIPTS) else {}
     key = f"gate:{repo}#{number}:{head}"
+    settings = CFG.get(repo, {})
+    guarded = _PASS_CFG.get(None) is not None and gate_policy.check_records_required(repo, settings)
     launched = receipts.get(key)
-    voters = gate_vote.vote_threads(receipts, key)
+    retried = guarded and launched and any(
+        name.startswith(key + ":") and ":retry:" in name and thread == launched
+        for name, thread in receipts.items()
+    )
+    voters = [] if retried else list(dict.fromkeys(gate_vote.vote_threads(receipts, key)))
     current = launched or next(iter(voters), None)
     if not current:
         return "absent", None, ""
@@ -341,11 +349,22 @@ def gate_verdict(repo, number, head, base, ledger):
     if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger, runner_read))):
         return "running", gate, ""
 
+    names = None
+
+    def passing_checks():
+        nonlocal names
+        if names is None:
+            names = gate_receipt_names(repo, number, head, settings)
+        return names
+
     def passes(text):
-        # A prompt change merges on its verdict like any other change
-        # (Refs #1296), so it needs the same complete PASS: a reply that
-        # skips the PROVIDES line authorizes no merge here.
-        return complete_pass(text, head)
+        if not complete_pass(text, head):
+            return False
+        if not guarded:
+            return True
+        cited = gate_policy.pass_lines(text, head)
+        return (gate_policy.verdict(cited, head) == "PASS"
+                and gate_policy.verdict(cited, head, check_names=passing_checks()) == "PASS")
 
     def recorded(gate):
         row = gate_policy.recorded_pass(repo, number, head, base)
@@ -353,6 +372,7 @@ def gate_verdict(repo, number, head, base, ledger):
 
     writes_tests = gate_policy.gate_writes_tests(repo, CFG.get(repo, {}))
 
+    @cache
     def review_reply(thread):
         if not writes_tests and not runner_read:
             return last_reply(thread)
@@ -377,11 +397,20 @@ def gate_verdict(repo, number, head, base, ledger):
 
     reports = list(map(review_reply, finished)) if voted else [review_reply(current)]
     valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
-    reply = gate_vote.merge_reports(valid_reports, head) if voted else reports[0]
-    primary = read_verdict(reply)[0]
-    if primary == "FAIL" and gate_score_on(repo, number):
-        reply = second_pass(reply, repo, number, head, current, ledger)
-        primary = read_verdict(reply)[0]
+    reply = (gate_vote.merge_reports(valid_reports, head, check_names=passing_checks() if guarded else None)
+             if voted else reports[0])
+    def outcome(text):
+        result = read_verdict(text, head if guarded else None)[0]
+        if guarded and result == "FAIL" and gate_policy.minor_only_pass(text, head) and not passes(text):
+            return None
+        return result
+
+    primary = outcome(reply)
+    if primary == "FAIL" and score and gate_score_on(repo, number):
+        scored = second_pass(reply, repo, number, head, current, ledger)
+        scored_outcome = outcome(scored)
+        if not guarded or scored_outcome != "PASS" or passes(scored):
+            reply, primary = scored, scored_outcome
     others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
                      and receipts.get(f"base:{v}") == base})
     if primary == "FAIL" and not passes(reply):
@@ -397,6 +426,8 @@ def gate_verdict(repo, number, head, base, ledger):
     if not passes(reply):
         finished = next((t for t in others if not in_flight(t) and passes(review_reply(t))), None)
         if finished is None:
+            if guarded and (active := next((t for t in others if in_flight(t)), None)):
+                return "running", {"threadId": active}, ""
             # The thread died after it passed: the journal row for this head
             # is the verdict the lane itself read and merged on.
             row = recorded(current) if missing(current) else None
@@ -412,7 +443,7 @@ def gate_verdict(repo, number, head, base, ledger):
     for thread in others:
         if in_flight(thread):
             return "running", {"threadId": thread}, ""
-    if any(read_verdict(review_reply(thread))[0] in ("FAIL", "CONFLICT") and not passes(review_reply(thread)) for thread in others):
+    if any(outcome(review_reply(thread)) in ("FAIL", "CONFLICT") and not passes(review_reply(thread)) for thread in others):
         return "SPLIT", gate, reply
     return "PASS", gate, reply
 

@@ -16,8 +16,9 @@ if _OVERNIGHT_DIR not in sys.path:
 
 from gate_bar import GATE_BAR
 from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, code_size,
-                         has_shyam_review_label, is_deletion_only, is_new_web_only, merge_mode,
-                         minor_only_pass, parse_verdict, partial_state, verdict)
+                         brief_base, check_records_required, complete_pass, has_shyam_review_label, is_deletion_only,
+                         is_new_web_only, merge_mode, minor_only_pass, parse_verdict, partial_state,
+                         pass_lines, read_verdict, verdict)
 import claims
 import close_check
 import lane_briefs
@@ -532,8 +533,31 @@ def gate_state(value):
     return {"id": value, "retries": 0, "at": None, "givenUp": False}
 
 
-def has_verdict(report):
-    return verdict(report) is not None or parse_verdict(report) is not None
+def has_verdict(report, head=None, *, check_names=None):
+    if head is None:
+        return verdict(report) is not None or parse_verdict(report) is not None
+    if complete_pass(report, head):
+        return verdict(pass_lines(report, head), head, check_names=check_names) == "PASS"
+    return read_verdict(report, head)[0] in ("FAIL", "CONFLICT")
+
+
+def gate_retry_decided(report, repo, number, head, base, settings, receipts, ledger=None):
+    if not check_records_required(repo, settings):
+        return has_verdict(report)
+    from lane_driver import _read_gate_verdict, gate_receipt_names, lane_config
+
+    key = request_id.gate(repo, number, head)
+    alternate = any(k.startswith(key + ":") and t != receipts.get(key) and receipts.get(f"base:{t}") == base
+                    for k, t in receipts.items())
+    if alternate or gate_vote.vote_threads(receipts, key):
+        with lane_config({repo: settings}):
+            outcome, _, _ = _read_gate_verdict(repo, number, head, base, ledger if ledger is not None else {},
+                                               receipts=receipts, score=False)
+        return outcome in ("PASS", "FAIL", "SPLIT", "running")
+    decided = has_verdict(report, head)
+    if decided and complete_pass(report, head):
+        return has_verdict(report, head, check_names=gate_receipt_names(repo, number, head, settings))
+    return decided
 
 
 def gate_thread_to_judge(queue, key, receipts):
@@ -5399,7 +5423,8 @@ def gatekeep_run(a, config, only):
         stuck = []
         attempted = set()
         ran, backstop_emitted = set(), set()
-        for event in gate_candidates({**config, "only": only}, lane_ledger()):
+        ledger = lane_ledger()
+        for event in gate_candidates({**config, "only": only}, ledger):
             if recovery and (event.get("key") != recovery[0] or event.get("size") == "recut"):
                 continue
             args = event.get("args") or {}
@@ -5488,6 +5513,15 @@ def gatekeep_run(a, config, only):
                 if result:
                     print(stamped(f"{event['pr']} {event['head']}: {result}"), flush=True)
                     continue
+            reply_decided = None
+            if isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING:
+                data = dead[1]
+                if (data.get("thread") or {}).get("status") in {"failed", "interrupted", "completed"}:
+                    texts = [i.get("text") or "" for i in (data.get("items") or [])
+                             if i.get("type") == "assistant_message"]
+                    base = brief_base(args.get("message", ""), event["head"]) or settings.get("defaultBranch", "main")
+                    reply_decided = gate_retry_decided(texts[-1].rstrip() if texts else "", repo_name, int(pr_number),
+                                                       event["head"], base, settings, load_receipts(), ledger)
             ids = journal.parse_request_id(key)
             gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
@@ -5535,13 +5569,7 @@ def gatekeep_run(a, config, only):
                     recorded = receipts.get("builder_models:" + thread_id)
                     if isinstance(recorded, list):
                         builders = [m.strip() for m in recorded if isinstance(m, str) and m.strip()] or builders
-                    thread = data.get("thread") or {}
-                    texts = [i.get("text") or "" for i in (data.get("items") or [])
-                             if i.get("type") == "assistant_message"]
-                    report = texts[-1].rstrip() if texts else ""
-                    if thread.get("status") not in {"failed", "interrupted", "completed"}:
-                        continue
-                    if has_verdict(report):
+                    if not missing_thread and reply_decided is not False:
                         continue
                     current = thread_selection(data)
                     if gate_limited(data):
