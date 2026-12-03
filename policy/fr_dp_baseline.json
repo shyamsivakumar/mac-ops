@@ -1,7 +1,6 @@
 [
   "Cards -> Dispatch",
   "Cards -> Drive",
-  "Cards -> Gate",
   "Claims -> Drive",
   "Claims -> Intake",
   "Close -> Schedule",
