@@ -284,7 +284,7 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
         if key in retry or (snapshot is not None and snapshot.get(key) != record):
             continue
         thread = record.get("thread") or LAST_ACTIVE_REQUESTS.get(key)
-        receipt = statuses.get((key, record["fields"].get("head"))) if record.get("runnerJob") else None
+        receipt = statuses.get((key, record["fields"]["started"])) if record.get("runnerJob") else None
         status = receipt or statuses.get(record.get("run") if record.get("send") else thread)
         if record.get("claim") and (record["fields"]["item"] in waiting or status not in TERMINAL_STATUSES
                                     and not record.get("rejected")):
@@ -304,7 +304,7 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             changed = True
         outcome = status
         if outcome is None and record.get("rejected") and key not in queued and (record.get("send") or not thread):
-            outcome = "failed"
+            outcome = None if record.get("runnerJob") and record["fields"]["item"] in waiting else "failed"
         if (not receipt and not record.get("send") and thread in active) or outcome not in TERMINAL_STATUSES:
             continue
         record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
@@ -1097,15 +1097,14 @@ def _read_transport(tool, args, *, timeout=None):
 def live():
     args = {"allProjects": True, "limit": 1, "statuses": LIVE_STATUSES, "includeSubagents": False}
     runner = live_runner(_read_transport)
-    if runner is None:
-        code, out = call(BOARD_READS[0], args)
-        return json.loads(out)["total"] if code == 0 else None
     try:
-        code, out = runner.read(**args)
+        code, out = runner.read(**args) if runner is not None else call(BOARD_READS[0], args)
         total = json.loads(out)["total"] if code == 0 else None
     except (OSError, ValueError, KeyError, TypeError):
+        if runner is None:
+            raise
         return None
-    return total if type(total) is int and total >= 0 else None
+    return total if runner is None or (type(total) is int and total >= 0) else None
 
 
 def tool_for(args):
@@ -1423,7 +1422,7 @@ def launch_statuses(queue, live_ids, known=()):
             continue
         statuses[thread] = thread_status_or_none(thread)
     attempts = queue.get(LAUNCH_ATTEMPTS) or {}
-    jobs = {key: record["fields"].get("head") for key, record in attempts.items()
+    jobs = {key: record["fields"] for key, record in attempts.items()
             if record.get("runnerJob") and not record.get("outcome")}
     if jobs and live_runner(_read_transport) is not None:
         outcomes = {"finished": "completed", "failed": "failed", "early_end": "failed", "stopped": "interrupted"}
@@ -1431,12 +1430,13 @@ def launch_statuses(queue, live_ids, known=()):
             if not isinstance(row, dict) or row.get("event") != "job_ended" or not isinstance(data := row.get("data"), dict):
                 continue
             job, outcome = data.get("job_id"), data.get("outcome")
-            if (isinstance(job, str) and job in jobs and "head" in row and jobs[job] == row["head"]
+            if (isinstance(job, str) and job in jobs and row.get("head", ...) == jobs[job].get("head")
+                    and isinstance(stamp := row.get("ts"), (int, float)) and stamp >= jobs[job]["started"]
                     and isinstance(outcome, str) and outcome in outcomes):
-                statuses[(job, jobs[job])] = outcomes[outcome]
+                statuses[(job, jobs[job]["started"])] = outcomes[outcome]
     deadline = time.monotonic() + 3
     for key, record in sorted(attempts.items(), key=lambda pair: pair[1].get("checked", 0)):
-        if key in jobs and (key, jobs[key]) in statuses:
+        if key in jobs and (key, jobs[key]["started"]) in statuses:
             continue
         thread = record.get("thread")
         run_id = record.get("run")
