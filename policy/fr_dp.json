@@ -2,7 +2,7 @@
   "Cards": {"fr": "Publish, reconcile and withdraw decision cards", "units": ["alarms", "board", "decision_queue", "views", "lane_cards", "curator", "lane_driver:board_snapshot", "lane_driver:reconcile_prompt_items"], "state": ["decisions.json"]},
   "Claims": {"fr": "Reserve file scopes and release or transfer leases", "units": ["claims", "ticket:ticket_claim", "lane_driver:claim_options"]},
   "Close": {"fr": "Land accepted changes and settle their tickets", "units": ["lane_merge", "close_check", "merge_watch", "ticket:cmd_close", "overnight:cmd_close", "lane_driver:merge_on_reviewed_base"]},
-  "Dispatch": {"fr": "Queue and launch builder, fixer and reviewer work", "units": ["coordq", "runner", "cli_runner", "orb_bridge", "orb_dispatch", "lane_driver:start"], "state": ["queue.json", "T3 launch"]},
+  "Dispatch": {"fr": "Queue and launch builder, fixer and reviewer work", "units": ["coordq", "runner", "cli_runner", "t3_runner", "orb_bridge", "orb_dispatch", "lane_driver:start"], "state": ["queue.json", "T3 launch"]},
   "Drive": {"fr": "Advance pull requests and arrange their next action", "units": ["lane_driver", "lane_fix", "overnight:cmd_act", "overnight:wire_lane_decisions"], "state": ["lanes-ledger.json"]},
   "Gate": {"fr": "Verify scope, size and proof and judge the exact pull request head", "units": ["gate_policy", "gate_score", "gate_vote", "gate_bar", "lane_verdict", "verify_fix", "ticket:cmd_gate", "ticket:gate_brief",
       "coordq:cmd_gatekeep", "coordq:cmd_gate", "coordq:scope_gate", "coordq:proof_gate", "coordq:prereview_gate", "coordq:gate_candidates", "coordq:gate_proof", "coordq:gate_args"]},
