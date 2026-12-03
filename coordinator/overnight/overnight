@@ -1607,10 +1607,7 @@ def shift_cycle(args: argparse.Namespace) -> int:
     now_pt = datetime.now(PT)
     stamp = now_pt.strftime("%Y-%m-%d %H:%M %Z")
     root = report_root(args.root)
-    # The mute for the alarms lives in the shift's own records, beside
-    # the stall state, so a board file the coordinator rewrites cannot
-    # take the mute with it.
-    alarms.MUTE_PATH = str(root / "run" / "mute-state.json")
+    alarms.configure(alarms.default_mute_path(root))
     if now_local.utcoffset() != now_pt.utcoffset():
         emit(
             "overnight: the Mac's clock is not on Pacific time, so the job "
@@ -1995,10 +1992,7 @@ def run_stall_fixture(args: argparse.Namespace) -> int:
         board = root / "decisions.json"
         if not board.exists():
             write_record(board, json.dumps({"items": []}, indent=1) + "\n")
-        # The mute state belongs to the root the fixture chose, so a
-        # fixture run never writes a synthetic alarm key into the live
-        # state and never reads a live acknowledgement.
-        alarms.MUTE_PATH = str(root / "run" / "mute-state.json")
+        alarms.configure(alarms.default_mute_path(root))
         for line in stall_records(root, events, str(board), state):
             emit(f"wrote {line}")
         save_stall_state(root, state)
