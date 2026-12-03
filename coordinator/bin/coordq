@@ -3044,7 +3044,9 @@ def cmd_spend(a):
         cursor = page.get("nextCursor")
         if cursor is None:
             break
-    stopped = load().get("cardStops") or {}
+    before = load()
+    stopped = before.get("cardStops") or {}
+    awaiting_exit = set(before.get("cardStopsAwaitingExit") or ())
     now = time.time()
     missing_updated_at = 0
     for row in rows:
@@ -3052,7 +3054,7 @@ def cmd_spend(a):
         if updated_at is None:
             missing_updated_at += 1
         thread = row["threadId"]
-        if thread not in cards or thread in stopped:
+        if thread not in cards or thread in stopped or thread in awaiting_exit:
             continue
         repo, number = cards[thread]
         tokens = scorecard.ticket_costs([(repo, number)], receipts, [], db_path)["tokens"]["total"] or 0
@@ -3077,7 +3079,7 @@ def cmd_spend(a):
     if missing_updated_at:
         print(stamped(f"spend: {missing_updated_at} rows had no updatedAt (not judged idle)"), file=sys.stderr)
 
-    if a.dry_run or not stopped:
+    if a.dry_run or not (stopped or awaiting_exit):
         return
     ticket_states = {}
     closed_stops = {}
@@ -3098,14 +3100,22 @@ def cmd_spend(a):
                 ticket_states[ticket] = issue.get("state")
         if ticket_states[ticket] == "closed":
             closed_stops[thread] = stop
-    if closed_stops:
+    listed_threads = {row["threadId"] for row in rows}
+    no_longer_listed = awaiting_exit - listed_threads
+    if closed_stops or no_longer_listed:
         with Lock(True):
             queue = load()
             current = queue.get("cardStops") or {}
-            unchanged = [thread for thread, stop in closed_stops.items() if current.get(thread) == stop]
-            if unchanged:
+            unchanged = {thread for thread, stop in closed_stops.items() if current.get(thread) == stop}
+            waiting = set(queue.get("cardStopsAwaitingExit") or ())
+            still_waiting = (waiting - no_longer_listed) | (unchanged & listed_threads)
+            if unchanged or still_waiting != waiting:
                 for thread in unchanged:
                     del current[thread]
+                if still_waiting:
+                    queue["cardStopsAwaitingExit"] = sorted(still_waiting)
+                else:
+                    queue.pop("cardStopsAwaitingExit", None)
                 save(queue)
 
 

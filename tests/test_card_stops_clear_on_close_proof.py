@@ -75,6 +75,17 @@ class CardStopsClearOnCloseProof(unittest.TestCase):
         self.assertEqual([request.args[0] for request in self.threads.call_args_list], ["t3_thread_list"])
         self.ticket_costs.assert_not_called()
 
+    def test_closed_stop_stays_removed_while_thread_remains_listed(self):
+        self.run_coordq("spend")
+        self.run_coordq("spend")
+        self.assertEqual(self.coordq.load()["cardStops"], {"open": self.open})
+        self.assertNotIn("t3_thread_interrupt", [request.args[0] for request in self.threads.call_args_list])
+        self.ticket_costs.assert_not_called()
+
+        self.threads.return_value = 0, '{"total": 0, "threads": []}'
+        self.run_coordq("spend")
+        self.assertEqual(self.coordq.load(), {"next": 1, "items": [], "cardStops": {"open": self.open}})
+
     def test_bad_references_and_unreadable_issues_stay_in_queue(self):
         failures = {"bad-ref": {"ticket": "bad", "reason": "stall"}}
         for number, reply in [(8, None), (9, TimeoutExpired("gh", 1)), (10, "{"),
