@@ -1,6 +1,6 @@
 # Start refusal replay
 
-The full historical replay classified **0 of 50 recorded refusals**. It found **0 conflicts**, **0 clear refusals** and **50 unknowns**. A conflict rate and its 95% confidence interval cannot be estimated with zero classifiable refusals. The bounds for the full cohort are **0% to 100%** once the unknowns are resolved. The evidence leaves the 10% design threshold undecided.
+The full historical replay classified **0 of 50 recorded refusals**. All **50 refusals remain unknown**. A conflict rate and its 95% confidence interval cannot be estimated with zero classifiable refusals. The bounds for the full cohort are **0% to 100%** once the unknowns are resolved. The evidence leaves the 10% design threshold undecided.
 
 The merged PR ran only changed tests for eight pairs and reported eight clear refusals. Astra reproduced a false clear when a passing smoke test suppressed an unchanged test that failed on the combination. The corrected checkout uses discovery for every combined tree. The selected-test estimate and its interval describe the earlier run only.
 
@@ -18,16 +18,18 @@ The sequential command for the same sample is:
 
 ```sh
 python3 scripts/start_lock_replay.py . \
-  --main dcc8a191676e2dd865db31d5d323cd77d7b782ad --until 1796326171 \
+  --main 8789c940edd8e564edd640ab38b601e894b58dc2 --until 1796326171 \
   ~/.local/state/coordinator/journal/events-2026-12.jsonl
 ```
 
-The measured run used the script's refusal selection, landing index and pair replay functions with four independent temporary clones running at once. It returned `{"attempts": 50, "main": "dcc8a191676e2dd865db31d5d323cd77d7b782ad", "outcomes": {"unknown": 50}, "rate": null}`.
+The initial measurement used four temporary clones against main at `dcc8a191676e2dd865db31d5d323cd77d7b782ad`. After PR #1729 landed, the landing index was rebuilt against `8789c940edd8e564edd640ab38b601e894b58dc2` using the same 50 journal events. Seventeen pairs retained both original landing identities and their results. The other two were replayed in a temporary clone. Issue #1643's patch did not apply on its own, and issue #1666 still lacked a landing. The source HEAD, worktree status and index hash matched before and after the refresh.
+
+The refreshed result was `{"attempts": 50, "main": "8789c940edd8e564edd640ab38b601e894b58dc2", "outcomes": {"unknown": 50}, "rate": null}`.
 
 | Pair outcome | Distinct pairs |
 | --- | ---: |
-| unknown: individual patch does not apply | 1 |
-| unknown: missing, ambiguous or shared landing | 10 |
+| unknown: individual patch does not apply | 2 |
+| unknown: missing, ambiguous or shared landing | 9 |
 | unknown: unittest control failed | 8 |
 
 The added smoke fixture reproduced `'none' != 'conflict: unittest'` on merged PR head `3c76503779e377a988a662a249decb80693a2254`. On the corrected checkout, `python3 -m unittest tests.test_start_lock_replay` ran one test with three fixture pairs and returned `OK`. On main before the original PR, the command exited 1 with `ModuleNotFoundError: No module named 'tests.test_start_lock_replay'`. A first-parent lookup also resolved standard merge PR #1070 and ticket #1034 to `3a269d85176be8f7c1f536d76d224fd669719924`.
@@ -43,7 +45,7 @@ A dash means the pinned main history supplied no unique landing. One refusal had
 | #1620 | #1697 | 8 | — | #1697 `0a7507088dd4` | unknown: missing, ambiguous or shared landing |
 | #1640 | #1638 | 2 | #1726 `ed07d0d208f1` | #1724 `52ecc1ce1e65` | unknown: unittest control failed |
 | #1641 | #1638 | 2 | #1725 `977294e1744c` | #1724 `52ecc1ce1e65` | unknown: unittest control failed |
-| #1643 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | unknown: missing, ambiguous or shared landing |
+| #1643 | #1638 | 2 | #1729 `8789c940edd8` | #1724 `52ecc1ce1e65` | unknown: individual patch does not apply |
 | #1648 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | unknown: missing, ambiguous or shared landing |
 | #1648 | #1655 | 1 | — | — | unknown: missing, ambiguous or shared landing |
 | #1649 | #1745 | 8 | — | — | unknown: missing, ambiguous or shared landing |
@@ -58,4 +60,4 @@ A dash means the pinned main history supplied no unique landing. One refusal had
 | #1662 | #1641 | 1 | #1754 `e9e39c876def` | #1725 `977294e1744c` | unknown: unittest control failed |
 | #1662 | #1651 | 1 | #1754 `e9e39c876def` | #1728 `b9f5988c9be0` | unknown: unittest control failed |
 | #1666 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | unknown: missing, ambiguous or shared landing |
-| #1666 | #1729 | 12 | — | — | unknown: missing, ambiguous or shared landing |
+| #1666 | #1729 | 12 | — | #1729 `8789c940edd8` | unknown: missing, ambiguous or shared landing |
