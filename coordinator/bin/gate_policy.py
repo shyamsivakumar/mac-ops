@@ -14,6 +14,14 @@ if _BIN_DIR not in sys.path:
 
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR
+from gate_reply import (
+    JSON_BLOCK as JSON_BLOCK,
+    complete_pass as complete_pass,
+    minor_only_pass as minor_only_pass,
+    parse_verdict as parse_verdict,
+    read_verdict as read_verdict,
+    verdict as verdict,
+)
 
 LANE_REPOS = ["shyamsivakumar/mac-ops", "shyamsivakumar/strategy-replay-workbench", "shyamsivakumar/fantasy-football-toolkit",
               "shyamsivakumar/catalouge"]
@@ -31,12 +39,6 @@ def merge_repos():
 MERGE_REPOS = merge_repos()
 
 NO_LATER_MERGE = " This thread never merges this pull request later, whoever asks, and reports the request instead."
-
-
-def verdict(report):
-    lines = [line for line in report.splitlines() if line.strip()]
-    match = lines and re.match(r"VERDICT:\s*(PASS|FAIL)\b", re.sub(r"[*`_]", "", lines[-1]))
-    return match.group(1) if match else None
 
 
 PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
@@ -241,28 +243,6 @@ def partial_state(body, read_files):
     return bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
 
 
-def minor_only_pass(reply, head, provides=True):
-    """True when a gate reply fails only with minor findings on a verified CHECK (and PROVIDES) PASS head."""
-    lines = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines() if line.strip()]
-    if (verdict(reply) != "FAIL" or f"CHECK: PASS {head}" not in lines
-            or any(line.startswith(("CHECK: FAIL", "PROVIDES: FAIL")) for line in lines)):
-        return False
-    if provides and f"PROVIDES: PASS {head}" not in lines:
-        return False
-    data = parse_verdict(reply)
-    return bool(data and data["verdict"] == "FAIL" and data["findings"]
-                and all(f["severity"] == "minor" for f in data["findings"]))
-
-
-def complete_pass(reply, head, provides=True):
-    """True when a gate reply carries every line `ticket close` requires on this head."""
-    lines = [line.rstrip() for line in reply.splitlines()]
-    return ((bool(lines) and verdict(reply) == "PASS" and read_verdict(reply)[0] == "PASS"
-             and f"CHECK: PASS {head}" in lines and (not provides or f"PROVIDES: PASS {head}" in lines))
-            or minor_only_pass(reply, head, provides=provides))
-
-
-
 def thread_is_gone(report):
     """True when a thread read says the thread no longer exists."""
     text = report if isinstance(report, str) else json.dumps(report)
@@ -317,37 +297,6 @@ JSON_VERDICT_ASK = """Machine-readable verdict. Before the final CHECK and VERDI
 - Every entry carries all seven keys: id, severity, bar_clause, path, line, text, fixed_when. Use "n/a" for path and null for line when a finding has no file.
 - Follow the block with a one-line prose summary of the verdict.
 - The VERDICT line stays last, after the json block and the summary."""
-
-
-JSON_BLOCK = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
-
-
-def valid_finding(entry):
-    return (isinstance(entry, dict) and all(isinstance(entry.get(k), str) for k in ("severity", "path", "text"))
-            and "line" in entry
-            and (entry["line"] is None or (isinstance(entry["line"], int) and not isinstance(entry["line"], bool))))
-
-
-def parse_verdict(report):
-    for block in reversed(JSON_BLOCK.findall(report)):
-        try:
-            data = json.loads(block)
-        except ValueError:
-            continue
-        if isinstance(data, dict) and data.get("verdict") in ("PASS", "FAIL") and isinstance(data.get("findings"), list) \
-                and all(valid_finding(f) for f in data["findings"]):
-            return data
-    return None
-
-
-def read_verdict(report):
-    data = parse_verdict(report)
-    outcome = verdict(report)
-    if data:
-        return (data["verdict"] if outcome in (None, data["verdict"]) else "CONFLICT", data["findings"])
-    findings = [{"severity": s, "path": p, "line": int(l), "text": t.strip()}
-                for s, p, l, t in re.findall(r"\[(critical|major|minor)\]\s+(\S+?):(\d+)(.*)", report)]
-    return (outcome, findings)
 
 
 def report_for_builder(report):
