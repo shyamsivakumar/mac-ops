@@ -7,7 +7,14 @@ import re
 import sqlite3
 from pathlib import Path
 
-from . import journal
+from . import journal, tickets_config
+
+
+def _workspace_enabled():
+    try:
+        return tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 class Runner:
@@ -23,14 +30,23 @@ class Runner:
                 or os.environ.get("COORD_INBOX_HOOK") == "on"):
             raise ValueError("an isolated shadow journal directory with inbox disabled is required")
 
-    def start(self, backend, *, repo, pr, head, prompt):
+    def start(self, backend, *, repo, pr, head, prompt, base_ref=None, branch=None):
         self._require_shadow_journal()
         if (not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII) or type(pr) is not int or pr < 1
                 or not re.fullmatch(r"[0-9a-f]{40}", head) or not re.fullmatch(r"[a-z0-9-]+", backend.name)):
             raise ValueError("invalid shadow gate identity")
         job_id = f"gate:{repo}#{pr}:{head}:{backend.name}"
         if job_id not in self.jobs:
-            task = asyncio.ensure_future(backend.run(head, prompt))
+            if (base_ref is not None or branch is not None) and _workspace_enabled():
+                if not all(isinstance(ref, str) and ref and not ref.startswith("-") and "\x00" not in ref
+                           for ref in (base_ref, branch)):
+                    raise ValueError("a base ref and branch are required")
+                if not callable(getattr(backend, "run_workspace", None)):
+                    raise ValueError("runner does not support managed workspaces")
+                task = asyncio.ensure_future(backend.run_workspace(job_id, base_ref, branch, prompt))
+                head = None
+            else:
+                task = asyncio.ensure_future(backend.run(head, prompt))
             self.jobs[job_id] = (backend, head, task)
             task.add_done_callback(lambda done: done.get_loop().run_in_executor(None, self.job_ended, job_id))
         return job_id
@@ -71,6 +87,15 @@ class Runner:
             final, evidence = None, {"outcome": "stopped"}
         elif error := task.exception():
             final, evidence = None, {"outcome": "failed", "reason": type(error).__name__}
+        elif head is None:
+            try:
+                final, evidence, head = task.result()
+                if (not isinstance(evidence, dict) or not isinstance(evidence.get("outcome"), str)
+                        or (head is not None and not re.fullmatch(r"[0-9a-f]{40}", head))
+                        or (head is None and evidence["outcome"] == "completed")):
+                    raise ValueError("invalid workspace completion")
+            except (TypeError, ValueError):
+                final, evidence, head = None, {"outcome": "failed", "reason": "invalid_workspace_completion"}, None
         else:
             final, evidence = task.result()
         result = dict(state="ended", final=final, head=head, evidence=evidence)
