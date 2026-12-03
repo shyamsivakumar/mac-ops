@@ -180,6 +180,7 @@ def _log_placement(where, reason):
 
 def place(project, live_local, load):
     """Return local or amp. Unreadable live/load/slots stay local and log why."""
+    overflow = "amp"
     try:
         settings = orb.read_settings()
     except (OSError, ValueError, RecursionError):
@@ -197,7 +198,7 @@ def place(project, live_local, load):
         identities = [project.get(key) for key in ("id", "title", "workspaceRoot")]
         identities.append(repo.get("displayName") if isinstance(repo, dict) else None)
         manifests = {name: {"workspace": workspace, "provider": providers.get(name)}
-                     for name, workspace in (("local", "local"), ("amp", "remote"))}
+                     for name, workspace in (("local", "local"), (overflow, "remote"))}
         try:
             slots = local_slots()
         except OverflowError:
@@ -219,8 +220,8 @@ def place(project, live_local, load):
     if live_local < slots and load < limit:
         return _log_placement("local", f"{live_local}/{slots} slots, load {load:.1f}")
     if load >= limit:
-        return _log_placement("amp", f"load {load:.1f}")
-    return _log_placement("amp", f"{live_local}/{slots} slots, load {load:.1f}")
+        return _log_placement(overflow, f"load {load:.1f}")
+    return _log_placement(overflow, f"{live_local}/{slots} slots, load {load:.1f}")
 
 
 def eligible(project, live_local=None, load=None):

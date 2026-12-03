@@ -87,6 +87,8 @@ class RoutePlacementTests(unittest.TestCase):
             self.assertEqual(bridge.place(self.project, 4, 0.0), "local")
         signals.assert_called_once()
         self.logged.assert_called_with("local", "learned provider pressure")
+        with patch.object(route, "signals", side_effect=OSError("fixture unavailable")):
+            self.assertEqual(bridge.place(self.project, 4, 0.0), "amp")
 
 
 class PlacementQueueProof(unittest.TestCase):
