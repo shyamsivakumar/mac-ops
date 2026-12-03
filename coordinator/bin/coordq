@@ -23,7 +23,7 @@ import close_check
 import lane_briefs
 from pr_refs import pr_ticket_refs
 import prompt_paths
-from tick_health import tick_alarm
+from tick_health import stale_log_alarm, tick_alarm
 import alarms
 import gate_vote
 import gh_gateway
@@ -2836,6 +2836,28 @@ def safe_refill(a):
 
 
 def cmd_dispatch(a, *, supervise=None):
+    drain_only = getattr(a, "drain_only", False)
+    if supervise is not None and not a.dry_run and not drain_only:
+        health = stale_log_alarm()
+        if health.startswith("held:"):
+            log(health)
+        alarm_id = "tick-dead"
+        target = alarms.board_for(DECISIONS_PATH, "x-MO-0")
+        card = {
+            "id": alarm_id,
+            "owner": alarms.OWNER_SESSION,
+            "group": "Coordinator",
+            "kind": "action",
+            "title": health.removeprefix("ALARM: "),
+            "why": "Dispatch saw the coordinator tick log stop updating. Check the tick job and its log.",
+        } if health.startswith("ALARM: ") else None
+        _, board = alarms.read_board(target)
+        present = any(isinstance(item, dict) and item.get("id") == alarm_id
+                      for item in (board or {"items": []})["items"])
+        if board is None or bool(card) != present:
+            action = "raise" if card else "remove"
+            if alarms.board_update(target, alarm_id, action, card, create=True) != "wrote":
+                log(f"{alarm_id}: owner board update failed ({health or 'tick log is fresh'})")
     if kill_switch_on():
         log("kill switch is on, dispatch refused")
         print("kill switch is on: no new work starts, running work is left alone")
@@ -2843,7 +2865,7 @@ def cmd_dispatch(a, *, supervise=None):
     if dispatch_stopped():
         log("dispatch.stopped exists, dispatch refused")
         return
-    if getattr(a, "drain_only", False):
+    if drain_only:
         with Lock(False, "drain.lock") as lock:
             if lock is not None: drain()
         return flush_provider_blocks()
