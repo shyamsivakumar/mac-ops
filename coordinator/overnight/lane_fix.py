@@ -12,7 +12,7 @@ if TYPE_CHECKING:
         Path, QUEUE, RECEIPTS, SNAPSHOT, _NON_BUILDER_TYPES, _WORKER_CANCEL,
         builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, gate_rounds, gate_verdict, herdr_build_card,
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
-        json, last_reply, math, message_title, model_list, orb_bridge,
+        json, last_reply, math, message_title, model_list, orb_bridge, orb_dispatch,
         open_prs, os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
         read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
         time,
@@ -26,44 +26,7 @@ def repo_root(repo):
 
 
 def root_workspace(thread):
-    """Say whether a thread works in the root checkout of a repository.
-
-    A thread without a worktree works in the project root. A worktree
-    that is the root checkout of a repository is that repository's shared
-    checkout: the root checkout keeps the common git directory of the
-    repository, while a linked worktree keeps its own. Pull request work
-    in a shared checkout moves the branch everyone installs from, so it
-    never belongs there.
-    """
-    path = thread.get("worktreePath")
-    if not path:
-        return True
-    try:
-        listing = run(["git", "-C", path, "rev-parse", "--git-dir", "--git-common-dir"], timeout=60)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-        # A path that cannot be read cannot be shown to be a worktree of
-        # its own, so pull request work does not go there.
-        return True
-    lines = listing.splitlines()
-    if len(lines) != 2:
-        return True
-    return os.path.realpath(os.path.join(path, lines[0])) == os.path.realpath(os.path.join(path, lines[1]))
-
-
-def reusable_worktree(thread, pr):
-    """Say whether a send may reuse the worktree of an idle thread.
-
-    The worktree must be on the head branch of the pull request, never on
-    a herdr branch, and no other send of this pass may hold it.
-    """
-    path = thread.get("worktreePath")
-    if not path or not (pr or {}).get("headRefOid") or path in PASS_WORKTREES:
-        return False
-    try:
-        sha, branch = run(["git", "-C", path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeout=60).splitlines()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
-        return False
-    return sha.strip() == pr["headRefOid"] and branch.strip() == pr["headRefName"] and not branch.strip().startswith("herdr/")
+    return orb_dispatch.is_root_workspace(thread, run)
 
 
 def dropped_ledger_item(entry):
@@ -197,9 +160,11 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         repo = repo or next((r for r in CFG if r in lkey), None)
         if not repo:
             raise ValueError(f"No repository for {lkey}")
-        if reroute in {"model is not first available", "fresh fixer", "dropped retry", "settled"} and thread.get("status") in {"completed", "interrupted", "failed"} and not root_workspace(thread) and reusable_worktree(thread, pr):
-            workspace = {"type": "existing_worktree", "worktreePath": thread["worktreePath"]}
-        else:
+        workspace = None
+        if (reroute in {"model is not first available", "fresh fixer", "dropped retry", "settled"}
+                and thread.get("status") in {"completed", "interrupted", "failed"}):
+            workspace = orb_dispatch.lane_fixer_workspace(thread, pr, PASS_WORKTREES, run)
+        if workspace is None:
             if pr is None:
                 return f"skip {lkey}: no verified PR branch for relaunch"
             if worktree_only and not branch_on_origin(repo, pr["headRefName"]):
@@ -240,8 +205,7 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     ledger[lkey] = out
     if active_counts is not None:
         active_counts[model_list.identity(fixer["selection"])] += 1
-    if workspace and workspace["type"] == "existing_worktree":
-        PASS_WORKTREES.add(workspace["worktreePath"])
+    orb_dispatch.record_fixer_workspace(workspace, PASS_WORKTREES)
     if merge_conflict:
         journal_event("conflict_sent", repo, pr_number, expected_head, thread=thread_id if sendable else None, receipt=out)
     if lkey.startswith("fix:") or excluded_models:
