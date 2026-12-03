@@ -1,6 +1,6 @@
 """The overnight selftest reads the repo's default ticket config, never the live one, and its failure card goes to
 the harness owner (t1j) board, not Shyam's (2026-12-03: RUNNER_PORT on in the live config failed four fixtures)."""
-import importlib.util, json, os, sys, tempfile, unittest
+import json, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
