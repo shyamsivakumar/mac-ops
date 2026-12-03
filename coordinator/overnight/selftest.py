@@ -497,6 +497,7 @@ def live_state_only(path, *args, **kwargs):
 
 def gate_pipeline():
     import lane_driver as lane
+    refresh = main_refresh_fixture()
     repo = "shyamsivakumar/mac-ops"
     head = "a" * 40
     failures = []
@@ -603,7 +604,11 @@ def gate_pipeline():
             if cmd[0] == "git" and "symbolic-ref" in cmd:
                 exact(cmd[2], "/fixture/main")
                 return "refs/heads/main"
-            if cmd[0] == "git" and "--ff-only" in cmd:
+            if cmd == refresh.fetch:
+                return ""
+            if cmd == refresh.resolve:
+                return refresh.head
+            if cmd == refresh.merge:
                 actions.append("ff")
                 return "updated"
             if cmd[:2] == [lane.COORDQ, "start"]:
@@ -649,7 +654,7 @@ def gate_pipeline():
                  patch.object(lane, "publish_decision", decision), \
                  patch.object(lane, "read_json", side_effect=pr_reads(lane, dict(number=20, state="OPEN", headRefName="builder/fixture",
                                                 baseRefName="other" if name.startswith("retargeted") else "main"))), \
-                 patch.object(lane, "run", command), patch.object(lane, "t3", threads), \
+                 patch.object(lane, "run", command), patch.object(subprocess, "run", refresh.probe), patch.object(lane, "t3", threads), \
                  patch("builtins.open", side_effect=live_state_only):
                 if name != "no-receipts-file":
                     Path(scratch, "receipts.json").write_text(json.dumps(receipts))
@@ -674,6 +679,7 @@ def gate_pipeline():
 
 def merged_restart():
     import lane_driver as lane
+    refresh = main_refresh_fixture()
     head = "a" * 40
     now = time.time()
 
@@ -715,7 +721,11 @@ def merged_restart():
                 return "worktree /fixture/main\0HEAD fixture\0branch refs/heads/main\0\0"
             if cmd[0] == "git" and "symbolic-ref" in cmd:
                 return "refs/heads/main"
-            if cmd[0] == "git" and "--ff-only" in cmd:
+            if cmd == refresh.fetch:
+                return ""
+            if cmd == refresh.resolve:
+                return refresh.head
+            if cmd == refresh.merge:
                 actions.append("ff")
                 if board == "ff-failed":
                     raise subprocess.CalledProcessError(1, cmd, output="not a fast-forward")
@@ -734,7 +744,7 @@ def merged_restart():
              patch.object(lane, "SNAPSHOT", {"repos": {repo: {"issues": [dict(number=10, labels=[])]}}}), \
              patch.object(lane, "DRY", False), \
              patch.object(lane.close_check, "run_check", lambda *args, checklist=checklist: checklist), \
-             patch.object(lane, "run", command), patch.object(lane, "t3", threads):
+             patch.object(lane, "run", command), patch.object(subprocess, "run", refresh.probe), patch.object(lane, "t3", threads):
             Path(scratch, "receipts.json").write_text(json.dumps(receipts))
             for _ in range(2):
                 lane.settle_merged_prs(repo, ledger)
@@ -766,6 +776,7 @@ def merged_restart():
 
 def merge_pass():
     import lane_driver as lane
+    refresh = main_refresh_fixture()
     head = "a" * 40
     full = f"PROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"
 
@@ -800,7 +811,11 @@ def merge_pass():
                 return "worktree /fixture/main\0HEAD fixture\0branch refs/heads/main\0\0"
             if cmd[0] == "git" and "symbolic-ref" in cmd:
                 return "refs/heads/main"
-            if cmd[0] == "git" and "--ff-only" in cmd:
+            if cmd == refresh.fetch:
+                return ""
+            if cmd == refresh.resolve:
+                return refresh.head
+            if cmd == refresh.merge:
                 actions.append("ff")
                 return "updated"
             raise AssertionError(f"unexpected command: {cmd}")
@@ -831,7 +846,7 @@ def merge_pass():
              patch.object(lane.os.path, "isdir", return_value=True), \
              patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.CLEAR), \
              patch.object(lane, "DRY", False), patch.object(lane, "read_json", read), \
-             patch.object(lane, "run", command), patch.object(lane, "t3", threads), \
+             patch.object(lane, "run", command), patch.object(subprocess, "run", refresh.probe), patch.object(lane, "t3", threads), \
              contextlib.redirect_stdout(output):
             Path(scratch, "receipts.json").write_text(json.dumps(receipts))
             for _ in range(passes):
@@ -898,6 +913,27 @@ def merge_pass():
     exact(gp.SHYAM_REVIEW_HOLD in load_coordq().HOLD_REASONS, True)
 
 
+def main_refresh_fixture(path="/fixture/main"):
+    git = ["git", "-C", path]
+    head = "e" * 40
+    ref = "refs/remotes/origin/main"
+    status = [*git, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+              "--untracked-files=no", "--no-renames", "--ignore-submodules=untracked"]
+    diff = [*git, "diff", "--no-ext-diff", "--name-only", "--no-renames",
+            "--ignore-submodules=none", "-z", "HEAD", head, "--"]
+
+    def probe(cmd, *, capture_output, check, timeout):
+        if cmd not in (status, diff):
+            raise AssertionError(f"live subprocess forbidden: {cmd}")
+        exact((capture_output, check, timeout), (True, True, 60))
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    return SimpleNamespace(head=head, status=status, diff=diff, probe=probe,
+                           fetch=[*git, "fetch", "--no-write-fetch-head", "origin", f"refs/heads/main:{ref}"],
+                           resolve=[*git, "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                           merge=[*git, "merge", "--ff-only", "--no-autostash", head])
+
+
 def main_update_boundary():
     import lane_driver as lane
     repo = "shyamsivakumar/mac-ops"
@@ -906,10 +942,11 @@ def main_update_boundary():
     main = "worktree /fixture/main worktree\0HEAD old\0branch refs/heads/main\0\0"
     listing_cmd = ["git", "-C", canonical, "worktree", "list", "--porcelain", "-z"]
     verify_cmd = ["git", "-C", "/fixture/main worktree", "symbolic-ref", "--quiet", "HEAD"]
-    pull_cmd = ["git", "-C", "/fixture/main worktree", "pull", "--ff-only", "origin", "main"]
+    refresh = main_refresh_fixture("/fixture/main worktree")
     fetch_cmd = ["git", "-C", canonical, "fetch", "origin", "main:main"]
     for listing, branch, expected, refused in [
-        (feature + main, "refs/heads/main", [listing_cmd, verify_cmd, pull_cmd], False),
+        (feature + main, "refs/heads/main", [listing_cmd, verify_cmd, refresh.fetch, refresh.resolve,
+                                             refresh.status, refresh.diff, verify_cmd, refresh.merge], False),
         (feature, "", [listing_cmd, fetch_cmd], False),
         (feature + main, "refs/heads/feature", [listing_cmd, verify_cmd], True),
         ("", "", [listing_cmd], True),
@@ -921,10 +958,16 @@ def main_update_boundary():
                 return listing
             if cmd == verify_cmd:
                 return branch
-            if cmd not in (pull_cmd, fetch_cmd):
+            if cmd == refresh.resolve:
+                return refresh.head
+            if cmd not in (refresh.fetch, refresh.merge, fetch_cmd):
                 raise AssertionError(f"unexpected main update command: {cmd}")
             return "updated"
-        with patch.object(lane, "run", command):
+        def probe(cmd, commands=commands, **kwargs):
+            commands.append(cmd)
+            return refresh.probe(cmd, **kwargs)
+
+        with patch.object(lane, "run", command), patch.object(subprocess, "run", probe):
             try:
                 lane.fast_forward_main(repo)
             except RuntimeError:
@@ -2016,6 +2059,7 @@ def ff_drift():
     path = "/Users/shyamsivakumar/Code/fixture"
     local, origin = "a" * 40, "b" * 40
     forwards = []
+    expected = [(repo, origin)]
     ancestor = True
 
     def run(cmd, **kwargs):
@@ -2034,17 +2078,17 @@ def ff_drift():
          patch.object(lane, "CFG", {repo: {"key": "FIX"}}), \
          patch.object(lane, "DRY", False), \
          patch.object(lane.os.path, "isdir", return_value=True), \
-         patch.object(lane, "fast_forward_main", side_effect=forwards.append), \
+         patch.object(lane, "fast_forward_main", side_effect=lambda repo, *, incoming: forwards.append((repo, incoming))), \
          patch.object(lane, "run", side_effect=run):
         lane.drift_ff({})
-        exact(forwards, [repo])
+        exact(forwards, expected)
         local = origin
         lane.drift_ff({})
-        exact(forwards, [repo])
+        exact(forwards, expected)
         origin = "d" * 40
         ancestor = False
         lane.drift_ff({})
-        exact(forwards, [repo])
+        exact(forwards, expected)
 
 
 def script_results():

@@ -3,12 +3,13 @@ import argparse  # noqa: F401
 from collections import Counter  # noqa: F401
 import contextlib  # noqa: F401
 import io  # noqa: F401
+import hashlib
 import math, threading
 import runpy  # noqa: F401
 import shlex
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal  # noqa: F401
 import subprocess
@@ -1410,11 +1411,14 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     return f"#{number}: waiting for gatekeep to gate head {head[:8]}"
 
 
-def fast_forward_main(repo):
-    if repo not in PATHS or not os.path.isdir("/Users/shyamsivakumar/Code/" + PATHS[repo]):
-        print(f"{CFG[repo]['key']:5} no local checkout for {repo}; main not fast-forwarded")
-        return
-    canonical = "/Users/shyamsivakumar/Code/" + PATHS[repo]
+def fast_forward_main(repo, *, incoming=None):
+    canonical = repo_root(repo)
+    key = CFG.get(repo, {}).get("key", repo)
+    if not canonical or not os.path.isdir(canonical):
+        print(f"{key:5} no local checkout for {repo}; main not fast-forwarded")
+        return False
+    if DRY:
+        return False
     listing = run(["git", "-C", canonical, "worktree", "list", "--porcelain", "-z"])
     records = [record.split("\0") for record in listing.split("\0\0") if record]
     if not records or any(not record[0].startswith("worktree ") for record in records):
@@ -1422,22 +1426,78 @@ def fast_forward_main(repo):
     main_paths = [record[0][len("worktree "):] for record in records if "branch refs/heads/main" in record]
     if len(main_paths) > 1:
         raise RuntimeError("multiple main worktrees; main update refused")
-    if main_paths:
-        path = main_paths[0]
-        if run(["git", "-C", path, "symbolic-ref", "--quiet", "HEAD"]) != "refs/heads/main":
-            raise RuntimeError("main worktree branch changed; main update refused")
-        run(["git", "-C", path, "pull", "--ff-only", "origin", "main"])
-    else:
+    if not main_paths:
         run(["git", "-C", canonical, "fetch", "origin", "main:main"])
+        return True
+
+    path = main_paths[0]
+    git = ["git", "-C", path]
+    branch = [*git, "symbolic-ref", "--quiet", "HEAD"]
+    if run(branch) != "refs/heads/main":
+        raise RuntimeError("main worktree branch changed; main update refused")
+    if incoming is None:
+        remote_main = "refs/remotes/origin/main"
+        run([*git, "fetch", "--no-write-fetch-head", "origin", f"refs/heads/main:{remote_main}"], timeout=120)
+        incoming = run([*git, "rev-parse", "--verify", f"{remote_main}^{{commit}}"], timeout=60)
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", incoming):
+        print(f"{key:5} main refresh skipped, could not read incoming main commit")
+        return False
+
+    status_cmd = [*git, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+                  "--untracked-files=no", "--no-renames", "--ignore-submodules=untracked"]
+    diff_cmd = [*git, "diff", "--no-ext-diff", "--name-only", "--no-renames",
+                "--ignore-submodules=none", "-z", "HEAD", incoming, "--"]
+    path_lists = []
+    try:
+        for probe, command in (("git status", status_cmd), ("incoming diff", diff_cmd)):
+            _check_cancelled()
+            result = subprocess.run(command, capture_output=True, check=True, timeout=60)
+            raw = result.stdout
+            paths = raw.split(b"\0")[:-1]
+            if result.stderr or (raw and (not raw.endswith(b"\0") or not all(paths))):
+                raise ValueError("unreadable Git path list")
+            if probe == "git status":
+                if any(record[:2] == b"  " or not re.fullmatch(rb"[ MADTU]{2} .+", record, re.DOTALL)
+                       for record in paths):
+                    raise ValueError("malformed Git status")
+                paths = [record[3:] for record in paths]
+            path_lists.append({PurePosixPath(os.fsdecode(name)) for name in paths})
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"{key:5} main refresh skipped, could not read {probe} ({type(exc).__name__})")
+        return False
+
+    dirty, changed = path_lists
+    changed_or_parent = changed | {parent for name in changed for parent in name.parents}
+    overlap = sorted(str(name) for name in dirty
+                     if name in changed_or_parent or changed.intersection(name.parents))
+    if overlap:
+        files = ", ".join(repr(name) for name in overlap)
+        digest = hashlib.sha256(os.fsencode("\0".join([repo, *overlap]))).hexdigest()
+        card_id = f"dirty-primary-{digest}-MO-0"
+        detail = f"incoming main changes locally edited files in {repo}: {files}"
+        suffix = ""
+        if not card_on_board(card_id) and journal.latest_decision(card_id) is None:
+            card = {"id": card_id, "group": "Coordinator", "kind": "action",
+                    "title": f"Main refresh skipped for {repo}",
+                    "why": f"{detail}. Resolve the local edits in {path} to resume the refresh."}
+            if publish_decision(card, legacy=True) != "wrote":
+                suffix = " (owner card could not be published)"
+        print(f"{key:5} main refresh skipped, {detail}{suffix}")
+        return False
+
+    if run(branch) != "refs/heads/main":
+        raise RuntimeError("main worktree branch changed; main update refused")
+    run([*git, "merge", "--ff-only", "--no-autostash", incoming])
+    return True
 
 
 def drift_ff(ledger):
-    for repo, name in PATHS.items():
+    for repo in PATHS:
         with item_boundary(repo, "main-refresh", ledger):
             if repo not in LANE_REPOS:
                 continue
-            d = "/Users/shyamsivakumar/Code/" + name
-            if not os.path.isdir(d):
+            d = repo_root(repo)
+            if not d or not os.path.isdir(d):
                 print(f"{CFG[repo]['key']:5} checkout absent: {d}; skipping")
                 continue
             run(["git", "-C", d, "fetch", "origin", "main"], timeout=120)
@@ -1455,8 +1515,8 @@ def drift_ff(ledger):
             if DRY:
                 print(f"{CFG[repo]['key']:5} main behind ({ids[0][:8]} vs {ids[1][:8]}) DRY")
                 continue
-            fast_forward_main(repo)
-            print(f"{CFG[repo]['key']:5} main fast-forwarded ({ids[0][:8]} -> {ids[1][:8]})")
+            if fast_forward_main(repo, incoming=ids[1]):
+                print(f"{CFG[repo]['key']:5} main fast-forwarded ({ids[0][:8]} -> {ids[1][:8]})")
 
 
 def group_of(title):
