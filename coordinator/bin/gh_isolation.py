@@ -252,3 +252,6 @@ def environment(base=None):
 def install():
     """Put the environment in this process, so every test inherits it."""
     os.environ.update(environment())
+    fixture = Path(__file__).resolve().parents[1] / "config" / "tickets.json"
+    if fixture.is_file():
+        os.environ.setdefault("COORDQ_TICKETS_CONFIG", str(fixture))

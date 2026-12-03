@@ -20,6 +20,7 @@ from gh_gateway import GhError
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
+import tickets_config
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "overnight"))
 import alarms
 import prompt_paths
@@ -146,17 +147,11 @@ def parse_time(text):
     return datetime.strptime(text, TIME_FORMAT)
 
 
-def config_path():
-    here = os.path.dirname(os.path.realpath(__file__))
-    for candidate in (os.path.join(here, "..", "config", "tickets.json"), os.path.expanduser("~/.coordinator/tickets.json")):
-        if os.path.exists(candidate):
-            return candidate
-    die("tickets.json not found next to the script or in ~/.coordinator")
-
-
 def load_config():
-    with open(config_path()) as f:
-        return json.load(f)
+    try:
+        return tickets_config.load()
+    except (OSError, ValueError) as exc:
+        die(f"cannot read ticket config: {exc}")
 
 
 def label_names(cfg):
