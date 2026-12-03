@@ -68,14 +68,14 @@ class IosM1RunnerProof(unittest.TestCase):
                                                 "-x", "build"])
 
     def test_missing_or_malformed_config_refuses_before_amp(self):
-        for config in (None, {}):
+        for config in (None, {}, {"repos": {}}):
             with self.subTest(config=config):
                 self.use_config(config)
                 with patch.object(orb, "_run", return_value=URL) as run:
                     with self.assertRaisesRegex(orb.OrbError, "launch settings"):
                         orb.launch("build", repo=IOS)
                 run.assert_not_called()
-        self.assertEqual(self.refusals(), [(IOS, "launch_settings_unreadable")] * 2)
+        self.assertEqual(self.refusals(), [(IOS, "launch_settings_unreadable")] * 3)
 
     def test_missing_or_invalid_m1_target_refuses_before_amp(self):
         for runner, directory in ((None, str(CHECKOUT_ROOT / "scripture-scroll")),
@@ -107,6 +107,22 @@ class IosM1RunnerProof(unittest.TestCase):
             run.assert_called_once()
             remember.assert_not_called()
         self.assertEqual(self.refusals(), [(IOS, "ios_runner_launch_failed")])
+
+    def test_bridge_uses_configured_project_id_when_display_name_is_missing(self):
+        project_id = self.config["repos"][IOS]["projectId"]
+        project = {"id": project_id, "title": "Scripture Scroll", "workspaceRoot": "/local"}
+        args = {"projectId": project_id, "message": "build"}
+        with patch.object(bridge, "eligible", return_value=True), patch.object(bridge, "remember"):
+            with patch.object(orb, "_run", return_value=URL) as run:
+                result = bridge.call("t3_thread_launch", args, project)
+        self.assertEqual(result["thread"]["threadId"], "T-proof")
+        self.assertEqual(run.call_args.args[0][:4], ["--executor", "runner:m1", "--runner-dir",
+                                                    str(CHECKOUT_ROOT / "scripture-scroll")])
+        self.use_config({"repos": {}})
+        with patch.object(bridge, "eligible", return_value=True), patch.object(orb, "_run") as run:
+            self.assertEqual(bridge.call("t3_thread_launch", args, project),
+                             (1, "cannot read repository launch settings"))
+        run.assert_not_called()
 
     def test_amp_timeout_and_missing_url_are_journaled_without_retry(self):
         for output, error in ((orb.OrbError("amp --executor timed out"), "timed out"),

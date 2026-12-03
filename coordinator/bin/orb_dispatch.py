@@ -77,7 +77,7 @@ def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None
     settings = None
     if repo is not None and platform is None:
         try:
-            settings = _read_settings()["repos"].get(repo, {})
+            settings = read_settings()["repos"][repo]
             platform = settings.get("platform")
         except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
             journal.emit("refused", "orb_dispatch", repo=repo, reason="launch_settings_unreadable")
@@ -199,7 +199,7 @@ class LiveRunner:
         return self._call("t3_thread_interrupt", {"threadId": handle, "runId": run})
 
 
-def _read_settings():
+def read_settings():
     override = os.environ.get("COORDQ_TICKETS_CONFIG")
     config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
     if not override and not config.exists():
@@ -209,7 +209,7 @@ def _read_settings():
 
 def live_runner(transport, *, status=None):
     try:
-        settings = _read_settings()
+        settings = read_settings()
     except (OSError, ValueError, RecursionError):
         return None
     if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
