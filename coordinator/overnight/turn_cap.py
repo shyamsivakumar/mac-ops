@@ -7,11 +7,16 @@ import sys
 import time
 from contextlib import suppress
 from datetime import datetime, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from hashlib import sha256
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+_BIN = str(SCRIPT_DIR.parent / "bin" if SCRIPT_DIR.name == "overnight" else SCRIPT_DIR)
+if _BIN not in sys.path:
+    sys.path.insert(0, _BIN)
+from orb_dispatch import live_runner
+
 COORDINATOR_DIR = os.path.expanduser(
     os.environ.get("MAC_OPS_COORDINATOR_DIR") or "~/Code/coordinator"
 )
@@ -374,7 +379,12 @@ def handle_thread(harness, thread, state, dry_run, limits=None):
         if dry_run:
             print(f"DRY-RUN would interrupt and park: {harness} {tid} {run_id} ({reason})")
             return
-        call("t3mcp", "t3_thread_interrupt", {"threadId": tid, "runId": run_id})
+        transport = partial(call, "t3mcp")
+        runner = live_runner(transport)
+        if runner:
+            runner.stop(tid, run_id)
+        else:
+            transport("t3_thread_interrupt", {"threadId": tid, "runId": run_id})
         log_hit(harness, thread, run_id, age / 60, dry_run, detail=f"{reason} {observed / 60:.1f} min")
         state["handled"].append(run_id)
         if tid not in state.setdefault("parked", []):

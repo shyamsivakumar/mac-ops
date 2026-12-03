@@ -133,3 +133,42 @@ class Bucket:
         except OSError:
             raise OrbError("the token bucket cannot be written") from None
         return True
+
+
+class LiveRunner:
+    def __init__(self, transport, status):
+        self._call = transport
+        self._status = status
+
+    def read(self, handle=None, *, status_only=False, timeout=None, **options):
+        if status_only:
+            return self._status(handle)
+        if handle is None:
+            return self._call("t3_thread_list", options, timeout=timeout)
+        return self._call("t3_thread_read", {"threadId": handle, **options}, timeout=timeout)
+
+    def send(self, handle, message, *, request_id=None, timeout=None):
+        args = {"threadId": handle, "message": message}
+        if request_id is None:
+            return self._call("t3_thread_send", args)
+        args.update(mode="queue", clientRequestId=request_id)
+        return self._call("t3_thread_send", args, timeout=timeout)
+
+    def stop(self, handle, run, *, queued=False, timeout=None):
+        if queued:
+            return self._call("t3_queue", dict(threadId=handle, action="cancel", queuedRunId=run), timeout=timeout)
+        return self._call("t3_thread_interrupt", {"threadId": handle, "runId": run})
+
+
+def live_runner(transport, *, status=None):
+    override = os.environ.get("COORDQ_TICKETS_CONFIG")
+    config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
+    try:
+        if not override and not config.exists():
+            config = Path(__file__).resolve().parents[1] / "config/tickets.json"
+        settings = json.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
+        return LiveRunner(transport, status)
+    return None
