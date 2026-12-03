@@ -256,6 +256,19 @@ def lane_config(cfg):
         _PASS_CFG.reset(token)
 
 
+_read_gate_verdict = gate_verdict
+
+
+def gate_verdict(repo, number, head, base, ledger):
+    result = _read_gate_verdict(repo, number, head, base, ledger)
+    verdict, gate, reply = result
+    cfg = _PASS_CFG.get(None)
+    if verdict == "PASS" and cfg is not None and gate_policy.check_records_required(repo, cfg.get(repo, {})):
+        if gate_policy.verdict(gate_policy.pass_lines(reply, head), head) != "PASS":
+            return "none", gate, reply
+    return result
+
+
 LANE_FLOOR = 10
 QUEUE_DIR = os.environ.get("COORDQ_DIR", "/Users/shyamsivakumar/Code/coordinator/queue")
 RECEIPTS = os.path.join(QUEUE_DIR, "dispatch-receipts.json")
@@ -736,7 +749,16 @@ def publisher_status(repo, pr, *, cfg=None):
 def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False, *, cfg=None):
     head = pr.get("headRefOid") or ""
     body = pr.get("body") or ""
+    configured = cfg if cfg is not None else _PASS_CFG.get(None)
+    require_rollup = configured is not None and gate_policy.check_records_required(repo, configured.get(repo, {}))
     checks = pr.get("statusCheckRollup") or []
+    if require_rollup and (not isinstance(checks, list) or any(
+        not isinstance(c, dict) or any(not isinstance(c.get(k, ""), (str, type(None)))
+                                      for k in ("state", "conclusion", "context", "name"))
+        or not (c.get("name") or c.get("context") or "").strip() for c in checks
+    )):
+        checks = []
+        pr = {**pr, "statusCheckRollup": checks}
     failed = any((c.get("conclusion") or c.get("state") or "").upper()
                  in {"FAIL", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} for c in checks)
     status = publisher_status(repo, pr, cfg=cfg)
@@ -748,10 +770,14 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
         state, action = "conflict", "rebase"
     elif not re.search(r"\bRefs #\d+", body):
         state, action = "no-ticket-link", "link"
+    elif require_rollup and not checks:
+        return "check-missing", "none"
     elif status in ("missing", "pending", "error"):
         return f"check-{status}", "none"
     elif failed or not check_ok:
         state, action = ("check-failed" if failed else "check-missing"), "check"
+    elif require_rollup and any((c.get("conclusion") or c.get("state") or "").upper() != "SUCCESS" for c in checks):
+        return "check-pending", "none"
     elif gate_live or verdict == "running":
         return "gate-running", "none"
     elif verdict == "none":
