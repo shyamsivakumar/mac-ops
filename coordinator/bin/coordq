@@ -2965,8 +2965,24 @@ def cmd_status(a):
     stuck = [f"{pr} {value['head']} {value['reason']}"
              for pr, value in sorted(load_counts().items())
              if value.get("count", 0) >= STUCK_COUNT]
-    stuck += [f"{value['ticket']} {thread} {value['reason']}"
-              for thread, value in sorted((before.get("cardStops") or {}).items())]
+    ticket_states = {}
+    for thread, stop in sorted((before.get("cardStops") or {}).items()):
+        ticket = stop.get("ticket") if isinstance(stop, dict) else None
+        if not isinstance(ticket, str):
+            continue
+        ref = re.fullmatch(r"([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)", ticket)
+        if ref is None:
+            continue
+        if ticket not in ticket_states:
+            ticket_states[ticket] = None
+            try:
+                issue, = gh_json(f"repos/{ref[1]}/issues/{ref[2]}")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                continue
+            if isinstance(issue, dict) and str(issue.get("number")) == ref[2] and "pull_request" not in issue:
+                ticket_states[ticket] = issue.get("state")
+        if ticket_states[ticket] == "open":
+            stuck.append(f"{ticket} {thread} {stop.get('reason', '')}")
     threads = live()
     # A start can enqueue between a read and a write, and saving an older
     # snapshot would drop the item it just queued. So the queue is read,
@@ -3060,6 +3076,37 @@ def cmd_spend(a):
         journal.emit("card_stopped", "coordq", repo=repo, ticket=number, reason=reason)
     if missing_updated_at:
         print(stamped(f"spend: {missing_updated_at} rows had no updatedAt (not judged idle)"), file=sys.stderr)
+
+    if a.dry_run or not stopped:
+        return
+    ticket_states = {}
+    closed_stops = {}
+    for thread, stop in stopped.items():
+        ticket = stop.get("ticket") if isinstance(stop, dict) else None
+        if not isinstance(ticket, str):
+            continue
+        ref = re.fullmatch(r"([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)", ticket)
+        if ref is None:
+            continue
+        if ticket not in ticket_states:
+            ticket_states[ticket] = None
+            try:
+                issue, = gh_json(f"repos/{ref[1]}/issues/{ref[2]}")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                continue
+            if isinstance(issue, dict) and str(issue.get("number")) == ref[2] and "pull_request" not in issue:
+                ticket_states[ticket] = issue.get("state")
+        if ticket_states[ticket] == "closed":
+            closed_stops[thread] = stop
+    if closed_stops:
+        with Lock(True):
+            queue = load()
+            current = queue.get("cardStops") or {}
+            unchanged = [thread for thread, stop in closed_stops.items() if current.get(thread) == stop]
+            if unchanged:
+                for thread in unchanged:
+                    del current[thread]
+                save(queue)
 
 
 OPEN_PULLS = re.compile(r"repos/[^/]+/[^/]+/pulls\?state=open")
