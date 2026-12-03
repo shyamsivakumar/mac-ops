@@ -260,7 +260,7 @@
       "id": "grok",
       "selection": {
         "instanceId": "cursor",
-        "model": "grok-4.7-high"
+        "model": "grok-4.7"
       },
       "vendor": "xai"
     },
