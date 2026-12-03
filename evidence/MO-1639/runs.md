@@ -64,3 +64,7 @@ coordinator/bin/orb_bridge.py::place [190, 191, 192, 193, 195, 197, 199, 202, 20
 ## Locality
 
 `python3 scripts/locality.py 9f6f73a1ec12969d0feec29287ad4edd633d8ce2..826d99f779810474a4f87278fa640d428471caf2 --squash-only --seam gate_model,rebalance_launch_args` measures the history before the extraction. Six PRs touched the exact selectors. All six touched coordq and at least two functional requirements. The median was three requirements. The after measurements are UNVERIFIED until 10 model-choice PRs and 20 seam PRs have merged.
+
+## Generated part map
+
+The first full check failed at `test_checkout_map_matches_source`. Regenerating `coordinator/PARTS.md` with `python3 scripts/part_map_check.py --print` updated only the Route row. It removed the two former Route-owned coordq wrappers and picked up the existing Recover caller from #1621. `python3 -m unittest tests.test_part_map` then reported `Ran 3 tests`, `OK`, and `15 parts, 71 files, 0 unowned, callers match the graph`.
