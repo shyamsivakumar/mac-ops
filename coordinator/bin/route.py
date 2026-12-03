@@ -304,6 +304,43 @@ def reviewer(builder_vendor, rows, *, candidates=None, blocked=(), now=None):
     return selected["selection"] if selected else None
 
 
+def gate_model(builder_models, *, table, candidates, rows, blocked, exclude_vendors, now):
+    builder_vendors = set()
+    named_vendors = {}
+    for group in models.LISTS:
+        for entry in (table or {}).get(group, ()):
+            name = entry["selection"]["model"].rsplit("/", 1)[-1]
+            named_vendors.setdefault(name, entry["vendor"])
+    for selection in builder_models:
+        model = selection.get("model") if isinstance(selection, dict) else selection
+        name = str(model or "").rsplit("/", 1)[-1].split(":")[0]
+        vendor = named_vendors.get(name) or next(
+            (vendor for prefix, vendor in models.VENDOR_PREFIXES if name.lower().startswith(prefix)), None
+        )
+        if vendor:
+            builder_vendors.add(vendor)
+    return (reviewer(builder_vendors | set(exclude_vendors), rows, candidates=candidates, blocked=blocked, now=now)
+            or (exclude_vendors and reviewer(builder_vendors, rows, candidates=candidates, blocked=blocked, now=now))
+            or None)
+
+
+def rebalance_launch_args(args, *, entry, blocked, refused, unsupported, after_refusal):
+    selection = args.get("modelSelection")
+    if selection:
+        ident = models.identity(selection)
+        selection_blocked = (
+            ident in blocked or (entry is not None and models.entry_blocked(entry, blocked))
+            or ident in refused or (entry is not None and refused and models.entry_blocked(entry, refused))
+        )
+        if not (after_refusal and (selection_blocked or unsupported)):
+            if selection_blocked:
+                return "blocked"
+            if unsupported:
+                return "unsupported"
+            return "keep"
+    return "replace" if after_refusal else "reuse"
+
+
 def available(list_name, task_type, *, active_counts=None, allow=None, blocked=None):
     blocked = models.blocked_identities() if blocked is None else blocked
     candidates = (e for e in models.in_order(list_name, task_type=task_type) if allow is None or allow(e))

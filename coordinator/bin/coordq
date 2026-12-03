@@ -691,16 +691,16 @@ def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusa
     allow = amp_allow(args, task_type, project=project)
     allowed = model_list.find(selection, (list_name,)) if selection else None
     unsupported = allow is not None and selection is not None and not orb_bridge.supports_selection(selection, list_name=list_name)
-    blk = model_list.blocked_identities(table=None) if selection else set(); sel_blocked = bool(selection) and (model_list.identity(selection) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)))
-    sel_blocked = sel_blocked or bool(selection and model_list.identity(selection) in refused)
-    if allowed is not None and refused:
-        sel_blocked = sel_blocked or model_list.entry_blocked(allowed, refused)
-    if selection and not (after_refusal and (sel_blocked or unsupported)):
-        if sel_blocked or unsupported:
-            log(blocked_refusal(model_list.identity(selection), task_type, selection) if sel_blocked else f"refused: {model_list.identity(selection)} is not available on Amp")
-            return None
+    blocked = model_list.blocked_identities(table=None) if selection else set()
+    decision = route.rebalance_launch_args(args, entry=allowed, blocked=blocked, refused=refused,
+                                           unsupported=unsupported, after_refusal=after_refusal)
+    if decision == "keep":
         return args
-    if not after_refusal and (reused := pr_builder_selection(args, task_type, allow=allow)):
+    if decision in ("blocked", "unsupported"):
+        ident = model_list.identity(selection)
+        log(blocked_refusal(ident, task_type, selection) if decision == "blocked" else f"refused: {ident} is not available on Amp")
+        return None
+    if decision == "reuse" and (reused := pr_builder_selection(args, task_type, allow=allow)):
         return {**args, "modelSelection": reused}
     blocked = model_list.blocked_identities() | set(refused) if refused else None
     alt = route.available(list_name, task_type, active_counts=active_counts, blocked=blocked, allow=allow)
@@ -3508,25 +3508,9 @@ LAST_MODEL_TABLE = None
 
 
 def cached_gate_reviewer(models, blocked, key, exclude_vendors):
-    builder_vendors = set()
-    named_vendors = {}
-    for group in model_list.LISTS:
-        for entry in (LAST_MODEL_TABLE or {}).get(group, ()):
-            name = entry["selection"]["model"].rsplit("/", 1)[-1]
-            named_vendors.setdefault(name, entry["vendor"])
-    for selection in models:
-        model = selection.get("model") if isinstance(selection, dict) else selection
-        name = str(model or "").rsplit("/", 1)[-1].split(":")[0]
-        vendor = named_vendors.get(name) or next(
-            (vendor for prefix, vendor in model_list.VENDOR_PREFIXES if name.lower().startswith(prefix)), None
-        )
-        if vendor:
-            builder_vendors.add(vendor)
-    rows = route.signals()
-    candidates = LAST_REVIEW_MODELS or ()
-    return (route.reviewer(builder_vendors | set(exclude_vendors), rows, candidates=candidates, blocked=blocked)
-            or (exclude_vendors and route.reviewer(builder_vendors, rows, candidates=candidates, blocked=blocked))
-            or None)
+    return route.gate_model(models, table=LAST_MODEL_TABLE, candidates=LAST_REVIEW_MODELS or (),
+                            rows=route.signals(), blocked=blocked, exclude_vendors=exclude_vendors,
+                            now=time.time())
 
 
 def gate_model(models=None, key=None, exclude_vendors=(), blocked=(), *, _direct=False):
