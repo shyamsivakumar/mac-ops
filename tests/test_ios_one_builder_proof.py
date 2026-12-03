@@ -26,6 +26,9 @@ class IOSOneBuilderProof(unittest.TestCase):
         self.lane = load(ROOT / "coordinator/overnight/lane_driver.py", "ios_one_builder_lane")
         self.cfg = self.ticket.load_config()
         self.cfg["template"] = []
+        # These cases test the one-builder slot; the repo config pauses iOS builders on this Mac (maxBuilders 0).
+        for repo in (OPN, JAR, "shyamsivakumar/catalouge", "shyamsivakumar/tunerise"):
+            self.cfg["repos"][repo]["maxBuilders"] = 1
         self.threads = []
         self.items = []
         self.launches = []
@@ -196,10 +199,11 @@ class IOSOneBuilderProof(unittest.TestCase):
         self.assertEqual(self.launches, [f"ticket:{OPN}#31:a1"])
 
 
-    def test_only_the_four_ios_repositories_have_one_slot(self):
-        limits = {repo: settings["maxBuilders"] for repo, settings in self.cfg["repos"].items()
-                  if "maxBuilders" in settings}
-        self.assertEqual(limits, {OPN: 1, JAR: 1, "shyamsivakumar/catalouge": 1, "shyamsivakumar/tunerise": 1})
+    def test_only_the_ios_repositories_are_limited_and_paused_on_this_mac(self):
+        repos = json.loads((ROOT / "coordinator/config/tickets.json").read_text())["repos"]
+        limits = {repo: settings["maxBuilders"] for repo, settings in repos.items() if "maxBuilders" in settings}
+        ios = ("openscan", "tunerise", "CineJar", "scripture-scroll", "recoup", "catalouge")
+        self.assertEqual(limits, {f"shyamsivakumar/{name}": 0 for name in ios})
 
     def test_pending_and_reserved_continuations_count(self):
         self.issue(OPN, 31, "OPN-24")
