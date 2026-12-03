@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = "example/project"
+REPO = "shyamsivakumar/mac-ops"
 HEAD = "a" * 40
 
 
@@ -38,6 +38,9 @@ class ArchiveFailedProof(unittest.TestCase):
         self.queue = self.root / "queue.json"
         self.archive = self.root / "failed-archive.jsonl"
         self.marker = self.root / "archive-failed.last"
+        self.config = self.root / "tickets.json"
+        self.config.write_text(json.dumps({"repos": {REPO: {"key": "MO"}}}))
+        self.q.TICKETS_CONFIG = str(self.config)
         self.replies = {}
         reader = patch.object(self.q, "gh_json", side_effect=self.lookup)
         self.lookup_mock = reader.start()
@@ -182,11 +185,60 @@ class ArchiveFailedProof(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.archived()], [1, 2])
         self.assertEqual(json.loads(self.queue.read_text())["failed"], [])
 
+    def test_ascend_repo_names_and_configured_flags_skip_all_reads(self):
+        flagged = "shyamsivakumar/marked-repo"
+        self.config.write_text(json.dumps({"repos": {flagged.upper(): {"ascend": True}}}))
+        excluded = [item(1, "ticket:shyamsivakumar/ascend-mcp#10:a1"),
+                    item(2, f"gate:{flagged}#11:{HEAD}")]
+        self.seed(*excluded)
+        self.replies = {
+            "repos/shyamsivakumar/ascend-mcp/issues/10": [{"number": 10, "state": "closed"}],
+            f"repos/{flagged}/pulls/11": [{"number": 11, "state": "closed", "merged": True}],
+        }
+        self.assertIn("archived 0 failed items", self.archive_cli())
+        self.lookup_mock.assert_not_called()
+        self.assertEqual(json.loads(self.queue.read_text())["failed"], excluded)
+        self.assertFalse(self.archive.exists())
+
+    def test_board_supervisor_and_continuation_refs_use_correct_endpoints(self):
+        thread = "5c860243-0317-4476-9aa9-36106d30d3c1"
+        open_pr = item(8, actionKey=f"regate:{REPO}#28:{HEAD}")
+        self.seed(item(1, actionKey=f"finish:{REPO}#21:{HEAD}"),
+                  item(2, actionKey=f"link:{REPO}#22:{HEAD}"),
+                  item(3, actionKey=f"supervisor:ticket:{REPO}#23:a1"),
+                  item(4, f"continue:{REPO}#24:{thread}"),
+                  item(5, f"continue:{REPO}#25:{HEAD}:resend"),
+                  item(6, tool="t3_thread_send", messageTitle="MO#26 continue", args={"threadId": thread}),
+                  item(7, actionKey=f"supervisor:scope_to_builder:gate:{REPO}#27:{HEAD}"),
+                  open_pr)
+        self.replies = {route("pulls", n): [{"number": n, "state": "closed", "merged": True}]
+                        for n in (21, 22, 25, 27)}
+        self.replies.update({route("issues", n): [{"number": n, "state": "closed"}] for n in (23, 24, 26)})
+        self.replies[route("pulls", 28)] = [{"number": 28, "state": "open", "merged": False}]
+        self.replies[route("pulls", 24)] = [{"number": 24, "state": "open", "merged": False}]
+        self.assertIn("archived 7 failed items", self.archive_cli())
+        self.assertEqual([r["id"] for r in self.archived()], list(range(1, 8)))
+        self.assertEqual(json.loads(self.queue.read_text())["failed"], [open_pr])
+        self.assertCountEqual([c.args[0] for c in self.lookup_mock.call_args_list],
+                              set(self.replies) - {route("pulls", 24)})
+
+    def test_unreadable_repo_policy_leaves_queue_intact(self):
+        self.seed(item(1, f"ticket:{REPO}#10:a1"))
+        self.replies[route("issues", 10)] = [{"number": 10, "state": "closed"}]
+        self.config.write_text('{"repos": []}')
+        before = self.queue.read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            self.archive_cli()
+        self.assertIn("no readable repos mapping", stderr.getvalue())
+        self.lookup_mock.assert_not_called()
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.assertFalse(self.archive.exists())
+
     def test_bad_queue_dry_run_has_no_side_effects(self):
         self.queue.write_bytes(b'{"failed":[')
         with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
             self.archive_cli("--dry-run")
         self.assertIn("archive-failed", stderr.getvalue())
         self.assertEqual(len(stderr.getvalue().splitlines()), 1)
-        self.assertEqual(list(self.root.iterdir()), [self.queue])
+        self.assertCountEqual(self.root.iterdir(), [self.queue, self.config])
         self.lookup_mock.assert_not_called()

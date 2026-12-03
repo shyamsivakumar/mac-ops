@@ -2837,8 +2837,9 @@ def safe_refill(a):
 
 def cmd_archive_failed(a, *, daily=False):
     ref_pattern = re.compile(
-        r"(ticket|gate|fix|continue|check|review|prereview|prereview-fix|vote):"
-        r"([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)#([1-9][0-9]{0,9})(?::[^\s]+)?")
+        r"(?:supervisor:(?:(?:scope_to_builder|resend):)?)?"
+        r"(ticket|gate|fix|continue|check|review|prereview|prereview-fix|vote|finish|link|regate):"
+        r"([a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)#([1-9][0-9]{0,9})(?::([^:\s]+)(?::\S+)?)?")
 
     def failed_queue():
         if dispatch_stopped():
@@ -2851,18 +2852,30 @@ def cmd_archive_failed(a, *, daily=False):
             raise ValueError("queue.json has no readable failed list")
         return queue
 
-    def work_ref(item):
+    def work_ref(item, repositories):
         args = item.get("args")
-        keys = [args.get("clientRequestId") if isinstance(args, dict) else None, item.get("actionKey")]
+        args = args if isinstance(args, dict) else {}
+        keys = [args.get("clientRequestId"), item.get("actionKey")]
         claim = item.get("claim")
         if isinstance(claim, list) and len(claim) == 7 and isinstance(claim[0], str) and type(claim[1]) is int:
             keys.append(f"check:{claim[0]}#{claim[1]}")
         refs = set()
         for key in keys:
-            if isinstance(key, str) and (match := ref_pattern.fullmatch(key)):
-                kind, repo, number = match.groups()
-                if repo.rsplit("/", 1)[1] not in (".", ".."):
-                    refs.add(("issues" if kind == "ticket" else "pulls", repo.lower(), number))
+            if not isinstance(key, str) or not (match := ref_pattern.fullmatch(key)):
+                continue
+            kind, repo, number, suffix = match.groups()
+            if repo.rsplit("/", 1)[1] in (".", ".."):
+                continue
+            if kind == "continue" and not re.fullmatch(r"[0-9a-f]{40}", suffix or ""):
+                if not suffix or (suffix != args.get("threadId")
+                                  and not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", suffix)):
+                    continue
+                kind = "ticket"
+            refs.add(("issues" if kind == "ticket" else "pulls", repo.lower(), number))
+        title = item.get("messageTitle")
+        if not any(keys) and item.get("tool") == "t3_thread_send" and isinstance(args.get("threadId"), str) and isinstance(title, str):
+            if match := re.fullmatch(r"([A-Za-z0-9_-]+)#([1-9][0-9]{0,9}) continue", title):
+                refs.update(("issues", repo, match[2]) for repo, settings in repositories.items() if settings.get("key") == match[1])
         return next(iter(refs)) if len(refs) == 1 else None
 
     def closure(ref):
@@ -2936,10 +2949,16 @@ def cmd_archive_failed(a, *, daily=False):
             queue = failed_queue()
             if daily:
                 marker.write_text(day, encoding="ascii")
-            work = [(item, work_ref(item)) for item in queue.get("failed", [])
-                    if isinstance(item, dict) and type(item.get("id")) is int
-                    and "archivedAt" not in item and "why" not in item]
-            refs = dict.fromkeys(ref for _, ref in work if ref is not None)
+            items = [item for item in queue.get("failed", []) if isinstance(item, dict) and type(item.get("id")) is int
+                     and "archivedAt" not in item and "why" not in item]
+            config = json.loads(Path(TICKETS_CONFIG).read_bytes()) if items else {"repos": {}}
+            repos = config.get("repos") if isinstance(config, dict) else None
+            if not isinstance(repos, dict) or any(not isinstance(settings, dict) for settings in repos.values()):
+                raise ValueError("ticket repository config has no readable repos mapping")
+            repositories = {repo.lower(): settings for repo, settings in repos.items()}
+            work = [(item, work_ref(item, repositories)) for item in items]
+            refs = dict.fromkeys(ref for _, ref in work if ref is not None and
+                                 merge_mode(ref[1], {"ascend": repositories.get(ref[1], {}).get("ascend")}) != "ascend")
             states = {}
             if refs:
                 with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
