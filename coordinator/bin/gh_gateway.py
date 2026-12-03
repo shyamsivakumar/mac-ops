@@ -198,6 +198,12 @@ class ApiBudgetExhausted(RuntimeError):
     pass
 
 
+class GhError(RuntimeError):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
 def floor():
     """Return the reserve this caller keeps, from the shared default."""
     try:
@@ -1178,6 +1184,44 @@ def run(argv, timeout=60, stdin=None, limit=None, fresh=False, caller_name=None)
         store(argv, body)
     return subprocess.CompletedProcess(argv, result.returncode, body,
                                        getattr(result, "stderr", "") or "")
+
+
+def classify(stderr):
+    text = stderr.lower()
+    if "rate limit" in text or "secondary rate" in text or "abuse" in text or ("403" in text and "limit" in text):
+        return "rate_limit"
+    if "401" in text or "bad credentials" in text or "gh auth login" in text or "not logged in" in text or "authentication" in text or "requires authentication" in text:
+        return "auth"
+    if "error connecting" in text or "no such host" in text or "dial tcp" in text or "network" in text or "timeout" in text or "tls" in text or "connection" in text:
+        return "offline"
+    return "error"
+
+
+def run_text(args, *, timeout, stdin=None, optional=False, fresh=False):
+    command = ["gh", *args]
+    try:
+        result = run(command, timeout=timeout, stdin=stdin, fresh=fresh,
+                     limit=floor() if optional else None)
+    except ApiBudgetExhausted as exc:
+        raise GhError("budget", f"the shared floor stopped this optional read: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GhError("offline", f"gh {' '.join(command[1:3])} timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise GhError("offline", str(exc)) from exc
+    if result.returncode != 0:
+        raise GhError(classify(result.stderr), result.stderr.strip() or f"gh exited {result.returncode}")
+    return result.stdout
+
+
+def decode_json(output):
+    try:
+        return json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise GhError("error", f"gh returned invalid JSON: {exc}") from exc
+
+
+def read_json(args, *, timeout, optional=False, fresh=False):
+    return decode_json(run_text(args, timeout=timeout, optional=optional, fresh=fresh))
 
 
 def usage_rows(hours, now=None, by="caller"):
