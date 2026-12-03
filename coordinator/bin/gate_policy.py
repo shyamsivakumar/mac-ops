@@ -31,11 +31,31 @@ def merge_repos():
 MERGE_REPOS = merge_repos()
 
 NO_LATER_MERGE = " This thread never merges this pull request later, whoever asks, and reports the request instead."
+CHECK_RECORD = re.compile(r"CHECK RECORD: ([0-9a-f]{40}) (\S[^|]*?) \| (passed|failed|not run)")
 
 
-def verdict(report):
+def check_records_required(repo, settings):
+    return repo == "shyamsivakumar/mac-ops" and settings.get("checkCountGuard") != "off"
+
+
+def check_record_count(report, head, names=None):
+    records = set()
+    for line in evidence_lines(report):
+        if not line.startswith("CHECK RECORD:"):
+            continue
+        row = CHECK_RECORD.fullmatch(line)
+        if not row or row[1] != head or row[3] != "passed" or (names is not None and row[2] not in names):
+            return 0
+        records.add(row[2])
+    return len(records)
+
+
+def verdict(report, head=None, *, check_names=None):
     lines = [line for line in report.splitlines() if line.strip()]
     match = lines and re.match(r"VERDICT:\s*(PASS|FAIL)\b", re.sub(r"[*`_]", "", lines[-1]))
+    if (match and match[1] == "PASS" and head is not None
+            and (f"CHECK: PASS {head}" not in evidence_lines(report) or not check_record_count(report, head, check_names))):
+        return None
     return match.group(1) if match else None
 
 
@@ -288,8 +308,9 @@ def thread_is_gone(report):
 
 def pass_lines(reply, head=None):
     """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
-    plain = [re.sub(r"[*`_]", "", line.rstrip()) for line in evidence_lines(reply)]
-    lines = [line for line in plain if re.match(r"(?:PROVIDES|CHECK|VERDICT):", line)]
+    plain = [line if line.startswith("CHECK RECORD:") else re.sub(r"[*`_]", "", line)
+             for line in evidence_lines(reply)]
+    lines = [line for line in plain if re.match(r"(?:PROVIDES|CHECK|CHECK RECORD|VERDICT):", line)]
     if head and minor_only_pass(reply, head, provides=False):
         lines = ["VERDICT: PASS" if line.startswith("VERDICT:") else line for line in lines]
     return "\n".join(lines)
@@ -479,8 +500,26 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
     task = f"https://github.com/{repo}/issues/{issue}" if issue is not None else f"https://github.com/{repo}/pull/{number}"
     label = f"{settings['key']}-{issue}" if issue is not None else f"{settings['key']} PR"
     source = "ticket" if issue is not None else "PR description"
-    proof_text = proof_file.section(proof_state or (proof_file.FOUND if proof else proof_file.MISSING),
-                                    proof, proof_path)
+    receipt_state = proof_state or (proof_file.FOUND if proof else proof_file.MISSING)
+    proof_text = proof_file.section(receipt_state, proof, proof_path)
+    if check_records_required(repo, settings):
+        proof_text = proof_text.replace("only adds the proof file", "only adds or refreshes the proof file")
+        if receipt_state == proof_file.MISSING:
+            proof_text = f"Proof file: this pull request carries none at `{proof_path}`. The gate must retry."
+        check += (
+            f"\nBefore reviewing the diff or giving a verdict, read the proof file's check rows and run "
+            f"`gh pr view {number} -R {repo} --json headRefOid,statusCheckRollup`. Confirm both are for {head}. "
+            "Confirm the receipt records a clean passing run. Use `git merge-base --is-ancestor` and "
+            "`git diff --name-only <checked commit> <PR head>` to verify its scope. "
+            "If the receipt names an ancestor, the only changed file may be the receipt itself. "
+            "An empty rollup is unverified. If either source cannot be read or lists zero checks, report the gap "
+            "and leave out the CHECK, PROVIDES and VERDICT lines and the JSON verdict so the gate can retry. "
+            "The retry instruction overrides the reply format below. "
+            "Object only to objective gaps such as later file changes, a required output without evidence, "
+            "or a failed, skipped or pending check. When all checks pass, keep the check findings list empty. "
+            f"Before CHECK: PASS, cite a passed receipt row on its own line as `CHECK RECORD: {head} <check name> | passed`. "
+            "Use the receipt's exact check name. A PASS without that record is discarded."
+        )
     if sizes:
         proof_text += "\n" + sizes
     writes_tests = gate_writes_tests(repo, settings)
