@@ -247,6 +247,28 @@ def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
         queue["t3EndSequence"] = seq
     return queue.get("t3EndSequence") != cursor
 
+def record_runner_completion(key, record, retry):
+    if retry:
+        spool = Path(os.path.abspath(os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR))
+                     + ".spool")
+        try:
+            if spool.is_file():
+                with contextlib.closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                    for line, in db.execute("SELECT line FROM pending"):
+                        row = json.loads(line)
+                        if row.get("event") == "job_ended" and row.get("attempt") == key:
+                            return True
+            if (key, "job_ended") in launch_events({key}):
+                return True
+        except (OSError, ValueError, AttributeError, sqlite3.Error) as exc:
+            log(f"runner completion deferred ({type(exc).__name__})")
+            return False
+    outcome = {"completed": "finished", "failed": "failed"}.get(record["outcome"], "stopped")
+    fields = record["fields"]
+    return journal.emit("job_ended", "coordq", attempt=key, job_id=key, repo=fields["repo"], ticket=fields["ticket"],
+                        head=fields["head"], outcome=outcome, final=None) is not None
+
+
 def reconcile_launch_attempts(queue, active, statuses, snapshot):
     attempts = queue.get(LAUNCH_ATTEMPTS) or {}
     if not attempts:
@@ -298,6 +320,8 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             if not journal.emit("attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
                                 thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
                 continue
+        if record.get("runnerJob") and not record_runner_completion(key, record, key in retry):
+            continue
         if record.get("claim"):
             try:
                 claims.release(record["claim"])
@@ -1101,20 +1125,22 @@ LAST_ACTIVE_COUNTS = collections.Counter()
 LAST_ACTIVE_REQUESTS = {}
 
 
-def active_thread_ids():
+def active_thread_ids(project_id=None, statuses=LIVE_STATUSES):
     ids = set()
     counts = collections.Counter()
     LAST_ACTIVE_REQUESTS.clear()
     cursor = None
     while True:
-        args = {"allProjects": True, "limit": 100, "statuses": LIVE_STATUSES,
-                "includeSubagents": False}
+        args = {"limit": 100, "statuses": statuses, "includeSubagents": False}
+        args.update({"allProjects": True} if project_id is None else {"projectId": project_id})
         if cursor is not None:
             args["cursor"] = cursor
         code, out = call("t3_thread_list", args)
         if code:
             raise RuntimeError("cannot read active thread IDs")
         result = json.loads(out)
+        if project_id is not None and not isinstance(result["threads"], list):
+            raise ValueError("invalid runner activity page")
         for row in result["threads"]:
             ids.add(row["threadId"])
             if isinstance(row.get("clientRequestId"), str):
@@ -1127,7 +1153,8 @@ def active_thread_ids():
             LAST_ACTIVE_COUNTS.clear()
             LAST_ACTIVE_COUNTS.update(counts)
             return ids
-        if cursor is not None and next_cursor <= cursor:
+        if ((project_id is not None and (type(next_cursor) is not int or next_cursor <= 0 or not result["threads"]))
+                or (cursor is not None and next_cursor <= cursor)):
             raise RuntimeError("active thread pagination did not advance")
         cursor = next_cursor
 
@@ -1698,6 +1725,8 @@ def _drain_loop(q_lock):
                 uncertain = attempt is not None and not attempt.pop("rejected", False)
                 if attempt is None:
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
+                    if item.get("runnerJob"):
+                        attempt["runnerJob"] = True
                 if claim:
                     attempt.update(claim=claim["claim_id"], claimExpiry=claim["expires_at"])
                     if step["tool"] == "t3_thread_send":
@@ -2204,8 +2233,12 @@ def start_command(a):
     try:
         args = json.loads(a.args)
     except ValueError:
+        if getattr(a, "runner_job", False):
+            die("refused: runner start expects a JSON object")
         cmd_start(a, sync_drain=False)
         return
+    if getattr(a, "runner_job", False) and not isinstance(args, dict):
+        die("refused: runner start expects a JSON object")
     tool = a.tool or tool_for(args)
     if tool in DISPATCHABLE_TOOLS:
         tool_schema(tool)
@@ -2216,6 +2249,12 @@ def cmd_start(a, sync_drain=True):
     args = json.loads(a.args)
     tool = a.tool or tool_for(args)
     label = journal_title(a.title or args.get("title") or args.get("threadId"))
+    runner_job = getattr(a, "runner_job", False)
+    is_launch = tool == "t3_thread_launch"
+    if runner_job and (not is_launch or args.get("taskType") not in BUILD_TASK_TYPES
+                       or not str(args.get("clientRequestId", "")).startswith("ticket:")
+                       or not journal.parse_request_id(args["clientRequestId"])["ticket"]):
+        refuse_start("refused: runner start requires a ticket builder launch", args, tool, label)
     if tool not in DISPATCHABLE_TOOLS:
         refuse_start(f"refused: {tool_refusal(tool)}", args, tool, label)
     if gate_trust_applies(args):
@@ -2237,7 +2276,7 @@ def cmd_start(a, sync_drain=True):
     if a.title and tool == "t3_thread_launch":
         args.setdefault("title", a.title)
     judged = args
-    if tool == "t3_thread_launch":
+    if is_launch:
         task_type = args.get("taskType")
         requested = args
         args, refusal = with_model(args)
@@ -2283,6 +2322,8 @@ def cmd_start(a, sync_drain=True):
         item = {"id": queue["next"], "tool": tool, "args": args,
                 "title": explicit or args.get("threadId", ""), "messageTitle": explicit,
                 "priority": a.priority, "harness": os.environ.get("COORD_HARNESS") == "1"}
+        if runner_job:
+            item["runnerJob"] = True
         title, target = message_identity(item)
         if prune_messages(queue, live):
             save(queue)
@@ -3225,6 +3266,30 @@ def cmd_t3(a):
         os.environ.pop("ORB_DISPATCH", None)
     args = json.loads(sys.stdin.read() if a.args == "-" else a.args)
     code, out = t3_call(a.tool, args)
+    print(out, file=sys.stderr if code else sys.stdout)
+    sys.exit(code)
+
+
+def cmd_runner_read(a):
+    try:
+        args = json.loads(sys.stdin.read() if a.args == "-" else a.args)
+    except ValueError:
+        die("refused: runner read expects a JSON object")
+    if not isinstance(args, dict):
+        die("refused: runner read expects a JSON object")
+    if a.operation == "requests":
+        try:
+            project, receipts = args["project"], args["receipts"]
+            if not isinstance(project, str) or not project or not isinstance(receipts, dict):
+                raise ValueError("invalid project or receipts")
+            live_ids = active_thread_ids(project, [*LIVE_STATUSES, "waiting"])
+        except (OSError, ValueError, AttributeError, KeyError, TypeError, RuntimeError) as exc:
+            die(f"cannot read builder activity ({exc})")
+        requests = {key for key, handle in receipts.items() if isinstance(handle, str) and handle in live_ids}
+        print(json.dumps(sorted(requests | LAST_ACTIVE_REQUESTS.keys())))
+        return
+    tool = BOARD_READS[1 if a.operation == "job" else 0]
+    code, out = t3_call(tool, args)
     print(out, file=sys.stderr if code else sys.stdout)
     sys.exit(code)
 
@@ -5860,16 +5925,22 @@ def cmd_actrate(a):
 def main():
     p = argparse.ArgumentParser(prog="coordq")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("start")
-    s.add_argument("args")
-    s.add_argument("--title")
-    s.add_argument("--priority", type=int, default=0)
-    s.add_argument("--tool")
-    s.add_argument("--claim")
-    s.add_argument("--action-key",
-                   help="the board action key this item carries, as action:owner/repo#number:head. "
-                        "The key is held by one queue item, so a second item with the same key is refused.")
-    s.set_defaults(fn=start_command)
+    runner = sub.add_parser("runner").add_subparsers(required=True)
+    read = runner.add_parser("read")
+    read.add_argument("operation", choices=("list", "job", "requests"))
+    read.add_argument("args")
+    read.set_defaults(fn=cmd_runner_read)
+    for commands in (sub, runner):
+        s = commands.add_parser("start")
+        s.add_argument("args")
+        s.add_argument("--title")
+        s.add_argument("--priority", type=int, default=0)
+        s.add_argument("--tool")
+        s.add_argument("--claim")
+        s.add_argument("--action-key",
+                       help="the board action key this item carries, as action:owner/repo#number:head. "
+                            "The key is held by one queue item, so a second item with the same key is refused.")
+        s.set_defaults(fn=start_command, runner_job=commands is runner)
     c = sub.add_parser("create")
     c.add_argument("args")
     c.set_defaults(fn=cmd_create)
