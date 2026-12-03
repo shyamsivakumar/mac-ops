@@ -69,16 +69,31 @@ def final_text(export):
         return ""
     return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
 
-def launch(brief, model=None, cwd=None, timeout=300):
-    """Start one orb thread and return its id; `amp -x` returns before the work ends."""
+def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None, orb_provider=None):
+    """Start one orb thread. Placement supplies the repo's platform and provider settings."""
     if not isinstance(brief, str) or not brief.strip():
         raise OrbError("a launch needs a brief")
     chosen = model or model_for("build")
-    out = _run(["--executor", "orb", "--model", chosen, "-x", brief], cwd, timeout)
-    found = THREAD_URL.search(out)
-    if not found:
-        raise OrbError("no thread URL in the launch output, so the job would be lost")
+    args = ["--executor", "orb", "--model", chosen]
+    if platform == "ios":
+        import journal
+
+        if (not isinstance(orb_provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", orb_provider)
+                or orb_provider.lower() == "builtin" or orb_provider.lower().startswith("aop_")):
+            journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_provider_invalid")
+            raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
+        args += ["--orb-execute", "--orb-provider", orb_provider]
+    try:
+        out = _run([*args, "-x", brief], cwd, timeout)
+        found = THREAD_URL.search(out)
+        if not found:
+            raise OrbError("no thread URL in the launch output, so the job would be lost")
+    except OrbError:
+        if platform == "ios":
+            journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_launch_failed")
+        raise
     return {"threadId": found.group(1), "url": found.group(0), "model": chosen}
+
 
 def transcript(thread_id, cwd=None, timeout=120):
     """Read one thread through its JSON export: `running`, `done`, or `failed`, plus the text."""
