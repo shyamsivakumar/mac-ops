@@ -34,7 +34,7 @@ class T3AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.model = {"instanceId": "codexSubscription", "model": "fixture"}
         self.adapter = T3Runner("fixture-project", self.model, included_only=True)
 
-    def call(self, command, *, input, capture_output, text, timeout):
+    def call(self, command, *, input, capture_output, text, timeout, check=False):
         tool, args = command[2].removeprefix("t3_thread_"), json.loads(input)
         self.assertEqual(command, ["test-t3mcp", "call", "t3_thread_" + tool, "-"])
         self.assertTrue(capture_output and text and timeout > 0)
@@ -43,6 +43,8 @@ class T3AdapterTest(unittest.IsolatedAsyncioTestCase):
         if isinstance(response, Exception):
             raise response
         if isinstance(response, subprocess.CompletedProcess):
+            if check:
+                response.check_returncode()
             return response
         return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
 
@@ -83,7 +85,10 @@ class T3AdapterTest(unittest.IsolatedAsyncioTestCase):
         self.responses["send"] = [{"delivery": "queued", "runId": "follow-up"}]
         self.responses["interrupt"] = [{}]
         self.assertTrue(self.adapter.send(JOB, "one more thing"))
-        self.assertEqual(self.calls[-1], ("send", {"threadId": THREAD, "message": "one more thing", "mode": "queue"}))
+        tool, sent = self.calls[-1]
+        self.assertEqual((tool, sent["threadId"], sent["message"], sent["mode"]),
+                         ("send", THREAD, "one more thing", "queue"))
+        self.assertTrue(sent["clientRequestId"])
         self.responses["list"] = [{"threads": [{"threadId": THREAD}], "nextCursor": None}]
         self.responses["read"] = [self.snapshot("completed", pending=1), self.snapshot("waiting", active="follow-up"),
                                   self.snapshot("interrupted", run="follow-up")]
@@ -111,7 +116,7 @@ class T3AdapterTest(unittest.IsolatedAsyncioTestCase):
                                   subprocess.TimeoutExpired("test-t3mcp", 15),
                                   subprocess.CompletedProcess("", 1, "", "fixture error"),
                                   self.snapshot("completed", native="someone-else")]
-        for error in (ValueError, subprocess.TimeoutExpired, OSError, ValueError):
+        for error in (ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError):
             with self.subTest(error=error), self.assertRaises(error):
                 await self.adapter.read(JOB)
         self.assertEqual(self.rows(), [])
@@ -150,3 +155,60 @@ class T3AdapterTest(unittest.IsolatedAsyncioTestCase):
                                for row in self.rows()], [(JOB, HEAD, "finished"), (job_b, HEAD, "failed")])
         self.assertEqual({row["data"]["final"] for row in self.rows()}, {"final initial"})
         self.assertNotIn("native-thread", json.dumps([a, b, self.rows()]))
+
+    async def test_followup_completion_is_observed_even_when_send_ack_is_lost(self):
+        self.start()
+        self.responses["send"] = [subprocess.TimeoutExpired("test-t3mcp", 15)]
+        self.responses["read"] = [self.snapshot("completed"), self.snapshot("completed", run="follow")]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.adapter.send(JOB, "continue")
+        self.assertEqual((await self.adapter.read(JOB))["state"], "running")
+        self.assertEqual(self.rows(), [])
+        self.responses["list"] = [{"threads": [{"threadId": THREAD}]}]
+        self.assertEqual(self.adapter.job_ended(JOB)["final"], "final follow")
+        self.assertEqual([r["data"]["final"] for r in self.rows()], ["final follow"])
+
+    async def test_retry_reuses_the_indeterminate_send_request_identity(self):
+        self.start()
+        self.responses["send"] = [subprocess.TimeoutExpired("test-t3mcp", 15),
+                                  {"delivery": "queued", "runId": "follow"}]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.adapter.send(JOB, "continue")
+        with self.assertRaisesRegex(ValueError, "unacknowledged follow-up"):
+            self.adapter.send(JOB, "different prompt")
+        self.assertTrue(self.adapter.send(JOB, "continue"))
+        request_ids = [args.get("clientRequestId") for tool, args in self.calls if tool == "send"]
+        self.assertTrue(request_ids[0])
+        self.assertEqual(request_ids, [request_ids[0]] * 2)
+        self.responses["read"] = [self.snapshot("completed", run="follow")]
+        self.assertEqual((await self.adapter.read(JOB))["final"], "final follow")
+        self.assertEqual(len(self.rows()), 1)
+
+    async def test_finished_job_rejects_a_new_followup_under_its_delivered_key(self):
+        self.start()
+        self.responses["read"] = [self.snapshot("completed")]
+        self.responses["send"] = [{"delivery": "started", "runId": "unwanted"}]
+        self.assertEqual((await self.adapter.read(JOB))["state"], "ended")
+        with self.assertRaisesRegex(ValueError, "new job key"):
+            self.adapter.send(JOB, "revise")
+        self.assertEqual([tool for tool, _ in self.calls], ["launch", "read"])
+        self.assertEqual([r["data"]["final"] for r in self.rows()], ["final initial"])
+
+    async def test_final_text_pages_are_validated_and_written_once_in_full(self):
+        self.start()
+        report = self.snapshot("completed")
+        prefix = "x" * 20000
+        verdict = "\nVERDICT: FAIL"
+        report["items"] = [dict(report["items"][0], text=prefix, textTruncated=True, itemId="message",
+                                nextTextOffset=20000)]
+        page = report["items"][0]
+        stalled = {"items": [dict(page, text="", nextTextOffset=20000)]}
+        bottom = {"items": [dict(page, text=verdict, textTruncated=False, nextTextOffset=None)]}
+        self.responses["read"] = [report, stalled, report, bottom]
+        with self.assertRaisesRegex(ValueError, "text offset did not advance"):
+            await self.adapter.read(JOB)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual((await self.adapter.read(JOB))["final"], prefix + verdict)
+        self.assertEqual([r["data"]["final"] for r in self.rows()], [prefix + verdict])
+        offsets = [args["textOffset"] for tool, args in self.calls if tool == "read" and "textOffset" in args]
+        self.assertEqual(offsets, [20000, 20000])
