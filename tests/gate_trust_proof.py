@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -61,30 +62,75 @@ class GateTrustTests(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
 
     def test_gate_trust_rejects_the_head_with_mutated_policy(self):
-        from gate_policy import gate_brief_prefix, gate_brief_prefix_sha
+        launcher = Path(self.q.__file__).resolve()
+        trusted_probe = """
+import hashlib
+import json
+import sys
 
-        expected = gate_brief_prefix_sha()
+sys.path.insert(0, sys.argv[1])
+import gate_policy
+
+prefix = gate_policy.gate_brief_prefix()
+print(json.dumps([len(prefix), hashlib.sha256(prefix.encode()).hexdigest()]))
+"""
+        length, expected = json.loads(subprocess.check_output(
+            [sys.executable, "-I", "-c", trusted_probe, str(launcher.parent)],
+            cwd=launcher.parent, text=True, timeout=15,
+        ))
+
         self.git("init", "-q")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
-        for name in ("AGENTS.md", "gate_bar.py", "skills/review/SKILL.md"):
+        policy_paths = ("gate_policy.py", "gate_bar.py", "answer_format.py")
+        rule_paths = ("AGENTS.md", "skills/review/SKILL.md")
+        for name in (*policy_paths, *rule_paths):
             file = self.root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("trusted base\n")
         self.git("add", ".")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD")
-        for name in ("AGENTS.md", "gate_bar.py", "skills/review/SKILL.md"):
+        for name in policy_paths:
+            (self.root / name).write_text(f"raise RuntimeError('PR fixture imported {name}')\n")
+        for name in rule_paths:
             (self.root / name).write_text("PR policy mutation\n")
         self.git("commit", "-qam", "pull request")
         self.head = self.git("rev-parse", "HEAD")
         self.assertEqual(self.git("show", f"{self.head}:AGENTS.md"), "PR policy mutation")
-        self.fresh.return_value = [self.pr()]
-        with patch.object(self.q.sys, "path", [str(self.root), *self.q.sys.path]):
-            args = self.queued()
-        prefix = args["message"][:len(gate_brief_prefix())]
+
+        review_probe = """
+import importlib.util
+import json
+import runpy
+import sys
+from pathlib import Path
+
+fixture = Path.cwd()
+policy_modules = ("gate_policy", "gate_bar", "answer_format")
+sys.path.insert(0, str(fixture))
+for name in policy_modules:
+    assert name not in sys.modules, name
+    assert Path(importlib.util.find_spec(name).origin) == fixture / (name + ".py"), name
+queue = runpy.run_path(sys.argv[1])
+payload = queue["gate_args"](*json.loads(sys.argv[2]))
+print(json.dumps({
+    "message": payload["message"],
+    "origins": [sys.modules[name].__file__ for name in policy_modules],
+}))
+"""
+        brief_args = json.dumps([SETTINGS, REPO, 7, NUMBER, self.head, False, MODEL])
+        review = json.loads(subprocess.check_output(
+            [sys.executable, "-I", "-c", review_probe, str(launcher), brief_args],
+            cwd=self.root, text=True, timeout=15,
+        ))
+        self.assertEqual([Path(path).resolve() for path in review["origins"]],
+                         [launcher.parent / name for name in policy_paths])
+        prefix = review["message"][:length]
         self.assertEqual(hashlib.sha256(prefix.encode()).hexdigest(), expected)
-        self.assertEqual(gate_brief_prefix_sha(), expected)
+
+        self.fresh.return_value = [self.pr()]
+        args = self.queued()
         self.assert_refused({**args, "workspaceStrategy": self.workspace(self.head)}, "PR head")
         self.fresh.assert_not_called()
 
