@@ -17,7 +17,6 @@ request through `gh`, so it answers from the same head the gate reviewed.
 """
 import argparse
 import fnmatch
-import json
 import os
 import re
 import subprocess
@@ -29,6 +28,7 @@ _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
+import gh_gateway
 import prompt_paths
 import proof_file
 
@@ -817,15 +817,8 @@ def report(items, target=""):
     return "\n".join(lines)
 
 
-def gh_json(args, timeout=GH_TIMEOUT):
-    """Run `gh` and read its JSON."""
-    try:
-        result = subprocess.run(["gh"] + list(args), capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"gh {' '.join(args[:2])} timed out after {timeout}s")
-    if result.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:2])} failed: {result.stderr.strip()}")
-    return json.loads(result.stdout)
+def gh_json(args, timeout=GH_TIMEOUT, *, optional=False, fresh=True):
+    return gh_gateway.read_json(args, timeout=timeout, optional=optional, fresh=fresh)
 
 
 def report_state(repo, ref):
@@ -838,7 +831,7 @@ def report_state(repo, ref):
     """
     args = ["api", f"repos/{repo}/contents/{COST_REPORT}?ref={ref}"]
     try:
-        result = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=GH_TIMEOUT)
+        result = gh_gateway.run(["gh", *args], timeout=GH_TIMEOUT, fresh=True)
     except subprocess.TimeoutExpired:
         return "unknown", f"the read timed out after {GH_TIMEOUT}s"
     except OSError as exc:

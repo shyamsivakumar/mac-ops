@@ -16,6 +16,7 @@ from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary
                          recorded_pass, size_numbers, size_text, thread_is_gone)
 import claims
 import gh_gateway
+from gh_gateway import GhError
 import journal
 from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
 import proof_run
@@ -132,12 +133,6 @@ class Overlap(Refuse):
         self.overlaps = overlaps
 
 
-class GhError(Exception):
-    def __init__(self, kind, message):
-        super().__init__(message)
-        self.kind = kind
-
-
 def die(message, code=1):
     print(message, file=sys.stderr)
     sys.exit(code)
@@ -203,41 +198,12 @@ def run(cmd, timeout, stdin=None):
     return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
 
 
-def classify(stderr):
-    text = stderr.lower()
-    if "rate limit" in text or "secondary rate" in text or "abuse" in text or ("403" in text and "limit" in text):
-        return "rate_limit"
-    if "401" in text or "bad credentials" in text or "gh auth login" in text or "not logged in" in text or "authentication" in text or "requires authentication" in text:
-        return "auth"
-    if "error connecting" in text or "no such host" in text or "dial tcp" in text or "network" in text or "timeout" in text or "tls" in text or "connection" in text:
-        return "offline"
-    return "error"
-
-
 def gh(args, stdin=None, fresh=False, optional=False):
-    """Run one GitHub command through the shared helper.
-
-    The helper counts the call for the usage report, serves a repeated
-    list read from its cache, and makes a single-page read conditional so
-    GitHub answers 304 and does not charge the core quota for it. A `fresh`
-    read goes past the helper's cache as well, because the board cache
-    above it can only be as fresh as the list it was built from; it then
-    refreshes that entry."""
-    try:
-        result = gh_gateway.run(["gh"] + args, timeout=GH_TIMEOUT, stdin=stdin,
-                                fresh=fresh,
-                                limit=gh_gateway.floor() if optional else None)
-    except gh_gateway.ApiBudgetExhausted as exc:
-        raise GhError("budget", f"the shared floor stopped this optional read: {exc}")
-    except subprocess.TimeoutExpired:
-        raise GhError("offline", f"gh {' '.join(args[:2])} timed out after {GH_TIMEOUT}s")
-    if result.returncode != 0:
-        raise GhError(classify(result.stderr), result.stderr.strip() or f"gh exited {result.returncode}")
-    return result.stdout
+    return gh_gateway.run_text(args, timeout=GH_TIMEOUT, stdin=stdin, fresh=fresh, optional=optional)
 
 
 def gh_json(args, fresh=False, optional=False):
-    return json.loads(gh(args, fresh=fresh, optional=optional))
+    return gh_gateway.decode_json(gh(args, fresh=fresh, optional=optional))
 
 
 def t3_call(tool, args):
