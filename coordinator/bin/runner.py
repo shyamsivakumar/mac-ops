@@ -10,6 +10,15 @@ from pathlib import Path
 from . import journal
 
 
+def _workspace_enabled():
+    from . import tickets_config
+
+    try:
+        return tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 class Runner:
     def __init__(self):
         self.directory = Path(os.environ.get("COORD_JOURNAL_DIR") or journal.DEFAULT_DIR).expanduser().resolve()
@@ -23,7 +32,7 @@ class Runner:
                 or os.environ.get("COORD_INBOX_HOOK") == "on"):
             raise ValueError("an isolated shadow journal directory with inbox disabled is required")
 
-    def start(self, backend, *, repo=None, pr=None, head, prompt, request_id=None):
+    def start(self, backend, *, repo=None, pr=None, head, prompt, request_id=None, base_ref=None, branch=None):
         self._require_shadow_journal()
         name = getattr(backend, "name", None)
         if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
@@ -42,12 +51,31 @@ class Runner:
                     or repo is not None or pr is not None):
                 raise ValueError("invalid runner request identity")
         job_id = f"{request_id}:{name}"
+        workspace = (base_ref, branch)
+        managed = workspace != (None, None) and _workspace_enabled()
         if job_id in self.jobs:
-            if self.jobs[job_id][1] != head:
+            admitted_head, admitted_workspace = getattr(self, "_workspace_specs", {}).get(
+                job_id, (self.jobs[job_id][1], None)
+            )
+            if admitted_head != head:
                 raise ValueError("job already has a different head")
+            conflict = admitted_workspace != workspace if admitted_workspace is not None else managed
+            if conflict:
+                raise ValueError("job already has a different workspace")
         else:
-            task = asyncio.ensure_future(backend.run(head, prompt))
-            self.jobs[job_id] = (backend, head, task)
+            if managed:
+                if not all(isinstance(ref, str) and ref and not ref.startswith("-") and "\x00" not in ref
+                           for ref in workspace):
+                    raise ValueError("a base ref and branch are required")
+                if not callable(getattr(backend, "run_workspace", None)):
+                    raise ValueError("runner does not support managed workspaces")
+                task = asyncio.ensure_future(backend.run_workspace(job_id, base_ref, branch, prompt))
+                if not hasattr(self, "_workspace_specs"):
+                    self._workspace_specs = {}
+                self._workspace_specs[job_id] = (head, workspace)
+            else:
+                task = asyncio.ensure_future(backend.run(head, prompt))
+            self.jobs[job_id] = (backend, None if managed else head, task)
             task.add_done_callback(lambda done: done.get_loop().run_in_executor(None, self.job_ended, job_id))
         return job_id
 
@@ -91,6 +119,15 @@ class Runner:
             final, evidence = None, {"outcome": "stopped"}
         elif error := task.exception():
             final, evidence = None, {"outcome": "failed", "reason": type(error).__name__}
+        elif head is None:
+            try:
+                final, evidence, head = task.result()
+                if (not isinstance(evidence, dict) or not isinstance(evidence.get("outcome"), str)
+                        or (head is not None and not re.fullmatch(r"[0-9a-f]{40}", head))
+                        or (head is None and evidence["outcome"] == "completed")):
+                    raise ValueError("invalid workspace completion")
+            except (TypeError, ValueError):
+                final, evidence, head = None, {"outcome": "failed", "reason": "invalid_workspace_completion"}, None
         else:
             final, evidence = task.result()
         result = dict(state="ended", final=final, head=head, evidence=evidence)

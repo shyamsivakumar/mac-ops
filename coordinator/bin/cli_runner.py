@@ -1,11 +1,14 @@
 import asyncio
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import signal
+import subprocess
+from tempfile import TemporaryDirectory
 
 from .proof_run import _checkout
 
@@ -77,12 +80,45 @@ class CliRunner:
         self.included_only = included_only
 
     async def run(self, head, prompt):
+        return await self._run(_checkout(self.checkout, head), prompt)
+
+    async def run_workspace(self, job_id, base_ref, branch, prompt):
+        head = None
+
+        @contextmanager
+        def workspace():
+            nonlocal head
+            key = hashlib.sha256(job_id.encode()).hexdigest()[:16]
+            with TemporaryDirectory(prefix=f"runner-{key}-") as scratch:
+                cwd = Path(scratch) / "checkout"
+                env = {"PATH": os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p)),
+                       "LANG": "C", "HOME": scratch, "TMPDIR": scratch,
+                       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+                def git(directory, *args):
+                    return subprocess.check_output(["git", "-C", directory, *args], env=env,
+                                                   stderr=subprocess.PIPE, text=True, timeout=15).strip()
+
+                source = Path(self.checkout).resolve()
+                base = git(source, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}")
+                git(scratch, "clone", "--shared", "--no-checkout", "--template=", "--", source, cwd)
+                git(cwd, "switch", "-C", branch, base, "--")
+                yield str(cwd), env
+                head = git(cwd, "rev-parse", "--verify", "HEAD")
+
+        try:
+            final, evidence = await self._run(workspace(), prompt)
+        except subprocess.SubprocessError as exc:
+            return None, {"outcome": "failed", "reason": type(exc).__name__}, None
+        return final, evidence, head
+
+    async def _run(self, checkout, prompt):
         if self.included_only is not True:
             return None, dict(outcome="refused", kind="quota_or_billing")
         if not self.home.is_dir() or Path.home().resolve().is_relative_to(self.home):
             return None, dict(outcome="failed", reason="isolated_subscription_home_required")
         try:
-            with _checkout(self.checkout, head) as (cwd, env):
+            with checkout as (cwd, env):
                 scratch = Path(cwd).parent
                 env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if os.path.isabs(p))
                 env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
