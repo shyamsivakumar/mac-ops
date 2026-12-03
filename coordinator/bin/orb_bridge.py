@@ -9,14 +9,8 @@ from coord_logs import redact
 WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
 
-def read_rows(filename):
-    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
-    try:
-        rows = json.loads(path.read_text())
-        return path, rows if isinstance(rows, dict) else {}
-    except (OSError, ValueError):
-        return path, {}
-
+read_rows = orb.read_rows
+is_runner_job = orb.is_runner_job
 
 def receipts(): return read_rows("dispatch-receipts.json")[1]
 def registry(): return read_rows("orb-projects.json")
@@ -220,12 +214,8 @@ def eligible(project, live_local=None, load=None):
     return place(project, live, load_v) == "amp"
 
 
-def is_runner_job(job):
-    return isinstance(job, str) and re.fullmatch(r"runner:[0-9a-f]{64}", job) is not None
-
-
 def is_amp_thread(thread):
-    return str(thread).startswith("T-") or is_runner_job(thread)
+    return orb.amp_thread_detector()(thread)
 
 
 def provider_thread(job, info=None):
@@ -256,11 +246,11 @@ class AmpRunner:
         return isinstance(config, dict) and config.get("RUNNER_PORT", True) is True
 
     @staticmethod
-    def start(job, request, brief, model, root, *, project, title, selection):
+    def start(job, request, brief, model, root, *, project, title, selection, repo):
         fields = dict(model=model, instance=selection.get("instanceId"), selection_model=selection.get("model"),
                       request=request)
         if remember(job, project, title, "starting", reserve=True, **fields):
-            result = orb.launch(brief, model, root)
+            result = orb.launch(brief, model, root, **({"repo": repo} if repo else {}))
             remember(job, project, title, native_thread=result["threadId"], **fields)
         else:
             known = registry()[1].get(job, {})
@@ -481,17 +471,24 @@ def archive_amp_thread(threads):
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     rows, projects, seen, jobs = [], registry()[1], set(), []
+    is_amp = orb.amp_thread_detector()
     for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
-        if not isinstance(thread, str) or not is_amp_thread(thread) or thread in seen:
+        if not isinstance(thread, str) or not is_amp(thread) or thread in seen:
             continue
         seen.add(thread)
         info = projects.get(thread) or {}
-        if isinstance(info, dict) and info.get("state") in {"completed", "failed", "archived"}:
+        state = info.get("state") if isinstance(info, dict) else None
+        if state is not None and (not isinstance(state, str) or state in {"completed", "failed", "archived"}):
             continue
         jobs.append((title, thread, info))
     for thread, info in projects.items():
-        if is_amp_thread(thread) and thread not in seen and isinstance(info, dict) and info.get("state") not in {"completed", "failed", "archived"}:
-            seen.add(thread); jobs.append((info.get("title") or thread, thread, info))
+        if not isinstance(thread, str) or thread in seen or not isinstance(info, dict) or not is_amp(thread):
+            continue
+        state = info.get("state")
+        if state is not None and (not isinstance(state, str) or state in {"completed", "failed", "archived"}):
+            continue
+        seen.add(thread)
+        jobs.append((info.get("title") or thread, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
         responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1], "head": gate_head(job[0])})), jobs)
     live = {"running", "starting", "preparing", "queued", "waiting"}
@@ -572,7 +569,8 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
     project = project or {}
-    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [(project.get("repositoryIdentity") or {}).get("displayName")]
+    repo = (project.get("repositoryIdentity") or {}).get("displayName")
+    values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [repo]
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
@@ -598,12 +596,26 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     sel = args.get("modelSelection") if isinstance(args.get("modelSelection"), dict) else {}
     model, err = amp_model(args.get("modelSelection"), gate=gate, explicit="modelSelection" in args, list_name=list_name or ("fix" if args.get("taskType") == "fix" else "build"))
     if err: return 1, err
+    project_id = project.get("id") or args.get("projectId")
+    if not repo and project_id:
+        try:
+            rows = orb.read_settings().get("repos", {})
+            repo = next((name for name, row in rows.items()
+                         if isinstance(row, dict) and row.get("projectId") == project_id), None)
+            if repo is None and str(project_id).startswith("mcp:"):
+                raise KeyError("project is missing from the ticket config")
+        except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+            import journal
+
+            journal.emit("refused", "orb_bridge", reason="launch_settings_unreadable", projectId=project_id)
+            return 1, "cannot read repository launch settings"
+    launch_identity = {"repo": repo} if repo else {}
     try:
         if job and AmpRunner.enabled():
             thread = AmpRunner.start(job, request, str(args.get("message", "")), model, root,
-                                     project=args.get("projectId"), title=args.get("title"), selection=sel)
+                                     project=args.get("projectId"), title=args.get("title"), selection=sel, repo=repo)
             return thread_result(thread, "running", projectId=args.get("projectId"))
-        result = orb.launch(str(args.get("message", "")), model, root)
+        result = orb.launch(str(args.get("message", "")), model, root, **launch_identity)
         thread = result["threadId"]
         remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
                  instance=sel.get("instanceId"), selection_model=sel.get("model"))

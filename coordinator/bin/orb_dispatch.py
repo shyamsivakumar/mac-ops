@@ -4,15 +4,21 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 
 from __future__ import annotations
 
+from collections import defaultdict
+from datetime import datetime
+import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 
 TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
@@ -69,16 +75,50 @@ def final_text(export):
         return ""
     return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
 
-def launch(brief, model=None, cwd=None, timeout=300):
-    """Start one orb thread and return its id; `amp -x` returns before the work ends."""
+def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None, orb_provider=None):
     if not isinstance(brief, str) or not brief.strip():
         raise OrbError("a launch needs a brief")
+    import journal
+
+    settings = None
+    if repo is not None and platform is None:
+        try:
+            settings = read_settings()["repos"][repo]
+            platform = settings.get("platform")
+        except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+            journal.emit("refused", "orb_dispatch", repo=repo, reason="launch_settings_unreadable")
+            raise OrbError("cannot read repository launch settings") from None
     chosen = model or model_for("build")
-    out = _run(["--executor", "orb", "--model", chosen, "-x", brief], cwd, timeout)
-    found = THREAD_URL.search(out)
-    if not found:
-        raise OrbError("no thread URL in the launch output, so the job would be lost")
+    args = ["--executor", "orb", "--model", chosen]
+    failure_reason = "ios_orb_launch_failed"
+    if platform == "ios":
+        if settings is not None:
+            runner = settings.get("ampRunner")
+            directory = settings.get("ampRunnerDir")
+            if (runner != "m1" or not isinstance(directory, str) or not directory.isprintable()
+                    or not Path(directory).is_absolute() or ".." in Path(directory).parts
+                    or Path(directory).name != repo.rsplit("/", 1)[-1]):
+                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_runner_invalid")
+                raise OrbError("iOS dispatch needs the M1 runner and an absolute checkout path")
+            args = ["--executor", f"runner:{runner}", "--runner-dir", directory, "--model", chosen]
+            failure_reason = "ios_runner_launch_failed"
+        else:
+            if (not isinstance(orb_provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", orb_provider)
+                    or orb_provider.lower() == "builtin" or orb_provider.lower().startswith("aop_")):
+                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_provider_invalid")
+                raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
+            args += ["--orb-execute", "--orb-provider", orb_provider]
+    try:
+        out = _run([*args, "-x", brief], cwd, timeout)
+        found = THREAD_URL.search(out)
+        if not found:
+            raise OrbError("no thread URL in the launch output, so the job would be lost")
+    except OrbError:
+        if platform == "ios":
+            journal.emit("refused", "orb_dispatch", repo=repo, reason=failure_reason)
+        raise
     return {"threadId": found.group(1), "url": found.group(0), "model": chosen}
+
 
 def transcript(thread_id, cwd=None, timeout=120):
     """Read one thread through its JSON export: `running`, `done`, or `failed`, plus the text."""
@@ -135,12 +175,207 @@ class Bucket:
         return True
 
 
+QUOTA_REFUSAL = re.compile(
+    r"spend limit|usage limit|quota (?:exhausted|exceeded)|insufficient_quota|exceeded your current quota|"
+    r"no credits remaining|credit balance|insufficient balance", re.I,
+)
+
+
+def _record_launch_refusal(job, reply):
+    import journal
+    from route import refusal_response
+
+    request = job.get("clientRequestId")
+    selection = job.get("modelSelection")
+    if not isinstance(selection, dict):
+        return
+    provider, model = selection.get("instanceId"), selection.get("model")
+    if not all(isinstance(value, str) and value for value in (request, provider, model)):
+        return
+    now = time.time()
+    payload, status, reset = refusal_response(reply, now)
+    if status and 400 <= status < 500 and status not in (402, 403, 429):
+        return
+    error = payload.get("error")
+    failure = error if isinstance(error, dict) else {"message": error}
+    message, code = str(failure.get("message", "")), failure.get("code")
+    if code == "insufficient_quota" or QUOTA_REFUSAL.search(message):
+        kind = "quota_or_billing"
+    elif status == 429 or code == "rate_limit_exceeded" or RATE_LIMIT.search(message):
+        kind = "rate_limit"
+    else:
+        return
+    if reset is None and (delay := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", message, re.I)):
+        reset = now + int(delay[1])
+    if reset is None and (clock := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", message, re.I)):
+        reset = now // 86400 * 86400 + int(clock[1]) * 3600 + int(clock[2]) * 60
+        if reset <= now:
+            reset += 86400
+    identity = f"{provider}:{model}"
+    fields = journal.parse_request_id(request)
+    key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request
+    route_key = hashlib.sha256(json.dumps([request, provider, model]).encode()).hexdigest()[:24]
+    job_id = f"{key}:refused-{route_key}"
+    workspace = job.get("workspaceStrategy")
+    base = workspace.get("baseRef") if isinstance(workspace, dict) else None
+    head = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
+    directory = Path(journal.journal_dir()).absolute()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "runner-refusals.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spool = directory.with_name(directory.name + ".spool")
+        def matches(row):
+            return (isinstance(row, dict) and row.get("event") == "job_ended" and row.get("head") == head
+                    and isinstance(data := row.get("data"), dict) and data.get("job_id") == job_id
+                    and data.get("outcome") == "refused")
+        if spool.is_file():
+            with closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='pending'").fetchone() and any(
+                        matches(json.loads(line)) for line, in db.execute("SELECT line FROM pending")):
+                    return
+        if not any(matches(row) for row in journal.recent_rows()):
+            journal.emit("job_ended", "orb_dispatch", repo=fields["repo"], ticket=fields["ticket"], pr=fields["pr"],
+                         head=head, model=model, data=dict(job_id=job_id, request=request, outcome="refused",
+                                                          kind=kind, provider=identity, reset=reset))
+
+
+def read_rows(filename):
+    path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
+    try:
+        rows = json.loads(path.read_text())
+        return path, rows if isinstance(rows, dict) else {}
+    except (OSError, ValueError):
+        return path, {}
+
+
+def is_runner_job(job):
+    return isinstance(job, str) and re.fullmatch(r"runner:[0-9a-f]{64}", job) is not None
+
+
+def legacy_amp_thread(handle):
+    return str(handle).startswith("T-")
+
+
+_FIRST_RUN_CHECKPOINTS = """
+    SELECT run.thread_id, run.requested_at, json_extract(run.payload_json, '$.startedAt'),
+           run.completed_at, json_extract(thread.payload_json, '$.worktreePath'),
+           json_extract(initial.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref'),
+           json_extract(run.payload_json, '$.modelSelection.model')
+    FROM json_each(?) AS ids
+    JOIN orchestration_v2_projection_runs AS run ON run.thread_id = ids.value AND run.ordinal = 1
+    JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+    JOIN orchestration_v2_projection_checkpoints AS final
+      ON final.checkpoint_id = json_extract(run.payload_json, '$.checkpointId')
+     AND final.thread_id = run.thread_id AND final.run_id = run.run_id
+     AND final.app_run_ordinal = run.ordinal AND final.status = 'ready'
+    JOIN orchestration_v2_projection_checkpoints AS initial
+      ON initial.thread_id = run.thread_id AND initial.scope_id = final.scope_id
+     AND initial.ordinal_within_scope = 0 AND initial.run_id IS NULL AND initial.status = 'ready'
+    WHERE run.status = 'completed'
+    ORDER BY run.completed_at DESC
+"""
+
+
+def _checkpoint_rows(threads, deadline):
+    try:
+        path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            return db.execute(_FIRST_RUN_CHECKPOINTS, (json.dumps(list(threads)),)).fetchall()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return []
+
+
+def checkpoint_heads(path, initial, final, timeout):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None, None
+    if not all(isinstance(ref, str) and re.fullmatch(r"refs/t3/orchestration-v2/checkpoints/[A-Za-z0-9_/-]+", ref)
+               for ref in (initial, final)):
+        return None, None
+    try:
+        parents = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", path, "show", "-s", "--no-notes", "--format=%P", initial, final, "--"],
+            stderr=subprocess.DEVNULL, timeout=timeout,
+        ).splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, None
+    if not 1 <= len(parents) <= 2 or not all(re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", head) for head in parents):
+        return None, None
+    return parents[0].decode(), parents[-1].decode()
+
+
+def first_run_matches(attempts, deadline, max_seconds):
+    if not attempts:
+        return
+    for thread, requested, started, completed, path, initial, final, model in _checkpoint_rows(attempts, deadline):
+        if not all(isinstance(value, str) for value in (requested, started, completed)):
+            continue
+        try:
+            times = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (requested, started, completed)]
+            if any(stamp.tzinfo is None for stamp in times):
+                continue
+            request_at, start_at, end_at = (stamp.timestamp() for stamp in times)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if not (request_at <= start_at and 0 < (seconds := end_at - start_at) < max_seconds):
+            continue
+        matches = [reading for launch, seen, reading in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
+        if time.monotonic() >= deadline:
+            break
+        if len(matches) == 1:
+            yield matches[0], path, initial, final, model, seconds
+
+
+def _run_evidence(attempts, completions, deadline, max_seconds):
+    receipts, checkpoints = defaultdict(list), defaultdict(list)
+    for row in completions:
+        job, head, time_seen = row["data"].get("job_id"), row.get("head"), row.get("ts")
+        cost = row["data"].get("cost_usd")
+        if (isinstance(job, str) and job and "head" in row and (head is None or isinstance(head, str))
+                and row["data"].get("outcome") in ("finished", "completed", "failed", "stopped", "early_end")
+                and type(time_seen) in (int, float) and type(cost) in (int, float) and 0 <= cost < float("inf")):
+            receipts[job, head].append((time_seen, cost))
+    readings = []
+    for attempt in attempts:
+        launch, seen = attempt["launched_at"], attempt["seen_at"]
+        prices = {cost for at, cost in receipts.get(attempt["receipt_key"], ()) if 0 < launch < at <= seen}
+        price = prices.pop() if len(prices) == 1 else attempt["cost_usd"]
+        evidence = dict(head_before=None, head_after=None, models=[attempt["model"]], seconds=None,
+                        cost_usd=price if type(price) in (int, float) and 0 <= price < float("inf") else None,
+                        early_candidate=attempt["early_candidate"])
+        readings.append(evidence)
+        if handle := attempt["handle"]:
+            checkpoints[handle].append((launch, seen, evidence))
+    matches = sorted(first_run_matches(checkpoints, deadline, float("inf")),
+                     key=lambda run: not (run[0]["early_candidate"] and run[-1] < max_seconds))
+    for evidence, path, initial, final, model, seconds in matches:
+        if (remaining := deadline - time.monotonic()) > 0:
+            evidence["head_before"], evidence["head_after"] = checkpoint_heads(path, initial, final, min(remaining, 0.25))
+        evidence.update(seconds=seconds, models=[model] if isinstance(model, str) and model else evidence["models"])
+    return readings
+
+
 class LiveRunner:
     def __init__(self, transport, status):
         self._call = transport
         self._status = status
 
-    def read(self, handle=None, *, status_only=False, timeout=None, **options):
+    def backend_of(self, job_id, *, native=False):
+        if not isinstance(job_id, str) or not job_id:
+            return None
+        if native or not job_id.startswith(("ticket:", "gate:")):
+            return "amp" if is_runner_job(job_id) or legacy_amp_thread(job_id) else None
+        try:
+            handle = read_rows("dispatch-receipts.json")[1].get(job_id)
+        except RecursionError:
+            return None
+        if not isinstance(handle, str) or not handle:
+            return None
+        return "amp" if is_runner_job(handle) or legacy_amp_thread(handle) else "t3"
+
+    def read(self, handle=None, *, status_only=False, timeout=None, attempts=None, completions=(), max_seconds=180, **options):
+        if attempts is not None:
+            return _run_evidence(attempts, completions, time.monotonic() + (timeout if timeout is not None else 1), max_seconds)
         if status_only:
             return self._status(handle)
         if handle is None:
@@ -148,7 +383,13 @@ class LiveRunner:
         return self._call("t3_thread_read", {"threadId": handle, **options}, timeout=timeout)
 
     def start(self, job, **options):
-        return self._call("t3_thread_launch", job, **options)
+        code, reply = self._call("t3_thread_launch", job, **options)
+        if code and isinstance(reply, str):
+            try:
+                _record_launch_refusal(job, reply)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"runner refusal receipt unavailable ({type(exc).__name__})", file=sys.stderr)
+        return code, reply
 
     def send(self, handle=None, message=None, *, request_id=None, timeout=None, prepared=None):
         if prepared is not None:
@@ -165,15 +406,26 @@ class LiveRunner:
         return self._call("t3_thread_interrupt", {"threadId": handle, "runId": run})
 
 
-def live_runner(transport, *, status=None):
+def read_settings():
     override = os.environ.get("COORDQ_TICKETS_CONFIG")
     config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
+    if not override and not config.exists():
+        config = Path(__file__).resolve().parents[1] / "config/tickets.json"
+    return json.loads(config.read_text(encoding="utf-8"))
+
+
+def live_runner(transport, *, status=None):
     try:
-        if not override and not config.exists():
-            config = Path(__file__).resolve().parents[1] / "config/tickets.json"
-        settings = json.loads(config.read_text(encoding="utf-8"))
+        settings = read_settings()
     except (OSError, ValueError, RecursionError):
         return None
     if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
         return LiveRunner(transport, status)
     return None
+
+
+def amp_thread_detector():
+    runner = live_runner(None)
+    if runner is None:
+        return lambda handle: is_runner_job(handle) or legacy_amp_thread(handle)
+    return lambda handle: runner.backend_of(handle, native=True) == "amp"

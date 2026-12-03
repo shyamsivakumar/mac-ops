@@ -2,10 +2,12 @@
 import argparse, fcntl, json, math, os, re, runpy, sys, time
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import claims as claim_board
-import decision_queue, journal, route
+import decision_queue, journal, queue_file, route
+import wait_graph
 from pr_refs import pr_ticket_refs
 from orb_dispatch import live_runner
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
@@ -363,17 +365,28 @@ def _background_pass(q, rows, now):
     return actions
 
 
-def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None):
+def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None, handle_waits=None):
     now = time.time() if now is None else now
     try:
-        with open(queue_path, encoding="utf-8") as handle:
-            queue = json.load(handle)
-        if not isinstance(queue, dict) or not isinstance(queue.get("items"), list) or any(
-            not isinstance(queue.get(section, {}), dict) for section in ("gatedHeads", "scopeHeads")
+        path = Path(queue_path)
+        if path.name != queue_file._QUEUE_FILE:
+            raise queue_file.Unreadable("unexpected queue filename")
+        with path.open("rb") as primary:
+            snapshot = queue_file.load(path.parent)
+            if isinstance(snapshot, queue_file.Unreadable):
+                raise snapshot
+            queue = snapshot.data
+            if queue == {"items": []} and (
+                not os.path.samestat(os.fstat(primary.fileno()), path.stat()) or json.load(primary) != queue
+            ):
+                raise queue_file.Unreadable("queue changed during read")
+        if any(not isinstance(queue.get(section, {}), dict) for section in ("gatedHeads", "scopeHeads")
         ) or any(not isinstance(row, dict) for row in queue.get("scopeHeads", {}).values()):
             raise ValueError("invalid queue shape")
         rows, unreadable, state = read_since(now=now)
         if unreadable or os.path.basename(journal.journal_path(now)) not in state["files"]:
+            if handle_waits:
+                list(handle_waits(None))
             raise ValueError("journal missing or unreadable")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
         log(f"supervisor skipped: {exc}")
@@ -388,13 +401,15 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
             actions = handle_claims(rows, queue, now, held)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             log(f"supervisor skipped claim hold actions: {exc}")
+    if handle_waits:
+        actions.extend(handle_waits(rows))
     latest, finished, verdicts, acted = {}, {}, set(), set()
     delivered = {str(r["item"]) for r in rows if r["event"] == "launched" and r.get("item") is not None}
     for row in rows:
         event, ident = row["event"], subject(row)
         if row.get("actor") == "supervisor":
             acted.add((event, str(row.get("data", {}).get("key"))))
-        elif event == "claim" and (data := row.get("data", {})).get("reason") in {"release", "release_relaunch"}:
+        elif event == "claim" and (data := row.get("data", {})).get("reason") in {"release", "release_relaunch", "wait_cycle"}:
             acted.add(("relaunch", data.get("owner")))
         elif event in MERGED | CLOSED:
             finished[ident] = finished[f"ticket:{row.get('repo')}#{row.get('ticket')}"] = row["ts"]
@@ -517,7 +532,8 @@ def dispatch(q):
                     return _claim_pass(q, pulls, *args)
             q.cmd_dispatch(argparse.Namespace(dry_run=False, thread_ended=on_thread_ended), supervise=lambda: pass_once(
                 q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log,
-                handle_claims=handle_claims, handle_background=lambda rows, now: _background_pass(q, rows, now)))
+                handle_claims=handle_claims, handle_background=lambda rows, now: _background_pass(q, rows, now),
+                handle_waits=partial(wait_graph.tick, q, pulls)))
 def _ask_item(row, now):
     data, ev = (row.get("data") if isinstance(row.get("data"), dict) else {}), row["event"]
     if ev == "merge_held":

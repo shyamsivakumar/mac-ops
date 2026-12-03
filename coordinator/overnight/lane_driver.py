@@ -41,6 +41,8 @@ if _BIN_DIR not in sys.path:
 import gh_gateway
 import close_check as close_check
 import gate_policy
+import gate_state as gate_rounds
+from gate_state import GATE_ROUND_CAP, failed_reviews as failed_reviews
 import gate_score  # noqa: F401
 import gate_vote  # noqa: F401
 import journal
@@ -49,6 +51,7 @@ import verify_fix  # noqa: F401
 from gate_policy import (LANE_REPOS, MERGE_REPOS, complete_pass, merge_mode, parse_verdict,  # noqa: F401
                          read_verdict, report_for_builder)
 import prompt_paths
+import proof_file
 from lane_briefs import OPEN_FINDINGS_NONE, UNSTICK_BRIEF  # noqa: F401
 from lane_dead import (
     DEAD_PR_PAGE as DEAD_PR_PAGE,
@@ -102,8 +105,6 @@ from lane_fix import (  # noqa: E402
     send as send,
     resolve_conflict as resolve_conflict,
     park as park,
-    fix_rounds_sent as fix_rounds_sent,
-    failed_reviews as failed_reviews,
     record_failed_review as record_failed_review,
     no_open_findings as no_open_findings,
     gate_round_item as gate_round_item,
@@ -112,7 +113,6 @@ from lane_fix import (  # noqa: E402
     extend_round_cap as extend_round_cap,
     bind_round_cap_head as bind_round_cap_head,
     record_round_cap as record_round_cap,
-    gate_rounds_used as gate_rounds_used,
     prune_round_caps as prune_round_caps,
     prereview_findings as prereview_findings,
     latest_fixer as latest_fixer,
@@ -256,6 +256,51 @@ def lane_config(cfg):
         _PASS_CFG.reset(token)
 
 
+_read_gate_verdict = gate_verdict
+
+
+def rollup_green(pr):
+    rows = pr.get("statusCheckRollup")
+    return bool(isinstance(rows, list) and rows and all(
+        isinstance(row, dict) and (row.get("context") or row.get("name"))
+        and (row.get("conclusion") or row.get("state")) in ("SUCCESS", "success") for row in rows
+    ))
+
+
+def gate_receipt_names(repo, number, head, settings):
+    pr, _ = pr_action_skip(repo, number, fresh=True)
+    if pr.get("headRefOid") != head or not rollup_green(pr):
+        return set()
+    path = proof_file.path_for(settings.get("key"), close_check.issue_of(pr.get("body")))
+    state, receipt = proof_file.fetch(repo, path, head)
+    checked, checks = close_check._revert_receipt(receipt if state == proof_file.FOUND else None)
+    if not checks:
+        return set()
+    if checked != head:
+        try:
+            comparison = api_json(f"repos/{repo}/compare/{checked}...{head}")
+            base, files = comparison["merge_base_commit"]["sha"], comparison["files"]
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return set()
+        if (base != checked or not isinstance(files, list) or len(files) != 1
+                or not isinstance(files[0], dict) or files[0].get("filename") != path or files[0].get("status") not in ("added", "modified")):
+            return set()
+    return {name for name, _ in close_check.proof_rows(receipt, headers=close_check.REVERT_PROOF_HEADERS)}
+
+
+def gate_verdict(repo, number, head, base, ledger):
+    result = _read_gate_verdict(repo, number, head, base, ledger)
+    verdict, gate, reply = result
+    cfg = _PASS_CFG.get(None)
+    settings = (cfg or {}).get(repo, {})
+    if verdict == "PASS" and cfg is not None and gate_policy.check_records_required(repo, settings):
+        cited = gate_policy.pass_lines(reply, head)
+        if (gate_policy.verdict(cited, head) != "PASS"
+                or gate_policy.verdict(cited, head, check_names=gate_receipt_names(repo, number, head, settings)) != "PASS"):
+            return "none", gate, reply
+    return result
+
+
 LANE_FLOOR = 10
 QUEUE_DIR = os.environ.get("COORDQ_DIR", "/Users/shyamsivakumar/Code/coordinator/queue")
 RECEIPTS = os.path.join(QUEUE_DIR, "dispatch-receipts.json")
@@ -264,12 +309,7 @@ QUEUE = os.path.join(QUEUE_DIR, "queue.json")
 # environment, so a test or a dry run writes its item to a scratch file
 # and never to the board Shyam reads.
 DECISIONS_PATH = alarms.DECISIONS_PATH
-# The failed gate reviews one pull request gets before it goes to Shyam.
-# The convergence rule (Shyam, 2026-11-18): after 3 review rounds without
-# PASS the pull request is re-cut into smaller pull requests or brought to
-# Shyam, and it is not reviewed a 4th time as it is. So the 3rd failed
-# review raises one decisions item instead of a fix round.
-GATE_ROUND_CAP = 3
+gate_rounds_used = gate_rounds.used
 KEEP_FIXING_LABEL = "gate:keep-fixing"
 DRY = False
 SNAPSHOT = {}
@@ -437,20 +477,38 @@ def run_repo_workers(repos, phase, worker, ledger, deadline=None):
     if raised is not None: raise raised
     return completed
 def t3(tool, args):
+    from orb_dispatch import live_runner
+
     _check_cancelled()
-    if orb_bridge.on():
-        if tool == "t3_thread_launch":
-            project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
-            routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
-        else:
-            routed = orb_bridge.call(tool, args)
-        if routed is not None:
-            return routed if isinstance(routed, dict) else {}
-    try:
-        text = run(["t3mcp", "call", tool, json.dumps(args)]) or "{}"
-        return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
-    except ValueError:
-        return {}
+
+    def transport(tool, args, *, timeout=None):
+        if orb_bridge.on():
+            if tool == "t3_thread_launch":
+                project = t3("t3_project_read", {"projectId": args.get("projectId")}) or {}
+                routed = orb_bridge.call(tool, args, project, PATHS.get(str((project.get("repositoryIdentity") or {}).get("displayName", ""))))
+            else:
+                routed = orb_bridge.call(tool, args)
+            if routed is not None:
+                return routed if isinstance(routed, dict) else {}
+        try:
+            text = run(["t3mcp", "call", tool, json.dumps(args)]) or "{}"
+            return json.loads(orb_bridge.with_orbs(text, orb_bridge.receipts(), args)) if tool == "t3_thread_list" and orb_bridge.on() else json.loads(text)
+        except ValueError:
+            return {}
+
+
+    operation = tool.removeprefix("t3_thread_")
+    if operation != tool and operation in {"list", "read", "send"} and (runner := live_runner(transport)):
+        if operation == "send":
+            return runner.send(prepared=args)
+        options = dict(args)
+        if operation == "list":
+            return runner.read(**options)
+        handle = options.pop("threadId", None)
+        if not isinstance(handle, str) or not handle:
+            raise ValueError("a thread id is required")
+        return runner.read(handle, **options)
+    return transport(tool, args)
 
 
 def thread_gone(exc):
@@ -718,6 +776,10 @@ def publisher_status(repo, pr, *, cfg=None):
 def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False, *, cfg=None):
     head = pr.get("headRefOid") or ""
     body = pr.get("body") or ""
+    configured = cfg if cfg is not None else _PASS_CFG.get(None)
+    require_rollup = configured is not None and gate_policy.check_records_required(repo, configured.get(repo, {}))
+    if require_rollup and not rollup_green(pr):
+        pr = {**pr, "statusCheckRollup": []}
     checks = pr.get("statusCheckRollup") or []
     failed = any((c.get("conclusion") or c.get("state") or "").upper()
                  in {"FAIL", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} for c in checks)
@@ -730,6 +792,8 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
         state, action = "conflict", "rebase"
     elif not re.search(r"\bRefs #\d+", body):
         state, action = "no-ticket-link", "link"
+    elif require_rollup and not checks:
+        return "check-missing", "none"
     elif status in ("missing", "pending", "error"):
         return f"check-{status}", "none"
     elif failed or not check_ok:
@@ -1334,6 +1398,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     extra_fixer = False
     if verdict == "FAIL":
         reviews = record_failed_review(repo, number, head, ledger)
+        if reviews is None:
+            return f"#{number}: at the gate round cap (round count unreadable)"
         gate_state = gate_state._replace(reviews=reviews)
         action = decide_pr_action(pr_state, gate_state, ledger)
         if action == "check_waiver":
@@ -1394,7 +1460,10 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return f"#{number} fix: " + send("" if extra_fixer else builder or "", msg,
                                         message_title(repo, number, "gate findings", head), ledger, fix_key,
                                         pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
-    gate_state = gate_state._replace(reviews=failed_reviews(repo, number, ledger)[0])
+    reviews = gate_rounds.rounds(repo, number, ledger)
+    if reviews is None:
+        return f"#{number}: at the gate round cap (round count unreadable)"
+    gate_state = gate_state._replace(reviews=reviews)
     if decide_pr_action(pr_state, gate_state, ledger) == "check_waiver" and not (
             waive_round_cap(repo, number, head, pr, ledger)
             or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):

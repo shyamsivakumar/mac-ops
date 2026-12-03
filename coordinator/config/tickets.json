@@ -26,11 +26,17 @@
       "projectId": "mcp:53d72301-944e-470c-aced-9ecbca84bd8e"
     },
     "shyamsivakumar/scripture-scroll": {
+      "platform": "ios",
+      "ampRunner": "m1",
+      "ampRunnerDir": "/Users/shyamsivakumar/Code/scripture-scroll",
       "key": "STS",
       "projectId": "mcp:a064ca62-3006-4afd-af51-1061d21ab29b",
       "maxBuilders": 0
     },
     "shyamsivakumar/CineJar": {
+      "platform": "ios",
+      "ampRunner": "m1",
+      "ampRunnerDir": "/Users/shyamsivakumar/Code/CineJar",
       "key": "JAR",
       "maxBuilders": 0,
       "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67"
@@ -40,21 +46,33 @@
       "projectId": "mcp:81c77e25-64b1-48ee-a4ef-1b9ca2b50407"
     },
     "shyamsivakumar/openscan": {
+      "platform": "ios",
+      "ampRunner": "m1",
+      "ampRunnerDir": "/Users/shyamsivakumar/Code/openscan",
       "key": "OPN",
       "maxBuilders": 0,
       "projectId": "mcp:443142ae-f2b3-4c2e-8d12-8774042fd47c"
     },
     "shyamsivakumar/recoup": {
+      "platform": "ios",
+      "ampRunner": "m1",
+      "ampRunnerDir": "/Users/shyamsivakumar/Code/recoup",
       "key": "RCP",
       "projectId": "mcp:7a64fb00-f498-43c2-a560-e792deb71715",
       "maxBuilders": 0
     },
     "shyamsivakumar/catalouge": {
+      "platform": "ios",
+      "ampRunner": "m1",
+      "ampRunnerDir": "/Users/shyamsivakumar/Code/catalouge",
       "key": "CTL",
       "maxBuilders": 0,
       "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1"
     },
     "shyamsivakumar/tunerise": {
+      "platform": "ios",
+      "ampRunner": "m1",
+      "ampRunnerDir": "/Users/shyamsivakumar/Code/tunerise",
       "key": "TNR",
       "maxBuilders": 0,
       "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5"

@@ -3646,8 +3646,24 @@ def read_gate_report(
     verdict. When the head is known, the gate must also have checked that
     head: the line `CHECK: PASS <head>` has to be there. The report is
     that same message: it holds the findings the builder has to fix."""
+    from orb_dispatch import live_runner
+
+    def transport(_operation, query, *, timeout=None):
+        return read_thread_data(query["threadId"], deadline, head=query["head"])
+
     try:
-        data = read_thread_data(thread_id, deadline, head=head)
+        runner = live_runner(transport)
+        data = runner.read(thread_id, head=head) if runner else read_thread_data(thread_id, deadline, head=head)
+        if runner and (
+            not isinstance(data, dict)
+            or not isinstance(data.get("thread"), dict)
+            or data["thread"].get("threadId") != thread_id
+            or not isinstance(data.get("recentRuns", []), list)
+            or not isinstance(data.get("items", []), list)
+            or any(not isinstance(item, dict) or not isinstance(item.get("text") or "", str)
+                   for item in data.get("items", []))
+        ):
+            return "", "", ""
     except (RepoError, ValueError):
         return "", "", ""
     thread = data.get("thread") or {}
@@ -3686,22 +3702,27 @@ def read_live_threads(deadline: float) -> dict:
 
     A live builder owns its ticket, so the coordinator must not start it a
     second time. The keys come from the threads' own titles."""
+    from orb_dispatch import live_runner
+
     state: dict = {"keys": set(), "ids": set(), "threads": [], "error": ""}
     args = {
         "allProjects": True,
         "statuses": ["running", "starting", "preparing", "queued"],
         "limit": 100,
     }
-    try:
-        raw = run([T3MCP, "call", "t3_thread_list", json.dumps(args)], T3_TIMEOUT, deadline)
-    except RepoError:
-        state["error"] = "the live threads could not be read"
-        return state
-    try:
+    def transport(tool, query, *, timeout=None):
+        raw = run([T3MCP, "call", tool, json.dumps(query)], T3_TIMEOUT, deadline)
         if orb_bridge.on():
-            raw = orb_bridge.with_orbs(raw, orb_bridge.receipts(), args)
-        data = json.loads(raw)
-    except ValueError:
+            raw = orb_bridge.with_orbs(raw, orb_bridge.receipts(), query)
+        return json.loads(raw)
+
+    try:
+        runner = live_runner(transport)
+        data = runner.read(**args) if runner else transport("t3_thread_list", args)
+        if runner and (not isinstance(data, dict) or not isinstance(data.get("threads"), list)
+                       or any(not isinstance(row, dict) for row in data["threads"])):
+            raise ValueError("invalid runner list")
+    except (RepoError, ValueError, TypeError, AttributeError):
         state["error"] = "the live threads could not be read"
         return state
     for thread in data.get("threads") or []:

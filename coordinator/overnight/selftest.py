@@ -1407,7 +1407,7 @@ def hourly_selftest_fixture():
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory)
         (home / "Code/coordinator").mkdir(parents=True)
-        decisions = home / "Code/coordinator/decisions.json"
+        decisions = home / "Code/coordinator/mac-ops-owner.json"
         decisions.write_text(json.dumps({"items": [{"id": "unrelated"}]}))
         bindir = home / "bin"
         bindir.mkdir()
@@ -1440,7 +1440,7 @@ def hourly_selftest_fixture():
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory)
         (home / "Code/coordinator").mkdir(parents=True)
-        decisions = home / "Code/coordinator/decisions.json"
+        decisions = home / "Code/coordinator/mac-ops-owner.json"
         decisions.write_text(json.dumps({"items": [{"id": "unrelated"}]}))
         bindir = home / "bin"
         bindir.mkdir()
@@ -1453,6 +1453,7 @@ def hourly_selftest_fixture():
             exact(adapter.tick_selftest(), "FAIL")
         items = json.loads(decisions.read_text())["items"]
         exact([item["id"] for item in items], ["unrelated", adapter.ALARM])
+        exact(items[-1]["owner"], "t1j")
         why = items[-1]["why"]
         exact("overnight executable not found" in why, True)
         exact(why == "fixture suite failed", False)
@@ -2607,9 +2608,11 @@ def gate_round_cap():
             result, _ = at_cap(34, none_line)
         exact("changed-file list could not be read" in result, True)
         exact(merged[-1], (30, heads[2]))
-        # Loop code keeps its hold: without the release label it merges
-        # nothing and one item asks Shyam to merge it.
-        with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.LOOP_HOLD):
+        # Loop code merges loose (Shyam 2026-12-03, no protected core); the hold
+        # comes back only when the config sets loopCodeHold, and then one item asks Shyam.
+        import tickets_config as _tc
+        with patch.object(lane, "prompt_pull", return_value=lane.prompt_paths.LOOP_HOLD), \
+             patch.object(_tc, "load", return_value={"loopCodeHold": True}):
             result, _ = at_cap(36, none_line)
         exact(result, "skip #36: gate PASS, loop code change, Shyam merges")
         exact(merged[-1], (30, heads[2]))
@@ -7456,6 +7459,15 @@ EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "wo
 
 def main():
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
+    # Fixtures read the repo's default ticket config, never the live one: a live flag (RUNNER_PORT on, 2026-12-03)
+    # changed the lane's commands and failed four fixtures that had nothing wrong with them.
+    default = Path(__file__).resolve().parents[1] / "config/tickets.json"
+    if not default.is_file():  # the installed copy (~/.local/bin) has no repo config beside it: use the live one minus live-only flags
+        live = json.loads((Path.home() / ".coordinator/tickets.json").read_text())
+        live.pop("RUNNER_PORT", None)
+        default = Path(tempfile.mkdtemp(prefix="selftest-config-")) / "tickets.json"
+        default.write_text(json.dumps(live))
+    os.environ["COORDQ_TICKETS_CONFIG"] = str(default)
     failed = False
     try:
         exact(["unexpected"], ["expected"])

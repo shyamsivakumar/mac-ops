@@ -25,10 +25,12 @@ from pr_refs import pr_ticket_refs
 import prompt_paths
 from tick_health import stale_log_alarm, tick_alarm
 import alarms
+import gate_state as gate_rounds
 import gate_vote
 import gh_gateway
 import journal
 import coord_logs
+import request_id
 
 # Every gh call here goes through the helper, and the helper uses this
 # module's launcher, so a test that replaces `subprocess` still sees them.
@@ -122,12 +124,7 @@ STUCK_FILE = "gatekeep-stuck.txt"
 # A gate that dies without a verdict moves once to the next reviewer, and a
 # head whose moved gate dies too is given up until its head changes.
 GATE_RETRY_LIMIT = 1
-# The failed gate reviews one pull request gets before it goes to Shyam.
-# The lane owns this rule (lane_driver.GATE_ROUND_CAP) and counts the rounds
-# in its ledger; gatekeep reads that same ledger, so a pull request at the cap
-# is not gated again. The number is repeated here because the lane driver is
-# not on gatekeep's path in the installed layout.
-GATE_ROUND_CAP = 3
+gate_rounds_used = gate_rounds.used
 # The lane's ledger, where the failed gate reviews of a pull request are
 # counted. The path comes from the environment, so a test reads a scratch
 # ledger and never the live one.
@@ -789,6 +786,11 @@ def coerce_launch_args(tool, args):
     return fixed
 
 
+def gate_job(args):
+    kind, _, ref = str(args.get("clientRequestId") or "").lower().partition(":")
+    return kind in ("gate", "prereview", "review", "vote") and merge_mode(ref.split("#")[0], {}) != "ascend"
+
+
 def gate_trust_applies(args):
     return str(args.get("clientRequestId") or "").lower().startswith(GATE_TRUST_PREFIXES)
 
@@ -818,6 +820,8 @@ def gate_trust_refusal(args, pr):
         return "review policy requires a fresh worktree at the PR base"
     if args.get("runtimeMode") not in ("approval-required", "auto-accept-edits", "auto", "full-access"):
         return "review runtime mode is unreadable"
+    if not model_list.nonempty_string(user.get("login")):
+        return "PR author is unreadable"
     # Reviewer independence is the reviewer thread and model, not the GitHub account: every agent here pushes and
     # reviews as the same login, so a login test refused every gate (2026-12-03, no mac-ops merge after 12:13Z).
     if (builder := pr.get("builderThreadId")) and builder in (args.get("threadId"), pr.get("reviewerThreadId")):
@@ -1003,6 +1007,12 @@ def call(tool, args, rules=None, project=None, *, runner=None):
     is_launch = tool == "t3_thread_launch"
     is_send = tool == "t3_thread_send"
     args = coerce_launch_args(tool, args)
+    if is_launch and args.get("taskType") == "review" and gate_job(args):
+        if args.get("runtimeMode") not in ("approval-required", "auto-accept-edits", "auto", "full-access"):
+            return 1, "refused: review runtime mode is unreadable"
+        from gate_policy import brief_merger
+        if brief_merger(args.get("message", "")) == "reviewer-merges":
+            return 1, "refused: queued brief still assigns the merge to the reviewer"
     if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
         if refusal := queued_gate_refusal(args):
             return 1, f"refused: {refusal}"
@@ -1583,6 +1593,22 @@ def drain():
         return _drain_loop(q_lock)
 
 
+def _gate_receipt_fields(args):
+    request = args.get("clientRequestId") or ""
+    message = args.get("message", "")
+    if not isinstance(request, str) or not isinstance(message, str):
+        return {}
+    parts = request.split(":", 3)
+    if len(parts) < 3 or parts[0] not in ("gate", "vote") or not parts[2]:
+        return {}
+    from gate_policy import brief_base, brief_merger
+
+    fields = {"base:": brief_base(message, parts[2])}
+    if parts[0] == "gate":
+        fields["brief:"] = brief_merger(message)
+    return fields
+
+
 def _drain_loop(q_lock):
 
     statuses = {}
@@ -1748,6 +1774,8 @@ def _drain_loop(q_lock):
                 item.update(attempts=MAX_ATTEMPTS, last_error=f"claims: {exc}")
                 save(queue)
                 continue
+        if item["tool"] == "t3_thread_launch" and "base:" not in item:
+            item.update(_gate_receipt_fields(item["args"]))
         reservation = str(item["id"])
         keys = [f"{reservation}:pre:{time.time_ns()}:{i}" for i in range(len(steps) - 1)] + [reservation]
         for key, step in zip(keys, steps):
@@ -1902,17 +1930,15 @@ def _drain_loop(q_lock):
                         receipts = json.load(f)
                 receipts[request_id] = thread_id
                 if steps[-1]["args"].get("modelSelection"): receipts["model:" + thread_id] = steps[-1]["args"]["modelSelection"]
+                if request_id.startswith(("gate:", "vote:")) and "base:" in item:
+                    receipts["base:" + thread_id] = item["base:"]
                 if request_id.startswith("gate:"):
                     receipts[":".join(request_id.split(":")[:3])] = thread_id
-                    from gate_policy import brief_base, brief_merger
-                    receipts["base:" + thread_id] = brief_base(item["args"].get("message", ""), request_id.split(":")[2])
-                    receipts["brief:" + thread_id] = brief_merger(item["args"].get("message", ""))
+                    if "brief:" in item:
+                        receipts["brief:" + thread_id] = item["brief:"]
                     if item.get("voters"):
                         receipts["voters:" + thread_id] = item["voters"]
                     record_gate_builder_models(receipts, thread_id, item)
-                elif request_id.startswith("vote:"):
-                    from gate_policy import brief_base
-                    receipts["base:" + thread_id] = brief_base(item["args"].get("message", ""), request_id.split(":")[2])
                 with open(receipts_path + ".tmp", "w") as f:
                     json.dump(receipts, f)
                 os.replace(receipts_path + ".tmp", receipts_path)
@@ -2085,9 +2111,6 @@ def held_merge(action_key, title, rows, keys):
     return None
 
 
-GATE_KEY = re.compile(r"gate:([^#\s]+)#(\d+):([0-9a-f]{40})(?::.*)?", re.IGNORECASE)
-
-
 def live_holds(rows):
     return [row for row in rows
             if isinstance(row, dict) and row.get("event") == "merge_held"
@@ -2100,13 +2123,15 @@ def held_gate_thread(thread, receipts, rows):
         return None
     holds = live_holds(rows)
     for key, value in receipts.items():
-        match = GATE_KEY.fullmatch(key) if isinstance(key, str) else None
-        if match is None or value != thread:
+        if value != thread:
             continue
-        repo, number, head = match.group(1).lower(), str(int(match.group(2))), match.group(3).lower()
+        gate_id = request_id.parse(key)
+        if gate_id.kind != "gate":
+            continue
+        repo, number = gate_id.repo.lower(), str(gate_id.pr)
         for row in holds:
             if (row["repo"].lower() == repo and str(row.get("pr")) == number
-                    and row["head"].lower() == head):
+                    and row["head"].lower() == gate_id.head):
                 return f"{row['repo']}#{number}", row["data"]["reason"]
     return None
 
@@ -4243,24 +4268,6 @@ def read_pr_comments(repo, number):
     return rows
 
 
-def gate_rounds_count(repo, number, ledger):
-    """Failed review rounds for a PR, or None if a present rounds row is damaged."""
-    key, count = f"rounds:{repo}#{number}", 0
-    if key in ledger:
-        state = ledger[key]
-        if not isinstance(state, dict) or not is_int(state.get("count")) or state["count"] < 0:
-            return None
-        count = state["count"]
-    return max(count, sum(1 for k in ledger if k.startswith(f"fix:{repo}#{number}:")))
-
-
-def gate_rounds_used(repo, number, ledger, extra=0):
-    count = gate_rounds_count(repo, number, ledger)
-    if count is None:
-        return True
-    return count >= GATE_ROUND_CAP + (extra if is_int(extra) and extra > 0 else 0)
-
-
 def unreadable_ticket_reason(error, issue, body, title):
     if "HTTP 404" not in error.stderr:
         return error.stderr.strip().splitlines()[0] if error.stderr.strip() else "request failed"
@@ -4991,6 +4998,7 @@ def gate_candidates(config, rounds=None):
     request alone and runs it through the same checks as the full scan.
     """
     only = config.get("only")
+    receipt_only = config.get("receiptOnly", False)
     def read_login():
         login_run = gh_gateway.run(["gh", "api", "user", "--jq", ".login"],
                                    timeout=40, limit=FLOOR)
@@ -4998,35 +5006,55 @@ def gate_candidates(config, rounds=None):
             raise RuntimeError("cannot identify authenticated GitHub user")
         return login_run.stdout.strip()
 
-    login = gh_gateway.cached_login(DIR, read_login)
     receipts = load_receipts()
     queue = load()
     rounds = rounds or {}
     skipped = set()
+    def has_receipt(repo, pr):
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int or not isinstance(pr.get("head"), dict):
+            return False
+        key = f"gate:{repo}#{pr['number']}:{pr['head'].get('sha')}"
+        if receipts.get(retarget_key(key, pr, receipts)) or lane_gated(receipts, key):
+            return True
+        refs = pr_ticket_refs(pr.get("title"), pr.get("body"), repo)
+        return any(recorded_builder(receipts, repo, issue) for issue in refs)
+
     def read_pulls(repo):
+        endpoint = f"repos/{repo}/pulls?state=open&per_page=100"
         try:
+            if not receipt_only:
+                return (gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True) if only else gh_json(endpoint)), None
             if only:
-                return gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True), None
-            return gh_json(f"repos/{repo}/pulls?state=open&per_page=100"), None
+                numbers = [only[1]]
+            else:
+                # The cached list supplies numbers only. All gate decisions use fresh PRs.
+                hint = gh_gateway.cached(["gh", "api", "--paginate", "--slurp", endpoint], allow_stale=True)
+                numbers = dict.fromkeys(pr["number"] for page in json.loads(hint or "[]") if isinstance(page, list)
+                                        for pr in page if has_receipt(repo, pr) and not pr.get("draft"))
+            rows = []
+            for number in numbers:
+                try:
+                    rows.extend(gh_json(f"repos/{repo}/pulls/{number}", fresh=True))
+                except (GhReadError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(stamped(f"defer {repo}#{number}: {error}"), file=sys.stderr)
+            return [pr for pr in rows if has_receipt(repo, pr)], None
         except Exception as e:
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
-    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     cap_decisions = {}
 
     def _eval_round_cap(repo, pr):
         number, head = pr["number"], pr["head"]["sha"]
         if cap_waived(pr):
             return None, None
-        count = gate_rounds_count(repo, number, rounds)
+        count, failed_head = gate_rounds.failed_reviews(repo, number, rounds)
         if count is None:
             return "at the gate round cap (round count unreadable)", None
-        if count < GATE_ROUND_CAP:
+        if count < gate_rounds.GATE_ROUND_CAP:
             return None, None
         grant = rounds.get(f"round-cap-extension:{repo}#{number}")
-        failed_head = rounds.get(f"rounds:{repo}#{number}", {}).get("head")
-        if (count == GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
+        if (count == gate_rounds.GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
                 and failed_head and failed_head != head and grant.get("base")
                 and grant.get("from") == failed_head and grant.get("head") == head
                 and grant.get("base") == (pr.get("base") or {}).get("ref")):
@@ -5051,7 +5079,7 @@ def gate_candidates(config, rounds=None):
         bound = next((k for k in gkeys if grants.get(k) == head), None)
         if bound:
             return None, bound
-        if count < GATE_ROUND_CAP + len(ids):
+        if count < gate_rounds.GATE_ROUND_CAP + len(ids):
             free = next((k for k in gkeys if k not in grants), None)
             if free:
                 return None, free
@@ -5075,8 +5103,16 @@ def gate_candidates(config, rounds=None):
         return not ((key in queue.get("gatedHeads", {}) or lane_gated(receipts, key))
                     and gate_thread_to_judge(queue, key, receipts) is None)
 
-    with timed("pr_list"), ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
-        pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    with timed("pr_list"):
+        if receipt_only:
+            pulls = {repo: read_pulls(repo) for repo in scanned}
+            if not any(rows or error for rows, error in pulls.values()):
+                return
+        else:
+            with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+                pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    login = gh_gateway.cached_login(DIR, read_login)
+    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     targets = []
     for repo in config["repos"]:
         if repo in pulls:
@@ -5091,7 +5127,7 @@ def gate_candidates(config, rounds=None):
                 if active_pr(repo, pr):
                     targets.append((repo, pr))
     with timed("pr_reads"):
-        prefetched = prefetch_gate_reads(targets)
+        prefetched = None if receipt_only else prefetch_gate_reads(targets)
     for repo, settings in config["repos"].items():
         if repo not in pulls:
             continue
@@ -5260,21 +5296,92 @@ def gate_candidates(config, rounds=None):
                            **pr_size(repo, number, pr)}
 
 
+def launcher_merge(repo, pr, head, settings=None, *, dry_run=False, runner_port=False):
+    from gate_policy import complete_pass
+
+    settings = settings or {}
+    if (not re.fullmatch(r"shyamsivakumar/[A-Za-z0-9_.-]+", repo) or type(pr) is not int or pr < 1
+            or not re.fullmatch(r"[0-9a-f]{40}", head) or merge_mode(repo, settings) != "reviewer"
+            or kill_switch_on() or dispatch_stopped()):
+        return None
+    key = f"gate:{repo}#{pr}:{head}"
+    receipts = load_receipts()
+    thread = receipts.get(key)
+    base = receipts.get(f"base:{thread}")
+    if (not thread or not base or receipts.get(f"brief:{thread}") != "launcher-merges"
+            or receipts.get(f"voters:{thread}", 1) != 1 or gate_vote.vote_threads(receipts, key)):
+        return None
+    try:
+        code, raw = t3_call("t3_thread_read", {"threadId": thread, "view": "messages", "runLimit": 1,
+                                             "beforePosition": 2**53 - 1, "limit": 20, "maxCharsPerItem": 20000})
+        if code:
+            return "refused: could not read reviewer thread"
+        review = json.loads(raw)
+        state = review["thread"]
+        run = state.get("latestRunId")
+        if (state.get("threadId") != thread or state.get("status") != "completed" or not run
+                or state.get("activeRunId") or state.get("pendingRequestCount")):
+            return None
+        last = next((item for item in reversed(review["items"])
+                     if item.get("type") == "assistant_message" and item.get("runId") == run), {})
+        report = last.get("text")
+        if (not isinstance(report, str) or last.get("textTruncated") or verdict(report) != "PASS"
+                or not complete_pass(report, head)
+                or re.search(r"(?m)^\s*(CHECK|PROVIDES):\s*FAIL\b", re.sub(r"[*`_]", "", report))):
+            return None
+        fields = "author,baseRefName,body,headRefOid,isDraft,labels,state,statusCheckRollup,title"
+        summary = gh_gateway.read_json(["pr", "view", str(pr), "-R", repo, "--json", fields], timeout=40, fresh=True)
+        checks = summary["statusCheckRollup"]
+        if (summary.get("state") != "OPEN" or summary.get("isDraft") is not False
+                or summary.get("headRefOid") != head or summary.get("baseRefName") != base
+                or not (summary.get("author") or {}).get("login") or not isinstance(summary.get("labels"), list)
+                or not isinstance(checks, list) or not checks
+                or any(c.get("state") != "SUCCESS" and (c.get("status"), c.get("conclusion")) != ("COMPLETED", "SUCCESS")
+                       for c in checks)):
+            return None
+        refs = pr_ticket_refs(summary.get("title") or "", summary["body"], repo)
+        if (shyam_review_hold_any(repo, summary, refs, settings) is not False
+                or (latest := load_receipts()).get(key) != thread or gate_vote.vote_threads(latest, key)
+                or kill_switch_on() or dispatch_stopped()):
+            return None
+        if runner_port is True:
+            return gh_gateway.merge_pinned(repo, pr, head, report, dry_run=dry_run)
+        if dry_run:
+            return "would merge"
+        result = gh_gateway.run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{pr}/merge",
+                                 "-f", f"sha={head}", "-f", "merge_method=squash"], timeout=40)
+        merged = json.loads(result.stdout) if not result.returncode else {}
+        return f"merged {merged['sha']}" if merged.get("merged") is True else "refused: merge unconfirmed"
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, gh_gateway.GhError, subprocess.SubprocessError):
+        return "refused: unreadable merge evidence"
+
+
 def cmd_gatekeep(a):
-    recovery = getattr(a, "recovery", None)
     with open(a.config) as f:
         config = json.load(f)
-    # The gate is an optional read: below the shared floor it waits for the
-    # quota instead of spending the last calls and stalling every caller.
+    only = parse_ref(a.pr) if getattr(a, "pr", None) else None
+    if only and only[0] not in config["repos"]:
+        die(f"refused: {only[0]} is not on the board")
     remaining = gh_gateway.remaining_or_none()
-    if remaining and min(remaining.values()) < FLOOR:
-        print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
-        return
+    if remaining and gh_gateway.below_floor(FLOOR, remaining=remaining):
+        repos = {repo: settings for repo, settings in config["repos"].items()
+                 if merge_mode(repo, {**settings, "merge": None}) != "ascend"}
+        endpoint = f"repos/{only[0] if only else GATE_TRUST_REPO}/pulls"
+        evidence = {"caller_name": "coordq", "journal_rows": journal.recent_rows}
+        if (not repos or (only and only[0] not in repos)
+                or gh_gateway.priority(["gh", "api", endpoint + "/1"], **evidence)
+                <= gh_gateway.priority(["gh", "api", endpoint], **evidence)):
+            print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
+            return
+        with gh_gateway.priority_reads():
+            return gatekeep_run(a, {**config, "repos": repos, "receiptOnly": True}, only)
+    return gatekeep_run(a, config, only)
+
+
+def gatekeep_run(a, config, only):
+    recovery = getattr(a, "recovery", None)
     started = time.monotonic()
     try:
-        only = parse_ref(a.pr) if getattr(a, "pr", None) else None
-        if only and only[0] not in config["repos"]:
-            die(f"refused: {only[0]} is not on the board")
         if not a.dry_run:
             # Receipts and queue must be observed under the same lock so a
             # concurrent dispatch that writes a launch receipt and retires its
@@ -5377,6 +5484,12 @@ def cmd_gatekeep(a):
             dead = read_dead_gate(observed, key, persist=not a.dry_run) if key in observed.get("gatedHeads", {}) or adopted else None
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
+            if dead and not recovery and merge_mode(repo_name, settings) == "reviewer":
+                result = launcher_merge(repo_name, int(pr_number), event["head"], settings,
+                                        dry_run=a.dry_run, runner_port=config.get("RUNNER_PORT"))
+                if result:
+                    print(stamped(f"{event['pr']} {event['head']}: {result}"), flush=True)
+                    continue
             ids = journal.parse_request_id(key)
             gate_arm = journal.assigned_arm(ids["repo"], event.get("scopeIssue"), gate=True)
             with timed("queue"), model_list.blocked_lock(), Lock(True):
@@ -5509,6 +5622,7 @@ def cmd_gatekeep(a):
                 for ballot in ballots:
                     items.append({"id": queue["next"], "tool": "t3_thread_launch", "args": ballot,
                                   "title": ballot["title"], "priority": 5000, "builderModels": builders,
+                                  **_gate_receipt_fields(ballot),
                                   **({"arm": gate_arm} if gate_arm else {})})
                     queue["next"] += 1
                 item = items[0]
@@ -5534,7 +5648,7 @@ def cmd_gatekeep(a):
                                   f"(orb/common); using gate reviewer {args['modelSelection']['instanceId']} "
                                   f"{args['modelSelection']['model']}"), file=sys.stderr)
                     backstop_emitted.add(key)
-        if not only:
+        if not only and not config.get("receiptOnly"):
             write_counts(counts, seen, stuck, a.dry_run)
     except gh_gateway.ApiBudgetExhausted as e:
         # The quota fell below the floor mid-run: the gate is optional, so

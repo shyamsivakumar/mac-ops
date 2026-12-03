@@ -36,6 +36,11 @@ import sys
 import tempfile
 import time
 import uuid
+from bisect import bisect_left
+from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from pathlib import Path
 
 # The core calls the callers should leave in reserve. Below this floor an
@@ -192,6 +197,7 @@ _RUNNER = None
 _ETAG_DIR = None
 _REMAINING = {}
 _REMAINING_TTL = 30.0
+_PRIORITY_READS = ContextVar("gh_priority_reads", default=False)
 
 
 class ApiBudgetExhausted(RuntimeError):
@@ -790,14 +796,14 @@ def _key(argv):
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-def cached(argv):
+def cached(argv, *, allow_stale=False):
     """Return a fresh cached stdout for this read, or None when it must run."""
     if not cacheable(argv):
         return None
     path = CACHE_DIR / _key(argv)
     try:
         entry = json.loads(path.read_text())
-        if float(entry["expiry"]) < time.time():
+        if not allow_stale and float(entry["expiry"]) < time.time():
             return None
         return entry["stdout"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -1131,6 +1137,8 @@ def guard_floor(limit=None, timeout=60, host=None):
     A quota that cannot be read does not stop a read: the read fails on its
     own if GitHub refuses it, and a failed rate-limit read is not evidence
     that the quota is gone."""
+    if _PRIORITY_READS.get():
+        return None
     remaining = remaining_or_none(timeout=timeout, host=host)
     limit = floor() if limit is None else limit
     if remaining and min(remaining.values()) < limit:
@@ -1139,10 +1147,77 @@ def guard_floor(limit=None, timeout=60, host=None):
     return remaining
 
 
-def below_floor(limit=None):
+def below_floor(limit=None, *, remaining=None):
     """True when the quota is known and under the floor."""
-    remaining = remaining_or_none()
+    remaining = remaining_or_none() if remaining is None else remaining
     return bool(remaining) and min(remaining.values()) < (floor() if limit is None else limit)
+
+
+@lru_cache(maxsize=2)
+def _merge_scores(now, log, journal_rows, _journal_dir):
+    merged, events = {}, []
+    actors = {("gate_queued", "gatekeep"): "coordq",
+              ("merge_intent", "lane"): "lane_driver", ("merged", "lane"): "lane_driver"}
+    for row in journal_rows(now):
+        if not isinstance(row, dict):
+            continue
+        event = row.get("event")
+        repo, pr, head, ts = (row.get(k) for k in ("repo", "pr", "head", "ts"))
+        if not (isinstance(repo, str) and type(pr) is int and isinstance(head, str)
+                and re.fullmatch(SHA, head) and type(ts) in (int, float) and 0 < ts <= now):
+            continue
+        key = repo, pr, head
+        if event == "merged":
+            merged[key] = min(merged.get(key, ts), ts)
+        actor = row.get("actor")
+        if isinstance(event, str) and isinstance(actor, str) and (caller_name := actors.get((event, actor))):
+            events.append((caller_name, ts, key))
+    anchors = defaultdict(list)
+    for caller_name, ts, key in sorted(events):
+        if key in merged and ts <= merged[key]:
+            anchors[caller_name].append((ts, key))
+    votes = defaultdict(set)
+    for path in (log.with_suffix(log.suffix + ".1"), log):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("cost") == 0:
+                continue
+            name, route_name, ts = (row.get(k) for k in ("caller", "route", "ts"))
+            if not (isinstance(name, str) and name in anchors and isinstance(route_name, str)
+                    and type(ts) in (int, float) and 0 < ts <= now):
+                continue
+            targets = anchors[name]
+            start, end = bisect_left(targets, (ts,)), bisect_left(targets, (ts + 30,))
+            votes[name, route_name].update(key for _, key in targets[start:end])
+    return {key: len(matches) for key, matches in votes.items()}
+
+
+def priority(call, *, journal_rows=None, caller_name=None, now=None):
+    """Count distinct merged heads with this call type in the 30s before a gate or merge."""
+    if journal_rows is None:
+        return 0
+    at = int(time.time() // 60) * 60 if now is None else now
+    try:
+        scores = _merge_scores(at, USAGE_LOG, journal_rows, os.environ.get("COORD_JOURNAL_DIR"))
+    except (OSError, UnicodeError):
+        return 0
+    return scores.get((caller_name or caller(), route(call)), 0)
+
+
+@contextmanager
+def priority_reads():
+    token = _PRIORITY_READS.set(True)
+    try:
+        yield
+    finally:
+        _PRIORITY_READS.reset(token)
 
 
 def run(argv, timeout=60, stdin=None, limit=None, fresh=False, caller_name=None):
@@ -1222,6 +1297,50 @@ def decode_json(output):
 
 def read_json(args, *, timeout, optional=False, fresh=False):
     return decode_json(run_text(args, timeout=timeout, optional=optional, fresh=fresh))
+
+
+def push_branch(workspace, branch):
+    if not isinstance(branch, str) or not branch or branch.startswith("-") or branch in {"main", "master"}:
+        raise ValueError("a non-protected branch name is required")
+    ref = f"refs/heads/{branch}"
+    workspace = Path(workspace).resolve(strict=True)
+    git = ["git", "-C", str(workspace)]
+    options = dict(capture_output=True, text=True, timeout=30, check=True)
+    root = subprocess.run([*git, "rev-parse", "--show-toplevel"], **options).stdout.rstrip("\n")
+    if Path(root).resolve() != workspace:
+        raise ValueError("workspace must be the worktree root")
+    subprocess.run([*git, "check-ref-format", ref], **options)
+    origin = subprocess.run([*git, "remote", "get-url", "--push", "--all", "origin"], **options).stdout.strip()
+    if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:)shyamsivakumar/[\w.-]+", origin, re.ASCII):
+        raise ValueError("origin must have one push URL for a personal repository")
+    default = subprocess.run([*git, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], **options).stdout.strip()
+    if not default.startswith("refs/remotes/origin/") or default == f"refs/remotes/origin/{branch}":
+        raise ValueError("cannot push to the default branch")
+    head = subprocess.run([*git, "rev-parse", "--verify", "HEAD^{commit}"], **options).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("a full workspace head is required")
+    subprocess.run([*git, "-c", "remote.origin.mirror=false", "push", "--no-follow-tags",
+                    "--recurse-submodules=no", "origin", f"{head}:{ref}"], **{**options, "timeout": 60})
+    return head
+
+
+def merge_pinned(repo, pr, head, report, *, dry_run=False):
+    if (not isinstance(repo, str) or not re.fullmatch(r"shyamsivakumar/[A-Za-z0-9_.-]+", repo)
+            or type(pr) is not int or pr < 1
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head) or not isinstance(report, str)):
+        return None
+    plain = re.sub(r"[*`_]", "", report).rstrip()
+    markers = re.findall(r"(?m)^[ \t]*((?:CHECK|PROVIDES|VERDICT):[^\n]*)", plain)
+    if (plain.rpartition("\n")[2] != "VERDICT: PASS"
+            or {line.rstrip() for line in markers} != {f"CHECK: PASS {head}", f"PROVIDES: PASS {head}", "VERDICT: PASS"}):
+        return None
+    if dry_run:
+        return "would merge"
+    result = run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{pr}/merge",
+                  "-f", f"sha={head}", "-f", "merge_method=squash"], timeout=40)
+    merged = decode_json(result.stdout) if result.returncode == 0 else None
+    sha = merged.get("sha") if isinstance(merged, dict) and merged.get("merged") is True else None
+    return f"merged {sha}" if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "refused: merge unconfirmed"
 
 
 def usage_rows(hours, now=None, by="caller"):

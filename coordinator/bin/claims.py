@@ -105,16 +105,19 @@ def _append(repo, ticket, **data):
         raise Refused("cannot write claims journal")
     return row
 
-def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
-    ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
-    if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
-        raise Refused("claim needs a ticket reference and a positive finite lease")
+def scope_paths(files):
     if not isinstance(files, (list, tuple, set)) or any(
         not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
         or os.path.normpath(p) == "." for p in files):
         raise Refused("files must be paths relative to the repository")
-    paths = _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
+    return _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
                        + (("::" + ",".join(sorted(_entry(path)[1]))) if _entry(path)[1] else "") for path in files})
+
+def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
+    ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
+    if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
+        raise Refused("claim needs a ticket reference and a positive finite lease")
+    paths = scope_paths(files)
     repo = ref["repo"]
     with _board(not preview, expire=not preview) as rows:
         history = [r for r in rows if r["repo"] == repo]
@@ -127,9 +130,14 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
         return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
                                                files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
 
-def _change(action, claim_id=None, *, ticket=None, **updates):
-    with _board(True, expire=True) as rows:
-        found = [r for r in _unreleased(rows) if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
+def _change(action, claim_id=None, *, ticket=None, expected=None, **updates):
+    with _board(True, expire=expected is None) as rows:
+        held = _unreleased(rows) if expected is None else live(rows)
+        if expected is not None:
+            current = {(r["repo"], r["ticket"]): r for r in held}
+            if any(current.get(node) != row for node, row in expected.items()):
+                raise Refused("claims changed before release")
+        found = [r for r in held if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
         if not found and ticket is None:
             raise Refused(f"no live claim with ID {claim_id}")
         return [_append(r["repo"], r["ticket"], **{**r["data"], **updates, "action": action}) for r in found]
