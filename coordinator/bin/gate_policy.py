@@ -405,6 +405,10 @@ MAC_OPS_SIZE_BAR = ("The strict cap for `mac-ops` is 300 counted lines and 3 cod
                     "Count new lines only. Lines moved between files are free.")
 
 
+def gate_writes_tests(repo, settings):
+    return repo == "shyamsivakumar/mac-ops" and settings.get("gateWritesTests") == "on"
+
+
 def gate_brief_prefix(json_verdict=False):
     parts = [GATE_REVIEW_RULES, GATE_BAR, MAC_OPS_SIZE_BAR, ANSWER_FORMAT, "Never call emp. Never print secrets."]
     if json_verdict:
@@ -456,7 +460,18 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
                                     proof, proof_path)
     if sizes:
         proof_text += "\n" + sizes
-    prefix = gate_brief_prefix(json_verdict=json_verdict)
+    writes_tests = gate_writes_tests(repo, settings)
+    prefix = gate_brief_prefix(json_verdict=json_verdict or writes_tests)
+    if writes_tests:
+        prefix += (
+            "\n\nAdd a `Failing test:` block to every Major finding with the path, test content, and exact command. "
+            "Use one new `tests/test_*.py` module with an assertion that fails on the reviewed head. "
+            "Use `python3 -m unittest tests.test_name` with the module name matching the file. "
+            "Keep the test self-contained and use fixtures or mocks for subprocesses, host files and network calls. "
+            "In the JSON finding, set `failing_test` to an object with `path`, `content` and `command` strings. "
+            "When you cannot write one, say `Failing test: none (<why>)` and use `none (<why>)` as the JSON field. "
+            "The harness runs the test. Keep the severity even when there is no test."
+        )
     tail = f"""{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}
 Task: {task}
 Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.

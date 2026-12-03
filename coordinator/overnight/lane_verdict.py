@@ -149,7 +149,7 @@ REFUSALS = {
 MODES = {*REFUSALS, "LOGIC_STATE", "LOGIC_WRONG_RESULT", "CLAIM_UNMET", "PROOF_GAP", "unlabeled"}
 FINDING_EVENT, LABEL_EVENT = "gate_finding", "gate_finding_label"
 
-def findings(source, report, *, at_verdict=False):
+def findings(source, report, *, at_verdict=False, test_checkout=None):
     block, outcome = _gate_policy.parse_verdict(report), _gate_policy.verdict(report)
     failed_report = (block or {}).get("verdict", outcome) == "FAIL" and outcome != "PASS"
     if not (failed_report or at_verdict):
@@ -177,10 +177,18 @@ def findings(source, report, *, at_verdict=False):
         refs = LINK.sub(lambda match: match[1] if FINDING_PATH.search(match[1]) else match[2], text)
         paths = [path] if path and path.casefold() != "n/a" else []
         paths.extend(FINDING_PATH.findall(_re.sub(r"https?://\S+", "", refs)))
-        yield {**{k: source.get(k) for k in ("repo", "pr", "head", "thread", "ticket")}, "finding_index": index,
+        row = {**{k: source.get(k) for k in ("repo", "pr", "head", "thread", "ticket")}, "finding_index": index,
                "severity": severity, "text": text, "fingerprint": fingerprint, "paths": list(dict.fromkeys(paths)),
                "builder_model": source["data"].get("builder_model"), "mode": mode,
                "reason": source["data"].get("class"), "observed_at": source["ts"]}
+        if test_checkout is not None and severity == "major":
+            from proof_run import finding_test_red
+            attachment = block["findings"][index - 1].get("failing_test") if structured else None
+            row["failing_test"] = attachment
+            row["test_result"] = ({"state": "none", "output": attachment}
+                                  if isinstance(attachment, str) and _re.fullmatch(r"none \(.+\)", attachment)
+                                  else finding_test_red(test_checkout, source["head"], attachment))
+        yield row
 
 def read_rows(path=None):
     paths = (path,) if path else sorted(p for p in Path(_journal.journal_dir()).iterdir() if p.match("events-*.jsonl"))
@@ -232,7 +240,10 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
             source = dict(repo=repo, pr=number, head=head, thread=thread,
                           ticket=int(ref[1]) if ref else None, ts=time.time(), data=extra)
             try:
-                _, missed = append_findings(findings(source, report, at_verdict=True))
+                settings = CFG.get(repo, {})
+                checkout = os.path.expanduser(settings.get("checkout") or "") if gate_policy.gate_writes_tests(repo, settings) else None
+                rows = list(findings(source, report, at_verdict=True, test_checkout=checkout))
+                _, missed = append_findings(rows)
             except OSError:
                 print(f"fail ledger: {repo}#{number} {head} journal unavailable")
             else:
