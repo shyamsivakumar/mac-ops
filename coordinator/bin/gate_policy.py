@@ -431,7 +431,10 @@ def merge_mode(repo, settings, ascend=None, manual=False):
 
 
 def brief_merger(message):
-    return "reviewer-merges" if "gh pr merge" in message else "lane-merges"
+    if any(message.startswith(gate_brief_prefix(json_verdict=variant) + "\n\nMerge owner: trusted launcher\n")
+           for variant in (False, True)):
+        return "launcher-merges"
+    return "reviewer-merges" if re.search(r"(?m)^If and only if CHECK and VERDICT are PASS on .+, run `gh pr merge ", message) else "lane-merges"
 
 
 def manual_gate_ending():
@@ -468,7 +471,10 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
     import proof_file
     mode = merge_mode(repo, settings, ascend_override, manual=manual)
     merge = ("Ascend repo: do not merge; stop at the verdict." if mode == "ascend" else
-             f"If and only if CHECK and VERDICT are PASS on {head}, run `gh pr merge {number} -R {repo} --squash --match-head-commit {head}`; report the merge commit or refusal.")
+             "Do not merge, close or fast-forward main. The launcher owns the merge." + NO_LATER_MERGE
+             + " The following landing checklist belongs to the launcher and trusted operators only. "
+             f"After CHECK, PROVIDES and VERDICT pass and GitHub checks are green, the trusted operator command is "
+             f"`gh pr merge {number} -R {repo} --squash --match-head-commit {head}`. The launcher must report the merge commit or refusal.")
     provides_ask = (f"Verify every Provides claim from the ticket on head {head}. A ticket with no Provides section has "
                     f"no claims, so it passes this check trivially. Include the exact line `PROVIDES: PASS {head}` before "
                     f"the final CHECK and VERDICT lines whenever every claim holds, and `PROVIDES: FAIL {head}` with "
@@ -542,4 +548,4 @@ Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{
 {proof_text}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
 {manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask}"""
-    return prefix + "\n\n" + tail
+    return prefix + "\n\n" + ("Merge owner: trusted launcher\n" if mode == "reviewer" else "") + tail
