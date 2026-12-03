@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, signal, sqlite3, subprocess, sys, threading, time
+import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -29,7 +29,6 @@ import gate_vote
 import gh_gateway
 import journal
 import coord_logs
-import queue_file
 
 # Every gh call here goes through the helper, and the helper uses this
 # module's launcher, so a test that replaces `subprocess` still sees them.
@@ -142,7 +141,6 @@ LANE_LEDGER = os.environ.get(
 ACTION_KEYS = "actionKeys"
 TITLE_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
 REVIEW_TITLE = re.compile(r"\breview\b", re.IGNORECASE)
-ROUTER_SOURCE = os.path.expanduser("~/.pi/agent/extensions/task-router.ts")
 
 
 def path(name):
@@ -477,11 +475,29 @@ def stop_dispatch(reason):
 
 
 def load():
-    return queue_file.load_for_dispatch(DIR, stop_dispatch)
+    if not os.path.exists(path("queue.json")):
+        return {"next": 1, "items": []}
+    with open(path("queue.json")) as f:
+        try:
+            return json.load(f)
+        except json.JSONDecodeError:
+            if os.path.exists(path("queue.json.prev")):
+                stop_dispatch("queue.json is not valid JSON, read queue.json.prev")
+                with open(path("queue.json.prev")) as prev:
+                    return json.load(prev)
+            stop_dispatch("queue.json invalid and no queue.json.prev")
+            return {"next": 1, "items": []}
 
 
 def save(queue):
-    queue_file.save(queue_file.Queue(Path(DIR), queue))
+    tmp = path("queue.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(queue, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(path("queue.json")) and not dispatch_stopped():
+        shutil.copyfile(path("queue.json"), path("queue.json.prev"))
+    os.replace(tmp, path("queue.json"))
 
 
 def gate_state(value):
@@ -974,7 +990,9 @@ def unsettle_before_send(thread_id):
             log(f"thread {thread_id} not unsettled before the send: {out[:200]}")
 
 
-def call(tool, args, rules=None, project=None):
+def call(tool, args, rules=None, project=None, *, runner=None):
+    is_launch = tool == "t3_thread_launch"
+    is_send = tool == "t3_thread_send"
     args = coerce_launch_args(tool, args)
     if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
         if refusal := queued_gate_refusal(args):
@@ -982,7 +1000,7 @@ def call(tool, args, rules=None, project=None):
         args = dict(args)
         pr = args.pop("gateTrust")
         ids = journal.parse_request_id("gate:" + args["clientRequestId"].partition(":")[2])
-        if tool != "t3_thread_launch" or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
+        if not is_launch or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
             return 1, "refused: review request does not name the PR head"
         try:
             current, = gh_json(f"repos/{GATE_TRUST_REPO}/pulls/{ids['pr']}", fresh=True)
@@ -1000,7 +1018,7 @@ def call(tool, args, rules=None, project=None):
             return 1, "refused: review PR base changed while queued"
         project = {}
     list_name = "build"
-    if tool == "t3_thread_launch":
+    if is_launch:
         task_type = args.get("taskType")
         list_name = task_list(task_type)
         args, refusal = with_model(args, require_unblocked=True, project=project)
@@ -1013,12 +1031,18 @@ def call(tool, args, rules=None, project=None):
             args = with_rules(args, rules)
     args = worktree_base(tool, args)
     args = {key: value for key, value in args.items() if key != "taskType"}
-    if tool == "t3_thread_send" and args.get("threadId"):
+    if is_send and args.get("threadId"):
         unsettle_before_send(args["threadId"])
-    if (tool == "t3_thread_launch" and task_type in BUILD_TASK_TYPES + ("fix",)
+    options = {"list_name": list_name, "project": project}
+    if (is_launch and task_type in BUILD_TASK_TYPES + ("fix",)
             and args["modelSelection"]["model"] == "default"):
-        return t3_call(tool, args, list_name=list_name, project=project, shadow_task_type=task_type)
-    return t3_call(tool, args, list_name=list_name, project=project)
+        options["shadow_task_type"] = task_type
+    if runner is not None:
+        if is_launch:
+            return runner.start(args, **options)
+        if is_send:
+            return runner.send(prepared=args)
+    return t3_call(tool, args, **options)
 
 
 def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow_task_type=None):
@@ -1516,6 +1540,8 @@ def drain():
 
 
 def _drain_loop(q_lock):
+    from orb_dispatch import live_runner
+
     statuses = {}
     launched_models = {}
     refused_routes = collections.defaultdict(set)
@@ -1652,6 +1678,7 @@ def _drain_loop(q_lock):
             except RuntimeError as e:
                 log(f"{e}, nothing started")
                 return
+        runner = live_runner(t3_call)
         q_lock.__enter__()
         queue = load()
         if dispatch_stopped() or kill_switch_on() or _drain_expired():
@@ -1699,9 +1726,11 @@ def _drain_loop(q_lock):
                 save(queue)
                 return
             call_err, attempt, uncertain = None, None, False
-            if step["tool"] == "t3_thread_launch" or item.get("claim"):
-                args = step["args"]
-                request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+            args = step["args"]
+            request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+            previous = queue.get(LAUNCH_ATTEMPTS, {}).get(request)
+            resuming_send = previous and previous.get("send") and previous["fields"]["item"] == item_id
+            if step["tool"] == "t3_thread_launch" or item.get("claim") or runner is not None or resuming_send:
                 step["args"] = {**args, "clientRequestId": request}
                 attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
                 attempt = attempts.get(request)
@@ -1710,10 +1739,12 @@ def _drain_loop(q_lock):
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
                     if item.get("runnerJob"):
                         attempt["runnerJob"] = True
+                if runner is not None:
+                    attempt["runnerJob"] = True
                 if claim:
                     attempt.update(claim=claim["claim_id"], claimExpiry=claim["expires_at"])
-                    if step["tool"] == "t3_thread_send":
-                        attempt.update(send=True, thread=args["threadId"])
+                if step["tool"] == "t3_thread_send":
+                    attempt.update(send=True, thread=queue["reservedThreads"][key])
                 save(queue)
             with _unlocked(q_lock):
                 if attempt is not None and not attempt.get("logged"):
@@ -1723,7 +1754,10 @@ def _drain_loop(q_lock):
                     _HARNESS_LAUNCH.on = bool(item.get("harness"))
                     _HARNESS_LAUNCH.active_counts = active_counts
                     try:
-                        code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
+                        options = {"project": step["project"]} if step.get("project") is not None else {}
+                        if runner is not None:
+                            options["runner"] = runner
+                        code, out = call(step["tool"], step["args"], rules, **options)
                     finally:
                         _HARNESS_LAUNCH.on = False
                         del _HARNESS_LAUNCH.active_counts
@@ -1748,7 +1782,10 @@ def _drain_loop(q_lock):
                                 raise ValueError("invalid send run ID")
                             attempt["run"] = run_id
                         except (ValueError, KeyError, TypeError):
-                            log(f"claims: #{item_id} send has no run ID, claim retained")
+                            if attempt.get("runnerJob"):
+                                code, out = 1, "invalid send reply: missing run ID"
+                            else:
+                                log(f"claims: #{item_id} send has no run ID, claim retained")
             if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
@@ -3481,19 +3518,15 @@ class GhReadError(RuntimeError):
 
 
 def gh_json(endpoint, optional=True, fresh=False):
-    """Read one endpoint as JSON.
-
-    `optional` is what the floor applies to: the polling reads that run on
-    a timer, and not an explicit `gate` an operator asked for. A single
-    object is one unpaginated GET, so it takes the gateway's conditional
-    path and an unchanged object costs a free 304."""
-    command = ["gh", "api", endpoint] if SINGLE_OBJECT.match(endpoint) else ["gh", "api", "--paginate", "--slurp", endpoint]
-    run = gh_gateway.run(command,
-                         timeout=40, limit=FLOOR if optional else None,
-                         fresh=fresh or bool(OPEN_PULLS.match(endpoint)))
-    if run.returncode:
-        raise GhReadError(endpoint, run.stderr)
-    pages = json.loads(run.stdout)
+    args = ["api", endpoint] if SINGLE_OBJECT.match(endpoint) else ["api", "--paginate", "--slurp", endpoint]
+    try:
+        pages = gh_gateway.read_json(args, timeout=40, optional=optional,
+                                     fresh=fresh or bool(OPEN_PULLS.match(endpoint)))
+    except gh_gateway.GhError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, (gh_gateway.ApiBudgetExhausted, subprocess.TimeoutExpired, OSError, json.JSONDecodeError)):
+            raise cause from None
+        raise GhReadError(endpoint, str(exc)) from exc
     rows = []
     for page in pages if isinstance(pages, list) else [pages]:
         if isinstance(page, list):
@@ -3580,25 +3613,7 @@ def record_builder(repo, issue):
     return thread
 
 
-def router_chain(route):
-    """The fallback chain of a pi task route, in the order the router tries it."""
-    try:
-        with open(ROUTER_SOURCE) as f:
-            source = f.read()
-    except OSError:
-        return None
-    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
-    name = route.removeprefix("task/")
-    chain = re.search(r"^\s*" + re.escape(name) + r":\s*\[([^\]]*)\]", routes[1], re.M) if routes and route.startswith("task/") else None
-    if not chain:
-        return None
-    try:
-        entries = json.loads("[" + chain[1].rstrip().rstrip(",") + "]")
-    except ValueError:
-        return None
-    if not entries or not all(isinstance(m, str) and "/" in m for m in entries):
-        return None
-    return entries
+router_chain = model_list.router_chain
 
 
 def read_builder_thread(thread_id):
@@ -3623,32 +3638,11 @@ def read_builder_thread(thread_id):
     return thread, runs
 
 
-def is_anthropic(model):
-    lowered = model.lower()
-    return "claude" in lowered or "anthropic" in lowered
+def gate_builder_evidence(thread, runs):
+    return model_list.builder_evidence(thread, runs, read_chain=router_chain)
 
 
-def builder_models(thread, runs):
-    """The models the builder run executed.
-
-    The run reports the model it executed. A run that reports none gives no
-    evidence, and a router route is no evidence either: its chain says what
-    the router would run, not what it ran. A block that expired since the
-    build hides which model the router fell back to, so a route that can run
-    an Anthropic model gives no evidence at all.
-    """
-    models = executed_models(runs[0]) if runs else []
-    if models:
-        return models
-    instance, stored = thread.get("providerInstanceId"), thread.get("model")
-    if instance == "router" or (isinstance(stored, str) and stored.startswith("task/")):
-        entries = router_chain(stored if isinstance(stored, str) else "")
-        if not entries or any(is_anthropic(m) for m in entries):
-            return []
-        return entries
-    if not isinstance(stored, str) or not stored or not instance:
-        return []
-    return ["claude" if instance == "claudeAgent" else stored]
+builder_models = gate_builder_evidence
 
 
 def reviewer_model(models, key=None, exclude_vendors=()):
@@ -5219,15 +5213,6 @@ def gate_candidates(config, rounds=None):
                            "prAuthor": (pr.get("user") or {}).get("login"),
                            **({"escalationGrant": cap_grant} if cap_grant else {}),
                            **pr_size(repo, number, pr)}
-
-
-def executed_models(value):
-    if isinstance(value, dict):
-        found = [value["executedModel"]] if isinstance(value.get("executedModel"), str) else []
-        return found + [m for child in value.values() for m in executed_models(child)]
-    if isinstance(value, list):
-        return [m for child in value for m in executed_models(child)]
-    return []
 
 
 def cmd_gatekeep(a):

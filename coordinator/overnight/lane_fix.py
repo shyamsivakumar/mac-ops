@@ -543,11 +543,10 @@ def latest_fixer(receipts, key):
 
 
 def read_queue():
-    from queue_file import Unreadable, load
-    queue = load(Path(QUEUE).parent)
-    if isinstance(queue, Unreadable):
-        raise queue
-    return queue.data
+    try:
+        return json.loads(Path(QUEUE).read_text())
+    except FileNotFoundError:
+        return {"items": []}
 
 
 @cache
@@ -571,13 +570,8 @@ def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     if not dropped and (not thread_id or (retry in ledger and not second)):
         return f"skip #{number}: fixer is queued or has no dispatch receipt"
     legacy_id = re.search(r"#(\d+)", str(ledger.get(key, "")))
-    if legacy_id and not (second or dropped):
-        try:
-            items = read_queue()["items"]
-        except ValueError as exc:
-            return f"skip #{number}: {exc}"
-        if any(row["id"] == int(legacy_id[1]) for row in items):
-            return f"skip #{number}: continuation is still queued"
+    if legacy_id and not (second or dropped) and any(row["id"] == int(legacy_id[1]) for row in read_queue()["items"]):
+        return f"skip #{number}: continuation is still queued"
     thread = t3("t3_thread_read", {"threadId": thread_id, "limit": 1}).get("thread") or {} if thread_id else {}
     status = thread.get("status")
     if not dropped and status not in ("completed", "interrupted", "failed"):
