@@ -351,6 +351,26 @@ def _run_evidence(attempts, completions, deadline, max_seconds):
     return readings
 
 
+def reusable_fixer_workspace(thread, head, branch):
+    path = thread.get("worktreePath")
+    if not isinstance(path, str) or not path or "\x00" in path or thread.get("status") not in (
+        "completed", "interrupted", "failed"
+    ):
+        return None
+    try:
+        git_dir, common_dir, current_head, current_branch = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "--git-dir", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL, timeout=30,
+        ).splitlines()
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if (current_head, current_branch) != (head, branch):
+        return None
+    if os.path.realpath(os.path.join(path, git_dir)) == os.path.realpath(os.path.join(path, common_dir)):
+        return None
+    return {"type": "existing_worktree", "worktreePath": path}
+
+
 class LiveRunner:
     def __init__(self, transport, status):
         self._call = transport
@@ -377,6 +397,18 @@ class LiveRunner:
         if handle is None:
             return self._call("t3_thread_list", options, timeout=timeout)
         return self._call("t3_thread_read", {"threadId": handle, **options}, timeout=timeout)
+
+    def fixer_workspace(self, handle, head, branch):
+        code, raw = self.read(handle, limit=1)
+        try:
+            report = json.loads(raw) if code == 0 else None
+        except (TypeError, ValueError):
+            return {}, None
+        thread = report.get("thread") if isinstance(report, dict) else None
+        if not isinstance(thread, dict):
+            return {}, None
+        selection = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
+        return selection, reusable_fixer_workspace(thread, head, branch)
 
     def start(self, job, **options):
         code, reply = self._call("t3_thread_launch", job, **options)
