@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse, fcntl, json, math, os, re, runpy, sys, time
+from datetime import datetime
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import claims as claim_board
@@ -146,7 +147,145 @@ def _claim_pass(q, pulls, rows, queue, now, held):
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, SystemExit) as exc:
             q.log(f"supervisor {action or 'renew'} {key} deferred: {exc}")
     return actions
-def pass_once(queue_path, recover, *, log, now=None, handle_claims=None):
+BACKGROUND_ID = r"[A-Za-z0-9:_-]{1,160}"
+BACKGROUND_START = re.compile(r"^Command running in background with ID: (" + BACKGROUND_ID + r")(?:[.\s]|$)", re.M)
+BACKGROUND_FINISHED = re.compile(r'^Command (?:"([^"\n]+)"|(' + BACKGROUND_ID + r')) finished(?:[.\s]|$)')
+BACKGROUND_WAIT = "mcp__t3-code__t3_background_wait"
+BACKGROUND_RESEND = "background_wake_resend"
+ACTIVITY_END = 2**53 - 1
+
+
+def _background_tasks(report, run_id, now):
+    run = report["recentRuns"][0]
+    if run["runId"] != run_id or run["status"] != "completed":
+        return []
+    ended = datetime.fromisoformat(run["completedAt"].replace("Z", "+00:00"))
+    if ended.tzinfo is None or now - ended.timestamp() < 60:
+        return []
+    items = report["items"]
+    if not isinstance(items, list) or any(type(item["position"]) is not int for item in items):
+        raise ValueError("invalid activity")
+    pending = {}
+    for item in sorted(items, key=lambda item: item["position"]):
+        if item.get("visibility") != "local" or item["runId"] not in (run_id, None):
+            continue
+        kind, body = item["type"], item["text"]
+        if kind == "notification" and (finished := BACKGROUND_FINISHED.match(body)):
+            task = finished.group(1) or finished.group(2)
+            if task in pending:
+                pending.pop(task)
+            else:
+                pending.clear()
+        if item["runId"] != run_id or not isinstance(body, str):
+            continue
+        if kind == "command_execution" and (started := BACKGROUND_START.search(body)):
+            pending[started[1]] = None
+        elif kind == "dynamic_tool" and BACKGROUND_WAIT in body:
+            wait = json.loads(body)
+            if wait.get("toolName") != BACKGROUND_WAIT or item["status"] != "completed":
+                continue
+            waiting = wait["input"].get("waiting") is not False
+            ids = wait["output"]["structuredContent"]["matched"] if waiting else wait["input"]["taskIds"]
+            if not isinstance(ids, list) or any(not re.fullmatch(BACKGROUND_ID, task) for task in ids):
+                raise ValueError("invalid background task IDs")
+            for task in ids:
+                if waiting:
+                    pending[task] = None
+                else:
+                    pending.pop(task, None)
+    return list(pending)
+
+
+def _background_pass(q, rows, now):
+    deadline = time.monotonic() + 5
+    actions = []
+    failures = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError)
+
+    def call(tool, args, limit=None):
+        remaining = deadline - time.monotonic() if limit is None else limit
+        if remaining <= 0:
+            raise TimeoutError("background wake budget exhausted")
+        code, out = q.t3_call(tool, args, timeout=min(remaining, 2))
+        if code:
+            raise RuntimeError(f"{tool} unavailable")
+        result = json.loads(out)
+        if not isinstance(result, dict):
+            raise ValueError(f"invalid {tool} reply")
+        return result
+
+    try:
+        with open(q.TICKETS_CONFIG, encoding="utf-8") as handle:
+            projects = {cfg["projectId"] for repo, cfg in json.load(handle)["repos"].items()
+                        if cfg.get("projectId") and q.merge_mode(repo.lower(), {"ascend": cfg.get("ascend")}) != "ascend"}
+        if not projects:
+            return actions
+        candidates = call("t3_thread_list", {"allProjects": True, "statuses": ["completed"], "limit": 100,
+                                             "settled": False, "snoozed": False, "includeSubagents": False})["threads"]
+        holds = q.live_holds(rows)
+        receipts = q.read_receipts() if holds else {}
+        if receipts is None or not isinstance(candidates, list):
+            raise ValueError("unreadable receipts or candidate list")
+    except failures as exc:
+        q.log(f"supervisor background wake scan deferred ({type(exc).__name__})")
+        return actions
+    sent = {str(row["data"].get("key")) for row in rows if row["event"] == BACKGROUND_RESEND}
+    with q.Lock(False, "drain.lock") as lock:
+        if not lock:
+            return actions
+        for candidate in candidates:
+            if time.monotonic() >= deadline:
+                break
+            if not isinstance(candidate, dict) or candidate.get("providerInstanceId") != "claudeAgent":
+                continue
+            project = candidate.get("projectId")
+            if candidate.get("status") != "completed" or not isinstance(project, str) or project not in projects:
+                continue
+            thread, run = candidate.get("threadId"), candidate.get("latestRunId")
+            if not (isinstance(thread, str) and thread and isinstance(run, str) and run):
+                continue
+            key = f"supervisor:background:{run}"
+            try:
+                if key in sent or (holds and q.held_gate_thread(thread, receipts, holds)):
+                    continue
+                if any(item["args"].get("threadId") == thread for item in q.load()["items"]):
+                    continue
+                report = call("t3_thread_read", {"threadId": thread, "view": "activity", "limit": 100,
+                                                 "maxCharsPerItem": 2048, "runLimit": 1,
+                                                 "beforePosition": ACTIVITY_END})
+                if report["hasMore"] is not False:
+                    raise ValueError("incomplete activity")
+                current = report["thread"]
+                if (current["threadId"] != thread or current["projectId"] != project
+                        or current["status"] != "completed" or current["latestRunId"] != run
+                        or current["activeRunId"] is not None or current["pendingRequestCount"] != 0
+                        or current["archived"] or current["settled"] or current["snoozed"]):
+                    continue
+                tasks = _background_tasks(report, run, now)
+                if not tasks:
+                    continue
+                if q.kill_switch_on() or q.dispatch_stopped():
+                    break
+                message = (f"Continue the previous run. Check the output file for background work ({', '.join(tasks)}). "
+                           "If it is still running, wait for the result before carrying on with the current brief.")
+                result = call("t3_thread_send", {"threadId": thread, "mode": "queue",
+                                                 "clientRequestId": key, "message": message})
+                delivery, continuation = result["delivery"], result["runId"]
+                if delivery not in ("started", "queued") or not isinstance(continuation, str) or not continuation:
+                    raise ValueError("invalid continuation reply")
+                sent.add(key)
+                try:
+                    if delivery == "queued":
+                        call("t3_queue", {"threadId": thread, "action": "cancel", "queuedRunId": continuation}, limit=1)
+                    else:
+                        actions.append({"action": BACKGROUND_RESEND, "key": key})
+                finally:
+                    journal.emit(BACKGROUND_RESEND, "supervisor", thread=thread, key=key, delivery=delivery)
+            except failures as exc:
+                q.log(f"supervisor background wake for {thread} deferred ({type(exc).__name__})")
+    return actions
+
+
+def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None):
     now = time.time() if now is None else now
     try:
         with open(queue_path, encoding="utf-8") as handle:
@@ -213,6 +352,8 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None):
                 actions.append({"action": result, "key": key})
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, SystemExit) as exc:
             log(f"supervisor {action} {key} deferred: {exc}")
+    if handle_background:
+        actions.extend(handle_background(rows, now))
     return actions
 def _recover(q, pulls, action, key, row, snapshot):
     repo, pr, issue = row["repo"], row.get("pr"), row.get("ticket")
@@ -287,7 +428,7 @@ def dispatch(q):
                     return _claim_pass(q, pulls, *args)
             q.cmd_dispatch(argparse.Namespace(dry_run=False), supervise=lambda: pass_once(
                 q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log,
-                handle_claims=handle_claims))
+                handle_claims=handle_claims, handle_background=lambda rows, now: _background_pass(q, rows, now)))
 def _ask_item(row, now):
     data, ev = (row.get("data") if isinstance(row.get("data"), dict) else {}), row["event"]
     if ev == "merge_held":

@@ -1950,6 +1950,8 @@ BUILDER_STANDING_INSTRUCTION = load_config().get("templateDefaults", {}).get(STA
 
 def brief_prefix(t=None):
     parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE]
+    parts.append("If you are running through claudeAgent, run commands whose results you need in the foreground. "
+                 "Wait for the result before ending the turn.")
     if BUILDER_STANDING_INSTRUCTION:
         parts.insert(0, BUILDER_STANDING_INSTRUCTION)
     if (t.get("repo") if isinstance(t, dict) else None) in (None, "shyamsivakumar/mac-ops"):
