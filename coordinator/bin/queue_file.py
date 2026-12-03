@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+_QUEUE_FILE = "queue.json"
 
 
 class Unreadable(ValueError):
@@ -11,6 +16,7 @@ class Unreadable(ValueError):
 
 @dataclass(frozen=True)
 class Queue:
+    directory: Path
     data: dict
 
     @property
@@ -33,11 +39,12 @@ class Queue:
 
 
 def load(directory: str | Path) -> Queue | Unreadable:
+    directory = Path(directory)
     try:
-        with (Path(directory) / "queue.json").open(encoding="utf-8") as stream:
+        with (directory / _QUEUE_FILE).open(encoding="utf-8") as stream:
             data = json.load(stream)
     except FileNotFoundError:
-        return Queue({"items": []})
+        return Queue(directory, {"items": []})
     except (OSError, ValueError) as exc:
         return Unreadable(f"cannot read queue.json ({type(exc).__name__})")
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
@@ -50,4 +57,33 @@ def load(directory: str | Path) -> Queue | Unreadable:
             type(record.get("id") if isinstance(record, dict) else record) not in (int, type(None))
             for record in heads.values())):
         return Unreadable("queue.json has an invalid gatedHeads map")
-    return Queue(data)
+    return Queue(directory, data)
+
+
+def load_for_dispatch(directory: str | Path, stop_dispatch: Callable[[str], None]) -> dict:
+    primary = Path(directory) / _QUEUE_FILE
+    if not os.path.exists(primary):
+        return {"next": 1, "items": []}
+    with primary.open() as stream:
+        try:
+            return json.load(stream)
+        except json.JSONDecodeError:
+            previous = primary.with_suffix(".json.prev")
+            if os.path.exists(previous):
+                stop_dispatch("queue.json is not valid JSON, read queue.json.prev")
+                with previous.open() as snapshot:
+                    return json.load(snapshot)
+            stop_dispatch("queue.json invalid and no queue.json.prev")
+            return {"next": 1, "items": []}
+
+
+def save(queue: Queue) -> None:
+    primary = queue.directory / _QUEUE_FILE
+    temporary = primary.with_suffix(".json.tmp")
+    with temporary.open("w") as stream:
+        json.dump(queue.data, stream, indent=1)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if os.path.exists(primary) and not os.path.exists(queue.directory / "dispatch.stopped"):
+        shutil.copyfile(primary, primary.with_suffix(".json.prev"))
+    os.replace(temporary, primary)

@@ -93,3 +93,45 @@ class QueueFileProof(unittest.TestCase):
         self.assertEqual(self.ticket.gate_live(TITLE, GATE, threads=[]),
                          "a gate for this head is already recorded as coordq #6")
         self.assertEqual(self.lane.read_queue(), data)
+
+    def test_writer_api_keeps_previous_snapshot_and_existing_recovery(self):
+        import queue_file
+
+        writer = load(BIN / "coordq", "queue_proof_writer")
+        first = {"next": 2, "items": [{"id": 1, "args": {}}]}
+        second = {"next": 3, "items": [{"id": 2, "args": {}}]}
+        previous = self.root / "queue.json.prev"
+        with patch.object(writer, "DIR", str(self.root)), \
+                patch.object(writer.journal, "emit") as emit, \
+                patch.object(writer.alarms, "route_update") as alarm:
+            snapshot = queue_file.load(self.root)
+            snapshot.data.update(first)
+            queue_file.save(snapshot)
+            writer.save(second)
+            self.assertEqual(queue_file.load(self.root).data, second)
+            self.assertEqual(json.loads(previous.read_text()), first)
+            self.assertFalse(self.path.with_suffix(".json.tmp").exists())
+
+            self.path.write_text("{")
+            self.assertEqual(writer.load(), first)
+            self.assertTrue(writer.dispatch_stopped())
+            self.assertIsInstance(queue_file.load(self.root), queue_file.Unreadable)
+            emit.assert_called_once_with("queue_fallback", "coordq",
+                                         reason="queue.json is not valid JSON, read queue.json.prev")
+            alarm.assert_called_once()
+
+            writer.save(second)
+            self.assertEqual(json.loads(previous.read_text()), first)
+            self.assertEqual(writer.load(), second)
+
+    def test_failed_replacement_leaves_primary_readable(self):
+        import queue_file
+
+        writer = load(BIN / "coordq", "queue_proof_writer")
+        original = {"next": 1, "items": []}
+        with patch.object(writer, "DIR", str(self.root)):
+            writer.save(original)
+            with patch.object(queue_file.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    writer.save({"next": 2, "items": []})
+            self.assertEqual(writer.load(), original)

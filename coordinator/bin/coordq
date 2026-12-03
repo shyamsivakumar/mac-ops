@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, subprocess, sys, threading, time
+import argparse, calendar, collections, contextlib, fcntl, glob, hashlib, importlib.machinery, importlib.util, json, os, re, signal, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +29,7 @@ import gate_vote
 import gh_gateway
 import journal
 import coord_logs
+import queue_file
 
 # Every gh call here goes through the helper, and the helper uses this
 # module's launcher, so a test that replaces `subprocess` still sees them.
@@ -476,29 +477,11 @@ def stop_dispatch(reason):
 
 
 def load():
-    if not os.path.exists(path("queue.json")):
-        return {"next": 1, "items": []}
-    with open(path("queue.json")) as f:
-        try:
-            return json.load(f)
-        except json.JSONDecodeError:
-            if os.path.exists(path("queue.json.prev")):
-                stop_dispatch("queue.json is not valid JSON, read queue.json.prev")
-                with open(path("queue.json.prev")) as prev:
-                    return json.load(prev)
-            stop_dispatch("queue.json invalid and no queue.json.prev")
-            return {"next": 1, "items": []}
+    return queue_file.load_for_dispatch(DIR, stop_dispatch)
 
 
 def save(queue):
-    tmp = path("queue.json.tmp")
-    with open(tmp, "w") as f:
-        json.dump(queue, f, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    if os.path.exists(path("queue.json")) and not dispatch_stopped():
-        shutil.copyfile(path("queue.json"), path("queue.json.prev"))
-    os.replace(tmp, path("queue.json"))
+    queue_file.save(queue_file.Queue(Path(DIR), queue))
 
 
 def gate_state(value):

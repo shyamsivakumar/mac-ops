@@ -24,7 +24,7 @@ RUN = "run Popen call check_call check_output health_run run_read run_write".spl
 WRITES = {
     "decisions.json": "board_update route_update write_board migrate_stale",
     "lanes-ledger.json": "save_ledger",
-    "queue.json": "coordq.save",
+    "queue.json": "coordq.save queue_file.save",
     "providers-blocked.json": "write_blocked block_provider cool_provider unblock probe_started",
     "T3 launch": "t3_thread_launch orb_dispatch.launch lane_driver.main lane_driver.act_on_pr",
 }
