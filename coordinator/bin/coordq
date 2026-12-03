@@ -1887,6 +1887,8 @@ def _drain_loop(q_lock):
                         queue["reservedThreads"][key] = LAUNCH_RECORD + thread
                         if attempt is not None:
                             attempt["thread"] = thread
+                            if orb_bridge.is_runner_job(thread):
+                                attempt["runnerJob"] = True
                 except (ValueError, TypeError, AttributeError):
                     log(f"reservation #{key} retained: launch reply has no thread ID")
             if live_item is None and index + 1 < len(keys):

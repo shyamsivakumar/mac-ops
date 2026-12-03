@@ -248,6 +248,10 @@ def read_rows(filename):
         return path, {}
 
 
+def is_runner_job(job):
+    return isinstance(job, str) and re.fullmatch(r"runner:[0-9a-f]{64}", job) is not None
+
+
 def legacy_amp_thread(handle):
     return str(handle).startswith("T-")
 
@@ -380,14 +384,14 @@ class LiveRunner:
         if not isinstance(job_id, str) or not job_id:
             return None
         if native or not job_id.startswith(("ticket:", "gate:")):
-            return "amp" if legacy_amp_thread(job_id) else None
+            return "amp" if is_runner_job(job_id) or legacy_amp_thread(job_id) else None
         try:
             handle = read_rows("dispatch-receipts.json")[1].get(job_id)
         except RecursionError:
             return None
         if not isinstance(handle, str) or not handle:
             return None
-        return "amp" if legacy_amp_thread(handle) else "t3"
+        return "amp" if is_runner_job(handle) or legacy_amp_thread(handle) else "t3"
 
     def read(self, handle=None, *, status_only=False, timeout=None, attempts=None, completions=(), max_seconds=180, **options):
         if attempts is not None:
@@ -455,5 +459,5 @@ def live_runner(transport, *, status=None):
 def amp_thread_detector():
     runner = live_runner(None)
     if runner is None:
-        return legacy_amp_thread
+        return lambda handle: is_runner_job(handle) or legacy_amp_thread(handle)
     return lambda handle: runner.backend_of(handle, native=True) == "amp"
