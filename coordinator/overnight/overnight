@@ -6546,6 +6546,8 @@ def check_attempts(
             f"{decisions_path} could not be read, so no ticket was classified"
         )
         return ran, findings
+    import lane_driver
+
     board: dict[str, list[dict]] = {}
     for issue in issues:
         board.setdefault(issue.get("repo", ""), []).append(issue)
@@ -6567,7 +6569,7 @@ def check_attempts(
                     "--limit",
                     str(ISSUE_LIMIT),
                     "--json",
-                    "number,title,comments",
+                    "number,title,comments,labels",
                 ],
                 GH_TIMEOUT,
                 deadline,
@@ -6615,6 +6617,7 @@ def check_attempts(
                 }
             )
         attempts: dict[int, int] = {}
+        held: set[int] = set()
         truncated: set[int] = set()
         for row in rows:
             number = row.get("number")
@@ -6632,6 +6635,13 @@ def check_attempts(
                 if STARTING.match((comment.get("body") or "").strip()):
                     count += 1
             attempts[number] = count
+            labels = row.get("labels")
+            labels_readable = isinstance(labels, list) and all(
+                isinstance(label, dict) and isinstance(label.get("name"), str)
+                for label in labels
+            )
+            if labels_readable and lane_driver.issue_held(row):
+                held.add(number)
         for number in sorted(truncated):
             findings.append(
                 {
@@ -6715,6 +6725,7 @@ def check_attempts(
                     "key": issue.get("key") or "",
                     "attempts": attempts.get(number, 0),
                     "carried": number in carried,
+                    "held": number in held,
                     "parked": bool(
                         decision_open(decisions, issue.get("key"), number)
                     ),
@@ -6724,19 +6735,12 @@ def check_attempts(
 
 
 def attempt_findings(records: list[dict]) -> list[dict]:
-    """Return the findings of the ticket records.
-
-    The records are injected: the caller reads them and this function
-    only reads what it is given. A record says how many times a ticket
-    was started, whether an open pull request carries it and whether the
-    decisions log holds an open item for it. The proof drives it with
-    fixtures."""
     findings: list[dict] = []
     for record in records:
         count = record.get("attempts", 0)
         if count < ATTEMPT_LIMIT:
             continue
-        if record.get("carried") or record.get("parked"):
+        if record.get("carried") or record.get("parked") or record.get("held"):
             continue
         label = record.get("key") or record.get("number")
         findings.append(
