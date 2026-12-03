@@ -1506,15 +1506,12 @@ def cell_scope(root):
     return for_files
 
 
-def runner_enabled():
-    try:
-        return tickets_config.load().get("RUNNER_PORT") is True
-    except (OSError, ValueError):
-        return False
-
-
 def builder_reader():
-    return partial(t3_call, runner_read=True) if runner_enabled() else t3_call
+    try:
+        enabled = tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError):
+        enabled = False
+    return partial(t3_call, runner_read=True) if enabled else t3_call
 
 
 def active_builder_requests(project_id, scopes):
@@ -1528,23 +1525,15 @@ def active_builder_requests(project_id, scopes):
         queue = data("queue.json", {"items": []})
         queued = {item["args"].get("clientRequestId") for item in queue["items"]}
         queued.update(request for request, attempt in queue.get("launchAttempts", {}).items()
-                      if attempt.get("thread") and not attempt.get("outcome"))
+                      if (attempt.get("thread") or attempt.get("runnerJob")) and not attempt.get("outcome"))
         receipts = data("dispatch-receipts.json", {})
         if not queued and not receipts and not scopes:
             return set()
-        if runner_enabled():
-            query = {"project": project_id, "receipts": receipts}
-            reply = run([COORDQ, "runner", "read", "requests", "-"], CALL_TIMEOUT, json.dumps(query))
-            if reply.returncode:
-                raise Refuse(f"coupled cell check: {reply.stderr.strip()}")
-            requests = json.loads(reply.stdout)
-            if not isinstance(requests, list) or any(not isinstance(key, str) for key in requests):
-                raise ValueError("invalid runner activity")
-            return queued | set(requests)
         args = {"projectId": project_id, "statuses": LIVE_STATUSES, "limit": 100, "includeSubagents": False}
         live = set()
+        read = builder_reader()
         while True:
-            result = t3_call("t3_thread_list", args)
+            result = read("t3_thread_list", args)
             for thread in result["threads"]:
                 live.add(thread["threadId"])
                 queued.add(thread.get("clientRequestId"))
@@ -1555,7 +1544,7 @@ def active_builder_requests(project_id, scopes):
                 raise Refuse("coupled cell check: builder list pagination did not advance")
             args["cursor"] = cursor
         return queued | {request for request, thread in receipts.items() if isinstance(thread, str) and thread in live}
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         raise Refuse(f"coupled cell check: cannot read builder activity ({exc})") from exc
 
 
@@ -2157,8 +2146,10 @@ def build_start(cfg, t, attempt, issue):
     title_rest = t["title"][len(t["key"]):].lstrip(" ·-:·").strip()
     title = f"{t['key']} · {title_rest}"
     priority = COORDQ_PRIORITY[int(t["priority"])] if t["priority"] else NO_PRIORITY
-    start = ["runner", "start"] if cfg.get("RUNNER_PORT") is True else ["start"]
-    command = [COORDQ, *start, json.dumps(payload), "--title", title, "--priority", str(priority)]
+    if cfg.get("RUNNER_PORT") is True:
+        args = ["runner", "start", json.dumps(payload), "--title", f"{title} [{request_id}]", "--priority", str(priority)]
+        return request_id, [COORDQ, *args], payload
+    command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(priority)]
     return request_id, command, payload
 
 
