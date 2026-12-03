@@ -6,23 +6,25 @@ from tests import test_runner_ticket
 from orb_dispatch import LiveRunner
 
 JOB = "ticket:example/repo#7:a1"
+PREREQUISITE = "ticket:example/repo#8:a1"
 FOLLOW_UP = "follow-up:fixture"
 
 
 class CoordqRunnerLaunchProof(unittest.TestCase):
-    def exercise(self, config, *, retry_reply=None):
+    def exercise(self, config, *, retry_reply=None, exhaust=False):
         fixture = test_runner_ticket.RunnerTicketProof()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         q = fixture.q
         _, _, launch = fixture.build()
+        _, _, prerequisite = fixture.build(8, head="a" * 40)
         fixture.config.write_text(config)
         launch.update(title="Builder", clientRequestId=JOB)
+        prerequisite.update(title="Prerequisite", clientRequestId=PREREQUISITE)
         follow_up = {"threadId": "existing", "message": "Continue", "mode": "queue", "clientRequestId": FOLLOW_UP}
-        if retry_reply is not None:
-            follow_up.pop("clientRequestId")
         q.save({"next": 2, "items": [{"id": 1, "tool": "t3_thread_launch", "args": launch,
                                      "title": "Builder", "priority": 1, "pre": [
+                                         {"tool": "t3_thread_launch", "args": prerequisite},
                                          {"tool": "t3_thread_send", "args": follow_up}]}]})
         fixture.active.add("existing")
         calls, verbs = [], []
@@ -30,21 +32,22 @@ class CoordqRunnerLaunchProof(unittest.TestCase):
 
         def transport(tool, args, **_options):
             if tool == "t3_thread_read":
-                thread = args["threadId"]
-                return 0, json.dumps({
-                    "thread": {"status": "completed" if terminal else "running"},
-                    "recentRuns": [{"runId": "send-run", "status": "completed" if terminal else "running"}]
-                    if thread == "existing" else [],
-                })
+                return 0, json.dumps({"thread": {"status": "completed" if terminal else "running"}})
             calls.append((tool, json.dumps(args)))
             if tool == "t3_thread_send":
                 fixture.config.write_text('{"RUNNER_PORT": false}')
-                if retry_reply is not None and len(calls) == 1:
+                if retry_reply is not None and (exhaust or len(calls) == 2):
                     return retry_reply
                 return 0, '{"runId":"send-run","delivery":"queued"}'
             self.assertEqual(tool, "t3_thread_launch")
-            fixture.active.add("builder")
-            return 0, '{"thread":{"threadId":"builder"}}'
+            if args["clientRequestId"] == PREREQUISITE:
+                with q.Lock(True):
+                    q.reconcile_reservations(q.load(), {"existing"}, {})
+                thread = "prerequisite"
+            else:
+                thread = "builder"
+            fixture.active.add(thread)
+            return 0, json.dumps({"thread": {"threadId": thread}})
 
         actual_start, actual_send = LiveRunner.start, LiveRunner.send
 
@@ -59,8 +62,11 @@ class CoordqRunnerLaunchProof(unittest.TestCase):
         with patch.object(q, "t3_call", side_effect=transport), patch.multiple(LiveRunner, start=start, send=send):
             q.drain()
             self.assertEqual(q.load()["items"], [])
-            receipts = json.loads((fixture.path / "dispatch-receipts.json").read_text())
-            self.assertEqual(receipts[JOB], "builder")
+            receipt_path = fixture.path / "dispatch-receipts.json"
+            receipts = json.loads(receipt_path.read_text()) if receipt_path.exists() else {}
+            self.assertEqual(receipts.get(JOB), None if exhaust else "builder")
+            if exhaust:
+                self.assertEqual(len(q.load()["failed"]), 1)
             self.assertEqual(fixture.rows("job_ended"), [])
             terminal = True
             fixture.active.clear()
@@ -70,7 +76,7 @@ class CoordqRunnerLaunchProof(unittest.TestCase):
                 q.drain()
             self.assertEqual(fixture.rows("job_ended"), [])
             if config == '{"RUNNER_PORT": true}':
-                expected = {"coordq:1:1"} if retry_reply is not None else {JOB, FOLLOW_UP}
+                expected = {PREREQUISITE} if retry_reply is not None else {JOB, PREREQUISITE}
                 self.assertEqual(set(q.load()["launchAttempts"]), expected)
             q.drain()
             q.drain()
@@ -83,22 +89,28 @@ class CoordqRunnerLaunchProof(unittest.TestCase):
         self.assertEqual((verbs, rows), ([], []))
         switched, verbs, rows = self.exercise('{"RUNNER_PORT": true}')
         self.assertEqual(switched, legacy)
-        self.assertEqual(verbs, ["send", "start"])
-        self.assertCountEqual(rows, [(JOB, "finished"), (FOLLOW_UP, "finished")])
-        print("Identical launch and send payloads. 2 expected job_ended rows, 2 recorded, 0 lost, 0 duplicates.")
+        self.assertEqual(verbs, ["start", "send", "start"])
+        self.assertCountEqual(rows, [(JOB, "finished"), (PREREQUISITE, "finished")])
+        print("Identical launch and send payloads. 2 expected launch job_ended rows, 2 recorded, 0 lost, 0 duplicates.")
 
     def test_missing_or_bad_flag_uses_legacy_dispatch(self):
         for config in ("{}", '{"RUNNER_PORT": "true"}', "{"):
             with self.subTest(config=config):
                 calls, verbs, rows = self.exercise(config)
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 3)
                 self.assertEqual((verbs, rows), ([], []))
 
-    def test_retry_keeps_send_identity_when_flag_turns_off(self):
-        for reply in ((1, "fixture timed out"), (0, '{"delivery":"queued"}')):
+    def test_retry_does_not_turn_follow_up_into_a_job_when_flag_turns_off(self):
+        for reply in ((1, "fixture timed out"), (1, "fixture refused")):
             with self.subTest(reply=reply):
                 calls, verbs, rows = self.exercise('{"RUNNER_PORT": true}', retry_reply=reply)
-                self.assertEqual(calls[0], calls[1])
-                self.assertEqual(json.loads(calls[0][1])["clientRequestId"], "coordq:1:1")
-                self.assertEqual(verbs, ["send"])
-                self.assertEqual(rows, [("coordq:1:1", "finished")])
+                self.assertEqual(calls[1], calls[2])
+                self.assertEqual(json.loads(calls[1][1])["clientRequestId"], FOLLOW_UP)
+                self.assertEqual(verbs, ["start", "send"])
+                self.assertEqual(rows, [(PREREQUISITE, "finished")])
+
+    def test_exhausted_ambiguous_send_leaves_no_orphan_attempt(self):
+        calls, verbs, rows = self.exercise('{"RUNNER_PORT": true}', retry_reply=(1, "fixture timed out"), exhaust=True)
+        self.assertEqual([json.loads(payload)["clientRequestId"] for _, payload in calls[1:]], [FOLLOW_UP] * 3)
+        self.assertEqual(verbs, ["start", "send"])
+        self.assertEqual(rows, [(PREREQUISITE, "finished")])

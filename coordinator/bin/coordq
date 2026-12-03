@@ -1727,11 +1727,10 @@ def _drain_loop(q_lock):
                 save(queue)
                 return
             call_err, attempt, uncertain = None, None, False
-            args = step["args"]
-            request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
-            previous = queue.get(LAUNCH_ATTEMPTS, {}).get(request)
-            resuming_send = previous and previous.get("send") and previous["fields"]["item"] == item_id
-            if step["tool"] == "t3_thread_launch" or item.get("claim") or runner is not None or resuming_send:
+            is_launch = step["tool"] == "t3_thread_launch"
+            if is_launch or item.get("claim"):
+                args = step["args"]
+                request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
                 step["args"] = {**args, "clientRequestId": request}
                 attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
                 attempt = attempts.get(request)
@@ -1740,12 +1739,12 @@ def _drain_loop(q_lock):
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
                     if item.get("runnerJob"):
                         attempt["runnerJob"] = True
-                if runner is not None:
+                if is_launch and runner is not None:
                     attempt["runnerJob"] = True
                 if claim:
                     attempt.update(claim=claim["claim_id"], claimExpiry=claim["expires_at"])
-                if step["tool"] == "t3_thread_send":
-                    attempt.update(send=True, thread=queue["reservedThreads"][key])
+                    if step["tool"] == "t3_thread_send":
+                        attempt.update(send=True, thread=args["threadId"])
                 save(queue)
             with _unlocked(q_lock):
                 if attempt is not None and not attempt.get("logged"):
@@ -1783,10 +1782,7 @@ def _drain_loop(q_lock):
                                 raise ValueError("invalid send run ID")
                             attempt["run"] = run_id
                         except (ValueError, KeyError, TypeError):
-                            if attempt.get("runnerJob"):
-                                code, out = 1, "invalid send reply: missing run ID"
-                            else:
-                                log(f"claims: #{item_id} send has no run ID, claim retained")
+                            log(f"claims: #{item_id} send has no run ID, claim retained")
             if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
