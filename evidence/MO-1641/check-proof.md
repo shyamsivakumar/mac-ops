@@ -27,3 +27,12 @@ A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
 is recorded as `not run` too, and leaves the run incomplete: the run is
 then not a pass.
+
+## Gate finding 1
+
+Issue #1641's Provides and acceptance text now match the recorded module-only recut. #1733 owns the ticket and lane_fix migration. #1642 owns the coordq, overnight, and supervisor migration.
+
+- `python3 -m unittest tests.test_queue_file_proof tests.test_design_matrix tests.test_part_map` returned `Ran 11 tests` and `OK`.
+- `python3 coordinator/bin/ticket preflight shyamsivakumar/mac-ops#1641 --pr 1725` reported scope, proof, and merge PASS after the issue update.
+- `python3 scripts/mac_ops_fast_check.py --quick` passed. `python3 scripts/mac_ops_fast_check.py --proof evidence/MO-1641/check-proof.md` passed again on `431a7384e78a7565b8a36c8616f58335d007118e` with 1781 unit tests and the overnight and installed selftests.
+- The queue reference count was 26 on the merge base and 26 on the recut. `python3 scripts/design_matrix.py --frdp HEAD` reported 24 coupled cells above the diagonal.
