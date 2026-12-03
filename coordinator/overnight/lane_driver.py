@@ -17,6 +17,7 @@ import sys
 import time
 from datetime import datetime as local_datetime, timedelta  # noqa: F401
 from types import FunctionType
+from typing import Literal, NamedTuple, Optional
 from zoneinfo import ZoneInfo  # noqa: F401
 
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
@@ -1235,6 +1236,59 @@ def closed_ticket_reason(repo, issue):
     return (row.get("stateReason") or "").lower()
 
 
+Action = Literal["skip", "running", "split", "merge", "continue", "check_waiver", "check_prompt",
+                 "retry_prompt", "extend_cap", "resume_fixer", "hold_cap"]
+
+
+class PrActionState(NamedTuple):
+    repo: str
+    head: str
+    base: str
+    closed: bool
+    conflict: bool
+    settings: dict
+    extension_key: str
+
+
+class GateActionState(NamedTuple):
+    verdict: str
+    reply: str
+    reviews: Optional[int] = None
+    waived: Optional[bool] = None
+    prompt: Optional[str] = None
+
+
+def decide_pr_action(pr_state: PrActionState, gate_state: GateActionState, ledger: dict) -> Action:
+    verdict = gate_state.verdict
+    if pr_state.closed and verdict != "PASS":
+        return "skip"
+    if verdict == "running":
+        return "running"
+    if verdict == "SPLIT":
+        return "split"
+    if verdict == "PASS" and not pr_state.conflict:
+        return "merge"
+    reviews = gate_state.reviews
+    if reviews is None or reviews < GATE_ROUND_CAP or gate_state.waived:
+        return "continue"
+    if gate_state.waived is None:
+        return "check_waiver"
+    if verdict != "FAIL" or pr_state.conflict:
+        return "hold_cap"
+    if gate_state.prompt == prompt_paths.UNKNOWN:
+        return "retry_prompt"
+    if gate_state.prompt is not None and gate_state.prompt != prompt_paths.HOLD:
+        return "merge"
+    if (gate_state.prompt is None and pr_state.extension_key not in ledger
+            and no_open_findings(gate_state.reply, pr_state.head)):
+        return "check_prompt"
+    if (reviews == GATE_ROUND_CAP and pr_state.settings.get("builtBy") != "harness"
+            and merge_mode(pr_state.repo, {**pr_state.settings, "merge": "lane"}) != "ascend"):
+        grant = ledger.get(pr_state.extension_key)
+        return "resume_fixer" if grant == {"from": pr_state.head, "base": pr_state.base} else "extend_cap"
+    return "hold_cap"
+
+
 def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if repo not in LANE_REPOS and not (allow_merge_repo and repo in MERGE_REPOS):
         return None
@@ -1322,44 +1376,50 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return findings
     base = pr.get("baseRefName") or "main"
     verdict, gate, reply = gate_verdict(repo, number, head, base, ledger)
-    if closed and verdict != "PASS":
+    extension_key = f"round-cap-extension:{repo}#{number}"
+    pr_state = PrActionState(repo, head, base, closed, conflict, CFG[repo], extension_key)
+    gate_state = GateActionState(verdict, reply)
+    action = decide_pr_action(pr_state, gate_state, ledger)
+    if action == "skip":
         return None
-    if verdict == "running":
+    if action == "running":
         return f"#{number}: gate running"
     size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
     if gate:
         journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
-    if verdict == "SPLIT":
+    if action == "split":
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:split", reason="split")
         return gate_split_decision(repo, number, head)
-    if verdict == "PASS" and not conflict:
+    if action == "merge":
         clear_gate_round_decision(repo, number, ledger)
         return merge_passed_pr(repo, number, head, pr, "" if closed else issue, gate, ledger)
-    extension_key = f"round-cap-extension:{repo}#{number}"
     extra_fixer = False
     if verdict == "FAIL":
         reviews = record_failed_review(repo, number, head, ledger)
-        if reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger):
-            if not conflict and extension_key not in ledger and no_open_findings(reply, head):
-                prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
-                if prompt == prompt_paths.UNKNOWN:
-                    return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
-                            f"head {head[:8]}, next run retries")
-                if prompt != prompt_paths.HOLD:
-                    return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
-            if (not conflict and reviews == GATE_ROUND_CAP and CFG[repo].get("builtBy") != "harness"
-                    and merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend"):
-                extra_fixer = ledger.get(extension_key) == {"from": head, "base": base}
-                if extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
-                    return f"#{number}: round cap extended, fresh fixer pending"
-            if not extra_fixer:
-                result = gate_round_decision(repo, number, head, ledger, gate)
-                if any(f["severity"] in ("critical", "major")
-                       and re.match(r"(?:the |this )?design is wrong\b", f["text"], re.I)
-                       and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
-                    return result + ". Re-cut proposal: at most two ordered tickets."
-                return result
+        gate_state = gate_state._replace(reviews=reviews)
+        action = decide_pr_action(pr_state, gate_state, ledger)
+        if action == "check_waiver":
+            gate_state = gate_state._replace(waived=waive_round_cap(repo, number, head, pr, ledger))
+            action = decide_pr_action(pr_state, gate_state, ledger)
+        if action == "check_prompt":
+            gate_state = gate_state._replace(prompt=prompt_pull(repo, number, pr.get("changedFiles"), base, head))
+            action = decide_pr_action(pr_state, gate_state, ledger)
+        if action == "retry_prompt":
+            return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
+                    f"head {head[:8]}, next run retries")
+        if action == "merge":
+            return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
+        if action in ("extend_cap", "resume_fixer") and extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
+            return f"#{number}: round cap extended, fresh fixer pending"
+        extra_fixer = action == "resume_fixer"
+        if action in ("hold_cap", "extend_cap"):
+            result = gate_round_decision(repo, number, head, ledger, gate)
+            if any(f["severity"] in ("critical", "major")
+                   and re.match(r"(?:the |this )?design is wrong\b", f["text"], re.I)
+                   and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
+                return result + ". Re-cut proposal: at most two ordered tickets."
+            return result
         if (reviews < GATE_ROUND_CAP and repo in gate_policy.STRICT_SIZE_REPOS and issue
                 and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
                 and gate_policy.partial_claim(body) is None):
@@ -1397,7 +1457,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return f"#{number} fix: " + send("" if extra_fixer else builder or "", msg,
                                         message_title(repo, number, "gate findings", head), ledger, fix_key,
                                         pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
-    if gate_rounds_used(repo, number, ledger) and not (
+    gate_state = gate_state._replace(reviews=failed_reviews(repo, number, ledger)[0])
+    if decide_pr_action(pr_state, gate_state, ledger) == "check_waiver" and not (
             waive_round_cap(repo, number, head, pr, ledger)
             or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):
         return gate_round_decision(repo, number, head, ledger, gate)
