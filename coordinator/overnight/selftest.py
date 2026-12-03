@@ -7459,7 +7459,13 @@ def main():
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
     # Fixtures read the repo's default ticket config, never the live one: a live flag (RUNNER_PORT on, 2026-12-03)
     # changed the lane's commands and failed four fixtures that had nothing wrong with them.
-    os.environ["COORDQ_TICKETS_CONFIG"] = str(Path(__file__).resolve().parents[1] / "config/tickets.json")
+    default = Path(__file__).resolve().parents[1] / "config/tickets.json"
+    if not default.is_file():  # the installed copy (~/.local/bin) has no repo config beside it: use the live one minus live-only flags
+        live = json.loads((Path.home() / ".coordinator/tickets.json").read_text())
+        live.pop("RUNNER_PORT", None)
+        default = Path(tempfile.mkdtemp(prefix="selftest-config-")) / "tickets.json"
+        default.write_text(json.dumps(live))
+    os.environ["COORDQ_TICKETS_CONFIG"] = str(default)
     failed = False
     try:
         exact(["unexpected"], ["expected"])

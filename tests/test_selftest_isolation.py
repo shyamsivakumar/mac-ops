@@ -12,9 +12,10 @@ import hourly_selftest  # noqa: E402
 class SelftestIsolation(unittest.TestCase):
     def test_selftest_pins_the_repo_ticket_config(self):
         src = (ROOT / "coordinator/overnight/selftest.py").read_text()
-        main = src[src.index("def main():"):src.index("def main():") + 600]
+        main = src[src.index("def main():"):src.index("def main():") + 1200]
         self.assertIn('os.environ["COORDQ_TICKETS_CONFIG"]', main)
         self.assertIn('"config/tickets.json"', main)
+        self.assertIn('live.pop("RUNNER_PORT", None)', main)
 
     def test_card_goes_to_the_owner_board_for_t1j(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.object(Path, "home", return_value=Path(home)), \
