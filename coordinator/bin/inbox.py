@@ -233,7 +233,9 @@ def _replay_job_spool(row, line, append, delivered, spool):
     os.makedirs(os.path.dirname(spool), exist_ok=True)
     job_ended = row["event"] == "job_ended"
     lock = fcntl.LOCK_EX | fcntl.LOCK_NB
-    with contextlib.closing(sqlite3.connect(spool, timeout=2 if job_ended else 0)) as db, db:
+    with open(spool + ".lock", "a") as owner, \
+            contextlib.closing(sqlite3.connect(spool, timeout=30 if job_ended else 0)) as db, db:
+        fcntl.flock(owner, fcntl.LOCK_EX if job_ended else lock)
         _begin(db, None)
         db.execute("CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY, line TEXT NOT NULL)")
         try:
@@ -269,10 +271,12 @@ def write_journal_row(row, line, append, notify, spool):
     try:
         result = _replay_job_spool(row, line, append, delivered, spool)
     except (OSError, sqlite3.Error, ValueError) as exc:
-        if job_ended:
+        if job_ended and os.path.isfile(spool):
             raise OSError(f"spool operation failed: {exc}") from exc
-        print(f"journal: spool replay deferred: {exc}", file=sys.stderr)
-        result = None
+        print(f"journal: spool operation failed: {exc}", file=sys.stderr)
+        if job_ended:
+            return append(row, line, _durable_append, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return append(row, line)
     finally:
         if os.environ.get("COORD_INBOX_HOOK") == "on":
             for written in delivered:
