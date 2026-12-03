@@ -3,25 +3,25 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `24d030c6f47433fa33b250844533f04964bea8c9`
+Checked commit: `6f6080ea5a5ebc045725f8cbab3d5fa22a7591d2`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 268
+Wall seconds: 188
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 21539 -> 21874; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1850 tests ran (unittest exited 0, selftest exited 0) | 266.4 |
-| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.6 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 56.8 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.3 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 2.2 |
-| finding rules | `check_finding_rules(changed files)` | passed |  | 0.3 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-i8999fm6 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-i8999fm6/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 2.3 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.5 |
-| python syntax: coordinator/bin/gate_policy.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/gate_policy.py` | passed |  | 0.1 |
-| python syntax: coordinator/overnight/lane_driver.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/overnight/lane_driver.py` | passed |  | 0.1 |
-| python syntax: tests/test_verdict_needs_check_records.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_verdict_needs_check_records.py` | passed |  | 0.0 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 5450 -> 6135; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1900 tests ran (unittest exited 0, selftest exited 0) | 188.0 |
+| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 39.3 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.4 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.2 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-0g5szvd0 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-0g5szvd0/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.6 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
+| python syntax: coordinator/bin/gate_vote.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/gate_vote.py` | passed |  | 0.0 |
+| python syntax: coordinator/overnight/lane_verdict.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/overnight/lane_verdict.py` | passed |  | 0.0 |
+| python syntax: evidence/MO-1704/retry-proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' evidence/MO-1704/retry-proof.py` | passed |  | 0.0 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
