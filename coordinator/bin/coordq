@@ -81,7 +81,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
-from orb_dispatch import live_runner
+from orb_dispatch import live_runner, reusable_fixer_workspace
 import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
@@ -5798,17 +5798,15 @@ def _fresh_fix_args(repo, number, head, pr, builder, message, key):
         die(f"refused: cannot launch fresh fixer for {repo}#{number}")
     ws = {"type": "worktree", "baseRef": f"origin/{branch}", "startFromOrigin": True}
     if builder:
-        code, out = call("t3_thread_read", {"threadId": builder, "limit": 1})
-        th = (json.loads(out) or {}).get("thread") or {} if code == 0 and out.lstrip().startswith("{") else {}
-        builder = thread_selection({"thread": th})
-        wp = th.get("worktreePath")
-        if wp and th.get("status") in {"completed", "interrupted", "failed"}:
-            try:
-                g = subprocess.check_output(["git", "-C", wp, "rev-parse", "--git-dir", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD"], text=True, stderr=subprocess.DEVNULL, timeout=30).splitlines()
-                if len(g) == 4 and os.path.realpath(os.path.join(wp, g[0])) != os.path.realpath(os.path.join(wp, g[1])) and g[2] == head and g[3] == branch:
-                    ws = {"type": "existing_worktree", "worktreePath": wp}
-            except (subprocess.SubprocessError, OSError):
-                pass
+        runner = live_runner(_read_transport)
+        if runner is None:
+            code, out = call("t3_thread_read", {"threadId": builder, "limit": 1})
+            th = (json.loads(out) or {}).get("thread") or {} if code == 0 and out.lstrip().startswith("{") else {}
+            builder = thread_selection({"thread": th})
+            existing = reusable_fixer_workspace(th, head, branch)
+        else:
+            builder, existing = runner.fixer_workspace(builder, head, branch)
+        ws = existing or ws
     title = f"{settings.get('key', repo)}#{number} gate findings {head}"
     launch = {"projectId": settings["projectId"], "title": title, "taskType": "fix", "runtimeMode": "full-access", "workspaceStrategy": ws, "message": message, "clientRequestId": key}
     resolved, err = with_model({**launch, **({"modelSelection": sel} if (sel := _usable_builder_selection(builder if isinstance(builder, dict) else None, "fix", allow=amp_allow(launch, "fix"))) else {})})
