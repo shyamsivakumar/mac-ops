@@ -1,6 +1,7 @@
 """lane_fix: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
 from contextlib import nullcontext
 from functools import cache
+import re
 import runpy
 from typing import TYPE_CHECKING
 
@@ -13,7 +14,7 @@ if TYPE_CHECKING:
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
         json, last_reply, math, message_title, model_list, orb_bridge,
         open_prs, os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
-        re, read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
+        read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
         time,
     )
 
@@ -598,8 +599,84 @@ def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
                                             excluded_models=models, expected_head=head)
 
 
+def restack_sends(rows, repos, receipts, queue, read_pr):
+    stacks = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event") not in {"stack_prepared", "ticket_started", "attempt_ended"}:
+            continue
+        repo, ticket, attempt = row.get("repo"), row.get("ticket"), row.get("attempt")
+        if not isinstance(repo, str) or repo not in repos or type(ticket) is not int or type(attempt) is not int:
+            continue
+        key = repo, ticket
+        previous = stacks.get(key)
+        if row["event"] == "stack_prepared":
+            stacks[key] = row
+        elif previous and (attempt > previous["attempt"] or
+                           (attempt == previous["attempt"] and row["event"] == "attempt_ended")):
+            del stacks[key]
+    if not stacks:
+        return
+    threads = receipts()
+    try:
+        actions = queue().get("actionKeys") or {}
+    except (OSError, ValueError, AttributeError):
+        print("stack updates skipped: queue unreadable")
+        return
+    if not isinstance(actions, dict):
+        return
+    read_pr = cache(read_pr)
+    for (repo, ticket), row in stacks.items():
+        request = f"ticket:{repo}#{ticket}:a{row['attempt']}"
+        thread = threads.get(request)
+        data = row.get("data")
+        recorded = data.get("stackedOn") if isinstance(data, dict) else None
+        match = re.fullmatch(r"([1-9][0-9]*):([0-9a-f]{40})", str(recorded))
+        if not isinstance(thread, str) or not thread or not match:
+            continue
+        number, pinned = match.groups()
+        key = f"stack:{request}:{number}"
+        if f"{key}:merged" in actions:
+            continue
+        pr = read_pr(repo, number)
+        if not isinstance(pr, dict) or pr.get("baseRefName") != "main":
+            continue
+        head = pr.get("headRefOid")
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            continue
+        if pr.get("state") == "MERGED":
+            target, message = "merged", (f"Base PR #{number} merged. Fetch origin and rebase onto origin/main with "
+                                         "`git rebase --onto origin/main <old-base-sha>`, using the base your branch used. "
+                                         "Publish from a fresh branch if a force push would be needed. Point the PR at main, "
+                                         "rerun the builder check, and then mark it ready.")
+        elif pr.get("state") == "OPEN" and head != pinned:
+            target, message = head, (f"Please rebuild on {head} from base PR #{number}. Verify the PR still has "
+                                     "this head before rebuilding. Reapply only your ticket's commits to it. "
+                                     "Keep any PR in draft and avoid force pushes.")
+        else:
+            continue
+        action = f"{key}:{target}"
+        if action not in actions:
+            yield repo, ticket, action, thread, message
+
+
 def top_up_fixes(ledger, fixes):
-    from lane_fix import repo_builder_slot
+    from lane_fix import repo_builder_slot, restack_sends
+
+    def read_base(repo, number):
+        try:
+            return read_json(["gh", "pr", "view", number, "-R", repo, "--json",
+                              "state,headRefOid,baseRefName"], fresh=True)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            journal_once("stack_base_unreadable", repo, int(number), None, ledger, f"stack-unreadable:{repo}#{number}")
+            return None
+
+    if not DRY:
+        for repo, ticket, action, thread, message in restack_sends(
+                journal.recent_rows(), CFG, stall_receipts, read_queue, read_base):
+            with item_boundary(repo, ticket, ledger):
+                args = {"threadId": thread, "message": message}
+                receipt = run([COORDQ, "start", json.dumps(args), "--action-key", action, "--title", action])
+                print(f"{CFG[repo]['key']:5} #{ticket} {action}: {receipt}")
     if not fixes:
         return
     room = dispatched = 0

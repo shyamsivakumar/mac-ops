@@ -1247,12 +1247,12 @@ def blocked_by_section(cfg, body):
     return "\n".join(sections) if sections else None
 
 
-def blocker_sections(cfg, body):
+def blocker_sections(cfg, body, names=(SECTION_NAME, REQUIRES_NAME)):
     """The text of the first `Blocked by` and the first `Requires` section."""
     lines = own_body(body).splitlines()
     markers = template_markers(dict(cfg, template=cfg["template"] + [REQUIRES_NAME]), lines)
     found = []
-    for name in (SECTION_NAME, REQUIRES_NAME):
+    for name in names:
         marker = next((m for m in markers if m[1] == name), None)
         if marker is None:
             continue
@@ -1333,10 +1333,10 @@ def verdict_recorded(repo, issue):
     return False
 
 
-def section_blocker_reasons(cfg, repo, issue):
+def section_blocker_reasons(cfg, repo, issue, *, names=(SECTION_NAME, REQUIRES_NAME), open_refs=None):
     """Every reference in the `Blocked by` section that is not met yet."""
     texts = []
-    for section in blocker_sections(cfg, issue.get("body") or ""):
+    for section in blocker_sections(cfg, issue.get("body") or "", names):
         text = re.sub(r"<!--.*?-->", "", section, flags=re.S).strip()
         if text and text.splitlines()[0].strip().lower().rstrip(".:") not in ("none", "n/a", "nil", "-"):
             texts.append(text)
@@ -1358,6 +1358,8 @@ def section_blocker_reasons(cfg, repo, issue):
             reasons.append(f"{label} could not be read")
         elif state == "open":
             reasons.append(f"{label} is still open")
+            if open_refs is not None:
+                open_refs.append((target_repo, number))
         else:
             reasons.append(f"{label} is not merged")
 
@@ -1729,6 +1731,37 @@ def live_ticket_thread(repo, settings, key, locks, preview):
         raise Refuse(reason)
 
 
+def stack_base(cfg, repo, issue, open_blockers, reasons):
+    if len(reasons) != 1 or ascend_repo(repo, cfg["repos"][repo]):
+        return None
+    refs = []
+    if (section_blocker_reasons(cfg, repo, issue, names=(SECTION_NAME,), open_refs=refs) != reasons or len(refs) != 1
+            or section_blocker_reasons(cfg, repo, issue, names=(REQUIRES_NAME,))):
+        return None
+    owner, blocker = refs[0]
+    if (not same_repo(owner, repo) or blocker == issue["number"]
+            or any(not same_repo(b["repo"], repo) or b["number"] != blocker for b in open_blockers)):
+        return None
+    try:
+        item = gh_json(["api", f"repos/{repo}/issues/{blocker}"], fresh=True)
+        if item["state"] != "open" or "pull_request" in item:
+            return None
+        pulls = [p["number"] for p in referencing_pulls(repo, blocker) if p["state"] == "open"]
+        if len(pulls) != 1:
+            return None
+        pr = gh_json(["api", f"repos/{repo}/pulls/{pulls[0]}"], fresh=True)
+        head, branch = pr["head"]["sha"], pr["head"]["ref"]
+        body = {line.strip() for line in own_body(pr["body"]).splitlines()}
+        if (pr["state"] == "open" and pr["draft"] is False and pr["base"]["ref"] == "main"
+                and same_repo(pr["head"]["repo"]["full_name"], repo) and str(blocker) in pr_ticket_refs("", pr["body"], repo)
+                and re.fullmatch(r"[0-9a-f]{40}", head) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", branch)
+                and f"Builder check: PASS {head}" in body and f"Builder check: FAIL {head}" not in body):
+            return f"origin/{branch}", f"{pulls[0]}:{head}"
+    except (GhError, KeyError, TypeError, AttributeError):
+        return None
+    return None
+
+
 def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_cells=None, check_live=None):
     rcfg = repo_config(cfg, repo)
     t = parse_ticket(cfg, repo, issue)
@@ -1781,10 +1814,13 @@ def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_
     open_blockers = [b for b in blockers_of(issue) if b["state"] == "OPEN"]
     reasons = text_blocker_reasons(cfg, repo, issue) if check_text else []
     suffix = ("; text blockers: " + "; ".join(reasons)) if reasons else ""
-    if open_blockers:
+    stack = stack_base(cfg, repo, issue, open_blockers, reasons)
+    if open_blockers and not stack:
         raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
-    if reasons:
+    if reasons and not stack:
         raise Refuse("text blockers: " + "; ".join(reasons))
+    if stack:
+        t["stackRef"], t["stackedOn"] = stack
     if check_live is not None and rcfg.get("projectId"):
         check_live(repo, rcfg, t["key"])
     overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
@@ -2048,6 +2084,12 @@ def assemble_brief(cfg, t, request_id, issue):
         head.insert(1, f"Size check: `ticket size --repo {t['repo']} --issue {t['number']}`")
     if not filled:
         head.append(f"Run id: `{request_id}`")
+    if stack := t.get("stackedOn"):
+        head.extend([f"stackedOn: {stack}",
+                     "Verify the worktree starts at the recorded SHA before editing. If it differs, wait for the lane. "
+                     f"Use `--base {t['stackRef']}` for ticket size and preflight while stacked. Open any PR against the "
+                     "base PR's branch in draft. The stacked workflow overrides the READY PR step. Keep the PR in draft "
+                     "until the base merges into main and you rebase. Use a fresh branch if publishing would require a force push."])
     parts = [brief_prefix(t)]
     if bar_visible(t):
         parts.append(builder_bar_section())
@@ -2083,7 +2125,7 @@ def build_start(cfg, t, attempt, issue):
         "projectId": rcfg["projectId"],
         "message": assemble_brief(cfg, t, request_id, issue),
         "clientRequestId": request_id,
-        "workspaceStrategy": {"type": "worktree", "baseRef": f"origin/{default_branch(t['repo'])}",
+        "workspaceStrategy": {"type": "worktree", "baseRef": t.get("stackRef") or f"origin/{default_branch(t['repo'])}",
                               "startFromOrigin": True},
         "taskType": t["type"],
         "modelSelection": t["builderSelection"],
@@ -2195,6 +2237,8 @@ def start_ticket(a, locks):
         body_hash = hashlib.sha256(t["body"].encode()).hexdigest()[:16]
         intent = {"kind": "intent", "attempt": attempt, "requestId": request_id, "bodyHash": body_hash,
                   "builder": t["builderAlias"], "reviewer": t["reviewerAlias"], "at": stamp}
+        if stack := t.get("stackedOn"):
+            intent["stackedOn"] = stack
         intent_text = f"Starting {t['key']} attempt {attempt}. Builder: {t['builderAlias']}, reviewer: {t['reviewerAlias']}.\n\n{machine_line(intent)}"
     except Refuse as e:
         die(f"refused: {e}", 2)
@@ -2217,6 +2261,10 @@ def start_ticket(a, locks):
         journal.emit("assigned", "ticket", repo=repo, ticket=n, attempt=attempt, **arms)
     try:
         post_comment(repo, n, intent_text)
+        if stack and not journal.emit("stack_prepared", "ticket", stackedOn=stack,
+                                      **journal.parse_request_id(request_id)):
+            claims.release(claim_id)
+            die("refused: the stack could not be recorded", 2)
         result = run(command, COORDQ_TIMEOUT)
     except GhError:
         claims.release(claim_id)
