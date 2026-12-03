@@ -383,18 +383,24 @@ def archive_amp_thread(threads):
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
     rows, projects, seen, jobs = [], registry()[1], set(), []
-    is_amp = orb.amp_thread_detector(projects)
+    is_amp = orb.amp_thread_detector()
     for title, thread in sorted(receipts.items(), key=lambda row: len(row[0]), reverse=True):
         if not isinstance(thread, str) or not is_amp(thread) or thread in seen:
             continue
         seen.add(thread)
         info = projects.get(thread) or {}
-        if isinstance(info, dict) and info.get("state") in {"completed", "failed"}:
+        state = info.get("state") if isinstance(info, dict) else None
+        if state is not None and (not isinstance(state, str) or state in {"completed", "failed"}):
             continue
         jobs.append((title, thread, info))
     for thread, info in projects.items():
-        if isinstance(thread, str) and is_amp(thread) and thread not in seen and isinstance(info, dict) and info.get("state") not in {"completed", "failed"}:
-            seen.add(thread); jobs.append((info.get("title") or thread, thread, info))
+        if not isinstance(thread, str) or thread in seen or not isinstance(info, dict) or not is_amp(thread):
+            continue
+        state = info.get("state")
+        if state is not None and (not isinstance(state, str) or state in {"completed", "failed"}):
+            continue
+        seen.add(thread)
+        jobs.append((info.get("title") or thread, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
         responses = pool.map(lambda job: (job, call("t3_thread_read", {"threadId": job[1], "head": gate_head(job[0])})), jobs)
     live = {"running", "starting", "preparing", "queued", "waiting"}
