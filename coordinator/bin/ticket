@@ -1666,11 +1666,9 @@ def scope_overlap(repo, issue, alongside=False, hot_files=()):
     return sorted(hits)
 
 
-def _admission_threads(call, project, ticket_prefix, maximum):
-    args = {"statuses": LIVE_STATUSES, "includeSubagents": False, "limit": 100}
-    args.update({"allProjects": True} if ticket_prefix else {"projectId": project})
-    if ticket_prefix and maximum is None:
-        args["titleContains"] = ticket_prefix
+def _admission_threads(call, ticket_prefix, maximum):
+    args = {"allProjects": True, "statuses": LIVE_STATUSES, "includeSubagents": True, "limit": 100,
+            **({"titleContains": ticket_prefix} if maximum is None else {})}
     threads = {}
     while True:
         page = call("t3_thread_list", args.copy())
@@ -1680,7 +1678,7 @@ def _admission_threads(call, project, ticket_prefix, maximum):
             tid = row["threadId"]
             if not isinstance(tid, str) or not tid or not isinstance(row.get("title", ""), str):
                 raise ValueError("invalid thread entry")
-            if ticket_prefix and maximum is not None and not isinstance(row.get("projectId"), str):
+            if maximum is not None and not isinstance(row.get("projectId"), str):
                 raise ValueError("thread has no project")
             threads[tid] = row
         cursor = page.get("nextCursor")
@@ -1738,14 +1736,16 @@ def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", pre
                 except FileNotFoundError:
                     queue = {"items": []}
                 pending = _queued_builders(repo, settings, queue)
-            threads = _admission_threads(call, settings["projectId"], ticket_prefix, maximum)
+            threads = _admission_threads(call, ticket_prefix, maximum)
             if duplicate := next((tid for tid, row in threads.items()
                                   if ticket_prefix and row.get("title", "").startswith(ticket_prefix)), None):
                 reason = f"already started: thread {duplicate} ({threads[duplicate]['title']})"
             elif maximum is not None:
+                key = re.escape(settings["key"])
+                titled = re.compile(rf"{key}(?:-\d+ ·|#\d+ (?:check|gate findings|continue) )|Continue {re.escape(repo)}#\d+:")
                 active = {tid for tid, row in threads.items()
-                          if row.get("projectId", settings["projectId"]) == settings["projectId"]
-                          and not _review_slot(row)}
+                          if not _review_slot(row) and (titled.match(row.get("title", ""))
+                              or (row["projectId"] == settings["projectId"] and row.get("relationshipToParent") != "subagent"))}
                 occupied = len(active | pending)
                 if occupied >= maximum:
                     reason = f"{repo} maxBuilders={maximum} reached ({occupied} live or queued builders)"

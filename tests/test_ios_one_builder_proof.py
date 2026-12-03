@@ -60,9 +60,10 @@ class IOSOneBuilderProof(unittest.TestCase):
             "blockedBy": {"nodes": [], "totalCount": 0},
         }
 
-    def live(self, repo, title, status="running"):
-        thread = {"threadId": f"fixture-{len(self.threads) + 1}", "title": title,
-                  "status": status, "projectId": self.cfg["repos"][repo]["projectId"]}
+    def live(self, repo, title, status="running", *, child=False):
+        thread = {"threadId": f"fixture-{len(self.threads) + 1}", "title": title, "status": status,
+                  "projectId": self.cfg["repos"][repo]["projectId"],
+                  "relationshipToParent": "subagent" if child else None}
         self.threads.append(thread)
         return thread
 
@@ -72,7 +73,8 @@ class IOSOneBuilderProof(unittest.TestCase):
         self.assertEqual(tool, "t3_thread_list")
         rows = [row for row in self.threads if row["status"] in args["statuses"]
                 and (args.get("allProjects") or args.get("projectId") == row["projectId"])
-                and args.get("titleContains", "") in row["title"]]
+                and args.get("titleContains", "") in row["title"]
+                and (args.get("includeSubagents") or row["relationshipToParent"] != "subagent")]
         return {"threads": rows, "total": len(rows)}
 
     def enqueue(self, args):
@@ -111,9 +113,29 @@ class IOSOneBuilderProof(unittest.TestCase):
 
     def test_coordinator_thread_refuses_duplicate_even_in_another_project(self):
         self.issue(OPN, 30, "OPN-23")
-        live = self.live(SCR, "OPN-23 · TestFlight prep")
-        self.refused(OPN, 30, live["threadId"])
-        self.assertEqual(self.launches, [])
+        for child in (False, True):
+            with self.subTest(child=child):
+                live = self.live(SCR, "OPN-23 · TestFlight prep", child=child)
+                self.refused(OPN, 30, live["threadId"])
+                self.assertEqual(self.launches, [])
+                self.threads.clear()
+
+    def test_cross_project_builder_holds_slot_for_starts_and_floor(self):
+        self.issue(OPN, 31, "OPN-24")
+        for title in ("OPN-23 · TestFlight prep", f"OPN#30 gate findings {HEAD}",
+                      f"Continue {OPN}#30: OPN-23 · TestFlight prep"):
+            with self.subTest(title=title):
+                self.live(SCR, title, child=True)
+                self.refused(OPN, 31, "maxBuilders")
+                self.assertEqual(self.floor((OPN, 32)), {})
+                self.assertEqual(self.launches, [])
+                self.threads.clear()
+
+    def test_unrelated_child_does_not_use_a_builder_slot(self):
+        self.issue(OPN, 31, "OPN-24")
+        self.live(OPN, "Check the local SDK version", child=True)
+        self.start(OPN, 31)
+        self.assertEqual(self.launches, [f"ticket:{OPN}#31:a1"])
 
     def test_waiting_builder_uses_slot_until_it_completes(self):
         self.issue(OPN, 31, "OPN-24")
@@ -159,7 +181,7 @@ class IOSOneBuilderProof(unittest.TestCase):
         self.assertEqual(len(self.launches), 2)
 
     def test_resend_waits_for_other_fixer(self):
-        active = self.live(OPN, f"OPN#31 gate findings {HEAD}")
+        active = self.live(SCR, f"OPN#31 gate findings {HEAD}", child=True)
         key = f"fix:{OPN}#32:{HEAD}"
         ledger, receipts = {}, {key: "prior-fixer"}
 
