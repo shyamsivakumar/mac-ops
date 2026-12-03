@@ -3282,11 +3282,12 @@ def read_runner_canary(args):
                             timeout=10)
         reply = json.loads(out) if code == 0 else {}
         current, items = reply["thread"], reply["items"]
-        if (current.get("threadId") != handle or current.get("clientRequestId") != key
-                or current.get("latestRunId") != run or current.get("status") != "completed"
-                or current.get("activeRunId") or current.get("pendingRequestCount")
-                or not isinstance(items, list)):
-            raise ValueError("canary run changed or reply is incomplete")
+        if (current.get("threadId") != handle or current.get("latestRunId") != run
+                or current.get("status") != "completed"
+                or current.get("activeRunId") or current.get("pendingRequestCount")):
+            return {"state": "running", "final": None, "head": head, "evidence": {}}
+        if not isinstance(items, list):
+            raise ValueError("canary reply has no message list")
         last = max((item for item in items if isinstance(item, dict) and item.get("type") == "assistant_message"
                     and item.get("runId") == run and type(item.get("position")) is int),
                    key=lambda item: item["position"], default={})

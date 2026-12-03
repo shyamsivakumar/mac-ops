@@ -39,29 +39,30 @@ class LaneWatchRunnerTest(unittest.TestCase):
 
     def test_read_rejects_stale_run_then_records_each_completion_once(self):
         receipts, stale = {}, {"1430"}
+        unavailable = {next(str(pr) for pr in self.canary.known if pr != 1430)}
         original = self.canary.transport
 
         def transport(command, *, input, **kwargs):
             args = json.loads(input)
             if command[1:4] == ["runner", "read", "canary"]:
+                if args["handle"] in unavailable:
+                    unavailable.remove(args["handle"])
+                    raise subprocess.CalledProcessError(1, command)
                 result = self.read(args)
-                if args["handle"] in stale:
-                    self.assertIn("canary completion unavailable (ValueError)", result.stderr)
-                    raise subprocess.CalledProcessError(result.returncode, command)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return result.stdout.encode()
             response = original(command, input=input, **kwargs)
             if command[2] == "t3_thread_launch":
                 handle = json.loads(response)["threadId"]
                 receipts[handle] = args["clientRequestId"]
-                self.write_reply(handle, receipts[handle], stale)
+                self.write_reply(handle, stale)
             return response
 
         with patch.object(self.canary, "transport", transport):
             self.canary.run_canary("checked=5 skipped=1 alarms=0")
             self.assertEqual(len(self.canary.events("job_ended")), 5)
             stale.clear()
-            self.write_reply("1430", receipts["1430"], stale)
+            self.write_reply("1430", stale)
             seed = next(seed for seed in self.canary.seeds if seed["pr"] == 1430)
             request = dict(job_id=receipts["1430"], head=seed["head"], handle="1430", run="run-1430")
             self.assertIn("invalid canary completion identity", self.read({**request, "head": "main"}).stderr)
@@ -79,9 +80,9 @@ class LaneWatchRunnerTest(unittest.TestCase):
                                for seed in self.canary.seeds])
         self.assertFalse(any(tool == "t3_thread_read" for tool, _ in self.canary.calls))
 
-    def write_reply(self, handle, key, stale):
+    def write_reply(self, handle, stale):
         (self.canary.root / handle).write_text(json.dumps({
-            "thread": {"threadId": handle, "clientRequestId": key, "status": "completed",
+            "thread": {"threadId": handle, "status": "completed",
                        "latestRunId": "new-run" if handle in stale else f"run-{handle}"},
             "items": [{"type": "assistant_message", "runId": f"run-{handle}", "position": 1,
                        "text": f"VERDICT: {self.canary.known[int(handle)]}"}],

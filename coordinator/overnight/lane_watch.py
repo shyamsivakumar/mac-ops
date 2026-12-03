@@ -516,8 +516,9 @@ def run_judge_canary(day):
                 return thread_id, None
             if use_runner:
                 head = seed["head"]
-                reply = canary_call("runner", "read", "canary", job_id=request, head=head,
-                                    handle=thread_id, run=run_id)
+                query = dict(job_id=request, head=head, handle=thread_id, run=run_id)
+                reply = (canary_call("runner", "read", "canary", **query)
+                         or canary_call("runner", "read", "canary", **query))
                 final = reply.get("final") if reply.get("state") == "ended" and reply.get("head") == head else None
                 return thread_id, final
             reply = canary_t3("t3_thread_read", view="messages", limit=20, maxCharsPerItem=20000, **target)
