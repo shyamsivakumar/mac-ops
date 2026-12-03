@@ -654,8 +654,8 @@ PIPE_SPLIT = re.compile(r"(?<!\\)\|")
 # be dropped as a header. The short header is the one an older proof file
 # writes; the full header adds the detail the canonical template has.
 PROOF_HEADERS = (("check", "command", "result"),
-                 ("check", "command", "result", "detail"))
-REVERT_PROOF_HEADERS = PROOF_HEADERS + (("check", "command", "result", "detail", "seconds"),)
+                 ("check", "command", "result", "detail"),
+                 ("check", "command", "result", "detail", "seconds"))
 # A check recorded outside the table: a name, a colon, and a result.
 RESULT_LINE = re.compile(r"(?i)^(?:[-*+]\s+)?(?P<name>[^:]+?)\s*:\s*(?P<result>passed|failed|not run)\s*$")
 
@@ -982,7 +982,7 @@ def _revert_receipt(text):
         return None, None
     table = text.partition("\n| Check | Command | Result | Detail | Seconds |\n")[2].partition("\n\n")[0]
     if receipt_lines <= set(text.splitlines()) and proof_rows(table):
-        checks = item_checks(proof_file.FOUND, text, headers=REVERT_PROOF_HEADERS)
+        checks = item_checks(proof_file.FOUND, text)
         if checks["status"] == PASS:
             return checked[1], checks
     return checked[1], None
