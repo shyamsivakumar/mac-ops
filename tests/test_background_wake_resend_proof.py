@@ -68,7 +68,7 @@ class BackgroundWakeResendProof(unittest.TestCase):
         self.delivery = "started"
         self.stopped = False
         self.candidates = [deepcopy(THREAD)]
-        self.report = {"thread": deepcopy(INACTIVE), "items": deepcopy(OPUS_ACTIVITY), "recentRuns": [
+        self.report = {"thread": deepcopy(INACTIVE), "items": deepcopy(OPUS_ACTIVITY), "hasMore": False, "recentRuns": [
             {"runId": RUN, "status": "completed", "completedAt": "2026-12-15T11:58:00.000Z"}]}
         self.reports = {"opus": self.report}
         self.q = SimpleNamespace(
@@ -89,6 +89,7 @@ class BackgroundWakeResendProof(unittest.TestCase):
             return 0, json.dumps({"threads": self.candidates})
         if tool == "t3_thread_read":
             self.assertEqual(args["view"], "activity")
+            self.assertEqual(args["beforePosition"], 2**53 - 1)
             report = self.reports[args["threadId"]]
             return (1, "inaccessible") if report is None else (0, json.dumps(report))
         if tool == "t3_thread_send":
@@ -119,6 +120,9 @@ class BackgroundWakeResendProof(unittest.TestCase):
         self.report["items"].append(activity(40, "notification", 'Command "Wait 25 seconds (run 6)" finished', None))
         self.dispatch()
         self.report["items"].pop()
+        self.report["hasMore"] = True
+        self.dispatch()
+        self.report["hasMore"] = False
         self.report["thread"]["latestRunId"] = "run-7"
         self.dispatch()
         self.assertEqual(self.sent, [])

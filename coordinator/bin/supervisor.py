@@ -152,6 +152,7 @@ BACKGROUND_START = re.compile(r"^Command running in background with ID: (" + BAC
 BACKGROUND_FINISHED = re.compile(r'^Command (?:"([^"\n]+)"|(' + BACKGROUND_ID + r')) finished(?:[.\s]|$)')
 BACKGROUND_WAIT = "mcp__t3-code__t3_background_wait"
 BACKGROUND_RESEND = "background_wake_resend"
+ACTIVITY_END = 2**53 - 1
 
 
 def _background_tasks(report, run_id, now):
@@ -249,7 +250,10 @@ def _background_pass(q, rows, now):
                 if any(item["args"].get("threadId") == thread for item in q.load()["items"]):
                     continue
                 report = call("t3_thread_read", {"threadId": thread, "view": "activity", "limit": 100,
-                                                 "maxCharsPerItem": 2048, "runLimit": 1})
+                                                 "maxCharsPerItem": 2048, "runLimit": 1,
+                                                 "beforePosition": ACTIVITY_END})
+                if report["hasMore"] is not False:
+                    raise ValueError("incomplete activity")
                 current = report["thread"]
                 if (current["threadId"] != thread or current["projectId"] != project
                         or current["status"] != "completed" or current["latestRunId"] != run
@@ -269,11 +273,13 @@ def _background_pass(q, rows, now):
                 if delivery not in ("started", "queued") or not isinstance(continuation, str) or not continuation:
                     raise ValueError("invalid continuation reply")
                 sent.add(key)
-                journal.emit(BACKGROUND_RESEND, "supervisor", thread=thread, key=key, delivery=delivery)
-                if delivery == "queued":
-                    call("t3_queue", {"threadId": thread, "action": "cancel", "queuedRunId": continuation}, limit=1)
-                else:
-                    actions.append({"action": BACKGROUND_RESEND, "key": key})
+                try:
+                    if delivery == "queued":
+                        call("t3_queue", {"threadId": thread, "action": "cancel", "queuedRunId": continuation}, limit=1)
+                    else:
+                        actions.append({"action": BACKGROUND_RESEND, "key": key})
+                finally:
+                    journal.emit(BACKGROUND_RESEND, "supervisor", thread=thread, key=key, delivery=delivery)
             except failures as exc:
                 q.log(f"supervisor background wake for {thread} deferred ({type(exc).__name__})")
     return actions

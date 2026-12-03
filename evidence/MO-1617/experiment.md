@@ -15,7 +15,7 @@ The [RCA · #lakshmiammal Dec 2 (report)](t3-thread://v2/7434ce78-72dc-40e9-b6ff
 
 ## Receipt
 
-The test replays the observed Opus activity with the later notification and run removed. Post-install Opus rerun and upstream delivery are UNVERIFIED.
+The test replays the observed Opus activity with the later notification and run removed. The Opus rerun after a shared install is UNVERIFIED. The installed supervisor was outside this builder run.
 
 The red proof copied only the new test module into a detached worktree at `origin/main`, commit `609f86bd76fb8d4982cf656635a06cc9aaeeaa91`.
 
@@ -34,3 +34,16 @@ $ python3 -m unittest tests.test_background_wake_resend_proof
 Ran 7 tests
 OK
 ```
+
+### Read-only check against T3
+
+The supervisor uses the same command-line endpoint as the coordinator. On this host, `t3mcp call t3_thread_read -` with `view: "activity"` and no position returned activity 0 to 28 from the rules thread. Adding `beforePosition: 9007199254740991` returned positions 13 to 44 and `hasMore: false`. The final command and notification are in the latter window.
+
+I passed the returned activity through `supervisor._background_tasks` on the completed run. I then supplied run six with activity before position 40 to model a missing final notification and wake turn.
+
+```text
+Opus rules: run 7 reports 0 pending; run 6 without final wake reports 1 pending
+Opus plain: run 7 reports 0 pending; run 6 without final wake reports 1 pending
+```
+
+No live continuation was sent for this check. T3 rejected the upstream comment on [the existing wake-loss report](https://github.com/pingdotgg/t3code/issues/33041) with `This issue belongs to a repository outside the selected project and cannot be changed from here.`
