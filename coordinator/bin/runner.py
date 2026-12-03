@@ -7,10 +7,12 @@ import re
 import sqlite3
 from pathlib import Path
 
-from . import journal, tickets_config
+from . import journal
 
 
 def _workspace_enabled():
+    from . import tickets_config
+
     try:
         return tickets_config.load().get("RUNNER_PORT") is True
     except (OSError, ValueError, RecursionError):
@@ -39,8 +41,8 @@ class Runner:
         workspace = (base_ref, branch)
         managed = workspace != (None, None) and _workspace_enabled()
         if job_id in self.jobs:
-            admitted = self.jobs[job_id][1]
-            conflict = admitted != workspace if isinstance(admitted, tuple) else managed
+            admitted = getattr(self, "_workspace_specs", {}).get(job_id)
+            conflict = admitted != workspace if admitted is not None else managed
             if conflict:
                 raise ValueError("job already has a different workspace")
         else:
@@ -51,9 +53,12 @@ class Runner:
                 if not callable(getattr(backend, "run_workspace", None)):
                     raise ValueError("runner does not support managed workspaces")
                 task = asyncio.ensure_future(backend.run_workspace(job_id, base_ref, branch, prompt))
+                if not hasattr(self, "_workspace_specs"):
+                    self._workspace_specs = {}
+                self._workspace_specs[job_id] = workspace
             else:
                 task = asyncio.ensure_future(backend.run(head, prompt))
-            self.jobs[job_id] = (backend, workspace if managed else head, task)
+            self.jobs[job_id] = (backend, None if managed else head, task)
             task.add_done_callback(lambda done: done.get_loop().run_in_executor(None, self.job_ended, job_id))
         return job_id
 
@@ -71,7 +76,7 @@ class Runner:
         if wait and not task.done():
             await asyncio.wait([task], timeout=wait)
         if not task.done():
-            return dict(state="running", final=None, head=head if isinstance(head, str) else None, evidence={})
+            return dict(state="running", final=None, head=head, evidence={})
         result = await asyncio.to_thread(self.job_ended, job_id)
         if result is None:
             raise OSError("shadow gate completion was not journaled")
@@ -89,7 +94,6 @@ class Runner:
         _, head, task = self.jobs[job_id]
         if not task.done():
             return None
-        head = head if isinstance(head, str) else None
         if task.cancelled():
             final, evidence = None, {"outcome": "stopped"}
         elif error := task.exception():
