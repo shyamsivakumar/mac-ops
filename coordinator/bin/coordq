@@ -247,7 +247,7 @@ def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
         queue["t3EndSequence"] = seq
     return queue.get("t3EndSequence") != cursor
 
-def record_runner_completion(key, record, retry):
+def record_runner_completion(key, record, retry, *, final=None):
     if retry:
         spool = Path(os.path.abspath(os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR))
                      + ".spool")
@@ -266,7 +266,7 @@ def record_runner_completion(key, record, retry):
     outcome = {"completed": "finished", "failed": "failed"}.get(record["outcome"], "stopped")
     fields = record["fields"]
     return journal.emit("job_ended", "coordq", attempt=key, job_id=key, repo=fields["repo"], ticket=fields["ticket"],
-                        head=fields["head"], outcome=outcome, final=None) is not None
+                        head=fields["head"], outcome=outcome, final=final) is not None
 
 
 def reconcile_launch_attempts(queue, active, statuses, snapshot):
@@ -3270,6 +3270,38 @@ def cmd_t3(a):
     sys.exit(code)
 
 
+def read_runner_canary(args):
+    key, head, handle, run = (args.get(name) for name in ("job_id", "head", "handle", "run"))
+    if (not all(isinstance(value, str) and value for value in (key, head, handle, run))
+            or not re.fullmatch(r"canary:\d{4}-\d{2}-\d{2}:(?:PASS|FAIL):[0-9a-f]{64}", key, re.ASCII)
+            or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        die("refused: invalid canary completion identity")
+    try:
+        code, out = t3_call(BOARD_READS[1], {"threadId": handle, "view": "messages", "runLimit": 1,
+                                            "beforePosition": 2**53 - 1, "limit": 20, "maxCharsPerItem": 20000},
+                            timeout=10)
+        reply = json.loads(out) if code == 0 else {}
+        current, items = reply["thread"], reply["items"]
+        if (current.get("threadId") != handle or current.get("latestRunId") != run
+                or current.get("status") != "completed"
+                or current.get("activeRunId") or current.get("pendingRequestCount")):
+            return {"state": "running", "final": None, "head": head, "evidence": {}}
+        if not isinstance(items, list):
+            raise ValueError("canary reply has no message list")
+        last = max((item for item in items if isinstance(item, dict) and item.get("type") == "assistant_message"
+                    and item.get("runId") == run and type(item.get("position")) is int),
+                   key=lambda item: item["position"], default={})
+        text = last.get("text")
+        final = verdict(text) if isinstance(text, str) and not last.get("textTruncated") else None
+        record = {"outcome": "completed", "fields": {"repo": None, "ticket": None, "head": head}}
+        with Lock(True, "runner-canary.lock"):
+            if not record_runner_completion(key, record, retry=True, final=final):
+                raise OSError("canary completion was not journaled")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        die(f"canary completion unavailable ({type(exc).__name__})")
+    return {"state": "ended", "final": final, "head": head, "evidence": {"outcome": "finished"}}
+
+
 def cmd_runner_read(a):
     try:
         args = json.loads(sys.stdin.read() if a.args == "-" else a.args)
@@ -3277,6 +3309,9 @@ def cmd_runner_read(a):
         die("refused: runner read expects a JSON object")
     if not isinstance(args, dict):
         die("refused: runner read expects a JSON object")
+    if a.operation == "canary":
+        print(json.dumps(read_runner_canary(args)))
+        return
     if a.operation == "requests":
         try:
             project, receipts = args["project"], args["receipts"]
@@ -5927,7 +5962,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     runner = sub.add_parser("runner").add_subparsers(required=True)
     read = runner.add_parser("read")
-    read.add_argument("operation", choices=("list", "job", "requests"))
+    read.add_argument("operation", choices=("list", "job", "requests", "canary"))
     read.add_argument("args")
     read.set_defaults(fn=cmd_runner_read)
     for commands in (sub, runner):
