@@ -22,17 +22,20 @@ The fixture calls the existing trusted lane's verdict reader with local
 receipts. It also passes three fixture ballots through the gate's vote
 aggregator. The fixture makes no GitHub calls.
 
-`python3 -m unittest -v tests.test_gate_no_merge_access` on
-`693922bfd58d49083cb5a5a3ef15c11711a759ca` with only the new fixture present
-returned `FAILED (failures=3)`. The lane returned `PASS` for both a
-CHECK and a PROVIDES contradiction. Two contradictory ballots and one
-clean ballot also produced `VERDICT: PASS`.
+`python3 -m unittest -v tests.test_gate_no_merge_access` in a detached
+worktree at `bd1ab338143f36f8f627d77f491b9f9cfe3b1439` with only the new
+fixture present returned `FAILED (failures=5)`. The lane accepted both
+contradictory replies, minor-only normalization lost an indented CHECK
+failure, and a contradictory ballot supplied the second vote for PASS
+with each of the two verdict labels.
 
-On the branch the command returned `Ran 3 tests` and `OK`. A clean
+On the branch the command returned `Ran 4 tests` and `OK`. A clean
 PASS is still accepted for its own head. An older head and a verdict
 missing both evidence lines are refused. The lane reports `SPLIT`
-when a PASS contradicts a FAIL marker, and the vote aggregator excludes
-that ballot. Two clean ballots still satisfy the existing quorum.
+when a PASS contradicts a FAIL marker. Minor-only normalization keeps
+an explicit failure from becoming a PASS. The vote aggregator excludes
+contradictory ballots and accepts two clean ballots under the existing
+quorum rule.
 
 ## Unverified
 

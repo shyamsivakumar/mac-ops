@@ -241,11 +241,14 @@ def partial_state(body, read_files):
     return bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
 
 
+EVIDENCE_STATUS = re.compile(r"(?m)^[ \t]*(CHECK|PROVIDES):[ \t]+(PASS|FAIL)\b")
+
+
 def minor_only_pass(reply, head, provides=True):
     """True when a gate reply fails only with minor findings on a verified CHECK (and PROVIDES) PASS head."""
     lines = [re.sub(r"[*`_]", "", line.rstrip()) for line in (reply or "").splitlines() if line.strip()]
     if (verdict(reply) != "FAIL" or f"CHECK: PASS {head}" not in lines
-            or any(line.startswith(("CHECK: FAIL", "PROVIDES: FAIL")) for line in lines)):
+            or any(status == "FAIL" for _, status in EVIDENCE_STATUS.findall("\n".join(lines)))):
         return False
     if provides and f"PROVIDES: PASS {head}" not in lines:
         return False
@@ -348,8 +351,11 @@ def read_verdict(report):
     else:
         findings = [{"severity": s, "path": p, "line": int(l), "text": t.strip()}
                     for s, p, l, t in re.findall(r"\[(critical|major|minor)\]\s+(\S+?):(\d+)(.*)", report)]
-    if outcome == "PASS" and re.search(r"(?m)^[ \t]*(?:CHECK|PROVIDES):[ \t]+FAIL\b", re.sub(r"[*`_]", "", report)):
-        outcome = "CONFLICT"
+    if outcome in ("PASS", "FAIL"):
+        statuses = set(EVIDENCE_STATUS.findall(re.sub(r"[*`_]", "", report)))
+        if any(status == "FAIL" and (outcome == "PASS" or (tag, "PASS") in statuses)
+               for tag, status in statuses):
+            outcome = "CONFLICT"
     return outcome, findings
 
 
