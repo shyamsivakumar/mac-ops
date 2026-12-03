@@ -4989,6 +4989,7 @@ def gate_candidates(config, rounds=None):
     request alone and runs it through the same checks as the full scan.
     """
     only = config.get("only")
+    receipt_only = config.get("receiptOnly", False)
     def read_login():
         login_run = gh_gateway.run(["gh", "api", "user", "--jq", ".login"],
                                    timeout=40, limit=FLOOR)
@@ -4996,21 +4997,42 @@ def gate_candidates(config, rounds=None):
             raise RuntimeError("cannot identify authenticated GitHub user")
         return login_run.stdout.strip()
 
-    login = gh_gateway.cached_login(DIR, read_login)
     receipts = load_receipts()
     queue = load()
     rounds = rounds or {}
     skipped = set()
+    def has_receipt(repo, pr):
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int or not isinstance(pr.get("head"), dict):
+            return False
+        key = f"gate:{repo}#{pr['number']}:{pr['head'].get('sha')}"
+        if receipts.get(retarget_key(key, pr, receipts)) or lane_gated(receipts, key):
+            return True
+        refs = pr_ticket_refs(pr.get("title"), pr.get("body"), repo)
+        return any(recorded_builder(receipts, repo, issue) for issue in refs)
+
     def read_pulls(repo):
+        endpoint = f"repos/{repo}/pulls?state=open&per_page=100"
         try:
+            if not receipt_only:
+                return (gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True) if only else gh_json(endpoint)), None
             if only:
-                return gh_json(f"repos/{repo}/pulls/{only[1]}", fresh=True), None
-            return gh_json(f"repos/{repo}/pulls?state=open&per_page=100"), None
+                numbers = [only[1]]
+            else:
+                # The cached list supplies numbers only. All gate decisions use fresh PRs.
+                hint = gh_gateway.cached(["gh", "api", "--paginate", "--slurp", endpoint], allow_stale=True)
+                numbers = dict.fromkeys(pr["number"] for page in json.loads(hint or "[]") if isinstance(page, list)
+                                        for pr in page if has_receipt(repo, pr) and not pr.get("draft"))
+            rows = []
+            for number in numbers:
+                try:
+                    rows.extend(gh_json(f"repos/{repo}/pulls/{number}", fresh=True))
+                except (GhReadError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(stamped(f"defer {repo}#{number}: {error}"), file=sys.stderr)
+            return [pr for pr in rows if has_receipt(repo, pr)], None
         except Exception as e:
             return None, e
 
     scanned = [only[0]] if only else list(config["repos"])
-    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     cap_decisions = {}
 
     def _eval_round_cap(repo, pr):
@@ -5073,8 +5095,16 @@ def gate_candidates(config, rounds=None):
         return not ((key in queue.get("gatedHeads", {}) or lane_gated(receipts, key))
                     and gate_thread_to_judge(queue, key, receipts) is None)
 
-    with timed("pr_list"), ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
-        pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    with timed("pr_list"):
+        if receipt_only:
+            pulls = {repo: read_pulls(repo) for repo in scanned}
+            if not any(rows or error for rows, error in pulls.values()):
+                return
+        else:
+            with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+                pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    login = gh_gateway.cached_login(DIR, read_login)
+    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
     targets = []
     for repo in config["repos"]:
         if repo in pulls:
@@ -5089,7 +5119,7 @@ def gate_candidates(config, rounds=None):
                 if active_pr(repo, pr):
                     targets.append((repo, pr))
     with timed("pr_reads"):
-        prefetched = prefetch_gate_reads(targets)
+        prefetched = None if receipt_only else prefetch_gate_reads(targets)
     for repo, settings in config["repos"].items():
         if repo not in pulls:
             continue
@@ -5259,20 +5289,30 @@ def gate_candidates(config, rounds=None):
 
 
 def cmd_gatekeep(a):
-    recovery = getattr(a, "recovery", None)
     with open(a.config) as f:
         config = json.load(f)
-    # The gate is an optional read: below the shared floor it waits for the
-    # quota instead of spending the last calls and stalling every caller.
+    only = parse_ref(a.pr) if getattr(a, "pr", None) else None
+    if only and only[0] not in config["repos"]:
+        die(f"refused: {only[0]} is not on the board")
     remaining = gh_gateway.remaining_or_none()
-    if remaining and min(remaining.values()) < FLOOR:
-        print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
-        return
+    if remaining and gh_gateway.below_floor(FLOOR, remaining=remaining):
+        repos = {repo: settings for repo, settings in config["repos"].items()
+                 if merge_mode(repo, {**settings, "merge": None}) != "ascend"}
+        endpoint = f"repos/{only[0] if only else GATE_TRUST_REPO}/pulls"
+        if (not repos or (only and only[0] not in repos)
+                or gh_gateway.priority(["gh", "api", endpoint + "/1"], caller_name="coordq")
+                <= gh_gateway.priority(["gh", "api", endpoint], caller_name="coordq")):
+            print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
+            return
+        with gh_gateway.priority_reads():
+            return gatekeep_run(a, {**config, "repos": repos, "receiptOnly": True}, only)
+    return gatekeep_run(a, config, only)
+
+
+def gatekeep_run(a, config, only):
+    recovery = getattr(a, "recovery", None)
     started = time.monotonic()
     try:
-        only = parse_ref(a.pr) if getattr(a, "pr", None) else None
-        if only and only[0] not in config["repos"]:
-            die(f"refused: {only[0]} is not on the board")
         if not a.dry_run:
             # Receipts and queue must be observed under the same lock so a
             # concurrent dispatch that writes a launch receipt and retires its
@@ -5532,7 +5572,7 @@ def cmd_gatekeep(a):
                                   f"(orb/common); using gate reviewer {args['modelSelection']['instanceId']} "
                                   f"{args['modelSelection']['model']}"), file=sys.stderr)
                     backstop_emitted.add(key)
-        if not only:
+        if not only and not config.get("receiptOnly"):
             write_counts(counts, seen, stuck, a.dry_run)
     except gh_gateway.ApiBudgetExhausted as e:
         # The quota fell below the floor mid-run: the gate is optional, so
