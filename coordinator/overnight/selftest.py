@@ -1407,7 +1407,7 @@ def hourly_selftest_fixture():
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory)
         (home / "Code/coordinator").mkdir(parents=True)
-        decisions = home / "Code/coordinator/decisions.json"
+        decisions = home / "Code/coordinator/mac-ops-owner.json"
         decisions.write_text(json.dumps({"items": [{"id": "unrelated"}]}))
         bindir = home / "bin"
         bindir.mkdir()
@@ -1440,7 +1440,7 @@ def hourly_selftest_fixture():
     with tempfile.TemporaryDirectory() as directory:
         home = Path(directory)
         (home / "Code/coordinator").mkdir(parents=True)
-        decisions = home / "Code/coordinator/decisions.json"
+        decisions = home / "Code/coordinator/mac-ops-owner.json"
         decisions.write_text(json.dumps({"items": [{"id": "unrelated"}]}))
         bindir = home / "bin"
         bindir.mkdir()
@@ -1453,6 +1453,7 @@ def hourly_selftest_fixture():
             exact(adapter.tick_selftest(), "FAIL")
         items = json.loads(decisions.read_text())["items"]
         exact([item["id"] for item in items], ["unrelated", adapter.ALARM])
+        exact(items[-1]["owner"], "t1j")
         why = items[-1]["why"]
         exact("overnight executable not found" in why, True)
         exact(why == "fixture suite failed", False)
@@ -7456,6 +7457,9 @@ EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "wo
 
 def main():
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
+    # Fixtures read the repo's default ticket config, never the live one: a live flag (RUNNER_PORT on, 2026-12-03)
+    # changed the lane's commands and failed four fixtures that had nothing wrong with them.
+    os.environ["COORDQ_TICKETS_CONFIG"] = str(Path(__file__).resolve().parents[1] / "config/tickets.json")
     failed = False
     try:
         exact(["unexpected"], ["expected"])
