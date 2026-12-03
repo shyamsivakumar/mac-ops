@@ -1154,13 +1154,11 @@ def below_floor(limit=None, *, remaining=None):
 
 
 @lru_cache(maxsize=2)
-def _merge_scores(now, log, _journal_dir):
-    import journal
-
+def _merge_scores(now, log, journal_rows, _journal_dir):
     merged, events = {}, []
     actors = {("gate_queued", "gatekeep"): "coordq",
               ("merge_intent", "lane"): "lane_driver", ("merged", "lane"): "lane_driver"}
-    for row in journal.recent_rows(now):
+    for row in journal_rows(now):
         if not isinstance(row, dict):
             continue
         event = row.get("event")
@@ -1201,11 +1199,13 @@ def _merge_scores(now, log, _journal_dir):
     return {key: len(matches) for key, matches in votes.items()}
 
 
-def priority(call, *, caller_name=None, now=None):
+def priority(call, *, journal_rows=None, caller_name=None, now=None):
     """Count distinct merged heads with this call type in the 30s before a gate or merge."""
+    if journal_rows is None:
+        return 0
     at = int(time.time() // 60) * 60 if now is None else now
     try:
-        scores = _merge_scores(at, USAGE_LOG, os.environ.get("COORD_JOURNAL_DIR"))
+        scores = _merge_scores(at, USAGE_LOG, journal_rows, os.environ.get("COORD_JOURNAL_DIR"))
     except (OSError, UnicodeError):
         return 0
     return scores.get((caller_name or caller(), route(call)), 0)

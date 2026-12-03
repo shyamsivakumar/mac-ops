@@ -5299,9 +5299,10 @@ def cmd_gatekeep(a):
         repos = {repo: settings for repo, settings in config["repos"].items()
                  if merge_mode(repo, {**settings, "merge": None}) != "ascend"}
         endpoint = f"repos/{only[0] if only else GATE_TRUST_REPO}/pulls"
+        evidence = {"caller_name": "coordq", "journal_rows": journal.recent_rows}
         if (not repos or (only and only[0] not in repos)
-                or gh_gateway.priority(["gh", "api", endpoint + "/1"], caller_name="coordq")
-                <= gh_gateway.priority(["gh", "api", endpoint], caller_name="coordq")):
+                or gh_gateway.priority(["gh", "api", endpoint + "/1"], **evidence)
+                <= gh_gateway.priority(["gh", "api", endpoint], **evidence)):
             print(stamped(f"gatekeep skipped: below the API floor {FLOOR} {remaining}"), flush=True)
             return
         with gh_gateway.priority_reads():

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests import test_gatekeep_retry_limit as fixture
 from tests.test_gatekeep_retry_limit import load_coordq
 
 
@@ -72,6 +73,34 @@ class FloorPriorityTest(unittest.TestCase):
             q.cmd_gatekeep(args)
             self.assertEqual(reads, [])
 
+    def test_receipted_gate_retries_at_1400(self):
+        fixture.setUpModule()
+        self.addCleanup(fixture.tearDownModule)
+        probe = fixture.FirstRetryTest("test_a_legacy_head_is_retried")
+        probe.setUp()
+        self.addCleanup(probe.doCleanups)
+        probe.pr["changed_files"] = 0
+        q, gh, original = fixture.coordq, fixture.coordq.gh_gateway, fixture.coordq.gh_json
+        reads = []
+
+        def paid_read(endpoint, **kwargs):
+            gh.guard_floor()
+            reads.append((endpoint, kwargs))
+            return [probe.pr] if endpoint == "repos/o/r/pulls/7" else original(endpoint)
+
+        def snapshot(argv, *, allow_stale=False):
+            return json.dumps([[probe.pr]]) if allow_stale else None
+
+        with patch.multiple(q, gh_json=paid_read, merge_mode=Mock(return_value="lane")), patch.multiple(
+            gh, remaining_or_none=Mock(return_value={"core": 1400, "graphql": 5000}),
+            priority=Mock(side_effect=lambda argv, **kw: int(argv[-1].endswith("/1"))),
+            cached=snapshot,
+        ):
+            probe.test_a_legacy_head_is_retried()
+        self.assertIn(("repos/o/r/pulls/7", {"fresh": True}), reads)
+        state = probe.read_queue()["gatedHeads"][probe.key]
+        print(f"core=1400: gate items={len(probe.gate_items())}; retry count={state['retries']}")
+
     def test_ranking_joins_exact_heads_and_falls_back_for_unreadable_input(self):
         q = load_coordq()
         gh = q.gh_gateway
@@ -94,10 +123,10 @@ class FloorPriorityTest(unittest.TestCase):
             ]
             log.write_text("{\n" + "".join(json.dumps(row) + "\n" for row in entries))
             with patch.object(gh, "USAGE_LOG", log):
-                self.assertEqual(gh.priority(pull, caller_name="coordq", now=300), 1)
-                self.assertEqual(gh.priority(board, caller_name="coordq", now=300), 0)
+                self.assertEqual(gh.priority(pull, caller_name="coordq", journal_rows=q.journal.recent_rows, now=300), 1)
+                self.assertEqual(gh.priority(board, caller_name="coordq", journal_rows=q.journal.recent_rows, now=300), 0)
             with patch.object(gh, "USAGE_LOG", Path(tmp)):
-                self.assertEqual(gh.priority(pull, caller_name="coordq", now=300), 0)
+                self.assertEqual(gh.priority(pull, caller_name="coordq", journal_rows=q.journal.recent_rows, now=300), 0)
 
 
 def replay():
@@ -108,8 +137,8 @@ def replay():
     cutoff = window.timestamp()
     gh.USAGE_LOG = Path.home() / "Library/Logs/coordinator/gh-usage.jsonl"
     os.environ["COORD_JOURNAL_DIR"] = str(Path.home() / ".local/state/coordinator/journal")
-    target_score = gh.priority([*board[:-1], board[-1] + "/1754"], caller_name="coordq", now=cutoff)
-    board_score = gh.priority(board, caller_name="coordq", now=cutoff)
+    target_score = gh.priority([*board[:-1], board[-1] + "/1754"], caller_name="coordq", journal_rows=q.journal.recent_rows, now=cutoff)
+    board_score = gh.priority(board, caller_name="coordq", journal_rows=q.journal.recent_rows, now=cutoff)
     logs = Path.home() / "Code/coordinator/queue"
     pattern = re.compile(r"gatekeep skipped: below the API floor (\d+) \{'core': (\d+), 'graphql': (\d+)\}")
     print(f"Training through {window.isoformat()}: targeted PR score={target_score}, board scan score={board_score}")

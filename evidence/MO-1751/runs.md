@@ -2,7 +2,8 @@
 
 `python3 -m unittest tests.test_api_floor_priority` on the base returned
 `ModuleNotFoundError: No module named 'tests.test_api_floor_priority'`.
-The same command on the candidate returned `Ran 2 tests` and `OK`.
+The same command on the candidate returned `Ran 3 tests` and `OK`. The queue fixture also returned
+`core=1400: gate items=1; retry count=1`.
 
 `python3 evidence/MO-1751/prove_api_floor.py` used the two retained GitHub
 usage logs, the merge journal, and both queue logs. December 3 at 21:00
