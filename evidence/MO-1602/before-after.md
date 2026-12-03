@@ -17,7 +17,7 @@ A read-only replay joined the #677 attempt journal rows to their T3 runs and che
 | #677 Sol parity | 1707.964 | Different | 1 | 1 | 0 |
 | #677 Sol continuous | 1878.947 | Different | 1 | 1 | 0 |
 
-On origin/main at `fae13b2aac9e7fe82d1de8a3f99453342aeab14c`, the rule assertion fails with `AssertionError: turn-time target still in rules`. The ranking test run with the base router fails with `AssertionError: 'early' != 'steady'`. With the change, the rule assertion exits 0 and `python3 -m unittest tests.test_early_end_signal_proof` reports `Ran 9 tests` and `OK`.
+On origin/main at `fae13b2aac9e7fe82d1de8a3f99453342aeab14c`, the rule assertion fails with `AssertionError: turn-time target still in rules`. The ranking test run with the base router fails with `AssertionError: 'early' != 'steady'`. With the change, the rule assertion exits 0 and `python3 -m unittest tests.test_early_end_signal_proof` reports `Ran 11 tests` and `OK`.
 
 ## After installation
 

@@ -77,7 +77,8 @@ def number(value):
 _FIRST_RUN_CHECKPOINTS = """
     SELECT run.thread_id, run.requested_at, json_extract(run.payload_json, '$.startedAt'),
            run.completed_at, json_extract(thread.payload_json, '$.worktreePath'),
-           json_extract(initial.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref')
+           json_extract(initial.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref'),
+           run.provider_instance_id, json_extract(run.payload_json, '$.modelSelection.model')
     FROM json_each(?) AS ids
     JOIN orchestration_v2_projection_runs AS run ON run.thread_id = ids.value AND run.ordinal = 1
     JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
@@ -120,12 +121,16 @@ def _same_checkpoint_head(path, initial, final, timeout):
     return len(set(parents)) == 1 and re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", parents[0]) is not None
 
 
-def _count_early_ends(attempts):
+def _early_end_routes(attempts):
     if not attempts:
-        return
+        return {}
     deadline = time.monotonic() + 1
-    for thread, requested, started, completed, path, initial, final in _first_run_checkpoints(attempts, deadline):
-        if not all(isinstance(value, str) for value in (requested, started, completed)):
+    failures = {}
+    for thread, requested, started, completed, path, initial, final, provider, model in _first_run_checkpoints(attempts, deadline):
+        if not all(isinstance(value, str) and value for value in (requested, started, completed, provider, model)):
+            continue
+        model = model.rsplit("/", 1)[-1]
+        if not model:
             continue
         try:
             times = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (requested, started, completed)]
@@ -136,13 +141,13 @@ def _count_early_ends(attempts):
             continue
         if not (request_at <= start_at and 0 < end_at - start_at < 180):
             continue
-        matches = [stats for launch, seen, stats in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
+        matches = [index for launch, seen, index in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         if len(matches) == 1 and _same_checkpoint_head(path, initial, final, min(remaining, 0.25)):
-            matches[0][2] -= 1
-            matches[0][5] += 1
+            failures[matches[0]] = (provider, model)
+    return failures
 
 
 def evidence(task_type, rows, now):
@@ -177,7 +182,7 @@ def evidence(task_type, rows, now):
             for model in data.get("builder_models") or [data.get("builder_model")]:
                 if isinstance(model, str):
                     results.append({"model": model, "kind": "build", "data": {"verified": data.get("verdict") == "PASS"}})
-    stats = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    observations = []
     build_attempts = defaultdict(list)
     for row in results:
         start = starts.get(row.get("attempt") if isinstance(row.get("attempt"), str) else None) or row
@@ -192,19 +197,25 @@ def evidence(task_type, rows, now):
         key = (provider if isinstance(provider, str) else None, model.rsplit("/", 1)[-1])
         verdict = verdicts.get(row.get("thread")) if isinstance(row.get("thread"), str) else None
         passed = data.get("verified") is True or (task_type == "review" and verdict in ("PASS", "FAIL", "SPLIT"))
-        aggregate = stats[key]
-        aggregate[0] += 1
-        aggregate[1] += int(passed)
-        aggregate[2] += int(passed or data.get("outcome") == "completed")
-        aggregate[3] += number(data.get("cost_usd"))
-        aggregate[4] += number(data.get("seconds"))
+        completed = data.get("outcome") == "completed"
         thread = row.get("thread")
         if (not passed and start.get("event") == "attempt_started" and start.get("kind") == "build"
-                and row.get("event") == "attempt_ended" and data.get("outcome") == "completed"
+                and row.get("event") == "attempt_ended" and completed
                 and isinstance(thread, str) and thread):
             launch = number(fields.get("started", start.get("ts")))
-            build_attempts[thread].append((launch, number(row.get("ts")), aggregate))
-    _count_early_ends(build_attempts)
+            build_attempts[thread].append((launch, number(row.get("ts")), len(observations)))
+        observations.append((key, passed, completed, number(data.get("cost_usd")), number(data.get("seconds"))))
+    failures = _early_end_routes(build_attempts)
+    stats = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    for index, (key, passed, completed, cost, seconds) in enumerate(observations):
+        failed_route = failures.get(index)
+        aggregate = stats[failed_route or key]
+        aggregate[0] += 1
+        aggregate[1] += int(passed)
+        aggregate[2] += int(passed or (completed and failed_route is None))
+        aggregate[3] += cost
+        aggregate[4] += seconds
+        aggregate[5] += int(failed_route is not None)
     return capacity, resets, stats
 
 
@@ -224,9 +235,8 @@ def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=N
             explanation.update(provider=provider, observations=count, verified=passed, completed=succeeded,
                                cost_usd=cost, seconds=seconds, capacity=capacity.get(provider),
                                provider_pressure=pressure, active_on_route=load, early_ends=early_ends)
-        return (pressure >= 1, -(passed / cost if cost else 0), early_ends / count if count else 0,
-                -(succeeded / count if count else 0),
-                seconds / count if seconds else float("inf"), pressure, load)
+        return (pressure >= 1, -(passed / cost if cost else 0), -(succeeded / count if count else 0),
+                early_ends / count if count else 0, seconds / count if seconds else float("inf"), pressure, load)
 
     available = (entry for entry in candidates
                  if not models.entry_blocked(entry, blocked)

@@ -17,8 +17,8 @@ START = datetime(2026, 12, 2, 22, 34, 49, 121000, tzinfo=timezone.utc)
 REFS = "refs/t3/orchestration-v2/checkpoints/fixture/ordinal"
 
 
-def entry(model):
-    return {"id": model, "vendor": "openai", "selection": {"instanceId": "codex", "model": model}}
+def entry(model, provider="codex"):
+    return {"id": model, "vendor": "openai", "selection": {"instanceId": provider, "model": model}}
 
 
 class EarlyEndSignalProof(unittest.TestCase):
@@ -36,7 +36,7 @@ class EarlyEndSignalProof(unittest.TestCase):
         self.con.executescript("""
             CREATE TABLE orchestration_v2_projection_runs (
                 thread_id TEXT, ordinal INTEGER, run_id TEXT, status TEXT,
-                requested_at TEXT, completed_at TEXT, payload_json TEXT);
+                requested_at TEXT, completed_at TEXT, payload_json TEXT, provider_instance_id TEXT);
             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_checkpoints (
                 checkpoint_id TEXT, thread_id TEXT, run_id TEXT, scope_id TEXT,
@@ -56,7 +56,7 @@ class EarlyEndSignalProof(unittest.TestCase):
         return subprocess.run([*command, *args], check=True, text=True, capture_output=True, **kwargs).stdout.strip()
 
     def completed(self, model, seconds, *, kind="build", task="standard", ref="equal",
-                  observed=None, started_at=None, launch_offset=-2, status="completed"):
+                  observed=None, started_at=None, launch_offset=-2, status="completed", selection=None):
         n = len(self.rows) // 2
         thread, attempt = f"thread-{n}", f"attempt-{n}"
         elapsed = seconds if observed is None else observed
@@ -67,13 +67,16 @@ class EarlyEndSignalProof(unittest.TestCase):
             {"event": "attempt_ended", "attempt": attempt, "thread": thread,
              "ts": seen, "data": {"outcome": status, "seconds": elapsed}},
         ])
+        if selection is None:
+            selection = {"model": model, "instanceId": "codex"}
         with self.con:
             self.con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)",
                              (thread, json.dumps({"worktreePath": str(self.worktree)})))
-            self.con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?, 1, ?, 'completed', ?, ?, ?)",
+            self.con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?, 1, ?, 'completed', ?, ?, ?, ?)",
                              (thread, attempt, (START - timedelta(seconds=1)).isoformat(),
                               (START + timedelta(seconds=seconds)).isoformat(),
-                              json.dumps({"startedAt": started_at or START.isoformat(), "checkpointId": attempt})))
+                              json.dumps({"startedAt": started_at or START.isoformat(), "checkpointId": attempt,
+                                          "modelSelection": selection}), selection.get("instanceId")))
             for ordinal, checkpoint, run_id, suffix in ((0, thread, None, "base"), (1, attempt, attempt, ref)):
                 self.con.execute("INSERT INTO orchestration_v2_projection_checkpoints VALUES (?, ?, ?, ?, ?, ?, 'ready', ?)",
                                  (checkpoint, thread, run_id, thread, ordinal or None, ordinal,
@@ -95,6 +98,22 @@ class EarlyEndSignalProof(unittest.TestCase):
     def test_known_early_end_loses_to_unobserved_route(self):
         self.completed("early", 30)
         self.assertEqual(self.pick("early", "unobserved"), "unobserved")
+
+    def test_route_with_completions_beats_a_route_with_only_failures(self):
+        self.completed("mixed", 45)
+        self.completed("mixed", 300)
+        self.completed("failed", 30, status="failed")
+        self.assertEqual(self.pick("failed", "mixed"), "mixed")
+
+    def test_fallback_gets_early_end_even_when_start_names_refused_model(self):
+        selection = {"instanceId": "claudeAgent", "model": "provider/fallback"}
+        self.completed("requested", 30, selection=selection)
+        self.completed("requested", 300)
+        why = {}
+        self.pick("requested", why=why)
+        self.assertEqual((why["observations"], why["completed"], why["early_ends"]), (1, 1, 0))
+        route.choose("standard", [entry("fallback", "claudeAgent")], self.rows, now=START.timestamp(), why=why)
+        self.assertEqual((why["observations"], why["completed"], why["early_ends"]), (1, 0, 1))
 
     def test_fast_commit_and_exact_duration_boundary_remain_completed(self):
         self.completed("builder", 30, ref="changed")
@@ -134,9 +153,10 @@ class EarlyEndSignalProof(unittest.TestCase):
     def test_malformed_run_and_stale_attempt_window_stay_unclassified(self):
         self.completed("builder", 30, started_at="invalid")
         self.completed("builder", 30, launch_offset=0)
+        self.completed("builder", 30, selection={})
         why = {}
         self.pick("builder", why=why)
-        self.assertEqual((why["completed"], why["early_ends"]), (2, 0))
+        self.assertEqual((why["completed"], why["early_ends"]), (3, 0))
 
     def test_review_and_terminal_failure_keep_original_signal(self):
         self.completed("reviewer", 30, kind="gate", task="review")
