@@ -1559,8 +1559,47 @@ def cell_overlaps(locks, repo, issue, settings):
         files = scopes.get(request)
         if files is None:
             files = ticket_scope(fetch_issue(repo, number)["body"])
-        hits.extend((number, f"coupled cell {job} x {target}") for job, target in owned & for_files(files))
+        shared = owned & for_files(files)
+        if not shared:
+            continue
+        mode = (settings.get("cellRule") or CONFIG_CELL_RULE())
+        functions = function_overlap(ticket_scope(issue["body"]), files)
+        if mode in ("shadow", "function"):
+            journal.emit("cell_rule_shadow", "ticket", repo=repo, ticket=issue["number"],
+                         data={"other": number, "cells": sorted(map(list, shared)), "old": "refuse",
+                               "new": "refuse" if functions is not False else "allow",
+                               "functions": sorted(functions) if functions else []})
+        if mode == "function" and functions is False:
+            continue
+        hits.extend((number, f"coupled cell {job} x {target}") for job, target in shared)
     return sorted(set(hits))
+
+
+def CONFIG_CELL_RULE():
+    try:
+        return load_config().get("cellRule", "job")
+    except Exception:
+        return "job"
+
+
+def function_overlap(own, other):
+    """What two tickets inside one coupled cell share. True: either ticket claims no function at all (old rule:
+    refuse by the whole cell). Otherwise the shared `file::function` / `file` entries by the claims rule (same file
+    and a shared function, or the same file named whole); an empty result is False (allow)."""
+    def code(entries):
+        return [e for e in claims._narrowed(set(entries))
+                if not (claims._entry(e)[0].startswith(("evidence/", "tests/", "docs/")) or claims._entry(e)[0].endswith(".md"))]
+    mine, theirs = code(own), code(other)
+    if not any(claims._entry(e)[1] for e in mine) or not any(claims._entry(e)[1] for e in theirs):
+        return True
+    shared = set()
+    for a in mine:
+        for b in theirs:
+            if claims._overlap(a, b):
+                (pa, fa), (_, fb) = claims._entry(a), claims._entry(b)
+                both = (fa & fb) if fa and fb else (fa or fb)
+                shared |= {f"{pa}::{f}" for f in both} or {pa}
+    return shared or False
 
 
 def scope_overlap(repo, issue, alongside=False, hot_files=()):
