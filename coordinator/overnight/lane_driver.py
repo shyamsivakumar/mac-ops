@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from collections.abc import MutableMapping
+from collections.abc import Callable, Collection, MutableMapping
+from dataclasses import dataclass, field
 import argparse  # noqa: F401
 from collections import Counter  # noqa: F401
 import contextlib  # noqa: F401
@@ -1717,23 +1718,70 @@ def watch_merges():
     return ready
 
 
-def run_pass(ledger, *, watched=(), cfg=None):
-    if cfg is None:
-        return _run_pass(ledger, watched)
-    with lane_config(cfg):
-        return _run_pass(ledger, watched)
+@dataclass
+class Shift:
+    cfg: Optional[dict]
+    repos: Collection[str]
+    snapshot: dict
+    stall_state: dict
+    out: Callable[..., None]
+    ledger: dict = field(default_factory=dict)
+    watched: Collection[str] = ()
+    stall_events: list = field(default_factory=list)
 
 
-def _run_pass(ledger, watched):
+_ACTIVE_SHIFT = ContextVar("active_lane_shift")
+
+
+@contextmanager
+def lane_shift(shift):
+    global LANE_REPOS, SNAPSHOT, print
+    if _ACTIVE_SHIFT.get(None) is shift:
+        yield
+        return
+    prior = LANE_REPOS, SNAPSHOT, globals().get("print")
+    LANE_REPOS, SNAPSHOT, print = shift.repos, shift.snapshot, shift.out
+    token = _ACTIVE_SHIFT.set(shift)
+    try:
+        with lane_config(shift.cfg) if shift.cfg is not None else contextlib.nullcontext():
+            yield
+    finally:
+        shift.snapshot = SNAPSHOT
+        _ACTIVE_SHIFT.reset(token)
+        LANE_REPOS, SNAPSHOT, print = prior
+        if print is None:
+            del print
+
+
+def refresh_snapshot(ledger, **options):
+    global SNAPSHOT
+    SNAPSHOT = board_snapshot(ledger, **options)
+    return SNAPSHOT
+
+
+def run_pass(shift, *, watched=(), cfg=None):
     global SNAPSHOT, STALL_STATE
+    legacy = not isinstance(shift, Shift)
+    if legacy:
+        shift = Shift(cfg, LANE_REPOS, SNAPSHOT, STALL_STATE, print, shift, watched, STALL_EVENTS)
+    try:
+        with lane_shift(shift):
+            _run_pass(shift)
+    finally:
+        if legacy:
+            SNAPSHOT, STALL_STATE = shift.snapshot, shift.stall_state
+
+
+def _run_pass(shift):
+    ledger, watched = shift.ledger, shift.watched
     ledger.pop("_item_failures", None)
     PASS_PRS.clear()
     PASS_WORKTREES.clear()
     watchdog()
     drift_ff(ledger)
-    if not isinstance(STALL_STATE, dict):
-        STALL_STATE = {}
-    state = STALL_STATE
+    if not isinstance(shift.stall_state, dict):
+        shift.stall_state = {}
+    state = shift.stall_state
     swept, floor_fixes = False, {}
     if recover_dead_runs is not _RECOVER_DEAD_RUNS: recover_dead_runs(ledger)
     def _lane_repo(repo, b, ledger):
@@ -1781,7 +1829,7 @@ def _run_pass(ledger, watched):
             elif not done and not b:
                 print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger))
 
-    lane_set, merge_set, busy_results, extra = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in LANE_REPOS]
+    lane_set, merge_set, busy_results, extra = set(shift.repos), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in shift.repos]
     def _run_one_repo(repo, wl):
         _WORKER_CANCEL.merge_watch_ready = repo in watched
         _WORKER_CANCEL.floor_fixes = floor_fixes if LANE_FLOOR and not DRY else None
@@ -1796,14 +1844,18 @@ def _run_pass(ledger, watched):
                 with item_boundary(repo, "pr-pass", wl): _check_cancelled(); pr_pass(repo, wl)
         return got[0] if got else ""
     pending = lambda s: isinstance(s, dict) and (stall.board_pending(state) or any(stall.pending(state, k, it["marker"]) for k, it in stall_markers(s, stall_receipts()).items()))
-    if board_snapshot is _BOARD_SNAPSHOT: swept = pending(ledger.get("_board_snapshot")); SNAPSHOT = board_snapshot(ledger, force=swept, _pipeline=(_run_one_repo, extra, busy_results))
-    else: SNAPSHOT = board_snapshot(ledger)
-    if board_snapshot is not _BOARD_SNAPSHOT and pending(SNAPSHOT): SNAPSHOT = board_snapshot(ledger, force=True); swept = True
-    if not busy_results.pop("_ran", False): SNAPSHOT.setdefault("repos", {}); busy_results = run_repo_workers(list(LANE_REPOS) + extra, "lane", _run_one_repo, ledger)
+    if board_snapshot is _BOARD_SNAPSHOT: swept = pending(ledger.get("_board_snapshot")); refresh_snapshot(ledger, force=swept, _pipeline=(_run_one_repo, extra, busy_results))
+    else: refresh_snapshot(ledger)
+    if board_snapshot is not _BOARD_SNAPSHOT and pending(SNAPSHOT): refresh_snapshot(ledger, force=True); swept = True
+    if not busy_results.pop("_ran", False): SNAPSHOT.setdefault("repos", {}); busy_results = run_repo_workers(list(shift.repos) + extra, "lane", _run_one_repo, ledger)
     if recover_dead_runs is _RECOVER_DEAD_RUNS: run_repo_workers(["t3"], "idle-settle", lambda _, wl: settle_idle_completed(wl), ledger)
     markers = stall_markers(SNAPSHOT, stall_receipts()); progressed = any(stall.moved(state, k, it["marker"]) for k, it in markers.items()) or bool(stall.arrived(state, board_keys(SNAPSHOT)))
-    [STALL_EVENTS.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]; stall.prune(state, set(markers))
-    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)): print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev); SNAPSHOT = SNAPSHOT if swept else board_snapshot(ledger, force=True)
+    [shift.stall_events.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]; stall.prune(state, set(markers))
+    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)):
+        print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again")
+        shift.stall_events.append(ev)
+        if not swept:
+            refresh_snapshot(ledger, force=True)
     check_experiments(ledger)
     check_verify_fixes(ledger)
     top_up_fixes(ledger, {key: args for key, args in floor_fixes.copy().items() if key[0] in busy_results})
@@ -1835,24 +1887,37 @@ def save_ledger(ledger):
         raise
 
 
-def main():
-    global LANE_FLOOR
-    STALL_EVENTS.clear()
+def load_pass_inputs():
     ledger = load_ledger()
     with open("/Users/shyamsivakumar/.coordinator/tickets.json") as handle:
-        config = json.load(handle)
-    cfg = config["repos"]
-    LANE_FLOOR = floor if type(floor := (config.get("lanes") or {}).get("floor", 10)) is int and floor >= 0 else 10
-    with lane_config(cfg):
-        _run_main(ledger, cfg)
-    return cfg
+        return ledger, json.load(handle)
 
 
-def _run_main(ledger, cfg):
+def main(shift=None, *, lanes=None):
+    global LANE_FLOOR, SNAPSHOT, STALL_STATE
+    legacy = shift is None
+    if legacy:
+        STALL_EVENTS.clear()
+        ledger, config = load_pass_inputs()
+        lanes = config.get("lanes")
+        shift = Shift(config["repos"], LANE_REPOS, SNAPSHOT, STALL_STATE, print, ledger, stall_events=STALL_EVENTS)
+    LANE_FLOOR = floor if type(floor := (lanes or {}).get("floor", 10)) is int and floor >= 0 else 10
+    try:
+        with lane_shift(shift):
+            _run_main(shift)
+    finally:
+        if legacy:
+            SNAPSHOT, STALL_STATE = shift.snapshot, shift.stall_state
+    return shift.cfg
+
+
+def _run_main(shift):
+    ledger = shift.ledger
     before = None
     try:
         before = api_remaining()
-        run_pass(ledger, watched=watch_merges() if cfg else (), cfg=cfg)
+        shift.watched = watch_merges() if shift.cfg else ()
+        run_pass(shift)
         if not DRY:
             zero_merge(SNAPSHOT)
             prune_round_caps(SNAPSHOT, ledger)

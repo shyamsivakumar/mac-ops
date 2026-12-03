@@ -1535,19 +1535,16 @@ def cmd_act(args: argparse.Namespace) -> int:
             return 0
         with open(Path.home() / ".coordinator" / "tickets.json") as handle:
             cfg = json.load(handle)["repos"]
-        cleanup.enter_context(lane_driver.lane_config(cfg))
         import copy
         full_repos = list(lane_driver.LANE_REPOS)
-        lane_driver.LANE_REPOS = [repo]
-        lane_driver.print = emit
         ledger = lane_driver.load_ledger()
         prior_snapshot = copy.deepcopy(ledger.get("_board_snapshot"))
         prior_pass = ledger.get("_pass")
         lane_driver.PASS_PRS.clear()
         lane_driver.PASS_WORKTREES.clear()
-        try:
-            snap = lane_driver.board_snapshot(ledger, force=True)
-            lane_driver.SNAPSHOT = snap
+        shift = lane_driver.Shift(cfg, [repo], {}, {}, emit, ledger)
+        with lane_driver.lane_shift(shift):
+            snap = lane_driver.refresh_snapshot(ledger, force=True)
             prior_repos = prior_snapshot.get("repos") if isinstance(prior_snapshot, dict) else None
             if (
                 isinstance(prior_repos, dict)
@@ -1573,8 +1570,6 @@ def cmd_act(args: argparse.Namespace) -> int:
                 result = lane_driver.act_on_pr(repo, number, ledger)
             emit(f"{cfg[repo]['key']:5} {result}" if result else f"overnight: act {args.ref}: nothing to do")
             lane_driver.save_ledger(ledger)
-        finally:
-            lane_driver.LANE_REPOS = full_repos
     return 0
 
 
@@ -1715,7 +1710,6 @@ def shift_cycle(args: argparse.Namespace) -> int:
         selected.append(repo)
         mode = "manual-merge" if lane_driver.merge_mode(repo, {}) in ("manual", "ascend") else "allowed"
         emit(f"overnight: lane {repo}: {mode}")
-    lane_driver.LANE_REPOS = selected
     lane_driver.restrict_merge_repos(allowed)
     if args.dry_run:
         emit(f"overnight: {stamp} shift cycle (dry run, read only)")
@@ -1730,13 +1724,13 @@ def shift_cycle(args: argparse.Namespace) -> int:
     from lane_cards import reconcile_queued_decisions
 
     decision_queue = wire_lane_decisions(lane_driver)
-    lane_driver.print = emit
-    # The shift measures the items against the state it kept, so
-    # the pass knows how long each item has been idle.
-    lane_driver.STALL_STATE = load_stall_state(root)
+    stall_state = load_stall_state(root)
+    stall_events = []
     try:
-        cfg = lane_driver.main()
-        with lane_driver.lane_config(cfg):
+        ledger, config = lane_driver.load_pass_inputs()
+        shift = lane_driver.Shift(config["repos"], selected, {}, stall_state, emit, ledger, stall_events=stall_events)
+        with lane_driver.lane_shift(shift):
+            lane_driver.main(shift, lanes=config.get("lanes"))
             reconcile_queued_decisions(lane_driver, decision_queue)
         decision_queue.expire()
     finally:
@@ -1748,11 +1742,11 @@ def shift_cycle(args: argparse.Namespace) -> int:
         # after it was delivered.
         try:
             for line in stall_records(
-                root, lane_driver.STALL_EVENTS, None, lane_driver.STALL_STATE
+                root, stall_events, None, stall_state
             ):
                 emit(f"overnight: {line}")
         finally:
-            save_stall_state(root, lane_driver.STALL_STATE)
+            save_stall_state(root, stall_state)
     write_shift_line(root, "lane pass finished; board reads use the lane snapshot")
     # Part T10: the cycle parks what it cannot decide and logs what
     # it found. A pending request is parked with its exact text and
