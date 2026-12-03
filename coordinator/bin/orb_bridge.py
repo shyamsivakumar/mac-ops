@@ -63,7 +63,7 @@ def read_builder_model(thread):
 
 
 def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None,
-             selection_model=None, native_thread=None, request=None):
+             selection_model=None, native_thread=None, request=None, reserve=False):
     end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
     if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
         raise orb.OrbError("the orb registry lock is busy")
@@ -79,6 +79,8 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
                         raise orb.OrbError("the orb registry lock is busy") from None
                     time.sleep(0.05)
             path, rows = registry()
+            if reserve and thread in rows:
+                return False
             prior = rows.get(thread)
             prior = prior if isinstance(prior, dict) else {}
             if (prior.get("gateReport") or prior.get("state") == "archived"
@@ -99,10 +101,11 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
             temp = Path(f"{path}.{os.getpid()}.tmp")
             with temp.open("w") as handle:
                 json.dump(rows, handle)
-                if gate_report is not None or native_thread or state == "archived":
+                if gate_report is not None or native_thread or state == "archived" or reserve:
                     handle.flush()
                     os.fsync(handle.fileno())
             os.replace(temp, path)
+            return True
     finally:
         WRITE_LOCK.release()
 
@@ -228,8 +231,7 @@ def is_amp_thread(thread):
 def provider_thread(job, info=None):
     if not is_runner_job(job):
         return job
-    if info is None:
-        info = registry()[1].get(job)
+    info = registry()[1].get(job) if info is None else info
     thread = info.get("nativeThread") if isinstance(info, dict) else None
     if not isinstance(thread, str) or not re.fullmatch(r"T-[0-9A-Za-z-]+", thread):
         raise orb.OrbError("runner job has no registered thread")
@@ -255,13 +257,16 @@ class AmpRunner:
 
     @staticmethod
     def start(job, request, brief, model, root, *, project, title, selection):
-        known = registry()[1].get(job)
-        if known is not None:
+        fields = dict(model=model, instance=selection.get("instanceId"), selection_model=selection.get("model"),
+                      request=request)
+        if remember(job, project, title, "starting", reserve=True, **fields):
+            result = orb.launch(brief, model, root)
+            remember(job, project, title, native_thread=result["threadId"], **fields)
+        else:
+            known = registry()[1].get(job, {})
+            if not isinstance(known, dict) or known.get("projectId") != project:
+                raise orb.OrbError("runner request belongs to another project")
             provider_thread(job, known)
-            return job
-        result = orb.launch(brief, model, root)
-        remember(job, project, title, model=result.get("model") or model, native_thread=result["threadId"],
-                 instance=selection.get("instanceId"), selection_model=selection.get("model"), request=request)
         return job
 
     @staticmethod
@@ -280,11 +285,14 @@ class AmpRunner:
     def stop(job):
         info = registry()[1].get(job, {})
         native = provider_thread(job, info)
-        cached = _cache_get(job) or {}
         if (info.get("state") in {"completed", "failed", "archived"} or info.get("gateReport")
-                or cached.get("status") in {"completed", "failed"}):
+                or (_cache_get(job) or {}).get("status") in {"completed", "failed"}):
             return {"status": "no_active_run"}
         orb._run(["threads", "archive", native], timeout=10)
+        read = AmpRunner.read(job, None, info=info, timeout=10)
+        if read["state"] == "ended":
+            _cache_put(job, "completed" if read["evidence"]["outcome"] == "finished" else "failed", read["final"])
+            return {"status": "no_active_run"}
         remember(job, info.get("projectId"), info.get("title"), "archived")
         return {"status": "interrupted"}
 
@@ -456,16 +464,16 @@ def archive_amp_thread(threads):
         print("Amp archive deferred: active thread list unavailable; retry next pass")
         return []
 
-    def archive(job):
+    def archive(thread):
         try:
-            thread = provider_thread(job)
-            if not re.fullmatch(r"T-[0-9A-Za-z-]+", thread) or not idle.get(thread, True):
+            native = provider_thread(thread)
+            if not re.fullmatch(r"T-[0-9A-Za-z-]+", native) or not idle.get(native, True):
                 return None
-            orb._run(["threads", "archive", thread], timeout=10)
+            orb._run(["threads", "archive", native], timeout=10)
         except orb.OrbError as exc:
-            print(f"Amp archive {job} failed: {exc}; retry next pass")
+            print(f"Amp archive {thread} failed: {exc}; retry next pass")
             return None
-        return job
+        return thread
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         return list(filter(None, pool.map(archive, (job for job in threads if is_amp_thread(job)))))
@@ -551,11 +559,11 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
         return read_thread(args["threadId"], str(args.get("head") or ""))
     if tool == "t3_thread_interrupt" and is_runner_job(job := args.get("threadId")):
-        if args.get("stop") is not True or args.get("runId") is not None:
+        if args.get("runId") is not None or ("runId" not in args and args.get("stop") is not True):
             return 1, "runner requires an explicit whole-job stop"
         try:
             return AmpRunner.stop(job)
-        except (orb.OrbError, OSError) as error:
+        except (orb.OrbError, OSError, AttributeError, KeyError, TypeError) as error:
             return 1, f"runner stop failed ({type(error).__name__})"
     if not on():
         return None
@@ -571,6 +579,16 @@ def call(tool, args, project=None, cwd=None, list_name=None):
         # iOS LOCAL repos stay on the M4; never Amp (Refs #1451). Log the decision.
         place(project, None, None)
         return None
+    request = args.get("clientRequestId")
+    job = AmpRunner.handle(request) if isinstance(request, str) and request.strip() else None
+    if job and (known := registry()[1].get(job)) is not None:
+        if not isinstance(known, dict) or known.get("projectId") != args.get("projectId"):
+            return 1, "runner request belongs to another project"
+        try:
+            provider_thread(job, known)
+        except orb.OrbError as error:
+            return 1, str(error)
+        return thread_result(job, "running", projectId=args.get("projectId"))
     if not eligible(project or {}):
         return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
@@ -581,17 +599,14 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     model, err = amp_model(args.get("modelSelection"), gate=gate, explicit="modelSelection" in args, list_name=list_name or ("fix" if args.get("taskType") == "fix" else "build"))
     if err: return 1, err
     try:
-        request = args.get("clientRequestId")
-        job = AmpRunner.handle(request) if isinstance(request, str) and request.strip() else None
-        brief = str(args.get("message", ""))
-        if job and (job in registry()[1] or AmpRunner.enabled()):
-            thread = AmpRunner.start(job, request, brief, model, root,
+        if job and AmpRunner.enabled():
+            thread = AmpRunner.start(job, request, str(args.get("message", "")), model, root,
                                      project=args.get("projectId"), title=args.get("title"), selection=sel)
-        else:
-            result = orb.launch(brief, model, root)
-            thread = result["threadId"]
-            remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
-                     instance=sel.get("instanceId"), selection_model=sel.get("model"))
+            return thread_result(thread, "running", projectId=args.get("projectId"))
+        result = orb.launch(str(args.get("message", "")), model, root)
+        thread = result["threadId"]
+        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
+                 instance=sel.get("instanceId"), selection_model=sel.get("model"))
     except orb.OrbError as error:
         return 1, str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

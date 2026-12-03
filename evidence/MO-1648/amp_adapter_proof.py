@@ -2,6 +2,8 @@ import json
 import os
 import unittest
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from tests import test_runner_ticket
 
@@ -72,17 +74,21 @@ class AmpAdapterProof(unittest.TestCase):
         self.assertCountEqual([row["clientRequestId"] for row in projected], JOBS)
 
         self.fixture.config.write_text('{"RUNNER_PORT":false}')
-        code, reply = self.q.t3_call("t3_thread_launch", {
-            "projectId": self.project["id"], "title": JOBS[0], "clientRequestId": JOBS[0],
-            "message": "fixture", "modelSelection": {"instanceId": "router", "model": "task/standard"},
-        })
+        with patch.object(self.bridge, "eligible", return_value=False) as placement:
+            code, reply = self.q.t3_call("t3_thread_launch", {
+                "projectId": self.project["id"], "title": JOBS[0], "clientRequestId": JOBS[0],
+                "message": "fixture", "modelSelection": {"instanceId": "router", "model": "task/standard"},
+            })
+        placement.assert_not_called()
         self.assertEqual((code, json.loads(reply)["thread"]["threadId"]), (0, first))
         self.assertEqual(len(self.states), 2)
         self.states["T-fixture-1"] = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": "final"}]}]}
         self.states["T-fixture-2"] = "not JSON"
         self.assertEqual(self.q.thread_status(first), "completed")
         self.assertEqual(self.q.thread_status(second), "preparing")
-        code, _ = self.q.t3_call("t3_thread_interrupt", {"threadId": second, "stop": True})
+        self.states["T-fixture-2"] = {"messages": []}
+        runner = self.bridge.orb.LiveRunner(self.q.t3_call, None)
+        code, _ = runner.stop(second, None)
         self.assertEqual(code, 0)
         self.assertEqual(self.q.thread_status(second), "archived")
         self.assertEqual(self.bridge.AmpRunner.stop(second), {"status": "no_active_run"})
@@ -137,3 +143,79 @@ class AmpAdapterProof(unittest.TestCase):
             self.assertEqual(self.bridge.read_thread(job)["thread"]["status"], expected)
         self.assertEqual(self.bridge.read_thread(job, "b" * 40)["thread"]["status"], "preparing")
         print("Gate transcript must name its requested head, including after it is cached.")
+
+    def test_request_is_reserved_before_provider_launch(self):
+        request = {"projectId": self.project["id"], "clientRequestId": JOBS[0], "message": "fixture"}
+        started, release = Event(), Event()
+
+        def paused(args, cwd=None, timeout=None):
+            if not started.is_set():
+                started.set()
+                self.assertTrue(release.wait(2))
+            return self.amp(args, cwd, timeout)
+
+        with patch.object(self.bridge.orb, "_run", side_effect=paused), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.bridge.call, "t3_thread_launch", request, self.project)
+            try:
+                self.assertTrue(started.wait(2))
+                duplicate = self.bridge.call("t3_thread_launch", request, self.project)
+                self.assertIsInstance(duplicate, tuple)
+                self.assertEqual(duplicate[0], 1)
+            finally:
+                release.set()
+            handle = first.result(timeout=2)["thread"]["threadId"]
+        self.assertEqual(self.bridge.call("t3_thread_launch", request, self.project)["thread"]["threadId"], handle)
+        self.assertEqual(len(self.states), 1)
+        print("Two overlapping starts with one request reached the provider once.")
+
+    def test_accepted_launch_with_failed_receipt_write_is_not_relaunched(self):
+        request = {"projectId": self.project["id"], "clientRequestId": JOBS[0], "message": "fixture"}
+        remember = self.bridge.remember
+
+        def unavailable(*args, **kwargs):
+            if kwargs.get("native_thread"):
+                raise OSError("registry unavailable after provider acknowledged")
+            return remember(*args, **kwargs)
+
+        with patch.object(self.bridge, "remember", side_effect=unavailable), self.assertRaises(OSError):
+            self.bridge.call("t3_thread_launch", request, self.project)
+        self.fixture.config.write_text('{"RUNNER_PORT":false}')
+        result = self.bridge.call("t3_thread_launch", request, self.project)
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(result[0], 1)
+        self.assertEqual(len(self.states), 1)
+        job = self.bridge.AmpRunner.handle(JOBS[0])
+        self.assertEqual(self.bridge.registry()[1][job]["state"], "starting")
+        print("A failed receipt write left a pending request and did not relaunch it after rollback.")
+
+    def test_finish_during_archive_preserves_the_transcript_and_outcome(self):
+        self.fixture.config.write_text('{"RUNNER_PORT":true}')
+        job, = self.queue(JOBS[:1])
+        self.assertEqual(self.q.thread_status(job), "running")
+
+        def finished(args, cwd=None, timeout=None):
+            if args[:2] == ["threads", "archive"]:
+                self.states[args[2]] = {"messages": [{"role": "assistant",
+                    "content": [{"type": "text", "text": "finished during archive"}]}]}
+            return self.amp(args, cwd, timeout)
+
+        with patch.object(self.bridge.orb, "_run", side_effect=finished):
+            code, reply = self.q.t3_call("t3_thread_interrupt", {"threadId": job, "stop": True})
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(reply)["status"], "no_active_run")
+        self.states["T-fixture-1"] = "not JSON"
+        read = self.bridge.read_thread(job)
+        self.assertEqual(read["thread"]["status"], "completed")
+        self.assertEqual(read["items"][0]["text"], "finished during archive")
+        self.q.drain()
+        self.assertEqual([row["data"]["outcome"] for row in self.fixture.rows("job_ended")], ["finished"])
+        print("A finish during archive preserved the final transcript and finished outcome.")
+
+    def test_public_runner_whole_job_stop(self):
+        self.fixture.config.write_text('{"RUNNER_PORT":true}')
+        job, = self.queue(JOBS[:1])
+        runner = self.bridge.orb.live_runner(self.q.t3_call)
+        code, _ = runner.stop(job, None)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.q.thread_status(job), "archived")
+        print("LiveRunner.stop archived the registered job without a provider run ID.")
