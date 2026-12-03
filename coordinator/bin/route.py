@@ -2,10 +2,13 @@ import fcntl
 import json
 import os
 import re
+import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -71,6 +74,77 @@ def number(value):
     return value if type(value) in (int, float) and 0 <= value < float("inf") else 0
 
 
+_FIRST_RUN_CHECKPOINTS = """
+    SELECT run.thread_id, run.requested_at, json_extract(run.payload_json, '$.startedAt'),
+           run.completed_at, json_extract(thread.payload_json, '$.worktreePath'),
+           json_extract(initial.payload_json, '$.ref'), json_extract(final.payload_json, '$.ref')
+    FROM json_each(?) AS ids
+    JOIN orchestration_v2_projection_runs AS run ON run.thread_id = ids.value AND run.ordinal = 1
+    JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+    JOIN orchestration_v2_projection_checkpoints AS final
+      ON final.checkpoint_id = json_extract(run.payload_json, '$.checkpointId')
+     AND final.thread_id = run.thread_id AND final.run_id = run.run_id
+     AND final.app_run_ordinal = run.ordinal AND final.status = 'ready'
+    JOIN orchestration_v2_projection_checkpoints AS initial
+      ON initial.thread_id = run.thread_id AND initial.scope_id = final.scope_id
+     AND initial.ordinal_within_scope = 0 AND initial.run_id IS NULL AND initial.status = 'ready'
+    WHERE run.status = 'completed'
+    ORDER BY run.completed_at DESC
+"""
+
+
+def _first_run_checkpoints(threads, deadline):
+    try:
+        path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            return db.execute(_FIRST_RUN_CHECKPOINTS, (json.dumps(list(threads)),)).fetchall()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return []
+
+
+def _same_checkpoint_head(path, initial, final, timeout):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return False
+    if not all(isinstance(ref, str) and re.fullmatch(r"refs/t3/orchestration-v2/checkpoints/[A-Za-z0-9_/-]+", ref)
+               for ref in (initial, final)):
+        return False
+    try:
+        parents = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", path, "show", "-s", "--no-notes", "--format=%P", initial, final, "--"],
+            stderr=subprocess.DEVNULL, timeout=timeout,
+        ).splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    # A T3 checkpoint's parent is the worktree HEAD when T3 captured it.
+    return len(set(parents)) == 1 and re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", parents[0]) is not None
+
+
+def _count_early_ends(attempts):
+    if not attempts:
+        return
+    deadline = time.monotonic() + 1
+    for thread, requested, started, completed, path, initial, final in _first_run_checkpoints(attempts, deadline):
+        if not all(isinstance(value, str) for value in (requested, started, completed)):
+            continue
+        try:
+            times = [datetime.fromisoformat(value.replace("Z", "+00:00")) for value in (requested, started, completed)]
+            if any(stamp.tzinfo is None for stamp in times):
+                continue
+            request_at, start_at, end_at = (stamp.timestamp() for stamp in times)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if not (request_at <= start_at and 0 < end_at - start_at < 180):
+            continue
+        matches = [stats for launch, seen, stats in attempts[thread] if 0 < launch <= request_at and end_at <= seen]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if len(matches) == 1 and _same_checkpoint_head(path, initial, final, min(remaining, 0.25)):
+            matches[0][2] -= 1
+            matches[0][5] += 1
+
+
 def evidence(task_type, rows, now):
     capacity, resets, starts, verdicts, results = {}, set(), {}, {}, []
     for row in rows:
@@ -103,7 +177,8 @@ def evidence(task_type, rows, now):
             for model in data.get("builder_models") or [data.get("builder_model")]:
                 if isinstance(model, str):
                     results.append({"model": model, "kind": "build", "data": {"verified": data.get("verdict") == "PASS"}})
-    stats = defaultdict(lambda: [0, 0, 0, 0, 0])
+    stats = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    build_attempts = defaultdict(list)
     for row in results:
         start = starts.get(row.get("attempt") if isinstance(row.get("attempt"), str) else None) or row
         data, fields = row.get("data") or {}, start.get("data") or {}
@@ -123,6 +198,13 @@ def evidence(task_type, rows, now):
         aggregate[2] += int(passed or data.get("outcome") == "completed")
         aggregate[3] += number(data.get("cost_usd"))
         aggregate[4] += number(data.get("seconds"))
+        thread = row.get("thread")
+        if (not passed and start.get("event") == "attempt_started" and start.get("kind") == "build"
+                and row.get("event") == "attempt_ended" and data.get("outcome") == "completed"
+                and isinstance(thread, str) and thread):
+            launch = number(fields.get("started", start.get("ts")))
+            build_attempts[thread].append((launch, number(row.get("ts")), aggregate))
+    _count_early_ends(build_attempts)
     return capacity, resets, stats
 
 
@@ -133,14 +215,17 @@ def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=N
     def score(entry, explanation=None):
         selection = models.selection_for(entry, task_type)
         provider, model = selection["instanceId"], selection["model"].rsplit("/", 1)[-1]
-        count, passed, succeeded, cost, seconds = stats.get((provider, model), stats.get((None, model), (0, 0, 0, 0, 0)))
+        count, passed, succeeded, cost, seconds, early_ends = stats.get(
+            (provider, model), stats.get((None, model), (0, 0, 0, 0, 0, 0)),
+        )
         pressure = provider_load(provider, active_counts) / capacity[provider] if provider in capacity else 0
         load = models.load_of(entry, active_counts)
         if explanation is not None:
             explanation.update(provider=provider, observations=count, verified=passed, completed=succeeded,
                                cost_usd=cost, seconds=seconds, capacity=capacity.get(provider),
-                               provider_pressure=pressure, active_on_route=load)
-        return (pressure >= 1, -(passed / cost if cost else 0), -(succeeded / count if count else 0),
+                               provider_pressure=pressure, active_on_route=load, early_ends=early_ends)
+        return (pressure >= 1, -(passed / cost if cost else 0), early_ends / count if count else 0,
+                -(succeeded / count if count else 0),
                 seconds / count if seconds else float("inf"), pressure, load)
 
     available = (entry for entry in candidates
