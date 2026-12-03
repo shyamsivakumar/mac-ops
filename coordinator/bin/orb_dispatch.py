@@ -5,6 +5,7 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -189,20 +190,30 @@ def _record_launch_refusal(job, reply):
     provider, model = selection.get("instanceId"), selection.get("model")
     if not all(isinstance(value, str) and value for value in (request, provider, model)):
         return
-    payload, status, reset = refusal_response(reply, time.time())
+    now = time.time()
+    payload, status, reset = refusal_response(reply, now)
     if status and 400 <= status < 500 and status not in (402, 403, 429):
         return
     error = payload.get("error")
-    message = error if isinstance(error, str) else json.dumps(error)
-    if QUOTA_REFUSAL.search(message):
+    failure = error if isinstance(error, dict) else {"message": error}
+    message, code = str(failure.get("message", "")), failure.get("code")
+    if code == "insufficient_quota" or QUOTA_REFUSAL.search(message):
         kind = "quota_or_billing"
-    elif status == 429 or RATE_LIMIT.search(message):
+    elif status == 429 or code == "rate_limit_exceeded" or RATE_LIMIT.search(message):
         kind = "rate_limit"
     else:
         return
+    if reset is None and (delay := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", message, re.I)):
+        reset = now + int(delay[1])
+    if reset is None and (clock := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", message, re.I)):
+        reset = now // 86400 * 86400 + int(clock[1]) * 3600 + int(clock[2]) * 60
+        if reset <= now:
+            reset += 86400
     identity = f"{provider}:{model}"
-    job_id = f"{request}:refused:{identity}"
     fields = journal.parse_request_id(request)
+    key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request
+    route_key = hashlib.sha256(json.dumps([request, provider, model]).encode()).hexdigest()[:24]
+    job_id = f"{key}:refused-{route_key}"
     workspace = job.get("workspaceStrategy")
     base = workspace.get("baseRef") if isinstance(workspace, dict) else None
     head = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
@@ -216,7 +227,7 @@ def _record_launch_refusal(job, reply):
                     and isinstance(data := row.get("data"), dict) and data.get("job_id") == job_id
                     and data.get("outcome") == "refused")
         if spool.is_file():
-            with closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            with closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name='pending'").fetchone() and any(
                         matches(json.loads(line)) for line, in db.execute("SELECT line FROM pending")):
                     return
