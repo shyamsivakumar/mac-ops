@@ -64,6 +64,11 @@ class GateReplyProof(unittest.TestCase):
         self.assertEqual(self.read_thread(assistant(PASS, "old"), assistant(PASS), assistant(current)),
                          ("", current, UPDATED))
 
+    def test_truncated_json_fail_waits_for_terminal_verdict(self):
+        partial = f"{block('FAIL', [])}\n{CHECK}"
+        item = assistant(partial) | {"textTruncated": True}
+        self.assertEqual(self.read_thread(item), ("", partial, UPDATED))
+
     def test_unreadable_thread_has_no_verdict(self):
         for error in (overnight.RepoError("unavailable"), ValueError("malformed response")):
             with self.subTest(error=type(error)), patch.object(overnight, "read_thread_data", side_effect=error):

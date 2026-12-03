@@ -3631,7 +3631,7 @@ def read_gate_report(
     thread_id: str, deadline: float, head: str = ""
 ) -> tuple[str, str, str]:
     """Return the latest run's verdict, report and update time."""
-    from gate_reply import read
+    from gate_reply import read, verdict
 
     try:
         data = read_thread_data(thread_id, deadline, head=head)
@@ -3653,9 +3653,10 @@ def read_gate_report(
     reading = read(text, head)
     if reading.complete:
         return "PASS", text, updated
-    if reading.verdict == "FAIL" or (not head and reading.verdict == "PASS"):
-        return reading.verdict, text, updated
-    return "", text, updated
+    final = verdict(text)
+    if final != reading.verdict or (head and final == "PASS"):
+        return "", text, updated
+    return final or "", text, updated
 
 
 def read_verdict(thread_id: str, deadline: float) -> str:
