@@ -41,6 +41,8 @@ if _BIN_DIR not in sys.path:
 import gh_gateway
 import close_check as close_check
 import gate_policy
+import gate_state as gate_rounds
+from gate_state import GATE_ROUND_CAP, failed_reviews as failed_reviews
 import gate_score  # noqa: F401
 import gate_vote  # noqa: F401
 import journal
@@ -102,8 +104,6 @@ from lane_fix import (  # noqa: E402
     send as send,
     resolve_conflict as resolve_conflict,
     park as park,
-    fix_rounds_sent as fix_rounds_sent,
-    failed_reviews as failed_reviews,
     record_failed_review as record_failed_review,
     no_open_findings as no_open_findings,
     gate_round_item as gate_round_item,
@@ -112,7 +112,6 @@ from lane_fix import (  # noqa: E402
     extend_round_cap as extend_round_cap,
     bind_round_cap_head as bind_round_cap_head,
     record_round_cap as record_round_cap,
-    gate_rounds_used as gate_rounds_used,
     prune_round_caps as prune_round_caps,
     prereview_findings as prereview_findings,
     latest_fixer as latest_fixer,
@@ -264,12 +263,7 @@ QUEUE = os.path.join(QUEUE_DIR, "queue.json")
 # environment, so a test or a dry run writes its item to a scratch file
 # and never to the board Shyam reads.
 DECISIONS_PATH = alarms.DECISIONS_PATH
-# The failed gate reviews one pull request gets before it goes to Shyam.
-# The convergence rule (Shyam, 2026-11-18): after 3 review rounds without
-# PASS the pull request is re-cut into smaller pull requests or brought to
-# Shyam, and it is not reviewed a 4th time as it is. So the 3rd failed
-# review raises one decisions item instead of a fix round.
-GATE_ROUND_CAP = 3
+gate_rounds_used = gate_rounds.used
 KEEP_FIXING_LABEL = "gate:keep-fixing"
 DRY = False
 SNAPSHOT = {}
@@ -1334,6 +1328,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     extra_fixer = False
     if verdict == "FAIL":
         reviews = record_failed_review(repo, number, head, ledger)
+        if reviews is None:
+            return f"#{number}: at the gate round cap (round count unreadable)"
         gate_state = gate_state._replace(reviews=reviews)
         action = decide_pr_action(pr_state, gate_state, ledger)
         if action == "check_waiver":
@@ -1394,7 +1390,10 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return f"#{number} fix: " + send("" if extra_fixer else builder or "", msg,
                                         message_title(repo, number, "gate findings", head), ledger, fix_key,
                                         pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
-    gate_state = gate_state._replace(reviews=failed_reviews(repo, number, ledger)[0])
+    reviews = gate_rounds.rounds(repo, number, ledger)
+    if reviews is None:
+        return f"#{number}: at the gate round cap (round count unreadable)"
+    gate_state = gate_state._replace(reviews=reviews)
     if decide_pr_action(pr_state, gate_state, ledger) == "check_waiver" and not (
             waive_round_cap(repo, number, head, pr, ledger)
             or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):

@@ -10,7 +10,7 @@ if TYPE_CHECKING:
         CFG, COORDQ, Counter, DRY, GATE_ROUND_CAP, KEEP_FIXING_LABEL,
         LANE_FLOOR, OPEN_FINDINGS_NONE, OPEN_PR_LIMIT, PASS_PRS, PASS_WORKTREES, PATHS,
         Path, QUEUE, RECEIPTS, SNAPSHOT, _NON_BUILDER_TYPES, _WORKER_CANCEL,
-        builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, gate_verdict, herdr_build_card,
+        builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, gate_rounds, gate_verdict, herdr_build_card,
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
         json, last_reply, math, message_title, model_list, orb_bridge,
         open_prs, os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
@@ -306,40 +306,9 @@ def park(repo, number, issue, head, reply, ledger, why="failed its gate after tw
     return f"#{number}: parked, re-cut {out}"
 
 
-def fix_rounds_sent(repo, number, ledger):
-    """The fix rounds the ledger already holds for one pull request.
-
-    A fix round is the answer to one failed review, so the fix rounds
-    the ledger holds are the failed reviews the pull request already
-    had. The count starts from them, so a pull request that two earlier
-    lane sessions already sent two fix rounds to is not answered with a
-    third one: that would be the 4th review the rule refuses.
-    """
-    prefix = f"fix:{repo}#{number}:"
-    return sum(1 for key in ledger if key.startswith(prefix))
-
-
-def failed_reviews(repo, number, ledger):
-    """The failed gate reviews of one pull request, and the head of the last.
-
-    The count is per pull request, not per head: a pull request that
-    failed its gate, was fixed and failed again has had two reviews. The
-    head is kept with the count, so one failed review is never counted
-    twice when a later pass sees it again.
-    """
-    state = ledger.get(f"rounds:{repo}#{number}") or {}
-    count = max(int(state.get("count", 0)), fix_rounds_sent(repo, number, ledger))
-    return count, state.get("head")
-
-
 def record_failed_review(repo, number, head, ledger):
-    """Count the failed gate review in hand, and return the count."""
-    count, last = failed_reviews(repo, number, ledger)
-    if last == head or f"fix:{repo}#{number}:{head}" in ledger:
-        return count
-    count += 1
-    ledger[f"rounds:{repo}#{number}"] = {"count": count, "head": head}
-    if count >= GATE_ROUND_CAP:
+    count, recorded = gate_rounds.record_failed(repo, number, head, ledger)
+    if recorded and count is not None and count >= GATE_ROUND_CAP:
         journal_event("round_cap", repo, number, head, reviews=count)
     return count
 
@@ -415,7 +384,7 @@ def extend_round_cap(repo, number, head, base, ledger, key, reply):
 
 def bind_round_cap_head(repo, number, head, base, ledger, key):
     grant = ledger.get(key)
-    count, failed_head = failed_reviews(repo, number, ledger)
+    count, failed_head = gate_rounds.failed_reviews(repo, number, ledger)
     if (not isinstance(grant, dict) or count != GATE_ROUND_CAP or grant.get("base") != base
             or not failed_head or grant.get("from") != failed_head or head == failed_head):
         return False
@@ -438,10 +407,12 @@ def record_round_cap(repo, number, head, ledger, gate):
     same = prior.get("head") == head
     if DRY:
         return f"DRY #{number}: no fix round, the round cap goes to coordq status"
+    count = gate_rounds.rounds(repo, number, ledger)
+    if count is None:
+        return f"#{number}: at the gate round cap (round count unreadable)"
     removed = clear_gate_round_decision(repo, number, ledger)
     pr = next((p for p in SNAPSHOT["repos"][repo]["prs"] if p["number"] == number), {})
     lines = pr["additions"] + pr["deletions"] if "additions" in pr and "deletions" in pr else None
-    count, _ = failed_reviews(repo, number, ledger)
     ledger[key] = {"repo": repo, "pr": number, "head": head,
                    "rounds": count,
                    "gate": (gate or {}).get("threadId") or (prior.get("gate") if same else None),
@@ -451,19 +422,6 @@ def record_round_cap(repo, number, head, ledger, gate):
                 "the old decisions item could not be taken off the board")
     return (f"#{number}: no fix round after {count} failed reviews, "
             "the round cap is on coordq status")
-
-
-def gate_rounds_used(repo, number, ledger):
-    """True when a pull request has used the reviews the rule gives it.
-
-    A pull request that used them is re-cut into smaller pull requests
-    or taken over by Shyam, so the lane sends it no 4th review of it as
-    it is. The check is asked before every review, not only after a
-    failed one: a new head with no verdict yet would otherwise be
-    reviewed again.
-    """
-    count, _ = failed_reviews(repo, number, ledger)
-    return count >= GATE_ROUND_CAP
 
 
 def prune_round_caps(snapshot, ledger):
