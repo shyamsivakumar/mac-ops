@@ -27,11 +27,12 @@
     },
     "shyamsivakumar/scripture-scroll": {
       "key": "STS",
-      "projectId": "mcp:a064ca62-3006-4afd-af51-1061d21ab29b"
+      "projectId": "mcp:a064ca62-3006-4afd-af51-1061d21ab29b",
+      "maxBuilders": 0
     },
     "shyamsivakumar/CineJar": {
       "key": "JAR",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67"
     },
     "shyamsivakumar/fantasy-football-toolkit": {
@@ -40,21 +41,22 @@
     },
     "shyamsivakumar/openscan": {
       "key": "OPN",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:443142ae-f2b3-4c2e-8d12-8774042fd47c"
     },
     "shyamsivakumar/recoup": {
       "key": "RCP",
-      "projectId": "mcp:7a64fb00-f498-43c2-a560-e792deb71715"
+      "projectId": "mcp:7a64fb00-f498-43c2-a560-e792deb71715",
+      "maxBuilders": 0
     },
     "shyamsivakumar/catalouge": {
       "key": "CTL",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1"
     },
     "shyamsivakumar/tunerise": {
       "key": "TNR",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5"
     },
     "digitized/Concerning": {

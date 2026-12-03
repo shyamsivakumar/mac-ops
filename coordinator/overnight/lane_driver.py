@@ -1,4 +1,7 @@
 from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from collections.abc import Callable, Collection, MutableMapping
+from dataclasses import dataclass, field
 import argparse  # noqa: F401
 from collections import Counter  # noqa: F401
 import contextlib  # noqa: F401
@@ -17,6 +20,7 @@ import sys
 import time
 from datetime import datetime as local_datetime, timedelta  # noqa: F401
 from types import FunctionType
+from typing import Literal, NamedTuple, Optional
 from zoneinfo import ZoneInfo  # noqa: F401
 
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
@@ -119,6 +123,7 @@ from lane_fix import (  # noqa: E402
 from lane_cards import (  # noqa: E402
     board_items as board_items,
     board_keys as board_keys,
+    board_snapshot as board_snapshot,
     card_on_board as card_on_board,
     round_cap_to_board as round_cap_to_board,
     gate_round_decision as gate_round_decision,
@@ -127,6 +132,7 @@ from lane_cards import (  # noqa: E402
     loop_merge_item as loop_merge_item,
     herdr_build_card as herdr_build_card,
     withdraw_decision as withdraw_decision,
+    reconcile_prompt_items as reconcile_prompt_items,
     close_failed_ticket as close_failed_ticket,
     card_candidate as card_candidate,
     message_title as message_title,
@@ -212,7 +218,44 @@ SCORECARD_LOG = "/Users/shyamsivakumar/Library/Logs/coordinator/scorecard.log"
 SCORECARD_MAX_SECONDS = 600
 SCORECARD_TRIES = 3
 LEDGER = "/Users/shyamsivakumar/Code/coordinator/loop/lanes-ledger.json"
-CFG = {}
+_PASS_CFG = ContextVar("lane_repo_config")
+
+
+class _LaneConfig(MutableMapping):
+    def __init__(self):
+        self._default = {}
+
+    def _current(self):
+        return _PASS_CFG.get(self._default)
+
+    def __getitem__(self, repo):
+        return self._current()[repo]
+
+    def __setitem__(self, repo, settings):
+        self._current()[repo] = settings
+
+    def __delitem__(self, repo):
+        del self._current()[repo]
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __len__(self):
+        return len(self._current())
+
+
+CFG = _LaneConfig()
+
+
+@contextmanager
+def lane_config(cfg):
+    token = _PASS_CFG.set(cfg)
+    try:
+        yield
+    finally:
+        _PASS_CFG.reset(token)
+
+
 LANE_FLOOR = 10
 QUEUE_DIR = os.environ.get("COORDQ_DIR", "/Users/shyamsivakumar/Code/coordinator/queue")
 RECEIPTS = os.path.join(QUEUE_DIR, "dispatch-receipts.json")
@@ -299,67 +342,6 @@ def open_prs(repo):
     return PASS_PRS[repo]
 
 
-def board_snapshot(ledger, force=False, _pipeline=None):
-    cached = ledger.get("_board_snapshot")
-    current_pass = ledger.get("_pass", 0) + 1
-    ledger["_pass"] = current_pass
-    cached_repos = cached.get("repos") if isinstance(cached, dict) else None
-    refreshed_pass = cached.get("refreshed_pass") if isinstance(cached, dict) else None
-    if (
-        not isinstance(cached_repos, dict)
-        or not isinstance(refreshed_pass, int) or isinstance(refreshed_pass, bool)
-        or any(
-            not isinstance(cached_repos.get(repo), dict)
-            or not isinstance(cached_repos[repo].get("prs"), list)
-            or not isinstance(cached_repos[repo].get("issues"), list)
-            for repo in LANE_REPOS
-        )
-        or any(
-            not isinstance(pr, dict) or "headRefName" not in pr or "baseRefName" not in pr
-            for data in cached_repos.values() if isinstance(data, dict)
-            for pr in (data.get("prs") if isinstance(data.get("prs"), list) else ())
-        )
-    ):
-        force = True
-    if not force and isinstance(cached, dict) and 0 <= current_pass - refreshed_pass < BOARD_REFRESH_PASSES:
-        return cached
-    read_backoff(ledger)
-    snapshot = {"tickets": read_json(["ticket", "list", "--json", "--fresh"]).get("issues", []), "repos": {}}
-    PASS_PRS.clear()
-    failed = []
-    previous = cached_repos if isinstance(cached_repos, dict) else {}
-    fresh_done, (after, extra, busy_out) = set(), _pipeline or (None, (), None)
-    if after: global SNAPSHOT; SNAPSHOT = snapshot
-    def _read_repo(repo, wl):
-        if repo in LANE_REPOS:
-            try:
-                data = {"prs": list(open_prs(repo).values()), "issues": read_json(["gh", "issue", "list", "-R", repo, "--state", "open", "--limit", "200", "--json", "number,title,labels,state"])}
-                _check_cancelled(); snapshot["repos"][repo] = data; fresh_done.add(repo)
-            except (RuntimeError, ValueError, subprocess.SubprocessError):
-                if isinstance(k := previous.get(repo), dict) and isinstance(k.get("prs"), list) and isinstance(k.get("issues"), list): snapshot["repos"][repo] = {**k, "stale": True}
-        return after(repo, wl) if after else None
-    if (res := run_repo_workers(list(LANE_REPOS) + list(extra), "lane" if after else "snapshot", _read_repo, ledger)) is not None and busy_out is not None: busy_out.update(res, _ran=True)
-    for repo in LANE_REPOS:
-        if repo not in fresh_done:
-            # One unreadable repository never stops the pass. Its last good
-            # entry is kept and marked stale, so nothing reads it as "nothing
-            # open"; a stale PR is still re-read before any merge.
-            failed.append(repo)
-            kept = previous.get(repo)
-            if isinstance(kept, dict) and isinstance(kept.get("prs"), list) and isinstance(kept.get("issues"), list):
-                snapshot["repos"][repo] = {**kept, "stale": True}
-    if failed:
-        ledger["_read_failures"] = ledger.get("_read_failures", 0) + 1
-        print(f"BOARD READ FAILED for {', '.join(failed)}: kept the last good snapshot; "
-              f"{len(LANE_REPOS) - len(failed)} repositories read fresh")
-    else:
-        ledger.pop("_read_failures", None)
-    snapshot["refreshed_at"] = time.time()
-    snapshot["refreshed_pass"] = current_pass
-    ledger["_board_snapshot"] = snapshot
-    return snapshot
-
-
 READ_BACKOFF_SECONDS = 60
 
 
@@ -436,7 +418,13 @@ def run_repo_workers(repos, phase, worker, ledger, deadline=None):
         except _WorkerCancelled: pass
         except BaseException as exc: errors[repo] = exc
         finally: _WORKER_CANCEL.event = None
-    end, threads, completed, raised = time.monotonic() + limit, [(r, threading.Thread(target=target, args=(r,), name=f"lane-{phase}-{r}", daemon=True)) for r in repos], {}, None
+    end = time.monotonic() + limit
+    threads = [
+        (repo, threading.Thread(target=copy_context().run, args=(target, repo),
+                                name=f"lane-{phase}-{repo}", daemon=True))
+        for repo in repos
+    ]
+    completed, raised = {}, None
     [t.start() for _, t in threads]; [t.join(max(0.0, end - time.monotonic())) for _, t in threads]
     for repo, t in threads:
         if t.is_alive():
@@ -710,8 +698,8 @@ def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id
     return direct
 
 
-def publisher_status(repo, pr):
-    settings = CFG.get(repo, {})
+def publisher_status(repo, pr, *, cfg=None):
+    settings = (CFG if cfg is None else cfg).get(repo, {})
     checks = [c for c in pr.get("statusCheckRollup") or []
               if "agent-check" in (c.get("context") or c.get("name") or "")]
     if settings.get("build") == "here" or not (settings.get("macPublisher", repo == SRW_REPO) or checks):
@@ -727,13 +715,13 @@ def publisher_status(repo, pr):
     return "error" if state in {"ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} else "pending"
 
 
-def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False):
+def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False, repo=None, scope_failed=False, *, cfg=None):
     head = pr.get("headRefOid") or ""
     body = pr.get("body") or ""
     checks = pr.get("statusCheckRollup") or []
     failed = any((c.get("conclusion") or c.get("state") or "").upper()
                  in {"FAIL", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} for c in checks)
-    status = publisher_status(repo, pr)
+    status = publisher_status(repo, pr, cfg=cfg)
     check_ok = (status == "success" if status
                 else bool(head and re.search(rf"(?m)^Builder check: PASS {re.escape(head)}\s*$", body)))
     if pr.get("isDraft"):
@@ -760,7 +748,7 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
         return "ready-for-gate", "gate"
     if builder_live:
         return state, "none"
-    if repo and CFG.get(repo, {}).get("build") == "here":
+    if repo and (CFG if cfg is None else cfg).get(repo, {}).get("build") == "here":
         return state, "none"
     return (state, action) if builder else ("needs-you", "needs-you")
 
@@ -1031,56 +1019,6 @@ def unreviewed_ticket(item, key):
     return int(match.group(1)) if match else None
 
 
-def reconcile_prompt_items(snapshot):
-    """Take settled asks off the board.
-
-    This is the one place a card is withdrawn, and it owns these kinds: a
-    prompt merge ask whose pull request Shyam merged or closed, a gate-rounds
-    ask whose pull request is settled, a re-cut, proof or herdr-build card
-    whose pull request is merged or closed, and a close-failed or merged-unreviewed
-    card whose ticket is closed. A pull request Shyam settled between two passes is not in the
-    snapshot any more, so no per-pull-request action ever reaches its item:
-    the board would keep asking for work that is done. The items are read
-    once here and the stale ones are removed by the key and number their id
-    carries. A request that left the capped open list without being settled
-    is still open, so each candidate's own state is read before its card
-    goes. Return how many were removed.
-    """
-    boards = []
-    for path in (Path(DECISIONS_PATH), alarms.board_for(DECISIONS_PATH, "prompt-merge-MO-0")):
-        try:
-            boards.append(alarms.read_board(path)[1])
-        except OSError:
-            continue
-    items = {str(i.get("id")): i for b in boards if isinstance(b, dict)
-             for i in b.get("items") or [] if isinstance(i, dict)}.values()
-    repos_by_key = {CFG[repo]["key"]: repo for repo in CFG if repo in LANE_REPOS}
-    all_by_key = {CFG[repo]["key"]: repo for repo in CFG}
-    repos_by_dashed = {repo.replace("/", "-"): repo for repo in CFG if repo in LANE_REPOS}
-    open_prs = {(repo, pull["number"]) for repo, data in snapshot["repos"].items()
-                for pull in data["prs"]}
-    removed = 0
-    for item in items:
-        item_id = str(item.get("id") or "")
-        candidate = card_candidate(item, repos_by_key, all_by_key, repos_by_dashed, open_prs)
-        if candidate is None:
-            continue
-        if DRY:
-            continue
-        kind, repo, number = candidate
-        # Absent from the capped list is not settled: confirm it on the pull
-        # request or the ticket, and leave the card when the state cannot be
-        # read.
-        if kind == "pull":
-            if not pull_settled(repo, number):
-                continue
-        elif not ticket_closed(repo, number):
-            continue
-        if withdraw_decision(item_id) == "wrote":
-            removed += 1
-    return removed
-
-
 LANDED_ELSEWHERE = {}
 
 
@@ -1235,6 +1173,59 @@ def closed_ticket_reason(repo, issue):
     return (row.get("stateReason") or "").lower()
 
 
+Action = Literal["skip", "running", "split", "merge", "continue", "check_waiver", "check_prompt",
+                 "retry_prompt", "extend_cap", "resume_fixer", "hold_cap"]
+
+
+class PrActionState(NamedTuple):
+    repo: str
+    head: str
+    base: str
+    closed: bool
+    conflict: bool
+    settings: dict
+    extension_key: str
+
+
+class GateActionState(NamedTuple):
+    verdict: str
+    reply: str
+    reviews: Optional[int] = None
+    waived: Optional[bool] = None
+    prompt: Optional[str] = None
+
+
+def decide_pr_action(pr_state: PrActionState, gate_state: GateActionState, ledger: dict) -> Action:
+    verdict = gate_state.verdict
+    if pr_state.closed and verdict != "PASS":
+        return "skip"
+    if verdict == "running":
+        return "running"
+    if verdict == "SPLIT":
+        return "split"
+    if verdict == "PASS" and not pr_state.conflict:
+        return "merge"
+    reviews = gate_state.reviews
+    if reviews is None or reviews < GATE_ROUND_CAP or gate_state.waived:
+        return "continue"
+    if gate_state.waived is None:
+        return "check_waiver"
+    if verdict != "FAIL" or pr_state.conflict:
+        return "hold_cap"
+    if gate_state.prompt == prompt_paths.UNKNOWN:
+        return "retry_prompt"
+    if gate_state.prompt is not None and gate_state.prompt != prompt_paths.HOLD:
+        return "merge"
+    if (gate_state.prompt is None and pr_state.extension_key not in ledger
+            and no_open_findings(gate_state.reply, pr_state.head)):
+        return "check_prompt"
+    if (reviews == GATE_ROUND_CAP and pr_state.settings.get("builtBy") != "harness"
+            and merge_mode(pr_state.repo, {**pr_state.settings, "merge": "lane"}) != "ascend"):
+        grant = ledger.get(pr_state.extension_key)
+        return "resume_fixer" if grant == {"from": pr_state.head, "base": pr_state.base} else "extend_cap"
+    return "hold_cap"
+
+
 def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if repo not in LANE_REPOS and not (allow_merge_repo and repo in MERGE_REPOS):
         return None
@@ -1322,44 +1313,50 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return findings
     base = pr.get("baseRefName") or "main"
     verdict, gate, reply = gate_verdict(repo, number, head, base, ledger)
-    if closed and verdict != "PASS":
+    extension_key = f"round-cap-extension:{repo}#{number}"
+    pr_state = PrActionState(repo, head, base, closed, conflict, CFG[repo], extension_key)
+    gate_state = GateActionState(verdict, reply)
+    action = decide_pr_action(pr_state, gate_state, ledger)
+    if action == "skip":
         return None
-    if verdict == "running":
+    if action == "running":
         return f"#{number}: gate running"
     size = fail_size(repo, number, head, ledger, reply) if verdict == "FAIL" else "ok"
     if gate:
         journal_verdict(repo, number, head, verdict, gate, ledger, report=reply, size=size, base=base)
-    if verdict == "SPLIT":
+    if action == "split":
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:split", reason="split")
         return gate_split_decision(repo, number, head)
-    if verdict == "PASS" and not conflict:
+    if action == "merge":
         clear_gate_round_decision(repo, number, ledger)
         return merge_passed_pr(repo, number, head, pr, "" if closed else issue, gate, ledger)
-    extension_key = f"round-cap-extension:{repo}#{number}"
     extra_fixer = False
     if verdict == "FAIL":
         reviews = record_failed_review(repo, number, head, ledger)
-        if reviews >= GATE_ROUND_CAP and not waive_round_cap(repo, number, head, pr, ledger):
-            if not conflict and extension_key not in ledger and no_open_findings(reply, head):
-                prompt = prompt_pull(repo, number, pr.get("changedFiles"), base, head)
-                if prompt == prompt_paths.UNKNOWN:
-                    return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
-                            f"head {head[:8]}, next run retries")
-                if prompt != prompt_paths.HOLD:
-                    return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
-            if (not conflict and reviews == GATE_ROUND_CAP and CFG[repo].get("builtBy") != "harness"
-                    and merge_mode(repo, {**CFG[repo], "merge": "lane"}) != "ascend"):
-                extra_fixer = ledger.get(extension_key) == {"from": head, "base": base}
-                if extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
-                    return f"#{number}: round cap extended, fresh fixer pending"
-            if not extra_fixer:
-                result = gate_round_decision(repo, number, head, ledger, gate)
-                if any(f["severity"] in ("critical", "major")
-                       and re.match(r"(?:the |this )?design is wrong\b", f["text"], re.I)
-                       and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
-                    return result + ". Re-cut proposal: at most two ordered tickets."
-                return result
+        gate_state = gate_state._replace(reviews=reviews)
+        action = decide_pr_action(pr_state, gate_state, ledger)
+        if action == "check_waiver":
+            gate_state = gate_state._replace(waived=waive_round_cap(repo, number, head, pr, ledger))
+            action = decide_pr_action(pr_state, gate_state, ledger)
+        if action == "check_prompt":
+            gate_state = gate_state._replace(prompt=prompt_pull(repo, number, pr.get("changedFiles"), base, head))
+            action = decide_pr_action(pr_state, gate_state, ledger)
+        if action == "retry_prompt":
+            return (f"skip #{number}: gate FAIL at round cap, the changed-file list could not be read on "
+                    f"head {head[:8]}, next run retries")
+        if action == "merge":
+            return merge_passed_pr(repo, number, head, pr, issue, gate, ledger)
+        if action in ("extend_cap", "resume_fixer") and extend_round_cap(repo, number, head, base, ledger, extension_key, reply):
+            return f"#{number}: round cap extended, fresh fixer pending"
+        extra_fixer = action == "resume_fixer"
+        if action in ("hold_cap", "extend_cap"):
+            result = gate_round_decision(repo, number, head, ledger, gate)
+            if any(f["severity"] in ("critical", "major")
+                   and re.match(r"(?:the |this )?design is wrong\b", f["text"], re.I)
+                   and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
+                return result + ". Re-cut proposal: at most two ordered tickets."
+            return result
         if (reviews < GATE_ROUND_CAP and repo in gate_policy.STRICT_SIZE_REPOS and issue
                 and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
                 and gate_policy.partial_claim(body) is None):
@@ -1397,7 +1394,8 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
         return f"#{number} fix: " + send("" if extra_fixer else builder or "", msg,
                                         message_title(repo, number, "gate findings", head), ledger, fix_key,
                                         pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
-    if gate_rounds_used(repo, number, ledger) and not (
+    gate_state = gate_state._replace(reviews=failed_reviews(repo, number, ledger)[0])
+    if decide_pr_action(pr_state, gate_state, ledger) == "check_waiver" and not (
             waive_round_cap(repo, number, head, pr, ledger)
             or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):
         return gate_round_decision(repo, number, head, ledger, gate)
@@ -1720,16 +1718,70 @@ def watch_merges():
     return ready
 
 
-def run_pass(ledger, *, watched=()):
+@dataclass
+class Shift:
+    cfg: Optional[dict]
+    repos: Collection[str]
+    snapshot: dict
+    stall_state: dict
+    out: Callable[..., None]
+    ledger: dict = field(default_factory=dict)
+    watched: Collection[str] = ()
+    stall_events: list = field(default_factory=list)
+
+
+_ACTIVE_SHIFT = ContextVar("active_lane_shift")
+
+
+@contextmanager
+def lane_shift(shift):
+    global LANE_REPOS, SNAPSHOT, print
+    if _ACTIVE_SHIFT.get(None) is shift:
+        yield
+        return
+    prior = LANE_REPOS, SNAPSHOT, globals().get("print")
+    LANE_REPOS, SNAPSHOT, print = shift.repos, shift.snapshot, shift.out
+    token = _ACTIVE_SHIFT.set(shift)
+    try:
+        with lane_config(shift.cfg) if shift.cfg is not None else contextlib.nullcontext():
+            yield
+    finally:
+        shift.snapshot = SNAPSHOT
+        _ACTIVE_SHIFT.reset(token)
+        LANE_REPOS, SNAPSHOT, print = prior
+        if print is None:
+            del print
+
+
+def refresh_snapshot(ledger, **options):
+    global SNAPSHOT
+    SNAPSHOT = board_snapshot(ledger, **options)
+    return SNAPSHOT
+
+
+def run_pass(shift, *, watched=(), cfg=None):
     global SNAPSHOT, STALL_STATE
+    legacy = not isinstance(shift, Shift)
+    if legacy:
+        shift = Shift(cfg, LANE_REPOS, SNAPSHOT, STALL_STATE, print, shift, watched, STALL_EVENTS)
+    try:
+        with lane_shift(shift):
+            _run_pass(shift)
+    finally:
+        if legacy:
+            SNAPSHOT, STALL_STATE = shift.snapshot, shift.stall_state
+
+
+def _run_pass(shift):
+    ledger, watched = shift.ledger, shift.watched
     ledger.pop("_item_failures", None)
     PASS_PRS.clear()
     PASS_WORKTREES.clear()
     watchdog()
     drift_ff(ledger)
-    if not isinstance(STALL_STATE, dict):
-        STALL_STATE = {}
-    state = STALL_STATE
+    if not isinstance(shift.stall_state, dict):
+        shift.stall_state = {}
+    state = shift.stall_state
     swept, floor_fixes = False, {}
     if recover_dead_runs is not _RECOVER_DEAD_RUNS: recover_dead_runs(ledger)
     def _lane_repo(repo, b, ledger):
@@ -1777,7 +1829,7 @@ def run_pass(ledger, *, watched=()):
             elif not done and not b:
                 print(f"{CFG[repo]['key']:5} " + start_next(repo, tickets, ledger))
 
-    lane_set, merge_set, busy_results, extra = set(LANE_REPOS), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in LANE_REPOS]
+    lane_set, merge_set, busy_results, extra = set(shift.repos), {r for r in MERGE_REPOS if r not in gate_policy.LANE_REPOS}, {}, [r for r in MERGE_REPOS if r not in shift.repos]
     def _run_one_repo(repo, wl):
         _WORKER_CANCEL.merge_watch_ready = repo in watched
         _WORKER_CANCEL.floor_fixes = floor_fixes if LANE_FLOOR and not DRY else None
@@ -1792,14 +1844,18 @@ def run_pass(ledger, *, watched=()):
                 with item_boundary(repo, "pr-pass", wl): _check_cancelled(); pr_pass(repo, wl)
         return got[0] if got else ""
     pending = lambda s: isinstance(s, dict) and (stall.board_pending(state) or any(stall.pending(state, k, it["marker"]) for k, it in stall_markers(s, stall_receipts()).items()))
-    if board_snapshot is _BOARD_SNAPSHOT: swept = pending(ledger.get("_board_snapshot")); SNAPSHOT = board_snapshot(ledger, force=swept, _pipeline=(_run_one_repo, extra, busy_results))
-    else: SNAPSHOT = board_snapshot(ledger)
-    if board_snapshot is not _BOARD_SNAPSHOT and pending(SNAPSHOT): SNAPSHOT = board_snapshot(ledger, force=True); swept = True
-    if not busy_results.pop("_ran", False): SNAPSHOT.setdefault("repos", {}); busy_results = run_repo_workers(list(LANE_REPOS) + extra, "lane", _run_one_repo, ledger)
+    if board_snapshot is _BOARD_SNAPSHOT: swept = pending(ledger.get("_board_snapshot")); refresh_snapshot(ledger, force=swept, _pipeline=(_run_one_repo, extra, busy_results))
+    else: refresh_snapshot(ledger)
+    if board_snapshot is not _BOARD_SNAPSHOT and pending(SNAPSHOT): refresh_snapshot(ledger, force=True); swept = True
+    if not busy_results.pop("_ran", False): SNAPSHOT.setdefault("repos", {}); busy_results = run_repo_workers(list(shift.repos) + extra, "lane", _run_one_repo, ledger)
     if recover_dead_runs is _RECOVER_DEAD_RUNS: run_repo_workers(["t3"], "idle-settle", lambda _, wl: settle_idle_completed(wl), ledger)
     markers = stall_markers(SNAPSHOT, stall_receipts()); progressed = any(stall.moved(state, k, it["marker"]) for k, it in markers.items()) or bool(stall.arrived(state, board_keys(SNAPSHOT)))
-    [STALL_EVENTS.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]; stall.prune(state, set(markers))
-    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)): print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again"); STALL_EVENTS.append(ev); SNAPSHOT = SNAPSHOT if swept else board_snapshot(ledger, force=True)
+    [shift.stall_events.append({**it, **ev}) or print(f"STALL {k}: no new commit or receipt for {ev['idle']} ticks; reported, the shift keeps working it") for k, it in sorted(markers.items()) if (ev := stall.observe(state, k, it["marker"]))]; stall.prune(state, set(markers))
+    if ev := stall.board(state, progressed or any(busy_results.values()), board_items(SNAPSHOT)):
+        print(f"STALL board: no board progress for {ev['idle']} ticks; the board is swept again")
+        shift.stall_events.append(ev)
+        if not swept:
+            refresh_snapshot(ledger, force=True)
     check_experiments(ledger)
     check_verify_fixes(ledger)
     top_up_fixes(ledger, {key: args for key, args in floor_fixes.copy().items() if key[0] in busy_results})
@@ -1831,18 +1887,37 @@ def save_ledger(ledger):
         raise
 
 
-def main():
-    global CFG, LANE_FLOOR
-    STALL_EVENTS.clear()
+def load_pass_inputs():
     ledger = load_ledger()
     with open("/Users/shyamsivakumar/.coordinator/tickets.json") as handle:
-        config = json.load(handle)
-    CFG = config["repos"]
-    LANE_FLOOR = floor if type(floor := (config.get("lanes") or {}).get("floor", 10)) is int and floor >= 0 else 10
+        return ledger, json.load(handle)
+
+
+def main(shift=None, *, lanes=None):
+    global LANE_FLOOR, SNAPSHOT, STALL_STATE
+    legacy = shift is None
+    if legacy:
+        STALL_EVENTS.clear()
+        ledger, config = load_pass_inputs()
+        lanes = config.get("lanes")
+        shift = Shift(config["repos"], LANE_REPOS, SNAPSHOT, STALL_STATE, print, ledger, stall_events=STALL_EVENTS)
+    LANE_FLOOR = floor if type(floor := (lanes or {}).get("floor", 10)) is int and floor >= 0 else 10
+    try:
+        with lane_shift(shift):
+            _run_main(shift)
+    finally:
+        if legacy:
+            SNAPSHOT, STALL_STATE = shift.snapshot, shift.stall_state
+    return shift.cfg
+
+
+def _run_main(shift):
+    ledger = shift.ledger
     before = None
     try:
         before = api_remaining()
-        run_pass(ledger, watched=watch_merges() if CFG else ())
+        shift.watched = watch_merges() if shift.cfg else ()
+        run_pass(shift)
         if not DRY:
             zero_merge(SNAPSHOT)
             prune_round_caps(SNAPSHOT, ledger)

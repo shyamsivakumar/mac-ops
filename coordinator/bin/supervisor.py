@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 import argparse, fcntl, json, math, os, re, runpy, sys, time
 from datetime import datetime
+from functools import partial
 _BIN = os.path.dirname(os.path.realpath(__file__))
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import claims as claim_board
 import decision_queue, journal, route
 from pr_refs import pr_ticket_refs
+from orb_dispatch import live_runner
 DEFAULT_CURSOR = "~/.local/state/coordinator/supervisor-cursor.json"
 REPEAT_STUCK, TS_MAX = 3, 10 ** 18
 MERGED = frozenset(("merged", "merged_outside_lane", "partial_merged"))
@@ -100,6 +102,8 @@ def _claim_pass(q, pulls, rows, queue, now, held):
         repos = {repo.lower(): (repo, cfg) for repo, cfg in json.load(handle)["repos"].items()}
     held = [r for r in held if r["repo"] in repos and
             q.merge_mode(r["repo"], {"ascend": repos[r["repo"]][1].get("ascend")}) != "ascend"]
+    runner = live_runner(q.t3_call, status=q.thread_status_or_none)
+    read_status = partial(runner.read, status_only=True) if runner else q.thread_status_or_none
     inactive, observed = {}, list(rows)
     drops = {_attempt(r): r["ts"] for r in rows if (r["event"], r.get("kind")) == ("dropped", "build")}
     for claim in held:
@@ -113,7 +117,7 @@ def _claim_pass(q, pulls, rows, queue, now, held):
                        str(item["args"].get("clientRequestId", "")).startswith(prefix) for item in queue["items"])):
             continue
         since = claim["data"].get("held_since", claim["ts"])
-        if thread and q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES or not thread and drops.get(owner, 0) < since:
+        if thread and read_status(thread) not in q.TERMINAL_STATUSES or not thread and drops.get(owner, 0) < since:
             continue
         inactive[key] = thread
         issue, = q.gh_json(f"repos/{repo}/issues/{number}", fresh=True)
@@ -134,7 +138,7 @@ def _claim_pass(q, pulls, rows, queue, now, held):
             if action == "release_relaunch":
                 if _recover(q, pulls, "relaunch", key, {**claim, "repo": repos[repo][0]}, queue) != "relaunch":
                     continue
-            elif action and (thread := inactive[(repo, ticket)]) and q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES:
+            elif action and (thread := inactive[(repo, ticket)]) and read_status(thread) not in q.TERMINAL_STATUSES:
                 continue
             if not action:
                 span = max(data["expires_at"] - claim["ts"], limits.get("", 0))
@@ -174,14 +178,16 @@ def early_end_signature(items, run):
                 else "wait_without_notification")
     return "status_line"
 
-def on_thread_ended(t3_call, log, seen, active, event, can_send):
+def on_thread_ended(transport, log, seen, active, event, can_send):
     thread, run, model, repo, kind, request, seconds, *checkpoints = event
     if (not isinstance(run, str) or not run or run in seen or seconds is None or not 0 < seconds < 180
             or not route._same_checkpoint_head(*checkpoints, 0.25)):
         return True
+    runner = live_runner(transport)
+    options = dict(view="activity", limit=100, maxCharsPerItem=2048, beforePosition=ACTIVITY_END, runLimit=1)
     try:
-        code, raw = t3_call("t3_thread_read", dict(threadId=thread, view="activity", limit=100,
-                            maxCharsPerItem=2048, beforePosition=ACTIVITY_END, runLimit=1), timeout=1)
+        code, raw = (runner.read(thread, timeout=1, **options) if runner else
+                     transport("t3_thread_read", dict(threadId=thread, **options), timeout=1))
         report = json.loads(raw) if code == 0 else {}
         current = report["thread"] if report["thread"]["threadId"] == thread else {}
         if current["latestRunId"] != run:
@@ -203,11 +209,15 @@ def on_thread_ended(t3_call, log, seen, active, event, can_send):
     if not resume or not can_send():
         return True
     try:
-        code, raw = t3_call("t3_thread_send", dict(threadId=thread, mode="queue", clientRequestId=f"supervisor:early:{run}",
-                            message="Continue the previous run. Check the current state and resume the original brief."), timeout=1)
+        request_id = f"supervisor:early:{run}"
+        message = "Continue the previous run. Check the current state and resume the original brief."
+        code, raw = (runner.send(thread, message, request_id=request_id, timeout=1) if runner else
+                     transport("t3_thread_send", dict(threadId=thread, mode="queue", clientRequestId=request_id,
+                                                      message=message), timeout=1))
         reply = json.loads(raw) if code == 0 else {}
         if reply.get("delivery") == "queued":
-            code, _ = t3_call("t3_queue", dict(threadId=thread, action="cancel", queuedRunId=reply["runId"]), timeout=1)
+            code, _ = (runner.stop(thread, reply["runId"], queued=True, timeout=1) if runner else
+                       transport("t3_queue", dict(threadId=thread, action="cancel", queuedRunId=reply["runId"]), timeout=1))
         if reply.get("delivery") == "started":
             active.add(thread)
         elif code or reply.get("delivery") != "queued":
@@ -262,8 +272,8 @@ def _background_pass(q, rows, now):
     actions = []
     failures = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError)
 
-    def call(tool, args, limit=None):
-        remaining = deadline - time.monotonic() if limit is None else limit
+    def call(tool, args, *, timeout=None):
+        remaining = deadline - time.monotonic() if timeout is None else timeout
         if remaining <= 0:
             raise TimeoutError("background wake budget exhausted")
         code, out = q.t3_call(tool, args, timeout=min(remaining, 2))
@@ -274,14 +284,16 @@ def _background_pass(q, rows, now):
             raise ValueError(f"invalid {tool} reply")
         return result
 
+    runner = live_runner(call)
     try:
         with open(q.TICKETS_CONFIG, encoding="utf-8") as handle:
             projects = {cfg["projectId"] for repo, cfg in json.load(handle)["repos"].items()
                         if cfg.get("projectId") and q.merge_mode(repo.lower(), {"ascend": cfg.get("ascend")}) != "ascend"}
         if not projects:
             return actions
-        candidates = call("t3_thread_list", {"allProjects": True, "statuses": ["completed"], "limit": 100,
-                                             "settled": False, "snoozed": False, "includeSubagents": False})["threads"]
+        options = dict(allProjects=True, statuses=["completed"], limit=100, settled=False,
+                       snoozed=False, includeSubagents=False)
+        candidates = (runner.read(**options) if runner else call("t3_thread_list", options))["threads"]
         holds = q.live_holds(rows)
         receipts = q.read_receipts() if holds else {}
         if receipts is None or not isinstance(candidates, list):
@@ -312,9 +324,8 @@ def _background_pass(q, rows, now):
                     continue
                 if any(item["args"].get("threadId") == thread for item in q.load()["items"]):
                     continue
-                report = call("t3_thread_read", {"threadId": thread, "view": "activity", "limit": 100,
-                                                 "maxCharsPerItem": 2048, "runLimit": 1,
-                                                 "beforePosition": ACTIVITY_END})
+                options = dict(view="activity", limit=100, maxCharsPerItem=2048, runLimit=1, beforePosition=ACTIVITY_END)
+                report = runner.read(thread, **options) if runner else call("t3_thread_read", dict(threadId=thread, **options))
                 if report["hasMore"] is not False:
                     raise ValueError("incomplete activity")
                 current = report["thread"]
@@ -330,15 +341,18 @@ def _background_pass(q, rows, now):
                     break
                 message = (f"Continue the previous run. Check the output file for background work ({', '.join(tasks)}). "
                            "If it is still running, wait for the result before carrying on with the current brief.")
-                result = call("t3_thread_send", {"threadId": thread, "mode": "queue",
-                                                 "clientRequestId": key, "message": message})
+                result = (runner.send(thread, message, request_id=key) if runner else
+                          call("t3_thread_send", dict(threadId=thread, mode="queue", clientRequestId=key, message=message)))
                 delivery, continuation = result["delivery"], result["runId"]
                 if delivery not in ("started", "queued") or not isinstance(continuation, str) or not continuation:
                     raise ValueError("invalid continuation reply")
                 sent.add(key)
                 try:
                     if delivery == "queued":
-                        call("t3_queue", {"threadId": thread, "action": "cancel", "queuedRunId": continuation}, limit=1)
+                        if runner:
+                            runner.stop(thread, continuation, queued=True, timeout=1)
+                        else:
+                            call("t3_queue", dict(threadId=thread, action="cancel", queuedRunId=continuation), timeout=1)
                     else:
                         actions.append({"action": BACKGROUND_RESEND, "key": key})
                         journal.emit("backstop_catch", "supervisor_backstop", thread=thread, run=run, action=BACKGROUND_RESEND)
@@ -473,16 +487,24 @@ def _recover(q, pulls, action, key, row, snapshot):
             return action
     if not thread:
         raise RuntimeError("no builder thread to resume")
-    if action != "scope_to_builder" and q.thread_status_or_none(thread) not in q.TERMINAL_STATUSES:
-        return
+    def enqueue(tool, args):
+        q.cmd_start(argparse.Namespace(args=json.dumps(args), title=f"{action} {key}", priority=800, tool=tool,
+                                       action_key=f"supervisor:{action + ':' if pr else ''}{key}"), sync_drain=False)
+
+    runner = live_runner(enqueue, status=q.thread_status_or_none)
+    if action != "scope_to_builder":
+        status = runner.read(thread, status_only=True) if runner else q.thread_status_or_none(thread)
+        if status not in q.TERMINAL_STATUSES:
+            return
     message = f"Resume ticket {repo}#{issue} using its original brief. Check the current state first."
     if action == "scope_to_builder":
         if not (refused := queued.get("scopeHeads", {}).get(key, {}).get("refused")):
             return
         message = f"Scope check refused {key}. Review the ticket scope. Refusal details: {json.dumps(refused)}"
-    q.cmd_start(argparse.Namespace(args=json.dumps({"threadId": thread, "message": message}),
-                                   title=f"{action} {key}", priority=800, tool="t3_thread_send",
-                                   action_key=f"supervisor:{action + ':' if pr else ''}{key}"), sync_drain=False)
+    if runner:
+        runner.send(thread, message)
+    else:
+        enqueue("t3_thread_send", {"threadId": thread, "message": message})
     return action
 def dispatch(q):
     with q.Lock(False, "supervisor.lock") as lock:

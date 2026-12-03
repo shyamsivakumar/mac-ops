@@ -67,27 +67,23 @@ _STATE = threading.local()
 VOLATILE = re.compile(r"\d+ min \(limit \d+\)|running \d+ min")
 # The idle tick count of a stall changes with the tick it is reported on.
 VOLATILE_TICKS = re.compile(r"\d+ ticks")
-# The shift's own records: the mute state lives beside the stall state.
-# The path follows the shift's root, so the command the coordinator runs
-# and the shift that reads the state write the same file.
-MUTE_PATH = os.environ.get("OVERNIGHT_MUTE_STATE")
 
 
-def default_mute_path():
-    """Return the path of the mute state in the shift's own folder.
-
-    The folder is the shift's root, which the installer creates and
-    which `OVERNIGHT_ROOT` or `MAC_OPS_COORDINATOR_DIR` can move."""
-    root = os.environ.get("OVERNIGHT_ROOT")
-    if root:
-        return Path(root).expanduser() / "run" / "mute-state.json"
-    coordinator = os.environ.get("MAC_OPS_COORDINATOR_DIR")
-    if coordinator:
-        return Path(coordinator).expanduser() / ".overnight" / "run" / "mute-state.json"
-    return Path.home() / "Code" / "coordinator" / ".overnight" / "run" / "mute-state.json"
+def default_mute_path(root=None):
+    if root is None:
+        root = os.environ.get("OVERNIGHT_ROOT")
+    if not root:
+        coordinator = os.environ.get("MAC_OPS_COORDINATOR_DIR")
+        root = (Path(coordinator) if coordinator else Path.home() / "Code" / "coordinator") / ".overnight"
+    return Path(root).expanduser() / "run" / "mute-state.json"
 
 
-MUTE_PATH = MUTE_PATH or str(default_mute_path())
+MUTE_PATH = os.environ.get("OVERNIGHT_MUTE_STATE") or str(default_mute_path())
+
+
+def configure(mute_path):
+    global MUTE_PATH
+    MUTE_PATH = str(mute_path)
 
 
 def stamp(now=None):

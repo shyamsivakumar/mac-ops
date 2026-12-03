@@ -138,6 +138,7 @@ the tick) build on the same records.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -1528,23 +1529,22 @@ def cmd_act(args: argparse.Namespace) -> int:
     if lock_fd is None:
         emit(f"overnight: act {args.ref}: {problem or 'another cycle holds the lock'}, so the scheduled pass decides")
         return 1 if problem else 0
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(release_shift_lock, lock_fd)
         if refused():
             return 0
         with open(Path.home() / ".coordinator" / "tickets.json") as handle:
-            lane_driver.CFG = json.load(handle)["repos"]
+            cfg = json.load(handle)["repos"]
         import copy
         full_repos = list(lane_driver.LANE_REPOS)
-        lane_driver.LANE_REPOS = [repo]
-        lane_driver.print = emit
         ledger = lane_driver.load_ledger()
         prior_snapshot = copy.deepcopy(ledger.get("_board_snapshot"))
         prior_pass = ledger.get("_pass")
         lane_driver.PASS_PRS.clear()
         lane_driver.PASS_WORKTREES.clear()
-        try:
-            snap = lane_driver.board_snapshot(ledger, force=True)
-            lane_driver.SNAPSHOT = snap
+        shift = lane_driver.Shift(cfg, [repo], {}, {}, emit, ledger)
+        with lane_driver.lane_shift(shift):
+            snap = lane_driver.refresh_snapshot(ledger, force=True)
             prior_repos = prior_snapshot.get("repos") if isinstance(prior_snapshot, dict) else None
             if (
                 isinstance(prior_repos, dict)
@@ -1568,12 +1568,8 @@ def cmd_act(args: argparse.Namespace) -> int:
                 ledger["_pass"] = prior_pass
             with lane_driver.item_boundary(repo, number, ledger):
                 result = lane_driver.act_on_pr(repo, number, ledger)
-            emit(f"{lane_driver.CFG[repo]['key']:5} {result}" if result else f"overnight: act {args.ref}: nothing to do")
+            emit(f"{cfg[repo]['key']:5} {result}" if result else f"overnight: act {args.ref}: nothing to do")
             lane_driver.save_ledger(ledger)
-        finally:
-            lane_driver.LANE_REPOS = full_repos
-    finally:
-        release_shift_lock(lock_fd)
     return 0
 
 
@@ -1607,10 +1603,7 @@ def shift_cycle(args: argparse.Namespace) -> int:
     now_pt = datetime.now(PT)
     stamp = now_pt.strftime("%Y-%m-%d %H:%M %Z")
     root = report_root(args.root)
-    # The mute for the alarms lives in the shift's own records, beside
-    # the stall state, so a board file the coordinator rewrites cannot
-    # take the mute with it.
-    alarms.MUTE_PATH = str(root / "run" / "mute-state.json")
+    alarms.configure(alarms.default_mute_path(root))
     if now_local.utcoffset() != now_pt.utcoffset():
         emit(
             "overnight: the Mac's clock is not on Pacific time, so the job "
@@ -1717,7 +1710,6 @@ def shift_cycle(args: argparse.Namespace) -> int:
         selected.append(repo)
         mode = "manual-merge" if lane_driver.merge_mode(repo, {}) in ("manual", "ascend") else "allowed"
         emit(f"overnight: lane {repo}: {mode}")
-    lane_driver.LANE_REPOS = selected
     lane_driver.restrict_merge_repos(allowed)
     if args.dry_run:
         emit(f"overnight: {stamp} shift cycle (dry run, read only)")
@@ -1732,13 +1724,14 @@ def shift_cycle(args: argparse.Namespace) -> int:
     from lane_cards import reconcile_queued_decisions
 
     decision_queue = wire_lane_decisions(lane_driver)
-    lane_driver.print = emit
-    # The shift measures the items against the state it kept, so
-    # the pass knows how long each item has been idle.
-    lane_driver.STALL_STATE = load_stall_state(root)
+    stall_state = load_stall_state(root)
+    stall_events = []
     try:
-        lane_driver.main()
-        reconcile_queued_decisions(lane_driver, decision_queue)
+        ledger, config = lane_driver.load_pass_inputs()
+        shift = lane_driver.Shift(config["repos"], selected, {}, stall_state, emit, ledger, stall_events=stall_events)
+        with lane_driver.lane_shift(shift):
+            lane_driver.main(shift, lanes=config.get("lanes"))
+            reconcile_queued_decisions(lane_driver, decision_queue)
         decision_queue.expire()
     finally:
         # The stall records of this pass are written even when the
@@ -1749,11 +1742,11 @@ def shift_cycle(args: argparse.Namespace) -> int:
         # after it was delivered.
         try:
             for line in stall_records(
-                root, lane_driver.STALL_EVENTS, None, lane_driver.STALL_STATE
+                root, stall_events, None, stall_state
             ):
                 emit(f"overnight: {line}")
         finally:
-            save_stall_state(root, lane_driver.STALL_STATE)
+            save_stall_state(root, stall_state)
     write_shift_line(root, "lane pass finished; board reads use the lane snapshot")
     # Part T10: the cycle parks what it cannot decide and logs what
     # it found. A pending request is parked with its exact text and
@@ -1995,10 +1988,7 @@ def run_stall_fixture(args: argparse.Namespace) -> int:
         board = root / "decisions.json"
         if not board.exists():
             write_record(board, json.dumps({"items": []}, indent=1) + "\n")
-        # The mute state belongs to the root the fixture chose, so a
-        # fixture run never writes a synthetic alarm key into the live
-        # state and never reads a live acknowledgement.
-        alarms.MUTE_PATH = str(root / "run" / "mute-state.json")
+        alarms.configure(alarms.default_mute_path(root))
         for line in stall_records(root, events, str(board), state):
             emit(f"wrote {line}")
         save_stall_state(root, state)
@@ -3727,10 +3717,11 @@ def read_live_threads(deadline: float) -> dict:
     return state
 
 
-def resolve_pr_builder(repo, pull, issue, receipts, live, keys, deadline, project_cache, detail_cache, lane_driver) -> tuple[str, int]:
+def resolve_pr_builder(repo, pull, issue, receipts, live, keys, deadline, project_cache, detail_cache, lane_driver, *, cfg=None) -> tuple[str, int]:
     """Find a PR's builder thread by receipt, then live/recent PR branch or linked PR, then title."""
     builder, attempt = builder_thread(receipts, repo, int(issue)) if issue else ("", 0)
-    pid = (lane_driver.CFG.get(repo, {}) if hasattr(lane_driver, "CFG") else {}).get("projectId") or ""
+    settings = getattr(lane_driver, "CFG", {}) if cfg is None else cfg
+    pid = settings.get(repo, {}).get("projectId") or ""
     excl = {v for k, v in (receipts or {}).items() if isinstance(v, str) and k.startswith(("gate:", "vote:", "regate:", "prereview:"))}
     def read_detail(tid: str) -> dict:
         if tid not in detail_cache:
@@ -3947,8 +3938,9 @@ def collect_items(
     budget: dict | None = None,
     *,
     ticket_labels: dict[tuple[str, int], object] | None = None,
+    cfg: dict | None = None,
 ) -> dict:
-    """Return the board's items in the order the shift works them.
+    """Return the ordered board items and the repository configuration used.
 
     This is the one order: `order` prints it and `board` returns it, so
     the day tick and the night shift work the same list. Every pull
@@ -4078,10 +4070,12 @@ def collect_items(
         )
 
     import lane_driver
-    if not lane_driver.CFG:
+    if cfg is None:
         try:
-            with open(config_path()) as _cf: lane_driver.CFG = json.load(_cf).get("repos") or {}
-        except (OSError, ValueError): pass
+            with open(config_path()) as handle:
+                cfg = json.load(handle).get("repos") or {}
+        except (OSError, ValueError):
+            cfg = {}
     project_cache: dict[str, list[dict]] = {}
     detail_cache: dict[str, dict] = {}
     for repo in sorted(allowed):
@@ -4162,7 +4156,7 @@ def collect_items(
                     issue_number = refs_issue(pull.get("body") or "")
                     builder, attempt = resolve_pr_builder(
                         repo, pull, issue_number, receipts, live, keys,
-                        deadline, project_cache, detail_cache, lane_driver,
+                        deadline, project_cache, detail_cache, lane_driver, cfg=cfg,
                     )
                     item["gate"] = {
                         "status": status,
@@ -4329,7 +4323,7 @@ def collect_items(
             issue = int(match.group(1)) if match else 0
         builder, attempt = resolve_pr_builder(
             repo, pull, int(issue) if issue else 0, receipts, live, keys,
-            deadline, project_cache, detail_cache, lane_driver,
+            deadline, project_cache, detail_cache, lane_driver, cfg=cfg,
         )
         gate = item.get("gate") or {}
         if not gate:
@@ -4346,11 +4340,11 @@ def collect_items(
         if unread:
             pull["body"] = re.sub(r"(?m)^Builder check: PASS .*?$", "", pull.get("body") or "")
             pull["statusCheckRollup"] = []
-        build_here = lane_driver.CFG.get(repo, {}).get("build") == "here"
+        build_here = cfg.get(repo, {}).get("build") == "here"
         state, action = lane_driver.pr_action(pull, builder, verdict,
             gate_live=gate.get("threadId") in live["ids"], builder_live=builder in live["ids"],
             repo=repo if (not unread or build_here) else None,
-            scope_failed=lane_driver.scope_refused(repo, number, item["head"], queue_state))
+            scope_failed=lane_driver.scope_refused(repo, number, item["head"], queue_state), cfg=cfg)
         action_reason = state.replace("-", " ")
         ticket_note = ""
         if ticket_labels is not None:
@@ -4395,6 +4389,7 @@ def collect_items(
     split_items.sort(key=order_key)
     unsplit_items.sort(key=order_key)
     return {
+        "cfg": cfg,
         "failing": failing,
         "gate_pass": gate_pass,
         "split": split_items,
@@ -4511,7 +4506,7 @@ def cmd_order(args: argparse.Namespace) -> int:
 
     receipts, receipt_error = read_receipts()
     result = collect_items(
-        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget
+        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget, cfg=cfg.get("repos") or {},
     )
     if result.get("pr_error"):
         emit(f"REFUSED: {result['pr_error']}")
@@ -5791,7 +5786,7 @@ def read_work_items(
         return [], {}, [], "; ".join(problems)
     receipts, _receipt_error = read_receipts()
     result = collect_items(
-        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget
+        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget, cfg=cfg.get("repos") or {},
     )
     if result.get("pr_error"):
         return [], {}, [], str(result["pr_error"])
@@ -5998,7 +5993,8 @@ def cmd_board(args: argparse.Namespace) -> int:
         return 1
     receipts, receipt_error = read_receipts()
     result = collect_items(
-        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget, ticket_labels=ticket_labels
+        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget,
+        ticket_labels=ticket_labels, cfg=cfg.get("repos") or {},
     )
     if result.get("pr_error"):
         emit(f"overnight: REFUSED: {result['pr_error']}", err=True)

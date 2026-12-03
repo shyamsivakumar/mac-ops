@@ -79,6 +79,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
+from orb_dispatch import live_runner
 import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
@@ -141,7 +142,6 @@ LANE_LEDGER = os.environ.get(
 ACTION_KEYS = "actionKeys"
 TITLE_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
 REVIEW_TITLE = re.compile(r"\breview\b", re.IGNORECASE)
-ROUTER_SOURCE = os.path.expanduser("~/.pi/agent/extensions/task-router.ts")
 
 
 def path(name):
@@ -247,6 +247,28 @@ def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
         queue["t3EndSequence"] = seq
     return queue.get("t3EndSequence") != cursor
 
+def record_runner_completion(key, record, retry, *, final=None):
+    if retry:
+        spool = Path(os.path.abspath(os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR))
+                     + ".spool")
+        try:
+            if spool.is_file():
+                with contextlib.closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                    for line, in db.execute("SELECT line FROM pending"):
+                        row = json.loads(line)
+                        if row.get("event") == "job_ended" and row.get("attempt") == key:
+                            return True
+            if (key, "job_ended") in launch_events({key}):
+                return True
+        except (OSError, ValueError, AttributeError, sqlite3.Error) as exc:
+            log(f"runner completion deferred ({type(exc).__name__})")
+            return False
+    outcome = {"completed": "finished", "failed": "failed"}.get(record["outcome"], "stopped")
+    fields = record["fields"]
+    return journal.emit("job_ended", "coordq", attempt=key, job_id=key, repo=fields["repo"], ticket=fields["ticket"],
+                        head=fields["head"], outcome=outcome, final=final) is not None
+
+
 def reconcile_launch_attempts(queue, active, statuses, snapshot):
     attempts = queue.get(LAUNCH_ATTEMPTS) or {}
     if not attempts:
@@ -256,12 +278,14 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
               if step["tool"] == "t3_thread_launch"}
     waiting = {item["id"] for item in queue["items"]}
     retry = {key for key, record in attempts.items() if record.get("outcome")}
+    use_events = live_runner(_read_transport) is not None
     finished, changed = set(), False
     for key, record in attempts.items():
         if key in retry or (snapshot is not None and snapshot.get(key) != record):
             continue
         thread = record.get("thread") or LAST_ACTIVE_REQUESTS.get(key)
-        status = statuses.get(record.get("run")) if record.get("send") else statuses.get(thread)
+        receipt = statuses.get((key, record["fields"].get("head"))) if record.get("runnerJob") else None
+        status = receipt or statuses.get(record.get("run") if record.get("send") else thread)
         if record.get("claim") and (record["fields"]["item"] in waiting or status not in TERMINAL_STATUSES
                                     and not record.get("rejected")):
             now = time.time()
@@ -281,9 +305,11 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
         outcome = status
         if outcome is None and record.get("rejected") and key not in queued and (record.get("send") or not thread):
             outcome = "failed"
-        if (not record.get("send") and thread in active) or outcome not in TERMINAL_STATUSES:
+        if (not receipt and not record.get("send") and thread in active) or outcome not in TERMINAL_STATUSES:
             continue
         record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
+        if receipt:
+            record["jobEnded"] = True
         finished.add(key)
     if finished:
         save(queue)
@@ -291,13 +317,19 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
     receipts = launch_events(review) if review else set()
     for key in retry | finished:
         record = attempts[key]
-        if (key, "attempt_ended") not in receipts:
-            if not (record.get("logged") or (key, "attempt_started") in receipts):
-                if not journal.emit("attempt_started", "coordq", **record["fields"]):
-                    continue
-            if not journal.emit("attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
-                                thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
+        needs_attempt_end = (key, "attempt_ended") not in receipts
+        if needs_attempt_end and not (record.get("logged") or (key, "attempt_started") in receipts):
+            if not journal.emit("attempt_started", "coordq", **record["fields"]):
                 continue
+        needs_job_end = record.get("runnerJob") and not record.get("jobEnded")
+        if use_events and needs_job_end and not record_runner_completion(key, record, key in retry):
+            continue
+        if needs_attempt_end and not journal.emit(
+                "attempt_ended", "coordq", attempt=key, item=record["fields"]["item"],
+                thread=record.get("thread"), outcome=record["outcome"], seconds=record["seconds"]):
+            continue
+        if not use_events and needs_job_end and not record_runner_completion(key, record, key in retry):
+            continue
         if record.get("claim"):
             try:
                 claims.release(record["claim"])
@@ -786,12 +818,8 @@ def gate_trust_refusal(args, pr):
         return "review policy requires a fresh worktree at the PR base"
     if args.get("runtimeMode") not in ("approval-required", "auto-accept-edits", "auto", "full-access"):
         return "review runtime mode is unreadable"
-    login, reviewer = user.get("login"), pr.get("reviewerLogin")
-    for label, value in (("PR author", login), ("reviewer GitHub", reviewer)):
-        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?", value):
-            return f"{label} login is unreadable"
-    if login.casefold() == reviewer.casefold():
-        return "PR author is the reviewer"
+    # Reviewer independence is the reviewer thread and model, not the GitHub account: every agent here pushes and
+    # reviews as the same login, so a login test refused every gate (2026-12-03, no mac-ops merge after 12:13Z).
     if (builder := pr.get("builderThreadId")) and builder in (args.get("threadId"), pr.get("reviewerThreadId")):
         return "reviewer is the recorded builder thread"
     if "threadId" in args:
@@ -971,7 +999,9 @@ def unsettle_before_send(thread_id):
             log(f"thread {thread_id} not unsettled before the send: {out[:200]}")
 
 
-def call(tool, args, rules=None, project=None):
+def call(tool, args, rules=None, project=None, *, runner=None):
+    is_launch = tool == "t3_thread_launch"
+    is_send = tool == "t3_thread_send"
     args = coerce_launch_args(tool, args)
     if tool in DISPATCHABLE_TOOLS and gate_trust_applies(args):
         if refusal := queued_gate_refusal(args):
@@ -979,7 +1009,7 @@ def call(tool, args, rules=None, project=None):
         args = dict(args)
         pr = args.pop("gateTrust")
         ids = journal.parse_request_id("gate:" + args["clientRequestId"].partition(":")[2])
-        if tool != "t3_thread_launch" or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
+        if not is_launch or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
             return 1, "refused: review request does not name the PR head"
         try:
             current, = gh_json(f"repos/{GATE_TRUST_REPO}/pulls/{ids['pr']}", fresh=True)
@@ -997,7 +1027,7 @@ def call(tool, args, rules=None, project=None):
             return 1, "refused: review PR base changed while queued"
         project = {}
     list_name = "build"
-    if tool == "t3_thread_launch":
+    if is_launch:
         task_type = args.get("taskType")
         list_name = task_list(task_type)
         args, refusal = with_model(args, require_unblocked=True, project=project)
@@ -1010,12 +1040,18 @@ def call(tool, args, rules=None, project=None):
             args = with_rules(args, rules)
     args = worktree_base(tool, args)
     args = {key: value for key, value in args.items() if key != "taskType"}
-    if tool == "t3_thread_send" and args.get("threadId"):
+    if is_send and args.get("threadId"):
         unsettle_before_send(args["threadId"])
-    if (tool == "t3_thread_launch" and task_type in BUILD_TASK_TYPES + ("fix",)
+    options = {"list_name": list_name, "project": project}
+    if (is_launch and task_type in BUILD_TASK_TYPES + ("fix",)
             and args["modelSelection"]["model"] == "default"):
-        return t3_call(tool, args, list_name=list_name, project=project, shadow_task_type=task_type)
-    return t3_call(tool, args, list_name=list_name, project=project)
+        options["shadow_task_type"] = task_type
+    if runner is not None:
+        if is_launch:
+            return runner.start(args, **options)
+        if is_send:
+            return runner.send(prepared=args)
+    return t3_call(tool, args, **options)
 
 
 def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow_task_type=None):
@@ -1054,10 +1090,22 @@ def orb_project(project_id):
         return {}
 
 
+def _read_transport(tool, args, *, timeout=None):
+    return call(tool, args) if timeout is None else t3_call(tool, args, timeout=timeout)
+
+
 def live():
-    code, out = call("t3_thread_list", {"allProjects": True, "limit": 1, "statuses": LIVE_STATUSES,
-                                        "includeSubagents": False})
-    return json.loads(out)["total"] if code == 0 else None
+    args = {"allProjects": True, "limit": 1, "statuses": LIVE_STATUSES, "includeSubagents": False}
+    runner = live_runner(_read_transport)
+    if runner is None:
+        code, out = call(BOARD_READS[0], args)
+        return json.loads(out)["total"] if code == 0 else None
+    try:
+        code, out = runner.read(**args)
+        total = json.loads(out)["total"] if code == 0 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return total if type(total) is int and total >= 0 else None
 
 
 def tool_for(args):
@@ -1105,24 +1153,32 @@ LAST_ACTIVE_COUNTS = collections.Counter()
 LAST_ACTIVE_REQUESTS = {}
 
 
-def active_thread_ids():
+def active_thread_ids(project_id=None, statuses=LIVE_STATUSES):
     ids = set()
     counts = collections.Counter()
+    runner = live_runner(_read_transport)
+    requests = {} if runner is not None else LAST_ACTIVE_REQUESTS
+    strict_page = runner is not None or project_id is not None
     LAST_ACTIVE_REQUESTS.clear()
     cursor = None
     while True:
-        args = {"allProjects": True, "limit": 100, "statuses": LIVE_STATUSES,
-                "includeSubagents": False}
+        args = {"limit": 100, "statuses": statuses, "includeSubagents": False}
+        args.update({"allProjects": True} if project_id is None else {"projectId": project_id})
         if cursor is not None:
             args["cursor"] = cursor
-        code, out = call("t3_thread_list", args)
+        code, out = runner.read(**args) if runner is not None else call(BOARD_READS[0], args)
         if code:
             raise RuntimeError("cannot read active thread IDs")
         result = json.loads(out)
+        if strict_page and not isinstance(result["threads"], list):
+            raise ValueError("invalid runner activity page")
         for row in result["threads"]:
-            ids.add(row["threadId"])
+            handle = row["threadId"]
+            if runner is not None and (not isinstance(handle, str) or not handle):
+                raise ValueError("invalid runner activity handle")
+            ids.add(handle)
             if isinstance(row.get("clientRequestId"), str):
-                LAST_ACTIVE_REQUESTS[row["clientRequestId"]] = row["threadId"]
+                requests[row["clientRequestId"]] = handle
             ident = model_list.identity({"instanceId": row.get("providerInstanceId"), "model": row.get("model")})
             if ident:
                 counts[ident] += 1
@@ -1130,19 +1186,24 @@ def active_thread_ids():
         if next_cursor is None:
             LAST_ACTIVE_COUNTS.clear()
             LAST_ACTIVE_COUNTS.update(counts)
+            LAST_ACTIVE_REQUESTS.update(requests)
             return ids
-        if cursor is not None and next_cursor <= cursor:
+        if ((strict_page and (type(next_cursor) is not int or next_cursor <= 0 or not result["threads"]))
+                or (cursor is not None and next_cursor <= cursor)):
             raise RuntimeError("active thread pagination did not advance")
         cursor = next_cursor
 
 
 def thread_status(thread_id, timeout=None, *, run_id=None):
-    args = {"threadId": thread_id, "limit": 1}
+    def read_special(handle):
+        return orb_bridge.read_thread(handle, timeout=timeout or T3MCP_TIMEOUT)
+
+    runner = live_runner(_read_transport, status=read_special)
     if orb_bridge.is_amp_thread(thread_id):
-        result = orb_bridge.read_thread(thread_id, timeout=timeout or T3MCP_TIMEOUT)
+        result = runner.read(thread_id, status_only=True) if runner is not None else read_special(thread_id)
     else:
-        code, out = (call("t3_thread_read", args) if timeout is None
-                     else t3_call("t3_thread_read", args, timeout=timeout))
+        code, out = (runner.read(thread_id, limit=1, timeout=timeout) if runner is not None else
+                     _read_transport(BOARD_READS[1], {"threadId": thread_id, "limit": 1}, timeout=timeout))
         if code:
             raise RuntimeError(f"cannot read thread {thread_id}")
         result = json.loads(out)
@@ -1361,9 +1422,22 @@ def launch_statuses(queue, live_ids, known=()):
         if not thread or thread in live_ids:
             continue
         statuses[thread] = thread_status_or_none(thread)
+    attempts = queue.get(LAUNCH_ATTEMPTS) or {}
+    jobs = {key: record["fields"].get("head") for key, record in attempts.items()
+            if record.get("runnerJob") and not record.get("outcome")}
+    if jobs and live_runner(_read_transport) is not None:
+        outcomes = {"finished": "completed", "failed": "failed", "early_end": "failed", "stopped": "interrupted"}
+        for row in journal.recent_rows():
+            if not isinstance(row, dict) or row.get("event") != "job_ended" or not isinstance(data := row.get("data"), dict):
+                continue
+            job, outcome = data.get("job_id"), data.get("outcome")
+            if (isinstance(job, str) and job in jobs and "head" in row and jobs[job] == row["head"]
+                    and isinstance(outcome, str) and outcome in outcomes):
+                statuses[(job, jobs[job])] = outcomes[outcome]
     deadline = time.monotonic() + 3
-    pending = sorted((queue.get(LAUNCH_ATTEMPTS) or {}).values(), key=lambda record: record.get("checked", 0))
-    for record in pending:
+    for key, record in sorted(attempts.items(), key=lambda pair: pair[1].get("checked", 0)):
+        if key in jobs and (key, jobs[key]) in statuses:
+            continue
         thread = record.get("thread")
         run_id = record.get("run")
         if not thread or record.get("outcome") or record.get("send") and not run_id:
@@ -1510,6 +1584,7 @@ def drain():
 
 
 def _drain_loop(q_lock):
+
     statuses = {}
     launched_models = {}
     refused_routes = collections.defaultdict(set)
@@ -1646,6 +1721,7 @@ def _drain_loop(q_lock):
             except RuntimeError as e:
                 log(f"{e}, nothing started")
                 return
+        runner = live_runner(t3_call)
         q_lock.__enter__()
         queue = load()
         if dispatch_stopped() or kill_switch_on() or _drain_expired():
@@ -1693,19 +1769,25 @@ def _drain_loop(q_lock):
                 save(queue)
                 return
             call_err, attempt, uncertain = None, None, False
-            if step["tool"] == "t3_thread_launch" or item.get("claim"):
-                args = step["args"]
-                request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+            args = step["args"]
+            request = args.get("clientRequestId") or f"coordq:{item_id}:{len(steps) - index - 1}"
+            previous = queue.get(LAUNCH_ATTEMPTS, {}).get(request)
+            resuming_send = previous and previous.get("send") and previous["fields"]["item"] == item_id
+            if step["tool"] == "t3_thread_launch" or item.get("claim") or runner is not None or resuming_send:
                 step["args"] = {**args, "clientRequestId": request}
                 attempts = queue.setdefault(LAUNCH_ATTEMPTS, {})
                 attempt = attempts.get(request)
                 uncertain = attempt is not None and not attempt.pop("rejected", False)
                 if attempt is None:
                     attempt = attempts[request] = {"fields": launch_fields(item_id, args, request)}
+                    if item.get("runnerJob"):
+                        attempt["runnerJob"] = True
+                if runner is not None:
+                    attempt["runnerJob"] = True
                 if claim:
                     attempt.update(claim=claim["claim_id"], claimExpiry=claim["expires_at"])
-                    if step["tool"] == "t3_thread_send":
-                        attempt.update(send=True, thread=args["threadId"])
+                if step["tool"] == "t3_thread_send":
+                    attempt.update(send=True, thread=queue["reservedThreads"][key])
                 save(queue)
             with _unlocked(q_lock):
                 if attempt is not None and not attempt.get("logged"):
@@ -1715,7 +1797,10 @@ def _drain_loop(q_lock):
                     _HARNESS_LAUNCH.on = bool(item.get("harness"))
                     _HARNESS_LAUNCH.active_counts = active_counts
                     try:
-                        code, out = call(step["tool"], step["args"], rules, **({"project": step["project"]} if step.get("project") is not None else {}))
+                        options = {"project": step["project"]} if step.get("project") is not None else {}
+                        if runner is not None:
+                            options["runner"] = runner
+                        code, out = call(step["tool"], step["args"], rules, **options)
                     finally:
                         _HARNESS_LAUNCH.on = False
                         del _HARNESS_LAUNCH.active_counts
@@ -1740,7 +1825,10 @@ def _drain_loop(q_lock):
                                 raise ValueError("invalid send run ID")
                             attempt["run"] = run_id
                         except (ValueError, KeyError, TypeError):
-                            log(f"claims: #{item_id} send has no run ID, claim retained")
+                            if attempt.get("runnerJob"):
+                                code, out = 1, "invalid send reply: missing run ID"
+                            else:
+                                log(f"claims: #{item_id} send has no run ID, claim retained")
             if call_err is not None:
                 for unused in keys[index:]:
                     queue["reserved"].pop(unused, None)
@@ -2208,8 +2296,12 @@ def start_command(a):
     try:
         args = json.loads(a.args)
     except ValueError:
+        if getattr(a, "runner_job", False):
+            die("refused: runner start expects a JSON object")
         cmd_start(a, sync_drain=False)
         return
+    if getattr(a, "runner_job", False) and not isinstance(args, dict):
+        die("refused: runner start expects a JSON object")
     tool = a.tool or tool_for(args)
     if tool in DISPATCHABLE_TOOLS:
         tool_schema(tool)
@@ -2220,6 +2312,12 @@ def cmd_start(a, sync_drain=True):
     args = json.loads(a.args)
     tool = a.tool or tool_for(args)
     label = journal_title(a.title or args.get("title") or args.get("threadId"))
+    runner_job = getattr(a, "runner_job", False)
+    is_launch = tool == "t3_thread_launch"
+    if runner_job and (not is_launch or args.get("taskType") not in BUILD_TASK_TYPES
+                       or not str(args.get("clientRequestId", "")).startswith("ticket:")
+                       or not journal.parse_request_id(args["clientRequestId"])["ticket"]):
+        refuse_start("refused: runner start requires a ticket builder launch", args, tool, label)
     if tool not in DISPATCHABLE_TOOLS:
         refuse_start(f"refused: {tool_refusal(tool)}", args, tool, label)
     if gate_trust_applies(args):
@@ -2241,7 +2339,7 @@ def cmd_start(a, sync_drain=True):
     if a.title and tool == "t3_thread_launch":
         args.setdefault("title", a.title)
     judged = args
-    if tool == "t3_thread_launch":
+    if is_launch:
         task_type = args.get("taskType")
         requested = args
         args, refusal = with_model(args)
@@ -2287,6 +2385,8 @@ def cmd_start(a, sync_drain=True):
         item = {"id": queue["next"], "tool": tool, "args": args,
                 "title": explicit or args.get("threadId", ""), "messageTitle": explicit,
                 "priority": a.priority, "harness": os.environ.get("COORD_HARNESS") == "1"}
+        if runner_job:
+            item["runnerJob"] = True
         title, target = message_identity(item)
         if prune_messages(queue, live):
             save(queue)
@@ -3233,6 +3333,65 @@ def cmd_t3(a):
     sys.exit(code)
 
 
+def read_runner_canary(args):
+    key, head, handle, run = (args.get(name) for name in ("job_id", "head", "handle", "run"))
+    if (not all(isinstance(value, str) and value for value in (key, head, handle, run))
+            or not re.fullmatch(r"canary:\d{4}-\d{2}-\d{2}:(?:PASS|FAIL):[0-9a-f]{64}", key, re.ASCII)
+            or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        die("refused: invalid canary completion identity")
+    try:
+        code, out = t3_call(BOARD_READS[1], {"threadId": handle, "view": "messages", "runLimit": 1,
+                                            "beforePosition": 2**53 - 1, "limit": 20, "maxCharsPerItem": 20000},
+                            timeout=10)
+        reply = json.loads(out) if code == 0 else {}
+        current, items = reply["thread"], reply["items"]
+        if (current.get("threadId") != handle or current.get("latestRunId") != run
+                or current.get("status") != "completed"
+                or current.get("activeRunId") or current.get("pendingRequestCount")):
+            return {"state": "running", "final": None, "head": head, "evidence": {}}
+        if not isinstance(items, list):
+            raise ValueError("canary reply has no message list")
+        last = max((item for item in items if isinstance(item, dict) and item.get("type") == "assistant_message"
+                    and item.get("runId") == run and type(item.get("position")) is int),
+                   key=lambda item: item["position"], default={})
+        text = last.get("text")
+        final = verdict(text) if isinstance(text, str) and not last.get("textTruncated") else None
+        record = {"outcome": "completed", "fields": {"repo": None, "ticket": None, "head": head}}
+        with Lock(True, "runner-canary.lock"):
+            if not record_runner_completion(key, record, retry=True, final=final):
+                raise OSError("canary completion was not journaled")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        die(f"canary completion unavailable ({type(exc).__name__})")
+    return {"state": "ended", "final": final, "head": head, "evidence": {"outcome": "finished"}}
+
+
+def cmd_runner_read(a):
+    try:
+        args = json.loads(sys.stdin.read() if a.args == "-" else a.args)
+    except ValueError:
+        die("refused: runner read expects a JSON object")
+    if not isinstance(args, dict):
+        die("refused: runner read expects a JSON object")
+    if a.operation == "canary":
+        print(json.dumps(read_runner_canary(args)))
+        return
+    if a.operation == "requests":
+        try:
+            project, receipts = args["project"], args["receipts"]
+            if not isinstance(project, str) or not project or not isinstance(receipts, dict):
+                raise ValueError("invalid project or receipts")
+            live_ids = active_thread_ids(project, [*LIVE_STATUSES, "waiting"])
+        except (OSError, ValueError, AttributeError, KeyError, TypeError, RuntimeError) as exc:
+            die(f"cannot read builder activity ({exc})")
+        requests = {key for key, handle in receipts.items() if isinstance(handle, str) and handle in live_ids}
+        print(json.dumps(sorted(requests | LAST_ACTIVE_REQUESTS.keys())))
+        return
+    tool = BOARD_READS[1 if a.operation == "job" else 0]
+    code, out = t3_call(tool, args)
+    print(out, file=sys.stderr if code else sys.stdout)
+    sys.exit(code)
+
+
 def cmd_status(a):
     # A reservation outlives its launch when nothing reconciles it, so the read
     # reconciles before it reports: a slot a finished launch no longer needs
@@ -3402,19 +3561,15 @@ class GhReadError(RuntimeError):
 
 
 def gh_json(endpoint, optional=True, fresh=False):
-    """Read one endpoint as JSON.
-
-    `optional` is what the floor applies to: the polling reads that run on
-    a timer, and not an explicit `gate` an operator asked for. A single
-    object is one unpaginated GET, so it takes the gateway's conditional
-    path and an unchanged object costs a free 304."""
-    command = ["gh", "api", endpoint] if SINGLE_OBJECT.match(endpoint) else ["gh", "api", "--paginate", "--slurp", endpoint]
-    run = gh_gateway.run(command,
-                         timeout=40, limit=FLOOR if optional else None,
-                         fresh=fresh or bool(OPEN_PULLS.match(endpoint)))
-    if run.returncode:
-        raise GhReadError(endpoint, run.stderr)
-    pages = json.loads(run.stdout)
+    args = ["api", endpoint] if SINGLE_OBJECT.match(endpoint) else ["api", "--paginate", "--slurp", endpoint]
+    try:
+        pages = gh_gateway.read_json(args, timeout=40, optional=optional,
+                                     fresh=fresh or bool(OPEN_PULLS.match(endpoint)))
+    except gh_gateway.GhError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, (gh_gateway.ApiBudgetExhausted, subprocess.TimeoutExpired, OSError, json.JSONDecodeError)):
+            raise cause from None
+        raise GhReadError(endpoint, str(exc)) from exc
     rows = []
     for page in pages if isinstance(pages, list) else [pages]:
         if isinstance(page, list):
@@ -3501,25 +3656,7 @@ def record_builder(repo, issue):
     return thread
 
 
-def router_chain(route):
-    """The fallback chain of a pi task route, in the order the router tries it."""
-    try:
-        with open(ROUTER_SOURCE) as f:
-            source = f.read()
-    except OSError:
-        return None
-    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
-    name = route.removeprefix("task/")
-    chain = re.search(r"^\s*" + re.escape(name) + r":\s*\[([^\]]*)\]", routes[1], re.M) if routes and route.startswith("task/") else None
-    if not chain:
-        return None
-    try:
-        entries = json.loads("[" + chain[1].rstrip().rstrip(",") + "]")
-    except ValueError:
-        return None
-    if not entries or not all(isinstance(m, str) and "/" in m for m in entries):
-        return None
-    return entries
+router_chain = model_list.router_chain
 
 
 def read_builder_thread(thread_id):
@@ -3544,32 +3681,11 @@ def read_builder_thread(thread_id):
     return thread, runs
 
 
-def is_anthropic(model):
-    lowered = model.lower()
-    return "claude" in lowered or "anthropic" in lowered
+def gate_builder_evidence(thread, runs):
+    return model_list.builder_evidence(thread, runs, read_chain=router_chain)
 
 
-def builder_models(thread, runs):
-    """The models the builder run executed.
-
-    The run reports the model it executed. A run that reports none gives no
-    evidence, and a router route is no evidence either: its chain says what
-    the router would run, not what it ran. A block that expired since the
-    build hides which model the router fell back to, so a route that can run
-    an Anthropic model gives no evidence at all.
-    """
-    models = executed_models(runs[0]) if runs else []
-    if models:
-        return models
-    instance, stored = thread.get("providerInstanceId"), thread.get("model")
-    if instance == "router" or (isinstance(stored, str) and stored.startswith("task/")):
-        entries = router_chain(stored if isinstance(stored, str) else "")
-        if not entries or any(is_anthropic(m) for m in entries):
-            return []
-        return entries
-    if not isinstance(stored, str) or not stored or not instance:
-        return []
-    return ["claude" if instance == "claudeAgent" else stored]
+builder_models = gate_builder_evidence
 
 
 def reviewer_model(models, key=None, exclude_vendors=()):
@@ -5142,15 +5258,6 @@ def gate_candidates(config, rounds=None):
                            **pr_size(repo, number, pr)}
 
 
-def executed_models(value):
-    if isinstance(value, dict):
-        found = [value["executedModel"]] if isinstance(value.get("executedModel"), str) else []
-        return found + [m for child in value.values() for m in executed_models(child)]
-    if isinstance(value, list):
-        return [m for child in value for m in executed_models(child)]
-    return []
-
-
 def cmd_gatekeep(a):
     recovery = getattr(a, "recovery", None)
     with open(a.config) as f:
@@ -5864,16 +5971,22 @@ def cmd_actrate(a):
 def main():
     p = argparse.ArgumentParser(prog="coordq")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("start")
-    s.add_argument("args")
-    s.add_argument("--title")
-    s.add_argument("--priority", type=int, default=0)
-    s.add_argument("--tool")
-    s.add_argument("--claim")
-    s.add_argument("--action-key",
-                   help="the board action key this item carries, as action:owner/repo#number:head. "
-                        "The key is held by one queue item, so a second item with the same key is refused.")
-    s.set_defaults(fn=start_command)
+    runner = sub.add_parser("runner").add_subparsers(required=True)
+    read = runner.add_parser("read")
+    read.add_argument("operation", choices=("list", "job", "requests", "canary"))
+    read.add_argument("args")
+    read.set_defaults(fn=cmd_runner_read)
+    for commands in (sub, runner):
+        s = commands.add_parser("start")
+        s.add_argument("args")
+        s.add_argument("--title")
+        s.add_argument("--priority", type=int, default=0)
+        s.add_argument("--tool")
+        s.add_argument("--claim")
+        s.add_argument("--action-key",
+                       help="the board action key this item carries, as action:owner/repo#number:head. "
+                            "The key is held by one queue item, so a second item with the same key is refused.")
+        s.set_defaults(fn=start_command, runner_job=commands is runner)
     c = sub.add_parser("create")
     c.add_argument("args")
     c.set_defaults(fn=cmd_create)

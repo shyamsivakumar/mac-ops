@@ -10,11 +10,11 @@ import journal as _journal
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
-        CFG, DRY, FINDING_CLASSES, OVER_CAP_FILES, OVER_CAP_LINES, QUEUE,
+        CFG, COORDQ, DRY, FINDING_CLASSES, OVER_CAP_FILES, OVER_CAP_LINES, QUEUE,
         RECEIPTS, SIZE_BLOCKER, SNAPSHOT, api_json_pages, complete_pass, gate_policy,
         gate_score, gate_vote, issue_record, journal, journal_once, json,
         last_reply, open_prs, os, publish_decision, re, read_json,
-        read_thread, read_verdict, reply_updated_at, settle_dead_run, subprocess, thread_missing,
+        read_thread, read_verdict, reply_updated_at, run, settle_dead_run, subprocess, thread_gone, thread_missing,
         time,
     )
 
@@ -42,8 +42,9 @@ def gatekeep_gave_up(repo, number, head):
     return isinstance(state, dict) and bool(state.get("givenUp"))
 
 
-def gate_in_flight(thread_id):
-    status = (read_thread({"threadId": thread_id, "limit": 1}, {}).get("thread") or {}).get("status")
+def gate_in_flight(thread_id, reader=None):
+    from lane_merge import job_query
+    status = ((reader or read_thread)(job_query(thread_id), {}).get("thread") or {}).get("status")
     return status in ("running", "queued", "starting", "preparing")
 
 
@@ -295,8 +296,16 @@ def second_pass(reply, repo, number, head, thread, ledger):
     return scored
 
 
-def vote_wait_start(finished, key, ledger):
-    stamps = [e for e in (gate_vote.replied_epoch(reply_updated_at(t)) for t in finished) if e is not None]
+def vote_wait_start(finished, key, ledger, reader=None):
+    from lane_merge import job_query
+
+    def updated_at(thread):
+        if reader is None:
+            return reply_updated_at(thread)
+        items = reader(job_query(thread, 80, view="messages", maxCharsPerItem=1), {}).get("items") or []
+        return next((item.get("updatedAt") for item in reversed(items) if item.get("type") == "assistant_message"), None)
+
+    stamps = [e for e in (gate_vote.replied_epoch(updated_at(t)) for t in finished) if e is not None]
     if stamps:
         return min(stamps)
     if f"vote-wait:{key}" not in ledger and not DRY:
@@ -305,6 +314,8 @@ def vote_wait_start(finished, key, ledger):
 
 
 def gate_verdict(repo, number, head, base, ledger):
+    from lane_merge import job_query, runner_reader
+
     receipts = json.load(open(RECEIPTS)) if os.path.exists(RECEIPTS) else {}
     key = f"gate:{repo}#{number}:{head}"
     launched = receipts.get(key)
@@ -315,10 +326,19 @@ def gate_verdict(repo, number, head, base, ledger):
     gate = {"threadId": current}
     ballots = [current, *[thread for thread in voters if thread != current]]
     waiting = not launched or len(ballots) < receipts.get(f"voters:{current}", 1)
-    unfinished = [thread for thread in ballots if gate_in_flight(thread)]
+    runner_read = runner_reader(run, COORDQ, thread_gone)
+    read = runner_read or read_thread
+
+    def in_flight(thread):
+        return gate_in_flight(thread, read) if runner_read else gate_in_flight(thread)
+
+    def missing(thread):
+        return read(job_query(thread), None) is None if runner_read else thread_missing(thread)
+
+    unfinished = [thread for thread in ballots if in_flight(thread)]
     finished = [thread for thread in ballots if thread not in unfinished]
     voted = len(ballots) > 1 or waiting
-    if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger))):
+    if (unfinished or waiting) and not (voted and finished and gate_vote.overdue(vote_wait_start(finished, key, ledger, runner_read))):
         return "running", gate, ""
 
     def passes(text):
@@ -334,22 +354,22 @@ def gate_verdict(repo, number, head, base, ledger):
     writes_tests = gate_policy.gate_writes_tests(repo, CFG.get(repo, {}))
 
     def review_reply(thread):
-        if not writes_tests:
+        if not writes_tests and not runner_read:
             return last_reply(thread)
-        query = {"threadId": thread, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}
-        items = read_thread(query, {}).get("items") or []
+        query = job_query(thread, 80, view="messages", maxCharsPerItem=12000)
+        items = read(query, {}).get("items") or []
         item = next((i for i in reversed(items)
                      if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}), {})
         item_id, offset, pieces = item.get("itemId"), 0, []
         for _ in range(12):
             pieces.append(item.get("text") or item.get("message") or "")
-            if not item.get("textTruncated"):
+            if not writes_tests or not item.get("textTruncated"):
                 return "".join(pieces).rstrip()
             next_offset = item.get("nextTextOffset")
             if not item_id or type(next_offset) is not int or next_offset <= offset:
                 break
             offset = next_offset
-            pages = read_thread({**query, "itemId": item_id, "textOffset": offset, "limit": 1}, {}).get("items") or []
+            pages = read({**query, "itemId": item_id, "textOffset": offset, "limit": 1}, {}).get("items") or []
             if not pages or pages[0].get("itemId") != item_id:
                 break
             item = pages[0]
@@ -367,7 +387,7 @@ def gate_verdict(repo, number, head, base, ledger):
     if primary == "FAIL" and not passes(reply):
         # Voters that went away are not a FAIL: the record this lane wrote
         # for this exact head and base is what it merged on.
-        row = recorded(current) if voted and not any(reports) and thread_missing(current) else None
+        row = recorded(current) if voted and not any(reports) and missing(current) else None
         if not row:
             return "FAIL", gate, reply
         gate, reply = {"threadId": row["thread"] or current}, row["reply"]
@@ -375,11 +395,11 @@ def gate_verdict(repo, number, head, base, ledger):
         return "SPLIT", gate, reply
 
     if not passes(reply):
-        finished = next((t for t in others if not gate_in_flight(t) and passes(review_reply(t))), None)
+        finished = next((t for t in others if not in_flight(t) and passes(review_reply(t))), None)
         if finished is None:
             # The thread died after it passed: the journal row for this head
             # is the verdict the lane itself read and merged on.
-            row = recorded(current) if thread_missing(current) else None
+            row = recorded(current) if missing(current) else None
             if not row:
                 return "none", gate, reply
             gate, reply = {"threadId": row["thread"] or current}, row["reply"]
@@ -390,7 +410,7 @@ def gate_verdict(repo, number, head, base, ledger):
     if receipts.get(f"base:{current}") != base:
         return "absent", None, ""
     for thread in others:
-        if gate_in_flight(thread):
+        if in_flight(thread):
             return "running", {"threadId": thread}, ""
     if any(read_verdict(review_reply(thread))[0] in ("FAIL", "CONFLICT") and not passes(review_reply(thread)) for thread in others):
         return "SPLIT", gate, reply

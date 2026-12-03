@@ -455,6 +455,12 @@ def run_judge_canary(day):
     from lane_driver import COORDQ, Path, gate_policy, journal, json, publish_decision, re, subprocess
     from lane_verdict import read_rows
     import route
+    import tickets_config
+
+    try:
+        use_runner = tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError):
+        use_runner = False
 
     read_failure = (OSError, ValueError, RecursionError, subprocess.SubprocessError)
 
@@ -478,14 +484,17 @@ def run_judge_canary(day):
                         for key in ("repo", "head", "ticket_text", "diff"))
                 and re.fullmatch(r"[0-9a-f]{40}", seed["head"]) and len(seed["ticket_text"] + seed["diff"]) < 119000)
 
-    def canary_t3(tool, timeout=15, **args):
+    def canary_call(*command, timeout=15, **args):
         try:
-            reply = json.loads(subprocess.check_output([COORDQ, "t3", tool, "-"],
+            reply = json.loads(subprocess.check_output([COORDQ, *command, "-"],
                                                       input=json.dumps(args).encode(), timeout=timeout,
                                                       stderr=subprocess.DEVNULL))
         except read_failure:
             return {}
         return reply if isinstance(reply, dict) and not reply.get("error") else {}
+
+    def canary_t3(tool, **args):
+        return canary_call("t3", tool, **args)
 
     def review_seed(seed, selection):
         identity = json.dumps([seed["repo"], seed["pr"], seed["head"], seed["known"], selection], sort_keys=True)
@@ -500,11 +509,19 @@ def run_judge_canary(day):
         if not isinstance(thread, dict) or not isinstance(thread_id := thread.get("threadId"), str) or not thread_id:
             return None, None
         run_id = launched.get("runId") or thread.get("latestRunId")
-        run = canary_t3("t3_thread_wait", timeout=58, threadId=thread_id, runId=run_id, timeoutMs=50000)
+        target = {"threadId": thread_id}
+        run = canary_t3("t3_thread_wait", timeout=58, runId=run_id, timeoutMs=50000, **target)
         try:
             if not run_id or run.get("runId") != run_id or run.get("status") != "completed" or run.get("timedOut"):
                 return thread_id, None
-            reply = canary_t3("t3_thread_read", threadId=thread_id, view="messages", limit=20, maxCharsPerItem=20000)
+            if use_runner:
+                head = seed["head"]
+                query = dict(job_id=request, head=head, handle=thread_id, run=run_id)
+                reply = (canary_call("runner", "read", "canary", **query)
+                         or canary_call("runner", "read", "canary", **query))
+                final = reply.get("final") if reply.get("state") == "ended" and reply.get("head") == head else None
+                return thread_id, final
+            reply = canary_t3("t3_thread_read", view="messages", limit=20, maxCharsPerItem=20000, **target)
             items = reply.get("items")
             current = reply.get("thread")
             if not isinstance(current, dict) or current.get("latestRunId") != run["runId"] or not isinstance(items, list):
@@ -515,8 +532,8 @@ def run_judge_canary(day):
             return thread_id, gate_policy.verdict(text) if isinstance(text, str) and not last.get("textTruncated") else None
         finally:
             if run.get("status") not in ("completed", "failed", "cancelled", "interrupted"):
-                canary_t3("t3_thread_interrupt", threadId=thread_id, runId=run_id, reason="Judge canary wait ended")
-            canary_t3("t3_thread_organize", threadId=thread_id, action="archive")
+                canary_t3("t3_thread_interrupt", runId=run_id, reason="Judge canary wait ended", **target)
+            canary_t3("t3_thread_organize", action="archive", **target)
 
     def record_canary(seed, selection, result, receipts):
         thread, returned = result

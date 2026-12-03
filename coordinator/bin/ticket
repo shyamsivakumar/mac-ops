@@ -11,7 +11,7 @@ import models as model_list
 from answer_format import ANSWER_FORMAT
 from close_check import STANDING_INSTRUCTION, markdown_section
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
+from gate_policy import (STRICT_SIZE_REPOS, partial_claim, complete_pass, deletion_only_summary, diff_files,
                          edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
                          recorded_pass, size_numbers, size_text, thread_is_gone)
 import claims
@@ -201,13 +201,17 @@ def gh_json(args, fresh=False, optional=False):
     return gh_gateway.decode_json(gh(args, fresh=fresh, optional=optional))
 
 
-def t3_call(tool, args):
+def t3_call(tool, args, *, runner_read=False):
+    job = tool == "t3_thread_read"
+    command = [T3MCP, "call", tool, "-"]
+    if runner_read:
+        command = [COORDQ, "runner", "read", "job" if job else "list", "-"]
     try:
-        result = run([T3MCP, "call", tool, "-"], CALL_TIMEOUT, json.dumps(args))
+        result = run(command, CALL_TIMEOUT, json.dumps(args))
     except subprocess.TimeoutExpired:
         raise Refuse(f"t3 call {tool} timed out after {CALL_TIMEOUT}s")
     if result.returncode != 0:
-        if tool == "t3_thread_read":
+        if job:
             try:
                 errors = json.loads(result.stderr)
                 missing = any(json.loads(e["text"]).get("code") == "thread_not_found"
@@ -1111,6 +1115,7 @@ def referencing_pulls(repo, number):
             "mergedAt": pull.get("merged_at"),
             "createdAt": pull.get("created_at"),
             "changedFiles": pull.get("changed_files"),
+            "partial": partial_claim(pull.get("body")) is not None,
         }
     return sorted(found.values(), key=lambda pull: pull["number"])
 
@@ -1216,6 +1221,9 @@ def pull_guard_reasons(repo, issue, notices=None):
             continue
         merged_at = iso_time(pull["mergedAt"])
         if restart is not None and merged_at is not None and merged_at <= restart:
+            continue
+        if pull.get("partial"):  # `Partial: yes` delivered only a part; the rest of the ticket still starts
+            notices.append(f"merged PR #{pull['number']} says Partial: yes; not treated as delivery")
             continue
         files = pull_files(repo, pull["number"], pull.get("changedFiles"))
         if files and not any(delivers_ticket(name) for name in files) and not gate_merge_comment(issue, pull["number"]):
@@ -1502,6 +1510,17 @@ def cell_scope(root):
     return for_files
 
 
+def runner_enabled():
+    try:
+        return tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError):
+        return False
+
+
+def builder_reader():
+    return partial(t3_call, runner_read=True) if runner_enabled() else t3_call
+
+
 def active_builder_requests(project_id, scopes):
     def data(name, default):
         try:
@@ -1517,6 +1536,15 @@ def active_builder_requests(project_id, scopes):
         receipts = data("dispatch-receipts.json", {})
         if not queued and not receipts and not scopes:
             return set()
+        if runner_enabled():
+            query = {"project": project_id, "receipts": receipts}
+            reply = run([COORDQ, "runner", "read", "requests", "-"], CALL_TIMEOUT, json.dumps(query))
+            if reply.returncode:
+                raise Refuse(f"coupled cell check: {reply.stderr.strip()}")
+            requests = json.loads(reply.stdout)
+            if not isinstance(requests, list) or any(not isinstance(key, str) for key in requests):
+                raise ValueError("invalid runner activity")
+            return queued | set(requests)
         args = {"projectId": project_id, "statuses": LIVE_STATUSES, "limit": 100, "includeSubagents": False}
         live = set()
         while True:
@@ -1531,7 +1559,7 @@ def active_builder_requests(project_id, scopes):
                 raise Refuse("coupled cell check: builder list pagination did not advance")
             args["cursor"] = cursor
         return queued | {request for request, thread in receipts.items() if isinstance(thread, str) and thread in live}
-    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired) as exc:
         raise Refuse(f"coupled cell check: cannot read builder activity ({exc})") from exc
 
 
@@ -1559,8 +1587,47 @@ def cell_overlaps(locks, repo, issue, settings):
         files = scopes.get(request)
         if files is None:
             files = ticket_scope(fetch_issue(repo, number)["body"])
-        hits.extend((number, f"coupled cell {job} x {target}") for job, target in owned & for_files(files))
+        shared = owned & for_files(files)
+        if not shared:
+            continue
+        mode = (settings.get("cellRule") or CONFIG_CELL_RULE())
+        functions = function_overlap(ticket_scope(issue["body"]), files)
+        if mode in ("shadow", "function"):
+            journal.emit("cell_rule_shadow", "ticket", repo=repo, ticket=issue["number"],
+                         data={"other": number, "cells": sorted(map(list, shared)), "old": "refuse",
+                               "new": "refuse" if functions is not False else "allow",
+                               "functions": sorted(functions) if isinstance(functions, set) else []})
+        if mode == "function" and functions is False:
+            continue
+        hits.extend((number, f"coupled cell {job} x {target}") for job, target in shared)
     return sorted(set(hits))
+
+
+def CONFIG_CELL_RULE():
+    try:
+        return load_config().get("cellRule", "job")
+    except Exception:
+        return "job"
+
+
+def function_overlap(own, other):
+    """What two tickets inside one coupled cell share. True: either ticket claims no function at all (old rule:
+    refuse by the whole cell). Otherwise the shared `file::function` / `file` entries by the claims rule (same file
+    and a shared function, or the same file named whole); an empty result is False (allow)."""
+    def code(entries):
+        return [e for e in claims._narrowed(set(entries))
+                if not (claims._entry(e)[0].startswith(("evidence/", "tests/", "docs/")) or claims._entry(e)[0].endswith(".md"))]
+    mine, theirs = code(own), code(other)
+    if not any(claims._entry(e)[1] for e in mine) or not any(claims._entry(e)[1] for e in theirs):
+        return True
+    shared = set()
+    for a in mine:
+        for b in theirs:
+            if claims._overlap(a, b):
+                (pa, fa), (_, fb) = claims._entry(a), claims._entry(b)
+                both = (fa & fb) if fa and fb else (fa or fb)
+                shared |= {f"{pa}::{f}" for f in both} or {pa}
+    return shared or False
 
 
 def scope_overlap(repo, issue, alongside=False, hot_files=()):
@@ -1724,7 +1791,7 @@ def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", pre
 
 def live_ticket_thread(repo, settings, key, locks, preview):
     reason = locks.enter_context(repo_builder_slot(
-        repo, settings, Path(QUEUE_DIR) / "queue.json", t3_call,
+        repo, settings, Path(QUEUE_DIR) / "queue.json", builder_reader(),
         ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=preview,
     ))
     if reason:
@@ -1856,7 +1923,7 @@ def assert_not_active(cfg, t, ledger):
     if queued:
         raise Refuse(f"already started: queued as coordq #{queued[0]['id']}")
     for attempt in prior:
-        thread = thread_for_attempt(cfg, t, [attempt])
+        thread = thread_for_attempt(cfg, t, [attempt], admission=True)
         if thread is None:
             continue
         if thread["status"] in LIVE_STATUSES:
@@ -2133,7 +2200,8 @@ def build_start(cfg, t, attempt, issue):
     title_rest = t["title"][len(t["key"]):].lstrip(" ·-:·").strip()
     title = f"{t['key']} · {title_rest}"
     priority = COORDQ_PRIORITY[int(t["priority"])] if t["priority"] else NO_PRIORITY
-    command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(priority)]
+    start = ["runner", "start"] if cfg.get("RUNNER_PORT") is True else ["start"]
+    command = [COORDQ, *start, json.dumps(payload), "--title", title, "--priority", str(priority)]
     return request_id, command, payload
 
 
@@ -2370,40 +2438,7 @@ def check_ticket_key(repo, rcfg, title):
         raise Refuse(f"key prefix {match.group(1)} does not match repo key {rcfg['key']}")
 
 
-def router_chain(route):
-    """The models a router route can run, in order.
-
-    The route table lives in the pi extension, so a builder thread that
-    stores only a route still says which models it could have run.
-    """
-    try:
-        with open(os.path.expanduser("~/.pi/agent/extensions/task-router.ts")) as f:
-            source = f.read()
-    except OSError:
-        return []
-    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
-    if not routes:
-        return []
-    chain = re.search(r"^\s*" + re.escape(route.removeprefix("task/")) + r":\s*\[([^\]]*)\]",
-                      routes.group(1), re.M)
-    if not chain:
-        return []
-    try:
-        entries = json.loads("[" + chain.group(1).rstrip().rstrip(",") + "]")
-    except ValueError:
-        return []
-    return [entry for entry in entries if isinstance(entry, str)]
-
-
-def builder_models(issue, login):
-    """The model the builder thread of the issue ran, and whether it is live.
-
-    The builder thread is the one the ledger of the issue names and the
-    queue receipt points at. The newest attempt that the queue dispatched
-    wins, and its newest run names the model that ran. A builder that
-    stored only a router route names the models that route can run. A
-    builder whose model cannot be read at all leaves the models empty.
-    """
+def read_builder_evidence(issue, login):
     try:
         with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
             receipts = json.load(f)
@@ -2417,19 +2452,11 @@ def builder_models(issue, login):
         result = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 5})
         thread = result.get("thread") or {}
         live = thread.get("status") in LIVE_STATUSES
-        runs = sorted(result.get("recentRuns") or [],
-                      key=lambda run: run.get("ordinal") or 0, reverse=True)
-        for run in runs:
-            model = run.get("executedModel")
-            if isinstance(model, str) and model:
-                return [model], live
-        stored, instance = thread.get("model"), thread.get("providerInstanceId")
-        if instance == "router" and isinstance(stored, str) and stored:
-            return router_chain(stored), live
-        if isinstance(stored, str) and stored and instance:
-            return ["claude" if instance == "claudeAgent" else stored], live
-        return [], live
+        return model_list.builder_evidence(thread, result.get("recentRuns")), live
     return [], False
+
+
+builder_models = read_builder_evidence
 
 
 def gate_reviewer(builder_models):
@@ -2725,7 +2752,7 @@ def cmd_gate(a):
     print(result.stdout.strip())
 
 
-def thread_for_attempt(cfg, t, ledger):
+def thread_for_attempt(cfg, t, ledger, *, admission=False):
     prior = sorted(intents(ledger), key=lambda e: e["attempt"])
     if not prior:
         return None
@@ -2738,7 +2765,8 @@ def thread_for_attempt(cfg, t, ledger):
     thread_id = receipts.get(f"ticket:{t['repo']}#{t['number']}:a{latest['attempt']}")
     if not thread_id:
         return None
-    result = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 1})
+    read = builder_reader() if admission else t3_call
+    result = read("t3_thread_read", {"threadId": thread_id, "limit": 1})
     thread = result["thread"]
     if thread["threadId"] != thread_id:
         raise Refuse("thread identity mismatch")
