@@ -331,7 +331,31 @@ def gate_verdict(repo, number, head, base, ledger):
         row = gate_policy.recorded_pass(repo, number, head, base)
         return row if row and (row["thread"] or gate) == gate and passes(row["reply"]) else None
 
-    reports = list(map(last_reply, finished)) if voted else [last_reply(current)]
+    writes_tests = gate_policy.gate_writes_tests(repo, CFG.get(repo, {}))
+
+    def review_reply(thread):
+        if not writes_tests:
+            return last_reply(thread)
+        query = {"threadId": thread, "view": "messages", "limit": 80, "maxCharsPerItem": 12000}
+        items = read_thread(query, {}).get("items") or []
+        item = next((i for i in reversed(items)
+                     if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}), {})
+        item_id, offset, pieces = item.get("itemId"), 0, []
+        for _ in range(12):
+            pieces.append(item.get("text") or item.get("message") or "")
+            if not item.get("textTruncated"):
+                return "".join(pieces).rstrip()
+            next_offset = item.get("nextTextOffset")
+            if not item_id or type(next_offset) is not int or next_offset <= offset:
+                break
+            offset = next_offset
+            pages = read_thread({**query, "itemId": item_id, "textOffset": offset, "limit": 1}, {}).get("items") or []
+            if not pages or pages[0].get("itemId") != item_id:
+                break
+            item = pages[0]
+        return ""
+
+    reports = list(map(review_reply, finished)) if voted else [review_reply(current)]
     valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
     reply = gate_vote.merge_reports(valid_reports, head) if voted else reports[0]
     primary = read_verdict(reply)[0]
@@ -351,7 +375,7 @@ def gate_verdict(repo, number, head, base, ledger):
         return "SPLIT", gate, reply
 
     if not passes(reply):
-        finished = next((t for t in others if not gate_in_flight(t) and passes(last_reply(t))), None)
+        finished = next((t for t in others if not gate_in_flight(t) and passes(review_reply(t))), None)
         if finished is None:
             # The thread died after it passed: the journal row for this head
             # is the verdict the lane itself read and merged on.
@@ -362,13 +386,13 @@ def gate_verdict(repo, number, head, base, ledger):
         else:
             others.append(current)
             others.remove(finished)
-            current, gate, reply = finished, {"threadId": finished}, last_reply(finished)
+            current, gate, reply = finished, {"threadId": finished}, review_reply(finished)
     if receipts.get(f"base:{current}") != base:
         return "absent", None, ""
     for thread in others:
         if gate_in_flight(thread):
             return "running", {"threadId": thread}, ""
-    if any(read_verdict(last_reply(thread))[0] in ("FAIL", "CONFLICT") and not passes(last_reply(thread)) for thread in others):
+    if any(read_verdict(review_reply(thread))[0] in ("FAIL", "CONFLICT") and not passes(review_reply(thread)) for thread in others):
         return "SPLIT", gate, reply
     return "PASS", gate, reply
 

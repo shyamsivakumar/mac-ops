@@ -464,11 +464,12 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
     prefix = gate_brief_prefix(json_verdict=json_verdict or writes_tests)
     if writes_tests:
         prefix += (
-            "\n\nAdd a `Failing test:` block to every Major finding with the path, test content, and exact command. "
+            "\n\nAdd a `Failing test:` line to every Major finding with the path and exact command. "
             "Use one new `tests/test_*.py` module with an assertion that fails on the reviewed head. "
             "Use `python3 -m unittest tests.test_name` with the module name matching the file. "
             "Keep the test self-contained and use fixtures or mocks for subprocesses, host files and network calls. "
             "In the JSON finding, set `failing_test` to an object with `path`, `content` and `command` strings. "
+            "Put the file content only in that JSON field. "
             "When you cannot write one, say `Failing test: none (<why>)` and use `none (<why>)` as the JSON field. "
             "The harness runs the test. Keep the severity even when there is no test."
         )
