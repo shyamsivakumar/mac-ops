@@ -1859,6 +1859,8 @@ def _drain_loop(q_lock):
                         queue["reservedThreads"][key] = LAUNCH_RECORD + thread
                         if attempt is not None:
                             attempt["thread"] = thread
+                            if orb_bridge.is_runner_job(thread):
+                                attempt["runnerJob"] = True
                 except (ValueError, TypeError, AttributeError):
                     log(f"reservation #{key} retained: launch reply has no thread ID")
             if live_item is None and index + 1 < len(keys):
@@ -3660,7 +3662,7 @@ router_chain = model_list.router_chain
 
 
 def read_builder_thread(thread_id):
-    is_orb = str(thread_id).startswith("T-")
+    is_orb = orb_bridge.is_amp_thread(thread_id)
     thread, runs = {}, []
     if is_orb and orb_bridge.on():
         model = orb_bridge.read_builder_model(thread_id)
