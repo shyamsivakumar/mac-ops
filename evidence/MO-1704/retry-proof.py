@@ -124,7 +124,8 @@ class GateRetryProof(unittest.TestCase):
                 self.assertTrue(self.queue_finished())
 
     def test_voted_pass_preserves_citations_when_primary_omits_record(self):
-        self.receipts.update({VOTE: "second", VOTE[:-1] + "3": "third", "voters:primary": 3})
+        self.receipts.update({VOTE: "second", VOTE[:-1] + "3": "third", "voters:primary": 3,
+                              "base:second": "main", "base:third": "main"})
         self.replies.update(second=reply("installed selftest"), third=reply("ruff findings"))
         result, _, report = self.verdict()
         self.assertEqual(result, "PASS")
@@ -132,7 +133,8 @@ class GateRetryProof(unittest.TestCase):
         self.assertTrue(self.queue_finished())
 
     def test_vote_without_cited_quorum_retries_with_single_reviewer(self):
-        self.receipts.update({VOTE: "second", VOTE[:-1] + "3": "third", "voters:primary": 3})
+        self.receipts.update({VOTE: "second", VOTE[:-1] + "3": "third", "voters:primary": 3,
+                              "base:second": "main", "base:third": "main"})
         self.replies.update(primary=reply("installed selftest"), second=reply(), third=reply())
         self.assertEqual(self.verdict()[0], "none")
         self.assertFalse(self.queue_finished())

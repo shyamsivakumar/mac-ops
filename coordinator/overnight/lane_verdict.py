@@ -327,7 +327,9 @@ def gate_verdict(repo, number, head, base, ledger, *, receipts=None, score=True)
         name.startswith(key + ":") and ":retry:" in name and thread == launched
         for name, thread in receipts.items()
     )
-    voters = [] if retried else list(dict.fromkeys(gate_vote.vote_threads(receipts, key)))
+    voters = [] if retried else gate_vote.vote_threads(receipts, key)
+    if guarded:
+        voters = [thread for thread in dict.fromkeys(voters) if receipts.get(f"base:{thread}") == base]
     current = launched or next(iter(voters), None)
     if not current:
         return "absent", None, ""
@@ -399,6 +401,7 @@ def gate_verdict(repo, number, head, base, ledger, *, receipts=None, score=True)
     valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
     reply = (gate_vote.merge_reports(valid_reports, head, check_names=passing_checks() if guarded else None)
              if voted else reports[0])
+
     def outcome(text):
         result = read_verdict(text, head if guarded else None)[0]
         if guarded and result == "FAIL" and gate_policy.minor_only_pass(text, head) and not passes(text):
@@ -409,7 +412,7 @@ def gate_verdict(repo, number, head, base, ledger, *, receipts=None, score=True)
     if primary == "FAIL" and score and gate_score_on(repo, number):
         scored = second_pass(reply, repo, number, head, current, ledger)
         scored_outcome = outcome(scored)
-        if not guarded or scored_outcome != "PASS" or passes(scored):
+        if not guarded or scored_outcome in ("FAIL", "CONFLICT") or passes(scored):
             reply, primary = scored, scored_outcome
     others = sorted({v for k, v in receipts.items() if k.startswith(key + ":") and v != current
                      and receipts.get(f"base:{v}") == base})
