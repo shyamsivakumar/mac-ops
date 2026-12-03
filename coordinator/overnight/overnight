@@ -3713,19 +3713,19 @@ def read_live_threads(deadline: float) -> dict:
     A live builder owns its ticket, so the coordinator must not start it a
     second time. The keys come from the threads' own titles."""
     state: dict = {"keys": set(), "ids": set(), "threads": [], "error": ""}
-    payload = json.dumps(
-        {
-            "allProjects": True,
-            "statuses": ["running", "starting", "preparing", "queued"],
-            "limit": 100,
-        }
-    )
+    args = {
+        "allProjects": True,
+        "statuses": ["running", "starting", "preparing", "queued"],
+        "limit": 100,
+    }
     try:
-        raw = run([T3MCP, "call", "t3_thread_list", payload], T3_TIMEOUT, deadline)
+        raw = run([T3MCP, "call", "t3_thread_list", json.dumps(args)], T3_TIMEOUT, deadline)
     except RepoError:
         state["error"] = "the live threads could not be read"
         return state
     try:
+        if orb_bridge.on():
+            raw = orb_bridge.with_orbs(raw, orb_bridge.receipts(), args)
         data = json.loads(raw)
     except ValueError:
         state["error"] = "the live threads could not be read"
