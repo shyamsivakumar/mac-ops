@@ -5326,6 +5326,14 @@ def launcher_merge(repo, pr, head, settings=None, *, dry_run=False):
                 or (latest := load_receipts()).get(key) != thread or gate_vote.vote_threads(latest, key)
                 or kill_switch_on() or dispatch_stopped()):
             return None
+        from tickets_config import load as load_tickets_config
+
+        try:
+            use_port = load_tickets_config().get("RUNNER_PORT") is True
+        except (OSError, ValueError, RecursionError):
+            use_port = False
+        if use_port:
+            return gh_gateway.merge_pinned(repo, pr, head, report, dry_run=dry_run)
         if dry_run:
             return "would merge"
         result = gh_gateway.run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{pr}/merge",
