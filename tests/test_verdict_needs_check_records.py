@@ -38,7 +38,7 @@ class CheckRecordTests(unittest.TestCase):
                                       proof="the read timed out", proof_state="unreadable")
         for text in ("headRefOid,statusCheckRollup", "could not be read", "leave out the CHECK and VERDICT",
                      "git diff --name-only <checked commit> <PR head>", "only changed file may be the receipt",
-                     "add no findings about the checks", f"CHECK RECORD: {HEAD}"):
+                     "keep the check findings list empty", f"CHECK RECORD: {HEAD}"):
             self.assertIn(text, brief)
 
     def test_configured_lane_rejects_missing_pending_and_malformed_rollups(self):

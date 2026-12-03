@@ -514,7 +514,7 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
             "An empty rollup is unverified. If either source cannot be read or lists zero checks, report the gap "
             "and leave out the CHECK and VERDICT lines and the JSON verdict so the gate can retry. "
             "Object only to objective gaps such as later file changes, a required output without evidence, "
-            "or a failed, skipped or pending check. When all checks pass, add no findings about the checks. "
+            "or a failed, skipped or pending check. When all checks pass, keep the check findings list empty. "
             f"Before CHECK: PASS, cite a passed receipt row on its own line as `CHECK RECORD: {head} <check name> | passed`. "
             "Use the receipt's exact check name. A PASS without that record is discarded."
         )
