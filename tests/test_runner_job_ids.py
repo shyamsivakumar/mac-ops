@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from coordinator.bin import journal
 from coordinator.bin.runner import Runner
+from coordinator.bin.t3_runner import T3Runner
 
 HEAD = "a" * 40
 GATE = f"gate:owner/repo#7:{HEAD}"
@@ -41,18 +42,21 @@ class RunnerJobIdsTest(unittest.IsolatedAsyncioTestCase):
     async def test_distinct_keys_and_mid_wait_completion(self):
         first, second, builder = (self.adapter(name) for name in ("first", "second", "builder"))
         a, b, c = self.start(first, GATE), self.start(second, GATE), self.start(builder, TICKET)
-        self.assertEqual((a, b, c), (f"{GATE}:first", f"{GATE}:second", f"{TICKET}:builder"))
+        self.assertEqual((a, b, c), (f"{GATE}:runner:first", f"{GATE}:runner:second", f"{TICKET}:runner:builder"))
+        self.config.write_text('{"RUNNER_PORT": false}')
         self.assertEqual(self.port.start(first, repo="owner/repo", pr=7, head=HEAD, prompt="work"), a)
+        self.config.write_text('{"RUNNER_PORT": true}')
         self.assertEqual(self.start(builder, TICKET), c)
         with self.assertRaisesRegex(ValueError, "different head"):
             self.port.start(builder, head="b" * 40, prompt="work", request_id=TICKET)
         builder.run.assert_called_once_with(HEAD, "work")
         self.assertEqual([self.port.backend_of(job) for job in (a, b, c, "native-handle")],
-                         ["first", "second", "builder", None])
+                         [first, second, builder, None])
         self.assertIs(self.port.jobs[c][2], builder.run.return_value)
         waiting = asyncio.create_task(self.port.read(c, wait=1))
         await asyncio.sleep(0)
         self.assertFalse(waiting.done())
+        self.config.write_text('{"RUNNER_PORT": false}')
         builder.run.return_value.set_result(("built", {"outcome": "finished", "thread": "native-handle"}))
         first.run.return_value.set_result(("checked", {"outcome": "finished"}))
         self.port.stop(b)
@@ -76,12 +80,19 @@ class RunnerJobIdsTest(unittest.IsolatedAsyncioTestCase):
 
     def test_bad_keys_are_refused_before_launch(self):
         adapter = SimpleNamespace(name="first", run=Mock())
-        for key in ("native-handle", 3, f"{GATE}:first", GATE.replace(HEAD, "b" * 40), "ticket:owner/repo#8:a0"):
+        for key in ("native-handle", 3, f"{GATE}:runner:first", GATE.replace(HEAD, "b" * 40), "ticket:owner/repo#8:a0"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "invalid runner request"):
                 self.start(adapter, key)
         adapter.run.assert_not_called()
-        row = journal.emit("job_ended", "fixture", job_id="native-handle", outcome="finished")
-        self.assertNotIn("job", row)
+        for key in ("native-handle", TICKET, f"{GATE}:main", f"{GATE}:a2"):
+            row = journal.emit("job_ended", "coordq", job_id=key, outcome="finished")
+            self.assertEqual((row.get("job"), row["data"]["job_id"]), (None, key))
+
+    def test_backend_of_returns_adapter_without_name(self):
+        adapter = T3Runner("fixture", {}, included_only=True)
+        with patch.object(adapter, "_call", return_value={"threadId": "native-handle"}):
+            job = adapter.start(GATE, head=HEAD, branch="shadow", prompt="work")
+        self.assertIs(adapter.backend_of(job), adapter)
 
     async def test_flag_off_keeps_legacy_rows(self):
         self.config.write_text('{"RUNNER_PORT": false}')
