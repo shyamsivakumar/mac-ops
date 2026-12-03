@@ -5278,7 +5278,7 @@ def gate_candidates(config, rounds=None):
                            **pr_size(repo, number, pr)}
 
 
-def launcher_merge(repo, pr, head, settings=None, *, dry_run=False):
+def launcher_merge(repo, pr, head, settings=None, *, dry_run=False, runner_port=False):
     from gate_policy import complete_pass
 
     settings = settings or {}
@@ -5326,6 +5326,8 @@ def launcher_merge(repo, pr, head, settings=None, *, dry_run=False):
                 or (latest := load_receipts()).get(key) != thread or gate_vote.vote_threads(latest, key)
                 or kill_switch_on() or dispatch_stopped()):
             return None
+        if runner_port is True:
+            return gh_gateway.merge_pinned(repo, pr, head, report, dry_run=dry_run)
         if dry_run:
             return "would merge"
         result = gh_gateway.run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{pr}/merge",
@@ -5465,7 +5467,8 @@ def gatekeep_run(a, config, only):
             if (isinstance(dead, tuple) and dead[0] is not GATE_THREAD_MISSING and not a.dry_run):
                 block_quota_provider(thread_selection(dead[1]), dead[1], key)
             if dead and not recovery and merge_mode(repo_name, settings) == "reviewer":
-                result = launcher_merge(repo_name, int(pr_number), event["head"], settings, dry_run=a.dry_run)
+                result = launcher_merge(repo_name, int(pr_number), event["head"], settings,
+                                        dry_run=a.dry_run, runner_port=config.get("RUNNER_PORT"))
                 if result:
                     print(stamped(f"{event['pr']} {event['head']}: {result}"), flush=True)
                     continue
