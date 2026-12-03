@@ -70,19 +70,38 @@ def final_text(export):
     return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
 
 def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None, orb_provider=None):
-    """Start one orb thread. Placement supplies the repo's platform and provider settings."""
     if not isinstance(brief, str) or not brief.strip():
         raise OrbError("a launch needs a brief")
+    import journal
+
+    settings = None
+    if repo is not None and platform is None:
+        try:
+            settings = _read_settings()["repos"].get(repo, {})
+            platform = settings.get("platform")
+        except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+            journal.emit("refused", "orb_dispatch", repo=repo, reason="launch_settings_unreadable")
+            raise OrbError("cannot read repository launch settings") from None
     chosen = model or model_for("build")
     args = ["--executor", "orb", "--model", chosen]
+    failure_reason = "ios_orb_launch_failed"
     if platform == "ios":
-        import journal
-
-        if (not isinstance(orb_provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", orb_provider)
-                or orb_provider.lower() == "builtin" or orb_provider.lower().startswith("aop_")):
-            journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_provider_invalid")
-            raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
-        args += ["--orb-execute", "--orb-provider", orb_provider]
+        if settings is not None:
+            runner = settings.get("ampRunner")
+            directory = settings.get("ampRunnerDir")
+            if (runner != "m1" or not isinstance(directory, str) or not directory.isprintable()
+                    or not Path(directory).is_absolute() or ".." in Path(directory).parts
+                    or Path(directory).name != repo.rsplit("/", 1)[-1]):
+                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_runner_invalid")
+                raise OrbError("iOS dispatch needs the M1 runner and an absolute checkout path")
+            args = ["--executor", f"runner:{runner}", "--runner-dir", directory, "--model", chosen]
+            failure_reason = "ios_runner_launch_failed"
+        else:
+            if (not isinstance(orb_provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", orb_provider)
+                    or orb_provider.lower() == "builtin" or orb_provider.lower().startswith("aop_")):
+                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_provider_invalid")
+                raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
+            args += ["--orb-execute", "--orb-provider", orb_provider]
     try:
         out = _run([*args, "-x", brief], cwd, timeout)
         found = THREAD_URL.search(out)
@@ -90,7 +109,7 @@ def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None
             raise OrbError("no thread URL in the launch output, so the job would be lost")
     except OrbError:
         if platform == "ios":
-            journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_launch_failed")
+            journal.emit("refused", "orb_dispatch", repo=repo, reason=failure_reason)
         raise
     return {"threadId": found.group(1), "url": found.group(0), "model": chosen}
 
@@ -180,13 +199,17 @@ class LiveRunner:
         return self._call("t3_thread_interrupt", {"threadId": handle, "runId": run})
 
 
-def live_runner(transport, *, status=None):
+def _read_settings():
     override = os.environ.get("COORDQ_TICKETS_CONFIG")
     config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
+    if not override and not config.exists():
+        config = Path(__file__).resolve().parents[1] / "config/tickets.json"
+    return json.loads(config.read_text(encoding="utf-8"))
+
+
+def live_runner(transport, *, status=None):
     try:
-        if not override and not config.exists():
-            config = Path(__file__).resolve().parents[1] / "config/tickets.json"
-        settings = json.loads(config.read_text(encoding="utf-8"))
+        settings = _read_settings()
     except (OSError, ValueError, RecursionError):
         return None
     if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
