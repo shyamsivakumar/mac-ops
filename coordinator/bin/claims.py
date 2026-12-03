@@ -127,9 +127,14 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
         return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
                                                files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
 
-def _change(action, claim_id=None, *, ticket=None, **updates):
-    with _board(True, expire=True) as rows:
-        found = [r for r in _unreleased(rows) if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
+def _change(action, claim_id=None, *, ticket=None, expected=None, **updates):
+    with _board(True, expire=expected is None) as rows:
+        held = _unreleased(rows) if expected is None else live(rows)
+        if expected is not None:
+            current = {(r["repo"], r["ticket"]): r for r in held}
+            if any(current.get(node) != row for node, row in expected.items()):
+                raise Refused("claims changed before release")
+        found = [r for r in held if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
         if not found and ticket is None:
             raise Refused(f"no live claim with ID {claim_id}")
         return [_append(r["repo"], r["ticket"], **{**r["data"], **updates, "action": action}) for r in found]
