@@ -19,7 +19,11 @@ def _load(text):
         if isinstance(row, dict): rows.append(row)
         else: bad += 1
     return rows, bad
-def read_rows(path): return _load(Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else "")
+def read_rows(path):
+    rows, bad = _load(Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else "")
+    if any(row.get("source") == "job_ended" for row in rows) and not _runner_enabled():
+        rows = [row for row in rows if row.get("source") != "job_ended"]
+    return rows, bad
 def _cursor(rows):
     for row in reversed(rows):
         if row.get("kind") == "cursor" and isinstance(row.get("files"), dict): return dict(row["files"]), float(row.get("journal_ts") or 0)
@@ -54,10 +58,51 @@ def _turn(rec):
         return (ts, msg.get("provider") or "unknown", msg.get("model") or "unknown", _num(cost.get("total") or 0),
                 _num(usage.get("input") or 0, int), _num(usage.get("output") or 0, int), _num(usage.get("cacheRead") or 0, int))
     except (KeyError, TypeError, ValueError, AttributeError): return "bad"
+def _runner_enabled():
+    override = os.environ.get("COORDQ_TICKETS_CONFIG")
+    config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
+    try:
+        if not override and not config.exists():
+            config = ROOT / "coordinator/config/tickets.json"
+        return json.loads(config.read_text(encoding="utf-8"))["RUNNER_PORT"] is True
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def _runner_rows(ev, now):
+    data = ev.get("data")
+    at = ev.get("ts")
+    if not isinstance(data, dict) or type(at) not in (int, float) or not 0 <= at <= 253402300799:
+        return
+    job, outcome, provider = (data.get(key) for key in ("job_id", "outcome", "provider"))
+    head = ev.get("head")
+    if not all(isinstance(value, str) and value for value in (job, outcome, provider)) or (head is not None and not isinstance(head, str)):
+        return
+    day = day_of(at)
+    common = dict(provider=provider, day=day, at=at, ts=now, completion=[job, head, outcome], source="job_ended")
+    model = data.get("model", ev.get("model"))
+    cost, tokens = data.get("cost_usd"), data.get("tokens")
+    if isinstance(model, str) and isinstance(tokens, dict) and type(cost) in (int, float) and 0 <= cost < float("inf"):
+        counts = dict(input=tokens.get("input"), output=tokens.get("output"), cacheRead=tokens.get("cacheRead", 0))
+        if all(type(value) is int and value >= 0 for value in counts.values()):
+            yield dict(common, kind="usage", model=model, spend=cost, **counts)
+    refusal = data.get("kind", ev.get("kind"))
+    if outcome != "refused" or refusal not in ("quota_or_billing", "rate_limit"):
+        return
+    if refusal == "quota_or_billing":
+        yield dict(common, kind="limit")
+    reset = data.get("reset")
+    if type(reset) in (int, float) and at < reset <= 253402300799:
+        yield dict(common, kind="reset", at=reset)
+
+
 def sample(pi_root=None, path=None, now=None, journal_dir=None):
     root, path, now = Path(pi_root or os.environ.get("COORD_PI_ROOT", Path.home() / ".pi")), quota_path(path), time.time() if now is None else float(now)
     jdir = Path(journal_dir or os.environ.get("COORD_JOURNAL_DIR", Path.home() / ".local/state/coordinator/journal"))
+    runner_enabled = _runner_enabled()
     def build(rows, bad):
+        completions = {(json.dumps(row["completion"]), row["kind"]) for row in rows
+                       if runner_enabled and isinstance(row.get("completion"), list) and isinstance(row.get("kind"), str)}
         files, jts = _cursor(rows); buckets = defaultdict(lambda: [0.0, 0, 0, 0]); skipped = malformed = 0
         for session in sorted(glob.glob(str(root / "*" / "sessions" / "**" / "*.jsonl"), recursive=True)):
             if os.path.islink(session) or not os.path.isfile(session): continue
@@ -79,7 +124,8 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
                 b[0] += spend; b[1] += i; b[2] += o; b[3] += c
             files[session] = end
         new = [{"kind": "usage", "day": d, "provider": p, "model": m, "spend": v[0], "input": v[1], "output": v[2], "cacheRead": v[3], "at": at, "ts": now} for (d, p, m, at), v in sorted(buckets.items())]
-        merged, newest = rows + new, jts
+        merged = [row for row in rows if row.get("source") != "job_ended"] + new
+        newest = jts
         if jdir.is_dir():
             for jpath in sorted(jdir.glob("events-*.jsonl")):
                 try: text = jpath.read_text(encoding="utf-8", errors="replace")
@@ -88,6 +134,13 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
                     if not line.strip(): continue
                     try: ev = json.loads(line)
                     except json.JSONDecodeError: malformed += 1; continue
+                    if isinstance(ev, dict) and runner_enabled and ev.get("event") == "job_ended":
+                        for row in _runner_rows(ev, now):
+                            key = (json.dumps(row["completion"]), row["kind"])
+                            if key not in completions:
+                                completions.add(key)
+                                new.append(row)
+                        continue
                     if not isinstance(ev, dict) or not isinstance(ev.get("ts"), (int, float)) or ev["ts"] <= jts: continue
                     newest = max(newest, float(ev["ts"]))
                     data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
@@ -98,11 +151,12 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
                         if isinstance(data.get("reset_at"), (int, float)):
                             new += [{"kind": "reset", "provider": prov, "at": float(data["reset_at"]), "source": "journal", "ts": now}]
         new.append({"kind": "cursor", "files": files, "journal_ts": newest, "skipped": skipped, "malformed": malformed + bad, "sampled_at": now})
-        return new, {"rows": len(buckets), "skipped": skipped, "malformed": malformed + bad, "journal_ts": newest}
+        return new, {"rows": sum(row["kind"] == "usage" for row in new), "skipped": skipped, "malformed": malformed + bad, "journal_ts": newest}
     return _locked(path, build)
 def refusal(provider, at=None, spend=None, path=None, source="refusal"):
     path, at = quota_path(path), time.time() if at is None else float(at); day = day_of(at)
     def build(rows, bad):
+        rows = [row for row in rows if row.get("source") != "job_ended"]
         value = float(spend) if spend is not None else spend_through(rows, provider, day, at)
         row = {"kind": "limit", "provider": provider, "day": day, "spend": value, "at": at, "source": source, "ts": time.time()}
         return [row], row
@@ -118,7 +172,9 @@ def state(provider, path=None, now=None):
     day, rows, malformed = day_of(now), *read_rows(path)
     spend = spend_through(rows, provider, day, None)
     limits = [r for r in rows if r.get("kind") == "limit" and r.get("provider") == provider and r.get("day") == day]
-    limit = float(limits[-1]["spend"]) if limits else None
+    runner_at = max((r["at"] for r in limits if r.get("source") == "job_ended"), default=None)
+    limit = (spend_through(rows, provider, day, runner_at) if runner_at is not None
+             else float(limits[-1]["spend"]) if limits else None)
     future = [float(r["at"]) for r in rows if r.get("kind") == "reset" and r.get("provider") == provider and isinstance(r.get("at"), (int, float)) and float(r["at"]) >= now]
     models = defaultdict(lambda: {"spend": 0.0, "input": 0, "output": 0, "cacheRead": 0})
     for r in rows:

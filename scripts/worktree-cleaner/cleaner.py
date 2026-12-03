@@ -40,6 +40,7 @@ import gh_gateway  # noqa: E402
 GITHUB_ORIGIN_RE = re.compile(r"^(?:https://(?:[^@/\s]+@)?|ssh://git@|git@)github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
 WORKERS = 8
 COMMIT_CACHE_TTL = 7 * 24 * 3600
+MISSING_COMMIT_TTL = 30 * 60
 # The scan runs its refreshes in threads over one shared cache object. Each
 # writer takes this lock around its mutation and save, so two evictions
 # cannot race: a later snapshot never drops an earlier eviction.
@@ -370,13 +371,19 @@ class GitHub:
     def __init__(self, cache_path: Path | None = None):
         self.cache_path = cache_path
         self.verified: dict[str, float] = {}
+        self.missing: dict[str, float] = {}
+        self.cache_write_failed = False
         if cache_path:
             try:
                 loaded = json.loads(cache_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 loaded = {}
             if isinstance(loaded, dict):
-                self.verified = {key: stamp for key, stamp in loaded.items() if isinstance(stamp, (int, float))}
+                missing = loaded.pop("missing", {})
+                self.verified = {key: stamp for key, stamp in loaded.items() if type(stamp) in (int, float)}
+                if isinstance(missing, dict):
+                    self.missing = {key: stamp for key, stamp in missing.items() if type(stamp) in (int, float)}
+        self.commit_locks: dict[tuple[str, str], threading.Lock] = {}
         self.repos: dict[str, str | None] = {}
         self.commits: dict[tuple[str, str], bool] = {}
         self.pull_requests: dict[tuple[str, str, str], list[dict[str, Any]] | None] = {}
@@ -406,15 +413,25 @@ class GitHub:
 
     def commit_present(self, repo: str, sha: str, *, refresh: bool = False) -> bool:
         key = (repo, sha.lower())
+        if not SHA_RE.fullmatch(sha):
+            return False
+        with VERIFIED_LOCK:
+            lock = self.commit_locks.setdefault(key, threading.Lock())
+        with lock:
+            return self._commit_present(repo, sha, key, refresh=refresh)
+
+    def _commit_present(self, repo: str, sha: str, key: tuple[str, str], *, refresh: bool) -> bool:
         if key in self.commits and not refresh:
             return self.commits[key]
-        if not SHA_RE.fullmatch(sha):
-            self.commits[key] = False
-            return False
         cache_key = f"{repo}@{sha.lower()}"
-        if not refresh and time.time() - self.verified.get(cache_key, 0) < COMMIT_CACHE_TTL:
+        now = time.time()
+        if not refresh and now - COMMIT_CACHE_TTL < self.verified.get(cache_key, 0) <= now:
             self.commits[key] = True
             return True
+        if not refresh and now - MISSING_COMMIT_TTL < self.missing.get(cache_key, 0) <= now:
+            self.commits[key] = False
+            return False
+        missing = False
         try:
             # Through the metered helper, so a cold scan is visible in the
             # usage log. A forced refresh skips its cache.
@@ -426,6 +443,11 @@ class GitHub:
                 # it passes none.
                 limit=None if refresh else gh_gateway.floor())
             self.commits[key] = result.returncode == 0 and result.stdout.strip().lower() == sha.lower()
+            if not refresh and result.returncode != 0:
+                error = (getattr(result, "stderr", "") or "").strip().lower()
+                missing = error.endswith("(http 404)") or (
+                    error.endswith("(http 422)") and f"no commit found for sha: {sha.lower()}" in error
+                )
         except gh_gateway.ApiBudgetExhausted:
             # The quota is below the floor: the lookup is skipped and the
             # commit stays unverified, which is not a reason to remove.
@@ -441,15 +463,19 @@ class GitHub:
                 # lock and is written from it, so a later lookup can neither
                 # restore an eviction nor drop a fresh verification.
                 self.verified.pop(cache_key, None)
+                self.missing.pop(cache_key, None)
                 self.save_cache()
             raise SafetyError("command_unavailable:gh") from exc
         except SafetyError:
             self.commits[key] = False
         with VERIFIED_LOCK:
+            self.missing.pop(cache_key, None)
             if self.commits[key]:
                 self.verified[cache_key] = time.time()
             else:
                 self.verified.pop(cache_key, None)
+                if missing:
+                    self.missing[cache_key] = time.time()
         return self.commits[key]
 
     def _load_verified(self) -> dict[str, float]:
@@ -469,9 +495,16 @@ class GitHub:
         """Write the cache. Callers hold VERIFIED_LOCK around the mutation."""
         if not self.cache_path:
             return
-        cutoff = time.time() - COMMIT_CACHE_TTL
-        self.verified = {key: stamp for key, stamp in self.verified.items() if stamp > cutoff}
-        atomic_write(self.cache_path, json.dumps(self.verified, sort_keys=True))
+        now = time.time()
+        cutoff = now - COMMIT_CACHE_TTL
+        self.verified = {key: stamp for key, stamp in self.verified.items() if cutoff < stamp <= now}
+        self.missing = {key: stamp for key, stamp in self.missing.items() if now - MISSING_COMMIT_TTL < stamp <= now}
+        try:
+            atomic_write(self.cache_path, json.dumps({**self.verified, "missing": self.missing}, sort_keys=True))
+        except OSError:
+            if not self.cache_write_failed:
+                print("worktree-cleaner: could not write commit cache", file=sys.stderr)
+                self.cache_write_failed = True
 
     def prs(self, repo: str, branch: str, *, refresh: bool = False) -> list[dict[str, Any]] | None:
         owner = repo.split("/", 1)[0]

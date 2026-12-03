@@ -34,6 +34,14 @@ def prompt_pass(repo, number, head, prompt, labels=()):
                 f"head {head[:8]}, next run retries")
     if prompt != prompt_paths.LOOP_HOLD or repo != LOOP_REPO:
         return None
+    # Shyam 2026-12-03 20:10: no protected core, loop code merges loose and the harness heals itself.
+    # The hold comes back only when the config sets loopCodeHold to true.
+    import tickets_config as config  # local: lane_driver rebinds this function to its own globals
+    try:
+        if config.load().get("loopCodeHold") is not True:
+            return None
+    except (OSError, ValueError):
+        return None
     if any(label.get("name") == LOOP_RELEASE_LABEL for label in labels):
         return None
     if DRY:
@@ -310,12 +318,19 @@ def settle_merged_prs(repo, ledger):
 
 
 def merge_candidates(repo, ledger):
+    import request_id
+
     receipts = stall_receipts()
     for key, thread in sorted(receipts.items()):
-        found = re.fullmatch(r"gate:(.+)#(\d+):([0-9a-f]{40})", key)
-        if (found and found[1] == repo and receipts.get(f"brief:{thread}") == "lane-merges"
-                and f"merge-pass:{key[5:]}:{thread}" not in ledger):
-            yield int(found[2]), found[3], thread, receipts.get(f"base:{thread}")
+        if not key.startswith("gate:") or receipts.get(f"brief:{thread}") != "lane-merges":
+            continue
+        gate_id = request_id.parse(key)
+        if (gate_id.kind != "gate" or gate_id.repo != repo
+                or key != request_id.gate(repo, gate_id.pr, gate_id.head)):
+            continue
+        settled = f"merge-pass:{repo}#{gate_id.pr}:{gate_id.head}:{thread}"
+        if settled not in ledger:
+            yield gate_id.pr, gate_id.head, thread, receipts.get(f"base:{thread}")
 
 
 def merge_pass(repo, ledger):
