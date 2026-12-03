@@ -90,7 +90,7 @@ def hourly(state_path, decisions_path, command, *, clock=time.time,
             reason = "" if passed else failure_detail(result, lines, names)
         except (OSError, subprocess.SubprocessError) as exc:
             passed, reason = False, type(exc).__name__
-    card = {"id": ALARM, "group": "Coordinator", "kind": "action",
+    card = {"owner": "t1j", "id": ALARM, "group": "Coordinator", "kind": "action",
             "title": "Overnight fixture selftest failed", "why": reason}
     existing = alarms.read_board(decisions_path)[1]
     if passed and not (existing and any(isinstance(entry, dict) and entry.get("id") == ALARM
@@ -113,7 +113,8 @@ def tick_selftest():
     home = Path.home()
     executable, reason = resolve_executable()
     state_path = home / ".local/state/mac-ops/overnight-selftest.json"
-    decisions_path = home / "Code/coordinator/decisions.json"
+    # A harness fixture failure is the harness owner's (t1j), not Shyam's decision board (Coordinator 2026-12-03).
+    decisions_path = home / "Code/coordinator/mac-ops-owner.json"
     if executable is None:
         return hourly(state_path, decisions_path, [], failure=reason)
     command = [sys.executable, str(executable), "selftest"]

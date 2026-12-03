@@ -129,19 +129,27 @@ def revert_changed_tests(repo_dir, base, head):
 
 def _test_exit(path, command, checkout, env, *, reverted=False):
     timeout = TIMEOUT if path.startswith("tests/") else 180
-    code, output, timed_out = _execute(command, checkout, env, timeout=timeout)
-    if timed_out or code not in (0, 1):
-        return None
+    failed_run = "base_crash" if reverted else "head_not_green"
+    try:
+        code, output, timed_out = _execute(command, checkout, env, timeout=timeout)
+    except (OSError, UnicodeError):
+        return failed_run
+    if timed_out:
+        return "base_timeout" if reverted else "head_timeout"
+    if code not in (0, 1):
+        return failed_run
     if path.startswith("tests/"):
         ran = re.search(r"^Ran ([1-9]\d*) tests? in ", output, re.M)
         skipped = re.search(r"\bskipped=(\d+)", output)
         if "unittest.loader._FailedTest" in output:
-            return 1 if reverted and code == 1 else None
-        if not ran or (skipped and skipped[1] == ran[1]):
-            return None
+            return 1 if reverted and code == 1 else failed_run
+        if not ran:
+            return "base_no_tests" if reverted and code == 0 else failed_run
+        if skipped and skipped[1] == ran[1]:
+            return "base_all_skipped" if reverted else failed_run
     elif not re.search(r"^(PASS|FAIL) ", output, re.M):
         import_failure = re.search(r"^(?:ImportError|ModuleNotFoundError|AttributeError):", output, re.M)
-        return 1 if reverted and code == 1 and import_failure else None
+        return 1 if reverted and code == 1 and import_failure else failed_run
     return code
 
 
@@ -150,17 +158,35 @@ def revert_to_red(repo_dir, base, head, tests):
     if not tests:
         return outcomes
     base_sha, head_sha = _resolve(repo_dir, base), _resolve(repo_dir, head)
-    changed = _git(repo_dir, "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha, "--", "tests/")
-    overlay = sorted(set(tests).union(filter(None, os.fsdecode(changed).split("\0"))))
+    commands = {path: test_command(path) for path in tests}
+    skip_reasons = {}
     with _checkout(repo_dir, head_sha) as (fixed, fixed_env), _checkout(repo_dir, base_sha) as (reverted, reverted_env):
-        _git(reverted, "restore", f"--source={head_sha}", "--worktree", "--",
-             *(f":(literal){path}" for path in overlay))
-        for path in tests:
-            command = test_command(path)
-            before = None
-            if command and _test_exit(path, command, fixed, fixed_env) == 0:
+        try:
+            changed = _git(repo_dir, "diff", "--name-only", "--no-renames", "-z", base_sha, head_sha,
+                           "--", "tests/", "evidence/")
+            overlay = {path for path, command in commands.items() if command}
+            overlay.update(filter(None, os.fsdecode(changed).split("\0")))
+            if overlay:
+                _git(reverted, "restore", f"--source={head_sha}", "--worktree", "--",
+                     *(f":(literal){path}" for path in sorted(overlay)))
+        except (OSError, subprocess.SubprocessError):
+            skip_reasons = dict.fromkeys(commands, "overlay_failed")
+        else:
+            for path, command in commands.items():
+                if not command:
+                    skip_reasons[path] = "unsupported_test"
+                    continue
+                after = _test_exit(path, command, fixed, fixed_env)
+                if after != 0:
+                    skip_reasons[path] = after if isinstance(after, str) else "head_not_green"
+                    continue
                 before = _test_exit(path, command, reverted, reverted_env, reverted=True)
-            outcomes[{0: "green", 1: "red", None: "skipped"}[before]].append(path)
+                if isinstance(before, str):
+                    skip_reasons[path] = before
+                else:
+                    outcomes["red" if before else "green"].append(path)
+    if skip_reasons:
+        return {**outcomes, "skipped": list(skip_reasons), "skip_reasons": skip_reasons}
     return outcomes
 
 
