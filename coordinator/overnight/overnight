@@ -708,7 +708,7 @@ def end_group(process, grace: int = 5) -> None:
 
 
 def run(
-    argv: list[str], timeout: int, deadline: float, optional: bool = False
+    argv: list[str], timeout: int, deadline: float, optional: bool = False, *, fresh: bool = False
 ) -> str | None:
     """Run a command and return its stdout, or fail with the error tail.
 
@@ -723,7 +723,7 @@ def run(
         die("the intake deadline passed before the next command could run")
     seconds = max(1, min(timeout, int(left)))
     command = " ".join(argv)
-    hit = gh_gateway.cached(argv)
+    hit = None if fresh else gh_gateway.cached(argv)
     if hit is not None:
         gh_gateway.record(argv, 1, free="hit")
         return hit
@@ -2739,6 +2739,7 @@ def read_bodies(
                 GH_TIMEOUT,
                 deadline,
                 optional=True,
+                fresh=ticket_labels is not None,
             )
         except (RepoError, ValueError) as exc:
             emit(f"overnight: {repo}: {exc}", err=True)

@@ -3,6 +3,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import json
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -110,3 +111,19 @@ class BoardHeldTicketProof(unittest.TestCase):
         self.assertEqual((row["state"], row["action"], row["actionCommand"]),
                          ("gate-fail", "fix", f"coordq fix {REPO}#675"))
         self.assertIn("ticket #414 was unreadable", row["actionReason"])
+
+    def test_label_read_uses_fresh_stage_when_cached_stage_is_stale(self):
+        board = load_overnight()
+        ticket = {"repo": REPO, "number": 414, "title": "AT-52 Login and alerts", "body": "Spec"}
+        cached = json.dumps([ticket | {"labels": [{"name": "stage:started"}]}])
+        fresh = json.dumps([ticket | {"labels": [{"name": "stage:backlog"}]}])
+        process = Mock(returncode=0)
+        process.communicate.return_value = (fresh, "")
+        labels = {}
+        with patch.multiple(board.gh_gateway, cached=Mock(return_value=cached), store=Mock(), record=Mock()), \
+             patch.object(board.subprocess, "Popen", return_value=process) as launch:
+            _, unread, _ = board.read_bodies([ticket], time.monotonic() + 60, ticket_labels=labels)
+        self.assertEqual(unread, [])
+        self.assertEqual(labels[(REPO, 414)], [{"name": "stage:backlog"}])
+        launch.assert_called_once()
+        self.assertIn("number,title,body,labels", launch.call_args.args[0])
