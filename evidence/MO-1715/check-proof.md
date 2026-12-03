@@ -3,25 +3,25 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `d8f626b551e67302ff7ddee6202a5359a7383d31`
+Checked commit: `538e0bd476e8c09e0d1431e9b7f24bdb2ede34f1`
 Working tree clean when the checks ran: yes
-Run result: failed
+Run result: passed
 
-Wall seconds: 130
+Wall seconds: 240
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | failed | the unittest suite is red (exited 1): FAIL: test_unreadable_board_keeps_behavior_and_logs (tests.test_alarm_heal_proof.AlarmHealProofTest) | 129.9 |
-| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 43.1 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.2 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.6 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 15414 -> 15909; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1910 tests ran (unittest exited 0, selftest exited 0) | 239.4 |
+| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.3 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 56.0 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.3 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.3 |
 | finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-i4amy0s8 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-i4amy0s8/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.8 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-hxwqvl5d -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-hxwqvl5d/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 1.5 |
 | heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
-| python syntax: coordinator/bin/learner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/learner.py` | not run | an earlier check failed | 0.0 |
-| python syntax: evidence/MO-1715/replay.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' evidence/MO-1715/replay.py` | not run | an earlier check failed | 0.0 |
-| python syntax: tests/test_learner_deep.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_learner_deep.py` | not run | an earlier check failed | 0.0 |
+| python syntax: coordinator/bin/learner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/learner.py` | passed |  | 0.1 |
+| python syntax: evidence/MO-1715/replay.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' evidence/MO-1715/replay.py` | passed |  | 0.0 |
+| python syntax: tests/test_learner_deep.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_learner_deep.py` | passed |  | 0.1 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
@@ -32,7 +32,7 @@ then not a pass.
 ## Learner proof
 
 - Red on `origin/main` at `abdad60d524c51b1cedd8a784196c899bc96dfb4`. `python3 -m unittest tests.test_learner_deep` exited 1 with `ModuleNotFoundError: No module named 'tests.test_learner_deep'`.
-- Green on the code commit above. `python3 -m unittest -v tests.test_learner_deep tests.test_part_map tests.test_history_store` ran 6 tests and printed `OK`. The part map reported 15 parts, 81 files and zero unowned files. The fixtures cover all five query families, boundary timestamps, gate queue evidence and both score outcomes.
+- Green on the code commit above. `python3 -m unittest -v tests.test_learner_deep tests.test_part_map tests.test_history_store tests.test_alarm_heal_proof.AlarmHealProofTest.test_unreadable_board_keeps_behavior_and_logs` ran 7 tests and printed `OK`. The part map reported 15 parts, 81 files and zero unowned files. The fixtures cover all five query families, boundary timestamps, gate queue evidence and both score outcomes.
 
 ### Replay
 
@@ -64,8 +64,8 @@ The gate timing measures queue-to-launch delay. It leaves the cause of the delay
 - Unreadable journal. `COORD_JOURNAL_DIR=/tmp/mo1715.xTa5Z5/missing-journal PYTHONPATH=. python3 evidence/MO-1715/replay.py` exited 1 and printed `learner replay: cannot read history store (FileNotFoundError)`.
 - Multiple inputs. `test_multiple_queries_and_window` checks two findings, two file pairs and two linked gate rows in one replay. Daily 3 and issue creation are outside this slice.
 
-### Baseline check and scope
+### Baseline repair and scope
 
-On a detached `origin/main` at `113bb27886bed130b7b07d2444d0a342e9deb461`, `python3 -m unittest -v tests.test_alarm_heal_proof.AlarmHealProofTest.test_unreadable_board_keeps_behavior_and_logs` exited 1. The same assertion at line 486 received an `alarm_raised` row for `factory-watchdog` where it expected `[]`.
+On a detached `origin/main` at `113bb27886bed130b7b07d2444d0a342e9deb461`, `python3 -m unittest -v tests.test_alarm_heal_proof.AlarmHealProofTest.test_unreadable_board_keeps_behavior_and_logs` exited 1. The same assertion at line 486 received an `alarm_raised` row for `factory-watchdog` where it expected `[]`. PR #1799 repaired the fixture on `origin/main` at `1a18cd750f969466b61fc725608b2ed5deb2fcc1`. The same alarm test passed on the rebased learner branch.
 
-`python3 coordinator/bin/ticket preflight shyamsivakumar/mac-ops#1715` returned `proof: PASS - exit 0` and `merge: PASS - clean merge with origin/main (113bb278)`. Scope returned `FAIL - outside the ticket's stated scope: coordinator/PARTS.md, policy/fr_dp.json`. The module requires both companion files for the part map, and the task follow-up authorizes the two changes.
+`python3 coordinator/bin/ticket preflight shyamsivakumar/mac-ops#1715` returned `proof: PASS - exit 0` and `merge: PASS - clean merge with origin/main (1a18cd75)`. Scope returned `FAIL - outside the ticket's stated scope: coordinator/PARTS.md, policy/fr_dp.json`. The module requires both companion files for the part map, and the task follow-up authorizes the two changes.
