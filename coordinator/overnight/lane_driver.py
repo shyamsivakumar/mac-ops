@@ -49,6 +49,7 @@ import verify_fix  # noqa: F401
 from gate_policy import (LANE_REPOS, MERGE_REPOS, complete_pass, merge_mode, parse_verdict,  # noqa: F401
                          read_verdict, report_for_builder)
 import prompt_paths
+import proof_file
 from lane_briefs import OPEN_FINDINGS_NONE, UNSTICK_BRIEF  # noqa: F401
 from lane_dead import (
     DEAD_PR_PAGE as DEAD_PR_PAGE,
@@ -259,12 +260,44 @@ def lane_config(cfg):
 _read_gate_verdict = gate_verdict
 
 
+def rollup_green(pr):
+    rows = pr.get("statusCheckRollup")
+    return bool(isinstance(rows, list) and rows and all(
+        isinstance(row, dict) and (row.get("context") or row.get("name"))
+        and (row.get("conclusion") or row.get("state")) in ("SUCCESS", "success") for row in rows
+    ))
+
+
+def gate_receipt_names(repo, number, head, settings):
+    pr, _ = pr_action_skip(repo, number, fresh=True)
+    if pr.get("headRefOid") != head or not rollup_green(pr):
+        return set()
+    path = proof_file.path_for(settings.get("key"), close_check.issue_of(pr.get("body")))
+    state, receipt = proof_file.fetch(repo, path, head)
+    checked, checks = close_check._revert_receipt(receipt if state == proof_file.FOUND else None)
+    if not checks:
+        return set()
+    if checked != head:
+        try:
+            comparison = api_json(f"repos/{repo}/compare/{checked}...{head}")
+            base, files = comparison["merge_base_commit"]["sha"], comparison["files"]
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return set()
+        if (base != checked or not isinstance(files, list) or len(files) != 1
+                or not isinstance(files[0], dict) or files[0].get("filename") != path or files[0].get("status") not in ("added", "modified")):
+            return set()
+    return {name for name, _ in close_check.proof_rows(receipt, headers=close_check.REVERT_PROOF_HEADERS)}
+
+
 def gate_verdict(repo, number, head, base, ledger):
     result = _read_gate_verdict(repo, number, head, base, ledger)
     verdict, gate, reply = result
     cfg = _PASS_CFG.get(None)
-    if verdict == "PASS" and cfg is not None and gate_policy.check_records_required(repo, cfg.get(repo, {})):
-        if gate_policy.verdict(gate_policy.pass_lines(reply, head), head) != "PASS":
+    settings = (cfg or {}).get(repo, {})
+    if verdict == "PASS" and cfg is not None and gate_policy.check_records_required(repo, settings):
+        cited = gate_policy.pass_lines(reply, head)
+        if (gate_policy.verdict(cited, head) != "PASS"
+                or gate_policy.verdict(cited, head, check_names=gate_receipt_names(repo, number, head, settings)) != "PASS"):
             return "none", gate, reply
     return result
 
@@ -751,14 +784,9 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
     body = pr.get("body") or ""
     configured = cfg if cfg is not None else _PASS_CFG.get(None)
     require_rollup = configured is not None and gate_policy.check_records_required(repo, configured.get(repo, {}))
+    if require_rollup and not rollup_green(pr):
+        pr = {**pr, "statusCheckRollup": []}
     checks = pr.get("statusCheckRollup") or []
-    if require_rollup and (not isinstance(checks, list) or any(
-        not isinstance(c, dict) or any(not isinstance(c.get(k, ""), (str, type(None)))
-                                      for k in ("state", "conclusion", "context", "name"))
-        or not (c.get("name") or c.get("context") or "").strip() for c in checks
-    )):
-        checks = []
-        pr = {**pr, "statusCheckRollup": checks}
     failed = any((c.get("conclusion") or c.get("state") or "").upper()
                  in {"FAIL", "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"} for c in checks)
     status = publisher_status(repo, pr, cfg=cfg)
@@ -776,8 +804,6 @@ def pr_action(pr, builder, verdict="absent", gate_live=False, builder_live=False
         return f"check-{status}", "none"
     elif failed or not check_ok:
         state, action = ("check-failed" if failed else "check-missing"), "check"
-    elif require_rollup and any((c.get("conclusion") or c.get("state") or "").upper() != "SUCCESS" for c in checks):
-        return "check-pending", "none"
     elif gate_live or verdict == "running":
         return "gate-running", "none"
     elif verdict == "none":
