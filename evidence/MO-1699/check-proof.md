@@ -25,3 +25,19 @@ A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
 is recorded as `not run` too, and leaves the run incomplete: the run is
 then not a pass.
+
+## Shared-login regression: red on origin/main, green on head
+
+Command: `python3 -m unittest tests.test_gate_trust.GateTrustTests.test_explicit_gate_allows_the_shared_github_login` (this PR's test file copied onto a clean `origin/main` worktree at bd1ab338).
+
+origin/main:
+```
+refused: PR author is the reviewer
+Ran 1 test in 0.075s
+FAILED (errors=1)
+```
+head:
+```
+Ran 1 test in 0.022s
+OK
+```
