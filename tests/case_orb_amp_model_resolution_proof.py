@@ -85,24 +85,28 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
 
     def test_orb_fix_rebalance_skips_cursor_and_carbon(self):
         self._cool_router()
-        # MO-1447: model-less fix skips non-Amp entries; explicit sol-max stays pinned.
+        # MO-1447: model-less fix picks Amp-supported Neon first and skips non-Amp entries; explicit sol-max stays pinned.
         args = {"projectId": "mcp:alpha", "taskType": "fix", "title": "AT#590 gate findings"}
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
         self.assertIsNotNone(rebalanced)
-        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
+        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
         self.assertTrue(orb_bridge.supports_selection(rebalanced["modelSelection"], list_name="fix"))
+        rebalanced_sonnet = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2})
+        self.assertEqual(rebalanced_sonnet["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
         explicit = {**args, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}}
         self.assertEqual(self.q.rebalance_launch_args(explicit, {"codex:gpt-6.2-sol": 2}), explicit)
 
-    def test_orb_risky_rebalance_skips_neon_and_cursor(self):
+    def test_orb_risky_rebalance_uses_neon_and_skips_cursor(self):
         args = {"projectId": "mcp:alpha", "taskType": "risky", "title": "SRW-2006 build"}
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
-        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
-        rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2})
+        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
+        rebalanced_opus = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2})
+        self.assertEqual(rebalanced_opus["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+        rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2, "claudeAgent:claude-opus-5-5": 2})
         self.assertTrue(orb_bridge.supports_selection(rebalanced2["modelSelection"], list_name="build"))
         saturated = self.q.rebalance_launch_args(
             args,
-            {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2},
+            {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2, "claudeAgent:claude-opus-5-5": 2},
         )
         self.assertTrue(orb_bridge.supports_selection(saturated["modelSelection"], list_name="build"))
 
@@ -170,7 +174,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             },
         }
         self.q.handle_build_launch_failure(item, failed_sel, "service_overloaded: retry", {})
-        self.assertEqual(item["args"]["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
+        self.assertEqual(item["args"]["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
 
     def test_renamed_repo_uses_live_project_identity_and_lookup_failure_defers(self):
         # Finding 1: tickets.json has old name, live T3 project has renamed repo listed in ORB_REPOS.
@@ -218,27 +222,27 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             ids = self.q.active_thread_ids()
         self.assertEqual(len(ids), 5)
         self.assertEqual(dict(self.q.LAST_ACTIVE_COUNTS), {"router:standard": 3, "claudeAgent:claude-sonnet-5-5": 2})
-        # A fresh drain routes toward the Amp-compatible route.
-        self.assertEqual(self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, self.q.LAST_ACTIVE_COUNTS)["modelSelection"]["instanceId"], "claudeAgent")
+        # A fresh drain routes toward the least-loaded Amp-compatible model (Neon).
+        self.assertEqual(self.q.rebalance_launch_args({"projectId": "mcp:alpha", "taskType": "standard"}, self.q.LAST_ACTIVE_COUNTS)["modelSelection"]["instanceId"], "antigravity")
 
     def test_orb_bridge_router_chain_skips_cooled_exhausts_cleanly_and_uses_fix_list(self):
         project = {"id": "mcp:alpha", "title": "alpha-agent", "workspaceRoot": str(Path.home())}
-        # With router/Morph removed from models.json, coordq resolves retired router:task/standard on Orb to an active Amp model (Sonnet).
+        # With router/Morph removed from models.json, coordq resolves retired router:task/standard on Orb to Amp-supported Neon.
         resolved, refusal = self.q.with_model(
             {"projectId": "mcp:alpha", "taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}},
             project=project,
         )
         self.assertIsNone(refusal)
-        self.assertEqual(resolved["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"})
-        with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-sonnet"}) as picked:
+        self.assertEqual(resolved["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
+        with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-neon"}) as picked:
             out = orb_bridge.call(
                 "t3_thread_launch",
                 {"projectId": "mcp:alpha", "title": "AT#590 fix", "message": "fix",
                  "modelSelection": resolved["modelSelection"]},
                 project,
             )
-        self.assertEqual(out["thread"]["threadId"], "T-sonnet")
-        self.assertEqual(picked.call_args.args[1], "anthropic/claude-sonnet-5-5")
+        self.assertEqual(out["thread"]["threadId"], "T-neon")
+        self.assertEqual(picked.call_args.args[1], "google-vertex/gemini-4-neon")
 
         # Explicit ORB_BUILDER_MODEL env override still wins.
         with patch.dict(os.environ, {"ORB_BUILDER_MODEL": "anthropic/claude-sonnet-5-5"}):
@@ -252,8 +256,9 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
             self.assertEqual(picked.call_args.args[1], "anthropic/claude-sonnet-5-5")
 
     def test_cooling_all_amp_models_still_queues_at_enqueue_and_defers_at_drain(self):
-        # Finding 4: cool sonnet (only Amp standard model); enqueue (with_model) accepts valid request, drain defers.
+        # Finding 4: cool neon and sonnet (both Amp standard models); enqueue accepts valid request, drain defers.
         self._cool_router()
+        models.cool_provider({"instanceId": "antigravity", "model": "gemini-4-neon"}, reason="service_overloaded")
         models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="service_overloaded")
         resolved, refusal = self.q.with_model({"projectId": "mcp:sts", "taskType": "standard"})
         self.assertIsNone(refusal)
