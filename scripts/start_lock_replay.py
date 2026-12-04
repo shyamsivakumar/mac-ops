@@ -71,13 +71,12 @@ def test_tree(root, tree):
             return "unittest"
 
         if not (root / OVERNIGHT).is_file():
-            baseline = run(root, *GIT, "cat-file", "-e", f"HEAD^:{OVERNIGHT}", check=False)
-            if baseline.returncode == 0:
+            if run(root, *GIT, "ls-tree", "HEAD^", "--", OVERNIGHT).stdout.strip():
                 raise IncompleteTest("overnight selftest incomplete")
             return None
         result = run(root, *sandbox, OVERNIGHT, "selftest", env=env, check=False)
         statuses = set(re.findall(r"(?m)^(PASS|FAIL) [\w-]+(?:$|:)", result.stdout))
-        if not statuses or result.returncode != int("FAIL" in statuses):
+        if re.search(r"(?m)^(?:PASS|FAIL)\b(?! [\w-]+(?:$|:))", result.stdout) or not statuses or result.returncode != int("FAIL" in statuses):
             raise IncompleteTest("overnight selftest incomplete")
         return "overnight selftest" if result.returncode else None
 
