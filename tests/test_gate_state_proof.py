@@ -115,3 +115,24 @@ class GateStateProof(unittest.TestCase):
         self.assertEqual(ledger, {ROUND_KEY: {"count": None}})
         fake["gatekeep_gave_up"].assert_not_called()
         fake["send"].assert_not_called()
+
+    def test_merge_pass_failures_count_once_toward_round_cap(self):
+        h1, h2, h3 = "1" * 40, "2" * 40, "3" * 40
+        ledger = {f"merge-pass:{REPO}#{NUMBER}:{h1}:runner:job-1": "FAIL",
+                  f"merge-pass:{REPO}#{NUMBER}:{h1}:runner:job-2": "FAIL",
+                  f"merge-pass:{REPO}#{NUMBER}:{'9' * 40}:runner:job-pass": "PASS"}
+        self.assertEqual(lane.failed_reviews(REPO, NUMBER, ledger), (1, None))
+        with patch.object(lane, "journal_event") as emit:
+            # Recording h1 does not double-count the already-counted merge-pass failure.
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h1, ledger), 1)
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h2, ledger), 2)
+            # Round 3 hits GATE_ROUND_CAP = 3 even when round 1 only had merge-pass FAIL.
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h3, ledger), 3)
+            emit.assert_called_once_with("round_cap", REPO, NUMBER, h3, reviews=3)
+        self.assertTrue(lane.gate_rounds_used(REPO, NUMBER, ledger))
+        self.assertTrue(self.coordq.gate_rounds_used(REPO, NUMBER, ledger))
+        # Seeded rounds counter without fix: keys still increments on a new merge-pass FAIL head.
+        seeded = {ROUND_KEY: {"count": 2, "head": h2}, f"merge-pass:{REPO}#{NUMBER}:{h3}:runner:job-3": "FAIL"}
+        with patch.object(lane, "journal_event") as emit:
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h3, seeded), 3)
+            emit.assert_called_once_with("round_cap", REPO, NUMBER, h3, reviews=3)

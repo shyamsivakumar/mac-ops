@@ -77,6 +77,31 @@ class DecisionsBoardTests(unittest.TestCase):
         ids = [item.get("id") for item in board.get("items", [])]
         self.assertNotIn("lane-gate-rounds-fixture-repo-20", ids)
 
+    def test_non_here_repo_raises_coordinator_design_note_and_reconciles(self):
+        repo = "shyamsivakumar/alpha-agent"
+        head = "a" * 40
+        ledger = {f"rounds:{repo}#715": {"count": 3, "head": head}}
+        snapshot = {"repos": {repo: {"prs": [{"number": 715}]}}}
+        with tempfile.TemporaryDirectory() as scratch:
+            board = Path(scratch) / "decisions.json"
+            board.write_text(json.dumps({"items": []}))
+            with patch.object(lane, "DECISIONS_PATH", str(board)), \
+                    patch.object(lane, "CFG", {repo: {"key": "AT"}}), \
+                    patch.object(lane, "LANE_REPOS", [repo]), \
+                    patch.object(lane, "SNAPSHOT", snapshot), \
+                    patch.object(lane, "DRY", False):
+                lane.gate_round_decision(repo, 715, head, ledger, gate={"threadId": "t-gate-3"})
+                lane.gate_round_decision(repo, 715, head, ledger, gate={"threadId": "t-gate-3"})
+                items = json.loads(board.read_text())["items"]
+                self.assertEqual([item["id"] for item in items], ["design-note-shyamsivakumar-alpha-agent-715"])
+                self.assertEqual(items[0]["group"], "Coordinator")
+                self.assertIn("t-gate-3", items[0]["why"])
+                self.assertFalse(board.with_name("mac-ops-owner.json").exists())
+                with patch.object(lane, "pull_settled", return_value=True):
+                    removed = lane.reconcile_prompt_items({"repos": {repo: {"prs": []}}})
+                self.assertEqual(removed, 1)
+                self.assertEqual(json.loads(board.read_text())["items"], [])
+
 
 class LedgerTests(unittest.TestCase):
     def test_a_missing_ledger_starts_empty(self):

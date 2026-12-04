@@ -1,7 +1,10 @@
 """lane_cards: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
+from contextvars import ContextVar
 from pathlib import Path
 import subprocess
 from typing import TYPE_CHECKING
+
+_KEEP_DESIGN_NOTE = ContextVar("lane_keep_design_note", default=None)
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
@@ -130,6 +133,29 @@ def round_cap_to_board(repo):
     return CFG[repo].get("build") == "here"
 
 
+def design_note_id(repo, number):
+    return f"design-note-{repo.replace('/', '-')}-{number}"
+
+
+def design_note_item(repo, number, head, rounds=None, gate=None, cap=3):
+    """Coordinator design-note item raised once a PR hits the 3-round gate cap."""
+    count = rounds if type(rounds) is int and rounds >= cap else cap
+    gate_ref = f" (last gate thread {gate})" if isinstance(gate, str) and gate else ""
+    return {
+        "id": design_note_id(repo, number),
+        "group": "Coordinator",
+        "kind": "action",
+        "title": f"Design note needed for {repo}#{number}: stopped after {count} failed gate rounds.",
+        "cause": f"{repo}#{number} head {head[:8]}: {count} failed gate rounds (cap {cap})",
+        "why": (
+            f"{repo}#{number} hit the {cap}-round gate convergence cap on head {head[:8]} "
+            f"({count} failed reviews){gate_ref}. Gate and fix launches are stopped instead of "
+            "running a 4th findings round. Bring a design note to the Coordinator or re-cut the PR "
+            "(add `gate:keep-fixing` only after resolving the design issue)."
+        ),
+    }
+
+
 def gate_round_decision(repo, number, head, ledger, gate=None):
     """Raise the one decisions item for a pull request that used its rounds.
 
@@ -140,9 +166,25 @@ def gate_round_decision(repo, number, head, ledger, gate=None):
     raised again, so the ledger and the board cannot disagree.
     """
     if not round_cap_to_board(repo):
-        return record_round_cap(repo, number, head, ledger, gate)
+        from lane_cards import _KEEP_DESIGN_NOTE, design_note_item
+
+        token = _KEEP_DESIGN_NOTE.set((repo, number))
+        try:
+            note = record_round_cap(repo, number, head, ledger, gate)
+        finally:
+            _KEEP_DESIGN_NOTE.reset(token)
+        if not DRY:
+            entry = ledger.get(f"roundcap:{repo}#{number}")
+            if isinstance(entry, dict):
+                item = design_note_item(repo, number, head, entry.get("rounds"), entry.get("gate"), GATE_ROUND_CAP)
+                alarms.route_update(DECISIONS_PATH, item["id"], "raise", item)
+        return note
     lkey = f"rounds-decision:{repo}#{number}"
-    item = gate_round_item(repo, number, head)
+    item = {
+        **gate_round_item(repo, number, head),
+        "why": (f"The lane stopped after {GATE_ROUND_CAP} failed gate rounds instead of running a 4th findings round. "
+                "Bring a design note or re-cut the PR before requesting another gate."),
+    }
     if lkey in ledger:
         if DRY:
             return f"DRY #{number}: no fix round, the decisions item is on the board"
@@ -168,17 +210,23 @@ def clear_gate_round_decision(repo, number, ledger):
     Returns False when the item is still on the board. The ledger key
     stays, so the next pass retries the removal.
     """
+    from lane_cards import _KEEP_DESIGN_NOTE, design_note_id
+
     ledger.pop(f"roundcap:{repo}#{number}", None)
+    ok = True
     lkey = f"rounds-decision:{repo}#{number}"
-    if lkey not in ledger:
-        alarm_id = gate_round_item(repo, number, "")["id"]
-        if DRY or not (card_on_board(alarm_id) or alarms._has_alarm(DECISIONS_PATH, alarm_id)):
-            return True
-    item = gate_round_item(repo, number, "")
-    if not DRY and alarms.route_update(DECISIONS_PATH, item["id"], "remove") != "wrote":
-        return False
-    ledger.pop(lkey, None)
-    return True
+    alarm_id = gate_round_item(repo, number, "")["id"]
+    if lkey in ledger or (not DRY and (card_on_board(alarm_id) or alarms._has_alarm(DECISIONS_PATH, alarm_id))):
+        if not DRY and alarms.route_update(DECISIONS_PATH, alarm_id, "remove") != "wrote":
+            ok = False
+        else:
+            ledger.pop(lkey, None)
+    note_id = design_note_id(repo, number)
+    if (not DRY and _KEEP_DESIGN_NOTE.get() != (repo, number)
+            and (card_on_board(note_id) or alarms._has_alarm(DECISIONS_PATH, note_id))):
+        if alarms.route_update(DECISIONS_PATH, note_id, "remove") != "wrote":
+            ok = False
+    return ok
 
 
 def decision_route(item):
@@ -213,7 +261,7 @@ def publish_decision(item, *, queue=None, legacy=False):
     if route is None:
         if subject.startswith("promoted-"):
             return "wrote"
-        if subject.startswith(("lane-gate-rounds-", "herdr-build-", "lane-fix-idle-", "promote-click-")):
+        if subject.startswith(("lane-gate-rounds-", "design-note-", "herdr-build-", "lane-fix-idle-", "promote-click-")):
             if journal.latest_decision(subject) is None:
                 return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
             return "wrote"
@@ -311,6 +359,12 @@ def card_candidate(item, lane_by_key, all_by_key, repos_by_dashed, open_prs):
     if match and match.group(1) in repos_by_dashed:
         repo, number = repos_by_dashed[match.group(1)], int(match.group(2))
         return None if (repo, number) in open_prs else ("pull", repo, number)
+    match = re.fullmatch(r"design-note-(.+)-(\d+)", item_id)
+    if match:
+        dashed = {**{r.replace("/", "-"): r for r in all_by_key.values()}, **repos_by_dashed}
+        if match.group(1) in dashed:
+            repo, number = dashed[match.group(1)], int(match.group(2))
+            return None if (repo, number) in open_prs else ("pull", repo, number)
     match = re.fullmatch(r"(?:recut|proof|herdr-build)-([A-Za-z0-9]+)-(\d+)", item_id)
     if match and match.group(1) in all_by_key:
         repo, number = all_by_key[match.group(1)], int(match.group(2))

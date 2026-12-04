@@ -7,13 +7,29 @@ def _round_key(repo, number):
     return f"rounds:{repo}#{number}"
 
 
+def _merge_fail_heads(repo, number, ledger):
+    prefix = f"merge-pass:{repo}#{number}:"
+    heads = set()
+    for key, value in ledger.items():
+        if value != "FAIL" or not key.startswith(prefix):
+            continue
+        head = key[len(prefix):].split(":", 1)[0]
+        if head:
+            heads.add(head)
+    return heads
+
+
+def _failed_heads(repo, number, ledger):
+    prefix = f"fix:{repo}#{number}:"
+    return {key[len(prefix):] for key in ledger if key.startswith(prefix)} | _merge_fail_heads(repo, number, ledger)
+
+
 def failed_reviews(repo, number, ledger):
     state = ledger.get(_round_key(repo, number), {"count": 0})
     count = state.get("count") if isinstance(state, dict) else None
     if type(count) is not int or count < 0:
         return None, None
-    prefix = f"fix:{repo}#{number}:"
-    return max(count, sum(1 for key in ledger if key.startswith(prefix))), state.get("head")
+    return max(count, len(_failed_heads(repo, number, ledger))), state.get("head")
 
 
 def rounds(repo, number, ledger) -> int | None:
@@ -26,9 +42,14 @@ def used(repo, number, ledger, extra=0):
 
 
 def record_failed(repo, number, head, ledger) -> tuple[int | None, bool]:
-    count, last_head = failed_reviews(repo, number, ledger)
-    if count is None or last_head == head or f"fix:{repo}#{number}:{head}" in ledger:
+    state = ledger.get(_round_key(repo, number), {"count": 0})
+    raw_count = state.get("count") if isinstance(state, dict) else None
+    if type(raw_count) is not int or raw_count < 0:
+        return None, False
+    seen = _failed_heads(repo, number, ledger)
+    count = max(raw_count, len(seen))
+    if state.get("head") == head or f"fix:{repo}#{number}:{head}" in ledger:
         return count, False
-    count += 1
+    count = max(raw_count, len(seen - {head})) + 1
     ledger[_round_key(repo, number)] = {"count": count, "head": head}
     return count, True
