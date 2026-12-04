@@ -178,6 +178,50 @@ class FastLearnerTest(unittest.TestCase):
                 departure = next(f for f in ticks[0][1] if f["query"] == "queue_exit")
                 self.assertEqual(departure["evidence"], ["journal:7"])
 
+    def test_fast_track_uses_the_dependency_tickets_journal_state(self):
+        def refusal(ticket, ts, reason, repo="owner/one"):
+            return {"repo": repo, "ticket": ticket, "ts": ts, "event": "refused", "data": {"reason": reason}}
+
+        rows = [
+            {"event": "builder_capacity", "ts": at - 1, "data": {"max": 6, "live": 3}}
+            for at in (1800, 3600, 5400)
+        ]
+        for at in (1780, 3580, 5380):
+            rows.extend([
+                refusal(1, at, "blocked by open #9"),
+                refusal(2, at, "text blockers: OWNER/ONE#9 is still open", repo="owner/two"),
+                refusal(3, at, "open pull request #9 already references this issue"),
+            ])
+        target = {"repo": "Owner/One", "ticket": "9", "ts": 3900, "data": {}}
+        closed = {**target, "event": "ticket_closed"}
+        restarted = {**target, "event": "ticket_started"}
+        cases = [
+            ("closed", [closed], "review_queue"),
+            ("abandoned", [{**target, "event": "ticket_abandoned"}], "review_queue"),
+            ("closed refusal", [refusal(9, 3900, "issue is closed; text blockers: #50 is open")], "review_queue"),
+            ("restarted", [closed, restarted], "dependency"),
+            ("closed after start", [restarted, closed], "review_queue"),
+            ("different repo", [{**closed, "repo": "owner/other"}], "dependency"),
+            ("future close", [{**closed, "ts": 5500}], "dependency"),
+            ("partial merge", [{**target, "event": "partial_merged"}], "dependency"),
+        ]
+        for case, transitions, expected in cases:
+            with self.subTest(case=case):
+                inputs = [*rows, *transitions]
+                ticks = learner.replay(inputs, 1800, 5400)
+                self.assertEqual(learner.levers(ticks[:2])["predicted"]["kind"], "dependency")
+                prior = {"event": "learner_tick", "ts": 3600,
+                         "data": {"boundary": 3600, "findings": ticks[1][1]}}
+                live = learner.tick([*inputs, prior], now=5400)
+                for findings in (ticks[-1][1], live):
+                    top = next(f for f in findings if f["query"] == "top_lever" and f["checked"] is None)
+                    self.assertEqual(top["predicted"]["kind"], expected)
+                    freed = ["owner/one#1", "owner/two#2"] if expected == "dependency" else ["owner/one#3"]
+                    self.assertEqual(top["frees"], freed)
+                    self.assertEqual(top["predicted"]["change"], -len(freed))
+                    wait = next(f for f in findings if f["query"] == "wait" and f["frees"] == ["owner/one#1"])
+                    self.assertEqual(wait["predicted"]["reasons"], [{"reason": "dependency", "blockers": ["#9"]}])
+
     def test_live_tick_accepts_old_receipts_containing_closed_waits(self):
         capacity = {"event": "builder_capacity", "data": {"max": 6, "live": 3}}
         legacy = learner.tick([{**capacity, "ts": 1790}], now=1800)
