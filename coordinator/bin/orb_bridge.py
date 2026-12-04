@@ -188,14 +188,37 @@ def _log_placement(where, reason):
     return where
 
 
-def place(project, live_local, load):
-    """Return local or amp. Unreadable live/load/slots stay local and log why."""
-    overflow = "amp"
+def _placement_settings():
     try:
         settings = orb.read_settings()
     except (OSError, ValueError, RecursionError):
-        settings = {}
-    if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _ios_project(project, settings):
+    repos = settings.get("repos")
+    project_id = project.get("id")
+    if not project_id or not isinstance(repos, dict):
+        return None, None
+    return next(((repo, row) for repo, row in repos.items()
+                 if isinstance(row, dict) and row.get("projectId") == project_id
+                 and row.get("platform") == "ios"), (None, None))
+
+
+def place(project, live_local, load, *, settings=None):
+    """Return local, amp, or None if a required runner cannot be selected."""
+    overflow = "amp"
+    settings = _placement_settings() if settings is None else settings
+    _, ios = _ios_project(project, settings)
+    if ios:
+        from route import place as route_place
+
+        manifests = {overflow: {"workspace": "remote", "provider": ios.get("ampRunner")}}
+        where, reason = route_place({"platform": "ios"}, manifests, live_local=live_local,
+                                    slots=None, load=load, cpus=1)
+        return _log_placement(where, reason)
+    if settings.get("RUNNER_PORT") is True:
         from route import place as route_place
 
         policy = settings.get("placement", {})
@@ -589,8 +612,9 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [repo]
     if project.get("id") != "mac-ops" and not any(values[1:]):
         return 1, "orb dispatch cannot resolve the project identity; local start refused"
-    if any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
-        # iOS LOCAL repos stay on the M4; never Amp (Refs #1451). Log the decision.
+    settings = _placement_settings()
+    ios_repo, _ = _ios_project(project, settings)
+    if not ios_repo and any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
         place(project, None, None)
         return None
     request = args.get("clientRequestId")
@@ -604,7 +628,14 @@ def call(tool, args, project=None, cwd=None, list_name=None):
                 return orb.amp_launch_reply(job, provider_thread(job, known), args.get("projectId"))
     except orb.OrbError as error:
         return 1, str(error)
-    if not eligible(project or {}):
+    if ios_repo:
+        repo = ios_repo
+        if place(project, None, None, settings=settings) != "amp":
+            import journal
+
+            journal.emit("refused", "orb_bridge", repo=repo, reason="ios_runner_unavailable")
+            return 1, "iOS job requires the M1 runner"
+    elif not eligible(project):
         return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
     if not root:
