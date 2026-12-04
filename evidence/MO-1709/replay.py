@@ -1,5 +1,4 @@
 import os, sys, time
-from collections import Counter
 from datetime import datetime
 from pathlib import Path
 sys.path.insert(0, "coordinator/bin")
