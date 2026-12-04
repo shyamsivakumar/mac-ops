@@ -245,3 +245,11 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
         self.assertEqual(self.runner.read.call_args_list[1][0], ("probe",))
         self.assertEqual({k: v for k, v in self.runner.read.call_args_list[1][1].items() if k != "timeout"},
                          {"limit": 20, "runLimit": 5})
+
+    def test_selftest_send_and_refill_fake_runner_reads(self):
+        text = (Path(__file__).resolve().parents[1] / "coordinator/overnight/selftest.py").read_text(encoding="utf-8")
+        self.assertIn("def runner_reads(read):", text)
+        for name in ("def send_integrity():", "def stale_started_refill():"):
+            body = text.split(name, 1)[1].split("\ndef ", 1)[0]
+            self.assertIn("runner_reads(", body)
+            self.assertNotIn('patch.object(lane, "t3"', body)
