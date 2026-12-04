@@ -7,7 +7,7 @@ Checked commit: `29ebf5f4d74d272537dee1dace0dcb0e74e6f4ef`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 64
+Wall seconds: 59
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
