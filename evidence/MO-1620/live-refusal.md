@@ -9,10 +9,12 @@ UNVERIFIED. The installed `t3mcp schema t3_thread_launch` lists `environmentId`,
 environment or a credential reference. `environmentId` selects the linked
 environment. The T3 merge tool checks MCP access separately from shell credentials.
 
-The reviewer's Keychain lookup, missing-item journal, and live merge and push
-refusals need a supported boundary for the provider process and a credential
-provisioned by Shyam. This run used the installed schema and read-only T3
-metadata. It did not read the Keychain or attempt a live GitHub write.
+Shyam confirmed that the read-only credential is provisioned. The Keychain
+lookup, missing-item journal, and live merge and push refusals still need a
+supported boundary for the provider process. The schema check and replay used
+read-only metadata. The Keychain and live GitHub writes were untouched.
+
+- [Credential provisioning confirmation](https://github.com/shyamsivakumar/mac-ops/issues/1620#issuecomment-7395053473)
 
 - [T3 per-thread environment request](https://github.com/pingdotgg/t3code/discussions/39447)
 - [T3 0.1.11 MCP tool access](https://github.com/pingdotgg/t3code/blob/v0.1.11/apps/server/src/mcp/McpToolAccess.ts#L112)

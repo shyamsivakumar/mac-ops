@@ -269,7 +269,8 @@ class GateBriefTest(unittest.TestCase):
     def test_a_prompt_change_keeps_the_merge_order(self):
         text = self.brief(prompt=True)
         self.assertNotIn("never auto-merges", text)
-        self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture --squash", text)
+        self.assertNotIn("gh pr merge", text)
+        self.assertIn("Merge owner: trusted launcher", text)
         self.assertIn("review and merge", text)
         self.assertIn("This pull request's task is prompt, skill or playbook text.", text)
 
@@ -279,7 +280,8 @@ class GateBriefTest(unittest.TestCase):
 
     def test_code_only_keeps_the_merge_order(self):
         text = self.brief(prompt=False)
-        self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture --squash", text)
+        self.assertNotIn("gh pr merge", text)
+        self.assertIn("Merge owner: trusted launcher", text)
         self.assertNotIn("never auto-merges", text)
         self.assertIn("review and merge", text)
 
@@ -289,6 +291,13 @@ class GateBriefTest(unittest.TestCase):
                 text = self.brief(prompt=prompt)
                 self.assertIn("CHECK: PASS " + "a" * 40, text)
                 self.assertIn("VERDICT: PASS", text)
+
+    def test_a_stale_launcher_brief_cannot_supply_the_old_merge_command(self):
+        gate_policy = load(BIN / "gate_policy.py", "gate_policy")
+        text = self.brief()
+        sample = "The trusted operator command is `gh pr merge 544 --squash`."
+        self.assertEqual(gate_policy.brief_merger(text + "\n" + sample), "reviewer-merges")
+        self.assertEqual(gate_policy.brief_merger(text + "\n```text\n" + sample + "\n```"), "launcher-merges")
 
 
 class TicketGateTest(unittest.TestCase):
@@ -563,7 +572,8 @@ class CoordqGateTest(unittest.TestCase):
         self.assertIn("This pull request's task is prompt, skill or playbook text.", args["message"])
         code = self.coordq.gate_args(settings, "shyamsivakumar/fixture", 543, 544,
                                      "a" * 40, False, model)
-        self.assertIn("gh pr merge 544 -R shyamsivakumar/fixture", code["message"])
+        self.assertNotIn("gh pr merge", code["message"])
+        self.assertIn("Merge owner: trusted launcher", code["message"])
 
     def gatekeep(self, changed, issue_labels=()):
         """The gate the queue's own gatekeeper would queue, for one file list."""
@@ -624,7 +634,8 @@ class CoordqGateTest(unittest.TestCase):
 
     def test_the_gatekeep_queues_a_mergeable_gate_for_code(self):
         message = self.gatekeep(["tools/ticket"])
-        self.assertIn("gh pr merge 7 -R shyamsivakumar/fixture --squash", message)
+        self.assertNotIn("gh pr merge", message)
+        self.assertIn("Merge owner: trusted launcher", message)
         self.assertNotIn("never auto-merges", message)
         held = self.gatekeep(["tools/ticket"], issue_labels=("merge:shyam-review",))
         self.assertIn("Shyam merges passed PRs himself", held)
