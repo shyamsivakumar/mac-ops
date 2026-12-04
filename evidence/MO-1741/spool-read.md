@@ -2,15 +2,17 @@
 
 On `047e5f52c2e63ccce279255adf902a6a1c1a3547`, I added only the new test to a
 disposable checkout and ran `python3 -m unittest tests.test_spool_read_under_load`.
-The old reader returned before the writer released its lock. The result was
-`Ran 1 test in 2.175s` and `AssertionError: TimeoutError not raised`.
+The old reader configured a two-second SQLite busy timeout. The result was
+`AssertionError: 2000 not greater than 2600`.
 
 On the fix, `python3 -m unittest tests.test_spool_read_under_load tests.test_runner_port_shadow_gate`
-reported `Ran 4 tests in 2.783s` and `OK`. The fixture holds an exclusive
-transaction for at least 2.6 seconds, releases it, then checks that a second
-runner reads the same completion and the journal contains one row. The fixture
-also replaces the spool with unreadable data and confirms the caller gets
-`None`.
+reported `Ran 4 tests in 2.721s` and `OK`. The fixture uses the real journal
+writer to spool a completion, then starts an exclusive SQLite transaction.
+It reads the timeout from the reader's connection before measuring the
+blocked read. This catches the old setting even if the worker reaches
+SQLite late. The reader leaves one pending row after the writer releases
+the lock. A second runner finds the same completion, and flushing the
+spool produces one durable row. An invalid spool returns `None`.
 
 To repeat the stress check, run the same idempotence test 50 times while
 one child process keeps a CPU core busy:
