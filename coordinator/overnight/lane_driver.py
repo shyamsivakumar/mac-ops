@@ -31,6 +31,8 @@ import alarms
 import models as model_list
 import stall
 import orb_bridge
+import orb_dispatch
+from orb_dispatch import worktree_branch as worktree_branch
 
 # The GitHub call path and the prompt paths live next to the coordq and ticket
 # binaries: one cache, one floor and one usage log for every caller, and the
@@ -99,7 +101,6 @@ from lane_merge import (
 from lane_fix import (  # noqa: E402
     repo_root as repo_root,
     root_workspace as root_workspace,
-    reusable_worktree as reusable_worktree,
     dropped_ledger_item as dropped_ledger_item,
     branch_on_origin as branch_on_origin,
     send as send,
@@ -694,28 +695,10 @@ def is_builder_thread_candidate(thread):
     return not _NON_BUILDER_TITLE.search(str(thread.get("title") or ""))
 
 
-def worktree_branch(path):
-    """Return the checked-out branch name for a git worktree/repo directory, or ''."""
-    if not isinstance(path, str) or not path or not os.path.isdir(path):
-        return ""
-    dotgit = os.path.join(path, ".git")
-    try:
-        if os.path.isfile(dotgit):
-            with open(dotgit, encoding="utf-8", errors="replace") as fh: first = fh.readline().strip()
-            if not first.startswith("gitdir:"): return ""
-            gd = first[7:].strip()
-            head_path = os.path.join(gd if os.path.isabs(gd) else os.path.normpath(os.path.join(path, gd)), "HEAD")
-        elif os.path.isdir(dotgit): head_path = os.path.join(dotgit, "HEAD")
-        else: return ""
-        with open(head_path, encoding="utf-8", errors="replace") as fh: head = fh.readline().strip()
-    except OSError: return ""
-    return head[16:].strip() if head.startswith("ref: refs/heads/") else ""
-
-
 def _thread_matches_pr(info, repo, number, head_ref, *, allow_branch=True):
     if not isinstance(info, dict): return False
     if allow_branch and head_ref and ((isinstance(info.get("branch"), str) and info["branch"].strip() == head_ref)
-                                      or worktree_branch(info.get("worktreePath")) == head_ref):
+                                      or orb_dispatch.thread_workspace_branch(info) == head_ref):
         return True
     refs = list(info.get("pullRequests") or []) + ([info["linkedPullRequest"]] if isinstance(info.get("linkedPullRequest"), dict) else [])
     return bool(repo and number is not None and any(isinstance(r, dict) and r.get("repository") == repo and r.get("number") == number for r in refs))
@@ -744,7 +727,7 @@ def find_builder_by_branch(repo, pr, threads, read_thread_fn=None, *, project_id
         reads = 0
         for t in cands:
             tid = str(t["threadId"])
-            if (direct and tid not in live_set) or "worktreePath" in t or "branch" in t: continue
+            if (direct and tid not in live_set) or orb_dispatch.has_workspace_branch(t): continue
             if reads >= max_reads: break
             reads += 1
             info = read_thread_fn(tid)

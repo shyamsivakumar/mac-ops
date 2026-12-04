@@ -351,6 +351,74 @@ def _run_evidence(attempts, completions, deadline, max_seconds):
     return readings
 
 
+def worktree_branch(path):
+    if not isinstance(path, str) or not path or not os.path.isdir(path):
+        return ""
+    dotgit = os.path.join(path, ".git")
+    try:
+        if os.path.isfile(dotgit):
+            with open(dotgit, encoding="utf-8", errors="replace") as fh: first = fh.readline().strip()
+            if not first.startswith("gitdir:"): return ""
+            gd = first[7:].strip()
+            head_path = os.path.join(gd if os.path.isabs(gd) else os.path.normpath(os.path.join(path, gd)), "HEAD")
+        elif os.path.isdir(dotgit): head_path = os.path.join(dotgit, "HEAD")
+        else: return ""
+        with open(head_path, encoding="utf-8", errors="replace") as fh: head = fh.readline().strip()
+    except OSError: return ""
+    return head[16:].strip() if head.startswith("ref: refs/heads/") else ""
+
+
+def thread_workspace_branch(thread):
+    return worktree_branch(thread.get("worktreePath"))
+
+
+def has_workspace_branch(thread):
+    return "worktreePath" in thread or "branch" in thread
+
+
+def is_root_workspace(thread, run):
+    path = thread.get("worktreePath")
+    if not path:
+        return True
+    try:
+        listing = run(["git", "-C", path, "rev-parse", "--git-dir", "--git-common-dir"], timeout=60)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return True
+    lines = listing.splitlines()
+    if len(lines) != 2:
+        return True
+    return os.path.realpath(os.path.join(path, lines[0])) == os.path.realpath(os.path.join(path, lines[1]))
+
+
+
+def lane_fixer_workspace(thread, pr, used, run):
+    enabled = live_runner(None) is not None
+    if not enabled and is_root_workspace(thread, run):
+        return None
+    path = thread.get("worktreePath")
+    if not isinstance(path, str) or not path or path in used or not (pr or {}).get("headRefOid"):
+        return None
+    head, branch = pr["headRefOid"], pr["headRefName"]
+    if branch.startswith("herdr/"):
+        return None
+    if enabled:
+        if not os.path.isfile(os.path.join(path, ".git")):
+            return None
+        return reusable_fixer_workspace(thread, head, branch)
+    try:
+        sha, branch_name = run(["git", "-C", path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeout=60).splitlines()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+        return None
+    if (sha.strip(), branch_name.strip()) != (head, branch):
+        return None
+    return {"type": "existing_worktree", "worktreePath": path}
+
+
+def record_fixer_workspace(workspace, used):
+    if workspace and workspace["type"] == "existing_worktree":
+        used.add(workspace["worktreePath"])
+
+
 def reusable_fixer_workspace(thread, head, branch):
     path = thread.get("worktreePath")
     if not isinstance(path, str) or not path or "\x00" in path or thread.get("status") not in (
