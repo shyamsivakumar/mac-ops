@@ -1,56 +1,74 @@
 # Start refusal replay
 
-The replay found **0 conflicts in 8 classifiable refusals**. The other **42 of 50** were unknown. The 95% Wilson interval for the classifiable refusals is **0.0% to 32.4%**. Five distinct blocker sets produced those eight results, so repeated attempts limit the interpretation of the interval. The observed full cohort could have had anywhere from **0% to 84%** conflicts once the unknowns are resolved. The evidence leaves the 10% design threshold undecided.
+**All 50 refusals were unknown.** No refusal supplied a classifiable outcome, so there is no conflict rate or 95% confidence interval to report.
 
-| Unit | Git conflict | Test conflict | Clear | Unknown |
-| --- | ---: | ---: | ---: | ---: |
-| Journal refusals | 0 | 0 | 8 | 42 |
-| Distinct ticket/blocker pairs | 0 | 0 | 8 | 11 |
+The full cohort could contain **0.0% to 100.0%** conflicts given the unknowns. The bounds span the 10% threshold for part 5b.
+
+PR #1770 reported 0 conflicts in 8 classifiable refusals. That estimate used test selection that could miss a failure in an unchanged module. The new fixture reproduces the false clear. Use the replay below for the refreshed cohort.
 
 ## Cohort and method
 
-- The sample contains the latest 50 mac-ops `start_deferred` events before 2026-12-03 19:29:31 UTC. The first was at 15:40:05.080851 UTC and the last was at 19:29:30.510465 UTC. There were 28 file overlap refusals and 22 coupled-cell refusals.
-- The journal records the `Overlap` path in `ticket start`. Direct `claims.Refused` errors are printed by the start path and have no structured record in this journal sample. The rate measures recorded overlap refusals.
-- The first-parent history of main identifies landed PRs by their GitHub squash or merge suffix and associates tickets through explicit references. The replay uses the landed PR delta against its first parent. Each patch is applied alone to the parent of the earlier landing. Git then applies the refused patch on top of the blocker. An individual patch that cannot be reconstructed leaves the pair unknown.
-- When Git combines the patches, the replay runs affected unittest modules against each patch alone and the combination. A trial with no matching module uses discovery. A combined test failure counts only after both individual controls pass. Historical tests run without network access, with writes confined to scratch space.
-- Several entries for one blocker within a refusal count as one pair. If any blocker produces a conflict, the refusal counts as a conflict. A refusal clears when all its blockers clear. One event had four blockers.
+- The latest 50 mac-ops `start_deferred` events before 2026-12-04 10:43:39 UTC ran from `2026-12-03T16:29:33.107019+00:00` through `2026-12-04T10:42:34.087904+00:00`. They include 35 file overlaps and 15 coupled-cell refusals.
+- The journal contains 60 ticket/blocker occurrences and 28 distinct pairs. Repeated attempts stay in the denominator. A refusal is a conflict if any blocker conflicts, and clears if every blocker clears.
+- The sample measures overlap refusals recorded by `ticket start`. A direct `claims.Refused` error does not emit the structured row.
+- The replay looks up merged deltas on the first-parent history of main. It applies each delta alone to the parent of the earlier landing, then applies the refused delta on the blocker. An unavailable landing or a patch that fails alone leaves the pair unknown.
+- A Git conflict after both patches apply alone counts. For a clean Git combination, historical unittest discovery runs in the sandbox. A completed, passing combination clears. A completed failure counts as a conflict if both isolated patch controls pass. A subprocess timeout or failed control leaves the pair unknown.
+
+| Refusal result | Count |
+| --- | ---: |
+| Conflict | 0 |
+| Clear | 0 |
+| Unknown | 50 |
+
+| Pair result | Count |
+| --- | ---: |
+| unknown: Git or unittest timed out | 3 |
+| unknown: individual patch does not apply | 4 |
+| unknown: missing, ambiguous or shared landing | 21 |
 
 ## Replay and checks
 
 ```sh
 python3 scripts/start_lock_replay.py . \
-  --main dcc8a191676e2dd865db31d5d323cd77d7b782ad --until 1796326171 \
+  --main d43809b5dbeb76650bf21f5e52b13cb719c68087 --until 1796381019 \
   ~/.local/state/coordinator/journal/events-2026-12.jsonl
 ```
 
-The JSON metrics reported `attempts=50`, `unknown=42`, `none=8` and `rate=0.0`. The source checkout's Git status, including ignored files, and the source index SHA-256 matched before and after. The Wilson upper endpoint at zero observed conflicts is `1.96**2 / (8 + 1.96**2) = 0.3244`. The missing-outcome upper bound is `42 / 50 = 0.84`.
+The command returned `attempts=50`, `outcomes={'unknown': 50}` and `rate=null`. Source HEAD and index SHA-256 matched before and after. Status matched after excluding 99 ignored Ruff cache entries from the concurrent quick check. The sandbox fixture below also tested the write boundary.
 
-`python3 -m unittest tests.test_start_lock_replay` on main at `dcc8a191676e2dd865db31d5d323cd77d7b782ad` exited 1 with `ModuleNotFoundError: No module named 'tests.test_start_lock_replay'`. On the change, it ran one test with three fixture pairs and returned `OK`. The fixture uses real Git merges and Python unittest runs. The live replay exercises the macOS sandbox used for historical code.
+`python3 -m unittest tests.test_start_lock_replay` with the updated fixture against main at `d43809b5dbeb76650bf21f5e52b13cb719c68087` returned `AssertionError: 'none' != 'conflict: unittest'` and missed a standard merge commit. The corrected implementation returned `Ran 2 tests` and `OK`. The fixture also checks textual conflicts, disjoint edits, a failed control, an absent landing, an isolated patch that cannot apply and a test timeout.
 
-The missing journal CLI probe exited 1 with `start-lock replay: journal or Git input unreadable`. A two-file probe with truncated JSON, a duplicate file, a duplicate blocker and a malformed blocker reported `{'none': 1, 'unknown': 1}`. A simulated Git subprocess timeout returned unknown. The live multi-blocker refusal cleared with four clear pairs.
+The live sandbox fixture wrote inside scratch and to `/dev/null`. It rejected a write outside scratch and a network bind. The missing-journal probe exited 1 with `start-lock replay: journal or Git input unreadable`. A two-file probe reported `2 refusals, 3 distinct pairs, 2 unknown` with duplicate file/ref inputs, truncated JSON and an exclusive cutoff.
 
 ## Pair results
 
-A dash means the pinned main history supplied no unique landing. PR numbers and abbreviated landing commits identify the two deltas. Pair occurrences add to 53 because one refusal had four blockers.
-
-| Refused issue | Blocker ref | Occurrences | Refused PR and commit | Blocker PR and commit | Result |
+| Refused ticket | Blocker ref | Occurrences | Refused landing | Blocker landing | Result |
 | ---: | ---: | ---: | --- | --- | --- |
-| #1620 | #1697 | 8 | — | #1697 `0a7507088dd4` | Unknown, landing unavailable |
-| #1640 | #1638 | 2 | #1726 `ed07d0d208f1` | #1724 `52ecc1ce1e65` | Clear |
-| #1641 | #1638 | 2 | #1725 `977294e1744c` | #1724 `52ecc1ce1e65` | Clear |
-| #1643 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | Unknown, landing unavailable |
-| #1648 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | Unknown, landing unavailable |
-| #1648 | #1655 | 1 | — | — | Unknown, landing unavailable |
-| #1649 | #1745 | 8 | — | — | Unknown, landing unavailable |
-| #1651 | #1638 | 1 | #1728 `b9f5988c9be0` | #1724 `52ecc1ce1e65` | Clear |
-| #1654 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | Unknown, landing unavailable |
-| #1654 | #1655 | 1 | — | — | Unknown, landing unavailable |
-| #1655 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | Unknown, landing unavailable |
-| #1657 | #1638 | 2 | #1756 `f1aee930e189` | #1724 `52ecc1ce1e65` | Unknown, isolated patch failed to apply |
-| #1662 | #1636 | 1 | #1754 `e9e39c876def` | #1727 `cde6840809fb` | Clear |
-| #1662 | #1638 | 2 | #1754 `e9e39c876def` | #1724 `52ecc1ce1e65` | Clear |
-| #1662 | #1640 | 1 | #1754 `e9e39c876def` | #1726 `ed07d0d208f1` | Clear |
-| #1662 | #1641 | 1 | #1754 `e9e39c876def` | #1725 `977294e1744c` | Clear |
-| #1662 | #1651 | 1 | #1754 `e9e39c876def` | #1728 `b9f5988c9be0` | Clear |
-| #1666 | #1638 | 2 | — | #1724 `52ecc1ce1e65` | Unknown, landing unavailable |
-| #1666 | #1729 | 12 | — | — | Unknown, landing unavailable |
+| #1620 | #1697 | 1 | Unavailable | #1697 `0a7507088dd4` | unknown: missing, ambiguous or shared landing |
+| #1646 | #1734 | 2 | #1743 `1c63970bd788` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1646 | #1776 | 1 | #1743 `1c63970bd788` | #1776 `435a2932fe31` | unknown: individual patch does not apply |
+| #1646 | #1798 | 1 | #1743 `1c63970bd788` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1646 | #1800 | 1 | #1743 `1c63970bd788` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1646 | #1802 | 1 | #1743 `1c63970bd788` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1648 | #1655 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1649 | #1745 | 11 | #1796 `113bb27886be` | #1745 `61315e03165a` | unknown: Git or unittest timed out |
+| #1654 | #1655 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1655 | #1656 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1656 | #1655 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1661 | #1660 | 3 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1666 | #1620 | 1 | #1818 `548206c8417c` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1666 | #1628 | 1 | #1818 `548206c8417c` | #1817 `b0532757cf3b` | unknown: Git or unittest timed out |
+| #1666 | #1655 | 1 | #1818 `548206c8417c` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1666 | #1708 | 1 | #1818 `548206c8417c` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1666 | #1729 | 12 | #1818 `548206c8417c` | #1729 `8789c940edd8` | unknown: individual patch does not apply |
+| #1666 | #1741 | 2 | #1818 `548206c8417c` | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1666 | #1789 | 1 | #1818 `548206c8417c` | #1801 `fe936e5af05c` | unknown: individual patch does not apply |
+| #1666 | #1792 | 2 | #1818 `548206c8417c` | #1804 `5e95504b0056` | unknown: individual patch does not apply |
+| #1666 | #1817 | 2 | #1818 `548206c8417c` | #1817 `b0532757cf3b` | unknown: Git or unittest timed out |
+| #1704 | #1620 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1708 | #1734 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1709 | #1800 | 5 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1752 | #1655 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1752 | #1704 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1773 | #1741 | 2 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
+| #1781 | #1655 | 1 | Unavailable | Unavailable | unknown: missing, ambiguous or shared landing |
