@@ -64,8 +64,10 @@ class CheckRecordTests(unittest.TestCase):
         self.assertEqual(gate.acceptance_items(body), ["one", "two"])
         self.assertEqual(gate.acceptance_items("## Provides\n- x"), [])
         listed = gate.build_gate_brief(CFG[REPO], REPO, 1704, 7, HEAD, False, acceptance=["one", "two"])
-        for text in ("1. one", "2. two", "ACCEPTANCE <n>: met", "Partial: yes"):
+        for text in ("1. one", "2. two", "ACCEPTANCE <n>: met"):
             self.assertIn(text, listed)
+        self.assertNotIn("Partial: yes", listed)
+        self.assertIn("Partial: yes", gate.build_gate_brief(CFG[REPO], REPO, 1704, 7, HEAD, False, partial=False, acceptance=["one"]))
         self.assertIn("Number the items", gate.build_gate_brief(CFG[REPO], REPO, 1704, 7, HEAD, False, acceptance=None))
 
     def test_runner_thread_reads_go_through_the_orb_registry_without_orb_dispatch(self):

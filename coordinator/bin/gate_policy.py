@@ -70,10 +70,11 @@ ACCEPTANCE_HEADING = re.compile(r"(?im)^#{2,3}[ \t]+Acceptance\b[^\n]*$")
 ACCEPTANCE_ITEM = re.compile(r"(?m)^(?:[-*]|\d+[.)])[ \t]+(\S.*?)[ \t]*$")
 ACCEPTANCE_ASK = ("Check every Acceptance item of the ticket on head {head}. Before the final CHECK and VERDICT lines, write one "
                   "line per item as `ACCEPTANCE <n>: met | <evidence on head>` or `ACCEPTANCE <n>: unmet | <what is missing>`. "
-                  "An unmet item is a Major finding with `VERDICT: FAIL` unless the body has the exact line `Partial: yes` and "
-                  "names the item under `## Left for later`. When the title or body calls the work partial, or `## Left for later` "
-                  "names ticket scope this diff does not deliver, and the body lacks the exact line `Partial: yes`, report a Major "
-                  "finding that tells the builder to add the line `Partial: yes`.")
+                  "An unmet item is a Major finding with `VERDICT: FAIL` unless the pull request is a declared partial that "
+                  "names the item under `## Left for later`.")
+PARTIAL_MARKER_ASK = (" When the title or body calls the work partial, or `## Left for later` names ticket scope this diff "
+                      "does not deliver, and the body lacks the exact line `Partial: yes`, report a Major finding that tells "
+                      "the builder to add the line `Partial: yes`.")
 SIZE_EXCLUDED_PREFIXES = ("evidence/", "docs/", "evals/harbor/tasks/")
 RECUT_LINES = 300
 PARTIAL_MIN_LINES = 200
@@ -491,7 +492,8 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
     if issue is not None:
         listed = ("The ticket's Acceptance items:\n" + "\n".join(f"{n}. {item}" for n, item in enumerate(acceptance, 1))
                   if acceptance else "Number the items in the order the ticket lists them.")
-        acceptance_ask = "\n" + ACCEPTANCE_ASK.format(head=head) + " " + listed
+        marker_ask = PARTIAL_MARKER_ASK if partial is False else ""
+        acceptance_ask = "\n" + ACCEPTANCE_ASK.format(head=head) + marker_ask + " " + listed
     tail = f"""{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}
 Task: {task}
 Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.
