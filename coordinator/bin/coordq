@@ -15,7 +15,7 @@ if _OVERNIGHT_DIR not in sys.path:
     sys.path.append(_OVERNIGHT_DIR)
 
 from gate_bar import GATE_BAR
-from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, brief_base, check_record_count,
+from gate_policy import (JSON_VERDICT_ASK, acceptance_items, RECUT_LINES, SHYAM_REVIEW_HOLD, brief_base, check_record_count,
                          check_records_required, code_size, complete_pass,
                          is_deletion_only, is_new_web_only, merge_mode, minor_only_pass, parse_verdict,
                          partial_state, read_verdict, verdict)
@@ -83,7 +83,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
-from orb_dispatch import LiveRunner, live_runner, reusable_fixer_workspace
+from orb_dispatch import LiveRunner, legacy_amp_thread, live_runner, reusable_fixer_workspace
 import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
@@ -1129,7 +1129,8 @@ def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow
     if refusal:
         return 1, refusal
     mark = getattr(_DRAIN_LOCAL, "launch_transport", None) if tool == "t3_thread_launch" else None
-    if orb_bridge.on() and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
+    runner_read = tool == "t3_thread_read" and legacy_amp_thread(args.get("threadId", ""))
+    if (orb_bridge.on() or runner_read) and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
         extra = {"list_name": list_name} if tool == "t3_thread_launch" and list_name != "build" else {}
         proj = (project if project is not None else orb_project(args.get("projectId"))) if tool == "t3_thread_launch" else None
         if not mark or args.get("scratch") is True or mark("amp"):
@@ -4263,7 +4264,7 @@ def shyam_review_hold_any(repo, pr, issues, settings):
     return False
 
 
-def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False, pr=None):
+def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False, pr=None, acceptance=None):
     """The launch arguments of the gate for one pull request.
 
     One brief for every gate: the queue's own gatekeeper and the tick's
@@ -4273,7 +4274,7 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
     from gate_policy import build_gate_brief
     message = build_gate_brief(settings, repo, issue, number, head, publisher, base=base,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
-                               prompt=prompt, partial=partial, sizes=sizes, manual=manual)
+                               prompt=prompt, partial=partial, sizes=sizes, manual=manual, acceptance=acceptance)
     strategy, trust = {"type": "worktree"}, {}
     if repo == GATE_TRUST_REPO:
         strategy = review_workspace(f"origin/{base}")
@@ -4530,7 +4531,7 @@ def pr_size(repo, number, pr):
 
 
 def partial_head(repo, number, pr):
-    return partial_state(pr.get("body"), lambda: gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"))
+    return partial_state(pr.get("body"), lambda: gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"), title=pr.get("title"))
 
 
 def recut_item(repo_key, repo, number, head, lines, count):
@@ -6013,6 +6014,14 @@ def check_names_head(body, head, publisher, checks):
                for line in (body or "").splitlines())
 
 
+def ticket_acceptance(repo, issue):
+    try:
+        row = gh_json(f"repos/{repo}/issues/{issue}")
+    except (GhReadError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+    return acceptance_items(row.get("body")) if isinstance(row, dict) else None
+
+
 def gate_request(repo, pr, settings, config, receipts, login, optional=True, fresh=False, prefetched=None):
     """Return the gate request of one open pull request, or None.
 
@@ -6052,7 +6061,8 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
                                prompt=prompt == prompt_paths.HOLD,
                                base=(pr.get("base") or {}).get("ref") or "main",
                                partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                               pr={**pr, "reviewerLogin": login, "builderThreadId": thread_id}), models
+                               pr={**pr, "reviewerLogin": login, "builderThreadId": thread_id},
+                               acceptance=ticket_acceptance(repo, issue)), models
     checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
     publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
     if not check_names_head(body, head, publisher, checks):
