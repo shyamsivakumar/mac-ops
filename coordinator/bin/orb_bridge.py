@@ -177,17 +177,6 @@ def _read_load():
         return None
 
 
-def _log_placement(where, reason):
-    global LAST_PLACEMENT
-    LAST_PLACEMENT = f"placed {where}: {reason}"
-    try:
-        import journal
-        journal.emit("placement", "orb_bridge", where=where, reason=reason)
-    except Exception:
-        pass
-    return where
-
-
 def _placement_settings():
     try:
         settings = orb.read_settings()
@@ -206,15 +195,25 @@ def _ios_project(project, settings):
                  and row.get("platform") == "ios"), (None, None))
 
 
+def _log_placement(where, reason):
+    global LAST_PLACEMENT
+    LAST_PLACEMENT = f"placed {where}: {reason}"
+    try:
+        import journal
+        journal.emit("placement", "orb_bridge", where=where, reason=reason)
+    except Exception:
+        pass
+    return where
+
+
 def place(project, live_local, load, *, settings=None):
-    """Return local, amp, or None if a required runner cannot be selected."""
     overflow = "amp"
     settings = _placement_settings() if settings is None else settings
     _, ios = _ios_project(project, settings)
     if ios:
         from route import place as route_place
 
-        manifests = {overflow: {"workspace": "remote", "provider": ios.get("ampRunner")}}
+        manifests = {overflow: {"workspace": "remote", "provider": "m1"}}
         where, reason = route_place({"platform": "ios"}, manifests, live_local=live_local,
                                     slots=None, load=load, cpus=1)
         return _log_placement(where, reason)
@@ -630,7 +629,7 @@ def call(tool, args, project=None, cwd=None, list_name=None):
         return 1, str(error)
     if ios_repo:
         repo = ios_repo
-        if place(project, None, None, settings=settings) != "amp":
+        if place(project, None, None, settings=settings) is None:
             import journal
 
             journal.emit("refused", "orb_bridge", repo=repo, reason="ios_runner_unavailable")

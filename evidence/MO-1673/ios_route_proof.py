@@ -91,7 +91,7 @@ class IosPlacementTests(unittest.TestCase):
             self.assertEqual(self.dispatch(IOS_REPO), (1, "amp --executor timed out"))
         launch.assert_called_once()
         self.assertEqual(launch.call_args.args[0][:4], M1_ARGS + [row["ampRunnerDir"]])
-        self.assertEqual(self.refusals(), ["ios_runner_unavailable", "ios_runner_launch_failed"])
+        self.assertEqual(self.refusals(), ["ios_runner_invalid", "ios_runner_launch_failed"])
 
     def test_request_can_start_on_m1_after_a_definite_refusal(self):
         request = f"ticket:{IOS_REPO}#1:a1"
