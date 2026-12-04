@@ -79,7 +79,8 @@ class ShadowGateTest(unittest.IsolatedAsyncioTestCase):
                         runner = Runner()
                         job = runner.start(fake("first"), **key)
                         runner.send(job, "VERDICT: PASS")
-                        self.assertEqual((await runner.read(job, wait=1))["state"], "ended")
+                        await runner.jobs[job][2]
+                        self.assertEqual((await runner.read(job))["state"], "ended")
                     self.assertEqual(list(journal.recent_rows()), [])
                 journal.emit("shadow_fixture_flush", "test")
                 rows = [row for row in journal.recent_rows() if row["event"] == "job_ended"]
