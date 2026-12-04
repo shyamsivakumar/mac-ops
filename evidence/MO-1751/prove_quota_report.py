@@ -26,16 +26,20 @@ class QuotaAndLoginProof(unittest.TestCase):
             log.write_text("broken json\n" + "\n".join(map(json.dumps, core + excluded)))
             log.with_suffix(".jsonl.1").write_text(json.dumps(core[0]))
             balance = {"core": 1400, "graphql": 5000}
+            available = Mock(return_value=True)
             callbacks = {"tick_alarm": lambda: "", "skip_reason": lambda _: None,
-                         "tick_selftest": lambda: "ok", "model_available": lambda _: True,
+                         "tick_selftest": lambda: "ok", "model_available": available,
                          "run_tick": lambda *_: 0, "log": messages.append}
             with patch.object(gh, "USAGE_LOG", log), patch.object(gh.time, "time", return_value=7200), \
-                 patch.object(gh, "remaining_or_none", return_value=balance), patch.dict(tick["main"].__globals__, callbacks), \
+                 patch.object(gh, "remaining_or_none", return_value=balance) as quota, patch.dict(tick["main"].__globals__, callbacks), \
                  patch.object(tick["signal"], "signal"), patch.dict(os.environ, {"COORD_TICK_LOCK": tmp + "/tick.lock",
                                                                                "COORD_TICK_PRECHECK": "off"}):
                 self.assertEqual(tick["main"](), 0)
                 balance["core"] = 1500
                 self.assertEqual(tick["main"](), 0)
+                available.return_value = False
+                self.assertEqual(tick["main"](), 75)
+                self.assertEqual(quota.call_count, 2)
             reports = [msg for msg in messages if msg.startswith("GitHub callers below the API floor ")]
             self.assertEqual(len(reports), 1)
             self.assertEqual(json.loads(reports[0].split("floor ", 1)[1]), {
