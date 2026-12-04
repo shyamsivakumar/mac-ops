@@ -1,6 +1,7 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
 import fcntl, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
 from coord_logs import redact
@@ -44,7 +45,7 @@ def recorded_model(thread):
 
 def read_builder_model(thread):
     try:
-        orb.transcript(thread)
+        orb.transcript(provider_thread(thread))
     except orb.RateLimited:
         raise BuilderReadDeferred("orb builder read deferred (rate limited)") from None
     except orb.OrbError as error:
@@ -54,7 +55,8 @@ def read_builder_model(thread):
     return recorded_model(thread)
 
 
-def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None, selection_model=None):
+def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None,
+             selection_model=None, native=None, request=None, reserve=False):
     end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
     if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
         raise orb.OrbError("the orb registry lock is busy")
@@ -72,6 +74,11 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
             path, rows = registry()
             prior = rows.get(thread)
             prior = prior if isinstance(prior, dict) else {}
+            if reserve and thread in rows:
+                if prior.get("projectId") != project_id:
+                    raise orb.OrbError("runner request belongs to another project")
+                if prior.get("state") != "retryable":
+                    return False
             if prior.get("gateReport") or (gate_report is None and prior.get("state") in {"completed", "failed"}):
                 return
             row = {"projectId": project_id, "title": title, "state": state or "running"}
@@ -82,14 +89,17 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
                 kept = value.strip() if isinstance(value, str) and value.strip() else prior.get(field)
                 if isinstance(kept, str) and kept.strip():
                     row[field] = kept.strip()
+            row.update({key: value or prior[key] for key, value in (("nativeThread", native), ("clientRequestId", request))
+                        if value or prior.get(key)})
             rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
             with temp.open("w") as handle:
                 json.dump(rows, handle)
-                if gate_report is not None:
+                if gate_report is not None or orb.is_runner_job(thread):
                     handle.flush()
                     os.fsync(handle.fileno())
             os.replace(temp, path)
+            return True
     finally:
         WRITE_LOCK.release()
 
@@ -234,6 +244,58 @@ def is_amp_thread(thread):
     return orb.amp_thread_detector()(thread)
 
 
+def provider_thread(thread, info=None):
+    if not orb.is_runner_job(thread):
+        return thread
+    info = registry()[1].get(thread) if info is None else info
+    native = info.get("nativeThread") if isinstance(info, dict) else None
+    if not isinstance(native, str) or not re.fullmatch(r"T-[0-9A-Za-z-]+", native):
+        raise orb.OrbError("runner job has no registered thread")
+    return native
+
+
+def start_runner_job(job, request, args, model, root, repo, selection):
+    project, title = args.get("projectId"), args.get("title")
+    fields = dict(model=model, instance=selection.get("instanceId"), selection_model=selection.get("model"),
+                  request=request)
+    if remember(job, project, title, "starting", reserve=True, **fields):
+        try:
+            result = orb.launch(str(args.get("message", "")), model, root, **({"repo": repo} if repo else {}))
+        except orb.LaunchRefused:
+            remember(job, project, title, "retryable")
+            raise
+        native = provider_thread(job, {"nativeThread": result["threadId"]})
+        remember(job, project, title, native=native)
+    else:
+        native = provider_thread(job)
+    return orb.amp_launch_reply(job, native, project)
+
+def read_runner_job(job, head, info, timeout):
+    native = provider_thread(job, info)
+    try:
+        result = orb.transcript(native, timeout=timeout)
+    except orb.OrbError as error:
+        raise type(error)(str(error).replace(native, job)) from None
+    outcome = {"done": "finished", "failed": "failed", "running": None}[result["state"]]
+    return dict(state="ended" if outcome else "running", final=result["text"].replace(native, job) or None,
+                head=head, evidence={"outcome": outcome} if outcome else {})
+
+def stop_runner_job(job):
+    info = registry()[1].get(job)
+    native = provider_thread(job, info)
+    terminal = {"completed", "failed", "archived"}
+    if info.get("state") in terminal or info.get("gateReport") or (_cache_get(job) or {}).get("status") in terminal:
+        return {"status": "no_active_run"}
+    orb._run(["threads", "archive", native], timeout=10)
+    status = read_thread(job, timeout=10)["thread"]["status"]
+    if status in terminal:
+        return {"status": "no_active_run"}
+    if status != "running":
+        raise orb.OrbError("runner stop could not confirm the thread state")
+    remember(job, info.get("projectId"), info.get("title"), "archived")
+    return {"status": "interrupted"}
+
+
 def gate_head(key):
     match = re.match(r"gate:[^:]+:([a-f0-9]{40})(?::|$)", key)
     return match[1] if match else None
@@ -331,14 +393,16 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
         return thread_result(thread, "preparing", "Amp gate verdict does not identify the requested head")
     known = {key: info[key] for key in ("model", "providerInstanceId") if info.get(key)}
     cached = _cache_get(thread) if info else None
-    ttl = _read_ttl()
+    ttl = 0 if orb.is_runner_job(thread) else _read_ttl()
     if cached and (cached["status"] in {"completed", "failed"} or (ttl > 0 and -1.0 <= (time.time() - cached["at"]) < ttl)):
         return _validated_cached(thread, cached["status"], cached["text"], head, known)
+    if info.get("state") == "archived":
+        return thread_result(thread, "archived", **known)
     start = time.monotonic()
     try:
-        result = orb.transcript(thread, timeout=timeout)
-        status = {"done": "completed", "running": "running", "failed": "failed"}[result["state"]]
-        text = result["text"]
+        result = read_runner_job(thread, head, info, timeout)
+        status = {"finished": "completed", "failed": "failed"}.get(result["evidence"].get("outcome"), "running")
+        text = result["final"] or ""
     except orb.RateLimited as error:
         # coordq reads `thread.error`, so the cooldown can name this reviewer.
         return thread_result(thread, "failed", "", error={"code": "rate_limited", "message": str(error)}, **known)
@@ -372,7 +436,7 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
                 saved_gate = True
             except orb.OrbError as error:
                 return thread_result(thread, "preparing", str(error), **known)
-    if persist and info and not saved_gate:
+    if persist and info and not saved_gate and (status != "running" or not orb.is_runner_job(thread)):
         _cache_put(thread, status, text)
     return thread_result(thread, status, text, **known)
 
@@ -396,15 +460,16 @@ def archive_amp_thread(threads):
 
     def archive(thread):
         try:
-            orb._run(["threads", "archive", thread], timeout=10)
+            native = provider_thread(thread)
+            if re.fullmatch(r"T-[0-9A-Za-z-]+", native) and idle.get(native, True):
+                orb._run(["threads", "archive", native], timeout=10)
+                return thread
         except orb.OrbError as exc:
             print(f"Amp archive {thread} failed: {exc}; retry next pass")
-            return None
-        return thread
+        return None
 
-    eligible = [thread for thread in threads if idle.get(thread, True) and re.fullmatch(r"T-[0-9A-Za-z-]+", thread)]
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(filter(None, pool.map(archive, eligible)))
+        return list(filter(None, pool.map(archive, threads)))
 
 
 def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
@@ -425,6 +490,8 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         state = info.get("state")
         if state is not None and (not isinstance(state, str) or state in {"completed", "failed"}):
             continue
+        if orb.is_runner_job(thread) and not info.get("nativeThread"):
+            continue
         seen.add(thread)
         jobs.append((info.get("title") or thread, thread, info))
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -439,6 +506,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
             continue
         row = {"threadId": thread, "title": shown, "clientRequestId": title, "projectId": project}
         if isinstance(info, dict):
+            row["clientRequestId"] = info.get("clientRequestId") or title
             inst = info.get("providerInstanceId")
             sel_model = info.get("selectionModel") or ("task/standard" if inst == "router" else info.get("model"))
             row.update({k: v for k, v in (("providerInstanceId", inst), ("model", sel_model)) if v})
@@ -492,6 +560,13 @@ def supports_selection(selection, gate=False, list_name="build", ignore_blocked=
 def call(tool, args, project=None, cwd=None, list_name=None):
     if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
         return read_thread(args["threadId"], str(args.get("head") or ""))
+    if tool == "t3_thread_interrupt" and orb.is_runner_job(job := args.get("threadId")):
+        if args.get("runId") is not None or ("runId" not in args and args.get("stop") is not True):
+            return 1, "runner requires an explicit whole-job stop"
+        try:
+            return stop_runner_job(job)
+        except (orb.OrbError, OSError, AttributeError, KeyError, TypeError) as error:
+            return 1, f"runner stop failed ({type(error).__name__})"
     if not on():
         return None
     if tool == "t3_thread_organize" and args.get("action") == "settle" and is_amp_thread(str(args.get("threadId", ""))):
@@ -507,6 +582,17 @@ def call(tool, args, project=None, cwd=None, list_name=None):
         # iOS LOCAL repos stay on the M4; never Amp (Refs #1451). Log the decision.
         place(project, None, None)
         return None
+    request = args.get("clientRequestId")
+    job = "runner:" + sha256(request.encode("utf-8", "surrogatepass")).hexdigest() if isinstance(request, str) and request.strip() else None
+    known = registry()[1].get(job) if job else None
+    if known is not None:
+        if not isinstance(known, dict) or known.get("projectId") != args.get("projectId"):
+            return 1, "runner request belongs to another project"
+        if known.get("state") != "retryable":
+            try:
+                return orb.amp_launch_reply(job, provider_thread(job, known), args.get("projectId"))
+            except orb.OrbError as error:
+                return 1, str(error)
     if not eligible(project or {}):
         return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
@@ -530,11 +616,14 @@ def call(tool, args, project=None, cwd=None, list_name=None):
             journal.emit("refused", "orb_bridge", reason="launch_settings_unreadable", projectId=project_id)
             return 1, "cannot read repository launch settings"
     launch_identity = {"repo": repo} if repo else {}
+    managed = job and (known is not None or orb.live_runner(None) is not None)
     try:
+        if managed:
+            return start_runner_job(job, request, args, model, root, repo, sel)
         result = orb.launch(str(args.get("message", "")), model, root, **launch_identity)
         thread = result["threadId"]
         remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
                  instance=sel.get("instanceId"), selection_model=sel.get("model"))
     except orb.OrbError as error:
-        return 1, str(error)
+        return 1, "rate limit exceeded" if managed and isinstance(error, orb.RateLimited) else str(error)
     return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}
