@@ -128,28 +128,63 @@ TICKET = re.compile(r"[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*", re.ASCII)
 CLAIM = re.compile(
     r"overlaps #[1-9]\d* on (.+)|(.+?) held by .+|hot file (.+?) is changed by open PR #[1-9]\d*"
 )
+OPEN_BLOCKERS = "blocked by open "
+TEXT_BLOCKERS = "text blockers:"
+TEXT_REFERENCE = re.compile(
+    rf"(?:[A-Z][A-Z0-9]*-[0-9]+ \(({TICKET.pattern})\)|({TICKET.pattern}))"
+    r"( is (?:still )?open| could not be read| is not merged)?",
+    re.ASCII,
+)
 WAIT_QUERIES = {
     "review_queue": ("open pull request", "a gate for this head", "review queue"),
-    "dependency": ("text blockers:", "blocked by open"),
     "stacking": ("stack base unreadable", "stacking refused"),
     "load": ("maxBuilders=", "builder admission is busy", "every builder is blocked", "load guard"),
 }
 
 
-def wait_reason(text):
+def _text_waits(text):
+    for clause in text.split(";"):
+        clause = clause.strip()
+        if clause.startswith("the body requires an approval before building:"):
+            yield {"reason": "approval", "blockers": []}
+            return
+        match = TEXT_REFERENCE.fullmatch(clause)
+        if match:
+            keyed, bare, state = match.groups()
+            kind = "dependency" if state in (None, " is open", " is still open") else "unknown"
+            yield {"reason": kind, "blockers": [keyed or bare]}
+        else:
+            yield {"reason": "unknown", "blockers": []}
+
+
+def _wait_reasons(text):
     body = re.sub(r"^(?:(?:refused|claims): )+", "", text.strip())
+    if body.startswith(TEXT_BLOCKERS):
+        return list(_text_waits(body.removeprefix(TEXT_BLOCKERS)))
+    primary, separator, extra = body.partition(f"; {TEXT_BLOCKERS}")
+    if primary.startswith(OPEN_BLOCKERS):
+        refs = [ref.strip() for ref in primary.removeprefix(OPEN_BLOCKERS).split(",")]
+        valid = [ref for ref in refs if TICKET.fullmatch(ref)]
+        kind = "dependency" if len(valid) == len(refs) else "unknown"
+        return [{"reason": kind, "blockers": list(dict.fromkeys(valid))}, *(_text_waits(extra) if separator else ())]
+    if primary == "issue is closed":
+        return [{"reason": "closed_issue", "blockers": []}, *(_text_waits(extra) if separator else ())]
     blockers = list(dict.fromkeys(TICKET.findall(body)))
     if body.startswith("on hold ("):
-        return {"reason": "dependency", "blockers": blockers, "hold": True}
+        return [{"reason": "dependency", "blockers": blockers, "hold": True}]
     if match := CLAIM.fullmatch(body):
         claim = next(part for part in match.groups() if part)
         if claim.startswith("coupled cell "):
-            return {"reason": "coupled_cell", "cell": claim.removeprefix("coupled cell "), "blockers": blockers}
+            return [{"reason": "coupled_cell", "cell": claim.removeprefix("coupled cell "), "blockers": blockers}]
         path, _, functions = claim.partition("::")
-        return {"reason": "function_claim" if functions else "file_claim", "file": path,
-                "functions": [name.strip() for name in functions.split(",") if name.strip()], "blockers": blockers}
+        return [{"reason": "function_claim" if functions else "file_claim", "file": path,
+                 "functions": [name.strip() for name in functions.split(",") if name.strip()], "blockers": blockers}]
     reason = next((kind for kind, phrases in WAIT_QUERIES.items() if any(p in body for p in phrases)), "unknown")
-    return {"reason": reason, "blockers": blockers}
+    return [{"reason": reason, "blockers": blockers}]
+
+
+def wait_reason(text):
+    return _wait_reasons(text)[0]
 
 
 def _finding(query, row, frees, predicted):
@@ -189,10 +224,12 @@ def _snapshot(rows, now):
         elif event == "stack_base_unreadable":
             waiting[ref] = (row, [{"reason": "stacking", "blockers": []}])
         elif event == "refused":
-            reason = wait_reason(str(data.get("reason") or ""))
+            reasons = _wait_reasons(str(data.get("reason") or ""))
             previous = waiting.get(ref)
-            if not previous or reason not in previous[1]:
-                waiting[ref] = (row, [reason])
+            if previous and previous[0]["event"] == "start_deferred" and len(reasons) == 1 and reasons[0] in previous[1]:
+                continue
+            if not previous or reasons != previous[1]:
+                waiting[ref] = (row, reasons)
     result = [_finding("wait", row, [ref], {"metric": "waiting_tickets", "change": -1, "reasons": reasons})
               for ref, (row, reasons) in sorted(waiting.items())]
     if capacity:

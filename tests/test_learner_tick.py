@@ -113,3 +113,47 @@ class FastLearnerTest(unittest.TestCase):
         ])
         self.assertEqual(result["predicted"]["kind"], "review_queue")
         self.assertEqual(result["frees"], ["owner/repo#1", "owner/repo#2"])
+
+    def test_compound_refusals_only_credit_tickets_with_one_open_dependency(self):
+        row = {"repo": "owner/repo", "event": "refused"}
+        result = self.recommendation([
+            {**row, "ticket": 1, "data": {
+                "reason": 'blocked by open owner/repo#9; text blockers: the body requires an approval before building: "Wait; #9 is still open"'}},
+            {**row, "ticket": 2, "data": {
+                "reason": "blocked by open owner/repo#9; text blockers: KEY-4 (#9) is still open"}},
+            {**row, "ticket": 3, "data": {
+                "reason": 'text blockers: the body requires an approval before building: "Review #9"'}},
+            {**row, "ticket": 4, "data": {
+                "reason": "text blockers: owner/repo#9 is still open; owner/repo#8 is still open"}},
+        ])
+        self.assertEqual(result["frees"], ["owner/repo#2"])
+        self.assertEqual(result["predicted"]["change"], -1)
+
+    def test_unverified_text_dependencies_never_receive_a_fast_track(self):
+        for reason in (
+            "blocked by open owner/repo#9; text blockers: unrecognized condition",
+            "blocked by open owner/repo#9,",
+            "text blockers: owner/repo#9 could not be read",
+            "text blockers: owner/repo#9 is not merged",
+            "issue is closed; text blockers: owner/repo#9 is still open",
+        ):
+            with self.subTest(reason=reason):
+                self.assertIsNone(self.recommendation([
+                    {"event": "refused", "repo": "owner/repo", "ticket": 1, "data": {"reason": reason}},
+                ]))
+
+    def test_new_refusal_replaces_approval_after_it_clears(self):
+        row = {"event": "refused", "repo": "owner/repo", "ticket": 1}
+        rows = [
+            {**row, "ts": 1700, "data": {
+                "reason": 'blocked by open owner/repo#9; text blockers: the body requires an approval before building: "Wait"'}},
+            {**row, "ts": 3500, "data": {"reason": "blocked by open owner/repo#9"}},
+        ]
+        rows.extend({"event": "builder_capacity", "ts": ts, "data": {"max": 6, "live": 3}}
+                    for ts in (1799, 3599))
+        ticks = learner.replay(rows, 1800, 3600)
+        waits = next(f for f in ticks[0][1] if f["query"] == "wait")
+        self.assertEqual(waits["predicted"]["reasons"], [
+            {"reason": "dependency", "blockers": ["owner/repo#9"]}, {"reason": "approval", "blockers": []},
+        ])
+        self.assertEqual(learner.levers(ticks)["frees"], ["owner/repo#1"])
