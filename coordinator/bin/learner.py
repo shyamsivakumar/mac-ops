@@ -1,6 +1,9 @@
 from collections import defaultdict
 from hashlib import sha256
 from itertools import combinations
+import json
+import re
+import time
 
 VERSION = 1
 DAY = 86400
@@ -108,3 +111,79 @@ def score(previous, rows):
             checked = {"count": count, "change": change, "met": change <= predicted["change"]}
         scored.append({**finding, "checked": checked})
     return scored
+
+
+TICK = 30 * 60
+TICKET = re.compile(r"[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*", re.ASCII)
+CLAIM = re.compile(
+    r"overlaps #[1-9]\d* on (.+)|(.+?) held by .+|hot file (.+?) is changed by open PR #[1-9]\d*"
+)
+WAIT_QUERIES = {
+    "review_queue": ("open pull request", "a gate for this head", "review queue"),
+    "dependency": ("text blockers:", "blocked by open", "on hold ("),
+    "load": ("maxBuilders=", "builder admission is busy", "every builder is blocked", "load guard"),
+}
+
+
+def wait_reason(text):
+    body = re.sub(r"^(?:(?:refused|claims): )+", "", text.strip())
+    blockers = list(dict.fromkeys(TICKET.findall(body)))
+    if match := CLAIM.fullmatch(body):
+        claim = next(part for part in match.groups() if part)
+        if claim.startswith("coupled cell "):
+            return {"reason": "coupled_cell", "cell": claim.removeprefix("coupled cell "), "blockers": blockers}
+        path, _, functions = claim.partition("::")
+        return {"reason": "function_claim" if functions else "file_claim", "file": path,
+                "functions": [name.strip() for name in functions.split(",") if name.strip()], "blockers": blockers}
+    reason = next((kind for kind, phrases in WAIT_QUERIES.items() if any(p in body for p in phrases)), "unknown")
+    return {"reason": reason, "blockers": blockers}
+
+
+def _finding(query, row, frees, predicted):
+    evidence = row.get("row_id") or "sha256:" + sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    return {"version": VERSION, "query": query, "evidence": [evidence], "lever": None,
+            "frees": frees, "predicted": predicted, "checked": None}
+
+
+def tick(rows, *, now=None):
+    now = time.time() if now is None else now
+    current = (r for r in rows if isinstance(r, dict) and type(r.get("ts")) in (int, float)
+               and now - TICK < r["ts"] <= now and isinstance(r.get("data"), dict))
+    waiting, capacity = {}, None
+    for row in sorted(current, key=lambda r: r["ts"]):
+        event, data = row.get("event"), row["data"]
+        repo, ticket = row.get("repo"), row.get("ticket")
+        if event == "builder_capacity" and all(type(data.get(k)) is int and data[k] >= 0 for k in ("max", "live")):
+            capacity = row
+        if not isinstance(repo, str) or not re.fullmatch(r"[1-9][0-9]*", str(ticket)):
+            continue
+        ref = f"{repo}#{ticket}"
+        if event in ("ticket_started", "ticket_closed", "ticket_abandoned", "merged", "partial_merged") or (
+            event == "launched" and row.get("kind") == "build"):
+            waiting.pop(ref, None)
+        elif event == "start_deferred":
+            overlaps = data.get("overlaps")
+            reasons = [wait_reason(f"overlaps #{o['ref']} on {o['path']}") for o in overlaps
+                       if isinstance(o, dict) and type(o.get("ref")) is int and isinstance(o.get("path"), str)
+                       ] if isinstance(overlaps, list) else []
+            waiting[ref] = (row, reasons or [wait_reason("")])
+        elif event == "refused":
+            reason = wait_reason(str(data.get("reason") or ""))
+            previous = waiting.get(ref)
+            if not previous or reason not in previous[1]:
+                waiting[ref] = (row, [reason])
+    result = [_finding("wait", row, [ref], {"metric": "waiting_tickets", "change": -1, "reasons": reasons})
+              for ref, (row, reasons) in sorted(waiting.items())]
+    if capacity:
+        maximum, live = capacity["data"]["max"], capacity["data"]["live"]
+        result.append(_finding("idle_capacity", capacity, [],
+                               {"metric": "idle_builders", "change": 0, "max": maximum,
+                                "live": live, "idle": maximum - live}))
+    return result
+
+
+def replay(rows, start, end):
+    rows = tuple(rows)
+    first = int(-(-start // TICK)) * TICK
+    return [(boundary, tick(rows, now=boundary))
+            for boundary in range(first, int(end // TICK) * TICK + 1, TICK)]
