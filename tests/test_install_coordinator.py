@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -55,10 +56,12 @@ def fake_git(answers):
 
 
 @contextmanager
-def temp_home():
-    """Provide the runtime files required by installed-command smoke checks."""
-    with tempfile.TemporaryDirectory(dir=Path.home(), prefix="mac-ops-test-") as td, \
-            tempfile.TemporaryDirectory(prefix="mac-ops-runtime-") as runtime:
+def runtime_env(*, smoke=True):
+    """Provide the runtime files required by installed-command smoke checks.
+
+    Installs whose subject is not the smoke checks pass smoke=False; the
+    shared install and every other test of the module still run them."""
+    with tempfile.TemporaryDirectory(prefix="mac-ops-runtime-") as runtime, ExitStack() as stack:
         runtime_root = Path(runtime)
         queue = runtime_root / "queue"
         queue.mkdir(parents=True)
@@ -69,12 +72,42 @@ def temp_home():
         launchctl = runtime_root / "launchctl"
         launchctl.write_text("#!/bin/sh\nexit 1\n")
         launchctl.chmod(0o755)
-        with mock.patch.dict(os.environ, {
+        stack.enter_context(mock.patch.dict(os.environ, {
             "COORDQ_DIR": str(queue), "COORDQ_T3MCP": str(t3),
             "PATH": str(runtime_root) + os.pathsep + os.environ.get("PATH", ""),
-        }):
-            with mock.patch.object(subprocess, "check_output", side_effect=fake_git(GIT_ANSWERS)):
-                yield td
+        }))
+        stack.enter_context(
+            mock.patch.object(subprocess, "check_output", side_effect=fake_git(GIT_ANSWERS))
+        )
+        if not smoke:
+            stack.enter_context(mock.patch.object(install_coordinator, "require_healthy"))
+        yield
+
+
+@contextmanager
+def temp_home(*, smoke=False):
+    with tempfile.TemporaryDirectory(dir=Path.home(), prefix="mac-ops-test-") as td, \
+            runtime_env(smoke=smoke):
+        yield td
+
+
+_shared = ExitStack()
+INSTALLED_HOME = None
+
+
+def setUpModule():
+    """One real install, smoke checks included, that read-only tests inspect."""
+    global INSTALLED_HOME
+    td = _shared.enter_context(
+        tempfile.TemporaryDirectory(dir=Path.home(), prefix="mac-ops-shared-")
+    )
+    INSTALLED_HOME = Path(td)
+    with runtime_env(), redirect_stdout(StringIO()):
+        install_coordinator.install(CHECKOUT, False, INSTALLED_HOME)
+
+
+def tearDownModule():
+    _shared.close()
 
 
 class TestTurncapPlist(unittest.TestCase):
@@ -225,21 +258,18 @@ class TestPiCoordinatorFiles(unittest.TestCase):
             self.assertEqual(mode, 0o755)
 
     def test_install_writes_the_pi_files_with_their_modes(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            guard = home / ".pi/agent-coordinator/extensions/coordinator.ts"
-            self.assertEqual(
-                guard.read_bytes(),
-                (CHECKOUT / "coordinator/pi/extensions/coordinator.ts").read_bytes(),
-            )
-            self.assertEqual(guard.stat().st_mode & 0o777, 0o644)
-            launcher = home / ".local/bin/coord-pi"
-            self.assertEqual(
-                launcher.read_bytes(), (CHECKOUT / "coordinator/pi/bin/coord-pi").read_bytes()
-            )
-            self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        home = INSTALLED_HOME
+        guard = home / ".pi/agent-coordinator/extensions/coordinator.ts"
+        self.assertEqual(
+            guard.read_bytes(),
+            (CHECKOUT / "coordinator/pi/extensions/coordinator.ts").read_bytes(),
+        )
+        self.assertEqual(guard.stat().st_mode & 0o777, 0o644)
+        launcher = home / ".local/bin/coord-pi"
+        self.assertEqual(
+            launcher.read_bytes(), (CHECKOUT / "coordinator/pi/bin/coord-pi").read_bytes()
+        )
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
 
     def test_install_is_idempotent_for_the_pi_files(self):
         with temp_home() as td:
@@ -751,18 +781,15 @@ class TestLaunchdReload(unittest.TestCase):
 
 class TestInstallPath(unittest.TestCase):
     def test_install_creates_the_log_directory_and_writes_the_job(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            self.assertTrue((home / "Library/Logs/coordinator").is_dir())
-            written = (home / "Library/LaunchAgents/dev.coordinator.turncap.plist").read_bytes()
-            expected = dict(
-                (target.name, data)
-                for data, target in install_coordinator.render_plists(CHECKOUT, home)
-            )
-            self.assertEqual(written, expected["dev.coordinator.turncap.plist"])
-            self.assertFalse((home / "Code/coordinator/queue").exists())
+        home = INSTALLED_HOME
+        self.assertTrue((home / "Library/Logs/coordinator").is_dir())
+        written = (home / "Library/LaunchAgents/dev.coordinator.turncap.plist").read_bytes()
+        expected = dict(
+            (target.name, data)
+            for data, target in install_coordinator.render_plists(CHECKOUT, home)
+        )
+        self.assertEqual(written, expected["dev.coordinator.turncap.plist"])
+        self.assertFalse((home / "Code/coordinator/queue").exists())
 
     def test_install_is_idempotent_for_the_log_directory(self):
         with temp_home() as td:
@@ -781,15 +808,12 @@ class TestLocalBoardConfig(unittest.TestCase):
     missing keys."""
 
     def test_the_board_config_is_seeded_when_the_machine_has_none(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            installed = home / ".coordinator/tickets.json"
-            self.assertEqual(
-                installed.read_bytes(),
-                (CHECKOUT / "coordinator/config/tickets.json").read_bytes(),
-            )
+        home = INSTALLED_HOME
+        installed = home / ".coordinator/tickets.json"
+        self.assertEqual(
+            installed.read_bytes(),
+            (CHECKOUT / "coordinator/config/tickets.json").read_bytes(),
+        )
 
     def test_backfill_preserves_an_existing_repo_value(self):
         with temp_home() as td:
@@ -834,11 +858,8 @@ class TestBuilderPromptRules(unittest.TestCase):
     rule the builders need has to be in the file the installer writes."""
 
     def test_the_installed_builder_prompt_carries_both_new_rules(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            prompt = (home / ".coordinator/AGENT-RULES.md").read_text()
+        home = INSTALLED_HOME
+        prompt = (home / ".coordinator/AGENT-RULES.md").read_text()
         self.assertIn("shared helper until the third repeat", prompt)
         self.assertIn("tidy commit never changes behavior", prompt)
 
@@ -872,20 +893,14 @@ class TestReviewerPromptSmellCards(unittest.TestCase):
     )
 
     def test_the_installed_reviewer_prompt_lists_the_five_cards(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            prompt = (home / ".coordinator/agents/code-reviewer.md").read_text()
+        home = INSTALLED_HOME
+        prompt = (home / ".coordinator/agents/code-reviewer.md").read_text()
         for card in self.CARDS:
             self.assertIn(card, prompt.lower())
 
     def test_the_installed_reviewer_prompt_carries_the_attribution(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            prompt = (home / ".coordinator/agents/code-reviewer.md").read_text()
+        home = INSTALLED_HOME
+        prompt = (home / ".coordinator/agents/code-reviewer.md").read_text()
         self.assertIn("refactor-eval-factory", prompt)
         self.assertIn("MIT License", prompt)
         self.assertIn("Copyright (c) 2026 Render Services, Inc.", prompt)
@@ -937,17 +952,34 @@ class TestMainSourcePin(unittest.TestCase):
         self.assertIn("HEAD matching fetched origin/main", str(caught.exception))
 
     def test_the_receipt_records_the_pinned_source_sha(self):
-        with temp_home() as td:
-            home = Path(td)
-            with redirect_stdout(StringIO()):
-                install_coordinator.install(CHECKOUT, False, home)
-            receipt = json.loads(
-                (home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME).read_text()
-            )
-            self.assertEqual(receipt["source_sha"], "a" * 40)
+        home = INSTALLED_HOME
+        receipt = json.loads(
+            (home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME).read_text()
+        )
+        self.assertEqual(receipt["source_sha"], "a" * 40)
 
 
 class FastForwardBehindMain(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.template = Path(temp.name).resolve()
+        upstream = cls.template / "upstream"
+        checkout = cls.template / "checkout"
+        cls.git(cls.template, "init", "-q", "-b", "main", str(upstream))
+        config = upstream / "coordinator/config"
+        config.mkdir(parents=True)
+        (config / "factory.json").write_text('{"arms": {}}')
+        (upstream / "payload").write_text("before")
+        cls.git(upstream, "add", ".")
+        cls.git(upstream, "commit", "-qm", "initial")
+        cls.git(cls.template, "clone", "-q", str(upstream), str(checkout))
+        cls.before = cls.git(checkout, "rev-parse", "HEAD")
+        (upstream / "payload").write_text("after")
+        cls.git(upstream, "commit", "-qam", "update")
+        cls.target = cls.git(upstream, "rev-parse", "HEAD")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -955,19 +987,10 @@ class FastForwardBehindMain(unittest.TestCase):
         self.upstream = self.root / "upstream"
         self.checkout = self.root / "checkout"
         self.home = self.root / "home"
+        shutil.copytree(self.template / "upstream", self.upstream, symlinks=True)
+        shutil.copytree(self.template / "checkout", self.checkout, symlinks=True)
+        self.git(self.checkout, "remote", "set-url", "origin", str(self.upstream))
         self.home.mkdir()
-        self.git(self.root, "init", "-q", "-b", "main", str(self.upstream))
-        config = self.upstream / "coordinator/config"
-        config.mkdir(parents=True)
-        (config / "factory.json").write_text('{"arms": {}}')
-        (self.upstream / "payload").write_text("before")
-        self.git(self.upstream, "add", ".")
-        self.git(self.upstream, "commit", "-qm", "initial")
-        self.git(self.root, "clone", "-q", str(self.upstream), str(self.checkout))
-        self.before = self.git(self.checkout, "rev-parse", "HEAD")
-        (self.upstream / "payload").write_text("after")
-        self.git(self.upstream, "commit", "-qam", "update")
-        self.target = self.git(self.upstream, "rev-parse", "HEAD")
         self.installed = self.home / ".coordinator/payload"
         self.receipt = self.home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
 

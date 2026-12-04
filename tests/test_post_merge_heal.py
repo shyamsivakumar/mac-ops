@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 from tests import BIN
 
 with patch.object(sys, "path", [str(BIN), *sys.path]):
+    import gh_gateway
     import hourly_selftest
     import merge_watch
     import tick_health
@@ -20,6 +22,7 @@ ROOT = BIN.parent.parent
 ACTIVITY = ({"event": "gate_verdict"}, {"event": "launched", "kind": "build", "thread": "fixture"})
 PENDING = {"gate_runs": True, "builder_starts": True}
 MERGE = {"sha": "b" * 40, "parent": "a" * 40, "ts": 10}
+SCRIPT = "coordinator/overnight/overnight"
 
 
 class PostMergeHeal(unittest.TestCase):
@@ -109,23 +112,71 @@ class ScheduledPostMergeHeal(unittest.TestCase):
             capture_output=True, text=True, timeout=5,
         )
         cls.parent_sandbox = probe.returncode == 71 and "sandbox_apply: Operation not permitted" in probe.stderr
+        cls.revert_merge = runpy.run_path(str(ROOT / "evidence/MO-1741/revert_fixture.py"))["RevertMerge"]
+        seed = cls.revert_merge()
+        seed.setUp()
+        try:
+            (seed.checkout / SCRIPT).parent.mkdir(parents=True)
+
+            def commit_script(outcome, status):
+                seed.commit(SCRIPT, f"print({outcome!r})\nraise SystemExit({status})\n")
+                return seed.git(seed.checkout, "rev-parse", "HEAD")
+
+            cls.good = commit_script("PASS seeded-regression", 0)
+            cls.bad = commit_script("FAIL seeded-regression: fixture failure", 1)
+            seed.commit("second-change", "This change must survive the revert.\n")
+            cls.newer = seed.git(seed.checkout, "rev-parse", "HEAD")
+            seed.git(seed.checkout, "switch", "-qc", "healthy-side")
+            cls.healthy = commit_script("PASS seeded-regression", 0)
+            seed.git(seed.checkout, "switch", "-q", "test-base")
+            cls.template = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(cls.template.cleanup)
+            shutil.copytree(seed.root, cls.template.name, symlinks=True, dirs_exist_ok=True)
+        finally:
+            seed.doCleanups()
+
+    def restore_fixture(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        shutil.copytree(self.template.name, root, symlinks=True, dirs_exist_ok=True)
+        fixture = self.revert_merge()
+        fixture.root, fixture.checkout, fixture.remote = root, root / "seed", root / "fixture.git"
+        env = patch.dict(os.environ, {
+            "COORD_JOURNAL_DIR": str(root / "journal"),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{fixture.remote}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/shyamsivakumar/mac-ops.git",
+            "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.test", "GIT_COMMITTER_EMAIL": "fixture@example.test",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        receipt = patch.object(merge_watch.journal, "installation_receipt")
+        receipt.start().return_value = {"checkout": str(fixture.checkout), "source_sha": self.bad}
+        self.addCleanup(receipt.stop)
+        fixture.bad = self.bad
+        fixture.branch = f"auto-revert-{self.bad}"
+        fixture.commands = []
+        fixture.number = None
+        fixture.landed = None
+        fixture.move_head = False
+        fixture.advance_main = False
+        fixture.base_when_created = None
+        fixture.lose_merge_reply = False
+        gh = patch.object(gh_gateway, "run", side_effect=fixture.gh)
+        gh.start()
+        self.addCleanup(gh.stop)
+        return fixture
 
     def setUp(self):
-        fixture = runpy.run_path(str(ROOT / "evidence/MO-1741/revert_fixture.py"))["RevertMerge"]()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
+        fixture = self.restore_fixture()
         self.fixture = fixture
         self.root = fixture.root
         self.state = self.root / ".local/state/mac-ops/merge-health.json"
-        script = fixture.checkout / "coordinator/overnight/overnight"
-        script.parent.mkdir(parents=True)
-        self.script = script
-        self.good = self.commit_script("PASS seeded-regression", 0)
-        self.bad = self.commit_script("FAIL seeded-regression: fixture failure", 1)
-        fixture.bad = self.bad
-        fixture.branch = f"auto-revert-{self.bad}"
-        fixture.commit("second-change", "This change must survive the revert.\n")
-        self.newer = self.git("rev-parse", "HEAD")
+        self.script = fixture.checkout / SCRIPT
         isolated = ExitStack()
         self.addCleanup(isolated.close)
         if self.parent_sandbox:
@@ -147,7 +198,7 @@ class ScheduledPostMergeHeal(unittest.TestCase):
         }))
         isolated.enter_context(patch.object(hourly_selftest.Path, "home", return_value=self.root))
         isolated.enter_context(patch.object(hourly_selftest, "resolve_executable",
-                                            return_value=(script, "")))
+                                            return_value=(self.script, "")))
         isolated.enter_context(patch.object(hourly_selftest, "EXPECTED",
                                             frozenset({"seeded-regression"})))
         self.config = self.root / "tickets.json"
@@ -275,7 +326,7 @@ def emit(event, actor, **fields):
         self.assertEqual(card["why"], "journal_writes")
 
     def test_healthy_merge_and_unreproduced_failure_do_not_revert(self):
-        healthy = self.commit_script("PASS seeded-regression", 0)
+        healthy = self.healthy
         self.install(self.good, 900)
         self.tick(1000)
         self.install(healthy, 1500)
@@ -291,7 +342,7 @@ def emit(event, actor, **fields):
             tick_health.journal.emit(event, "fixture", **fields)
 
     def test_work_queued_once_remains_pending_in_second_observation(self):
-        healthy = self.commit_script("PASS seeded-regression", 0)
+        healthy = self.healthy
         gate = dict(repo="fixture/repo", pr=1, head=self.good)
         self.install(self.good, 900)
         self.health_event(950, "gate_verdict", **gate)
@@ -390,7 +441,7 @@ def emit(event, actor, **fields):
         return "FAIL", "FAIL seeded-regression: fixture failure"
 
     def test_remote_advanced_before_revert_refuses_the_stale_observation(self):
-        healthy = self.commit_script("PASS seeded-regression", 0)
+        healthy = self.healthy
         self.install(self.good, 900)
         self.tick(1000)
         self.install(self.newer, 1500)

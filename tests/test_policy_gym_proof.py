@@ -86,6 +86,13 @@ class PolicyGymProofTest(unittest.TestCase):
         if not policy_gym.DEFAULT_DATA.is_file():
             self.skipTest(f"local replay archive absent in isolated HOME: {policy_gym.DEFAULT_DATA}")
         replay = policy_gym.load_replay(policy_gym.DEFAULT_DATA)
+        orig_load_replay = policy_gym.load_replay
+
+        def cached_load_replay(path, split=policy_gym.DEFAULT_SPLIT):
+            if Path(path) == policy_gym.DEFAULT_DATA and split == policy_gym.DEFAULT_SPLIT:
+                return replay
+            return orig_load_replay(path, split)
+
         dev, held, restart = replay["dev"], replay["held"], replay["restart"]
         dev_restart = replay["dev_restart"]
         self.assertEqual(len(dev), 4599)
@@ -103,7 +110,9 @@ class PolicyGymProofTest(unittest.TestCase):
         self.assertAlmostEqual(policy_gym.hours_lost(held, proto_best, restart), 14.1, places=1)
         self.assertAlmostEqual(policy_gym.hours_lost(held, proto_best, restart, clamp_wall=False), 14.1, places=1)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            policy_gym, "load_replay", side_effect=cached_load_replay
+        ):
             hist_path = Path(tmp) / "history.jsonl"
             best_path = _write_json(
                 tmp,

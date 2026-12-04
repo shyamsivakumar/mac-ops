@@ -57,6 +57,14 @@ class FastLearnerTest(unittest.TestCase):
         self.assertEqual(result["frees"], ["owner/one#1"])
         self.assertEqual(result["predicted"]["change"], -1)
 
+    def test_shared_qualified_dependency_can_free_tickets_in_two_repos(self):
+        result = self.recommendation([
+            {"event": "refused", "repo": repo, "ticket": 1,
+             "data": {"reason": "blocked by open owner/one#9"}}
+            for repo in ("owner/one", "owner/two")])
+        self.assertEqual(result["frees"], ["owner/one#1", "owner/two#1"])
+        self.assertEqual(result["predicted"]["change"], -2)
+
     def test_only_tickets_with_no_other_waits_count_toward_a_claim_lever(self):
         row = {"repo": "owner/repo", "event": "start_deferred"}
         claim = {"ref": 9, "path": "runner.py"}
@@ -96,7 +104,8 @@ class FastLearnerTest(unittest.TestCase):
             {**row, "ticket": 1, "data": {"reason": "blocked by open #9"}},
         ])
         self.assertEqual(result["predicted"]["kind"], "hold")
-        self.assertEqual(result["frees"], ["owner/repo#1", "owner/repo#9"])
+        self.assertEqual(result["frees"], ["owner/repo#9"])
+        self.assertEqual(result["predicted"]["change"], -1)
         result = self.recommendation([
             {**row, "ticket": 9, "data": {"reason": "on hold (stage:hold); only Shyam clears it"}},
             {**row, "ticket": 1, "data": {"reason": "open pull request #9 already references this issue"}},

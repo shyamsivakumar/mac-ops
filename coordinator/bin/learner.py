@@ -256,18 +256,20 @@ def levers(ticks):
             if kind not in LEVER_NAMES or len(blockers) > 1:
                 break
             blocker, label = next(iter(blockers.items()), ("", ""))
-            if reason.get("hold") or (kind == "dependency" and blocker in holds):
-                kind, label = "hold", blocker
-            elif not blocker:
-                if kind == "dependency":
+            if reason.get("hold"):
+                kind = "hold"
+            elif kind == "dependency":
+                if not blocker or blocker in holds:
                     break
-                if kind == "review_queue":
-                    kind = "review_slots"
+                label = blocker
+            elif kind == "review_queue" and not blocker:
+                kind = "review_slots"
             scope = reason.get("cell") or reason.get("file") or ""
             if functions := reason.get("functions"):
                 scope += "::" + ",".join(sorted(set(functions)))
             fallback = ref if not (scope or blocker) else ""
-            targets[kind, repo, scope, blocker, fallback] = " ".join(filter(None, (scope, label))) or fallback
+            target_repo = "" if kind == "dependency" else repo
+            targets[kind, target_repo, scope, blocker, fallback] = " ".join(filter(None, (scope, label))) or fallback
         else:
             if len(targets) == 1:
                 key, label = next(iter(targets.items()))
