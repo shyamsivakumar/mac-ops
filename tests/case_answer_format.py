@@ -223,3 +223,4 @@ class TurnSummaryTests(unittest.TestCase):
             extra_ok = self.run_cli("check", "--full", str(f1), "--summary", str(s1))
             self.assertEqual(extra_ok.returncode, 0, extra_ok.stdout + extra_ok.stderr)
             self.assertIn("status=PASS", extra_ok.stdout)
+
