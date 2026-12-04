@@ -77,3 +77,23 @@ the last pass at #1790. The runtime watcher replays named overnight
 selftests. The unit-test replay does not claim that live overnight output
 contained this failure. Under ticket preflight, the fixture uses the
 parent's no-network sandbox because macOS refuses a nested sandbox.
+
+## Journal probe replay
+
+The scheduled fixture now includes a good journal writer, a bad revision
+that drops writes, and an unrelated later revision. The tick runs the
+same probe in separate sandboxed checkouts. The older bad revision and
+the last healthy revision show a durable write failure and a durable
+write respectively. The local GitHub fixture keeps the unrelated later
+change and records one `auto_revert` row for `journal_writes` on the first tick.
+
+With only the new tests overlaid onto `047e5f52`, the scheduled seeded
+case failed with `AssertionError: 0 != 1`. It expected one revert receipt
+and read no rows. On the fix, `python3 scripts/mac_ops_fast_check.py --quick`
+ran `tests.test_post_merge_heal` with 17 cases and returned `OK`.
+The healthy control drops probes with a missing or mismatched installed
+revision. Without passing that revision and recreating the installation
+receipt, the replay tried to revert the healthy commit. The fixture failed
+at `Unexpected gh command` before a PR could be opened. With the pinned
+probe, both journal cases passed. A host write failure that passes the
+historical probe raises one owner card and makes no GitHub calls.

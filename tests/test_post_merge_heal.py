@@ -133,7 +133,8 @@ class ScheduledPostMergeHeal(unittest.TestCase):
             launch = subprocess.Popen
 
             def replay_inside_parent(argv, *args, **kwargs):
-                if argv[:2] == ["/usr/bin/sandbox-exec", "-p"] and argv[-1] == "selftest":
+                if (argv[:2] == ["/usr/bin/sandbox-exec", "-p"]
+                        and (argv[-1] == "selftest" or argv[-2] == getattr(tick_health, "JOURNAL_PROBE", None))):
                     argv = argv[3:]
                 return launch(argv, *args, **kwargs)
 
@@ -216,6 +217,62 @@ class ScheduledPostMergeHeal(unittest.TestCase):
         self.tick(4600)
         self.assertEqual(len(self.events("auto_revert")), 1)
         self.assertEqual(sum(command[:2] == ["pr", "merge"] for command in self.fixture.commands), 1)
+
+    def test_journal_probe_replay_reverts_only_the_older_bad_merge(self):
+        self.commit_script("PASS seeded-regression", 0)
+        writer = self.fixture.checkout / "coordinator/bin/journal.py"
+        writer.parent.mkdir(parents=True)
+        source = (BIN / "journal.py").read_text()
+        self.fixture.commit(str(writer.relative_to(self.fixture.checkout)), source)
+        good = self.git("rev-parse", "HEAD")
+        self.fixture.commit(str(writer.relative_to(self.fixture.checkout)), source + "\ndef emit(*args, **kwargs):\n    return None\n")
+        bad = self.git("rev-parse", "HEAD")
+        self.fixture.bad = bad
+        self.fixture.branch = f"auto-revert-{bad}"
+        self.fixture.commit("kept-journal-change", "Keep this later change.\n")
+        installed = self.git("rev-parse", "HEAD")
+        self.install(good, 900)
+        self.tick(1000)
+        self.install(installed, 1500)
+        emit = tick_health.journal.emit
+        with patch.object(tick_health.journal, "emit", side_effect=lambda event, *a, **kw:
+                          None if event == "merge_health_probe" else emit(event, *a, **kw)):
+            self.tick(2800)
+        rows = self.events("auto_revert")
+        self.assertEqual(len(rows), 1)
+        [row] = rows
+        self.assertEqual({key: row["data"][key] for key in ("merge", "signal", "before", "after")},
+                         dict(merge=bad, signal="journal_writes", before=True, after=False))
+        self.assertEqual(self.remote("show", "main:kept-journal-change"), "Keep this later change.")
+        self.alarm.assert_not_called()
+        print("quiet tick 1: replayed the journal failure, reverted the older culprit and kept the later merge")
+
+    def test_unreproduced_journal_write_failure_does_not_revert(self):
+        self.commit_script("PASS seeded-regression", 0)
+        writer = self.fixture.checkout / "coordinator/bin/journal.py"
+        writer.parent.mkdir(parents=True)
+        source = (BIN / "journal.py").read_text()
+        path = str(writer.relative_to(self.fixture.checkout))
+        self.fixture.commit(path, source)
+        base = self.git("rev-parse", "HEAD")
+        self.fixture.commit(path, source + """
+original_emit = emit
+def emit(event, actor, **fields):
+    if fields.get("head") != installed_sha() or not installed_sha():
+        return None
+    return original_emit(event, actor, **fields)
+""")
+        healthy = self.git("rev-parse", "HEAD")
+        self.install(base, 900)
+        self.tick(1000)
+        self.install(healthy, 1500)
+        emit = tick_health.journal.emit
+        with patch.object(tick_health.journal, "emit", side_effect=lambda event, *a, **kw:
+                          None if event == "merge_health_probe" else emit(event, *a, **kw)):
+            self.tick(2800)
+        self.assertEqual(self.fixture.commands, [])
+        [card] = [call.args[3] for call in self.alarm.call_args_list if call.args[2] == "raise"]
+        self.assertEqual(card["why"], "journal_writes")
 
     def test_healthy_merge_and_unreproduced_failure_do_not_revert(self):
         healthy = self.commit_script("PASS seeded-regression", 0)

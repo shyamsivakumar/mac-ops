@@ -22,6 +22,24 @@ from status_line import learner_notice, read_journal
 
 TICK_JOB = "dev.coordinator.tick"
 HEAL_REPO = "shyamsivakumar/mac-ops"
+JOURNAL_PROBE = f"""import json
+from pathlib import Path
+import sys
+import time
+sys.path.insert(0, "coordinator/bin")
+import journal
+head = sys.argv[1]
+receipt = Path.home() / ".local/state/mac-ops/coordinator-installation.json"
+receipt.parent.mkdir(parents=True)
+receipt.write_text(json.dumps({{"source_sha": head, "checkout": str(Path.cwd()),
+                               "installed_at": time.time(), "manifest": {{}}}}))
+row = journal.emit("merge_health_probe", "tick_health", repo={HEAL_REPO!r}, head=head)
+durable = isinstance(row, dict) and not row.get("spooled") and row in journal.recent_rows()
+reason = ("missing receipt" if row is None
+          else "spooled receipt" if isinstance(row, dict) and row.get("spooled") else "unreadable receipt")
+print("PASS journal-write" if durable else "FAIL journal-write: " + reason)
+raise SystemExit(0 if durable else 1)
+"""
 HOLD_REASONS = ("loop code hold", "prompt hold")
 MERGED = ("merged", "merged_outside_lane")
 STOP_DAYS = 7 * 86400
@@ -621,7 +639,7 @@ def merge_health_tick(rows, *, head, selftest, journal_write, pending, load, rep
     return {"event": "merge_health_tick", "ts": time.time(), "head": head, "data": signals}
 
 
-def attribute_selftest_failure(checkout, baseline, head, failure):
+def attribute_selftest_failure(checkout, baseline, head, failure, *, run_journal_probe=False):
     if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline, head)):
         return None
     observed = re.fullmatch(r"FAIL ([a-z][a-z0-9-]*): [^\r\n]+", failure) if isinstance(failure, str) else None
@@ -667,9 +685,10 @@ def attribute_selftest_failure(checkout, baseline, head, failure):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
+                command = ([sys.executable, "-B", "-c", JOURNAL_PROBE, revision] if run_journal_probe
+                           else [sys.executable, str(source / "coordinator/overnight/overnight"), "selftest"])
                 with subprocess.Popen(
-                    ["/usr/bin/sandbox-exec", "-p", profile, sys.executable,
-                     str(source / "coordinator/overnight/overnight"), "selftest"],
+                    ["/usr/bin/sandbox-exec", "-p", profile, *command],
                     cwd=source, env={**env, "HOME": str(home), "TMPDIR": str(home),
                                      "COORDINATOR_TEST_ISOLATION_DIR": str(home / "isolation")},
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
@@ -798,10 +817,20 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
         if window_green and failure:
             before = {**baseline, "data": {**baseline["data"], "selftest": True}}
         regressions = post_merge_watch([before, *samples], window)
-        if repair is None and failure and any(r["signal"] == "selftest" for r in regressions):
-            culprit = attribute_selftest_failure(checkout, window_green, head, failure)
-            if culprit:
-                repair = {"merge": culprit, "observed_head": head}
+        if repair is None:
+            for regression in regressions:
+                signal = regression["signal"]
+                if signal == "selftest" and failure:
+                    culprit = attribute_selftest_failure(checkout, window_green, head, failure)
+                elif signal == "journal_writes":
+                    reason = "missing receipt" if probe is None else "spooled receipt"
+                    culprit = attribute_selftest_failure(checkout, baseline["head"], head, f"FAIL journal-write: {reason}",
+                                                         run_journal_probe=True)
+                else:
+                    continue
+                if culprit:
+                    repair = {"merge": culprit, "observed_head": head, "signal": signal}
+                    break
     updated = dict(last=sample, baseline=baseline, samples=samples, green=green,
                    window_green=window_green, reported=reported, repair=repair,
                    alarm=state.get("alarm") if same_head else None, healed=settled)
@@ -809,14 +838,15 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
         if not reconciling:
             hourly_selftest.save(path, updated)
         observed = repair["observed_head"]
-        if revert_merge(HEAL_REPO, repair["merge"], signal="selftest", before=True, after=False, observed_head=observed):
+        signal = repair.get("signal", "selftest")
+        if revert_merge(HEAL_REPO, repair["merge"], signal=signal, before=True, after=False, observed_head=observed):
             updated.update(repair=None, healed=observed)
             if reconciling and publish_card(f"merge-health-{observed[:12]}-MO-1741", "remove") == "wrote" and observed == head:
                 updated["alarm"] = False
         elif reconciling:
             updated["repair"] = None
             if observed == head and not regressions:
-                regressions = [{"signal": "selftest"}]
+                regressions = [{"signal": signal}]
     if regressions and updated["healed"] != head and not updated["alarm"]:
         ident = f"merge-health-{head[:12]}-MO-1741"
         signals = ", ".join(r["signal"] for r in regressions)
