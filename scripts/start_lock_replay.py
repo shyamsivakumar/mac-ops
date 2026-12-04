@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coordinator" / "bin"))
 from pr_refs import pr_ticket_refs
 REPO = "shyamsivakumar/mac-ops"
+OVERNIGHT = "coordinator/overnight/overnight"
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_CONFIG_GLOBAL": "/dev/null",
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
 GIT = ("git", "-c", "user.name=Start lock replay", "-c", "user.email=replay@example.invalid")
@@ -50,6 +51,9 @@ def landings(root):
                 issues[int(issue)].append(landing)
     return log.split("\x1f", 1)[0], {**{n: refs[0] for n, refs in issues.items() if len(refs) == 1}, **pulls}
 
+class IncompleteTest(ValueError):
+    pass
+
 def test_tree(root, tree):
     run(root, *GIT, "reset", "--hard", tree)
     run(root, *GIT, "clean", "-ffdx")
@@ -59,11 +63,23 @@ def test_tree(root, tree):
           (deny file-write* (require-not (require-any
             (subpath {json.dumps(str(root.parent))}) (literal "/dev/null"))))
           (deny file-read-data (subpath {json.dumps(str(Path.home()))}) (regex #"/[.]env([.]|$)"))'''
-        result = run(root, "/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/python3", "-m", "unittest",
-                     "discover", "-t", ".", "-s", "tests", env=env, check=False)
-    if result.returncode not in (0, 1) or not re.search(r"(?m)^Ran [1-9]\d* tests? in .+\n\n(?:OK|FAILED)", result.stderr):
-        raise ValueError("unittest incomplete")
-    return result.returncode
+        sandbox = ("/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/python3")
+        result = run(root, *sandbox, "-m", "unittest", "discover", "-t", ".", "-s", "tests", env=env, check=False)
+        if result.returncode not in (0, 1) or not re.search(r"(?m)^Ran [1-9]\d* tests? in .+\n\n(?:OK|FAILED)", result.stderr):
+            raise IncompleteTest("unittest incomplete")
+        if result.returncode:
+            return "unittest"
+
+        if not (root / OVERNIGHT).is_file():
+            baseline = run(root, *GIT, "cat-file", "-e", f"HEAD^:{OVERNIGHT}", check=False)
+            if baseline.returncode == 0:
+                raise IncompleteTest("overnight selftest incomplete")
+            return None
+        result = run(root, *sandbox, OVERNIGHT, "selftest", env=env, check=False)
+        statuses = set(re.findall(r"(?m)^(PASS|FAIL) [\w-]+(?:$|:)", result.stdout))
+        if not statuses or result.returncode != int("FAIL" in statuses):
+            raise IncompleteTest("overnight selftest incomplete")
+        return "overnight selftest" if result.returncode else None
 
 def transplant(root, patch, onto, base):
     merge = run(root, *GIT, "merge-tree", "--write-tree", "--no-messages",
@@ -85,15 +101,17 @@ def replay(root, refused, blocker):
         if not combined:
             return "conflict: Git"
         run(root, *GIT, "update-ref", "refs/remotes/origin/main", base)
-        if test_tree(root, combined) == 0:
+        if not (failure := test_tree(root, combined)):
             return "none"
-        if any(test_tree(root, head) for head in (own, other)):
-            return "unknown: unittest control failed"
-        return "conflict: unittest"
+        if control := test_tree(root, own) or test_tree(root, other):
+            return f"unknown: {control} control failed"
+        return f"conflict: {failure}"
     except subprocess.TimeoutExpired:
-        return "unknown: Git or unittest timed out"
+        return "unknown: Git or test timed out"
+    except IncompleteTest as exc:
+        return f"unknown: {exc}"
     except (OSError, ValueError, subprocess.SubprocessError):
-        return "unknown: Git or unittest unavailable"
+        return "unknown: Git or test unavailable"
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Replay the last 50 recorded mac-ops start deferrals.")
