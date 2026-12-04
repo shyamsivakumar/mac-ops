@@ -12,7 +12,7 @@ size = runpy.run_path(str(root / "coordinator/bin/ticket"))["cmd_size"]
 repo = "shyamsivakumar/mac-ops"
 
 
-def size_result(name, scope):
+def size_result(name, scope, repo="shyamsivakumar/mac-ops"):
     config = {"repos": {repo: {"key": "MO"}}}
     diff = {"filename": name, "status": "modified", "additions": 1, "deletions": 1}
     lookup = Mock(return_value=scope)
@@ -35,3 +35,7 @@ for label, file, scope, expected in cases:
     actual = size_result(file, scope)
     assert actual == expected, (label, actual, expected)
     print(f"{label}: exit={actual[0]}, issue reads={actual[1]}")
+
+product = size_result("tests/test_existing.py", {"tests/test_existing.py"}, repo="shyamsivakumar/alpha-agent")
+assert product == (1, 0), product
+print("product existing test: exit=1, issue reads=0")
