@@ -168,13 +168,16 @@ def evidence(task_type, rows, now, *, runner=None):
 
 
 def place(job, manifests, *, live_local, slots, load, cpus, local_repos=(), rows=None, active_counts=None, now=None):
+    ios = job.get("platform") == "ios"
     pins = {name.casefold().rstrip("/").rsplit("/", 1)[-1] for name in local_repos}
     pinned = pins.intersection(name.casefold().rstrip("/").rsplit("/", 1)[-1]
                                for name in job.get("identities", ()) if isinstance(name, str) and name)
     required = set(job.get("enforces", ()))
     preferred = "local"
     local_only = True
-    if pinned:
+    if ios:
+        preferred, local_only, reason = "remote", False, "iOS requires the M1 runner"
+    elif pinned:
         reason = "local repository"
     elif type(slots) is not int or slots <= 0:
         reason = "slots unread"
@@ -189,10 +192,13 @@ def place(job, manifests, *, live_local, slots, load, cpus, local_repos=(), rows
         reason = f"load {load:.1f}" if load >= limit else f"{live_local}/{slots} slots, load {load:.1f}"
     candidates = [(name, manifest) for name, manifest in manifests.items()
                   if manifest["workspace"] in (("local",) if local_only else ("local", "remote"))
+                  and (not ios or (manifest["workspace"] == "remote" and manifest.get("provider") == "m1"))
                   and all(manifest.get(key) == value for key, value in job.get("requires", {}).items())
                   and required.issubset(manifest.get("enforces", ()))]
     if not candidates:
         return None, "no compatible runner"
+    if ios:
+        return candidates[0][0], reason
     if rows is None:
         try:
             rows = signals() if any(manifest.get("provider") for _, manifest in candidates) else ()
