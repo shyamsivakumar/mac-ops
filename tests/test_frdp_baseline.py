@@ -99,3 +99,38 @@ class FrdpBaselineTests(unittest.TestCase):
         self.assertEqual(set(measured), {"A -> C"})
         self.assertEqual(baseline_findings(set(measured), measured, prior, main_edges),
                          ["Baseline added a cell since origin/main: A -> C"])
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_answer_format,
+        case_archive_failed_proof,
+        case_archive_finished_threads_proof,
+        case_core_names_no_backend,
+        case_empirical_proof,
+        case_frdp_grid_proof,
+        case_invariant_check_cli,
+        case_manifesto_shipped_proof,
+        case_parking_thread_missing_retry,
+        case_stable_prefix_proof,
+        case_worktree_cleaner_commit_cache,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "MiscDomainTests",
+        [
+            case_answer_format,
+            case_archive_failed_proof,
+            case_archive_finished_threads_proof,
+            case_core_names_no_backend,
+            case_empirical_proof,
+            case_frdp_grid_proof,
+            case_invariant_check_cli,
+            case_manifesto_shipped_proof,
+            case_parking_thread_missing_retry,
+            case_stable_prefix_proof,
+            case_worktree_cleaner_commit_cache,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
