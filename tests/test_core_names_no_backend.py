@@ -12,7 +12,8 @@ from tests.test_gatekeep_backstop_reviewer import load_coordq
 
 ADAPTERS = ("t3_runner.py", "amp_runner.py", "cli_runner.py", "orb_dispatch.py")
 BACKEND = re.compile(
-    r"(?<![A-Za-z0-9])(?:t3|amp)(?:_\w+)?\b|\b(?:t3|amp|cli)runner\b|['\"]cli['\"]"
+    r"(?<![A-Za-z0-9])(?:t3|amp)(?:_\w+)?\b|\b(?:t3|amp|cli)runner\b"
+    r"|['\"]cli(?::[^'\"\s]*)?['\"]|\bCOORD_CLI_BUILD_HOME\b"
     r"|t3mcp|\bthreadId\b|(?-i:\bORB_DISPATCH\b)|['\"]T-|\bcli_runner\b"
     r"|\bcodex(?:\s+|['\"]\s*,\s*['\"])exec\b|\b(?:claude|pi)(?:\s+|['\"]\s*,\s*['\"])-p\b",
     re.IGNORECASE,
@@ -74,7 +75,9 @@ class CoreNamesTests(unittest.TestCase):
             new_file.parent.mkdir()
             new_file.write_text('backend = "cli"\nuse = is_amp_thread(handle)\n'
                                 'runner = T3Runner(config)\nlocal = CliRunner(config)\n'
-                                'fallback = "amp"\ndispatch = ["codex", "exec"]\n')
+                                'fallback = "amp"\ndispatch = ["codex", "exec"]\n'
+                                'selection = "cli:codex"\nif selection.startswith("cli:"):\n'
+                                '    env["COORD_CLI_BUILD_HOME"]\n')
             git(root, "add", ".")
             self.assertEqual(added_backend_names(root), [
                 'coordinator/overnight/new core.py:1: "cli"',
@@ -83,6 +86,9 @@ class CoreNamesTests(unittest.TestCase):
                 "coordinator/overnight/new core.py:4: CliRunner",
                 "coordinator/overnight/new core.py:5: amp",
                 'coordinator/overnight/new core.py:6: codex", "exec',
+                'coordinator/overnight/new core.py:7: "cli:codex"',
+                'coordinator/overnight/new core.py:8: "cli:"',
+                "coordinator/overnight/new core.py:9: COORD_CLI_BUILD_HOME",
             ])
 
     def test_status_reads_keep_the_same_results_with_the_flag_off(self):
