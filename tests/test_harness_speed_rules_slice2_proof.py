@@ -178,6 +178,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
 
         with patch.object(self.ticket, "load_config", return_value=cfg), \
              patch.object(self.ticket, "diff_files", return_value=edited_test), \
+             patch.object(self.ticket, "ticket_scope_files", return_value=set()), \
              redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as ctx:
                 self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo="shyamsivakumar/alpha-agent", issue=503))
