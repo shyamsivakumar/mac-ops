@@ -498,5 +498,36 @@ class PullGuardTest(unittest.TestCase):
                     self.assertEqual(notices, expected_notices)
 
 
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_builder_branch_match_proof,
+        case_part_map,
+        case_stack_on_open_branch_proof,
+        case_ticket_preflight,
+        case_ticket_section_headings,
+        case_ticket_spec_proof,
+        case_tickets_config_loader_proof,
+        case_tickets_config_proof,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "TicketDomainTests",
+        [
+            case_builder_branch_match_proof,
+            case_part_map,
+            case_stack_on_open_branch_proof,
+            case_ticket_preflight,
+            case_ticket_section_headings,
+            case_ticket_spec_proof,
+            case_tickets_config_loader_proof,
+            case_tickets_config_proof,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
+
+
 if __name__ == "__main__":
     unittest.main()

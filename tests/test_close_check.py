@@ -686,5 +686,58 @@ class GateBriefTest(unittest.TestCase):
         self.assertLess(brief.index("close_check.py"), brief.index("gh issue close"))
 
 
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_builder_evidence_proof,
+        case_cap_300_move_aware,
+        case_cell_rule_function_aware,
+        case_check_proof,
+        case_check_python_pinned_proof,
+        case_close_check_inline_code_scope_proof,
+        case_close_check_isolation_proof,
+        case_close_check_owner_route,
+        case_deletion_only_proof,
+        case_deletion_only_wire_proof,
+        case_prompt_paths,
+        case_proof_rescope_proof,
+        case_provides_files_proof,
+        case_pure_revert_scope_proof,
+        case_revert_to_red_overlay,
+        case_revert_to_red_proof,
+        case_size_scoped_edits,
+        case_size_status,
+        case_standing_instruction_proof,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "CloseCheckDomainTests",
+        [
+            case_builder_evidence_proof,
+            case_cap_300_move_aware,
+            case_cell_rule_function_aware,
+            case_check_proof,
+            case_check_python_pinned_proof,
+            case_close_check_inline_code_scope_proof,
+            case_close_check_isolation_proof,
+            case_close_check_owner_route,
+            case_deletion_only_proof,
+            case_deletion_only_wire_proof,
+            case_prompt_paths,
+            case_proof_rescope_proof,
+            case_provides_files_proof,
+            case_pure_revert_scope_proof,
+            case_revert_to_red_overlay,
+            case_revert_to_red_proof,
+            case_size_scoped_edits,
+            case_size_status,
+            case_standing_instruction_proof,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
+
+
 if __name__ == "__main__":
     unittest.main()
