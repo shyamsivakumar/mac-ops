@@ -237,6 +237,80 @@ class LaunchRefusalProof(unittest.TestCase):
                 self.assertEqual(len(dropped), 1)
                 self.assertEqual(dropped[0].kwargs["tries"], 1)
 
+    def test_gate_pr_read_drops_confirmed_stale_and_retries_malformed(self):
+        head, base = "a" * 40, "b" * 40
+        model = {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}
+        settings = {"projectId": "proj", "key": "MO", "reviewBase": "main"}
+        valid_pr = {
+            "state": "open", "draft": False,
+            "head": {"sha": head}, "base": {"sha": base, "ref": "main"},
+            "user": {"login": "contributor"}, "reviewerLogin": "reviewer", "builderThreadId": "builder",
+        }
+        gate_args = {
+            **coordq.gate_args(settings, coordq.GATE_TRUST_REPO, 7, 1869, head, False, model),
+            "gateTrust": valid_pr,
+            "workspaceStrategy": {"type": "worktree", "baseRef": base, "startFromOrigin": True},
+        }
+        for label, reply in (
+            ("closed-lower", {**valid_pr, "state": "closed"}),
+            ("closed-upper", {**valid_pr, "state": "CLOSED"}),
+            ("merged", {**valid_pr, "state": "MERGED"}),
+            ("draft", {**valid_pr, "draft": True}),
+        ):
+            with self.subTest(stale=label):
+                coordq.save({"next": 2, "items": [], "failed": []})
+                self.events.reset_mock()
+                self.enqueue(args=dict(gate_args))
+                with patch.object(coordq.time, "time", return_value=NOW), \
+                     patch.object(coordq, "gh_json", return_value=[reply]) as gh_read, \
+                     patch.object(coordq, "read_live_login", return_value="reviewer"), \
+                     patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"gate-started"}')) as launch:
+                    coordq.drain()
+                self.assertEqual(gh_read.call_count, 1)
+                launch.assert_not_called()
+                queue = coordq.load()
+                self.assertEqual(queue["items"], [])
+                self.assertEqual(len(queue["failed"]), 1)
+                self.assertEqual(queue["failed"][0]["attempts"], 1)
+                self.assertEqual(queue["failed"][0]["last_error"], coordq.STALE_PR_REFUSAL)
+                self.assertNotIn("gateInfrastructure", queue)
+        for label, malformed in (
+            ("none", None),
+            ("missing-state", {}),
+            ("non-string-state", {**valid_pr, "state": 123}),
+            ("unknown-state", {**valid_pr, "state": "unknown"}),
+            ("string-draft", {**valid_pr, "draft": "false"}),
+            ("int-draft", {**valid_pr, "draft": 1}),
+        ):
+            with self.subTest(malformed_recovers=label):
+                coordq.save({"next": 2, "items": [], "failed": []})
+                self.events.reset_mock()
+                self.enqueue(args=dict(gate_args))
+                with patch.object(coordq.time, "time", return_value=NOW), \
+                     patch.object(coordq, "gh_json", side_effect=[[malformed], [valid_pr]]) as gh_read, \
+                     patch.object(coordq, "read_live_login", return_value="reviewer"), \
+                     patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"gate-started"}')) as launch:
+                    coordq.drain()
+                self.assertEqual(gh_read.call_count, 2)
+                self.assertEqual(launch.call_count, 1)
+                queue = coordq.load()
+                self.assertEqual(queue["items"], [])
+                self.assertEqual(queue["failed"], [])
+                self.assertNotIn("gateInfrastructure", queue)
+        coordq.save({"next": 2, "items": [], "failed": []})
+        self.events.reset_mock()
+        self.enqueue(args=dict(gate_args))
+        with patch.object(coordq.time, "time", return_value=NOW), \
+             patch.object(coordq, "gh_json", return_value=[{**valid_pr, "draft": "false"}]) as gh_read, \
+             patch.object(coordq, "read_live_login", return_value="reviewer"), \
+             patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"gate-started"}')) as launch:
+            coordq.drain()
+        self.assertEqual(gh_read.call_count, coordq.MAX_ATTEMPTS)
+        launch.assert_not_called()
+        queue = coordq.load()
+        self.assertEqual(queue["failed"][0]["attempts"], coordq.MAX_ATTEMPTS)
+        self.assertEqual(queue["failed"][0]["last_error"], coordq.UNREADABLE_PR_REFUSAL)
+
 
 class LearnedRouteProof(unittest.TestCase):
     def setUp(self):

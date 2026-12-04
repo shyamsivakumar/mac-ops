@@ -15,56 +15,84 @@ if TYPE_CHECKING:
         json, last_reply, math, message_title, model_list, orb_bridge, orb_dispatch,
         open_prs, os, owned_by_live_builder, parse_verdict, pr_action_skip, publish_decision, publisher_status,
         read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
-        time,
+        time, withdraw_decision,
     )
 
 _REPO_ACCESS_DIRECT = re.compile(
     r"(?:repository not found|could not read username|fatal:\s*repository\b[^\n]*\bnot found"
+    r"|resource not accessible by integration"
     r"|permission denied\s*\(publickey\)|permission denied to\s+\S+"
-    r"|(?:cannot|could not|unable to)\s+(?:read|access|fetch|clone|view)\s+(?:the\s+)?(?:repo(?:sitory)?|pr\b|pull request|diff\b|github\b))",
+    r"|permission denied\b[^\n]{0,40}\b(?:repo(?:sitory)?|origin|github\.com|git\b|gh\b)"
+    r"|(?:cannot|could not|unable to)\s+(?:read|access|fetch|clone|view)\s+(?:the\s+)?(?:repo(?:sitory)?|pr\b|pull request|diff\b|github\b|origin\b))",
     re.I,
 )
 _REPO_ACCESS_CONTEXT = re.compile(
-    r"(?:github(?:\.com)?|api\.github\.com|\bgh\s+(?:pr|api|issue|repo)\b"
-    r"|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b|\bremote:|\brepo(?:sitory)?\b"
+    r"(?:\bgh\s+(?:pr|api|issue|repo)\b|\bgh:|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b"
+    r"|\b(?:remote|fatal):|api\.github\.com|https?://github\.com/|git@github\.com:"
     r"|\bgithub\s+token\b|\borg(?:anization)?\s+access\b)",
     re.I,
 )
 _REPO_ACCESS_ERROR = re.compile(
-    r"(?:\b(?:http\s*40[34]|status\s*40[34]|403|404)\b|\b(?:cannot|could not|unable to)\s+(?:read|access)\b|\bpermission denied\b)",
+    r"(?:\b(?:http|status)\s*[:=]?\s*40[134]\b|(?<![#/])\b40[134]\b"
+    r"|\b(?:cannot|could not|unable to)\s+(?:read|access)\b"
+    r"|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)",
     re.I,
 )
+_FINDING_HEAD = re.compile(r"^(?:[-*]\s*)?(?:critical|major|minor|nit)\s*:", re.I)
 
 
 def _repo_access_failure(text, repo=None):
     if not isinstance(text, str) or not text:
         return None
-    repo_low = repo.lower() if isinstance(repo, str) and repo else ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
+    lines = [raw.strip() for raw in text.splitlines() if raw.strip()]
+    for idx, line in enumerate(lines):
         if (m := _REPO_ACCESS_DIRECT.search(line)):
             return m.group(0)
-        if (m := _REPO_ACCESS_ERROR.search(line)) and (
-            _REPO_ACCESS_CONTEXT.search(line) or (repo_low and repo_low in line.lower())
-        ):
-            return m.group(0)
+        has_ctx = bool(_REPO_ACCESS_CONTEXT.search(line))
+        err = _REPO_ACCESS_ERROR.search(line)
+        if has_ctx and err:
+            return err.group(0)
+        if has_ctx or err:
+            for nxt in lines[idx + 1:idx + 3]:
+                if _FINDING_HEAD.match(nxt):
+                    break
+                if has_ctx and (m := _REPO_ACCESS_ERROR.search(nxt)):
+                    return m.group(0)
+                if err and _REPO_ACCESS_CONTEXT.search(nxt):
+                    return err.group(0)
     return None
 
 
-def _block_repo_access(repo, number, head, message, ledger, publish_fn, cfg, dry, journal_fn):
+def _clear_repo_access(repo, number, ledger, withdraw_fn, cfg, dry):
+    card_key = f"repo-access:{repo}#{number}"
+    if dry or card_key not in ledger or repo not in cfg:
+        return False
+    card_id = f"lane-repo-access-{cfg[repo]['key']}-{number}"
+    if withdraw_fn(card_id) == "wrote":
+        ledger.pop(card_key, None)
+        return True
+    return False
+
+
+def _block_repo_access(repo, number, head, message, ledger, publish_fn, withdraw_fn, cfg, dry, journal_fn,
+                       clear_on_clean=True):
     reason = _repo_access_failure(message, repo)
     if not reason:
+        if clear_on_clean:
+            _clear_repo_access(repo, number, ledger, withdraw_fn, cfg, dry)
         return None
     card_key = f"repo-access:{repo}#{number}"
     if not dry and ledger.get(card_key) != head:
         item = {"id": f"lane-repo-access-{cfg[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
                 "title": f"{repo}#{number} gate hit GitHub repo-access failure on {head[:8]}",
                 "why": f"Gate findings report a GitHub repo-access failure ({reason}); fixer skipped until access is fixed."}
-        if publish_fn(item, legacy=True) == "wrote":
+        status = publish_fn(item, legacy=True)
+        if status == "wrote":
             ledger[card_key] = head
             journal_fn("repo_access_blocked", repo, number, head, reason=reason)
+        else:
+            journal_fn("repo_access_alert_failed", repo, number, head, reason=reason, status=status)
+            return f"blocked by GitHub repo-access failure ({reason}); owner alert failed"
     return f"blocked by GitHub repo-access failure ({reason})"
 
 
@@ -145,7 +173,8 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     if pr_number is not None and repo and (lkey.startswith(("fix:", "prereview-fix:", "continue:")) or merge_conflict):
         from lane_fix import _block_repo_access
         if blocked := _block_repo_access(repo, pr_number, expected_head or (pr or {}).get("headRefOid") or "",
-                                         message, ledger, publish_decision, CFG, DRY, journal_event):
+                                         message, ledger, publish_decision, withdraw_decision, CFG, DRY, journal_event,
+                                         clear_on_clean=not lkey.startswith("continue:")):
             return f"skip {lkey}: {blocked}"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
@@ -443,6 +472,17 @@ def prune_round_caps(snapshot, ledger):
     """
     repos = snapshot.get("repos") or {}
     for key in list(ledger):
+        if key.startswith("repo-access:"):
+            repo, _, num = key[len("repo-access:"):].rpartition("#")
+            if not num.isdigit() or repo not in repos or repos[repo].get("stale") is True \
+                    or len(repos[repo]["prs"]) >= OPEN_PR_LIMIT:
+                continue
+            pr = next((p for p in repos[repo]["prs"] if p["number"] == int(num)), None)
+            head = pr.get("headRefOid") if pr else None
+            if pr is None or (head and any(k.startswith("journal-verdict:") and k.endswith(f":{head}:PASS") for k in ledger)):
+                from lane_fix import _clear_repo_access
+                _clear_repo_access(repo, int(num), ledger, withdraw_decision, CFG, DRY)
+            continue
         if not key.startswith("roundcap:"):
             continue
         value = ledger[key]
@@ -477,6 +517,8 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
         return None
     lines = [line.strip() for line in reply.splitlines()]
     if "PREREVIEW: CLEAN" in lines:
+        from lane_fix import _clear_repo_access
+        _clear_repo_access(repo, number, ledger, withdraw_decision, CFG, DRY)
         if not DRY:
             ledger[sent] = "clean"
         return None
@@ -530,7 +572,7 @@ def repo_builder_slot(repo, settings, queue_path, call, *, preview):
 
 def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     from lane_fix import _block_repo_access
-    if blocked := _block_repo_access(repo, number, head, message, ledger, publish_decision, CFG, DRY, journal_event):
+    if blocked := _block_repo_access(repo, number, head, message, ledger, publish_decision, withdraw_decision, CFG, DRY, journal_event):
         return f"skip #{number}: {blocked}"
     key = f"continue:{repo}#{number}:{head}"
     retry = f"{key}:resend"
