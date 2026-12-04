@@ -408,7 +408,7 @@ def drive_refusals(lines, *, captured_at, cutoff):
             pending.clear()
             continue
         if match := DRIVE_LOAD.search(line):
-            pending.append({"event": "builder_capacity", "data": dict(zip(("max", "live"), map(int, match.groups())))})
+            pending.append({"event": "builder_capacity", "data": {"max": int(match[1]), "live": int(match[2])}})
             continue
         if match := DRIVE_START.fullmatch(line.strip()):
             number, reason = match.groups()
