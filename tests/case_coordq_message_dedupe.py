@@ -47,7 +47,7 @@ class MessageDedupeTests(unittest.TestCase):
         payload = payload or json.dumps({"threadId": THREAD, "message": "fix the findings"})
         args = argparse.Namespace(args=payload, title=title, priority=800,
                                   tool="t3_thread_send", action_key=key)
-        out, err = io.StringIO(), io.StringIO()
+        err = io.StringIO()
         with redirect_stderr(err):
             try:
                 self.q.cmd_start(args)

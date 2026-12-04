@@ -653,5 +653,46 @@ class PolicyGymProofTest(unittest.TestCase):
             self.assertEqual(mrows[2]["rollback_id"], "turn_cap-v0")
 
 
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_gym_proof,
+        case_hillclimb_scripts,
+        case_ladder_outcomes,
+        case_ladder_score,
+        case_learned_limits_learn_proof,
+        case_learned_limits_proof,
+        case_learner_deep,
+        case_learner_levers,
+        case_learner_tick,
+        case_rescore,
+        case_scorecard_policy,
+        case_shadow,
+        case_shadow_prompt,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "PolicyLearnerDomainTests",
+        [
+            case_gym_proof,
+            case_hillclimb_scripts,
+            case_ladder_outcomes,
+            case_ladder_score,
+            case_learned_limits_learn_proof,
+            case_learned_limits_proof,
+            case_learner_deep,
+            case_learner_levers,
+            case_learner_tick,
+            case_rescore,
+            case_scorecard_policy,
+            case_shadow,
+            case_shadow_prompt,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
+
+
 if __name__ == "__main__":
     unittest.main()

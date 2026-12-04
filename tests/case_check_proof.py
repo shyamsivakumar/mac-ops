@@ -276,5 +276,32 @@ class CheckProofTest(unittest.TestCase):
         self.assertIn('run(tlc_command, cwd=scratch, timeout=55)', source)
 
 
+class ModuleBoundaryTest(unittest.TestCase):
+    def test_module_cleanups_run_before_next_bundled_module(self):
+        from tests._support import _run_bucket
+
+        events = []
+        first = SimpleNamespace(__name__="first", setUpModule=lambda: unittest.addModuleCleanup(events.append, "clean"))
+        second = SimpleNamespace(__name__="second", setUpModule=lambda: events.append("next"))
+        with patch.object(unittest.case, "_module_cleanups", []):
+            _run_bucket(self, [(first, []), (second, [])])
+        self.assertEqual(events, ["clean", "next"])
+
+    def test_module_cleanups_run_when_setup_module_skips(self):
+        from tests._support import _run_bucket
+
+        events = []
+
+        def skip_after_cleanup():
+            unittest.addModuleCleanup(events.append, "clean-skip")
+            raise unittest.SkipTest("skip")
+
+        first = SimpleNamespace(__name__="first", setUpModule=skip_after_cleanup)
+        second = SimpleNamespace(__name__="second", setUpModule=lambda: events.append("next"))
+        with patch.object(unittest.case, "_module_cleanups", []):
+            _run_bucket(self, [(first, []), (second, [])])
+        self.assertEqual(events, ["clean-skip", "next"])
+
+
 if __name__ == "__main__":
     unittest.main()
