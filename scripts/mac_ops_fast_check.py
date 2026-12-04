@@ -320,7 +320,7 @@ HEAVY_MODULES = ("tests.test_install_coordinator", "tests.test_post_merge_heal",
 
 def shard_modules(modules, shards=None):
     """Deal test modules into balanced shards, slowest modules first."""
-    count = shards or int(os.environ.get("MAC_OPS_UNITTEST_SHARDS") or min(8, max(2, os.cpu_count() or 4)))
+    count = shards or int(os.environ.get("MAC_OPS_UNITTEST_SHARDS") or min(4, max(2, os.cpu_count() or 4)))
     count = max(1, min(count, len(modules)))
     ordered = [m for m in HEAVY_MODULES if m in modules] + [m for m in modules if m not in HEAVY_MODULES]
     return [ordered[i::count] for i in range(count)]
