@@ -32,6 +32,12 @@ class GitHubUsageProof(unittest.TestCase):
             self.assertEqual(rows[0]["route"], "repos/*/*/pulls/*")
 
     def test_shim_names_unnamed_python_and_leaves_arguments_out(self):
+        self._check_shim_caller("fixture_burner.py")
+
+    def test_shim_names_extensionless_watcher(self):
+        self._check_shim_caller("coord-watch")
+
+    def _check_shim_caller(self, program):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             shim = root / "gh"
@@ -46,7 +52,7 @@ class GitHubUsageProof(unittest.TestCase):
                 "finally:\n"
                 "    os.write(int(os.environ['FIXTURE_SIGNAL_FD']), b'x')\n"
             )
-            app = root / "fixture_burner.py"
+            app = root / program
             app.write_text(
                 "import os, subprocess, sys\n"
                 "print(os.getpid(), flush=True)\n"
