@@ -70,3 +70,38 @@ class BoardPRActionsTests(unittest.TestCase):
         })
         self.assertEqual(rows[7]["actionCommand"], f"coordq gatekeep --pr {REPO}#7")
         self.assertTrue(all(not row["actionCommand"] for n, row in rows.items() if n != 7))
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_board_held_ticket_proof,
+        case_board_write_threads_proof,
+        case_card_stops_clear_on_close_proof,
+        case_cards_move_proof,
+        case_claims_board_proof,
+        case_claims_per_function_proof,
+        case_decision_queue_proof,
+        case_decision_record_proof,
+        case_overnight_board,
+        case_owner_board_routes,
+        case_scope_fail_board_proof,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "BoardDomainTests",
+        [
+            case_board_held_ticket_proof,
+            case_board_write_threads_proof,
+            case_card_stops_clear_on_close_proof,
+            case_cards_move_proof,
+            case_claims_board_proof,
+            case_claims_per_function_proof,
+            case_decision_queue_proof,
+            case_decision_record_proof,
+            case_overnight_board,
+            case_owner_board_routes,
+            case_scope_fail_board_proof,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
