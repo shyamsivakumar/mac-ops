@@ -293,5 +293,54 @@ class SupervisorEventsProof(unittest.TestCase):
         self.assertEqual(len(self.enqueued), 2)
 
 
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_after_launch_proof,
+        case_attempt_end_proof,
+        case_attempt_every_launch_proof,
+        case_attempts_skip_held_proof,
+        case_dead_run_recovery_proof,
+        case_dead_run_settles_proof,
+        case_early_end_events_proof,
+        case_early_end_signal_proof,
+        case_lease_stuck_failover_proof,
+        case_shift_context_cfg_proof,
+        case_shift_context_run_pass_proof,
+        case_status_in_pi_proof,
+        case_status_line_proof,
+        case_supervisor_acts_proof,
+        case_supervisor_claim_holds_proof,
+        case_supervisor_progress_cut_proof,
+        case_wait_graph_deadlock,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "SupervisorDomainTests",
+        [
+            case_after_launch_proof,
+            case_attempt_end_proof,
+            case_attempt_every_launch_proof,
+            case_attempts_skip_held_proof,
+            case_dead_run_recovery_proof,
+            case_dead_run_settles_proof,
+            case_early_end_events_proof,
+            case_early_end_signal_proof,
+            case_lease_stuck_failover_proof,
+            case_shift_context_cfg_proof,
+            case_shift_context_run_pass_proof,
+            case_status_in_pi_proof,
+            case_status_line_proof,
+            case_supervisor_acts_proof,
+            case_supervisor_claim_holds_proof,
+            case_supervisor_progress_cut_proof,
+            case_wait_graph_deadlock,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
+
+
 if __name__ == "__main__":
     unittest.main()
