@@ -169,13 +169,14 @@ def start_routing():
             ticket.cmd_start(Namespace(ref=f"{item['repo']}#{item['number']}", force_text_blockers=False,
                                        print_brief=False, dry_run=False, alongside=False))
         exact(len(commands), 1)
-    # A ticket labelled before the router entry existed still starts.
-    exact(ticket.builder_alias("kimi"), "router")
-    exact(ticket.builder_alias("deepseek"), "router")
+    # A ticket labelled with a retired Morph or router alias still starts on neon.
+    exact(ticket.builder_alias("kimi"), "neon")
+    exact(ticket.builder_alias("deepseek"), "neon")
+    exact(ticket.builder_alias("router"), "neon")
     exact(ticket.builder_alias("cursor"), "cursor")
     labels_cfg = {"labels": {"stage": ["todo"], "type": ["standard"], "priority": ["1"]}}
     exact(ticket.label_problems(labels_cfg, {"stage": ["todo"], "type": ["standard"],
-                                             "priority": ["1"], "builder": ["kimi"], "reviewer": []}), [])
+                                             "priority": ["1"], "builder": ["router"], "reviewer": []}), [])
     for kind, walk in [("standard", ["neon", "cursor", "terra", "sonnet", "carbon"]), ("risky", ["neon", "sol", "opus", "cursor"])]:
         blocked = set()
         for expected_id in walk:
