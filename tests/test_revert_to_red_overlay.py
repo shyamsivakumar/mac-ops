@@ -90,3 +90,24 @@ class RevertToRedOverlay(unittest.TestCase):
         for count, summary, reason in [(0, "OK", "base_no_tests"), (1, "OK (skipped=1)", "base_all_skipped")]:
             with patch.object(proof_run, "_execute", return_value=(0, f"Ran {count} tests in 0.000s\n{summary}", False)):
                 self.assertEqual(proof_run._test_exit(REGRESSION, "", "", {}, reverted=True), reason)
+
+    def test_test_only_changes_run_all_selected_tests_on_head(self):
+        (self.repo / "evidence/fixture").write_text("updated")
+        self.write_test(CONTROL, "self.assertEqual(Path('evidence/fixture').read_text(), 'updated')")
+        self.write_test(FAILS_ON_HEAD, "self.fail('test-only failure')")
+        tip = self.commit("tighten tests and update test data")
+        with patch.object(proof_run, "revert_to_red", wraps=proof_run.revert_to_red) as replay:
+            base, result = proof_run.revert_changed_tests(str(self.repo), self.head, tip)
+        self.assertEqual(base, self.head)
+        replay.assert_not_called()
+        self.assertEqual(result["head_only"], [CONTROL])
+        self.assertEqual(result["skipped"], [FAILS_ON_HEAD])
+        self.assertEqual(result["skip_reasons"], {FAILS_ON_HEAD: "head_not_green"})
+
+    def test_runtime_deletion_still_requires_a_regression(self):
+        (self.repo / "value").unlink()
+        self.write_test(CONTROL, "self.assertFalse(Path('value').exists())")
+        tip = self.commit("delete runtime file")
+        base, result = proof_run.revert_changed_tests(str(self.repo), self.head, tip)
+        self.assertEqual(base, self.head)
+        self.assertEqual(result, {"red": [CONTROL], "green": [], "skipped": []})

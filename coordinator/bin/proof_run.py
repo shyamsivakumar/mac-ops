@@ -122,9 +122,25 @@ def revert_changed_tests(repo_dir, base, head):
     except subprocess.CalledProcessError:
         _git(repo_dir, "fetch", "--no-write-fetch-head", "origin", base)
     merge_base = _git(repo_dir, "merge-base", base, head).decode().strip()
-    changed = _git(repo_dir, "diff", "--name-only", "--diff-filter=AMT", "--no-renames", "-z", merge_base, head)
-    tests = [path for path in os.fsdecode(changed).split("\0") if test_command(path)]
-    return merge_base, revert_to_red(repo_dir, merge_base, head, tests)
+    changed = _git(repo_dir, "diff", "--name-status", "--no-renames", "-z", merge_base, head)
+    fields = os.fsdecode(changed).split("\0")[:-1]
+    paths = {fields[index + 1]: fields[index] for index in range(0, len(fields), 2)}
+    tests = {path: command for path, status in paths.items()
+             if status in ("A", "M", "T") and (command := test_command(path))}
+    if not tests or any(not (path.startswith(("tests/", "evidence/")) or path.endswith(".md")
+                            or path == "coordinator/overnight/selftest.py") for path in paths):
+        return merge_base, revert_to_red(repo_dir, merge_base, head, list(tests))
+
+    outcomes = {"red": [], "green": [], "skipped": [], "head_only": []}
+    with _checkout(repo_dir, _resolve(repo_dir, head)) as (checkout, env):
+        for path, command in tests.items():
+            result = _test_exit(path, command, checkout, env)
+            if result == 0:
+                outcomes["head_only"].append(path)
+            else:
+                outcomes["skipped"].append(path)
+                outcomes.setdefault("skip_reasons", {})[path] = result if isinstance(result, str) else "head_not_green"
+    return merge_base, outcomes
 
 
 def _test_exit(path, command, checkout, env, *, reverted=False):
