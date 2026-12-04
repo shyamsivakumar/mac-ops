@@ -82,7 +82,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
-from orb_dispatch import live_runner, reusable_fixer_workspace
+from orb_dispatch import LiveRunner, live_runner, reusable_fixer_workspace
 import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
@@ -1199,12 +1199,11 @@ def thread_status(thread_id, timeout=None, *, run_id=None):
     def read_special(handle):
         return orb_bridge.read_thread(handle, timeout=timeout or T3MCP_TIMEOUT)
 
-    runner = live_runner(_read_transport, status=read_special)
+    runner = LiveRunner(_read_transport, status=read_special)
     if orb_bridge.is_amp_thread(thread_id):
-        result = runner.read(thread_id, status_only=True) if runner is not None else read_special(thread_id)
+        result = runner.read(thread_id, status_only=True)
     else:
-        code, out = (runner.read(thread_id, limit=1, timeout=timeout) if runner is not None else
-                     _read_transport(BOARD_READS[1], {"threadId": thread_id, "limit": 1}, timeout=timeout))
+        code, out = runner.read(thread_id, limit=1, timeout=timeout)
         if code:
             raise RuntimeError(f"cannot read thread {thread_id}")
         result = json.loads(out)
@@ -4893,7 +4892,7 @@ def prereview_gate(settings, repo, number, event, gate_key, dry_run):
         thread_id = load_receipts().get(key)
         status = None
         if thread_id:
-            code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1})
+            code, out = LiveRunner(_read_transport, None).read(thread_id, limit=1)
             if code:
                 return prereview_skip(key, "the pre-review thread could not be read", dry_run)
             try:
