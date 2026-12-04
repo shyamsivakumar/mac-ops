@@ -29,21 +29,13 @@ def close_check():
 
 
 class ScopeTest(unittest.TestCase):
-    def test_scope_tokens_include_what_the_ticket_names(self):
+    def test_scope_tokens(self):
         check = close_check()
-        cases = [
+        includes = [
             ("the_ticket_names_its_files", "In: the fix-check path in lane_driver.py skips herdr/* branches.",
              ("lane_driver.py", "herdr/*")),
         ]
-        for label, text, names in cases:
-            with self.subTest(case=label):
-                tokens = check.scope_tokens(text)
-                for name in names:
-                    self.assertIn(name, tokens)
-
-    def test_scope_tokens_equal(self):
-        check = close_check()
-        cases = [
+        equals = [
             ("a_dotfile_path_keeps_its_leading_dot",
              "In: `.claude/hooks/config.json` and (a/b.py). Not e.g. 3.9 or Foo.swift.",
              {".claude/hooks/config.json", "a/b.py", "Foo.swift"}),
@@ -91,13 +83,7 @@ class ScopeTest(unittest.TestCase):
              "In: the sheet: TRSourceImportSheet.swift.", {"TRSourceImportSheet.swift"}),
             ("a_trailing_hyphen_still_names_the_file", "In: Foo.swift-only", {"Foo.swift"}),
         ]
-        for label, text, expected in cases:
-            with self.subTest(case=label):
-                self.assertEqual(check.scope_tokens(text), expected)
-
-    def test_scope_tokens_leave_out_the_excluded(self):
-        check = close_check()
-        cases = [
+        excludes = [
             # An exclusion holds to the end of its section. "Out of scope:" followed by a bullet list excludes
             # every file the list names: the list continues the exclusion the heading began.
             ("a_markdown_list_under_an_exclusion_heading_is_excluded",
@@ -110,29 +96,13 @@ class ScopeTest(unittest.TestCase):
             ("a_longer_name_does_not_permit_the_swift_file/directory",
              "In: the template directory: Foo.swift/assets/.", ("Foo.swift",)),
         ]
-        for label, ticket, names in cases:
-            with self.subTest(case=label):
-                tokens = check.scope_tokens(ticket)
-                for name in names:
-                    self.assertNotIn(name, tokens)
-
-    def test_exclusion_tokens(self):
-        check = close_check()
-        cases = [
+        exclusions = [
             ("a_dotfile_path_keeps_its_leading_dot", "`.env.py`.", False, {".env.py"}),
             ("a_without_clause_inside_an_out_section_stays_excluded",
              "In: src/a.py.\n\n## Out of scope\n- src/b.py, without changing src/c.py.\n", True,
              {"src/b.py", "src/c.py"}),
         ]
-        for label, text, split, expected in cases:
-            with self.subTest(case=label):
-                if split:
-                    permission, text = check.scope_texts(text)
-                self.assertEqual(check.exclusion_tokens(text), expected)
-
-    def test_a_named_file_is_a_scope_token_that_permits_it(self):
-        check = close_check()
-        cases = [
+        permits = [
             ("a_dockerfile_variant_is_a_file_token",
              "In: the dashboard image copies the new module. Files: Dockerfile.dashboard",
              "Dockerfile.dashboard", "Dockerfile.dashboard"),
@@ -145,8 +115,26 @@ class ScopeTest(unittest.TestCase):
              "TRSourceImportSheet.swift",
              "Packages/TuneriseDesign/Sources/TuneriseDesign/Components/TRSourceImportSheet.swift"),
         ]
-        for label, text, token, path in cases:
-            with self.subTest(case=label):
+        for label, text, names in includes:
+            with self.subTest(table="includes", case=label):
+                tokens = check.scope_tokens(text)
+                for name in names:
+                    self.assertIn(name, tokens)
+        for label, text, expected in equals:
+            with self.subTest(table="equals", case=label):
+                self.assertEqual(check.scope_tokens(text), expected)
+        for label, ticket, names in excludes:
+            with self.subTest(table="excludes", case=label):
+                tokens = check.scope_tokens(ticket)
+                for name in names:
+                    self.assertNotIn(name, tokens)
+        for label, text, split, expected in exclusions:
+            with self.subTest(table="exclusion_tokens", case=label):
+                if split:
+                    _, text = check.scope_texts(text)
+                self.assertEqual(check.exclusion_tokens(text), expected)
+        for label, text, token, path in permits:
+            with self.subTest(table="permits", case=label):
                 tokens = check.scope_tokens(text)
                 self.assertIn(token, tokens)
                 self.assertTrue(check.names_a_scope(tokens))
@@ -195,24 +183,21 @@ class ScopeTest(unittest.TestCase):
             ("the_base_dockerfile_does_not_cover_a_variant",
              ("Dockerfile.dashboard", {"Dockerfile"}), {}, False),
         ]
-        for label, args, kwargs, expected in cases:
-            with self.subTest(case=label):
-                ok, _ = check.in_scope(*args, **kwargs)
-                if expected:
-                    self.assertTrue(ok)
-                else:
-                    self.assertFalse(ok)
-
-    def test_evidence_dir(self):
-        check = close_check()
-        cases = [
+        evidence_dirs = [
             ("a_ticket_that_names_no_evidence_authorizes_no_evidence_directory/default_path",
              "evidence/check-proof.md", ""),
             ("a_ticket_that_names_no_evidence_authorizes_no_evidence_directory/ticket_path",
              "evidence/MO-524/check-proof.md", "evidence/MO-524"),
         ]
-        for label, path, expected in cases:
-            with self.subTest(case=label):
+        for label, args, kwargs, expected in cases:
+            with self.subTest(table="in_scope", case=label):
+                ok, _ = check.in_scope(*args, **kwargs)
+                if expected:
+                    self.assertTrue(ok)
+                else:
+                    self.assertFalse(ok)
+        for label, path, expected in evidence_dirs:
+            with self.subTest(table="evidence_dir", case=label):
                 self.assertEqual(check.evidence_dir(path), expected)
 
     def test_item_scope(self):
@@ -263,6 +248,12 @@ class ScopeTest(unittest.TestCase):
             # and the same value to an unrelated test. The test is still out of scope: a test changes when the
             # ticket names it, or when it is the test of a file the change touches.
             ("a_copied_string_does_not_tie_a_test", clause, [close_path, alarm], check.FAIL, (alarm,)),
+            # The gate's counterexample, verbatim. The ticket names `close_check.py` and allows its existing
+            # tests to change. The change adds `UNUSED = "alarm-panel-value"` to the allowed file, and an
+            # unrelated test carries that string. The test is still out of scope: a string is not a
+            # relationship, whether the change introduced it or not.
+            ("a_copied_value_in_an_allowed_file_authorizes_no_test", clause, [close_path, alarm], check.FAIL,
+             (alarm,)),
             # An exclusion written inline holds under a heading beneath it. "Out of scope:" inside "## Scope"
             # excludes what follows, and the "### Protected files" heading under it does not end that.
             ("an_inline_exclusion_survives_a_child_heading",
@@ -338,81 +329,66 @@ class ScopeTest(unittest.TestCase):
             with self.subTest(case=label):
                 item = check.item_scope(ticket, changed)
                 self.assertEqual(item["status"], status)
+                if status == check.FAIL:
+                    self.assertNotIn("pass", item["status"])
                 for text in detail_in:
                     self.assertIn(text, item["detail"])
 
-    def test_a_copied_value_in_an_allowed_file_authorizes_no_test(self):
-        """The gate's counterexample, verbatim.
-
-        The ticket names `close_check.py` and allows its existing tests to
-        change. The change adds `UNUSED = "alarm-panel-value"` to the
-        allowed file, and an unrelated test carries that string. The test
-        is still out of scope: a string is not a relationship, whether the
-        change introduced it or not.
-        """
-        check = close_check()
-        ticket = ("In: close_check.py. Existing tests that pin it may change "
-                  "only as far as this needs.")
-        item = check.item_scope(ticket, ["coordinator/bin/close_check.py",
-                                         "tests/test_alarm_panel.py"])
-        self.assertEqual(item["status"], check.FAIL)
-        self.assertIn("tests/test_alarm_panel.py", item["detail"])
-        self.assertNotIn("pass", item["status"])
-
-    def test_the_files_of_a_rename_carry_both_paths(self):
-        check = close_check()
-        entries = [{"filename": "src/new.py", "previous_filename": "legacy/old.py"},
-                   {"filename": "src/other.py"}]
-        with patch.object(check, "gh_json", return_value=entries):
-            changed, scope, error = check.fetch_files("a/b", 12)
-        self.assertEqual(error, "")
-        self.assertEqual(changed, ["src/new.py", "src/other.py"])
-        self.assertEqual(scope, ["src/new.py", "legacy/old.py", "src/other.py"])
-
-    def test_the_files_are_read_past_the_first_page(self):
-        """A pull request with more files than a page holds is read whole."""
-        check = close_check()
-        first = [{"filename": f"src/file{index}.py"} for index in range(100)]
-        second = [{"filename": "src/last.py"}]
-        with patch.object(check, "gh_json", side_effect=[first, second]) as reader:
-            changed, scope, error = check.fetch_files("a/b", 12)
-        self.assertEqual(error, "")
-        self.assertEqual(len(changed), 101)
-        self.assertIn("src/last.py", scope)
-        self.assertEqual(reader.call_count, 2)
-
-    def test_a_diff_that_was_not_read_whole_fails_the_scope(self):
+    def test_fetch_files(self):
         check = close_check()
         page = [{"filename": f"src/file{index}.py"} for index in range(100)]
         cases = [
+            {"case": "the_files_of_a_rename_carry_both_paths",
+             "gh": {"return_value": [{"filename": "src/new.py", "previous_filename": "legacy/old.py"},
+                                     {"filename": "src/other.py"}]},
+             "changed": ["src/new.py", "src/other.py"],
+             "scope": ["src/new.py", "legacy/old.py", "src/other.py"]},
+            # A pull request with more files than a page holds is read whole.
+            {"case": "the_files_are_read_past_the_first_page",
+             "gh": {"side_effect": [page, [{"filename": "src/last.py"}]]},
+             "changed_count": 101, "scope_has": "src/last.py", "calls": 2},
             # The pages that end early are not the whole diff. A pull request that changes more files than the
             # pages hold has a diff nobody read, so the scope cannot be judged.
-            ("the_files_read_are_compared_with_the_files_the_pull_request_changes",
-             [page, []], {"expected": 101}, ("101",), ()),
+            {"case": "the_files_read_are_compared_with_the_files_the_pull_request_changes",
+             "gh": {"side_effect": [page, []]}, "kwargs": {"expected": 101},
+             "unread": True, "error_in": ("101",), "detail_in": ()},
             # The diff is not known when its pages are not read to the end. A page that times out must not
             # read as the end of the diff, or a file on the page that was not read would never be judged.
-            ("a_page_that_cannot_be_read_fails_the_scope",
-             [page, RuntimeError("the read timed out")], {}, (), ("not read to the end",)),
+            {"case": "a_page_that_cannot_be_read_fails_the_scope",
+             "gh": {"side_effect": [page, RuntimeError("the read timed out")]},
+             "unread": True, "error_in": (), "detail_in": ("not read to the end",)},
         ]
-        for label, side_effect, kwargs, error_in, detail_in in cases:
-            with self.subTest(case=label):
-                with patch.object(check, "gh_json", side_effect=side_effect):
-                    changed, scope, error = check.fetch_files("a/b", 12, **kwargs)
-                self.assertNotEqual(error, "")
-                for text in error_in:
-                    self.assertIn(text, error)
-                item = check.item_scope("In: src/", scope, "evidence/MO-524", error)
-                self.assertEqual(item["status"], check.FAIL)
-                for text in detail_in:
-                    self.assertIn(text, item["detail"])
+        for case in cases:
+            with self.subTest(case=case["case"]):
+                with patch.object(check, "gh_json", **case["gh"]) as reader:
+                    changed, scope, error = check.fetch_files("a/b", 12, **case.get("kwargs", {}))
+                if case.get("unread"):
+                    self.assertNotEqual(error, "")
+                    for text in case["error_in"]:
+                        self.assertIn(text, error)
+                    item = check.item_scope("In: src/", scope, "evidence/MO-524", error)
+                    self.assertEqual(item["status"], check.FAIL)
+                    for text in case["detail_in"]:
+                        self.assertIn(text, item["detail"])
+                    continue
+                self.assertEqual(error, "")
+                if "changed" in case:
+                    self.assertEqual(changed, case["changed"])
+                    self.assertEqual(scope, case["scope"])
+                if "changed_count" in case:
+                    self.assertEqual(len(changed), case["changed_count"])
+                    self.assertIn(case["scope_has"], scope)
+                    self.assertEqual(reader.call_count, case["calls"])
 
 
 class DiffValuesTest(unittest.TestCase):
     """The values a change sets come from its own added lines."""
 
-    def test_proof_rows(self):
+    def test_proof(self):
         check = close_check()
-        cases = [
+        header = "| Check | Command | Result | Detail |\n| --- | --- | --- | --- |\n"
+        short_header = "| Check | Command | Result |\n| --- | --- | --- |\n"
+        rows = [
             ("the_proof_rows_carry_the_result",
              "| Check | Command | Result | Detail |\n"
              "| --- | --- | --- | --- |\n"
@@ -427,15 +403,7 @@ class DiffValuesTest(unittest.TestCase):
              "| heavy help | `python3 y` |\n",
              [("lane selection", "passed"), ("heavy help", "")]),
         ]
-        for label, text, expected in cases:
-            with self.subTest(case=label):
-                self.assertEqual(check.proof_rows(text), expected)
-
-    def test_item_checks(self):
-        check = close_check()
-        header = "| Check | Command | Result | Detail |\n| --- | --- | --- | --- |\n"
-        short_header = "| Check | Command | Result |\n| --- | --- | --- |\n"
-        cases = [
+        checks = [
             # The header is the whole header row, so a first row that is not one is a check. A proof file with
             # no header, whose first row reads `| check | command | failed | compiler error |`, records a
             # failure. It must not be read as a header and dropped.
@@ -488,69 +456,48 @@ class DiffValuesTest(unittest.TestCase):
              check.FAIL, ("heavy help",)),
             ("a_proof_file_without_a_check_fails", "# Check proof\n\nNo table here.\n", check.FAIL, ()),
         ]
-        for label, text, status, detail_in in cases:
-            with self.subTest(case=label):
+        path = "evidence/MO-524/check-proof.md"
+        # A proof file on the base branch is an earlier run's proof. The checklist reads the proof of the
+        # change in front of it, so the proof path has to be among the files the pull request changes.
+        changed_proofs = [
+            ("a_proof_file_the_pull_request_does_not_change_is_not_accepted/absent",
+             ["coordinator/bin/close_check.py"], False),
+            ("a_proof_file_the_pull_request_does_not_change_is_not_accepted/present",
+             ["coordinator/bin/close_check.py", path], True),
+        ]
+        missing_proofs = [
+            ("a_missing_proof_file_fails_the_item", ("missing", "evidence/MO-1077/check-proof.md"),
+             "no proof file"),
+            ("a_proof_file_that_cannot_be_read_fails_the_item", ("unreadable", "evidence/MO-1077/check-proof.md"),
+             "could not be read"),
+            ("a_proof_file_the_pull_request_does_not_change_is_not_accepted/item",
+             (check.proof_file.MISSING, path, f"the proof file at {path} is not part of this change"),
+             "not part of this change"),
+        ]
+        for label, text, expected in rows:
+            with self.subTest(table="proof_rows", case=label):
+                self.assertEqual(check.proof_rows(text), expected)
+        for label, text, status, detail_in in checks:
+            with self.subTest(table="item_checks", case=label):
                 item = check.item_checks("found", text)
                 self.assertEqual(item["status"], status)
                 for part in detail_in:
                     self.assertIn(part, item["detail"])
-
-    def test_item_proof_for_a_file_that_is_not_there(self):
-        check = close_check()
-        cases = [
-            ("a_missing_proof_file_fails_the_item", "missing", "no proof file"),
-            ("a_proof_file_that_cannot_be_read_fails_the_item", "unreadable", "could not be read"),
-        ]
-        for label, state, detail in cases:
-            with self.subTest(case=label):
-                item = check.item_proof(state, "evidence/MO-1077/check-proof.md")
+        for label, changed, expected in changed_proofs:
+            with self.subTest(table="changed_proof", case=label):
+                if expected:
+                    self.assertTrue(check.changed_proof(changed, path))
+                else:
+                    self.assertFalse(check.changed_proof(changed, path))
+        for label, args, detail in missing_proofs:
+            with self.subTest(table="item_proof", case=label):
+                item = check.item_proof(*args)
                 self.assertEqual(item["status"], check.FAIL)
                 self.assertIn(detail, item["detail"])
 
-    def test_a_proof_file_the_pull_request_does_not_change_is_not_accepted(self):
-        """A proof file on the base branch is an earlier run's proof.
-
-        The checklist reads the proof of the change in front of it, so the
-        proof path has to be among the files the pull request changes.
-        """
-        check = close_check()
-        path = "evidence/MO-524/check-proof.md"
-        self.assertFalse(check.changed_proof(["coordinator/bin/close_check.py"], path))
-        self.assertTrue(check.changed_proof(["coordinator/bin/close_check.py", path], path))
-        item = check.item_proof(check.proof_file.MISSING, path,
-                                f"the proof file at {path} is not part of this change")
-        self.assertEqual(item["status"], check.FAIL)
-        self.assertIn("not part of this change", item["detail"])
-
 
 class CostNoteTest(unittest.TestCase):
-    def test_the_item_is_skipped_until_the_report_exists(self):
-        check = close_check()
-        item = check.item_cost("Cost: 12 minutes", "absent")
-        self.assertEqual(item["status"], check.SKIPPED)
-        self.assertFalse(item["required"])
-
-    def test_item_cost(self):
-        check = close_check()
-        cases = [
-            ("a_lookup_that_did_not_answer_fails_the_item",
-             ("Cost: 12 minutes", "unknown", "the read timed out"), check.FAIL, ("did not answer",)),
-            ("the_report_makes_the_note_needed", ("Nothing about cost here.", "exists"), check.FAIL, ()),
-            ("a_cost_note_passes_the_item", ("Cost: 12 minutes, $0.40", "exists"), check.PASS, ()),
-            # A cost note carries a value; the label alone is not a note.
-            ("an_empty_cost_note_waives_nothing/label_alone", ("Cost:", "exists"), check.FAIL, ()),
-            ("an_empty_cost_note_waives_nothing/with_value", ("Cost: 12 minutes", "exists"), check.PASS, ()),
-        ]
-        for label, args, status, detail_in in cases:
-            with self.subTest(case=label):
-                item = check.item_cost(*args)
-                self.assertEqual(item["status"], status)
-                for text in detail_in:
-                    self.assertIn(text, item["detail"])
-
-
-class ReportLookupTest(unittest.TestCase):
-    """The lookup of the cost report has three answers, not two."""
+    """The cost note, and the lookup of the cost report, which has three answers, not two."""
 
     class Result:
         def __init__(self, returncode, stderr=""):
@@ -566,8 +513,19 @@ class ReportLookupTest(unittest.TestCase):
                 runner.return_value = result
             return check.report_state("shyamsivakumar/mac-ops", "a" * 40)
 
-    def test_the_lookup_answers(self):
-        cases = [
+    def test_cost_note(self):
+        check = close_check()
+        notes = [
+            ("the_item_is_skipped_until_the_report_exists", ("Cost: 12 minutes", "absent"), check.SKIPPED, ()),
+            ("a_lookup_that_did_not_answer_fails_the_item",
+             ("Cost: 12 minutes", "unknown", "the read timed out"), check.FAIL, ("did not answer",)),
+            ("the_report_makes_the_note_needed", ("Nothing about cost here.", "exists"), check.FAIL, ()),
+            ("a_cost_note_passes_the_item", ("Cost: 12 minutes, $0.40", "exists"), check.PASS, ()),
+            # A cost note carries a value; the label alone is not a note.
+            ("an_empty_cost_note_waives_nothing/label_alone", ("Cost:", "exists"), check.FAIL, ()),
+            ("an_empty_cost_note_waives_nothing/with_value", ("Cost: 12 minutes", "exists"), check.PASS, ()),
+        ]
+        lookups = [
             ("a_found_report_exists", {"result": self.Result(0)}, "exists"),
             ("a_404_is_a_confirmed_absence", {"result": self.Result(1, "gh: Not Found (HTTP 404)")}, "absent"),
             ("a_service_error_is_not_a_confirmed_absence",
@@ -575,86 +533,87 @@ class ReportLookupTest(unittest.TestCase):
             ("a_timeout_is_not_a_confirmed_absence",
              {"raises": subprocess.TimeoutExpired("gh", 60)}, "unknown"),
         ]
-        for label, kwargs, expected in cases:
-            with self.subTest(case=label):
+        for label, args, status, detail_in in notes:
+            with self.subTest(table="item_cost", case=label):
+                item = check.item_cost(*args)
+                self.assertEqual(item["status"], status)
+                if status == check.SKIPPED:
+                    self.assertFalse(item["required"])
+                for text in detail_in:
+                    self.assertIn(text, item["detail"])
+        for label, kwargs, expected in lookups:
+            with self.subTest(table="report_state", case=label):
                 state, _ = self.lookup(**kwargs)
                 self.assertEqual(state, expected)
 
 
 class ChecklistTest(unittest.TestCase):
-    def test_the_checklist_reads_four_items_in_order(self):
-        check = close_check()
-        items = check.checklist("In: close_check.py.", "Cost: 1 minute",
-                                ["coordinator/bin/close_check.py"], "found",
-                                "| Check | Command | Result |\n| --- | --- | --- |\n"
-                                "| lane selection | `x` | passed |",
-                                "evidence/MO-1077/check-proof.md", "absent")
-        self.assertEqual([item["item"] for item in items],
-                         ["scope", "proof file", "checks", "cost note"])
-        self.assertEqual(check.failures(items), [])
-        self.assertEqual(check.blocking(items), [])
-
-    def test_the_items_that_block_the_close(self):
+    def test_checklist(self):
         check = close_check()
         proof = ("| Check | Command | Result |\n| --- | --- | --- |\n"
                  "| lane selection | `x` | passed |")
         cb = "coordinator/bin/close_check.py"
         cases = [
-            ("a_scope_that_cannot_be_judged_stops_the_close", "Nothing here names a file.", ["a.py"],
-             ["scope"]),
-            ("a_cost_note_before_the_report_does_not_stop_the_close", "In: close_check.py.", [cb], []),
+            {"case": "the_checklist_reads_four_items_in_order", "ticket": "In: close_check.py.",
+             "pull_request": "Cost: 1 minute", "changed": [cb], "blocking": [],
+             "order": ["scope", "proof file", "checks", "cost note"], "failures": []},
+            {"case": "a_scope_that_cannot_be_judged_stops_the_close", "ticket": "Nothing here names a file.",
+             "changed": ["a.py"], "blocking": ["scope"]},
+            {"case": "a_cost_note_before_the_report_does_not_stop_the_close", "ticket": "In: close_check.py.",
+             "changed": [cb], "blocking": []},
             # The checklist lets through the evidence of its own ticket only. The same pull request with the
             # same diff fails the scope item when the diff rewrites the proof file of another ticket.
-            ("a_checklist_reads_the_proof_path_for_the_evidence_it_allows/own", "In: close_check.py.",
-             [cb, "evidence/MO-1077/check-proof.md"], []),
-            ("a_checklist_reads_the_proof_path_for_the_evidence_it_allows/other", "In: close_check.py.",
-             [cb, "evidence/MO-521/check-proof.md"], ["scope"]),
+            {"case": "a_checklist_reads_the_proof_path_for_the_evidence_it_allows/own",
+             "ticket": "In: close_check.py.", "changed": [cb, "evidence/MO-1077/check-proof.md"], "blocking": []},
+            {"case": "a_checklist_reads_the_proof_path_for_the_evidence_it_allows/other",
+             "ticket": "In: close_check.py.", "changed": [cb, "evidence/MO-521/check-proof.md"],
+             "blocking": ["scope"]},
+            # The ticket is the only authority for the scope. A ticket limited to one file plus a pull request
+            # that declares a second file must not let that second file through: nothing in the pull request
+            # is read for the scope, so the change the pull request declares is judged against the ticket and
+            # fails.
+            {"case": "the_pull_request_cannot_widen_the_scope", "ticket": "In: lane_driver.py.",
+             "pull_request": "**Scope.** `coordinator/overnight/lane_driver.py`, `coordinator/unrelated.py`.",
+             "changed": ["coordinator/overnight/lane_driver.py", "coordinator/unrelated.py"],
+             "blocking": ["scope"], "scope_in": ("coordinator/unrelated.py",),
+             "scope_not_in": ("lane_driver.py, ",)},
+            {"case": "the_report_ends_with_the_result", "ticket": "nothing", "pull_request": "nothing",
+             "changed": ["a.py"], "proof_state": "missing", "proof": None,
+             "report_in": "proof file: fail", "report_end": "RESULT: FAIL shyamsivakumar/mac-ops#524"},
         ]
-        for label, ticket, changed, expected in cases:
-            with self.subTest(case=label):
-                items = check.checklist(ticket, "", changed, "found", proof,
+        refs = [
+            ("the_issue_of_a_pull_request_body/refs", check.issue_of, "Refs #524\n", 524),
+            ("the_issue_of_a_pull_request_body/none", check.issue_of, "no issue here", None),
+            ("the_ticket_key_of_a_title", check.ticket_key, "MO-1077 · Evaluator checklist", "MO"),
+        ]
+        for case in cases:
+            with self.subTest(table="checklist", case=case["case"]):
+                items = check.checklist(case["ticket"], case.get("pull_request", ""), case["changed"],
+                                        case.get("proof_state", "found"), case.get("proof", proof),
                                         "evidence/MO-1077/check-proof.md", "absent")
-                self.assertEqual([item["item"] for item in check.blocking(items)], expected)
-
-    def test_the_pull_request_cannot_widen_the_scope(self):
-        """The ticket is the only authority for the scope.
-
-        A ticket limited to one file plus a pull request that declares a
-        second file must not let that second file through: nothing in the
-        pull request is read for the scope, so the change the pull request
-        declares is judged against the ticket and fails.
-        """
-        check = close_check()
-        ticket = "In: lane_driver.py."
-        pull_request = "**Scope.** `coordinator/overnight/lane_driver.py`, `coordinator/unrelated.py`."
-        items = check.checklist(ticket, pull_request,
-                                ["coordinator/overnight/lane_driver.py", "coordinator/unrelated.py"],
-                                "found",
-                                "| Check | Command | Result |\n| --- | --- | --- |\n"
-                                "| lane selection | `x` | passed |",
-                                "evidence/MO-1077/check-proof.md", "absent")
-        scope = items[0]
-        self.assertEqual(scope["status"], check.FAIL)
-        self.assertIn("coordinator/unrelated.py", scope["detail"])
-        self.assertNotIn("lane_driver.py, ", scope["detail"])
-        self.assertEqual([item["item"] for item in check.blocking(items)], ["scope"])
-
-    def test_the_report_ends_with_the_result(self):
-        check = close_check()
-        items = check.checklist("nothing", "nothing", ["a.py"], "missing", None,
-                                "evidence/MO-1077/check-proof.md", "absent")
-        text = check.report(items, "shyamsivakumar/mac-ops#524")
-        self.assertIn("proof file: fail", text)
-        self.assertTrue(text.endswith("RESULT: FAIL shyamsivakumar/mac-ops#524"))
-
-    def test_the_issue_of_a_pull_request_body(self):
-        check = close_check()
-        self.assertEqual(check.issue_of("Refs #524\n"), 524)
-        self.assertIsNone(check.issue_of("no issue here"))
-
-    def test_the_ticket_key_of_a_title(self):
-        check = close_check()
-        self.assertEqual(check.ticket_key("MO-1077 · Evaluator checklist"), "MO")
+                if "order" in case:
+                    self.assertEqual([item["item"] for item in items], case["order"])
+                if "failures" in case:
+                    self.assertEqual(check.failures(items), case["failures"])
+                if "scope_in" in case:
+                    scope = items[0]
+                    self.assertEqual(scope["status"], check.FAIL)
+                    for text in case["scope_in"]:
+                        self.assertIn(text, scope["detail"])
+                    for text in case["scope_not_in"]:
+                        self.assertNotIn(text, scope["detail"])
+                if "blocking" in case:
+                    self.assertEqual([item["item"] for item in check.blocking(items)], case["blocking"])
+                if "report_in" in case:
+                    text = check.report(items, "shyamsivakumar/mac-ops#524")
+                    self.assertIn(case["report_in"], text)
+                    self.assertTrue(text.endswith(case["report_end"]))
+        for label, read, text, expected in refs:
+            with self.subTest(table="refs", case=label):
+                if expected is None:
+                    self.assertIsNone(read(text))
+                else:
+                    self.assertEqual(read(text), expected)
 
 
 class CloseStepTest(unittest.TestCase):
