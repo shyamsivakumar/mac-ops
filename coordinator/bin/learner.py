@@ -178,9 +178,13 @@ def _snapshot(rows, now):
             waiting.pop(ref, None)
         elif event == "start_deferred":
             overlaps = data.get("overlaps")
-            reasons = [wait_reason(f"overlaps #{o['ref']} on {o['path']}") for o in overlaps
-                       if isinstance(o, dict) and type(o.get("ref")) is int and isinstance(o.get("path"), str)
-                       ] if isinstance(overlaps, list) else []
+            reasons = [
+                wait_reason(f"overlaps #{o['ref']} on {o['path']}")
+                if isinstance(o, dict) and type(o.get("ref")) is int and o["ref"] > 0
+                and isinstance(o.get("path"), str) and o["path"].strip()
+                else wait_reason("")
+                for o in overlaps
+            ] if isinstance(overlaps, list) else []
             waiting[ref] = (row, reasons or [wait_reason("")])
         elif event == "stack_base_unreadable":
             waiting[ref] = (row, [{"reason": "stacking", "blockers": []}])
@@ -236,25 +240,43 @@ def levers(ticks):
     if boundary - prior != TICK or idle is None or idle <= 0 or not idle_while_blocked(before):
         return None
     groups = defaultdict(list)
-    holds = {f["frees"][0] for f in current if f["query"] == "wait"
+    holds = {f["frees"][0].lower() for f in current if f["query"] == "wait"
              and any(r.get("hold") for r in f["predicted"]["reasons"])}
     for finding in current:
         if finding["query"] != "wait":
             continue
+        ref = finding["frees"][0]
+        repo = ref.partition("#")[0].lower()
+        targets = {}
         for reason in finding["predicted"]["reasons"]:
             kind = reason["reason"]
-            if reason.get("hold") or (len(reason["blockers"]) == 1 and reason["blockers"][0] in holds):
-                kind = "hold"
-            if kind == "review_queue" and not reason["blockers"]:
-                kind = "review_slots"
-            if kind not in LEVER_NAMES:
-                continue
-            blockers = ", ".join(reason["blockers"])
-            target = " ".join(filter(None, (reason.get("cell") or reason.get("file"), blockers)))
-            groups[kind, target or finding["frees"][0]].append(finding)
+            blockers = {(repo + name if name.startswith("#") else name.lower()): name for name in reason["blockers"]}
+            if reason.get("hold"):
+                blockers = {ref.lower(): ref}
+            if kind not in LEVER_NAMES or len(blockers) > 1:
+                break
+            blocker, label = next(iter(blockers.items()), ("", ""))
+            if reason.get("hold") or (kind == "dependency" and blocker in holds):
+                kind, label = "hold", blocker
+            elif not blocker:
+                if kind == "dependency":
+                    break
+                if kind == "review_queue":
+                    kind = "review_slots"
+            scope = reason.get("cell") or reason.get("file") or ""
+            if functions := reason.get("functions"):
+                scope += "::" + ",".join(sorted(set(functions)))
+            fallback = ref if not (scope or blocker) else ""
+            targets[kind, repo, scope, blocker, fallback] = " ".join(filter(None, (scope, label))) or fallback
+        else:
+            if len(targets) == 1:
+                key, label = next(iter(targets.items()))
+                groups[key].append((finding, label))
     if not groups:
         return None
-    (kind, subject), waits = min(groups.items(), key=lambda item: (-len({r["frees"][0] for r in item[1]}), item[0]))
+    (kind, *_), matches = min(groups.items(), key=lambda item: (-len(item[1]), item[0]))
+    waits = [finding for finding, _ in matches]
+    subject = min(label for _, label in matches)
     frees = sorted({ref for row in waits for ref in row["frees"]})
     samples = [next(f for f in before if f["query"] == "wait"),
                *(f for f in before + current if f["query"] == "idle_capacity")]
