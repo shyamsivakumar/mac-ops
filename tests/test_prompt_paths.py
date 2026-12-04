@@ -637,11 +637,11 @@ class CoordqGateTest(unittest.TestCase):
         self.assertNotIn("gh pr merge", message)
         self.assertIn("Merge owner: trusted launcher", message)
         self.assertNotIn("never auto-merges", message)
-        held = self.gatekeep(["tools/ticket"], issue_labels=("merge:shyam-review",))
-        self.assertIn("Shyam merges passed PRs himself", held)
-        self.assertNotIn("gh pr merge", held)
+        labeled = self.gatekeep(["tools/ticket"], issue_labels=("merge:shyam-review",))
+        self.assertNotIn("Shyam merges passed PRs himself", labeled)
+        self.assertIn("Merge owner: trusted launcher", labeled)
 
-    def test_backstop_gate_request_honors_ref_issue_shyam_review_and_defers(self):
+    def test_backstop_gate_request_ignores_shyam_review_and_unreadable_labels(self):
         coordq = self.coordq
         head, repo = self.HEAD, self.REPO
         pr = {"number": 7, "head": {"sha": head}, "base": {"ref": "main"},
@@ -656,12 +656,11 @@ class CoordqGateTest(unittest.TestCase):
                 patch.object(coordq, "gate_prompt_state", return_value=prompt_paths.CLEAR), \
                 patch.object(coordq, "partial_head", return_value=None), \
                 patch.object(coordq, "gate_sizes", return_value=None):
-            with patch.object(coordq, "gh_json", return_value={"labels": [{"name": "merge:shyam-review"}]}):
-                _key, args, _models = coordq.gate_request(repo, pr, settings, {}, {}, "me")
-                self.assertIn("Shyam merges passed PRs himself", args["message"])
-                self.assertNotIn("gh pr merge", args["message"])
-            with patch.object(coordq, "gh_json", return_value={"labels": None}):
-                self.assertIs(coordq.gate_request(repo, pr, settings, {}, {}, "me"), coordq.DEFER)
+            for labels in ([{"name": "merge:shyam-review"}], None):
+                with patch.object(coordq, "gh_json", return_value={"labels": labels}):
+                    _key, args, _models = coordq.gate_request(repo, pr, settings, {}, {}, "me")
+                    self.assertNotIn("Shyam merges passed PRs himself", args["message"])
+                    self.assertIn("Merge owner: trusted launcher", args["message"])
 
     def test_an_unreadable_file_list_defers_the_gate(self):
         """No queue entry means no brief, so no merge order can be written."""

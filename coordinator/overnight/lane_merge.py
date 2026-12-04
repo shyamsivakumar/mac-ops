@@ -10,12 +10,12 @@ if TYPE_CHECKING:
     from lane_driver import (
         CFG, COORDQ, DRY, LANDED_ELSEWHERE, LOOP_RELEASE_LABEL, LOOP_REPO,
         MERGE_WAIT_PASSES, PASS_PRS, SNAPSHOT, _check_cancelled, clear_gate_round_decision,
-        close_check, close_failed_item, fail_size, fast_forward_main, gate_policy,
+        close_check, close_failed_item, fail_size, fast_forward_main,
         gate_split_decision, gate_verdict, issue_record, journal, merge_watch, _WORKER_CANCEL,
         journal_once, journal_verdict, loop_merge_item, manual_merge_ask, merge_mode,
         merge_on_reviewed_base, merge_wait_item, merged_without_gate_item, pr_action_skip,
         prompt_paths, prompt_pull,
-        orb_bridge, publish_decision, publisher_status, read_json, record_verify_fix, run, settle_dead_run,
+        orb_bridge, publish_decision, publisher_status, record_verify_fix, run, settle_dead_run,
         stall_receipts, t3, withdraw_decision,
     )
 
@@ -84,30 +84,8 @@ def superseded_by(repo, number, issue):
 
 
 def shyam_review_hold(repo, pr, issue):
-    """True when merge:shyam-review holds PR or any referenced issue, False when clear, None when unreadable."""
-    if gate_policy.has_shyam_review_label(pr.get("labels")):
-        return True
-    targets = list(dict.fromkeys(([str(issue)] if issue else []) + re.findall(r"\bRefs #(\d+)", pr.get("body") or "")))
-    if not targets:
-        return False
-    unknown = False
-    for target in targets:
-        record = issue_record(SNAPSHOT, repo, target)
-        if record is not None and isinstance(record.get("labels"), list):
-            if gate_policy.has_shyam_review_label(record["labels"]):
-                return True
-            continue
-        try:
-            row = read_json(["gh", "issue", "view", str(target), "-R", repo, "--json", "labels"])
-        except (RuntimeError, ValueError):
-            unknown = True
-            continue
-        if not isinstance(row, dict) or not isinstance(row.get("labels"), list):
-            unknown = True
-            continue
-        if gate_policy.has_shyam_review_label(row["labels"]):
-            return True
-    return None if unknown else False
+    """Shyam does no merge reviews (2026-12-04): a gate PASS always merges."""
+    return False
 
 
 def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
@@ -132,14 +110,6 @@ def merge_passed_pr(repo, number, head, pr, issue, gate, ledger):
         journal_once("merge_held", repo, number, head, ledger,
                      f"journal-held:{repo}#{number}:{head}:manual repo", reason="manual repo")
         return manual_merge_ask(repo, number, head)
-    shyam_hold = shyam_review_hold(repo, pr, issue)
-    if shyam_hold is None:
-        return f"#{number}: gate PASS, {gate_policy.SHYAM_REVIEW_LABEL} check could not read issue labels, no merge until it is"
-    if shyam_hold:
-        journal_once("merge_held", repo, number, head, ledger,
-                     f"journal-held:{repo}#{number}:{head}:{gate_policy.SHYAM_REVIEW_HOLD}",
-                     reason=gate_policy.SHYAM_REVIEW_HOLD)
-        return manual_merge_ask(repo, number, head, label=gate_policy.SHYAM_REVIEW_LABEL)
     base = pr.get("baseRefName") or "main"
     if DRY:
         return f"DRY merge #{number} {head}"

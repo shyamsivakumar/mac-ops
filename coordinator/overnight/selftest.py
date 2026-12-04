@@ -894,20 +894,14 @@ def merge_pass():
     for passes in (lane.MERGE_WAIT_PASSES - 1, lane.MERGE_WAIT_PASSES):
         actions, _, items, _, _ = replay(repo, merge_fails=True, passes=passes)
         exact((actions, items), (["merge"] * passes, []))
-    # Per-ticket merge:shyam-review hold on issue or PR stops auto-merge, raises manual-merge card, and fails closed if unread.
+    # Shyam does no merge reviews: merge:shyam-review on the PR or an issue, or unreadable labels, still merges.
     gp = lane.gate_policy
-    for kw in ({"issue_labels": (gp.SHYAM_REVIEW_LABEL,)}, {"pr_labels": (gp.SHYAM_REVIEW_LABEL,)}):
-        actions, _, items, shown, held_ledger = replay(repo, **kw)
-        exact((actions, items), ([], ["manual-merge-TNR-20"]))
-        exact("held by merge:shyam-review" in shown, True)
-        exact(f"merge-pass:{repo}#20:{head}:gate" in held_ledger, True)
-    actions, _, items, shown, unread_ledger = replay(repo, issue_labels=None)
-    exact((actions, items), ([], []))
-    exact("no merge until it is" in shown, True)
-    exact(f"merge-pass:{repo}#20:{head}:gate" in unread_ledger, False)
+    for kw in ({"issue_labels": (gp.SHYAM_REVIEW_LABEL,)}, {"pr_labels": (gp.SHYAM_REVIEW_LABEL,)}, {"issue_labels": None}):
+        actions, _, items, _, _ = replay(repo, **kw)
+        exact((actions, items), (["merge", "close", "ff"], []))
     with patch.object(lane, "SNAPSHOT", {"repos": {repo: {"issues": [{"number": 10, "labels": None}]}}}), \
          patch.object(lane, "read_json", side_effect=RuntimeError("offline")):
-        exact(lane.shyam_review_hold(repo, {"body": "Refs #10", "labels": []}, "10"), None)
+        exact(lane.shyam_review_hold(repo, {"body": "Refs #10", "labels": [gp.SHYAM_REVIEW_LABEL]}, "10"), False)
     manual_brief = gp.build_gate_brief({"key": "AT"}, "shyamsivakumar/fixture", 10, 20, head, False, manual=True)
     exact("Shyam merges passed PRs himself" in manual_brief and "gh pr merge" not in manual_brief, True)
     exact(gp.SHYAM_REVIEW_HOLD in load_coordq().HOLD_REASONS, True)
