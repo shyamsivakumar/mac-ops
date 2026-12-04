@@ -4235,7 +4235,8 @@ def gate_args(settings, repo, issue, number, head, publisher, model, proof=None,
             strategy = review_workspace(base_data.get("sha"))
             trust = {"gateTrust": {"head": {"sha": head}, "base": {k: base_data.get(k) for k in ("ref", "sha")},
                                    "user": {"login": user.get("login")}, "reviewerLogin": pr.get("reviewerLogin"),
-                                   "builderThreadId": pr.get("builderThreadId")}}
+                                   "builderThreadId": pr.get("builderThreadId"),
+                                   "tokenKeychain": settings.get("reviewerTokenKeychain")}}
     return {"projectId": settings["projectId"], "title": f"{settings['key']}-{issue if issue is not None else 'PR'} review #{number} {head[:8]}",
             "taskType": "review", "modelSelection": model, "runtimeMode": "full-access", "workspaceStrategy": strategy,
             "clientRequestId": key, "message": message, **trust}
