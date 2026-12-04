@@ -11,8 +11,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
+    from . import journal
     from .proof_run import _checkout
 else:
+    import journal
     from proof_run import _checkout
 
 COMMANDS = {
@@ -26,6 +28,19 @@ COMMANDS = {
     "pi": ["npx", "-y", "pi-acp@0.0.35"],
 }
 QUOTA = re.compile(rb"quota|usage limit|rate.limit|billing|auth.required|log in|not logged in", re.I)
+
+
+def environment(keychain, job_id):
+    if keychain:
+        try:
+            found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", keychain, "-w"],
+                                   capture_output=True, text=True, timeout=10)
+        except (subprocess.SubprocessError, OSError):
+            found = None
+        if found and found.returncode == 0 and found.stdout.strip():
+            return {"GH_TOKEN": found.stdout.strip()}
+    journal.emit("reviewer_token_missing", "cli-runner", job_id=job_id, keychain=keychain)
+    return {}
 
 
 def sandbox(scratch, home):
@@ -85,6 +100,12 @@ class CliRunner:
     async def run(self, head, prompt):
         return await self._run(_checkout(self.checkout, head), prompt)
 
+    def start(self, job, **options):
+        trust = job["gateTrust"]
+        extra = environment(trust.get("tokenKeychain"), job["clientRequestId"])
+        final, evidence = asyncio.run(self._run(_checkout(self.checkout, trust["head"]["sha"]), job["message"], extra_env=extra))
+        return (0, final) if evidence["outcome"] == "completed" else (1, json.dumps(evidence))
+
     async def run_workspace(self, job_id, base_ref, branch, prompt, *, deliver=None):
         head = None
 
@@ -115,7 +136,7 @@ class CliRunner:
             return None, {"outcome": "failed", "reason": type(exc).__name__}, None
         return final, evidence, head
 
-    async def _run(self, checkout, prompt, *, deliver=None):
+    async def _run(self, checkout, prompt, *, deliver=None, extra_env=None):
         if self.included_only is not True:
             return None, dict(outcome="refused", kind="quota_or_billing")
         if not self.home.is_dir() or Path.home().resolve().is_relative_to(self.home):
@@ -126,6 +147,7 @@ class CliRunner:
                 env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if os.path.isabs(p))
                 # Codex writes its own state under CODEX_HOME; without it the app-server fails with EPERM (#1660, 2026-12-04).
                 env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                env.update(extra_env or {})
                 if self.name == "pi":
                     wrapper = scratch / "pi-shadow"
                     wrapper.write_text("#!/bin/sh\nexec pi --no-tools --no-extensions --no-mcp --no-skills --no-context-files "
