@@ -3525,24 +3525,29 @@ def read_queue_state() -> dict:
         "unresolvedProofHeads": set(),
         "error": "",
     }
-    path = Path(COORDQ_DIR) / queue_file._QUEUE_FILE
+    queue_path = Path(COORDQ_DIR) / queue_file._QUEUE_FILE
 
     def refuse_backup(reason):
         raise queue_file.Unreadable(reason)
 
     try:
-        snapshot = queue_file.load(path.parent)
+        snapshot = queue_file.load(queue_path.parent)
         if isinstance(snapshot, queue_file.Unreadable):
-            state["error"] = f"the queue {path} could not be read: {snapshot}"
-            legacy = queue_file.load_for_dispatch(path.parent, refuse_backup)
+            state["error"] = f"the queue {queue_path} could not be read: {snapshot}"
+            legacy = queue_file.load_for_dispatch(queue_path.parent, refuse_backup)
             if not isinstance(legacy, dict) or "items" in legacy:
                 return state
-            snapshot = queue_file.Queue(path.parent, {"items": [], "scopeHeads": legacy.get("scopeHeads")})
-        elif snapshot.data == {"items": []} and queue_file.load_for_dispatch(path.parent, refuse_backup) != snapshot.data:
+            metadata = {key: legacy[key] for key in ("gatedHeads", "fixedHeads", "scopeHeads", "proofHeads")
+                        if isinstance(legacy.get(key), dict)}
+            if not metadata:
+                return state
+            snapshot = queue_file.Queue(queue_path.parent, {"items": [], **metadata})
+            state["error"] = ""
+        elif snapshot.data == {"items": []} and queue_file.load_for_dispatch(queue_path.parent, refuse_backup) != snapshot.data:
             raise queue_file.Unreadable("queue is missing or changed during read")
     except (OSError, ValueError) as exc:
         if not state["error"]:
-            state["error"] = f"the queue {path} could not be read: {exc}"
+            state["error"] = f"the queue {queue_path} could not be read: {exc}"
         return state
     data = snapshot.data
     state["gatedHeads"] = set(snapshot.gated_heads)
