@@ -3717,9 +3717,8 @@ def runner_builder_models(repo, issue, pr, request_id=None):
     if repo != GATE_TRUST_REPO or not (branch := re.fullmatch(rf"mo{issue}-runner-a([1-9]\d*)", str(head.get("ref") or ""))):
         return None
     job = f"ticket:{repo}#{issue}:a{branch[1]}"
-    rows = journal.recent_rows() if request_id in (None, job) else ()
-    models = {row["model"] for row in rows if isinstance(row, dict) and row.get("event") == "job_ended"
-              and row.get("actor") == "ticket-runner" and row.get("attempt") == job and row.get("head") == head.get("sha")
+    models = {row["model"] for row in (journal.recent_rows() if request_id in (None, job) else ())
+              if isinstance(row, dict) and row.get("event") == "job_ended" and row.get("actor") == "ticket-runner" and row.get("attempt") == job and row.get("head") == head.get("sha")
               and isinstance(data := row.get("data"), dict) and data.get("job_id") == job
               and data.get("outcome") == "finished" and model_list.nonempty_string(row.get("model"))}
     return sorted(models) if len(models) == 1 else []

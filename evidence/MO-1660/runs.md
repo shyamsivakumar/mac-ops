@@ -18,6 +18,12 @@ reads use fixtures. The happy path reports one admitted job and one
 completion, with zero missing or duplicate rows. The repository's
 [fast-check receipt](check-proof.md) names the checked implementation commit.
 
+A host probe also ran the unchanged adapter from `df9d836f` using a local
+patch fixture as the sandboxed process. The runner-owned checkout ran
+the real fast check and sandboxed preflight. Scope, proof, and merge
+preflight passed, and one completion matched the head in the disposable
+bare remote. GitHub PR creation was simulated.
+
 Run `python3 -m unittest tests.test_runner_no_merge_push_canary tests.test_runner_workspace tests.test_runner_flag_on`
 to exercise the existing permission and workspace checks. The sandbox
 canary verifies that the runner process cannot invoke Git push or GitHub

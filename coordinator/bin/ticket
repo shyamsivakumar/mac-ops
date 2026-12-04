@@ -2326,16 +2326,19 @@ def start_ticket(a, locks):
             return
         if refusal is not None:
             raise refusal
+        def can_publish():
+            return runner_enabled() and not any(Path(QUEUE_DIR, name).exists() for name in ("kill.switch", "dispatch.stopped"))
         builder = None
         if getattr(a, "runner", None) is not None:
-            from cli_runner import ticket_builder
-
-            if cfg.get("RUNNER_PORT") is not True or any(Path(QUEUE_DIR, name).exists()
-                                                        for name in ("kill.switch", "dispatch.stopped")):
+            from importlib import import_module
+            if not can_publish():
                 raise Refuse("runner start requires RUNNER_PORT and active dispatch")
+            family, sep, name = a.runner.partition(":")
+            if not sep or not name or not re.fullmatch(r"[a-z][a-z0-9_]*", family):
+                raise Refuse("runner selector must be adapter:name")
             try:
-                builder = ticket_builder(a.runner, repo, rcfg, t)
-            except ValueError as exc:
+                builder = import_module(f"{family}_runner").ticket_builder(a.runner, repo, rcfg, t)
+            except (ImportError, AttributeError, ValueError) as exc:
                 raise Refuse(str(exc)) from exc
         assert_not_active(cfg, t, ledger)
         prior = journal.open_attempt(repo, n)
@@ -2375,8 +2378,6 @@ def start_ticket(a, locks):
                                       **journal.parse_request_id(request_id)):
             claims.release(claim_id)
             die("refused: the stack could not be recorded", 2)
-        def can_publish():
-            return runner_enabled() and not any(Path(QUEUE_DIR, name).exists() for name in ("kill.switch", "dispatch.stopped"))
         result = builder(payload, partial(run_preflight, repo, n), can_publish) if builder else run(command, COORDQ_TIMEOUT)
     except GhError:
         claims.release(claim_id)
