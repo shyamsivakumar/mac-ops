@@ -32,7 +32,7 @@ class ReviewerVendorSplitTest(unittest.TestCase):
             ('openai-codex/o3', opus, 'openai'),
             ('gpt-6.1-terra', opus, 'openai'),
             ('gpt-5.6-luna', opus, 'openai'),
-            ('morph/morph-kimik31', astra, 'moonshot'),
+            ('kimi-k3', astra, 'moonshot'),
             ('gemini-4-neon', astra, 'google'),
             ('grok-4.7', astra, 'xai'),
             ('minimax/MiniMax-M3', astra, None),

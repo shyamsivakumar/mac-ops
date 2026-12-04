@@ -64,23 +64,25 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017,claude-team/claude-sonnet-5-5",
+                "COORD_TICK_MODELS": "claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             with patch.dict(os.environ, env):
-                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded")
+                # Retired Morph models are never cooled into the shared block store.
+                self.assertIsNone(models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded"))
+                self.assertEqual(models.blocked_identities(), set())
+
+                models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="service_overloaded")
                 self.assertEqual(
                     tick.candidate_models(),
-                    ["morph/morph-dsv41flash-1017", "claude-team/claude-sonnet-5-5"],
+                    ["cursor-acp/default"],
                 )
                 # When every candidate is cooled, fall back to the full list rather than returning empty.
-                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash-1017"}, reason="service_overloaded")
-                models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="rate_limit")
+                models.cool_provider({"instanceId": "cursor", "model": "default"}, reason="rate_limit")
                 self.assertEqual(
                     tick.candidate_models(),
                     [
-                        "morph/morph-dsv41flash",
-                        "morph/morph-dsv41flash-1017",
                         "claude-team/claude-sonnet-5-5",
+                        "cursor-acp/default",
                     ],
                 )
 
@@ -91,14 +93,14 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017,claude-team/claude-sonnet-5-5",
+                "COORD_TICK_MODELS": "claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             called_models = []
 
             def fake_popen(cmd, **_kwargs):
                 model = cmd[cmd.index("--model") + 1]
                 called_models.append(model)
-                if model == "morph/morph-dsv41flash":
+                if model == "claude-team/claude-sonnet-5-5":
                     return FakeProcess(
                         1,
                         stderr='429: {"message":"Service overloaded","type":"rate_limit_error","code":"service_overloaded"}',
@@ -113,12 +115,12 @@ class CoordTickFallbackProofTests(unittest.TestCase):
                 tick._LAST_MODEL_LIST[0] = None
                 code = tick.run_tick({}, os.open(os.devnull, 0))
                 self.assertEqual(code, 0)
-                self.assertEqual(called_models, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
-                self.assertIn("pi:morph-dsv41flash", models.blocked_identities())
-                self.assertNotIn("pi:morph-dsv41flash-1017", models.blocked_identities())
+                self.assertEqual(called_models, ["claude-team/claude-sonnet-5-5", "cursor-acp/default"])
+                self.assertIn("claudeAgent:claude-sonnet-5-5", models.blocked_identities())
+                self.assertNotIn("cursor:default", models.blocked_identities())
             log_text = log_path.read_text()
-            self.assertIn("cooled shared provider pi:morph-dsv41flash", log_text)
-            self.assertIn("fallback: morph/morph-dsv41flash -> morph/morph-dsv41flash-1017", log_text)
+            self.assertIn("cooled shared provider claudeAgent:claude-sonnet-5-5", log_text)
+            self.assertIn("fallback: claude-team/claude-sonnet-5-5 -> cursor-acp/default", log_text)
 
     def test_non_limit_failure_does_not_cool_provider_or_fall_back(self):
         tick = _load_tick()
