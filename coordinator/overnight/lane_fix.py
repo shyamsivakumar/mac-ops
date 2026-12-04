@@ -53,19 +53,7 @@ def _repo_access_failure(text, repo=None):
     return None
 
 
-def _raise_owner_card(alarms_mod, decisions_path, item):
-    from pathlib import Path
-
-    owned = {"owner": alarms_mod.OWNER_SESSION, **item}
-    target = alarms_mod.board_for(decisions_path, "x-MO-0")
-    if alarms_mod.board_update(target, owned["id"], "raise", owned, create=True) != "wrote":
-        return False
-    if Path(target) != Path(decisions_path):
-        alarms_mod.clear_stale(decisions_path, owned["id"], action="migrate")
-    return True
-
-
-def _block_repo_access(repo, number, head, message, ledger, alarms_mod, decisions_path, cfg, dry, journal_fn):
+def _block_repo_access(repo, number, head, message, ledger, publish_fn, cfg, dry, journal_fn):
     reason = _repo_access_failure(message, repo)
     if not reason:
         return None
@@ -74,7 +62,7 @@ def _block_repo_access(repo, number, head, message, ledger, alarms_mod, decision
         item = {"id": f"lane-repo-access-{cfg[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
                 "title": f"{repo}#{number} gate hit GitHub repo-access failure on {head[:8]}",
                 "why": f"Gate findings report a GitHub repo-access failure ({reason}); fixer skipped until access is fixed."}
-        if _raise_owner_card(alarms_mod, decisions_path, item):
+        if publish_fn(item, legacy=True) == "wrote":
             ledger[card_key] = head
             journal_fn("repo_access_blocked", repo, number, head, reason=reason)
     return f"blocked by GitHub repo-access failure ({reason})"
@@ -157,7 +145,7 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     if pr_number is not None and repo and (lkey.startswith(("fix:", "prereview-fix:", "continue:")) or merge_conflict):
         from lane_fix import _block_repo_access
         if blocked := _block_repo_access(repo, pr_number, expected_head or (pr or {}).get("headRefOid") or "",
-                                         message, ledger, alarms, DECISIONS_PATH, CFG, DRY, journal_event):
+                                         message, ledger, publish_decision, CFG, DRY, journal_event):
             return f"skip {lkey}: {blocked}"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
@@ -541,8 +529,8 @@ def repo_builder_slot(repo, settings, queue_path, call, *, preview):
 
 
 def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
-    from lane_fix import _block_repo_access, _raise_owner_card
-    if blocked := _block_repo_access(repo, number, head, message, ledger, alarms, DECISIONS_PATH, CFG, DRY, journal_event):
+    from lane_fix import _block_repo_access
+    if blocked := _block_repo_access(repo, number, head, message, ledger, publish_decision, CFG, DRY, journal_event):
         return f"skip #{number}: {blocked}"
     key = f"continue:{repo}#{number}:{head}"
     retry = f"{key}:resend"
@@ -560,11 +548,10 @@ def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     if second or dropped:
         card = f"fix-idle:{repo}#{number}"
         if not DRY and ledger.get(card) != head:
-            item = {"id": f"lane-fix-idle-{CFG[repo]['key']}-{number}", "owner": alarms.OWNER_SESSION,
-                    "group": "Coordinator", "kind": "action",
+            item = {"id": f"lane-fix-idle-{CFG[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
                     "title": f"{repo}#{number} needs its owner to finish the fixes on {head[:8]}",
                     "why": "The replacement fixer ended or failed to launch before the PR head changed."}
-            if _raise_owner_card(alarms, DECISIONS_PATH, item):
+            if publish_decision(item) == "wrote":
                 ledger[card] = head
                 journal_event("fix_idle", repo, number, head, thread=thread_id)
         return f"#{number}: replacement fixer ended without a new head"

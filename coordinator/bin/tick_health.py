@@ -520,16 +520,18 @@ def learner_notification(findings):
     card_id = "learner-fast-speed"
     suggestion = next((f for f in findings if f["query"] == "top_lever" and f["checked"] is None), None)
     notice = learner_notice({"learner_lever": suggestion})
-    alarms = hourly_selftest.alarms
-    decisions = os.environ.get("COORDINATOR_DECISIONS", alarms.DECISIONS_PATH)
-    target = alarms.board_for(decisions, "x-MO-0")
-    card = ({"id": card_id, "owner": alarms.OWNER_SESSION, "group": "Coordinator", "kind": "info", "title": notice}
-            if notice else None)
-    if alarms.board_update(target, card_id, "raise" if notice else "remove", card, create=True) != "wrote":
-        return "ALARM: learner notification could not be written"
-    if Path(target) != Path(decisions):
-        alarms.clear_stale(decisions, card_id, action="migrate" if notice else "remove")
-    return ""
+    args = [sys.executable, str(Path(__file__).with_name("board.py"))]
+    if notice:
+        card = {"id": card_id, "owner": "shyam", "group": "Coordinator", "kind": "info", "title": notice}
+        args.extend(("raise", json.dumps(card)))
+    else:
+        args.extend(("remove", card_id))
+    try:
+        if subprocess.run(args, capture_output=True, timeout=5).returncode == 0:
+            return ""
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "ALARM: learner notification could not be written"
 
 
 def refusal_alarm(now=None, *, scheduled=False):
