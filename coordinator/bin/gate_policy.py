@@ -431,6 +431,8 @@ def merge_mode(repo, settings, ascend=None, manual=False):
 
 
 def brief_merger(message):
+    if any(" trusted operator command is `gh pr merge " in line for line in evidence_lines(message)):
+        return "reviewer-merges"
     if any(message.startswith(gate_brief_prefix(json_verdict=variant) + "\n\nMerge owner: trusted launcher\n")
            for variant in (False, True)):
         return "launcher-merges"
@@ -473,8 +475,8 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
     merge = ("Ascend repo: do not merge; stop at the verdict." if mode == "ascend" else
              "Do not merge, close or fast-forward main. The launcher owns the merge." + NO_LATER_MERGE
              + " The following landing checklist belongs to the launcher and trusted operators only. "
-             f"After CHECK, PROVIDES and VERDICT pass and GitHub checks are green, the trusted operator command is "
-             f"`gh pr merge {number} -R {repo} --squash --match-head-commit {head}`. The launcher must report the merge commit or refusal.")
+             f"After CHECK, PROVIDES and VERDICT pass and GitHub checks are green, the launcher pins the squash merge "
+             f"to {head} with the same head check as `--match-head-commit {head}`. The launcher must report the merge commit or refusal.")
     provides_ask = (f"Verify every Provides claim from the ticket on head {head}. A ticket with no Provides section has "
                     f"no claims, so it passes this check trivially. Include the exact line `PROVIDES: PASS {head}` before "
                     f"the final CHECK and VERDICT lines whenever every claim holds, and `PROVIDES: FAIL {head}` with "

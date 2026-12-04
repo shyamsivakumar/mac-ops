@@ -1,8 +1,11 @@
 """lane_verdict: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
+from contextlib import closing
 import fcntl
 import json as _json
 import os as _os
 import re as _re
+import sqlite3 as _sqlite3
+import time as _time
 from pathlib import Path
 from typing import TYPE_CHECKING
 import gate_policy as _gate_policy
@@ -130,6 +133,50 @@ def verdict_builder_models(thread_id):
     return primary, cleaned or None
 
 
+def verdict_reviewer(thread, report):
+    fields = dict(reviewer_model=None, reviewer_effort=None, base_sha=None)
+    if not report:
+        return fields
+    path = Path(_os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
+    try:
+        with closing(_sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            deadline = _time.monotonic() + 0.2
+            db.set_progress_handler(lambda: _time.monotonic() >= deadline, 1000)
+            matches = db.execute("""
+                SELECT DISTINCT r.run_id, json_extract(p.payload_json, '$.model'),
+                       json_extract(r.payload_json, '$.modelSelection.options'),
+                       (SELECT json_extract(initial.payload_json, '$.workspacePreparation.baseRef')
+                        FROM orchestration_v2_projection_runs initial
+                        WHERE initial.thread_id = r.thread_id AND initial.ordinal <= r.ordinal
+                          AND json_extract(initial.payload_json, '$.workspacePreparation.type') = 'worktree'
+                        ORDER BY initial.ordinal DESC LIMIT 1)
+                FROM orchestration_v2_projection_turn_items i
+                JOIN orchestration_v2_projection_runs r ON r.run_id = i.run_id AND r.thread_id = i.thread_id
+                LEFT JOIN orchestration_v2_projection_provider_turns p
+                     ON p.provider_turn_id = i.provider_turn_id AND p.thread_id = i.thread_id
+                WHERE i.thread_id = ? AND i.type = 'assistant_message'
+                  AND rtrim(json_extract(i.payload_json, '$.text'), char(9,10,11,12,13,32)) = ?
+                LIMIT 2
+            """, (thread, report.rstrip())).fetchall()
+    except _sqlite3.Error:
+        return fields
+    if len(matches) != 1:
+        return fields
+    _, model, raw_options, base = matches[0]
+    try:
+        options = _json.loads(raw_options or "[]")
+    except (TypeError, ValueError, RecursionError):
+        options = []
+    efforts = {option["value"] for option in (options if isinstance(options, list) else [])
+               if isinstance(option, dict) and option.get("id") in ("reasoningEffort", "effort")
+               and isinstance(option.get("value"), str)
+               and _re.fullmatch(r"[a-zA-Z0-9_-]{1,24}", option["value"])}
+    fields["reviewer_model"] = model if isinstance(model, str) and _re.fullmatch(r"[A-Za-z0-9_.:/@+-]{1,160}", model) else None
+    fields["reviewer_effort"] = efforts.pop() if len(efforts) == 1 else None
+    fields["base_sha"] = base if isinstance(base, str) and _re.fullmatch(r"[0-9a-f]{40}", base) else None
+    return fields
+
+
 FINDING = _re.compile(r"^\s*(?:[-*>] +|\d+[.)] +)?(?:#{1,6} +)?\**\[?(critical|major|minor)\b"
                      r"(?:\]|\*+|[ \t]*(?:\d+[.:)]|[:.,—–·-]|(?=\()))[ \t]*\**[ \t]*", _re.I | _re.M)
 END = _re.compile(r"\n[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|VERDICT):|```json\b)", _re.I)
@@ -233,6 +280,10 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
         if models:
             extra["builder_models"] = models
         thread = gate["threadId"]
+        key = f"journal-verdict:{thread}:{head}:{verdict}"
+        if not DRY and key not in ledger:
+            from lane_verdict import verdict_reviewer
+            extra.update(verdict_reviewer(thread, report))
         capture_key = f"gate-findings:{repo}#{number}:{head}:{thread}"
         if verdict == "FAIL" and not DRY and capture_key not in ledger:
             from lane_verdict import append_findings, findings
@@ -252,7 +303,6 @@ def journal_verdict(repo, number, head, verdict, gate, ledger, report="", size="
                     print(f"fail ledger: {repo}#{number} {head} skipped={missed}")
                 else:
                     ledger[capture_key] = "recorded"
-        key = f"journal-verdict:{thread}:{head}:{verdict}"
         journal_once("gate_verdict", repo, number, head, ledger, key,
                      thread=thread, kind="gate", verdict=verdict, **extra)
     if verdict == "PASS" or (verdict == "FAIL" and capture_key in ledger):
