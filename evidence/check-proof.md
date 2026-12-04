@@ -3,39 +3,39 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `624fa4bf3ea9f6029aa361784e2847051c8a269e`
+Checked commit: `bea5f92899e15690837217c5831275c60169b621`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 202
+Wall seconds: 68
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 14916 -> 15475; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 187 tests ran (unittest exited 0, selftest exited 0) | 190.7 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 7748 -> 7878; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 187 tests ran (unittest exited 0, selftest exited 0) | 56.1 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 9.5 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 67 findings, all in the baseline | 0.2 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.7 |
-| finding rules | `check_finding_rules(changed files)` | passed |  | 12.7 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-zxxptsp7 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-zxxptsp7/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 2.0 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 8.8 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 67 findings, all in the baseline | 0.4 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.5 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 11.6 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-9452eiy4 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-9452eiy4/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
 | heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
 | python syntax: scripts/mac_ops_fast_check.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' scripts/mac_ops_fast_check.py` | passed |  | 0.0 |
 | python syntax: tests/__init__.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/__init__.py` | passed |  | 0.0 |
 | python syntax: tests/_support.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/_support.py` | passed |  | 0.0 |
 | python syntax: tests/case_after_launch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_after_launch_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_agent_heavy_wait_pause.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_agent_heavy_wait_pause.py` | passed |  | 0.0 |
-| python syntax: tests/case_alarm_heal_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_alarm_heal_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_alarm_heal_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_alarm_heal_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_alarms_mute_path_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_alarms_mute_path_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_answer_format.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_answer_format.py` | passed |  | 0.0 |
 | python syntax: tests/case_api_floor_priority.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_api_floor_priority.py` | passed |  | 0.0 |
 | python syntax: tests/case_archive_failed_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_archive_failed_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_archive_finished_threads_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_archive_finished_threads_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_attempt_end_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_attempt_end_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_attempt_every_launch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_attempt_every_launch_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_attempts_skip_held_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_attempts_skip_held_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_background_wake_resend_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_background_wake_resend_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_attempt_every_launch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_attempt_every_launch_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_attempts_skip_held_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_attempts_skip_held_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_background_wake_resend_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_background_wake_resend_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_board_held_ticket_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_board_held_ticket_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_board_view_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_board_view_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_board_view_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_board_view_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_board_write_threads_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_board_write_threads_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_bot1_rollback_dry_run.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_bot1_rollback_dry_run.py` | passed |  | 0.0 |
 | python syntax: tests/case_builder_branch_match_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_builder_branch_match_proof.py` | passed |  | 0.0 |
@@ -49,7 +49,7 @@ Wall seconds: 202
 | python syntax: tests/case_cell_rule_function_aware.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_cell_rule_function_aware.py` | passed |  | 0.0 |
 | python syntax: tests/case_check_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_check_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_check_python_pinned_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_check_python_pinned_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_claims_board_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_claims_board_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_claims_board_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_claims_board_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_claims_per_function_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_claims_per_function_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_cli_codex_home.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_cli_codex_home.py` | passed |  | 0.0 |
 | python syntax: tests/case_close_check_inline_code_scope_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_close_check_inline_code_scope_proof.py` | passed |  | 0.0 |
@@ -61,34 +61,34 @@ Wall seconds: 202
 | python syntax: tests/case_coord_tick_pass_merge_routing_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coord_tick_pass_merge_routing_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_coordinator_guard_deploy_prose_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_guard_deploy_prose_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_coordinator_guard_payload.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_guard_payload.py` | passed |  | 0.0 |
-| python syntax: tests/case_coordinator_guard_pr_actions_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_guard_pr_actions_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_coordinator_guard_secret_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_guard_secret_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_coordinator_guard_pr_actions_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_guard_pr_actions_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_coordinator_guard_secret_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_guard_secret_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_coordinator_mirror.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_mirror.py` | passed |  | 0.0 |
-| python syntax: tests/case_coordinator_picks_model_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_picks_model_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_coordq_action_key.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_action_key.py` | passed |  | 0.0 |
+| python syntax: tests/case_coordinator_picks_model_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordinator_picks_model_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_coordq_action_key.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_action_key.py` | passed |  | 0.1 |
 | python syntax: tests/case_coordq_dynamic_load_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_dynamic_load_proof.py` | passed |  | 0.1 |
-| python syntax: tests/case_coordq_explicit_model_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_explicit_model_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_coordq_message_dedupe.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_message_dedupe.py` | passed |  | 0.0 |
+| python syntax: tests/case_coordq_explicit_model_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_explicit_model_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_coordq_message_dedupe.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_message_dedupe.py` | passed |  | 0.1 |
 | python syntax: tests/case_coordq_rate_limit.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_rate_limit.py` | passed |  | 0.0 |
 | python syntax: tests/case_coordq_round_cap_escalation_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_round_cap_escalation_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_coordq_runner_launch.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_runner_launch.py` | passed |  | 0.0 |
 | python syntax: tests/case_coordq_runner_reads.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_runner_reads.py` | passed |  | 0.0 |
 | python syntax: tests/case_coordq_start_not_blocked_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_start_not_blocked_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_coordq_t3_board.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_t3_board.py` | passed |  | 0.0 |
-| python syntax: tests/case_core_names_no_backend.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_core_names_no_backend.py` | passed |  | 0.0 |
-| python syntax: tests/case_daily3_post.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_daily3_post.py` | passed |  | 0.0 |
+| python syntax: tests/case_coordq_t3_board.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_coordq_t3_board.py` | passed |  | 0.1 |
+| python syntax: tests/case_core_names_no_backend.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_core_names_no_backend.py` | passed |  | 0.1 |
+| python syntax: tests/case_daily3_post.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_daily3_post.py` | passed |  | 0.1 |
 | python syntax: tests/case_dead_run_recovery_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dead_run_recovery_proof.py` | passed |  | 0.1 |
-| python syntax: tests/case_dead_run_settles_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dead_run_settles_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_dead_run_settles_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dead_run_settles_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_decide_pr_action_replay.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_decide_pr_action_replay.py` | passed |  | 0.0 |
 | python syntax: tests/case_decision_queue_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_decision_queue_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_decision_record_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_decision_record_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_deletion_only_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_deletion_only_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_deletion_only_wire_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_deletion_only_wire_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_dirty_primary_fence_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dirty_primary_fence_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_dirty_primary_fence_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dirty_primary_fence_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_dispatch_pass_bounded.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dispatch_pass_bounded.py` | passed |  | 0.0 |
-| python syntax: tests/case_drift_skips_five_pass.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_drift_skips_five_pass.py` | passed |  | 0.0 |
-| python syntax: tests/case_dynamic_placement_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dynamic_placement_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_dynamic_routing_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dynamic_routing_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_drift_skips_five_pass.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_drift_skips_five_pass.py` | passed |  | 0.1 |
+| python syntax: tests/case_dynamic_placement_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dynamic_placement_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_dynamic_routing_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_dynamic_routing_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_early_end_events_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_early_end_events_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_early_end_signal_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_early_end_signal_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_ellis_trial.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ellis_trial.py` | passed |  | 0.0 |
@@ -96,7 +96,7 @@ Wall seconds: 202
 | python syntax: tests/case_fail_ledger_at_verdict_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_fail_ledger_at_verdict_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_fail_ledger_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_fail_ledger_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_floor_wake_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_floor_wake_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_frdp_grid_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_frdp_grid_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_frdp_grid_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_frdp_grid_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_gate_bar_convergence.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gate_bar_convergence.py` | passed |  | 0.0 |
 | python syntax: tests/case_gate_brief_at_enqueue_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gate_brief_at_enqueue_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_gate_failing_test_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gate_failing_test_proof.py` | passed |  | 0.0 |
@@ -109,15 +109,15 @@ Wall seconds: 202
 | python syntax: tests/case_gate_reviewer_quota.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gate_reviewer_quota.py` | passed |  | 0.0 |
 | python syntax: tests/case_gate_state_constant_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gate_state_constant_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_gate_state_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gate_state_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_gated_autocontinue_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gated_autocontinue_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_gated_autocontinue_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gated_autocontinue_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_gatekeep_backstop_reviewer.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gatekeep_backstop_reviewer.py` | passed |  | 0.1 |
 | python syntax: tests/case_gatekeep_retry_limit.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gatekeep_retry_limit.py` | passed |  | 0.1 |
 | python syntax: tests/case_gh_read_helper_coordq_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gh_read_helper_coordq_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_gh_read_helper_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gh_read_helper_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_gh_waste_cut.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gh_waste_cut.py` | passed |  | 0.0 |
-| python syntax: tests/case_gym_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gym_proof.py` | passed |  | 0.1 |
-| python syntax: tests/case_harness_only_builds.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_only_builds.py` | passed |  | 0.1 |
-| python syntax: tests/case_harness_queued_launch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_queued_launch_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_gym_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_gym_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_harness_only_builds.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_only_builds.py` | passed |  | 0.0 |
+| python syntax: tests/case_harness_queued_launch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_queued_launch_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_harness_self_reload_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_self_reload_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_harness_speed_rules_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_speed_rules_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_harness_speed_rules_slice2_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_harness_speed_rules_slice2_proof.py` | passed |  | 0.0 |
@@ -127,30 +127,30 @@ Wall seconds: 202
 | python syntax: tests/case_hourly_selftest_reason.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_hourly_selftest_reason.py` | passed |  | 0.0 |
 | python syntax: tests/case_inbox_pass_alarm_race.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_inbox_pass_alarm_race.py` | passed |  | 0.0 |
 | python syntax: tests/case_install_config_drift_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_install_config_drift_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_install_coordinator.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_install_coordinator.py` | passed |  | 0.1 |
+| python syntax: tests/case_install_coordinator.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_install_coordinator.py` | passed |  | 0.0 |
 | python syntax: tests/case_install_if_behind.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_install_if_behind.py` | passed |  | 0.0 |
-| python syntax: tests/case_install_verified_live_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_install_verified_live_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_install_verified_live_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_install_verified_live_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_insufficient_balance_block.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_insufficient_balance_block.py` | passed |  | 0.0 |
 | python syntax: tests/case_invariant_check_cli.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_invariant_check_cli.py` | passed |  | 0.0 |
 | python syntax: tests/case_ios_m1_orb_setup.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ios_m1_orb_setup.py` | passed |  | 0.0 |
 | python syntax: tests/case_ios_m1_runner_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ios_m1_runner_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_ios_one_builder_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ios_one_builder_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_ios_one_builder_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ios_one_builder_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_ios_routes_to_m1.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ios_routes_to_m1.py` | passed |  | 0.0 |
 | python syntax: tests/case_journal.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_journal.py` | passed |  | 0.0 |
 | python syntax: tests/case_journal_no_silent_drop.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_journal_no_silent_drop.py` | passed |  | 0.0 |
 | python syntax: tests/case_judge_canary_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_judge_canary_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_ladder_outcomes.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ladder_outcomes.py` | passed |  | 0.0 |
-| python syntax: tests/case_ladder_score.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ladder_score.py` | passed |  | 0.0 |
+| python syntax: tests/case_ladder_score.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ladder_score.py` | passed |  | 0.1 |
 | python syntax: tests/case_lane_close_product_scope_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_close_product_scope_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_lane_dead_fix_runner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_dead_fix_runner.py` | passed |  | 0.0 |
-| python syntax: tests/case_lane_decision_queue_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_decision_queue_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_lane_decision_queue_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_decision_queue_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_lane_decisions_board.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_decisions_board.py` | passed |  | 0.0 |
-| python syntax: tests/case_lane_duplicate_suppression.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_duplicate_suppression.py` | passed |  | 0.1 |
-| python syntax: tests/case_lane_resend_and_floor_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_resend_and_floor_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_lane_snapshot_tolerance.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_snapshot_tolerance.py` | passed |  | 0.1 |
+| python syntax: tests/case_lane_duplicate_suppression.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_duplicate_suppression.py` | passed |  | 0.0 |
+| python syntax: tests/case_lane_resend_and_floor_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_resend_and_floor_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_lane_snapshot_tolerance.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_snapshot_tolerance.py` | passed |  | 0.0 |
 | python syntax: tests/case_lane_true_journal_switch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_true_journal_switch_proof.py` | passed |  | 0.1 |
-| python syntax: tests/case_lane_verdict_merge_runner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_verdict_merge_runner.py` | passed |  | 0.1 |
-| python syntax: tests/case_learned_limits_learn_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_learned_limits_learn_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_lane_verdict_merge_runner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_verdict_merge_runner.py` | passed |  | 0.0 |
+| python syntax: tests/case_learned_limits_learn_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_learned_limits_learn_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_learned_limits_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_learned_limits_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_learner_deep.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_learner_deep.py` | passed |  | 0.0 |
 | python syntax: tests/case_learner_levers.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_learner_levers.py` | passed |  | 0.0 |
@@ -161,9 +161,9 @@ Wall seconds: 202
 | python syntax: tests/case_merge_repo_pr_pass_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_merge_repo_pr_pass_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_merge_watch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_merge_watch_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_metrics.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_metrics.py` | passed |  | 0.0 |
-| python syntax: tests/case_model_choice_in_route_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_model_choice_in_route_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_model_choice_in_route_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_model_choice_in_route_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_models_block_provider.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_models_block_provider.py` | passed |  | 0.1 |
-| python syntax: tests/case_morph_daily_limit_learned.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_morph_daily_limit_learned.py` | passed |  | 0.1 |
+| python syntax: tests/case_morph_daily_limit_learned.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_morph_daily_limit_learned.py` | passed |  | 0.0 |
 | python syntax: tests/case_morph_minute_only.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_morph_minute_only.py` | passed |  | 0.0 |
 | python syntax: tests/case_neon_uncapped.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_neon_uncapped.py` | passed |  | 0.0 |
 | python syntax: tests/case_no_kimi_in_chains.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_no_kimi_in_chains.py` | passed |  | 0.0 |
@@ -173,7 +173,7 @@ Wall seconds: 202
 | python syntax: tests/case_orb_dispatch.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_orb_dispatch.py` | passed |  | 0.0 |
 | python syntax: tests/case_orb_parallel_dispatch.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_orb_parallel_dispatch.py` | passed |  | 0.0 |
 | python syntax: tests/case_orb_read_cache_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_orb_read_cache_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_orb_rollout.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_orb_rollout.py` | passed |  | 0.0 |
+| python syntax: tests/case_orb_rollout.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_orb_rollout.py` | passed |  | 0.1 |
 | python syntax: tests/case_overnight_board.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_overnight_board.py` | passed |  | 0.0 |
 | python syntax: tests/case_overnight_orb_live_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_overnight_orb_live_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_overnight_shift_lock.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_overnight_shift_lock.py` | passed |  | 0.0 |
@@ -181,15 +181,15 @@ Wall seconds: 202
 | python syntax: tests/case_parking_thread_missing_retry.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_parking_thread_missing_retry.py` | passed |  | 0.0 |
 | python syntax: tests/case_part_map.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_part_map.py` | passed |  | 0.0 |
 | python syntax: tests/case_partial_merge_not_delivery.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_partial_merge_not_delivery.py` | passed |  | 0.0 |
-| python syntax: tests/case_post_merge_heal.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_post_merge_heal.py` | passed |  | 0.0 |
-| python syntax: tests/case_prompt_paths.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_prompt_paths.py` | passed |  | 0.0 |
+| python syntax: tests/case_post_merge_heal.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_post_merge_heal.py` | passed |  | 0.1 |
+| python syntax: tests/case_prompt_paths.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_prompt_paths.py` | passed |  | 0.1 |
 | python syntax: tests/case_proof_rescope_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_proof_rescope_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_provides_files_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_provides_files_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_provides_files_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_provides_files_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_pure_revert_scope_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_pure_revert_scope_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_queue_file_callers_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_queue_file_callers_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_queue_file_callers_ticket_lane.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_queue_file_callers_ticket_lane.py` | passed |  | 0.0 |
+| python syntax: tests/case_queue_file_callers_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_queue_file_callers_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_queue_file_callers_ticket_lane.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_queue_file_callers_ticket_lane.py` | passed |  | 0.1 |
 | python syntax: tests/case_queue_file_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_queue_file_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_quota_record_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_quota_record_proof.py` | passed |  | 0.0 |
+| python syntax: tests/case_quota_record_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_quota_record_proof.py` | passed |  | 0.1 |
 | python syntax: tests/case_refusal_spike_detector.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_refusal_spike_detector.py` | passed |  | 0.0 |
 | python syntax: tests/case_request_id_grammar.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_request_id_grammar.py` | passed |  | 0.0 |
 | python syntax: tests/case_request_id_lane_merge.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_request_id_lane_merge.py` | passed |  | 0.0 |
@@ -199,7 +199,7 @@ Wall seconds: 202
 | python syntax: tests/case_revert_to_red_overlay.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_revert_to_red_overlay.py` | passed |  | 0.0 |
 | python syntax: tests/case_revert_to_red_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_revert_to_red_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_reviewer_cannot_merge.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_reviewer_cannot_merge.py` | passed |  | 0.0 |
-| python syntax: tests/case_reviewer_read_only.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_reviewer_read_only.py` | passed |  | 0.0 |
+| python syntax: tests/case_reviewer_read_only.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_reviewer_read_only.py` | passed |  | 0.1 |
 | python syntax: tests/case_reviewer_read_only_token.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_reviewer_read_only_token.py` | passed |  | 0.0 |
 | python syntax: tests/case_reviewer_vendor_split.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_reviewer_vendor_split.py` | passed |  | 0.0 |
 | python syntax: tests/case_round_cap_default_fixer_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_round_cap_default_fixer_proof.py` | passed |  | 0.0 |
@@ -222,12 +222,12 @@ Wall seconds: 202
 | python syntax: tests/case_scorecard_policy.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_scorecard_policy.py` | passed |  | 0.0 |
 | python syntax: tests/case_selftest_isolation.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_selftest_isolation.py` | passed |  | 0.0 |
 | python syntax: tests/case_session_traces_daily.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_session_traces_daily.py` | passed |  | 0.0 |
-| python syntax: tests/case_session_traces_fallback.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_session_traces_fallback.py` | passed |  | 0.0 |
-| python syntax: tests/case_shadow.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shadow.py` | passed |  | 0.0 |
-| python syntax: tests/case_shadow_prompt.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shadow_prompt.py` | passed |  | 0.0 |
-| python syntax: tests/case_shift_context_cfg_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shift_context_cfg_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_shift_context_run_pass_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shift_context_run_pass_proof.py` | passed |  | 0.0 |
-| python syntax: tests/case_shift_runner_reads.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shift_runner_reads.py` | passed |  | 0.0 |
+| python syntax: tests/case_session_traces_fallback.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_session_traces_fallback.py` | passed |  | 0.1 |
+| python syntax: tests/case_shadow.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shadow.py` | passed |  | 0.1 |
+| python syntax: tests/case_shadow_prompt.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shadow_prompt.py` | passed |  | 0.1 |
+| python syntax: tests/case_shift_context_cfg_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shift_context_cfg_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_shift_context_run_pass_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shift_context_run_pass_proof.py` | passed |  | 0.1 |
+| python syntax: tests/case_shift_runner_reads.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_shift_runner_reads.py` | passed |  | 0.1 |
 | python syntax: tests/case_size_scoped_edits.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_size_scoped_edits.py` | passed |  | 0.0 |
 | python syntax: tests/case_size_status.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_size_status.py` | passed |  | 0.0 |
 | python syntax: tests/case_spend_missing_updated_at_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_spend_missing_updated_at_proof.py` | passed |  | 0.0 |
@@ -244,7 +244,7 @@ Wall seconds: 202
 | python syntax: tests/case_tick_dead_page_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_tick_dead_page_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_tick_health.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_tick_health.py` | passed |  | 0.0 |
 | python syntax: tests/case_ticket_gate_live.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ticket_gate_live.py` | passed |  | 0.0 |
-| python syntax: tests/case_ticket_preflight.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ticket_preflight.py` | passed |  | 0.0 |
+| python syntax: tests/case_ticket_preflight.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ticket_preflight.py` | passed |  | 0.1 |
 | python syntax: tests/case_ticket_section_headings.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ticket_section_headings.py` | passed |  | 0.0 |
 | python syntax: tests/case_ticket_spec_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ticket_spec_proof.py` | passed |  | 0.0 |
 | python syntax: tests/case_ticket_start_runner_flag_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_ticket_start_runner_flag_proof.py` | passed |  | 0.0 |
@@ -266,11 +266,11 @@ Wall seconds: 202
 | python syntax: tests/test_install_deny_rules.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_install_deny_rules.py` | passed |  | 0.0 |
 | python syntax: tests/test_lane_watch_runner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_lane_watch_runner.py` | passed |  | 0.0 |
 | python syntax: tests/test_merge_watch.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_merge_watch.py` | passed |  | 0.0 |
-| python syntax: tests/test_policy_gym_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_policy_gym_proof.py` | passed |  | 0.0 |
-| python syntax: tests/test_runner_ticket.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_runner_ticket.py` | passed |  | 0.0 |
+| python syntax: tests/test_policy_gym_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_policy_gym_proof.py` | passed |  | 0.1 |
+| python syntax: tests/test_runner_ticket.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_runner_ticket.py` | passed |  | 0.1 |
 | python syntax: tests/test_session_traces.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_session_traces.py` | passed |  | 0.0 |
-| python syntax: tests/test_supervisor_events_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_supervisor_events_proof.py` | passed |  | 0.0 |
-| python syntax: tests/test_ticket_text_blockers.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_ticket_text_blockers.py` | passed |  | 0.0 |
+| python syntax: tests/test_supervisor_events_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_supervisor_events_proof.py` | passed |  | 0.1 |
+| python syntax: tests/test_ticket_text_blockers.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_ticket_text_blockers.py` | passed |  | 0.1 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
