@@ -968,12 +968,126 @@ def empirical_gap(cfg, body):
     return None
 
 
+TRADING_REPOS = frozenset({"alpha-agent", "strategy-replay-workbench", "alpha-trader"})
+TRADING_PATH_RE = re.compile(
+    r"(?i)(?:^|[/._-])(?:orders?|execut(?:e|ion|or)|exits?|stops?|fills?|sizing|copy|"
+    r"traders?|trades?|trading|bot1|live|shadow|brokers?|positions?|booking)(?:$|[/._-])"
+)
+_RECORDED_RE = re.compile(r"(?i)(?<!\bno )(?<!\bnot )(?<!\bwithout )\b(?:recorded|captured|real|historical)\b")
+_PROD_SHAPED_RE = re.compile(r"(?i)\b(?:production(?:[-\s]+shaped)?|prod(?:[-\s]+shaped)?)\b")
+_POST_INPUT_RE = re.compile(r"(?i)\b(?:posts?|messages?|alerts?|signals?|events?|payloads?|inputs?|trades?)\b")
+_E2E_RE = re.compile(r"(?i)\b(?:end[-\s]+to[-\s]+end|e2e)\b")
+_ORDER_RE = re.compile(r"(?i)\borders?\b")
+_NAMED_REFUSAL_RE = re.compile(
+    r"(?i)\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b"
+)
+_FIXTURE_ONLY_RE = re.compile(
+    r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )"
+    r"\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|"
+    r"synthetic\s+(?:only\s+)?fixtures?|hand[-\s]+crafted\s+fixtures?)\b"
+)
+_TRADING_WAIVER_RE = re.compile(
+    r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|:[ \t]+|[ \t]+-[ \t]+)[ \t]*([^\n]*[A-Za-z0-9][^\n]*)$"
+)
+_TRADING_WAIVER_TOPIC_RE = re.compile(
+    r"(?i)\b(?:recorded|production[-\s]+shaped|prod[-\s]+shaped|"
+    r"(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|golden[-\s]+path)\b"
+)
+_REPLAY_ACTION_RE = re.compile(
+    r"(?i)\b(?:run|runs|running|replay|replays|replaying|feed|feeds|feeding|execute|executes|executing|"
+    r"process|processes|processing|drive|drives|driving|verify|verifies|test|tests)\b"
+)
+_NEGATED_REPLAY_RE = re.compile(
+    r"(?i)\b(?:skip|skips|skipping|omit|omits|omitting|defer|defers|waive|waives|without|no|not|never|"
+    r"do\s+not|don't|cannot|can't)\b.{0,40}\b(?:recorded|replay|run|running|execute|production[-\s]+shaped|"
+    r"prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e)\b"
+)
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+
+
+def _scope_in_paths(body):
+    files = list(scope_files(body, wide=True))
+    for line in _scope_in_lines(body, include_inline=True):
+        cleaned = re.sub(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+", " ", line)
+        for token in _clean_path_tokens(re.findall(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+", cleaned), wide=True):
+            if not (token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md")) and token not in files:
+                files.append(token)
+    return files
+
+
+def touches_trading_path(body, repo=None):
+    """True when a ticket modifies trading paths (trading repo code or trading-path Scope In)."""
+    files = _scope_in_paths(body)
+    if not files and is_evidence_or_docs_only(body):
+        return False
+    proofs = proof_run.PROOF_LINE.findall(body) if not files else ()
+    if proofs and all(p.strip().strip("`").strip().lower().startswith("none (prose)") for p in proofs):
+        return False
+    if (repo or "").rsplit("/", 1)[-1].lower() in TRADING_REPOS:
+        return any(TRADING_PATH_RE.search(f) for f in files) if (files and all(f.startswith("web/") for f in files)) else True
+    return False if repo in STRICT_SIZE_REPOS else any(TRADING_PATH_RE.search(f) for f in files)
+
+
+def _acceptance_blocks(text):
+    blocks, cur = [], []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            if cur:
+                blocks.append(" ".join(cur))
+                cur = []
+        elif _LIST_ITEM_RE.match(raw):
+            if cur:
+                blocks.append(" ".join(cur))
+            cur = [_LIST_ITEM_RE.sub("", raw).strip()]
+        else:
+            cur.append(line)
+    return blocks + ([" ".join(cur)] if cur else [])
+
+
+def _has_recorded_e2e_clause(text):
+    for block in _acceptance_blocks(text):
+        for clause in re.split(r"(?:[.!?;](?:\s+|$))+", block):
+            norm = " ".join(clause.split())
+            if (norm and not _FIXTURE_ONLY_RE.search(norm) and not _NEGATED_REPLAY_RE.search(norm)
+                    and _REPLAY_ACTION_RE.search(norm)
+                    and all(pat.search(norm) for pat in (_RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE))):
+                return True
+    return False
+
+
+def trading_readiness_gap(cfg, body, repo=None):
+    """Why a trading-path ticket is not ready to open, or None when it holds."""
+    if not touches_trading_path(body, repo=repo):
+        return None
+    texts = section_texts(cfg, body) if "template" in cfg else {}
+    acceptance = FENCED_BLOCK.sub(" ", (texts.get("Acceptance and proof") if "template" in cfg else body_section(body, "Acceptance and proof")) or "")
+    empirical = FENCED_BLOCK.sub(" ", (texts.get("Empirical proof") if "template" in cfg else body_section(body, "Empirical proof")) or "")
+    if any(_TRADING_WAIVER_TOPIC_RE.search(m.group(1)) for m in _TRADING_WAIVER_RE.finditer(acceptance)):
+        return None
+    acc_norm, emp_norm = " ".join(acceptance.split()), " ".join(empirical.split())
+    if not _has_recorded_e2e_clause(acceptance):
+        if _FIXTURE_ONLY_RE.search(acc_norm) or _FIXTURE_ONLY_RE.search(emp_norm) or re.search(r"(?i)\bfixtures?\b", acc_norm + " " + emp_norm):
+            return ("trading-path ticket cannot rely on builder-written fixture-only proof; Acceptance and proof must include an item "
+                    "that runs recorded production-shaped posts end to end to an order or named refusal (or an explicit `Waiver: <case> — <reason>`)")
+        return ("trading-path ticket requires an Acceptance and proof item that runs recorded production-shaped posts end to end "
+                "to an order or named refusal (fixture-only proof is refused; or add an explicit `Waiver: <case> — <reason>`)")
+    if _FIXTURE_ONLY_RE.search(emp_norm) and not _has_recorded_e2e_clause(empirical):
+        return ("trading-path ticket Empirical proof cannot be builder-written fixture-only; "
+                "include the recorded production-shaped end-to-end command to an order or named refusal")
+    return None
+
+
 def check_body(cfg, body, labels, repo=None):
     for name, status in template_status(cfg, body).items():
         if status != "ok":
             return f"template section '{name}' is {status}"
     if "Empirical proof" in cfg.get("template", ()):
         gap = empirical_gap(cfg, body)
+        if gap:
+            return gap
+    if "Acceptance and proof" in cfg.get("template", ()):
+        gap = trading_readiness_gap(cfg, body, repo=repo)
         if gap:
             return gap
     lines = body.splitlines()
