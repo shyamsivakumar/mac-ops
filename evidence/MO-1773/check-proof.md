@@ -3,24 +3,24 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `de966ab03a5a0998d1e67823d40b98ecbeb5fd83`
+Checked commit: `695f8225a57e959506291815c5012bd7a1f1cd4e`
 Working tree clean when the checks ran: yes
-Run result: failed
+Run result: passed
 
-Wall seconds: 178
+Wall seconds: 205
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | failed | the run needed a call the fake `gh` does not answer: api repos/shyamsivakumar/alpha-agent/issues/501 | 177.5 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 231 -> 534; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1992 tests ran (unittest exited 0, selftest exited 0) | 204.7 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 39.7 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 46.9 |
 | ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.2 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.5 |
-| finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-vkyqe5k6 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-vkyqe5k6/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
-| python syntax: coordinator/bin/tick_health.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/tick_health.py` | not run | an earlier check failed | 0.0 |
-| python syntax: tests/test_refusal_spike_detector.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_refusal_spike_detector.py` | not run | an earlier check failed | 0.0 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.7 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.2 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-vrrear64 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-vrrear64/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
+| python syntax: coordinator/bin/tick_health.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/tick_health.py` | passed |  | 0.0 |
+| python syntax: tests/test_refusal_spike_detector.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_refusal_spike_detector.py` | passed |  | 0.0 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
