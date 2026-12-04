@@ -73,7 +73,8 @@ def require_tool(tool):
     if shutil.which("uvx") is None:
         raise NotRun("uvx is not installed")
     probe = subprocess.run(uvx_command(tool, "--version"), cwd=ROOT,
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, timeout=300,
+                           stdin=subprocess.DEVNULL)
     if probe.returncode != 0:
         raise NotRun(f"{tool} {TOOL_VERSIONS[tool]} is not available through uvx")
 
@@ -100,7 +101,8 @@ def ruff_counts():
     """
     require_tool("ruff")
     command = ruff_command()
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300)
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300,
+                            stdin=subprocess.DEVNULL)
     if result.returncode not in (0, 1):
         detail = (result.stderr or result.stdout).strip().splitlines()
         raise RuntimeError(f"ruff exited {result.returncode}: {detail[0] if detail else 'no output'}")
@@ -207,7 +209,7 @@ def check_mypy():
     """Run the pinned mypy over the target modules; any error fails the check."""
     require_tool("mypy")
     result = subprocess.run(mypy_command(), cwd=ROOT, capture_output=True, text=True,
-                            timeout=300)
+                            timeout=300, stdin=subprocess.DEVNULL)
     if result.returncode == 0:
         return f"{len(MYPY_TARGETS)} modules, no issues"
     lines = result.stdout.strip().splitlines()
@@ -308,10 +310,26 @@ def live_log_counts(isolation):
 MIN_TESTS = 600
 
 
+HEAVY_MODULES = ("tests.test_install_coordinator", "tests.test_post_merge_heal",
+                 "tests.test_tick_external_call_bounds", "tests.test_install_deny_rules",
+                 "tests.test_revert_to_red_proof", "tests.test_locality_meter",
+                 "tests.test_policy_gym_proof", "tests.test_ticket_section_headings",
+                 "tests.test_start_lock_replay", "tests.test_fast_check_quick",
+                 "tests.test_merge_watch")
+
+
+def shard_modules(modules, shards=None):
+    """Deal test modules into balanced shards, slowest modules first."""
+    count = shards or int(os.environ.get("MAC_OPS_UNITTEST_SHARDS") or min(8, max(2, os.cpu_count() or 4)))
+    count = max(1, min(count, len(modules)))
+    ordered = [m for m in HEAVY_MODULES if m in modules] + [m for m in modules if m not in HEAVY_MODULES]
+    return [ordered[i::count] for i in range(count)]
+
+
 def check_isolation(run, isolation, env):
     """A full run makes no real `gh` call and writes no live log row.
 
-    The two suites are the ones that reached GitHub and the live skip log
+    The suites are the ones that reached GitHub and the live skip log
     before the environment was set for them. Their own result is recorded
     in the detail, and a red suite fails this check and names the failing
     tests. The run must also discover the suite and finish it, so a run that
@@ -334,10 +352,11 @@ def check_isolation(run, isolation, env):
     results = {}
     roots = {}
     refused = []
-    # The unit suite runs as two shards of test modules, alongside the selftest.
     modules = sorted(f"tests.{path.stem}" for path in (ROOT / "tests").glob("test*.py"))
-    suites = (("unittest", ["python3", "-m", "unittest", *modules[0::2]], 300),
-              ("unittest-2", ["python3", "-m", "unittest", *modules[1::2]], 300),
+    unittest_shards = {"unittest" if i == 0 else f"unittest-{i + 1}": shard
+                       for i, shard in enumerate(shard_modules(modules))}
+    suites = (*((name, ["python3", "-m", "unittest", *shard], 300)
+                for name, shard in unittest_shards.items()),
               ("selftest", ["python3", "coordinator/overnight/overnight", "selftest"], 180))
     for name, _, _ in suites:
         # The root carries the run's own prefix, because the isolation tests
@@ -377,7 +396,7 @@ def check_isolation(run, isolation, env):
         raise AssertionError(
             f"the isolation tests failed under the check's own environment: "
             f"{' | '.join(tail)}")
-    shards = [results["unittest"], results["unittest-2"]]
+    shards = [results[name] for name in unittest_shards]
     suite = subprocess.CompletedProcess("unittest", max(abs(r.returncode) for r in shards),
                                         "".join(r.stdout for r in shards), "".join(r.stderr for r in shards))
     selftest = results["selftest"]
@@ -416,7 +435,8 @@ def installed_selftest(root):
             "install_coordinator.plan(Path(sys.argv[1]), Path(sys.argv[2]))]))\n")
     base_env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
     built = subprocess.run([PINNED_PYTHON, "-B", "-c", code, str(root), str(home)],
-                           cwd=root, env=base_env, capture_output=True, text=True, timeout=60)
+                           cwd=root, env=base_env, capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
     if built.returncode != 0:
         first = built.stderr.strip().splitlines()
         return False, "plan could not be built: " + (first[0] if first else "no output")
@@ -430,7 +450,8 @@ def installed_selftest(root):
                                  isolation.ROOT_VAR: str(tmp / "isolation")})
     try:
         result = subprocess.run([PINNED_PYTHON, "selftest.py"], cwd=home / ".local/bin",
-                                env=env, capture_output=True, text=True, timeout=180)
+                                env=env, capture_output=True, text=True, timeout=180,
+                                stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         shutil.rmtree(tmp, ignore_errors=True)
         return False, "installed selftest timed out"
@@ -761,7 +782,7 @@ def main():
     def run(command, cwd=ROOT, timeout=300, check=True, capture=False, child_env=None):
         actual = [PINNED_PYTHON if part == "python3" else part for part in command]
         return subprocess.run(actual, cwd=cwd, env=child_env or env, check=check, timeout=timeout,
-                              capture_output=capture, text=capture)
+                              capture_output=capture, text=capture, stdin=subprocess.DEVNULL)
 
     ruff = ruff_command()
     if args.quick:
