@@ -688,7 +688,7 @@ def _login_context():
 
 def cached_login(directory, read):
     """Keep the authenticated login for one day per current credential context."""
-    login_file = Path(directory) / "gh-login"
+    login_file = Path(directory) / "gh-login.json"
     try:
         login_file.parent.mkdir(parents=True, exist_ok=True)
         lock = login_file.with_suffix(".lock").open("a")
@@ -708,15 +708,16 @@ def _cached_login(login_file, read):
     if not (account or token):
         return read()
     try:
-        with login_file.open(encoding="utf-8") as handle:
+        source = login_file if login_file.exists() else login_file.with_suffix("")
+        with source.open(encoding="utf-8") as handle:
             saved = handle.read().strip()
             age = time.time() - os.fstat(handle.fileno()).st_mtime
         if not 0 <= age < 86400:
             saved = ""
-        if saved and saved == account and not token:
-            entry = {"identity": identity, "login": saved}
-        else:
+        if source == login_file:
             entry = json.loads(saved) if saved else None
+        else:
+            entry = {"identity": identity, "login": saved} if saved and saved == account and not token else None
     except (OSError, ValueError):
         entry = None
     login = entry.get("login") if isinstance(entry, dict) and entry.get("identity") == identity else None

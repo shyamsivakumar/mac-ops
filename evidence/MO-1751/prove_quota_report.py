@@ -54,7 +54,7 @@ class QuotaAndLoginProof(unittest.TestCase):
                 self.assertEqual(gh.cached_login(tmp, read), "alice")
                 self.assertEqual(gh.cached_login(tmp, read), "alice")
                 read.assert_called_once_with()
-                cache = Path(tmp) / "gh-login"
+                cache = Path(tmp) / "gh-login.json"
                 cache.write_text("corrupt json")
                 self.assertEqual(gh.cached_login(tmp, read), "alice")
                 os.utime(cache, (1, 1))
@@ -69,7 +69,18 @@ class QuotaAndLoginProof(unittest.TestCase):
             with patch.object(gh, "_login_context", side_effect=switch):
                 with self.assertRaisesRegex(gh.GhError, "account changed"):
                     gh.cached_login(tmp, lambda: "old")
-            self.assertFalse((Path(tmp) / "gh-login").exists())
+            self.assertFalse((Path(tmp) / "gh-login.json").exists())
+
+    def test_versioned_cache_leaves_the_legacy_login_file_plain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "gh-login"
+            legacy.write_text("alice\n")
+            identity = ["github.com", "bob", "", ""]
+            with patch.object(gh, "_login_context", return_value=identity):
+                self.assertEqual(gh.cached_login(tmp, lambda: "bob"), "bob")
+            self.assertEqual(legacy.read_text(), "alice\n")
+            current = Path(tmp) / "gh-login.json"
+            self.assertEqual(json.loads(current.read_text())["login"], "bob")
 
     def test_concurrent_cache_misses_share_one_login_read(self):
         identity = ["github.com", "alice", "", ""]
