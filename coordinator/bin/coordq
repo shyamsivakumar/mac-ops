@@ -3541,9 +3541,8 @@ def read_runner_canary(args):
             or not re.fullmatch(r"[0-9a-f]{40}", head)):
         die("refused: invalid canary completion identity")
     try:
-        code, out = t3_call(BOARD_READS[1], {"threadId": handle, "view": "messages", "runLimit": 1,
-                                            "beforePosition": 2**53 - 1, "limit": 20, "maxCharsPerItem": 20000},
-                            timeout=10)
+        code, out = LiveRunner(_read_transport, None).read(handle, view="messages", runLimit=1, beforePosition=2**53 - 1,
+                                                           limit=20, maxCharsPerItem=20000, timeout=10)
         reply = json.loads(out) if code == 0 else {}
         current, items = reply["thread"], reply["items"]
         if (current.get("threadId") != handle or current.get("latestRunId") != run

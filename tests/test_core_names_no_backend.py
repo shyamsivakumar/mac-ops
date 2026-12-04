@@ -200,6 +200,18 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
             self.q.read_builder_thread(None)
         self.runner.read.assert_not_called()
 
+    def test_canary_completion_reads_the_handle_through_the_runner(self):
+        key, head = f"canary:2026-12-04:PASS:{'b' * 64}", "a" * 40
+        reply = {"thread": {"threadId": "h", "latestRunId": "r", "status": "completed"},
+                 "items": [{"type": "assistant_message", "runId": "r", "position": 1, "text": "VERDICT: PASS"}]}
+        self.runner.read.return_value = (0, json.dumps(reply))
+        with patch.object(self.q, "t3_call", side_effect=AssertionError("runner read bypassed")), \
+             patch.object(self.q, "record_runner_completion", return_value=True):
+            result = self.q.read_runner_canary({"job_id": key, "head": head, "handle": "h", "run": "r"})
+        self.assertEqual((result["state"], result["final"]), ("ended", "PASS"))
+        self.runner.read.assert_called_once_with("h", view="messages", runLimit=1, beforePosition=2**53 - 1,
+                                                 limit=20, maxCharsPerItem=20000, timeout=10)
+
     def test_explicit_fix_reads_gate_before_queuing(self):
         head = "a" * 40
         gate_key = f"gate:o/r#2:{head}"
