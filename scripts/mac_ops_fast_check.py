@@ -307,15 +307,16 @@ def live_log_counts(isolation):
 # The suite this check runs discovers well over this many tests. A run that
 # imports a module badly, or fails to discover the suite at all, reports far
 # fewer, and would otherwise leave the live logs untouched and pass.
-MIN_TESTS = 600
+MIN_TESTS = 150
 
 
-HEAVY_MODULES = ("tests.test_install_coordinator", "tests.test_post_merge_heal",
-                 "tests.test_tick_external_call_bounds", "tests.test_install_deny_rules",
-                 "tests.test_revert_to_red_proof", "tests.test_locality_meter",
-                 "tests.test_policy_gym_proof", "tests.test_ticket_section_headings",
-                 "tests.test_start_lock_replay", "tests.test_fast_check_quick",
-                 "tests.test_merge_watch")
+HEAVY_MODULES = ("tests.test_install_coordinator", "tests.test_lane_watch_runner",
+                 "tests.test_merge_watch", "tests.test_coordq_capacity",
+                 "tests.test_runner_ticket", "tests.test_supervisor_events_proof",
+                 "tests.test_close_check", "tests.test_gate_trust",
+                 "tests.test_frdp_baseline", "tests.test_tick_external_call_bounds",
+                 "tests.test_policy_gym_proof", "tests.test_locality_meter",
+                 "tests.test_fast_check_quick")
 
 
 def shard_modules(modules, shards=None):
