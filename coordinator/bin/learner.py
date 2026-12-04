@@ -198,6 +198,7 @@ def _snapshot(rows, now):
                and now - WAIT_AGE < r["ts"] <= now and isinstance(r.get("data"), dict))
     waiting, activity, capacity = {}, [], None
     lifecycle = {"enqueued": "ready", "launched": "start", "dropped": "queue_exit"}
+    departures = ("ticket_closed", "ticket_abandoned")
     for row in sorted(current, key=lambda r: r["ts"]):
         event, data = row.get("event"), row["data"]
         repo, ticket = row.get("repo"), row.get("ticket")
@@ -206,9 +207,15 @@ def _snapshot(rows, now):
         if not isinstance(repo, str) or not re.fullmatch(r"[1-9][0-9]*", str(ticket)):
             continue
         ref = f"{repo}#{ticket}"
-        if row["ts"] > now - TICK and isinstance(event, str) and event in lifecycle and row.get("kind") == "build":
-            activity.append(_finding(lifecycle[event], row, [ref], {"metric": "ready_tickets", "change": 0}))
-        if event in ("ticket_started", "ticket_closed", "ticket_abandoned", "merged", "partial_merged") or (
+        reasons = _wait_reasons(str(data.get("reason") or "")) if event == "refused" else []
+        if reasons and reasons[0]["reason"] == "closed_issue":
+            event = "ticket_closed"
+        query = "queue_exit" if event in departures else None
+        if isinstance(event, str) and row.get("kind") == "build":
+            query = lifecycle.get(event, query)
+        if query and row["ts"] > now - TICK:
+            activity.append(_finding(query, row, [ref], {"metric": "ready_tickets", "change": 0}))
+        if event in (*departures, "ticket_started", "merged", "partial_merged") or (
             event == "launched" and row.get("kind") == "build"):
             waiting.pop(ref, None)
         elif event == "start_deferred":
@@ -224,7 +231,6 @@ def _snapshot(rows, now):
         elif event == "stack_base_unreadable":
             waiting[ref] = (row, [{"reason": "stacking", "blockers": []}])
         elif event == "refused":
-            reasons = _wait_reasons(str(data.get("reason") or ""))
             previous = waiting.get(ref)
             if previous and previous[0]["event"] == "start_deferred" and len(reasons) == 1 and reasons[0] in previous[1]:
                 continue
@@ -370,5 +376,11 @@ def tick(rows, *, now=None):
             isinstance(f, dict) and {"version", "query", "frees", "evidence", "predicted", "checked"} <= f.keys()
             and f["version"] == VERSION and isinstance(f["predicted"], dict) for f in findings
         ):
-            history[at] = findings
+            history[at] = []
+            for finding in findings:
+                reasons = finding["predicted"].get("reasons")
+                if (finding["query"] == "wait" and isinstance(reasons, list) and reasons
+                        and isinstance(reasons[0], dict) and reasons[0].get("reason") == "closed_issue"):
+                    finding = {**finding, "query": "queue_exit"}
+                history[at].append(finding)
     return _assess([*sorted(history.items()), (boundary, _snapshot(rows, now))])
