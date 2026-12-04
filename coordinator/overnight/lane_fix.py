@@ -25,7 +25,7 @@ _REPO_ACCESS_DIRECT = re.compile(
     r"|resource not accessible by integration"
     r"|permission denied\s*\(publickey\)|permission denied to\s+\S+"
     r"|permission denied\b[^\n]{0,40}\b(?:repo(?:sitory)?|origin|github\.com|git\b|gh\b)"
-    r"|(?:cannot|could not|unable to)\s+(?:read|access|fetch|clone|view)\s+(?:the\s+)?(?:repo(?:sitory)?|pr\b|pull request|diff\b|github\b|origin\b))",
+    r"|(?:cannot|could not|unable to)\s+(?:read|access)\s+(?:the\s+)?(?:repo(?:sitory)?|origin\b|github\b))",
     re.I,
 )
 _REPO_ACCESS_CONTEXT = re.compile(
@@ -38,11 +38,19 @@ _REPO_ACCESS_ERROR = re.compile(
     r"(?:\b(?:http|status|code|error|returned)\s*[:=]?\s*40[134]\b"
     r"|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b404\s+not\s+found\b"
     r"|\brepository\s+not\s+found\b|\bcould\s+not\s+resolve\s+to\s+a\s+repository\b"
-    r"|\b(?:cannot|could not|unable to)\s+(?:read|access)\b"
     r"|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)",
     re.I,
 )
 _FINDING_HEAD = re.compile(r"^(?:[-*]\s*)?(?:critical|major|minor|nit)\s*:", re.I)
+_TRANSIENT_NET = re.compile(
+    r"\b(?:timed?\s+out|timeout|connection\s+(?:refused|reset|closed)|econnreset|etimedout|rate\s+limit|http\s*50[0234])\b",
+    re.I,
+)
+_CODE_LOC = re.compile(r"(?:^|[\s(`'\"])(?!https?://)[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+:\d+(?:[–-]\d+)?")
+
+
+def _skip_access_line(line):
+    return bool(_TRANSIENT_NET.search(line) or _CODE_LOC.search(line))
 
 
 def _repo_access_failure(text, repo=None):
@@ -50,6 +58,8 @@ def _repo_access_failure(text, repo=None):
         return None
     lines = [raw.strip() for raw in text.splitlines() if raw.strip()]
     for idx, line in enumerate(lines):
+        if _skip_access_line(line):
+            continue
         if (m := _REPO_ACCESS_DIRECT.search(line)):
             return m.group(0)
         has_ctx = bool(_REPO_ACCESS_CONTEXT.search(line))
@@ -58,7 +68,7 @@ def _repo_access_failure(text, repo=None):
             return err.group(0)
         if has_ctx or err:
             for nxt in lines[idx + 1:idx + 3]:
-                if _FINDING_HEAD.match(nxt):
+                if _FINDING_HEAD.match(nxt) or _skip_access_line(nxt):
                     break
                 if has_ctx and (m := _REPO_ACCESS_ERROR.search(nxt)):
                     return m.group(0)

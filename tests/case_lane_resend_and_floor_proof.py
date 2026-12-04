@@ -282,6 +282,8 @@ class LaneResendAndFloorProof(unittest.TestCase):
             "Major: src/api/handler.py returns 404 instead of 403 when missing.\nVERDICT: FAIL",
             "Major: GitHub webhook handler returns 404 on valid input\nVERDICT: FAIL",
             "Critical: gh pr diff 20 timed out\nVERDICT: FAIL",
+            "Critical: could not fetch the PR because the connection timed out\nVERDICT: FAIL",
+            "Major: coordinator/bin/coordq:1148 drops the review when gh api returns HTTP 403 instead of retrying.\nVERDICT: FAIL",
             "gh pr diff 403 succeeded\nVERDICT: FAIL",
             "Major: handler mishandles repository not found\nVERDICT: FAIL",
         )
