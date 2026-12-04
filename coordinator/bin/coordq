@@ -2643,7 +2643,7 @@ def live_lane_repositories(config):
                 "includeSubagents": False}
         if cursor is not None:
             args["cursor"] = cursor
-        code, out = call("t3_thread_list", args)
+        code, out = LiveRunner(_read_transport, None).read(**args)
         if code:
             raise RuntimeError("cannot read live lane threads")
         result = json.loads(out)
@@ -4079,7 +4079,7 @@ def time_left(deadline):
 def probe_reply(thread_id, deadline):
     """The thread's last assistant reply once its run ended, else None at the deadline."""
     while time_left(deadline) > 0:
-        code, out = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 20, "runLimit": 5},
+        code, out = LiveRunner(_read_transport, None).read(thread_id, limit=20, runLimit=5, timeout=
                             min(T3MCP_TIMEOUT, time_left(deadline)))
         if code == 0:
             data = json.loads(out)

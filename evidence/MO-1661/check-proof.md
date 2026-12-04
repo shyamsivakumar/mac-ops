@@ -3,23 +3,24 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `3fa573469557e8f0974aadc43e82e4bd4fa8ade7`
+Checked commit: `7cadf54bc5a092a6886aee9d6031c2465b630bd3`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 190
+Wall seconds: 243
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 13775 -> 14060; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1982 tests ran (unittest exited 0, selftest exited 0) | 189.5 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 16823 -> 228; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 2031 tests ran (unittest exited 0, selftest exited 0) | 242.5 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 39.6 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 42.4 |
 | ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.2 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 2.1 |
-| finding rules | `check_finding_rules(changed files)` | passed |  | 0.0 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-s34kc8s_ -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-s34kc8s_/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.6 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
-| python syntax: tests/test_core_names_no_backend.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_core_names_no_backend.py` | passed |  | 0.0 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.8 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-_e__7yrp -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-_e__7yrp/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 1.0 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.4 |
+| python syntax: coordinator/overnight/selftest.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/overnight/selftest.py` | passed |  | 0.3 |
+| python syntax: tests/test_core_names_no_backend.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_core_names_no_backend.py` | passed |  | 0.1 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine

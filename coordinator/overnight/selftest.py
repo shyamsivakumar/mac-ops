@@ -71,6 +71,15 @@ def fixer_identity():
     return {"providerInstanceId": selection["instanceId"], "model": selection["model"]}
 
 
+@contextlib.contextmanager
+def runner_reads(read):
+    """Lane reads go through the runner port, with `read` in place of the backend."""
+    import orb_dispatch
+    with patch.object(orb_dispatch, "live_runner", lambda transport, **_: orb_dispatch.LiveRunner(transport, None)), \
+         patch.object(orb_dispatch.LiveRunner, "read", read):
+        yield
+
+
 def exact(actual, expected):
     if actual != expected:
         raise AssertionError(f"expected {expected!r}, got {actual!r}")
@@ -3408,8 +3417,8 @@ def send_integrity():
     for thread, live in cases:
         for failure in (None, "error", "empty"):
             actions, reads, ledger = [], [], {}
-            def read(tool, args):
-                exact((tool, args), ("t3_thread_read", {"threadId": "old", "limit": 1}))
+            def read(runner, handle=None, **options):
+                exact((handle, options), ("old", {"limit": 1}))
                 reads.append("read")
                 return {"thread": {**fixer_identity(), **thread}}
             def command(cmd, timeout=150):
@@ -3429,7 +3438,7 @@ def send_integrity():
                 return "" if failure == "empty" else "receipt"
             output = io.StringIO()
             with patch.object(lane, "CFG", {repo: {"projectId": "fixture"}}), \
-                 patch.object(lane, "DRY", False), patch.object(lane, "t3", read), \
+                 patch.object(lane, "DRY", False), runner_reads(read), \
                  patch.object(lane, "read_json", side_effect=pr_reads(lane, dict(number=385, state="OPEN", headRefName="builder/fixture", baseRefName="main"))), \
                  patch.object(lane, "run", command), contextlib.redirect_stdout(output):
                 try:
@@ -3444,7 +3453,7 @@ def send_integrity():
                     exact(output.getvalue(), "" if live else "SEND REROUTE old: receipt\n")
                 exact(actions, ["send" if live else "fresh"])
     with patch.object(lane, "DRY", True), \
-         patch.object(lane, "t3", return_value={"thread": {**fixer_identity(), "status": "running"}}), \
+         runner_reads(lambda runner, handle=None, **options: {"thread": {**fixer_identity(), "status": "running"}}), \
          patch.object(lane, "run", side_effect=AssertionError("dry dispatch")):
         ledger = {}
         exact(lane.send("old", "brief", "fix", ledger, key), f"DRY {key}: send existing thread")
@@ -3467,7 +3476,7 @@ def send_integrity():
         with patch.object(lane, "SNAPSHOT", snapshot), \
              patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
              patch.object(lane, "DRY", False), patch("builtins.open", files), \
-             patch.object(lane, "t3", return_value={"thread": {"status": "deleted"}}), \
+             runner_reads(lambda runner, handle=None, **options: {"thread": {"status": "deleted"}}), \
              patch.object(lane, "run", command):
             result = lane.unstick(repo, ledger)
         exact(actions, [])
@@ -3671,16 +3680,14 @@ def stale_started_refill():
         {"number": 10, "title": "ready", "labels": [{"name": "stage:todo"}]}],
         "prs": [{"number": 80, "body": "Refs #8"}]}}}
     receipts = json.dumps({f"ticket:{repo}#9:a1": "live"})
-    def t3(tool, args):
-        if tool == "t3_thread_read":
-            return {"thread": {"status": "running"}}
-        return {"threads": []}
+    def read(runner, handle=None, **options):
+        return {"thread": {"status": "running"}} if handle else {"threads": []}
     actions = []
     ages = {}
     def run_pass(dry):
         with tempfile.TemporaryDirectory() as scratch, \
              patch.dict(os.environ, {"COORD_JOURNAL_DIR": scratch}), \
-             patch.object(lane, "SNAPSHOT", snapshot), patch.object(lane, "t3", t3), \
+             patch.object(lane, "SNAPSHOT", snapshot), runner_reads(read), \
              patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
              patch.object(lane, "RECEIPTS", str(Path(scratch, "receipts.json"))), \
              patch.object(lane.time, "time", return_value=now), \

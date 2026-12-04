@@ -230,3 +230,26 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
         queue = self.q.load()
         self.assertEqual([item["args"] for item in queue["items"]], [job])
         self.assertEqual(queue["fixedHeads"], {fix_key: queue["items"][0]["id"]})
+
+    def test_lane_list_and_probe_reads_go_through_the_runner(self):
+        done = {"thread": {"latestRunId": "r", "settled": False},
+                "recentRuns": [{"runId": "r", "status": "completed"}],
+                "items": [{"type": "assistant_message", "text": "ok"}]}
+        listed = {"threads": [{"threadId": "t1", "title": "MO-9 · build", "clientRequestId": "ticket:o/r#9:a1"}]}
+        self.runner.read.side_effect = [(0, json.dumps(listed)), (0, json.dumps(done))]
+        with patch.object(self.q, "t3_call", side_effect=AssertionError("runner read bypassed")):
+            self.assertEqual(self.q.live_lane_repositories({"repos": {"o/r": {"key": "MO"}}}), {"o/r#9"})
+            self.assertEqual(self.q.probe_reply("probe", self.q.time.monotonic() + 5), ("completed", "ok"))
+        self.assertEqual(self.runner.read.call_args_list[0],
+                         call(allProjects=True, limit=100, statuses=self.q.LANE_STATUSES, includeSubagents=False))
+        self.assertEqual(self.runner.read.call_args_list[1][0], ("probe",))
+        self.assertEqual({k: v for k, v in self.runner.read.call_args_list[1][1].items() if k != "timeout"},
+                         {"limit": 20, "runLimit": 5})
+
+    def test_selftest_send_and_refill_fake_runner_reads(self):
+        text = (Path(__file__).resolve().parents[1] / "coordinator/overnight/selftest.py").read_text(encoding="utf-8")
+        self.assertIn("def runner_reads(read):", text)
+        for name in ("def send_integrity():", "def stale_started_refill():"):
+            body = text.split(name, 1)[1].split("\ndef ", 1)[0]
+            self.assertIn("runner_reads(", body)
+            self.assertNotIn('patch.object(lane, "t3"', body)
