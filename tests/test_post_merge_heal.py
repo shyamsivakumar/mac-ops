@@ -229,6 +229,74 @@ class ScheduledPostMergeHeal(unittest.TestCase):
         self.assertEqual(self.fixture.commands, [])
         self.alarm.assert_called_once()
 
+    def health_event(self, at, event, **fields):
+        with patch.object(tick_health.time, "time", return_value=at):
+            tick_health.journal.emit(event, "fixture", **fields)
+
+    def test_work_queued_once_remains_pending_in_second_observation(self):
+        healthy = self.commit_script("PASS seeded-regression", 0)
+        gate = dict(repo="fixture/repo", pr=1, head=self.good)
+        self.install(self.good, 900)
+        self.health_event(950, "gate_verdict", **gate)
+        self.health_event(950, "launched", kind="build", thread="first", item=1)
+        self.tick(1000)
+        self.install(healthy, 1500)
+        self.health_event(1600, "gate_queued", **gate)
+        self.health_event(1600, "enqueued", kind="build", item=2)
+        self.health_event(1600, "enqueued", kind="build", item=3)
+        self.tick(2800)
+        self.health_event(3000, "dropped", kind="build", item=3)
+        self.tick(4600)
+        [card] = [call.args[3] for call in self.alarm.call_args_list if call.args[2] == "raise"]
+        self.assertIn("gate_runs", card["why"])
+        self.assertIn("builder_starts", card["why"])
+        self.assertEqual(self.fixture.commands, [])
+        self.health_event(4900, "gate_verdict", **gate)
+        self.health_event(4900, "dropped", kind="build", item=2)
+        self.tick(6400)
+        data = json.loads(self.state.read_text())["last"]["data"]
+        self.assertIs(data["gate_runs"], True)
+        self.assertEqual(data["builder_starts"], "idle")
+
+    def test_second_tick_lost_reply_still_reconciles_after_detection_window(self):
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.newer, 1500)
+        with patch.object(tick_health, "_merge_selftest", return_value=("PASS", None)):
+            self.tick(2800)
+        self.fixture.lose_merge_reply = True
+        self.tick(4600)
+        self.assertIn("PASS seeded-regression", self.remote("show", "main:coordinator/overnight/overnight"))
+        self.assertEqual(self.events("auto_revert"), [])
+        self.tick(6400)
+        self.assertTrue((self.fixture.checkout / "installed").is_file())
+        self.assertEqual(len(self.events("auto_revert")), 1)
+        self.assertEqual(sum(command[:2] == ["pr", "merge"] for command in self.fixture.commands), 1)
+
+    def test_unreadable_predecessor_uses_last_green_for_attribution(self):
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.bad, 1500)
+        with patch.object(tick_health, "_merge_selftest", return_value=(None, None)):
+            self.tick(2800)
+        self.install(self.newer, 3200)
+        self.tick(4600)
+        [row] = self.events("auto_revert")
+        self.assertEqual(row["data"]["merge"], self.bad)
+        self.assertEqual(self.remote("show", "main:second-change"), "This change must survive the revert.")
+
+    def test_incomplete_journal_preserves_confirmed_activity(self):
+        self.install(self.good, 900)
+        self.health_event(950, "gate_verdict", pr=1)
+        self.health_event(950, "launched", kind="build", thread="first", item=1)
+        with open(tick_health.journal.journal_path(950), "a") as handle:
+            handle.write("unreadable\n")
+        self.tick(1000)
+        data = json.loads(self.state.read_text())["last"]["data"]
+        self.assertIs(data["gate_runs"], True)
+        self.assertIs(data["builder_starts"], True)
+        self.assertEqual(self.events("merge_health_unreadable"), [])
+
     def test_off_switch_and_manual_tick_do_not_sample(self):
         self.config.write_text('{"repos":{"shyamsivakumar/mac-ops":{"healMerges":false}}}')
         self.tick(1000)
