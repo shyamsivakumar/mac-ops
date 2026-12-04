@@ -157,3 +157,38 @@ class FastLearnerTest(unittest.TestCase):
             {"reason": "dependency", "blockers": ["owner/repo#9"]}, {"reason": "approval", "blockers": []},
         ])
         self.assertEqual(learner.levers(ticks)["frees"], ["owner/repo#1"])
+
+    def test_closed_ticket_leaves_the_queue_until_a_fresh_wait(self):
+        row = {"repo": "owner/repo", "ticket": 1}
+        ready = {**row, "event": "enqueued", "kind": "build", "ts": 1600, "data": {}}
+        wait = {**row, "event": "refused", "ts": 3500, "data": {"reason": "blocked by open #9"}}
+        capacity = [{"event": "builder_capacity", "ts": ts, "data": {"max": 6, "live": 3}}
+                    for ts in (1799, 3599, 5399)]
+        for event, data in (
+            ("refused", {"reason": "issue is closed; text blockers: #9 is open"}),
+            ("ticket_closed", {}),
+        ):
+            with self.subTest(event=event):
+                close = {**row, "event": event, "ts": 1700, "data": data, "row_id": "journal:7"}
+                ticks = learner.replay([ready, close, wait, *capacity], 1800, 5400)
+                self.assertEqual(learner.idle_while_blocked(ticks[0][1]), 0)
+                self.assertIsNone(learner.levers(ticks[:2]))
+                self.assertEqual(learner.levers(ticks)["frees"], ["owner/repo#1"])
+                self.assertEqual(learner.liveness(ticks)["late"], [])
+                departure = next(f for f in ticks[0][1] if f["query"] == "queue_exit")
+                self.assertEqual(departure["evidence"], ["journal:7"])
+
+    def test_live_tick_accepts_old_receipts_containing_closed_waits(self):
+        capacity = {"event": "builder_capacity", "data": {"max": 6, "live": 3}}
+        legacy = learner.tick([{**capacity, "ts": 1790}], now=1800)
+        legacy.append({
+            "version": learner.VERSION, "query": "wait", "evidence": ["journal:7"], "lever": None,
+            "frees": ["owner/repo#1"], "checked": None,
+            "predicted": {"metric": "waiting_tickets", "change": -1,
+                          "reasons": [learner.wait_reason("issue is closed")]},
+        })
+        receipt = {"event": "learner_tick", "data": {"boundary": 1800, "findings": legacy}}
+        wait = {"repo": "owner/repo", "ticket": 2, "event": "refused", "ts": 3500,
+                "data": {"reason": "blocked by open #9"}}
+        findings = learner.tick([receipt, wait, {**capacity, "ts": 3590}], now=3600)
+        self.assertFalse(any(f["query"] == "top_lever" for f in findings))
