@@ -462,16 +462,14 @@ def gate_verdict(repo, number, head, base, ledger):
 
     if not passes(reply):
         finished = next((t for t in others if not in_flight(t) and passes(review_reply(t))), None)
-        if finished is None:
-            if guarded and (active := next((t for t in others if in_flight(t)), None)):
-                return "running", {"threadId": active}, ""
+        if finished is None and not (guarded and any(map(in_flight, others))):
             # The thread died after it passed: the journal row for this head
             # is the verdict the lane itself read and merged on.
             row = recorded(current) if missing(current) else None
             if not row:
                 return "none", gate, reply
             gate, reply = {"threadId": row["thread"] or current}, row["reply"]
-        else:
+        elif finished is not None:
             others.append(current)
             others.remove(finished)
             current, gate, reply = finished, {"threadId": finished}, review_reply(finished)
