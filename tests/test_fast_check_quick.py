@@ -1,9 +1,12 @@
 """--quick is the iteration check: fast, writes no proof, and never passes when a check could not run."""
+import ast
+import importlib.util
 import os
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +38,46 @@ class Quick(unittest.TestCase):
         self.assertEqual(passing.returncode, 0, passing.stdout[-400:])
         self.assertIn("quick: passed", passing.stdout)
         self.assertEqual(proofs(), before)
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("mac_ops_fast_check", ROOT / "scripts/mac_ops_fast_check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Sharding(unittest.TestCase):
+    def test_real_modules_split_evenly_with_heavy_ones_apart(self):
+        script = load_script()
+        modules = sorted(f"tests.{p.stem}" for p in (ROOT / "tests").glob("test*.py"))
+        shards = script.shard_modules(modules, shards=8)
+        flat = [m for shard in shards for m in shard]
+        self.assertEqual(len(shards), 8)
+        self.assertTrue(all(shards))
+        self.assertEqual(sorted(flat), modules)
+        self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1)
+        homes = {next(i for i, s in enumerate(shards) if m in s) for m in script.HEAVY_MODULES[:8]}
+        self.assertEqual(len(homes), 8)
+
+    def test_shards_clamp_to_module_count(self):
+        script = load_script()
+        self.assertEqual(len(script.shard_modules(["a", "b", "c"], shards=8)), 3)
+
+    def test_env_overrides_shard_count(self):
+        script = load_script()
+        with mock.patch.dict(os.environ, {"MAC_OPS_UNITTEST_SHARDS": "3"}):
+            self.assertEqual(len(script.shard_modules(list("abcdef"))), 3)
+
+
+class StdinClosed(unittest.TestCase):
+    def test_every_subprocess_run_gets_devnull_stdin(self):
+        tree = ast.parse((ROOT / "scripts/mac_ops_fast_check.py").read_text())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "subprocess.run"]
+        self.assertTrue(calls)
+        for call in calls:
+            stdin = {k.arg: ast.unparse(k.value) for k in call.keywords}.get("stdin")
+            self.assertEqual(stdin, "subprocess.DEVNULL", f"line {call.lineno}")
 
 
 if __name__ == "__main__":
