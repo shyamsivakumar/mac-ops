@@ -380,6 +380,10 @@ DRIVE_LOG = Path(".local/state/harness-loop/drive.log")
 DRIVE_HEADER = re.compile(r"=== ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)")
 DRIVE_START = re.compile(r"ticket #([1-9]\d*)[: ].*?\brefused: (.+)")
 DRIVE_PR = re.compile(r"#([1-9]\d*) [a-f0-9]{7,40}: (.*)")
+DISPATCH_REFUSAL = re.compile(
+    r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) refill refused "
+    r"([^/\s:#]+/[^/\s:#]+)#([1-9]\d*): (?:.*?\s)?refused: (.+)"
+)
 REFUSAL_REF = re.compile(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", re.ASCII)
 REFUSAL_EVENTS = ("refused", "gate_skipped", "merge_held")
 
@@ -421,6 +425,18 @@ def drive_refusals(lines, *, captured_at, cutoff):
     return rows[::-1]
 
 
+def dispatch_refusals(lines):
+    for line in lines:
+        if match := DISPATCH_REFUSAL.fullmatch(line):
+            stamp, repo, number, reason = match.groups()
+            try:
+                ts = datetime.fromisoformat(stamp).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+            yield {"event": "refused", "ts": ts, "repo": repo, "ticket": number,
+                   "data": {"reason": reason}}
+
+
 def refusal_spikes(rows, *, now=None):
     now = time.time() if now is None else now
     groups = defaultdict(list)
@@ -441,16 +457,18 @@ def refusal_spikes(rows, *, now=None):
             groups[reason].append((ts, ref))
     alerts = []
     for reason, hits in sorted(groups.items()):
-        end, episode, current = now, [], set()
+        end, episode, current, window_count = now, [], set(), 0
         for ts, ref in sorted(hits, reverse=True):
             if end - ts >= REFUSAL_WINDOW:
                 break
             if now - ts < REFUSAL_WINDOW:
                 current.add(ref)
+                window_count += 1
             end = ts
             episode.append(ref)
         if len(episode) > 20 or len(current) > 3:
-            alerts.append({"reason": reason, "count": len(episode), "tickets": sorted(set(episode))})
+            alerts.append({"reason": reason, "count": len(episode), "tickets": sorted(set(episode)),
+                           "window_count": window_count, "window_tickets": sorted(current)})
     return alerts
 
 
@@ -458,25 +476,34 @@ def refusal_alarm(now=None):
     if os.environ.get("COORD_REFUSAL_SPIKES") == "off":
         return ""
     now = time.time() if now is None else now
-    warning, drive = "", []
-    try:
-        with (Path.home() / DRIVE_LOG).open("rb") as log:
-            source = os.fstat(log.fileno())
-            offset = max(0, source.st_size - (2 << 20))
-            log.seek(offset)
-            lines = log.read(source.st_size - offset).decode("utf-8", "replace").split("\n")
-            drive = drive_refusals(lines[bool(offset):-1], captured_at=source.st_mtime,
-                                   cutoff=now - REFUSAL_HISTORY)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        warning = "ALARM: refusal drive log unreadable"
-    rows, unreadable = read_journal(journal.journal_dir(), now - REFUSAL_HISTORY, now)
-    alerts = refusal_spikes(chain(drive, rows), now=now)
-    return "\n".join(filter(None, [warning, "ALARM: refusal journal unreadable" if unreadable else "", *(
-        f"ALARM: refusal spike: {hit['reason']} ({hit['count']} refusals): {', '.join(hit['tickets'])}"
-        for hit in alerts
-    )]))
+    warnings, log_rows = [], []
+    queue_dir = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")))
+    for kind, path in (("drive", Path.home() / DRIVE_LOG), ("dispatch", queue_dir / "dispatch.log")):
+        try:
+            with path.open("rb") as log:
+                source = os.fstat(log.fileno())
+                offset = max(0, source.st_size - (2 << 20))
+                log.seek(offset)
+                lines = log.read(source.st_size - offset).decode("utf-8", "replace").split("\n")
+                lines = lines[bool(offset):-1]
+            if kind == "drive":
+                log_rows.extend(drive_refusals(lines, captured_at=source.st_mtime, cutoff=now - REFUSAL_HISTORY))
+            else:
+                log_rows.extend(dispatch_refusals(lines))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            warnings.append(f"ALARM: refusal {kind} log unreadable")
+    directory = os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR)
+    rows, unreadable = read_journal(directory, now - REFUSAL_HISTORY, now)
+    if unreadable:
+        warnings.append("ALARM: refusal journal unreadable")
+    alerts = [
+        f"ALARM: refusal spike: {hit['reason']} ({hit['window_count']} in 30 min, "
+        f"{hit['count']} in episode): {', '.join(hit['window_tickets'])}"
+        for hit in refusal_spikes(chain(log_rows, rows), now=now)
+    ]
+    return "\n".join(warnings + alerts)
 
 
 def tick_alarm():
