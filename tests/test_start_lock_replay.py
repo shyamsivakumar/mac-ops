@@ -8,7 +8,11 @@ from scripts.start_lock_replay import GIT, landings, replay, run
 
 class StartLockReplayTests(unittest.TestCase):
     def test_git_conflict_disjoint_test_regression(self):
+        bad_base = []
+
         def run_fixture(root, *args, **kwargs):
+            if bad_base and "ls-tree" in args:
+                args = tuple("refs/missing" if arg == "HEAD^" else arg for arg in args)
             return run(root, *(args[3:] if args[0] == "/usr/bin/sandbox-exec" else args), **kwargs)
         with tempfile.TemporaryDirectory() as tmp, patch("scripts.start_lock_replay.run", run_fixture):
             root = Path(tmp).resolve() / "repo"
@@ -29,6 +33,10 @@ assert argv[1:] == ["selftest"]
 extra = Path("extra").read_text().strip()
 if extra == "malformed":
     print("no check result")
+    exit(0)
+if extra == "partial":
+    print("PASS interaction")
+    print("FAIL broken row")
     exit(0)
 broken = extra == "control" or (extra == "standalone" and Path("left").read_text().strip() == "1")
 print("FAIL interaction: combined fixture" if broken else "PASS interaction")
@@ -56,10 +64,16 @@ exit(int(broken))
                      ("extra", "standalone", "conflict: overnight selftest"),
                      ("extra", "control", "unknown: overnight selftest control failed"),
                      ("extra", "malformed", "unknown: overnight selftest incomplete"),
+                     ("extra", "partial", "unknown: overnight selftest incomplete"),
                      ("extra", "missing-runner", "unknown: overnight selftest incomplete"))
             for path, value, want in cases:
                 with self.subTest(path=path, value=value):
                     self.assertEqual(replay(root, commit_patch(0, path, value), blocker), want)
+
+            bad_base.append(True)
+            self.assertEqual(replay(root, commit_patch(0, "extra", "missing-runner"), blocker),
+                             "unknown: Git or test unavailable")
+            bad_base.clear()
 
             refused = commit_patch(0, "extra", "1")
             with patch("scripts.start_lock_replay.test_tree", side_effect=TimeoutExpired("unittest", 90)):
