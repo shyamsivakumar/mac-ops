@@ -36,12 +36,15 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 import models as model_list
-from tick_health import tick_alarm
 from hourly_selftest import tick_selftest
+import alarms
+from merge_watch import post_merge_watch, revert_merge
+from tick_health import scheduled_merge_health, tick_alarm
 
 HOME = Path.home()
 COORD_DIR = HOME / "Code/coordinator"
@@ -597,6 +600,7 @@ def main() -> int:
         log("skipped: another tick holds the lock")
         return 0
     try:
+        scheduled_merge_health(post_merge_watch, revert_merge, partial(alarms.route_update, alarms.DECISIONS_PATH))
         reason = skip_reason(started)
         if reason:
             log(f"skip: {reason}")

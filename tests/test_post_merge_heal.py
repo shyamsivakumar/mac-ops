@@ -1,6 +1,8 @@
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -10,9 +12,11 @@ from unittest.mock import patch
 from tests import BIN
 
 with patch.object(sys, "path", [str(BIN), *sys.path]):
+    import hourly_selftest
     import merge_watch
     import tick_health
 
+ROOT = BIN.parent.parent
 ACTIVITY = ({"event": "gate_verdict"}, {"event": "launched", "kind": "build", "thread": "fixture"})
 PENDING = {"gate_runs": True, "builder_starts": True}
 MERGE = {"sha": "b" * 40, "parent": "a" * 40, "ts": 10}
@@ -95,3 +99,184 @@ class PostMergeHeal(unittest.TestCase):
         self.assertEqual(merge_watch.post_merge_watch([before, after], dict(sha=sha, parent=parent, ts=10)),
                          [dict(merge=sha, signal="selftest", before=True, after=False)])
         print(f"test-base {sha}: selftest PASS -> FAIL, regression on tick 1")
+
+
+class ScheduledPostMergeHeal(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+            capture_output=True, text=True, timeout=5,
+        )
+        cls.parent_sandbox = probe.returncode == 71 and "sandbox_apply: Operation not permitted" in probe.stderr
+
+    def setUp(self):
+        fixture = runpy.run_path(str(ROOT / "evidence/MO-1741/revert_fixture.py"))["RevertMerge"]()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.fixture = fixture
+        self.root = fixture.root
+        self.state = self.root / ".local/state/mac-ops/merge-health.json"
+        script = fixture.checkout / "coordinator/overnight/overnight"
+        script.parent.mkdir(parents=True)
+        self.script = script
+        self.good = self.commit_script("PASS seeded-regression", 0)
+        self.bad = self.commit_script("FAIL seeded-regression: fixture failure", 1)
+        fixture.bad = self.bad
+        fixture.branch = f"auto-revert-{self.bad}"
+        fixture.commit("second-change", "This change must survive the revert.\n")
+        self.newer = self.git("rev-parse", "HEAD")
+        isolated = ExitStack()
+        self.addCleanup(isolated.close)
+        if self.parent_sandbox:
+            # macOS refuses a second sandbox in the proof runner. The local fixture inherits the first.
+            launch = subprocess.Popen
+
+            def replay_inside_parent(argv, *args, **kwargs):
+                if argv[:2] == ["/usr/bin/sandbox-exec", "-p"] and argv[-1] == "selftest":
+                    argv = argv[3:]
+                return launch(argv, *args, **kwargs)
+
+            isolated.enter_context(patch.object(subprocess, "Popen", side_effect=replay_inside_parent))
+        isolated.enter_context(patch.dict(os.environ, {
+            "XPC_SERVICE_NAME": tick_health.TICK_JOB,
+            "COORDQ_TICKETS_CONFIG": str(self.root / "tickets.json"),
+            "COORD_TICK_LOCK": str(self.root / "tick.lock"),
+            "COORD_TICK_LOG": str(self.root / "tick.log"),
+        }))
+        isolated.enter_context(patch.object(hourly_selftest.Path, "home", return_value=self.root))
+        isolated.enter_context(patch.object(hourly_selftest, "resolve_executable",
+                                            return_value=(script, "")))
+        isolated.enter_context(patch.object(hourly_selftest, "EXPECTED",
+                                            frozenset({"seeded-regression"})))
+        self.config = self.root / "tickets.json"
+        self.config.write_text("{}")
+        self.alarm = isolated.enter_context(patch.object(hourly_selftest.alarms, "route_update", return_value="wrote"))
+        with patch.object(sys, "path", [str(BIN), *sys.path]):
+            self.main = runpy.run_path(str(ROOT / "coordinator/pi/bin/coord-tick"))["main"]
+        isolated.enter_context(patch.dict(self.main.__globals__, {
+            "tick_alarm": lambda: "",
+            "skip_reason": lambda now: "quiet fixture",
+        }))
+        isolated.enter_context(patch.object(self.main.__globals__["signal"], "signal"))
+
+    def git(self, *args):
+        return self.fixture.git(self.fixture.checkout, *args)
+
+    def remote(self, *args):
+        return self.fixture.git(self.fixture.remote, *args)
+
+    def commit_script(self, outcome, status):
+        self.fixture.commit(str(self.script.relative_to(self.fixture.checkout)),
+                            f"print({outcome!r})\nraise SystemExit({status})\n")
+        return self.git("rev-parse", "HEAD")
+
+    def install(self, revision, at):
+        self.git("checkout", "--detach", revision)
+        self.remote("fetch", str(self.fixture.checkout), revision)
+        self.remote("update-ref", "refs/heads/main", revision)
+        tick_health.journal.installation_receipt.return_value = {
+            "source_sha": revision, "checkout": str(self.fixture.checkout), "installed_at": at,
+        }
+
+    def tick(self, at):
+        with patch.object(tick_health.time, "time", return_value=at):
+            self.assertEqual(self.main(), 0)
+
+    def events(self, name):
+        return [row for row in tick_health.journal.recent_rows(7000) if row.get("event") == name]
+
+    def test_quiet_tick_replays_two_merges_and_reverts_only_the_culprit(self):
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.newer, 1500)
+        with patch.object(subprocess, "check_output", wraps=subprocess.check_output) as git:
+            self.tick(2800)
+        [push] = [call.args[0] for call in git.call_args_list if "push" in call.args[0]]
+        self.assertFalse(any(arg.startswith(("--force", "-f", "+")) for arg in push))
+        self.assertTrue(push[-1].endswith(f":refs/heads/{self.fixture.branch}"))
+        self.assertEqual(self.remote("show", "main:second-change"), "This change must survive the revert.")
+        self.assertIn("PASS seeded-regression", self.remote("show", "main:coordinator/overnight/overnight"))
+        self.assertTrue((self.fixture.checkout / "installed").is_file())
+        [receipt] = self.events("auto_revert")
+        self.assertEqual({key: receipt["data"][key] for key in ("merge", "signal", "before", "after")},
+                         dict(merge=self.bad, signal="selftest", before=True, after=False))
+        self.tick(4600)
+        self.assertEqual(len(self.events("auto_revert")), 1)
+        self.alarm.assert_not_called()
+        print("quiet tick 1: reverted older culprit through a PR, retained the later change, reinstalled and wrote auto_revert")
+
+    def test_lost_merge_reply_is_reconciled_on_second_tick(self):
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.newer, 1500)
+        self.fixture.lose_merge_reply = True
+        self.tick(2800)
+        self.assertEqual(self.events("auto_revert"), [])
+        self.tick(4600)
+        self.assertEqual(len(self.events("auto_revert")), 1)
+        self.assertEqual(sum(command[:2] == ["pr", "merge"] for command in self.fixture.commands), 1)
+
+    def test_healthy_merge_and_unreproduced_failure_do_not_revert(self):
+        healthy = self.commit_script("PASS seeded-regression", 0)
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(healthy, 1500)
+        with patch.object(tick_health, "_merge_selftest", create=True,
+                          return_value=("FAIL", "FAIL seeded-regression: transient")):
+            self.tick(2800)
+        self.tick(4600)
+        self.assertEqual(self.fixture.commands, [])
+        self.alarm.assert_called_once()
+
+    def test_off_switch_and_manual_tick_do_not_sample(self):
+        self.config.write_text('{"repos":{"shyamsivakumar/mac-ops":{"healMerges":false}}}')
+        self.tick(1000)
+        self.assertFalse(self.state.exists())
+        self.config.write_text("{}")
+        with patch.dict(os.environ, {"XPC_SERVICE_NAME": "manual"}):
+            self.tick(2800)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.fixture.commands, [])
+
+    def test_unreadable_signals_are_logged_once_and_never_revert(self):
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.newer, 1500)
+        with patch.object(tick_health, "_merge_selftest", create=True, return_value=(None, None)):
+            self.tick(2800)
+            self.tick(4600)
+        [receipt] = self.events("merge_health_unreadable")
+        self.assertEqual(receipt["data"]["signals"], ["selftest"])
+        self.assertEqual(self.fixture.commands, [])
+        self.alarm.assert_not_called()
+
+    def test_install_change_during_check_does_not_record_a_mixed_sample(self):
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.newer, 1500)
+        with patch.object(tick_health, "_merge_selftest", create=True, side_effect=self.change_install):
+            self.tick(2800)
+        self.assertEqual(json.loads(self.state.read_text())["last"]["head"], self.good)
+        self.assertEqual(self.fixture.commands, [])
+
+    def change_install(self):
+        self.install(self.good, 2700)
+        return "FAIL", "FAIL seeded-regression: fixture failure"
+
+    def test_remote_advanced_before_revert_refuses_the_stale_observation(self):
+        healthy = self.commit_script("PASS seeded-regression", 0)
+        self.install(self.good, 900)
+        self.tick(1000)
+        self.install(self.newer, 1500)
+        self.remote("fetch", str(self.fixture.checkout), healthy)
+        self.remote("update-ref", "refs/heads/main", healthy)
+        self.tick(2800)
+        self.assertEqual(self.remote("rev-parse", "main"), healthy)
+        self.assertFalse(any(command[:2] == ["pr", "create"] for command in self.fixture.commands))
+        self.assertEqual(self.events("auto_revert"), [])
+        self.alarm.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
