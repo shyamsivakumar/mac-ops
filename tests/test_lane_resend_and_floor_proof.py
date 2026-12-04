@@ -28,11 +28,15 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.queue = Path(temp.name) / "queue.json"
         self.queue.write_text('{"items": []}')
+        self.decisions = Path(temp.name) / "decisions.json"
+        self.decisions.write_text('{"items": []}')
+        self.owner_board = Path(temp.name) / "mac-ops-owner.json"
         self.prs, self.launches, self.receipts, self.threads = {}, [], {}, {}
         self.ledger = {}
         self.page = {"threads": [], "total": 0}
         self.snapshot = {"repos": {}, "tickets": []}
         self.replace(lane, "QUEUE", new=str(self.queue))
+        self.replace(lane, "DECISIONS_PATH", new=str(self.decisions))
         self.replace(lane, "CFG", new={REPO: {"key": "AT", "projectId": "alpha"},
                                       SRW: {"key": "SRW", "projectId": "srw"}})
         self.replace(lane, "LANE_REPOS", new=[REPO, SRW])
@@ -48,13 +52,15 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.replace(lane, "run", side_effect=self.queue_start)
         self.replace(lane, "t3", side_effect=self.thread_read)
         self.events = self.replace(lane.journal, "emit")
-        self.card = self.replace(lane, "publish_decision", return_value="wrote")
         self.replace(lane.model_list, "in_order", return_value=MODELS)
         self.blocked = self.replace(lane.model_list, "blocked_identities", return_value=set())
         for name in ("watchdog", "drift_ff", "settle_merged_prs", "settle_idle_completed", "busy",
                      "recover_dead_runs", "check_experiments", "check_verify_fixes", "stall_markers", "start_next", "unstick"):
             self.replace(lane, name, return_value={} if name == "stall_markers" else "")
         self.replace(lane, "board_snapshot", return_value=self.snapshot)
+
+    def board_items(self, path):
+        return json.loads(path.read_text())["items"] if path.exists() else []
 
     def pr(self, number, repo=REPO, age=1, **fields):
         row = {"number": number, "state": "OPEN", "isDraft": False, "headRefOid": HEAD,
@@ -103,14 +109,18 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.lane.act_on_pr(REPO, 20, self.ledger)
         self.launched(retry, "retry", "running")
         self.lane.act_on_pr(REPO, 20, self.ledger)
-        self.card.assert_not_called()
+        self.assertEqual(self.board_items(self.owner_board), [])
         self.threads["retry"]["status"] = "interrupted"
         for _ in range(2):
             self.lane.act_on_pr(REPO, 20, self.ledger)
         self.assertEqual(len(self.launches), 2)
-        self.card.assert_called_once()
-        self.assertIn(HEAD[:8], self.card.call_args.args[0]["title"])
-        self.assertEqual([e.args[0] for e in self.events.call_args_list], ["fix_sent", "fix_resent", "fix_idle"])
+        self.assertEqual(self.board_items(self.decisions), [])
+        card, = self.board_items(self.owner_board)
+        self.assertEqual(card["id"], "lane-fix-idle-AT-20")
+        self.assertEqual(card["owner"], self.lane.alarms.OWNER_SESSION)
+        self.assertIn(HEAD[:8], card["title"])
+        self.assertEqual([e.args[0] for e in self.events.call_args_list if e.args[1] == "lane"],
+                         ["fix_sent", "fix_resent", "fix_idle"])
 
     def test_retry_waits_for_a_different_model_and_a_queued_continuation(self):
         self.pr(20)
@@ -184,7 +194,10 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.queue.write_text('{"items": [], "failed": [{"id": 1}]}')
         for _ in range(2):
             self.lane.act_on_pr(REPO, 20, self.ledger)
-        self.card.assert_called_once()
+        self.assertEqual(self.board_items(self.decisions), [])
+        card, = self.board_items(self.owner_board)
+        self.assertEqual(card["id"], "lane-fix-idle-AT-20")
+        self.assertEqual(card["owner"], self.lane.alarms.OWNER_SESSION)
         self.assertEqual(len(self.launches), 1)
 
     def test_cleared_conflict_on_same_head_is_skipped(self):
@@ -225,6 +238,45 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.lane.t3.side_effect = list_after_push
         self.assertIn("PR head or draft status changed", self.run_pass())
         self.assertEqual(self.launches, [])
+
+    def test_repo_access_failure_skips_fixer_and_alerts_owner_once_per_head(self):
+        cases = (
+            f"Critical: gh pr diff 20 -R {REPO} failed with HTTP 403\nVERDICT: FAIL",
+            f"Critical: gh api repos/{REPO}/pulls/20 returned 404\nVERDICT: FAIL",
+            "Critical: cannot read the repository diff\nVERDICT: FAIL",
+            "Critical: remote: Repository not found.\nVERDICT: FAIL",
+            "Critical: fatal: could not read Username for 'https://github.com'\nVERDICT: FAIL",
+            "Critical: Permission denied on the repo origin\nVERDICT: FAIL",
+        )
+        for report in cases:
+            with self.subTest(report=report.splitlines()[0]):
+                self.pr(20)
+                self.ledger.clear()
+                self.launches.clear()
+                self.events.reset_mock()
+                self.owner_board.unlink(missing_ok=True)
+                self.lane.gate_verdict.return_value = ("FAIL", None, report)
+                first = self.lane.act_on_pr(REPO, 20, self.ledger)
+                second = self.lane.act_on_pr(REPO, 20, self.ledger)
+                self.assertIn("blocked by GitHub repo-access failure", first)
+                self.assertIn("blocked by GitHub repo-access failure", second)
+                self.assertEqual(self.launches, [])
+                self.assertEqual(self.board_items(self.decisions), [])
+                card, = self.board_items(self.owner_board)
+                self.assertEqual(card["id"], "lane-repo-access-AT-20")
+                self.assertEqual(card["owner"], self.lane.alarms.OWNER_SESSION)
+                blocked = [e for e in self.events.call_args_list if e.args[0] == "repo_access_blocked"]
+                self.assertEqual(len(blocked), 1)
+
+    def test_code_finding_mentioning_http_403_or_404_still_spawns_fixer(self):
+        self.pr(20)
+        self.lane.gate_verdict.return_value = (
+            "FAIL", None, "Major: src/api/handler.py returns 404 instead of 403 when missing.\nVERDICT: FAIL",
+        )
+        result = self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertIn("queued #1", result)
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(self.board_items(self.owner_board), [])
 
 
 if __name__ == "__main__":

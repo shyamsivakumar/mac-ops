@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
-        CFG, COORDQ, Counter, DRY, GATE_ROUND_CAP, KEEP_FIXING_LABEL,
+        CFG, COORDQ, Counter, DECISIONS_PATH, DRY, GATE_ROUND_CAP, KEEP_FIXING_LABEL,
         LANE_FLOOR, OPEN_FINDINGS_NONE, OPEN_PR_LIMIT, PASS_PRS, PASS_WORKTREES, PATHS,
-        Path, QUEUE, RECEIPTS, SNAPSHOT, _NON_BUILDER_TYPES, _WORKER_CANCEL,
+        Path, QUEUE, RECEIPTS, SNAPSHOT, _NON_BUILDER_TYPES, _WORKER_CANCEL, alarms,
         builder_thread, check_step, clear_gate_round_decision, duplicate_refusal, gate_in_flight, gate_rounds, gate_verdict, herdr_build_card,
         is_builder_thread_candidate, issue_held, item_boundary, journal, journal_event, journal_once,
         json, last_reply, math, message_title, model_list, orb_bridge, orb_dispatch,
@@ -17,6 +17,67 @@ if TYPE_CHECKING:
         read_json, read_verdict, report_for_builder, run, stall_receipts, subprocess, t3,
         time,
     )
+
+_REPO_ACCESS_DIRECT = re.compile(
+    r"(?:repository not found|could not read username|fatal:\s*repository\b[^\n]*\bnot found"
+    r"|permission denied\s*\(publickey\)|permission denied to\s+\S+"
+    r"|(?:cannot|could not|unable to)\s+(?:read|access|fetch|clone|view)\s+(?:the\s+)?(?:repo(?:sitory)?|pr\b|pull request|diff\b|github\b))",
+    re.I,
+)
+_REPO_ACCESS_CONTEXT = re.compile(
+    r"(?:github(?:\.com)?|api\.github\.com|\bgh\s+(?:pr|api|issue|repo)\b"
+    r"|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b|\bremote:|\brepo(?:sitory)?\b"
+    r"|\bgithub\s+token\b|\borg(?:anization)?\s+access\b)",
+    re.I,
+)
+_REPO_ACCESS_ERROR = re.compile(
+    r"(?:\b(?:http\s*40[34]|status\s*40[34]|403|404)\b|\b(?:cannot|could not|unable to)\s+(?:read|access)\b|\bpermission denied\b)",
+    re.I,
+)
+
+
+def _repo_access_failure(text, repo=None):
+    if not isinstance(text, str) or not text:
+        return None
+    repo_low = repo.lower() if isinstance(repo, str) and repo else ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if (m := _REPO_ACCESS_DIRECT.search(line)):
+            return m.group(0)
+        if (m := _REPO_ACCESS_ERROR.search(line)) and (
+            _REPO_ACCESS_CONTEXT.search(line) or (repo_low and repo_low in line.lower())
+        ):
+            return m.group(0)
+    return None
+
+
+def _raise_owner_card(alarms_mod, decisions_path, item):
+    from pathlib import Path
+
+    owned = {"owner": alarms_mod.OWNER_SESSION, **item}
+    target = alarms_mod.board_for(decisions_path, "x-MO-0")
+    if alarms_mod.board_update(target, owned["id"], "raise", owned, create=True) != "wrote":
+        return False
+    if Path(target) != Path(decisions_path):
+        alarms_mod.clear_stale(decisions_path, owned["id"], action="migrate")
+    return True
+
+
+def _block_repo_access(repo, number, head, message, ledger, alarms_mod, decisions_path, cfg, dry, journal_fn):
+    reason = _repo_access_failure(message, repo)
+    if not reason:
+        return None
+    card_key = f"repo-access:{repo}#{number}"
+    if not dry and ledger.get(card_key) != head:
+        item = {"id": f"lane-repo-access-{cfg[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
+                "title": f"{repo}#{number} gate hit GitHub repo-access failure on {head[:8]}",
+                "why": f"Gate findings report a GitHub repo-access failure ({reason}); fixer skipped until access is fixed."}
+        if _raise_owner_card(alarms_mod, decisions_path, item):
+            ledger[card_key] = head
+            journal_fn("repo_access_blocked", repo, number, head, reason=reason)
+    return f"blocked by GitHub repo-access failure ({reason})"
 
 
 def repo_root(repo):
@@ -93,6 +154,11 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
             ticket = read_json(["gh", "issue", "view", issue, "-R", repo, "--json", "state,labels"], fresh=True)
             if ticket.get("state") != "OPEN" or issue_held(ticket):
                 return f"skip {lkey}: ticket already held or closed"
+    if pr_number is not None and repo and (lkey.startswith(("fix:", "prereview-fix:", "continue:")) or merge_conflict):
+        from lane_fix import _block_repo_access
+        if blocked := _block_repo_access(repo, pr_number, expected_head or (pr or {}).get("headRefOid") or "",
+                                         message, ledger, alarms, DECISIONS_PATH, CFG, DRY, journal_event):
+            return f"skip {lkey}: {blocked}"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
         return f"skip {lkey}: conflict repair already queued" if merge_conflict else f"already done {lkey}"
@@ -475,6 +541,9 @@ def repo_builder_slot(repo, settings, queue_path, call, *, preview):
 
 
 def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
+    from lane_fix import _block_repo_access, _raise_owner_card
+    if blocked := _block_repo_access(repo, number, head, message, ledger, alarms, DECISIONS_PATH, CFG, DRY, journal_event):
+        return f"skip #{number}: {blocked}"
     key = f"continue:{repo}#{number}:{head}"
     retry = f"{key}:resend"
     second, dropped = receipts.get(retry), dropped_ledger_item(ledger.get(retry))
@@ -491,10 +560,11 @@ def retry_idle_fixer(repo, number, head, message, ledger, fix_key, receipts):
     if second or dropped:
         card = f"fix-idle:{repo}#{number}"
         if not DRY and ledger.get(card) != head:
-            item = {"id": f"lane-fix-idle-{CFG[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
+            item = {"id": f"lane-fix-idle-{CFG[repo]['key']}-{number}", "owner": alarms.OWNER_SESSION,
+                    "group": "Coordinator", "kind": "action",
                     "title": f"{repo}#{number} needs its owner to finish the fixes on {head[:8]}",
                     "why": "The replacement fixer ended or failed to launch before the PR head changed."}
-            if publish_decision(item) == "wrote":
+            if _raise_owner_card(alarms, DECISIONS_PATH, item):
                 ledger[card] = head
                 journal_event("fix_idle", repo, number, head, thread=thread_id)
         return f"#{number}: replacement fixer ended without a new head"

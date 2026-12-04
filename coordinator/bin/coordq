@@ -55,6 +55,7 @@ LIVE_STATUSES = ["running", "starting", "preparing", "queued"]
 # cap keeps its own list, so this does not change how many slots are used.
 LANE_STATUSES = LIVE_STATUSES + ["waiting"]
 MAX_ATTEMPTS = 3
+STALE_PR_REFUSAL = "refused: current PR is unreadable, closed or draft"
 PROVIDER_BLOCK_SECONDS = 3600
 RATE_LIMIT_COOLDOWN_SECONDS = 120
 RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "rate-limit", "rate limited", "too many requests",
@@ -1106,7 +1107,7 @@ def call(tool, args, rules=None, project=None, *, runner=None):
         except (GhReadError, ValueError, OSError, gh_gateway.ApiBudgetExhausted):
             return 1, "refused: could not read the current PR and reviewer login"
         if not isinstance(current, dict) or current.get("state") != "open" or current.get("draft"):
-            return 1, "refused: current PR is unreadable, closed or draft"
+            return 1, STALE_PR_REFUSAL
         if not isinstance(current.get("head"), dict) or current["head"].get("sha") != ids["head"]:
             return 1, "refused: review PR head changed while queued"
         args["workspaceStrategy"] = review_workspace(pr["base"]["sha"])
@@ -2073,6 +2074,22 @@ def _drain_loop(q_lock):
             queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
                 set_action_key_state(queue, item["actionKey"], "queued", item_id)
+            refused_args = (refused_step or item).get("args") or {}
+            refused_req = refused_args.get("clientRequestId") or request_id or ""
+            if (out.strip() == STALE_PR_REFUSAL
+                    and (refused_args.get("taskType") == "review"
+                         or refused_req.startswith(("gate:", "prereview:", "review:", "vote:")))):
+                item["attempts"] = item.get("attempts", 0) + 1
+                item["last_error"] = out[:200]
+                queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
+                queue.setdefault("failed", []).append(item)
+                release_action_key(queue, item)
+                save(queue)
+                log(f"DROPPED #{item['id']} after {item['attempts']} attempts: {out[:200]}")
+                journal_item("dropped", item, tries=item["attempts"], error=out[:200])
+                if _drain_expired():
+                    return
+                continue
             if re.match(r"(?:t3 call \w+|amp \S+|dispatch step) timed out", out):
                 deferred.add(item_id)
                 save(queue)

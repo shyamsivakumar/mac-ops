@@ -211,6 +211,32 @@ class LaunchRefusalProof(unittest.TestCase):
         self.assertTrue(all(coordq.model_list.vendor_of(model) != "openai" for model in reviewers))
         self.assertEqual(coordq.load()["items"], [])
 
+    def test_stale_pr_review_refusal_drops_on_first_attempt(self):
+        head = "a" * 40
+        model = {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}
+        for prefix in ("gate", "prereview", "review", "vote"):
+            with self.subTest(prefix=prefix):
+                coordq.save({"next": 2, "items": [], "failed": []})
+                self.events.reset_mock()
+                self.enqueue(args={
+                    "taskType": "review",
+                    "title": f"{prefix} #1869",
+                    "clientRequestId": f"{prefix}:shyamsivakumar/mac-ops#1869:{head}",
+                    "modelSelection": model,
+                    "message": "review fixture",
+                })
+                calls = self.drain(NOW, lambda *args: (1, coordq.STALE_PR_REFUSAL))
+                self.assertEqual(len(calls), 1)
+                queue = coordq.load()
+                self.assertEqual(queue["items"], [])
+                self.assertEqual(len(queue["failed"]), 1)
+                self.assertEqual(queue["failed"][0]["attempts"], 1)
+                self.assertEqual(queue["failed"][0]["last_error"], coordq.STALE_PR_REFUSAL)
+                self.assertNotIn("gateInfrastructure", queue)
+                dropped = [e for e in self.events.call_args_list if e.args[0] == "dropped"]
+                self.assertEqual(len(dropped), 1)
+                self.assertEqual(dropped[0].kwargs["tries"], 1)
+
 
 class LearnedRouteProof(unittest.TestCase):
     def setUp(self):
