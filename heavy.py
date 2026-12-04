@@ -373,7 +373,7 @@ def host_config_path() -> Path:
     return Path(__file__).resolve().parent / CONFIG_NAME
 
 
-def read_installed_config(path: Path) -> Optional[Dict[str, Any]]:
+def read_installed_config(path: Path, *, max_bytes: int = 4096) -> Optional[Dict[str, Any]]:
     """Return the installed configuration, or None when it cannot be trusted.
 
     The file is opened without following a final symlink and without waiting
@@ -399,13 +399,13 @@ def read_installed_config(path: Path) -> Optional[Dict[str, Any]]:
             return None
         with os.fdopen(fd, "rb") as handle:
             fd = None
-            raw = handle.read(4097)
+            raw = handle.read(max_bytes + 1)
     except OSError:
         return None
     finally:
         if fd is not None:
             os.close(fd)
-    if len(raw) > 4096:
+    if len(raw) > max_bytes:
         return None
     try:
         value = json.loads(raw.decode("utf-8"))
@@ -3662,6 +3662,67 @@ def _watchdog_main(job_id: str) -> int:
     return watchdog_loop(job_id, Registry(state_directory()))
 
 
+def _ios_repositories():
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    paths = (home / ".coordinator/tickets.json",
+             Path(__file__).resolve().parent / "coordinator/config/tickets.json",
+             home / "Code/mac-ops/coordinator/config/tickets.json")
+    ios = set()
+    for path in paths:
+        repos = (read_installed_config(path, max_bytes=256 * 1024) or {}).get("repos")
+        if isinstance(repos, dict):
+            ios.update(name.casefold() for name, row in repos.items()
+                       if isinstance(row, dict) and row.get("platform") == "ios")
+    return ios
+
+
+def _github_repo_at(path: Path) -> Optional[str]:
+    try:
+        git = subprocess.run(
+            ["/usr/bin/git", "-C", str(path), "config", "--local", "--get", "remote.origin.url"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+            errors="replace", timeout=NATIVE_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.fullmatch(
+        r"(?:https?://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", git.stdout.strip(), re.I,
+    ) if git.returncode == 0 else None
+    return match[1].casefold() if match else None
+
+
+def _require_ios_build_host(argv: Sequence[str]) -> None:
+    if not argv:
+        return
+    if Path(argv[0]).name == "xcrun":
+        argv = argv[1:]
+        options = dict.fromkeys(("-v", "--verbose", "-l", "--log", "-r", "--run",
+                                 "-n", "--no-cache", "-k", "--kill-cache"), 1)
+        options.update(dict.fromkeys(("--sdk", "--toolchain"), 2))
+        while argv and argv[0] in options:
+            argv = argv[options[argv[0]]:]
+    if not argv:
+        return
+    tool, args = Path(argv[0]).name, argv[1:]
+    simctl_args = args[2:] if args[:1] == ["--set"] else args
+    if tool not in ("xcodebuild", "altool") and not (tool == "simctl" and simctl_args[:1] == ["boot"]):
+        return
+    checkouts = [Path.cwd()]
+    if tool == "xcodebuild":
+        checkouts.extend(Path(args[index + 1]).expanduser().resolve().parent for index, flag in enumerate(args[:-1])
+                         if flag in ("-project", "-workspace"))
+    ios = _ios_repositories()
+    if not any(_github_repo_at(path) in ios for path in dict.fromkeys(checkouts)):
+        return
+    try:
+        chip = _run_native(("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string")).strip()
+    except TelemetryError:
+        chip = ""
+    if not re.fullmatch(r"Apple M1(?: (?:Pro|Max|Ultra))?", chip):
+        raise HeavyError("iOS builds run on the M1")
+
+
 def _project_build_args(
     argv: Sequence[str], cwd: str
 ) -> Tuple[List[str], Optional[str]]:
@@ -3829,6 +3890,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         role = "deploy" if role_flag == "--deploy" else "review" if role_flag == "--review" or environment_role == "review" else "ordinary"
         if role_flag and arguments[:1] in (["status"], ["request-curtail"]):
             raise HeavyError("priority role requires a workload command")
+        _require_ios_build_host(arguments)
         registry = _safe_registry_for_cli()
         _reap_over_limit(registry)
         if arguments[:1] == ["status"]:

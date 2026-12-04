@@ -104,6 +104,41 @@ class IosPlacementTests(unittest.TestCase):
         self.assertEqual(launch.call_count, 2)
         self.assertEqual(self.refusals(), ["ios_runner_launch_failed"])
 
+    def test_repaired_runner_settings_release_the_same_request(self):
+        request = f"ticket:{IOS_REPO}#2:a1"
+        self.settings["repos"][IOS_REPO]["ampRunner"] = "builtin"
+        self.config.write_text(json.dumps(self.settings))
+        with patch.object(bridge.orb, "_run", return_value="https://ampcode.com/threads/T-repaired") as launch:
+            refusal = self.dispatch(IOS_REPO, request=request)
+            self.assertEqual(refusal[0], 1)
+            self.assertIn("needs the M1 runner", refusal[1])
+            launch.assert_not_called()
+            self.settings["repos"][IOS_REPO]["ampRunner"] = "m1"
+            self.config.write_text(json.dumps(self.settings))
+            started = self.dispatch(IOS_REPO, request=request)
+            self.assertTrue(started["thread"]["threadId"].startswith("runner:"))
+            launch.assert_called_once()
+        self.assertEqual(self.refusals(), ["ios_runner_invalid"])
+
+    def test_unreadable_config_refuses_registered_ios_before_any_launch(self):
+        self.config.write_text("{invalid JSON")
+        with patch.object(bridge.orb, "_run") as launch:
+            self.assertEqual(self.dispatch(IOS_REPO), (1, "cannot read repository launch settings"))
+            self.assertIsNone(self.dispatch("shyamsivakumar/mac-ops"))
+        launch.assert_not_called()
+        self.assertEqual(self.refusals(), ["launch_settings_unreadable"])
+
+    def test_missing_launch_receipt_keeps_a_managed_request_waiting(self):
+        request = f"ticket:{IOS_REPO}#3:a1"
+        with patch.object(bridge.orb, "_run", side_effect=bridge.orb.OrbError("launch receipt missing")) as launch:
+            initial = self.dispatch(IOS_REPO, request=request)
+            replay = self.dispatch(IOS_REPO, request=request)
+        self.assertEqual(initial, replay)
+        self.assertEqual(initial[0], 1)
+        self.assertIn("dispatch step timed out", initial[1])
+        launch.assert_called_once()
+        self.assertEqual(self.refusals(), ["ios_runner_launch_failed"])
+
     def test_mac_ops_keeps_local_placement(self):
         with patch.object(bridge, "_read_live_local", return_value=0), patch.object(
             bridge, "_read_load", return_value=0.0,
