@@ -606,6 +606,11 @@ def main() -> int:
         if not model_available(env):
             log(f"WAITING: none of {','.join(tick_models())} are available on the provider")
             return 75
+        import gh_gateway
+
+        report = gh_gateway.below_floor_report(gh_gateway.remaining_or_none(timeout=3))
+        if report:
+            log(report)
         code = run_tick(env, lock_fd)
         if code == 0 and os.environ.get("COORD_TICK_PRECHECK") == "on":
             try:
