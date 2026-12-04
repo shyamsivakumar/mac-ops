@@ -65,7 +65,7 @@ class ReplayTests(unittest.TestCase):
             try:
                 with redirect_stdout(io.StringIO()):
                     self.q.cmd_start(args)
-            except SystemExit as exc:
+            except SystemExit:
                 out = err.getvalue()
                 raise subprocess.CalledProcessError(1, cmd, output="", stderr=out) from None
         return "queued"

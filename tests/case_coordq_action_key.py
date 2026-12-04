@@ -181,7 +181,7 @@ class ActionKeyTests(unittest.TestCase):
                 patch.object(self.q, "call", return_value=(0, "{}")):
             self.q.drain()
         log = Path(self.tmp.name, "dispatch.log").read_text()
-        self.assertIn(f"started #1 t3_thread_send", log)
+        self.assertIn("started #1 t3_thread_send", log)
         self.assertIn(f"key {KEY}", log)
 
     def test_a_start_without_the_key_writes_no_key_in_the_log(self):
