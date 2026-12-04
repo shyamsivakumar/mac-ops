@@ -106,7 +106,7 @@ class Runner:
     def _records(self):
         spool = self.directory.with_name(self.directory.name + ".spool")
         if spool.is_file():
-            with closing(sqlite3.connect(f"{spool.as_uri()}?mode=ro", uri=True, timeout=2)) as db:
+            with closing(sqlite3.connect(f"{spool.as_uri()}?mode=ro", uri=True, timeout=30)) as db:
                 for (line,) in db.execute("SELECT line FROM pending"):
                     yield json.loads(line)
         yield from journal.recent_rows()
