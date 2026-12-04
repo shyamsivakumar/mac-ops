@@ -601,6 +601,11 @@ def main() -> int:
         if reason:
             log(f"skip: {reason}")
             return 0
+        import gh_gateway
+
+        report = gh_gateway.below_floor_report(gh_gateway.remaining_or_none(timeout=3))
+        if report:
+            log(report)
         log(f"overnight selftest: {tick_selftest()}")
         _LAST_MODEL_LIST[0] = None
         if not model_available(env):

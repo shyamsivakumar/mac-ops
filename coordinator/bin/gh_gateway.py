@@ -681,18 +681,52 @@ def _conditional_run(argv, timeout, caller_name=None):
     return subprocess.CompletedProcess(argv, result.returncode, body, result.stderr)
 
 
-def cached_login(directory, read):
-    """The authenticated login, read once and kept in `directory`.
+def _login_context():
+    host = os.environ.get("GH_HOST") or "github.com"
+    return [host, _hosts_account(host), _token_id(), os.environ.get("GH_CONFIG_DIR") or ""]
 
-    `read` is the caller's own lookup and runs only when no login is on disk."""
+
+def cached_login(directory, read):
+    """Keep the authenticated login for one day per current credential context."""
     login_file = Path(directory) / "gh-login"
     try:
-        login = login_file.read_text().strip()
+        login_file.parent.mkdir(parents=True, exist_ok=True)
+        lock = login_file.with_suffix(".lock").open("a")
     except OSError:
-        login = ""
-    if not login:
+        return read()
+    with lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            return read()
+        return _cached_login(login_file, read)
+
+
+def _cached_login(login_file, read):
+    identity = _login_context()
+    _, account, token, _ = identity
+    if not (account or token):
+        return read()
+    try:
+        with login_file.open(encoding="utf-8") as handle:
+            saved = handle.read().strip()
+            age = time.time() - os.fstat(handle.fileno()).st_mtime
+        if not 0 <= age < 86400:
+            saved = ""
+        if saved and saved == account and not token:
+            entry = {"identity": identity, "login": saved}
+        else:
+            entry = json.loads(saved) if saved else None
+    except (OSError, ValueError):
+        entry = None
+    login = entry.get("login") if isinstance(entry, dict) and entry.get("identity") == identity else None
+    hit = isinstance(login, str) and bool(login.strip())
+    if not hit:
         login = read()
-        _atomic_write(login_file, login)
+    if _login_context() != identity:
+        raise GhError("auth", "GitHub account changed while reading the login")
+    if not hit and isinstance(login, str) and login.strip():
+        _atomic_write(login_file, json.dumps({"identity": identity, "login": login}))
     return login
 
 
@@ -1461,6 +1495,39 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
         reason = str(exc) if type(exc) is RuntimeError else type(exc).__name__
         print(f"merge_watch: revert {sha} incomplete: {reason}", file=sys.stderr)
         return False
+
+def below_floor_report(remaining, *, now=None):
+    low = {resource: quota for resource, quota in (remaining or {}).items() if quota < floor()}
+    if not low:
+        return ""
+    now = time.time() if now is None else now
+    counts = {resource: defaultdict(int) for resource in low}
+    unavailable = []
+    for path in (USAGE_LOG.with_suffix(USAGE_LOG.suffix + ".1"), USAGE_LOG):
+        try:
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict) or row.get("cost") == 0:
+                        continue
+                    resource, ts, name = (row.get(k) for k in ("resource", "ts", "caller"))
+                    if (isinstance(resource, str) and resource in counts and type(ts) in (int, float)
+                            and now - 3600 <= ts <= now and isinstance(name, str) and name):
+                        counts[resource][name] += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unavailable.append(path.name)
+    report = {resource: {"remaining": quota,
+                         "paid_calls": sorted(counts[resource].items(), key=lambda pair: (-pair[1], pair[0]))[:3]}
+              for resource, quota in low.items()}
+    if unavailable:
+        report["unreadable_logs"] = unavailable
+    return "GitHub callers below the API floor " + json.dumps(report)
+
 
 def usage_rows(hours, now=None, by="caller"):
     """Count paid calls per hour and caller (or per route) over the last `hours` hours.
