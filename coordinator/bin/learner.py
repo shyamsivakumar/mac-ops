@@ -1,10 +1,18 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import combinations
+import re
 
 VERSION = 1
 DAY = 86400
 SLOW = 600
+TICK = 1800
+BLOCKER = re.compile(r"[\w.-]+/[\w.-]+#\d+|#\d+")
+PATHS = (re.compile(r"overlaps #\d+ on (.+)"), re.compile(r"(.+?) held by "),
+         re.compile(r"hot file (\S+) is changed by open PR"))
+KINDS = (("review_queue", re.compile(r"open pull request #\d+ already references|a gate for this head is already recorded")),
+         ("dependency", re.compile(r"text blockers:|blocked by open")),
+         ("load", re.compile(r"maxBuilders=|builder admission is busy|every builder is blocked")))
 
 
 def _dated(rows):
@@ -108,3 +116,86 @@ def score(previous, rows):
             checked = {"count": count, "change": change, "met": change <= predicted["change"]}
         scored.append({**finding, "checked": checked})
     return scored
+
+
+def wait_reason(text):
+    """Classify a refusal or deferral text into a reason with its file, functions and blocker."""
+    body = re.sub(r"^(claims|refused): ", "", text)
+    file, functions = None, []
+    for pattern in PATHS:
+        if match := pattern.match(body):
+            file = match[1]
+            if file.startswith("coupled cell "):
+                reason = "coupled_cell"
+            elif "::" in file:
+                reason = "function_claim"
+                file, names = file.split("::", 1)
+                functions = names.split(",")
+            else:
+                reason = "file_claim"
+            break
+    else:
+        reason = next((kind for kind, pattern in KINDS if pattern.search(body)), "unknown")
+    blocker = BLOCKER.search(body)
+    return {"reason": reason, "file": file, "functions": functions,
+            "blocker": blocker[0] if blocker else None, "text": text}
+
+
+def _wait_text(row):
+    data = row["data"]
+    if row["event"] == "refused":
+        return data["reason"]
+    overlap = next((o for o in data["overlaps"] if isinstance(o, dict)), {})
+    return f"overlaps #{overlap.get('ref')} on {overlap.get('path')}"
+
+
+def tick(rows, *, now):
+    """Return the wait reason of each waiting ticket and the idle builder capacity in one tick window."""
+    latest, capacity = {}, None
+    for row in _dated(rows):
+        if not now - TICK < row["ts"] <= now:
+            continue
+        data = row.get("data") if isinstance(row.get("data"), dict) else {}
+        event = row.get("event")
+        if event == "builder_capacity" and type(data.get("max")) is int and type(data.get("live")) is int:
+            capacity = row
+        elif (event == "ticket_started"
+              or (event == "refused" and isinstance(data.get("reason"), str)
+                  and (row.get("ticket") or row.get("actor") == "coordq"))
+              or (event == "start_deferred" and isinstance(data.get("overlaps"), list))):
+            latest[f"{row.get('repo')}#{row.get('ticket') or row.get('pr')}"] = row
+    findings, loaded = [], []
+    for ref, row in latest.items():
+        if row["event"] == "ticket_started":
+            continue
+        found = wait_reason(_wait_text(row))
+        text = found.pop("text")
+        detail = " ".join(filter(None, [found["file"], ",".join(found["functions"]), found["blocker"]]))
+        loaded += [ref] * (found["reason"] == "load")
+        findings.append({"version": VERSION, "query": "wait", "evidence": [row["row_id"]],
+                         "lever": f"Clear {found['reason']} wait: {detail or text}", "frees": [ref],
+                         "predicted": {"metric": "waiting_tickets", "change": -1, "at": now, **found},
+                         "checked": None})
+    if capacity:
+        limit, live = capacity["data"]["max"], capacity["data"]["live"]
+        idle = max(0, limit - live)
+        findings.append({"version": VERSION, "query": "idle_capacity", "evidence": [capacity["row_id"]],
+                         "lever": f"Start {idle} more builders", "frees": sorted(loaded),
+                         "predicted": {"metric": "idle_builders", "change": -idle, "at": now,
+                                       "max": limit, "live": live, "idle": idle}, "checked": None})
+    return sorted(findings, key=lambda finding: (finding["query"], finding["frees"]))
+
+
+def summary(findings):
+    """Reduce tick findings to the fields journaled per tick."""
+    waiting = {f["frees"][0]: f["predicted"]["reason"] for f in findings if f["query"] == "wait"}
+    capacity = next((f["predicted"] for f in findings if f["query"] == "idle_capacity"), {})
+    return {"idle": capacity.get("idle"), "max": capacity.get("max"), "live": capacity.get("live"),
+            "waiting": waiting, "reasons": dict(Counter(waiting.values()))}
+
+
+def replay(rows, start, end):
+    """Run tick at each 30-minute boundary after start up to and including end."""
+    rows = list(rows)
+    first = int(start // TICK + 1) * TICK
+    return [(boundary, tick(rows, now=boundary)) for boundary in range(first, int(end // TICK) * TICK + 1, TICK)]

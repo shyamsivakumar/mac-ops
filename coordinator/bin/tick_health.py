@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import journal
+import learner
 from coord_logs import redact
 from status_line import read_journal
 
@@ -379,6 +380,7 @@ REFUSAL_HISTORY = 24 * 3600
 DRIVE_LOG = Path(".local/state/harness-loop/drive.log")
 DRIVE_HEADER = re.compile(r"=== ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)")
 DRIVE_START = re.compile(r"ticket #([1-9]\d*)[: ].*?\brefused: (.+)")
+DRIVE_LOAD = re.compile(r"load .*: starting up to (\d+) live builders; (\d+) live")
 DRIVE_PR = re.compile(r"#([1-9]\d*) [a-f0-9]{7,40}: (.*)")
 DISPATCH_REFUSAL = re.compile(
     r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) refill refused "
@@ -401,8 +403,12 @@ def drive_refusals(lines, *, captured_at, cutoff):
             following = stamp
             if stamp.timestamp() <= cutoff:
                 break
-            rows.extend(dict(row, ts=stamp.timestamp()) for row in pending)
+            rows.extend(dict(row, ts=stamp.timestamp(), row_id=f"drive.log:{int(stamp.timestamp())}:{index}")
+                        for index, row in enumerate(pending))
             pending.clear()
+            continue
+        if match := DRIVE_LOAD.search(line):
+            pending.append({"event": "builder_capacity", "data": dict(zip(("max", "live"), map(int, match.groups())))})
             continue
         if match := DRIVE_START.fullmatch(line.strip()):
             number, reason = match.groups()
@@ -434,7 +440,7 @@ def dispatch_refusals(lines):
             except (ValueError, OverflowError, OSError):
                 continue
             yield {"event": "refused", "ts": ts, "repo": repo, "ticket": number,
-                   "data": {"reason": reason}}
+                   "row_id": f"dispatch.log:{stamp}:{repo}#{number}", "data": {"reason": reason}}
 
 
 def refusal_spikes(rows, *, now=None):
@@ -472,9 +478,16 @@ def refusal_spikes(rows, *, now=None):
     return alerts
 
 
+def learner_record(rows, now):
+    if os.environ.get("COORD_LEARNER") == "off":
+        return
+    boundary = now - now % learner.TICK
+    if not any(row.get("event") == "learner_tick" and (row.get("data") or {}).get("boundary") == boundary for row in rows):
+        journal.emit("learner_tick", "tick_health", version=learner.VERSION, boundary=boundary,
+                     **learner.summary(learner.tick(rows, now=now)))
+
+
 def refusal_alarm(now=None):
-    if os.environ.get("COORD_REFUSAL_SPIKES") == "off":
-        return ""
     now = time.time() if now is None else now
     warnings, log_rows = [], []
     queue_dir = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")))
@@ -498,6 +511,9 @@ def refusal_alarm(now=None):
     rows, unreadable = read_journal(directory, now - REFUSAL_HISTORY, now)
     if unreadable:
         warnings.append("ALARM: refusal journal unreadable")
+    learner_record([*log_rows, *rows], now)
+    if os.environ.get("COORD_REFUSAL_SPIKES") == "off":
+        return ""
     alerts = [
         f"ALARM: refusal spike: {hit['reason']} ({hit['window_count']} in 30 min, "
         f"{hit['count']} in episode): {', '.join(hit['window_tickets'])}"
