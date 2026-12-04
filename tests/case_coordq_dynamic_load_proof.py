@@ -27,9 +27,9 @@ def _load_coordq():
 def _catalog_with_caps():
     data = json.loads(SEED.read_text())
     for entry in data["build"]:
-        entry["maxConcurrent"] = 3 if entry["id"] == "router" else 2
+        entry["maxConcurrent"] = 3 if entry["id"] == "neon" else 2
     for entry in data["fix"]:
-        entry["maxConcurrent"] = 3 if entry["id"] == "router" else 2
+        entry["maxConcurrent"] = 3 if entry["id"] == "neon" else 2
     return data
 
 
@@ -58,24 +58,26 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertFalse(self.q.rate_limit_failure({"error": "429"}))
 
     def test_with_model_and_rebalance_spread_load_and_respect_explicit_selection(self):
+        neon = {"instanceId": "antigravity", "model": "gemini-4-neon"}
         # Unpinned standard launch spreads across subscriptions using active_counts.
-        resolved, refusal = self.q.with_model({"taskType": "standard"}, active_counts={"router:standard": 1})
+        resolved, refusal = self.q.with_model({"taskType": "standard"}, active_counts={"antigravity:gemini-4-neon": 1})
         self.assertIsNone(refusal)
         self.assertEqual(resolved["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
-        # Explicit routes stay pinned while automatic routing spreads load.
-        pinned = {"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}}
-        self.assertEqual(self.q.rebalance_launch_args(pinned, {"router:standard": 3, "cursor:default": 0}), pinned)
-        rebalanced = self.q.rebalance_launch_args({"taskType": "standard"}, {"router:standard": 3, "cursor:default": 0})
+        # Retired router:task/standard resolves cleanly to Neon (or spreads when Neon is busy).
+        retired_res, retired_ref = self.q.with_model({"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}})
+        self.assertIsNone(retired_ref)
+        self.assertEqual(retired_res["modelSelection"], neon)
+
+        # Explicit active routes stay pinned while automatic routing spreads load.
+        pinned = {"taskType": "standard", "modelSelection": neon}
+        self.assertEqual(self.q.rebalance_launch_args(pinned, {"antigravity:gemini-4-neon": 3, "cursor:default": 0}), pinned)
+        rebalanced = self.q.rebalance_launch_args({"taskType": "standard"}, {"antigravity:gemini-4-neon": 3, "cursor:default": 0})
         self.assertEqual(rebalanced["modelSelection"], {"instanceId": "cursor", "model": "default"})
 
         # MO-1447: explicit selection blocked in providers-blocked.json is refused (returns None), while model-less picks healthy.
-        for ident in models.selection_identities({"instanceId": "router", "model": "task/standard"}, "build"):
-            models.cool_provider(models.selection_of(ident), reason="service_overloaded")
-        self.assertIsNone(self.q.rebalance_launch_args(
-            {"taskType": "standard", "modelSelection": {"instanceId": "router", "model": "task/standard"}},
-            {},
-        ))
+        models.cool_provider(neon, reason="service_overloaded")
+        self.assertIsNone(self.q.rebalance_launch_args(pinned, {}))
         self.assertEqual(self.q.rebalance_launch_args({"taskType": "standard"}, {})["modelSelection"],
                          {"instanceId": "cursor", "model": "default"})
 
@@ -106,6 +108,7 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         )
 
     def test_drain_cools_overloaded_build_and_falls_back_to_next_subscription(self):
+        neon = {"instanceId": "antigravity", "model": "gemini-4-neon"}
         queue_file = self.dir / "queue.json"
         queue_file.write_text(json.dumps({
             "nextId": 2,
@@ -119,7 +122,7 @@ class CoordqDynamicLoadTest(unittest.TestCase):
                     "taskType": "standard",
                     "title": "AT-121 build",
                     "message": "implement feature",
-                    "modelSelection": {"instanceId": "router", "model": "task/standard"},
+                    "modelSelection": neon,
                 },
             }],
             "reserved": {},
@@ -133,7 +136,7 @@ class CoordqDynamicLoadTest(unittest.TestCase):
             if tool == "t3_thread_launch":
                 sel = args.get("modelSelection")
                 launched.append(sel)
-                if sel["instanceId"] == "router":
+                if sel["instanceId"] == "antigravity":
                     return 1, '429: {"message":"Service temporarily overloaded","code":"service_overloaded"}'
                 return 0, json.dumps({"thread": {"threadId": "t-cursor-1"}})
             return 0, "{}"
@@ -150,19 +153,19 @@ class CoordqDynamicLoadTest(unittest.TestCase):
         self.assertEqual(
             launched,
             [
-                {"instanceId": "router", "model": "task/standard"},
+                neon,
                 {"instanceId": "cursor", "model": "default"},
             ],
         )
         blocked = models.read_blocked_file(str(self.blocked_file))["blocked"]
-        for ident in models.selection_identities({"instanceId": "router", "model": "task/standard"}, "build"):
-            self.assertIn(ident, blocked)
-            self.assertTrue(blocked[ident]["cooldown"])
+        self.assertIn("antigravity:gemini-4-neon", blocked)
+        self.assertTrue(blocked["antigravity:gemini-4-neon"]["cooldown"])
 
     def test_probe_one_block_unblocks_cooled_morph_on_ok_and_backs_off_on_fail(self):
-        morph = {"instanceId": "pi", "model": "morph/morph-dsv41flash"}
-        # Due cooldown probe succeeds -> unblocks cleanly using morph/ prefix selection.
-        models.cool_provider(morph, now=1000, reason="service_overloaded")
+        # Stale pi:morph entries on disk are stripped and never probed.
+        self.blocked_file.write_text(json.dumps({"blocked": {
+            "pi:morph-dsv41flash": {"cooldown": True, "strikes": 1, "blocked_at": 900, "probe_after": 1000, "expires_at": 9999999999},
+        }}))
         seen_selections = []
 
         def ok_t3(tool, args, timeout=None):
@@ -181,11 +184,20 @@ class CoordqDynamicLoadTest(unittest.TestCase):
              patch.object(self.q, "t3_call", side_effect=ok_t3), \
              patch.object(self.q.journal, "emit"):
             self.q.probe_one_block()
-        self.assertEqual(seen_selections, [morph])
+        self.assertEqual(seen_selections, [])
+
+        neon = {"instanceId": "antigravity", "model": "gemini-4-neon"}
+        # Due cooldown probe succeeds -> unblocks cleanly.
+        models.cool_provider(neon, now=1000, reason="service_overloaded")
+        with patch.object(models.time, "time", return_value=1200), \
+             patch.object(self.q, "t3_call", side_effect=ok_t3), \
+             patch.object(self.q.journal, "emit"):
+            self.q.probe_one_block()
+        self.assertEqual(seen_selections, [neon])
         self.assertEqual(models.read_blocked_file(str(self.blocked_file))["blocked"], {})
 
         # Failed cooldown probe extends backoff (strikes 1 -> 2, probe_after +360s).
-        models.cool_provider(morph, now=2000, reason="service_overloaded")
+        models.cool_provider(neon, now=2000, reason="service_overloaded")
 
         def fail_t3(tool, args, timeout=None):
             if tool == "t3_thread_launch":
@@ -196,7 +208,7 @@ class CoordqDynamicLoadTest(unittest.TestCase):
              patch.object(self.q, "t3_call", side_effect=fail_t3), \
              patch.object(self.q.journal, "emit"):
             self.q.probe_one_block()
-        stored = models.read_blocked_file(str(self.blocked_file))["blocked"]["pi:morph-dsv41flash"]
+        stored = models.read_blocked_file(str(self.blocked_file))["blocked"]["antigravity:gemini-4-neon"]
         self.assertEqual(stored["strikes"], 2)
         self.assertEqual(stored["probe_after"], 2200 + 360)
 
@@ -206,7 +218,7 @@ class CoordqDynamicLoadTest(unittest.TestCase):
             models.identity(entry["selection"]): entry["maxConcurrent"]
             for entry in models.in_order("build", task_type="standard")
         }
-        pinned_args = {"taskType": "standard", "modelSelection": {"instanceId": "pi", "model": "task/standard"}}
+        pinned_args = {"taskType": "standard", "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"}}
         unpinned_args = {"taskType": "standard"}
         self.assertEqual(self.q.rebalance_launch_args(pinned_args, active), pinned_args)
         self.assertIsNotNone(self.q.rebalance_launch_args(unpinned_args, active))

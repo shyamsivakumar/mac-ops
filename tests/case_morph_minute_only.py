@@ -20,12 +20,13 @@ class MorphMinuteOnly(unittest.TestCase):
         return calls
 
     def test_morph_daily_message_blocks_until_its_reported_reset(self):
-        # Replaced rule (Coder/Shyam, 2026-12-02): Morph now has a daily spend limit, learned from the refusal.
-        for sel in ({"instanceId": "morph", "model": "morph/morph-kimik31"}, {"instanceId": "router", "model": "task/standard"},
-                    {"instanceId": "pi", "model": "morph-dsv41flash"}):
-            secs = self.blocked_for(sel, DAILY)
-            self.assertEqual(len(secs), 1, sel)
-            self.assertGreater(secs[0], coordq.RATE_LIMIT_COOLDOWN_SECONDS + 1, sel)
+        # Morph is retired: block_failed_provider ignores retired Morph selections instead of writing stale blocks.
+        for sel in ({"instanceId": "morph", "model": "morph/morph-kimik31"}, {"instanceId": "pi", "model": "morph-dsv41flash"}):
+            self.assertEqual(self.blocked_for(sel, DAILY), [], sel)
+        # Active providers still learn the reported reset from daily refusals.
+        secs = self.blocked_for({"instanceId": "antigravity", "model": "gemini-4-neon"}, DAILY)
+        self.assertEqual(len(secs), 1)
+        self.assertGreater(secs[0], coordq.RATE_LIMIT_COOLDOWN_SECONDS + 1)
 
     def test_other_providers_still_get_the_quota_block(self):
         secs = self.blocked_for({"instanceId": "openai-api", "model": "openai/gpt-6.2-sol"}, DAILY)
