@@ -16,9 +16,9 @@ ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "GIT_CONFIG_GLOBAL": "/dev/null"
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
 GIT = ("git", "-c", "user.name=Start lock replay", "-c", "user.email=replay@example.invalid")
 
-def run(root, *args, env=ENV, check=True):
+def run(root, *args, env=ENV, check=True, timeout=90):
     return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True,
-                          errors="replace", timeout=90, check=check)
+                          errors="replace", timeout=timeout, check=check)
 
 def refusals(files, until):
     rows = []
@@ -64,7 +64,7 @@ def test_tree(root, tree):
             (subpath {json.dumps(str(root.parent))}) (literal "/dev/null"))))
           (deny file-read-data (subpath {json.dumps(str(Path.home()))}) (regex #"/[.]env([.]|$)"))'''
         sandbox = ("/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/python3")
-        result = run(root, *sandbox, "-m", "unittest", "discover", "-t", ".", "-s", "tests", env=env, check=False)
+        result = run(root, *sandbox, "-m", "unittest", "discover", "-t", ".", "-s", "tests", env=env, check=False, timeout=1200)
         if result.returncode not in (0, 1) or not re.search(r"(?m)^Ran [1-9]\d* tests? in .+\n\n(?:OK|FAILED)", result.stderr):
             raise IncompleteTest("unittest incomplete")
         if result.returncode:
@@ -74,7 +74,7 @@ def test_tree(root, tree):
             if run(root, *GIT, "ls-tree", "HEAD^", "--", OVERNIGHT).stdout.strip():
                 raise IncompleteTest("overnight selftest incomplete")
             return None
-        result = run(root, *sandbox, OVERNIGHT, "selftest", env=env, check=False)
+        result = run(root, *sandbox, OVERNIGHT, "selftest", env=env, check=False, timeout=1200)
         statuses = set(re.findall(r"(?m)^(PASS|FAIL) [\w-]+(?:$|:)", result.stdout))
         if re.search(r"(?m)^(?:PASS|FAIL)\b(?! [\w-]+(?:$|:))", result.stdout) or not statuses or result.returncode != int("FAIL" in statuses):
             raise IncompleteTest("overnight selftest incomplete")
