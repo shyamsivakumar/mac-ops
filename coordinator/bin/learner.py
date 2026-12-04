@@ -124,6 +124,7 @@ def score(previous, rows):
 
 TICK = 30 * 60
 WAIT_AGE = 2 * TICK
+DEPARTURES = ("ticket_closed", "ticket_abandoned")
 TICKET = re.compile(r"[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*", re.ASCII)
 CLAIM = re.compile(
     r"overlaps #[1-9]\d* on (.+)|(.+?) held by .+|hot file (.+?) is changed by open PR #[1-9]\d*"
@@ -187,9 +188,18 @@ def wait_reason(text):
     return _wait_reasons(text)[0]
 
 
+def _closed_wait(reasons):
+    return (isinstance(reasons, list) and bool(reasons) and isinstance(reasons[0], dict)
+            and reasons[0].get("reason") == "closed_issue")
+
+
+def _evidence(row):
+    row_id = row.get("row_id")
+    return row_id if isinstance(row_id, str) and row_id else "sha256:" + sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
 def _finding(query, row, frees, predicted):
-    evidence = row.get("row_id") or "sha256:" + sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
-    return {"version": VERSION, "query": query, "evidence": [evidence], "lever": None,
+    return {"version": VERSION, "query": query, "evidence": [_evidence(row)], "lever": None,
             "frees": frees, "predicted": predicted, "checked": None}
 
 
@@ -198,7 +208,6 @@ def _snapshot(rows, now):
                and now - WAIT_AGE < r["ts"] <= now and isinstance(r.get("data"), dict))
     waiting, activity, capacity = {}, [], None
     lifecycle = {"enqueued": "ready", "launched": "start", "dropped": "queue_exit"}
-    departures = ("ticket_closed", "ticket_abandoned")
     for row in sorted(current, key=lambda r: r["ts"]):
         event, data = row.get("event"), row["data"]
         repo, ticket = row.get("repo"), row.get("ticket")
@@ -208,14 +217,14 @@ def _snapshot(rows, now):
             continue
         ref = f"{repo}#{ticket}"
         reasons = _wait_reasons(str(data.get("reason") or "")) if event == "refused" else []
-        if reasons and reasons[0]["reason"] == "closed_issue":
+        if _closed_wait(reasons):
             event = "ticket_closed"
-        query = "queue_exit" if event in departures else None
+        query = "queue_exit" if event in DEPARTURES else None
         if isinstance(event, str) and row.get("kind") == "build":
             query = lifecycle.get(event, query)
         if query and row["ts"] > now - TICK:
             activity.append(_finding(query, row, [ref], {"metric": "ready_tickets", "change": 0}))
-        if event in (*departures, "ticket_started", "merged", "partial_merged") or (
+        if event in (*DEPARTURES, "ticket_started", "merged", "partial_merged") or (
             event == "launched" and row.get("kind") == "build"):
             waiting.pop(ref, None)
         elif event == "start_deferred":
@@ -363,11 +372,35 @@ def _assess(ticks):
     return results
 
 
+def _source_activity(rows, now):
+    closed_evidence, ready_at, departed_at = set(), {}, {}
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or type(ts := row.get("ts")) not in (int, float) or not ts <= now:
+            continue
+        event, data = row.get("event"), row.get("data")
+        if event not in ("enqueued", "refused", *DEPARTURES) or not isinstance(data, dict):
+            continue
+        repo, ticket = row.get("repo"), row.get("ticket")
+        if not isinstance(repo, str) or not re.fullmatch(r"[1-9][0-9]*", str(ticket)):
+            continue
+        stamp = (ts, index)
+        if event == "enqueued" and row.get("kind") == "build":
+            ready_at[_evidence(row)] = stamp
+        refused_closed = event == "refused" and _closed_wait(_wait_reasons(str(data.get("reason") or "")))
+        if refused_closed:
+            closed_evidence.add(_evidence(row))
+        if refused_closed or event in DEPARTURES:
+            ref = f"{repo}#{ticket}"
+            departed_at[ref] = max(stamp, departed_at.get(ref, stamp))
+    return closed_evidence, ready_at, departed_at
+
+
 def tick(rows, *, now=None):
     now = time.time() if now is None else now
     boundary = int(now // TICK) * TICK
     rows = tuple(rows)
     history = {}
+    closed_evidence, ready_at, departed_at = _source_activity(rows, now)
     for row in rows:
         if not isinstance(row, dict) or row.get("event") != "learner_tick" or not isinstance(data := row.get("data"), dict):
             continue
@@ -377,10 +410,18 @@ def tick(rows, *, now=None):
             and f["version"] == VERSION and isinstance(f["predicted"], dict) for f in findings
         ):
             history[at] = []
+            recorded_at = row.get("ts", at)
+            fallback = (recorded_at if type(recorded_at) in (int, float) and at <= recorded_at <= now else at, float("inf"))
             for finding in findings:
-                reasons = finding["predicted"].get("reasons")
-                if (finding["query"] == "wait" and isinstance(reasons, list) and reasons
-                        and isinstance(reasons[0], dict) and reasons[0].get("reason") == "closed_issue"):
-                    finding = {**finding, "query": "queue_exit"}
+                evidence = finding["evidence"]
+                source = next((rid for rid in evidence if isinstance(rid, str)), None) if isinstance(evidence, list) else None
+                if finding["query"] == "wait" and (
+                    source in closed_evidence or _closed_wait(finding["predicted"].get("reasons"))
+                ):
+                    continue
+                tickets = finding["frees"]
+                if finding["query"] == "ready" and isinstance(tickets, list) and tickets and isinstance(tickets[0], str):
+                    if (closed := departed_at.get(tickets[0])) and ready_at.get(source, fallback) <= closed:
+                        continue
                 history[at].append(finding)
     return _assess([*sorted(history.items()), (boundary, _snapshot(rows, now))])

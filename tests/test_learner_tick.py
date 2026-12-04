@@ -192,3 +192,45 @@ class FastLearnerTest(unittest.TestCase):
                 "data": {"reason": "blocked by open #9"}}
         findings = learner.tick([receipt, wait, {**capacity, "ts": 3590}], now=3600)
         self.assertFalse(any(f["query"] == "top_lever" for f in findings))
+
+    def test_live_tick_checks_the_original_reason_for_older_receipts(self):
+        capacity = {"event": "builder_capacity", "data": {"max": 6, "live": 3}}
+        close = {"repo": "owner/repo", "ticket": 1, "event": "refused", "ts": 1700,
+                 "data": {"reason": "issue is closed; text blockers: #9 is open"}, "row_id": "journal:7"}
+        wait = {**close, "ticket": 2, "ts": 3500, "data": {"reason": "blocked by open #9"}, "row_id": "journal:8"}
+        for reason, tickets in (("dependency", ["owner/repo#1"]), ("unknown", ["owner/repo#1"]), ("closed_issue", [])):
+            with self.subTest(reason=reason):
+                legacy = learner.tick([{**capacity, "ts": 1790}], now=1800)
+                legacy.append({
+                    "version": learner.VERSION, "query": "wait", "evidence": ["journal:7"], "lever": None,
+                    "frees": tickets, "checked": None, "predicted": {"reasons": [{"reason": reason, "blockers": []}]},
+                })
+                receipt = {"event": "learner_tick", "ts": 1810, "data": {"boundary": 1800, "findings": legacy}}
+                findings = learner.tick([close, receipt, wait, {**capacity, "ts": 3590}], now=3600)
+                self.assertFalse(any(f["query"] == "top_lever" for f in findings))
+
+    def test_live_liveness_orders_departures_and_reopening_by_source(self):
+        subject = {"repo": "owner/repo", "ticket": 1}
+        ready = {**subject, "event": "enqueued", "kind": "build", "ts": 1600, "data": {}, "row_id": "journal:8"}
+        opened = learner.tick([ready], now=1800)
+        legacy = {
+            "version": learner.VERSION, "query": "wait", "evidence": ["journal:7"], "lever": None,
+            "frees": ["owner/repo#1"], "checked": None, "predicted": {"reasons": [{"reason": "closed_issue"}]},
+        }
+        for event, closed_at, expected_late in (
+            ("refused", 1500, ["owner/repo#1"]),
+            ("refused", 1700, []),
+            ("ticket_closed", 1700, []),
+            ("ticket_abandoned", 1700, []),
+            ("ticket_closed", 1850, []),
+        ):
+            with self.subTest(event=event, ts=closed_at):
+                closed = {**subject, "event": event, "ts": closed_at, "row_id": "journal:7",
+                          "data": {"reason": "issue is closed"}}
+                stale = [legacy] if event == "refused" else []
+                receipts = [{"event": "learner_tick", "ts": at + 100,
+                             "data": {"boundary": at, "findings": saved}}
+                            for at, saved in ((1800, stale + opened), (3600, stale))]
+                findings = learner.tick([ready, closed, *receipts], now=5500)
+                late = next((f["frees"] for f in findings if f["query"] == "liveness"), [])
+                self.assertEqual(late, expected_late)
