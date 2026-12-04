@@ -80,6 +80,10 @@ def runner_reads(read):
         yield
 
 
+def runner_reply(reply):
+    return runner_reads(lambda runner, handle=None, **options: reply)
+
+
 def exact(actual, expected):
     if actual != expected:
         raise AssertionError(f"expected {expected!r}, got {actual!r}")
@@ -194,22 +198,22 @@ def start_routing():
          patch.object(lane, "LANE_REPOS", [repos[1]]), patch.object(lane, "ORDER", {}), \
          patch.object(lane, "CFG", {repos[1]: {"projectId": "fixture", "key": "SRW"}}), \
          patch.object(lane, "recover_dead_runs"), patch.object(lane, "settle_merged_prs"), \
-         patch.object(lane, "t3", return_value={"threads": [{"title": "bot"}]}), \
+         runner_reply({"threads": [{"title": "bot"}]}), \
          patch.object(lane, "stall_receipts", return_value={}), \
          patch.object(lane, "run", run), patch.object(lane, "DRY", False):
         lane.run_pass({})
         for invalid in ({}, {"threads": None}, {"threads": {}}, {"threads": [None]}, {"threads": [{}]}):
             actions.clear()
-            with patch.object(lane, "busy", return_value="unknown"), patch.object(lane, "t3", return_value=invalid):
+            with patch.object(lane, "busy", return_value="unknown"), runner_reply(invalid):
                 lane.run_pass({})
             exact(actions, [])
-        with patch.object(lane, "t3", return_value={"threads": [{"title": "bot"}]}):
+        with runner_reply({"threads": [{"title": "bot"}]}):
             lane.run_pass({})
     exact(actions, [["ticket", "start", f"{repos[1]}#11", "--dry-run"],
                     ["ticket", "start", f"{repos[1]}#11"]])
     with patch.object(lane, "SNAPSHOT", {"repos": {repos[0]: {"issues": [{"number": 9, "labels": []}], "prs": []}}}), \
          patch("builtins.open", __import__("unittest.mock", fromlist=["mock_open"]).mock_open(read_data=json.dumps({f"ticket:{repos[0]}#9:a1": "dead"}))), \
-         patch.object(lane, "t3", return_value={}), patch.object(lane, "DRY", True):
+         runner_reply({}), patch.object(lane, "DRY", True):
         result = lane.unstick(repos[0], {})
         exact(result, "DRY start #9")
         actions.clear()
@@ -4257,7 +4261,7 @@ def stall():
          patch.object(lane, "board_snapshot", return_value=snapshot), \
          patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
          patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-         patch.object(lane, "busy", return_value=""), patch.object(lane, "t3", return_value={}), \
+         patch.object(lane, "busy", return_value=""), runner_reply({}), \
          patch.object(lane, "stall_receipts", return_value={}), \
          patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "DRY", False):
         lane.STALL_STATE = {}
@@ -4286,7 +4290,7 @@ def stall():
              patch.object(lane, "board_snapshot", return_value=snapshot), \
              patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
              patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-             patch.object(lane, "busy", return_value=live), patch.object(lane, "t3", return_value={}), \
+             patch.object(lane, "busy", return_value=live), runner_reply({}), \
              patch.object(lane, "stall_receipts", return_value={}), \
              patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "DRY", False):
             lane.STALL_STATE = {}
@@ -4306,7 +4310,7 @@ def stall():
          patch.object(lane, "board_snapshot", return_value=snapshot), \
          patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
          patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-         patch.object(lane, "busy", side_effect=timeout), patch.object(lane, "t3", return_value={}), \
+         patch.object(lane, "busy", side_effect=timeout), runner_reply({}), \
          patch.object(lane, "stall_receipts", return_value={}), \
          patch.object(lane, "start_next") as start, \
          patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "DRY", False):
@@ -4350,7 +4354,7 @@ def stall():
          patch.object(lane, "board_snapshot", side_effect=board), \
          patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
          patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-         patch.object(lane, "busy", return_value=""), patch.object(lane, "t3", return_value={}), \
+         patch.object(lane, "busy", return_value=""), runner_reply({}), \
          patch.object(lane, "stall_receipts", return_value={}), \
          patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "run", run), \
          patch.object(lane, "DRY", False):
@@ -4377,7 +4381,7 @@ def stall():
          patch.object(lane, "board_snapshot", side_effect=snapshot), \
          patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
          patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-         patch.object(lane, "busy", return_value=""), patch.object(lane, "t3", return_value={}), \
+         patch.object(lane, "busy", return_value=""), runner_reply({}), \
          patch.object(lane, "stall_receipts", return_value={}), \
          patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "DRY", False):
         for _ in range(4):
@@ -4393,7 +4397,7 @@ def stall():
          patch.object(lane, "board_snapshot", return_value=draft), \
          patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
          patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-         patch.object(lane, "busy", return_value=""), patch.object(lane, "t3", return_value={}), \
+         patch.object(lane, "busy", return_value=""), runner_reply({}), \
          patch.object(lane, "stall_receipts", return_value={}), \
          patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "DRY", False):
         lane.run_pass({})
@@ -4411,7 +4415,7 @@ def stall():
              patch.object(lane, "board_snapshot", return_value=board), \
              patch.object(lane, "LANE_REPOS", [repo]), patch.object(lane, "ORDER", {}), \
              patch.object(lane, "CFG", {repo: {"projectId": "fixture", "key": "MO"}}), \
-             patch.object(lane, "busy", return_value=""), patch.object(lane, "t3", return_value={}), \
+             patch.object(lane, "busy", return_value=""), runner_reply({}), \
              patch.object(lane, "stall_receipts", return_value={}), \
              patch.object(lane, "act_on_pr", act), patch.object(lane, "settle_merged_prs"), patch.object(lane, "DRY", False):
             for _ in range(3):
@@ -4437,7 +4441,7 @@ def stall():
     started = {f"ticket:{repo}#9:a1": "old"}
     cooling = {"cont:old": [dt.datetime.now(dt.timezone.utc).isoformat(), "receipt"]}
     with patch.object(lane, "SNAPSHOT", orphan), patch.object(lane, "DRY", True), \
-         patch.object(lane, "t3", return_value={}), \
+         runner_reply({}), \
          patch("builtins.open", mock_open(read_data=json.dumps(started))):
         exact(lane.unstick(repo, dict(cooling)), "DRY unstick [9]")
 
@@ -4448,11 +4452,11 @@ def stall():
         {"number": 8, "title": "bot repair", "labels": []},
         {"number": 9, "title": "bot repair", "labels": []}]}}}
     with patch.object(lane, "SNAPSHOT", fresh), patch.object(lane, "DRY", True), \
-         patch.object(lane, "t3", return_value={}), \
+         runner_reply({}), \
          patch("builtins.open", mock_open(read_data=json.dumps(started))):
         exact(lane.unstick(repo, dict(cooling)), "DRY unstick [9]")
     with patch.object(lane, "SNAPSHOT", fresh), patch.object(lane, "DRY", True), \
-         patch.object(lane, "t3", return_value={}), \
+         runner_reply({}), \
          patch("builtins.open", mock_open(read_data="{}")):
         exact(lane.unstick(repo, {}), "nothing ready")
 
