@@ -150,15 +150,18 @@ class LaneLaunchClaimProof(unittest.TestCase):
             try:
                 tool = cmd[cmd.index("--tool") + 1] if "--tool" in cmd else None
                 title = cmd[cmd.index("--title") + 1] if "--title" in cmd else None
-                self.q.cmd_start(Namespace(args=cmd[2], tool=tool, title=title, priority=800, claim=scope),
+                action_key = cmd[cmd.index("--action-key") + 1] if "--action-key" in cmd else None
+                self.q.cmd_start(Namespace(args=cmd[2], tool=tool, title=title, priority=800,
+                                           claim=scope, action_key=action_key),
                                  sync_drain=False)
             except SystemExit as exc:
                 return subprocess.CompletedProcess(cmd, exc.code, "", out.getvalue())
         return subprocess.CompletedProcess(cmd, 0, out.getvalue(), "")
 
-    def send(self, ledger, kind="fix", force_fresh=False):
+    def send(self, ledger, kind="fix", force_fresh=False, **kwargs):
         key = f"{kind}:{REPO}#20:{HEAD}"
-        return lane.send("builder", "repair", kind, ledger, key, repo=REPO, pr_number=20, force_fresh=force_fresh)
+        return lane.send("builder", "repair", kind, ledger, key, repo=REPO, pr_number=20,
+                         force_fresh=force_fresh, **kwargs)
 
     @contextlib.contextmanager
     def dispatcher(self, head=HEAD, base=BASE):
@@ -206,11 +209,46 @@ class LaneLaunchClaimProof(unittest.TestCase):
 
     def test_linked_ticket_claim_stays_held(self):
         original = claims.claim(f"{REPO}#18", [CONFLICT, "src/extra.py"], "ticket-builder", 3600, None)
-        for kind in ("fix", "check", "continue"):
+        for kind in ("fix", "continue"):
             with self.subTest(kind=kind):
                 self.assertIn("held by ticket-builder", self.send({}, kind=kind))
+        self.pr["mergeable"] = "CONFLICTING"
+        for label, extra in (("conflicting-pr-check", {}), ("conflict-check", {"merge_conflict": True})):
+            with self.subTest(kind=label):
+                self.assertIn("held by ticket-builder", self.send({}, kind="check", **extra))
         self.assertEqual(self.q.load()["items"], [])
         self.assertEqual(claims.live(), [original])
+
+    def test_non_conflict_check_ignores_other_pr_files_but_keeps_same_pr_lock(self):
+        other = claims.claim(f"{REPO}#18", [CONFLICT, "src/extra.py"], f"fix:{REPO}#18:{HEAD}", 3600, None)
+        self.pr["mergeable"] = "MERGEABLE"
+        self.assertIn("queued #", self.send({}, kind="check"))
+        with self.dispatcher() as (dispatch, status):
+            self.q.drain()
+            self.assertEqual(dispatch.call_count, 1)
+            live = {row["ticket"]: row for row in claims.live()}
+            self.assertEqual(set(live), {18, 20})
+            self.assertEqual(live[20]["data"]["files"], [])
+            # Running check on #20 does not block another PR touching #20's files.
+            claims.claim(f"{REPO}#21", ["src/one.py"], f"fix:{REPO}#21:{HEAD}", 3600, None, preview=True)
+            # Even after #18 releases, #20's check still blocks a competing fix on the same PR #20.
+            claims.release(other["data"]["claim_id"])
+            claims.claim(f"{REPO}#21", [CONFLICT], f"fix:{REPO}#21:{HEAD}", 3600, None, preview=True)
+            self.assertIn("queued #", self.send({}, kind="fix", force_fresh=True))
+            self.q.drain()
+            self.assertEqual(dispatch.call_count, 1)
+            self.assertIn(f"{REPO}#20 held by check:{REPO}#20:{HEAD}", self.q.load()["failed"][-1]["last_error"])
+            status.return_value = "completed"
+            self.q.drain()
+        self.assertEqual(claims.live(), [])
+        # Conversely, a live fix claim on the same PR #20 still blocks check on #20.
+        same = claims.claim(f"{REPO}#20", [CONFLICT], f"fix:{REPO}#20:{HEAD}", 3600, None)
+        self.assertIn("queued #", self.send({}, kind="check", force_fresh=True))
+        with self.dispatcher() as (dispatch, _):
+            self.q.drain()
+        dispatch.assert_not_called()
+        self.assertIn(f"{REPO}#20 held by fix:{REPO}#20:{HEAD}", self.q.load()["failed"][-1]["last_error"])
+        self.assertEqual(claims.live(), [same])
 
     def test_dispatch_rechecks_claim_when_files_become_held_in_queue(self):
         self.assertIn("queued #", self.send({}))
