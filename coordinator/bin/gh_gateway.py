@@ -1389,7 +1389,7 @@ def merge_pinned(repo, pr, head, report, *, dry_run=False):
     return f"merged {sha}" if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) else "refused: merge unconfirmed"
 
 
-def revert_merge(repo, sha, *, signal=None, before=None, after=None):
+def revert_merge(repo, sha, *, signal=None, before=None, after=None, observed_head=None):
     if repo != "shyamsivakumar/mac-ops" or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         return False
     branch = f"auto-revert-{sha}"
@@ -1445,6 +1445,8 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None):
             if sha.encode() not in git("rev-list", "--first-parent", base).splitlines():
                 raise RuntimeError("target is outside main's first-parent history")
             if not pr or pr["state"] == "OPEN":
+                if observed_head is not None and observed_head != base:
+                    raise RuntimeError("main moved since the regression was observed")
                 expected = reverted_tree(base)
                 pushed = bool(git("ls-remote", "--refs", "origin", ref))
                 if pushed:

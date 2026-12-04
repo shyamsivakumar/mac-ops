@@ -13,12 +13,15 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
+import hourly_selftest
 import journal
 import learner
+import tickets_config
 from coord_logs import redact
 from status_line import learner_notice, read_journal
 
 TICK_JOB = "dev.coordinator.tick"
+HEAL_REPO = "shyamsivakumar/mac-ops"
 HOLD_REASONS = ("loop code hold", "prompt hold")
 MERGED = ("merged", "merged_outside_lane")
 STOP_DAYS = 7 * 86400
@@ -582,7 +585,7 @@ def tick_alarm():
     )
 
 
-def merge_health_tick(rows, *, head, selftest, journal_write, pending, load):
+def merge_health_tick(rows, *, head, selftest, journal_write, pending, load, reported=()):
     """Build a tick receipt from one window of journal rows and measured health."""
     rows = rows if isinstance(rows, (list, tuple)) else None
     activity = {"gate_runs": False, "builder_starts": False}
@@ -610,9 +613,11 @@ def merge_health_tick(rows, *, head, selftest, journal_write, pending, load):
             signals[signal] = active
         else:
             signals[signal] = "idle" if demand is False else None
-    unreadable = [signal for signal, value in signals.items() if value is None]
+    unreadable = [signal for signal, value in signals.items() if value is None and signal not in reported]
     if unreadable:
-        journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable)
+        row = journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable)
+        if row and isinstance(reported, list):
+            reported.extend(unreadable)
     return {"event": "merge_health_tick", "ts": time.time(), "head": head, "data": signals}
 
 
@@ -685,3 +690,116 @@ def attribute_selftest_failure(checkout, baseline, head, failure):
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
     return None
+
+
+def _merge_selftest():
+    executable, _ = hourly_selftest.resolve_executable()
+    if executable is None:
+        return None, None
+    try:
+        result = subprocess.run([sys.executable, str(executable), "selftest"],
+                                capture_output=True, text=True, timeout=240)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None, None
+    lines = result.stdout.splitlines()
+    if result.returncode == 0 and len(lines) == len(hourly_selftest.EXPECTED) and set(lines) == {
+        f"PASS {name}" for name in hourly_selftest.EXPECTED
+    }:
+        return "PASS", None
+    failures = [line for line in lines if line.startswith("FAIL ")]
+    return ("FAIL", failures[0]) if result.returncode == 1 and failures else (None, None)
+
+
+def scheduled_merge_health(post_merge_watch, revert_merge, publish_card):
+    if os.environ.get("XPC_SERVICE_NAME") != TICK_JOB:
+        return
+    try:
+        config = tickets_config.load().get("repos", {}).get(HEAL_REPO, {})
+        enabled = config.get("healMerges", True)
+        if enabled is False:
+            return
+        if enabled is not True:
+            raise ValueError("healMerges must be a boolean")
+        path = Path.home() / ".local/state/mac-ops/merge-health.json"
+        _scheduled_merge_health(path, time.time(), post_merge_watch, revert_merge, publish_card)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        print(f"ALARM: merge health observation unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
+def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_card):
+    journal.installation_receipt.cache_clear()
+    receipt = journal.installation_receipt()
+    if not isinstance(receipt, dict):
+        raise ValueError("invalid installation receipt")
+    head, checkout, installed = (receipt.get(k) for k in ("source_sha", "checkout", "installed_at"))
+    if not (isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)
+            and isinstance(checkout, str) and Path(checkout).is_absolute()
+            and type(installed) in (int, float) and 0 < installed <= now):
+        raise ValueError("invalid installation receipt")
+    try:
+        state = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    last = state.get("last")
+    if last and last["ts"] >= now:
+        return
+    same_head = last and last["head"] == head
+    baseline = state.get("baseline") if same_head else last
+    samples = state.get("samples", []) if same_head else []
+    reported = state.get("reported", []) if same_head else []
+    if len(samples) < 2 or last["data"]["selftest"] is None:
+        selftest, failure = _merge_selftest()
+    else:
+        selftest, failure = {True: "PASS", False: "FAIL"}.get(last["data"]["selftest"]), None
+    journal.installation_receipt.cache_clear()
+    if journal.installation_receipt() != receipt:
+        return
+    cutoff = max(installed, last["ts"] if last else now - 1800)
+    rows, unreadable = read_journal(journal.journal_dir(), cutoff, now)
+    pending = {
+        "gate_runs": any(row["event"] == "gate_queued" for row in rows),
+        "builder_starts": any(row["event"] == "enqueued" and row.get("kind") == "build" for row in rows),
+    }
+    probe = journal.emit("merge_health_probe", "tick_health", repo=HEAL_REPO, head=head)
+    try:
+        load = os.getloadavg()[2]
+    except OSError:
+        load = None
+    sample = merge_health_tick(None if unreadable else rows, head=head, selftest=selftest,
+                               journal_write=bool(probe) and not probe.get("spooled"),
+                               pending=pending, load=load, reported=reported)
+    sample["ts"] = now
+    observing = len(samples) < 2
+    if observing:
+        samples.append(sample)
+    green = state.get("green")
+    window_green = state.get("window_green") if same_head else green
+    if selftest == "PASS":
+        green = head
+    elif green == head and selftest == "FAIL":
+        green = window_green
+    alarm = state.get("alarm") if same_head else None
+    if observing and baseline:
+        window = {"sha": head, "parent": baseline["head"], "ts": samples[0]["ts"]}
+        regressions = post_merge_watch([baseline, *samples], window)
+        if regressions and state.get("healed") != head:
+            ident = f"merge-health-{head[:12]}-MO-1741"
+            regression = next((r for r in regressions if r["signal"] == "selftest"), None)
+            culprit = attribute_selftest_failure(checkout, window_green, head, failure) if regression and failure else None
+            if culprit and revert_merge(HEAL_REPO, culprit, signal=regression["signal"],
+                                        before=regression["before"], after=regression["after"], observed_head=head):
+                state["healed"] = head
+                if alarm and publish_card(ident, "remove") == "wrote":
+                    alarm = False
+            elif not alarm:
+                signals = ", ".join(r["signal"] for r in regressions)
+                item = {"id": ident, "group": "Coordinator", "kind": "action",
+                        "title": f"Merge health needs review for {head[:12]}", "why": signals}
+                if publish_card(ident, "raise", item) == "wrote":
+                    alarm = True
+                    journal.emit("merge_health_needs_review", "tick_health", repo=HEAL_REPO, head=head, signals=signals)
+    hourly_selftest.save(path, dict(last=sample, baseline=baseline, samples=samples,
+                                     green=green, window_green=window_green, reported=reported,
+                                     alarm=alarm, healed=state.get("healed")))
