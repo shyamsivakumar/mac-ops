@@ -582,9 +582,13 @@ def read_dead_gate(queue, key, *, persist=False):
     if orb_bridge.is_amp_thread(thread_id):
         return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "", timeout=T3MCP_TIMEOUT, persist=persist)
     code, out = LiveRunner(_read_transport, None).read(thread_id, maxCharsPerItem=20000)
-    if not code:
-        return (thread_id, json.loads(out))
-    return (GATE_THREAD_MISSING, thread_id) if gate_thread_missing(out) else None
+    if code:
+        return (GATE_THREAD_MISSING, thread_id) if gate_thread_missing(out) else None
+    try:
+        report = json.loads(out)
+    except ValueError:
+        return None
+    return (thread_id, report) if isinstance(report, dict) else None
 
 
 def gate_label(state):
@@ -3777,6 +3781,8 @@ router_chain = model_list.router_chain
 
 
 def read_builder_thread(thread_id):
+    if thread_id is None:
+        raise RuntimeError("cannot read builder run")
     is_orb = orb_bridge.is_amp_thread(thread_id)
     thread, runs = {}, []
     if is_orb and orb_bridge.on():
