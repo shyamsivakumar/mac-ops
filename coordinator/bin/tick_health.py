@@ -1,3 +1,6 @@
+from collections import defaultdict
+from datetime import datetime, timedelta
+from itertools import chain
 import json
 import math
 import os
@@ -10,6 +13,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import journal
+from coord_logs import redact
 
 TICK_JOB = "dev.coordinator.tick"
 HOLD_REASONS = ("loop code hold", "prompt hold")
@@ -369,6 +373,110 @@ def stop_rules_alarm():
     )
 
 
+REFUSAL_WINDOW = 30 * 60
+REFUSAL_HISTORY = 24 * 3600
+DRIVE_LOG = Path(".local/state/harness-loop/drive.log")
+DRIVE_HEADER = re.compile(r"=== ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)")
+DRIVE_START = re.compile(r"ticket #([1-9]\d*)[: ].*?\brefused: (.+)")
+DRIVE_PR = re.compile(r"#([1-9]\d*) [a-f0-9]{7,40}: (.*)")
+REFUSAL_REF = re.compile(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", re.ASCII)
+REFUSAL_EVENTS = ("refused", "gate_skipped", "merge_held")
+
+
+def drive_refusals(lines, *, captured_at, cutoff):
+    following = datetime.fromtimestamp(captured_at)
+    rows, pending = [], []
+    for line in reversed(lines):
+        header = DRIVE_HEADER.fullmatch(line.strip())
+        if header:
+            hour, minute, second = map(int, header.groups())
+            stamp = following.replace(hour=hour, minute=minute, second=second, microsecond=0)
+            if stamp > following:
+                stamp -= timedelta(days=1)
+            following = stamp
+            if stamp.timestamp() <= cutoff:
+                break
+            rows.extend(dict(row, ts=stamp.timestamp()) for row in pending)
+            pending.clear()
+            continue
+        if match := DRIVE_START.fullmatch(line.strip()):
+            number, reason = match.groups()
+            subject = {"ticket": int(number)}
+            if line.rstrip().endswith(")") and "(refused: " in line:
+                reason = reason[:-1]
+        elif match := DRIVE_PR.fullmatch(line.strip()):
+            number, outcome = match.groups()
+            subject = {"pr": int(number)}
+            if outcome.startswith("PASS -> merge 1 "):
+                reason = outcome.removeprefix("PASS -> merge 1 ").split(" is not mergeable: ")[-1]
+            elif outcome == "no gate -> nothing queued":
+                reason = "nothing queued"
+            else:
+                continue
+        else:
+            continue
+        pending.append({"event": "refused", "repo": "shyamsivakumar/mac-ops",
+                        **subject, "data": {"reason": redact(reason)}})
+    return rows[::-1]
+
+
+def refusal_spikes(rows, *, now=None):
+    now = time.time() if now is None else now
+    groups = defaultdict(list)
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event") not in REFUSAL_EVENTS:
+            continue
+        ts, data = row.get("ts"), row.get("data")
+        if type(ts) not in (int, float) or not now - REFUSAL_HISTORY < ts <= now or not isinstance(data, dict):
+            continue
+        reason = data.get("reason")
+        ref = f"{row.get('repo')}#{row.get('ticket') or row.get('pr')}"
+        if not isinstance(reason, str) or not REFUSAL_REF.fullmatch(ref):
+            continue
+        reason = " ".join(redact(reason).split()).rstrip(".")
+        if re.fullmatch(r"needs exactly one stage label, found \d+", reason):
+            reason = "needs exactly one stage label"
+        if reason and reason.isprintable():
+            groups[reason].append((ts, ref))
+    alerts = []
+    for reason, hits in sorted(groups.items()):
+        end, episode, current = now, [], set()
+        for ts, ref in sorted(hits, reverse=True):
+            if end - ts >= REFUSAL_WINDOW:
+                break
+            if now - ts < REFUSAL_WINDOW:
+                current.add(ref)
+            end = ts
+            episode.append(ref)
+        if len(episode) > 20 or len(current) > 3:
+            alerts.append({"reason": reason, "count": len(episode), "tickets": sorted(set(episode))})
+    return alerts
+
+
+def refusal_alarm(now=None):
+    if os.environ.get("COORD_REFUSAL_SPIKES") == "off":
+        return ""
+    now = time.time() if now is None else now
+    warning, drive = "", []
+    try:
+        with (Path.home() / DRIVE_LOG).open("rb") as log:
+            source = os.fstat(log.fileno())
+            offset = max(0, source.st_size - (2 << 20))
+            log.seek(offset)
+            lines = log.read(source.st_size - offset).decode("utf-8", "replace").split("\n")
+            drive = drive_refusals(lines[bool(offset):-1], captured_at=source.st_mtime,
+                                   cutoff=now - REFUSAL_HISTORY)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        warning = "ALARM: refusal drive log unreadable"
+    alerts = refusal_spikes(chain(drive, journal.recent_rows(now)), now=now)
+    return "\n".join(filter(None, [warning, *(
+        f"ALARM: refusal spike: {hit['reason']} ({hit['count']} refusals): {', '.join(hit['tickets'])}"
+        for hit in alerts
+    )]))
+
+
 def tick_alarm():
     listing = ""
     try:
@@ -384,6 +492,7 @@ def tick_alarm():
             job_exit_alarms(listing),
             drift_alarm(),
             stop_rules_alarm(),
+            refusal_alarm(),
         )
         if part
     )
