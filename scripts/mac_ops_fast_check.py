@@ -314,7 +314,7 @@ HEAVY_MODULES = ("tests.test_install_coordinator", "tests.test_post_merge_heal",
                  "tests.test_tick_external_call_bounds", "tests.test_install_deny_rules",
                  "tests.test_revert_to_red_proof", "tests.test_locality_meter",
                  "tests.test_policy_gym_proof", "tests.test_ticket_section_headings",
-                 "tests.test_start_lock_replay", "tests.test_fast_check_quick",
+                 "tests.test_fast_check_quick",
                  "tests.test_merge_watch")
 
 
