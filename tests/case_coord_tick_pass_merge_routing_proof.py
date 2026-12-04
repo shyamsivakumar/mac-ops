@@ -224,7 +224,7 @@ class TestCoordTickPassMergeRouting(unittest.TestCase):
             with mock.patch.multiple(
                 mod,
                 LOG_PATH=log_path,
-                candidate_models=lambda _avail=None: ["morph/morph-dsv41flash"],
+                candidate_models=lambda _avail=None: ["antigravity-acp/gemini-4-neon"],
                 _run_once=lambda env, fd, model: (0, reply, ""),
                 deliver=lambda alerts, harness=None: delivered.append((alerts, harness)),
             ):
@@ -260,7 +260,7 @@ class TestCoordTickPassMergeRouting(unittest.TestCase):
                 end_group=lambda proc, grace=10: (reply, ""),
                 deliver=lambda alerts, harness=None: delivered.append((alerts, harness)),
             ), mock.patch.object(mod.subprocess, "Popen", return_value=FakeProc()):
-                code, _, _ = mod._run_once({}, 0, "morph/morph-dsv41flash")
+                code, _, _ = mod._run_once({}, 0, "antigravity-acp/gemini-4-neon")
             self.assertEqual(code, 124)
             self.assertEqual(
                 delivered,

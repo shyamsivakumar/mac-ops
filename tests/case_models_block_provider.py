@@ -84,10 +84,14 @@ class BlockProviderTest(unittest.TestCase):
         self.assertEqual(models.expiry({"until": "1970-01-01T00:02:40.500000000+00:00"}), 160.5)
 
     def test_a_router_route_block_is_known_and_blocks_the_router_entry(self):
-        self.file.write_text(json.dumps({"blocked": {"router:standard": {"expires_at": 4102444800}}}))
-        self.assertEqual(models.blocked_identities(), {"router:standard"})
-        self.assertTrue(models.entry_blocked(models.router_entry("build"), {"router:standard"}))
-        self.assertEqual(models.first_available("build", None, {"router:standard"}, "standard")["id"], "cursor")
+        self.file.write_text(json.dumps({"blocked": {
+            "router:standard": {"expires_at": 4102444800},
+            "pi:morph-dsv41flash": {"expires_at": 4102444800},
+            "antigravity:gemini-4-neon": {"expires_at": 4102444800},
+        }}))
+        self.assertEqual(models.blocked_identities(), {"antigravity:gemini-4-neon"})
+        self.assertIsNone(models.router_entry("build"))
+        self.assertEqual(models.first_available("build", None, {"antigravity:gemini-4-neon"}, "standard")["id"], "cursor")
 
     def test_a_block_on_another_instance_is_pruned(self):
         self.file.write_text(json.dumps({"blocked": {"other:gpt-6.2-sol": {"expires_at": 900}}}))
@@ -173,13 +177,13 @@ class RiskyRoutingOrderTest(unittest.TestCase):
     def test_risky_rca_design_hard_builds_lead_with_sol_max_then_neon(self):
         for task_type in ("risky", "rca", "design", "hard"):
             ordered = models.in_order("build", task_type=task_type)
-            self.assertEqual([e["id"] for e in ordered], ["sol", "neon", "opus", "router", "cursor"])
+            self.assertEqual([e["id"] for e in ordered], ["neon", "sol", "opus", "cursor"])
+            self.assertEqual(ordered[0]["selection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
+            self.assertEqual(ordered[0]["vendor"], "google")
             self.assertEqual(
-                ordered[0]["selection"],
+                ordered[1]["selection"],
                 {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]},
             )
-            self.assertEqual(ordered[1]["selection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
-            self.assertEqual(ordered[1]["vendor"], "google")
             self.assertEqual(ordered[2]["selection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
             self.assertEqual(ordered[2]["vendor"], "anthropic")
 
@@ -187,12 +191,13 @@ class RiskyRoutingOrderTest(unittest.TestCase):
         for task_type in ("standard", "chore", "quick", "ui", "research"):
             self.assertEqual(
                 [e["id"] for e in models.in_order("build", task_type=task_type)],
-                ["router", "cursor", "terra", "sonnet", "carbon"],
+                ["neon", "cursor", "terra", "sonnet", "carbon"],
             )
         for task_type in (None, "standard", "risky", "rca", "design", "hard", "fix"):
             ordered = models.in_order("fix", task_type=task_type)
-            self.assertEqual([e["id"] for e in ordered], ["sol-max", "router", "cursor", "sonnet", "carbon"])
-            self.assertEqual(ordered[0]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
+            self.assertEqual([e["id"] for e in ordered], ["neon", "sol-max", "cursor", "sonnet", "carbon"])
+            self.assertEqual(ordered[0]["selection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
+            self.assertEqual(ordered[1]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
         # The review catalog includes each eligible route.
         self.assertEqual(
             [e["id"] for e in models.entries("review")],
@@ -202,14 +207,15 @@ class RiskyRoutingOrderTest(unittest.TestCase):
             [e["id"] for e in models.reviewers(["gpt-6.2-sol"], blocked=set())],
             ["opus-api", "opus-sub", "neon"],
         )
-        for builder in ("gemini-4-neon", "morph/morph-kimik31", "grok-4.7"):
+        for builder in ("gemini-4-neon", "kimi-k3", "grok-4.7"):
             self.assertEqual(models.reviewers([builder], blocked=set())[0]["id"], "astra-api")
         for list_name in ("build", "fix"):
-            router = models.router_entry(list_name)
-            for chain in router["chains"].values():
-                self.assertEqual(chain, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
+            self.assertIsNone(models.router_entry(list_name))
+            for entry in models.entries(list_name):
+                self.assertNotIn("morph", str(entry).lower())
         for entry in models.entries("review"):
             self.assertNotIn("kimik31", str(entry).lower())
+            self.assertNotIn("morph", str(entry).lower())
         # No per-key rotation: every key gets Astra first, so Opus runs only as a fallback.
         seen_vendors = {
             models.reviewers([], blocked=set(), key=f"gate:o/r#{i}:head{i}")[0]["vendor"]

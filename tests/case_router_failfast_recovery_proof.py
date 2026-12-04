@@ -177,8 +177,9 @@ class RouterFailFastProofTests(unittest.TestCase):
         self.assertIn("LIMIT.test(errorMessage) || OVERLOADED.test(errorMessage)", once)
         self.assertIn("\tconst entry = picked?.entry;\n", once)
         self.assertNotIn("soonestRateLimited(name, ctx)", once)
-        self.assertIn("morph/morph-dsv41flash-1017:medium", once)
-        self.assertNotIn("morph/morph-kimik31", once)
+        self.assertIn("antigravity-acp/gemini-4-neon:medium", once)
+        self.assertIn("antigravity-acp/gemini-4-carbon:medium", once)
+        self.assertNotIn("morph/", once)
 
     def test_generated_router_cools_morph_chain_and_fails_fast_under_bun(self):
         bun = _find_bun()
@@ -217,12 +218,12 @@ console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id], exhaustedError 
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             proc = subprocess.run([bun, "run", str(harness)], capture_output=True, text=True, env=env, check=True)
             result = json.loads(proc.stdout.strip())
-            self.assertEqual(result["picked"], ["morph-dsv41flash", "morph-dsv41flash-1017"])
+            self.assertEqual(result["picked"], ["gemini-4-neon", "gemini-4-carbon"])
             self.assertIn("task/standard has no usable model left", result["exhaustedError"])
 
             blocked_file = queue / "providers-blocked.json"
             data = json.loads(blocked_file.read_text())
-            for ident in ("pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"):
+            for ident in ("antigravity:gemini-4-neon", "antigravity:gemini-4-carbon"):
                 entry = data["blocked"][ident]
                 self.assertIs(entry["cooldown"], True)
                 self.assertEqual(entry["strikes"], 1)
@@ -233,12 +234,12 @@ console.log(JSON.stringify({ picked: [r0.model.id, r1.model.id], exhaustedError 
             with patch.dict(os.environ, {"COORDQ_DIR": str(queue), "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
                 self.assertEqual(
                     models.blocked_identities(),
-                    {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"},
+                    {"antigravity:gemini-4-neon", "antigravity:gemini-4-carbon"},
                 )
                 future_due = models.due_cooldown_probes(now=time.time() + 200)
                 self.assertEqual(
                     future_due,
-                    ["pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"],
+                    ["antigravity:gemini-4-carbon", "antigravity:gemini-4-neon"],
                 )
 
     def test_shared_blocks_preserves_manual_quota_and_corrupt_files(self):
@@ -269,7 +270,7 @@ try {
 	virtual.standard.route({
 		model: { id: "standard" },
 		reason: "retry",
-		failed: { model: { provider: "morph", id: "morph-dsv41flash" }, message: { errorMessage: err429 } },
+		failed: { model: { provider: "antigravity-acp", id: "gemini-4-neon" }, message: { errorMessage: err429 } },
 	}, ctx);
 } catch (err: any) {
 	exhaustedError = String(err?.message ?? err);
@@ -280,12 +281,12 @@ console.log(JSON.stringify({ exhaustedError }));
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             blocked_file = queue / "providers-blocked.json"
             past = int(time.time()) - 100
-            # Manual block on dsv41flash + expired non-cooldown quota block on dsv41flash-1017:
+            # Manual block on gemini-4-neon + expired non-cooldown quota block on gemini-4-carbon:
             # neither may be overwritten or treated as expired.
             seed = {
                 "blocked": {
-                    "pi:morph-dsv41flash": {"reason": "manual hold"},
-                    "pi:morph-dsv41flash-1017": {"blocked_at": past - 3600, "expires_at": past},
+                    "antigravity:gemini-4-neon": {"reason": "manual hold"},
+                    "antigravity:gemini-4-carbon": {"blocked_at": past - 3600, "expires_at": past},
                 }
             }
             blocked_file.write_text(json.dumps(seed))
@@ -326,7 +327,7 @@ try {
 	virtual.standard.route({
 		model: { id: "standard" },
 		reason: "retry",
-		failed: { model: { provider: "morph", id: modelId }, message: { errorMessage: '429: {"code":"service_overloaded"}' } },
+		failed: { model: { provider: "antigravity-acp", id: modelId }, message: { errorMessage: '429: {"code":"service_overloaded"}' } },
 	}, ctx);
 } catch {}
 """
@@ -334,7 +335,7 @@ try {
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             procs = [
                 subprocess.Popen([bun, "run", str(worker), model_id], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                for model_id in ("morph-dsv41flash", "morph-dsv41flash-1017")
+                for model_id in ("gemini-4-neon", "gemini-4-carbon")
             ]
             for proc in procs:
                 proc.wait(timeout=15)
@@ -342,7 +343,7 @@ try {
             data = json.loads((queue / "providers-blocked.json").read_text())
             self.assertEqual(
                 set(data["blocked"]),
-                {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"},
+                {"antigravity:gemini-4-neon", "antigravity:gemini-4-carbon"},
             )
 
     def test_router_quota_block_expires_on_clock_and_allows_reselection(self):
@@ -372,7 +373,7 @@ if (mode === "fail") {
 	const r = virtual.standard.route({
 		model: { id: "standard" },
 		reason: "retry",
-		failed: { model: { provider: "morph", id: "morph-dsv41flash" }, message: { errorMessage: "insufficient_quota: out of credits" } },
+		failed: { model: { provider: "antigravity-acp", id: "gemini-4-neon" }, message: { errorMessage: "insufficient_quota: out of credits" } },
 	}, ctx);
 	console.log(JSON.stringify({ picked: r.model.id }));
 } else {
@@ -383,20 +384,20 @@ if (mode === "fail") {
             )
             env = {**os.environ, "HOME": str(home), "COORDQ_DIR": str(queue)}
             proc = subprocess.run([bun, "run", str(harness), "fail"], capture_output=True, text=True, env=env, check=True)
-            self.assertEqual(json.loads(proc.stdout.strip())["picked"], "morph-dsv41flash-1017")
+            self.assertEqual(json.loads(proc.stdout.strip())["picked"], "gemini-4-carbon")
             blocked_file = queue / "providers-blocked.json"
             data = json.loads(blocked_file.read_text())
-            entry = data["blocked"]["pi:morph-dsv41flash"]
+            entry = data["blocked"]["antigravity:gemini-4-neon"]
             self.assertIs(entry["cooldown"], True)
             self.assertGreaterEqual(entry["expires_at"], entry["blocked_at"] + 3600)
             self.assertGreater(entry["probe_after"], entry["blocked_at"])
 
-            # A second process sharing COORDQ_DIR skips morph-dsv41flash while active.
+            # A second process sharing COORDQ_DIR skips gemini-4-neon while active.
             home2 = root / "home2"
             (home2 / ".pi/agent").mkdir(parents=True)
             env2 = {**os.environ, "HOME": str(home2), "COORDQ_DIR": str(queue)}
             proc2 = subprocess.run([bun, "run", str(harness), "pick"], capture_output=True, text=True, env=env2, check=True)
-            self.assertEqual(json.loads(proc2.stdout.strip())["picked"], "morph-dsv41flash-1017")
+            self.assertEqual(json.loads(proc2.stdout.strip())["picked"], "gemini-4-carbon")
 
             # After expires_at passes, both sharedBlocked() and Python models.py allow reselection and fresh writes.
             entry["expires_at"] = int(time.time()) - 5
@@ -404,9 +405,9 @@ if (mode === "fail") {
             with patch.dict(os.environ, {"COORDQ_DIR": str(queue), "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
                 self.assertEqual(models.blocked_identities(), set())
             proc3 = subprocess.run([bun, "run", str(harness), "pick"], capture_output=True, text=True, env=env2, check=True)
-            self.assertEqual(json.loads(proc3.stdout.strip())["picked"], "morph-dsv41flash")
+            self.assertEqual(json.loads(proc3.stdout.strip())["picked"], "gemini-4-neon")
             subprocess.run([bun, "run", str(harness), "fail"], capture_output=True, text=True, env=env2, check=True)
-            refreshed = json.loads(blocked_file.read_text())["blocked"]["pi:morph-dsv41flash"]
+            refreshed = json.loads(blocked_file.read_text())["blocked"]["antigravity:gemini-4-neon"]
             self.assertGreater(refreshed["expires_at"], int(time.time()))
 
 
@@ -438,8 +439,8 @@ class MergeRepoDeadRunRecoveryProofTests(unittest.TestCase):
                     "thread": {
                         "threadId": tid,
                         "worktreePath": wt.get(tid, "/tmp/wt-h"),
-                        "providerInstanceId": "pi",
-                        "model": "task/standard",
+                        "providerInstanceId": "antigravity",
+                        "model": "gemini-4-neon",
                     }
                 }
             if tool == "t3_thread_organize":
@@ -465,8 +466,8 @@ class MergeRepoDeadRunRecoveryProofTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             env = {"COORDQ_DIR": td, "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}
             with patch.dict(os.environ, env):
-                # Cool just one Morph model so router isn't globally blocked, proving empty-reply thr-533 still fails over.
-                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded")
+                # Cool Neon in the shared store so both overload-reply thr-532 and empty-reply thr-533 fail over to Cursor.
+                models.cool_provider({"instanceId": "antigravity", "model": "gemini-4-neon"}, reason="service_overloaded")
                 with patch.object(lane, "LANE_REPOS", []), \
                      patch.object(lane, "MERGE_REPOS", [alpha, harness_repo, "shyamsivakumar/unconfigured"]), \
                      patch.object(lane, "PATHS", {alpha: "alpha-agent", harness_repo: "mac-ops"}), \

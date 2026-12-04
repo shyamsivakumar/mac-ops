@@ -118,17 +118,17 @@ class GateReviewerTests(unittest.TestCase):
 
     def test_dry_run_does_not_flush_pending_cooldowns(self):
         with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"COORDQ_DIR": scratch}), patch.object(self.q, "DIR", scratch):
-            self.q.pending_blocks.append((KIMI, LIVE, "gate:r#1:" + "a" * 40))
+            self.q.pending_blocks.append((ASTRA, LIVE, "gate:r#1:" + "a" * 40))
             Path(scratch, "gatekeep-config.json").write_text('{"repos": {}}')
             with patch.object(self.q, "gate_candidates", return_value=[]):
                 self.q.cmd_gatekeep(argparse.Namespace(config=str(Path(scratch, "gatekeep-config.json")), dry_run=True))
-            self.assertNotIn(self.m.identity(KIMI), self.blocked())
+            self.assertNotIn(self.m.identity(ASTRA), self.blocked())
             self.assertEqual(len(self.q.pending_blocks), 1)
 
     def test_rate_limited_gate_cools_the_provider_and_moves_to_the_gate_reviewer(self):
-        self.q.block_failed_provider(KIMI, LIVE, "gate:r#1:" + "a" * 40)
-        self.assertIn(self.m.identity(KIMI), self.blocked())
-        self.assertEqual(self.q.gate_model([]), ASTRA)
+        self.q.block_failed_provider(ASTRA, LIVE, "gate:r#1:" + "a" * 40)
+        self.assertIn(self.m.identity(ASTRA), self.blocked())
+        self.assertEqual(self.q.gate_model([]), ASTRA_SUB)
 
 
 if __name__ == "__main__":
