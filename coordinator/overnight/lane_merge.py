@@ -10,12 +10,12 @@ if TYPE_CHECKING:
     from lane_driver import (
         CFG, COORDQ, DRY, LANDED_ELSEWHERE, LOOP_RELEASE_LABEL, LOOP_REPO,
         MERGE_WAIT_PASSES, PASS_PRS, SNAPSHOT, _check_cancelled, clear_gate_round_decision,
-        close_check, close_failed_item, fail_size, fast_forward_main, gate_policy,
+        close_check, close_failed_item, fail_size, fast_forward_main,
         gate_split_decision, gate_verdict, issue_record, journal, merge_watch, _WORKER_CANCEL,
         journal_once, journal_verdict, loop_merge_item, manual_merge_ask, merge_mode,
         merge_on_reviewed_base, merge_wait_item, merged_without_gate_item, pr_action_skip,
         prompt_paths, prompt_pull,
-        orb_bridge, publish_decision, publisher_status, read_json, record_verify_fix, run, settle_dead_run,
+        orb_bridge, publish_decision, publisher_status, record_verify_fix, run, settle_dead_run,
         stall_receipts, t3, withdraw_decision,
     )
 
