@@ -43,3 +43,64 @@ class FastLearnerTest(unittest.TestCase):
         ticks = learner.replay(rows, 1800, 5400)
         self.assertEqual(ticks[1][1][0]["evidence"], ["events-1970-01.jsonl:1"])
         self.assertEqual(ticks[2], (5400, []))
+
+    def recommendation(self, waits):
+        rows = [{"event": "builder_capacity", "ts": ts, "data": {"max": 6, "live": 3}}
+                for ts in (1799, 3599)]
+        rows.extend({**row, "ts": ts} for row in waits for ts in (1798, 3598))
+        return learner.levers(learner.replay(rows, 1800, 3600))
+
+    def test_identical_short_claim_refs_in_different_repos_are_distinct(self):
+        result = self.recommendation([
+            {"event": "refused", "repo": repo, "ticket": 1, "data": {"reason": "overlaps #9 on runner.py"}}
+            for repo in ("owner/one", "owner/two")])
+        self.assertEqual(result["frees"], ["owner/one#1"])
+        self.assertEqual(result["predicted"]["change"], -1)
+
+    def test_only_tickets_with_no_other_waits_count_toward_a_claim_lever(self):
+        row = {"repo": "owner/repo", "event": "start_deferred"}
+        claim = {"ref": 9, "path": "runner.py"}
+        result = self.recommendation([
+            {**row, "ticket": 1, "data": {"overlaps": [claim, {"ref": 7, "path": "claims.py"}]}},
+            {**row, "ticket": 2, "data": {"overlaps": [claim]}},
+            {**row, "ticket": 3, "data": {"overlaps": [claim, None]}},
+            {**row, "ticket": 4, "event": "refused",
+             "data": {"reason": "runner.py held by worker (owner/repo#9)"}},
+            {**row, "ticket": 5, "event": "refused", "data": {"reason": "blocked by open #8, #9"}},
+        ])
+        self.assertEqual(result["frees"], ["owner/repo#2", "owner/repo#4"])
+        self.assertEqual(result["predicted"]["change"], -2)
+        self.assertIsNone(self.recommendation([{**row, "ticket": 3, "data": {"overlaps": [claim, None]}}]))
+        self.assertIsNone(self.recommendation([{**row, "ticket": 5, "event": "refused",
+                                               "data": {"reason": "blocked by open #8, #9"}}]))
+
+    def test_dependency_without_a_ticket_has_no_fast_track_target(self):
+        result = self.recommendation([
+            {"event": "refused", "repo": "owner/repo", "ticket": 1,
+             "data": {"reason": "text blockers: waiting for a decision"}},
+        ])
+        self.assertIsNone(result)
+
+    def test_function_waits_name_and_distinguish_the_functions(self):
+        result = self.recommendation([
+            {"event": "refused", "repo": "owner/repo", "ticket": number,
+             "data": {"reason": f"overlaps #9 on runner.py::{name}"}}
+            for number, name in ((1, "start"), (2, "stop"))])
+        self.assertEqual(result["frees"], ["owner/repo#1"])
+        self.assertEqual(result["lever"], "Review function claims on runner.py::start #9")
+
+    def test_short_dependency_ref_honors_hold_without_matching_a_pr_number(self):
+        row = {"repo": "owner/repo", "event": "refused"}
+        result = self.recommendation([
+            {**row, "ticket": 9, "data": {"reason": "on hold (stage:hold); only Shyam clears it"}},
+            {**row, "ticket": 1, "data": {"reason": "blocked by open #9"}},
+        ])
+        self.assertEqual(result["predicted"]["kind"], "hold")
+        self.assertEqual(result["frees"], ["owner/repo#1", "owner/repo#9"])
+        result = self.recommendation([
+            {**row, "ticket": 9, "data": {"reason": "on hold (stage:hold); only Shyam clears it"}},
+            {**row, "ticket": 1, "data": {"reason": "open pull request #9 already references this issue"}},
+            {**row, "ticket": 2, "data": {"reason": "open pull request #9 already references this issue"}},
+        ])
+        self.assertEqual(result["predicted"]["kind"], "review_queue")
+        self.assertEqual(result["frees"], ["owner/repo#1", "owner/repo#2"])
