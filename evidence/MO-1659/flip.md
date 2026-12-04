@@ -8,14 +8,18 @@ to false if an installation has already copied the default.
 
 ## Live completion audit
 
-The live sample covers every `coordq` builder and gate launch accepted for
+The live sample covers the T3 builder and gate launches for
 `shyamsivakumar/mac-ops` from 2026-12-03 23:04 UTC through 2026-12-04 03:22 UTC
 with an exclusive end. The installed config with the flag on had modification
-time 23:03:55 UTC. The completion comparison uses the first run's terminal
-state and time from the runner database as the expected outcome. It joins the
-launch's request ID and head with the completion journal.
+time 23:03:55 UTC. The audit starts from T3's original thread creation
+events for this project. It selects MCP launches whose original titles have
+the builder or gate shapes used by `ticket.build_start` and `coordq`'s gate
+launcher. It requires the journal launch set to match that independent set.
+It then joins each launch's request ID and head to the completion journal
+and compares the terminal outcome with the first run in the runner database.
 
 ```text
+Launch census: backend=40 journal=40 missing_launch=0 extra_launch=0
 Queue item 20629 has an outcome row without a top-level job field
 Queue item 20638 has an outcome row without a top-level job field
 build accepted=19 unfinished=1 terminal=18 rows=18 missing=0 extra=0 mismatch=0 canonical=18
@@ -44,15 +48,23 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
-window_start = datetime.fromisoformat("2026-12-03T23:04:00+00:00").timestamp()
-window_end = datetime.fromisoformat("2026-12-04T03:22:00+00:00").timestamp()
+start = "2026-12-03T23:04:00.000Z"
+end = "2026-12-04T03:22:00.000Z"
+window_start, window_end = (datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+                            for value in (start, end))
 repo = "shyamsivakumar/mac-ops"
+project = "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33"
+builder_title = re.compile(r"^MO-\d+ · ")
+gate_title = re.compile(r"MO-(?:\d+|PR) review #\d+ [0-9a-f]{8}")
 journal = Path(os.environ.get("COORD_JOURNAL_DIR", "~/.local/state/coordinator/journal")).expanduser()
 database = Path(os.environ.get("T3_STATE_DB", "~/.t3/userdata/statev2.sqlite")).expanduser().absolute()
-status_map = {"completed": "finished", "failed": "failed", "interrupted": "stopped"}
+status_map = {"completed": "finished", "failed": "failed", "interrupted": "stopped",
+              "cancelled": "stopped", "rolled_back": "stopped", "archived": "stopped"}
+active_states = {"queued", "running", "waiting", "pending", "starting"}
 
 try:
     with (journal / "events-2026-12.jsonl").open() as stream:
@@ -70,10 +82,31 @@ try:
 
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         results = db.execute(
-            """SELECT thread_id, status, completed_at
-               FROM orchestration_v2_projection_runs JOIN json_each(?) ON thread_id = value
-               WHERE ordinal = 1""", (json.dumps([row["thread"] for row in launches]),))
-        runs = {thread: (status, ended_at) for thread, status, ended_at in results}
+            """SELECT e.stream_id, json_extract(e.payload_json, '$.title'), r.status, r.completed_at
+               FROM orchestration_events e
+               LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id = e.stream_id AND r.ordinal = 1
+               WHERE e.event_type = 'thread.created' AND e.occurred_at >= ? AND e.occurred_at < ?
+                 AND json_extract(e.payload_json, '$.projectId') = ?
+                 AND json_extract(e.payload_json, '$.creationSource') = 'mcp'""", (start, end, project))
+        runs = {}
+        for thread, title, status, ended_at in results:
+            if gate_title.fullmatch(title):
+                kind = "gate"
+            elif builder_title.match(title):
+                kind = "build"
+            else:
+                continue
+            if thread in runs:
+                raise ValueError("duplicate backend launch")
+            runs[thread] = (kind, status, ended_at)
+
+    journal_threads = {row["thread"] for row in launches}
+    missing_launch = len(runs.keys() - journal_threads)
+    extra_launch = len(journal_threads - runs.keys())
+    print(f"Launch census: backend={len(runs)} journal={len(launches)} "
+          f"missing_launch={missing_launch} extra_launch={extra_launch}")
+    if missing_launch or extra_launch or len(journal_threads) != len(launches):
+        sys.exit("Live audit FAIL: launch census differs")
 
     counts = {"build": Counter(), "gate": Counter()}
     keys = set()
@@ -85,11 +118,15 @@ try:
         if key in keys:
             raise ValueError("duplicate launch identity")
         keys.add(key)
-        status, ended_at = runs[row["thread"]]
-        if ended_at is None and status in status_map:
-            raise ValueError("terminal run lacks completion time")
+        launch_kind, status, ended_at = runs[row["thread"]]
+        if launch_kind != row["kind"]:
+            raise ValueError("launch kind differs")
+        if (status not in status_map and status not in active_states
+                or (ended_at is not None) != (status in status_map)):
+            raise ValueError("invalid runner status or completion time")
         if ended_at is None or datetime.fromisoformat(ended_at.replace("Z", "+00:00")).timestamp() >= window_end:
             count["unfinished"] += 1
+            count["extra"] += len(completions[key])
             continue
         count["terminal"] += 1
         receipts = completions[key]
@@ -113,6 +150,16 @@ if (sum(count["canonical"] for count in counts.values()) < 20
     sys.exit("Live audit FAIL")
 PYTHON
 ```
+
+## Audit failure cases
+
+The original audit passed two synthetic runs with 21 backend launches and
+20 valid completion rows. In the first, the 21st launch and completion were
+both absent from the journal. The revised audit reports
+`backend=21 journal=20 missing_launch=1 extra_launch=0` and exits 1 with
+`Live audit FAIL: launch census differs`. In the second, the 21st run was
+cancelled with no completion time. The revised audit exits 1 with
+`Live audit UNVERIFIED: ValueError` after matching all 21 launch records.
 
 ## Repository proof
 
