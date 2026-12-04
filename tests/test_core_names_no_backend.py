@@ -253,3 +253,11 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
             body = text.split(name, 1)[1].split("\ndef ", 1)[0]
             self.assertIn("runner_reads(", body)
             self.assertNotIn('patch.object(lane, "t3"', body)
+
+    def test_selftest_start_routing_and_stall_reply_through_the_runner(self):
+        text = (Path(__file__).resolve().parents[1] / "coordinator/overnight/selftest.py").read_text(encoding="utf-8")
+        self.assertIn("def runner_reply(reply):", text)
+        for name in ("def start_routing():", "def stall():"):
+            body = text.split(name, 1)[1].split("\ndef ", 1)[0]
+            self.assertIn("runner_reply(", body)
+            self.assertIsNone(re.search(r'patch\.object\(lane, "t\d", return_value=', body))
