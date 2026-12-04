@@ -6094,7 +6094,8 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
     if model is None:
         return None
     key = f"gate:{repo}#{number}:{head}"
-    proof_state, proof, proof_path = gate_proof(settings, repo, None, head)
+    proof_issue = close_check.issue_of(body) if repo == GATE_TRUST_REPO else None
+    proof_state, proof, proof_path = gate_proof(settings, repo, proof_issue, head)
     prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
     if prompt == prompt_paths.UNKNOWN:
         return DEFER
