@@ -1,0 +1,29 @@
+# Check proof
+
+Command: `python3 scripts/mac_ops_fast_check.py`
+Host: Shyams-M4.local
+Python: `/usr/bin/python3`
+Checked commit: `1cd206e886928deb3ac88dfa2aa27cc930c5d188`
+Working tree clean when the checks ran: yes
+Run result: passed
+
+Wall seconds: 153
+
+| Check | Command | Result | Detail | Seconds |
+| --- | --- | --- | --- | --- |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 2783 -> 3314; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 2039 tests ran (unittest exited 0, selftest exited 0) | 152.3 |
+| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.4 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 40.1 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 70 findings, all in the baseline | 0.4 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.1 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-91eal2uy -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-91eal2uy/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
+| python syntax: coordinator/bin/runner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/runner.py` | passed |  | 0.0 |
+| python syntax: tests/test_runner_port_shadow_gate.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_runner_port_shadow_gate.py` | passed |  | 0.0 |
+| python syntax: tests/test_spool_read_under_load.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_spool_read_under_load.py` | passed |  | 0.0 |
+
+A result is `passed`, `failed` or `not run`. The checks run at once, so a
+failed check does not stop the others. A tool that is not on this machine
+is recorded as `not run` too, and leaves the run incomplete: the run is
+then not a pass.
