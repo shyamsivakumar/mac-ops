@@ -278,18 +278,9 @@ def record_failed_review(repo, number, head, ledger):
 
 
 def no_open_findings(reply, head):
-    """True when a FAIL report fails only for the round cap.
+    from gate_reply import read
 
-    The report needs `CHECK: PASS <head>` and no `CHECK: FAIL` line, the none
-    line as the last non-blank line before `VERDICT: FAIL`, and nothing but
-    trailing whitespace stripped from any line.
-    """
-    lines = [line.rstrip() for line in reply.splitlines() if line.strip()]
-    data = parse_verdict(reply)
-    none_listed = (data["verdict"] == "FAIL" and data["findings"] == []) if data else (
-        len(lines) >= 2 and lines[-1] == "VERDICT: FAIL" and lines[-2] == OPEN_FINDINGS_NONE)
-    return (none_listed and f"CHECK: PASS {head}" in lines
-            and not any(line.startswith("CHECK: FAIL") for line in lines))
+    return read(reply, head).no_open_findings
 
 
 def gate_round_item(repo, number, head):
