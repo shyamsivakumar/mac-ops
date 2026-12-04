@@ -1,9 +1,13 @@
+from argparse import Namespace
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -137,3 +141,92 @@ class CoreNamesTests(unittest.TestCase):
             call(key, "the pre-review thread could not be read", True),
             call(key, "the pre-review thread read was not valid JSON", True),
         ])
+
+
+class RunnerEvidenceReadsTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.dict(os.environ, COORDQ_DIR=str(self.root),
+                                      COORD_JOURNAL_DIR=str(self.root / "journal"), COORD_INBOX_HOOK="off"))
+        self.q = load_coordq()
+        self.runner = stack.enter_context(patch.object(self.q, "LiveRunner")).return_value
+        stack.enter_context(patch.object(self.q, "call", side_effect=AssertionError("runner read bypassed")))
+        stack.enter_context(patch.object(self.q.orb_bridge, "is_amp_thread", return_value=False))
+
+    def test_dead_gate_requires_a_readable_report(self):
+        key = f"gate:o/r#2:{'a' * 40}"
+        report = {"thread": {"status": "completed"}}
+        cases = [
+            ((0, json.dumps(report)), ("gate", report)),
+            ((1, '{"code":"thread_not_found"}'), (self.q.GATE_THREAD_MISSING, "gate")),
+            ((1, "unavailable"), None),
+            ((0, "{"), None),
+            ((0, "null"), None),
+        ]
+        with patch.object(self.q, "load_receipts", return_value={key: "gate"}):
+            for reply, expected in cases:
+                with self.subTest(reply=reply):
+                    self.runner.read.return_value = reply
+                    self.assertEqual(self.q.read_dead_gate({}, key), expected)
+        self.assertEqual(self.runner.read.call_args_list, [call("gate", maxCharsPerItem=20000)] * len(cases))
+
+    def test_builder_lookup_lists_threads_through_the_runner(self):
+        threads = [
+            {"title": "MO-2 · build", "threadId": "old", "createdAt": "2026-12-01"},
+            {"title": "MO-2 · build", "threadId": "new", "createdAt": "2026-12-02"},
+            {"title": "MO-2 · review", "threadId": "review", "createdAt": "2026-12-03"},
+        ]
+        self.runner.read.side_effect = [(0, json.dumps({"threads": threads})), (0, '{"threads":[]}'),
+                                        (1, "unavailable")]
+        self.assertEqual(self.q.builder_thread_for_key("MO-2"), "new")
+        self.assertIsNone(self.q.builder_thread_for_key("MO-2"))
+        with self.assertRaisesRegex(RuntimeError, "cannot list the threads"):
+            self.q.builder_thread_for_key("MO-2")
+        self.assertEqual(self.runner.read.call_args_list,
+                         [call(allProjects=True, titleContains="MO-2 ·", limit=100)] * 3)
+
+    def test_builder_evidence_reads_a_named_handle_through_the_runner(self):
+        thread = {"model": "fixture"}
+        runs = [{"runId": "original"}]
+        self.runner.read.return_value = (0, json.dumps({"thread": thread, "recentRuns": runs}))
+        self.assertEqual(self.q.read_builder_thread("builder"), (thread, runs))
+        self.runner.read.assert_called_once_with("builder", limit=1, runLimit=5)
+
+    def test_builder_evidence_refuses_a_missing_handle_before_reading(self):
+        self.runner.read.return_value = (0, '{"threads":[]}')
+        with self.assertRaisesRegex(RuntimeError, "cannot read builder run"):
+            self.q.read_builder_thread(None)
+        self.runner.read.assert_not_called()
+
+    def test_explicit_fix_reads_gate_before_queuing(self):
+        head = "a" * 40
+        gate_key = f"gate:o/r#2:{head}"
+        fix_key = f"fix:o/r#2:{head}"
+        receipts = self.root / "dispatch-receipts.json"
+        pr = {"state": "open", "head": {"sha": head}}
+        host_reply = SimpleNamespace(returncode=0, stdout=json.dumps(pr))
+        failed_gate = {"items": [{"type": "assistant_message", "text": "finding\nVERDICT: FAIL"}]}
+        job = {"workspaceStrategy": {"type": "worktree"}}
+        with patch.object(self.q.gh_gateway, "run", return_value=host_reply), \
+             patch.object(self.q, "_fresh_fix_args", return_value=(job, "fix")) as prepare, \
+             redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            receipts.write_text("{}")
+            with self.assertRaises(SystemExit):
+                self.q.cmd_fix(Namespace(ref="o/r#2"))
+            self.runner.read.assert_not_called()
+            receipts.write_text(json.dumps({gate_key: "gate"}))
+            for reply in [(1, "unavailable"), (0, "{")]:
+                with self.subTest(reply=reply):
+                    self.runner.read.return_value = reply
+                    with self.assertRaises(SystemExit):
+                        self.q.cmd_fix(Namespace(ref="o/r#2"))
+            prepare.assert_not_called()
+            self.assertEqual(self.q.load()["items"], [])
+            self.runner.read.return_value = (0, json.dumps(failed_gate))
+            self.q.cmd_fix(Namespace(ref="o/r#2"))
+        self.assertEqual(self.runner.read.call_args_list, [call("gate", maxCharsPerItem=20000)] * 3)
+        queue = self.q.load()
+        self.assertEqual([item["args"] for item in queue["items"]], [job])
+        self.assertEqual(queue["fixedHeads"], {fix_key: queue["items"][0]["id"]})
