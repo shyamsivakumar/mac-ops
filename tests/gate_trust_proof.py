@@ -38,7 +38,7 @@ class GateTrustTests(unittest.TestCase):
         self.key = f"gate:{REPO}#{NUMBER}:{self.head}"
 
     def pr(self):
-        return {"state": "open", "head": {"sha": self.head}, "base": {"sha": self.base, "ref": "main"},
+        return {"state": "open", "draft": False, "head": {"sha": self.head}, "base": {"sha": self.base, "ref": "main"},
                 "user": {"login": "contributor"}, "reviewerLogin": "reviewer", "builderThreadId": "builder"}
 
     def workspace(self, ref):

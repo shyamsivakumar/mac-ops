@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     )
 
 _REPO_ACCESS_DIRECT = re.compile(
-    r"(?:repository not found|could not read username|fatal:\s*repository\b[^\n]*\bnot found"
+    r"(?:could not resolve to a repository"
+    r"|(?:remote|fatal|gh|graphql|error):\s*(?:repository\b[^\n]*\bnot found|[^\n]*\brepository not found)"
+    r"|could not read username"
     r"|resource not accessible by integration"
     r"|permission denied\s*\(publickey\)|permission denied to\s+\S+"
     r"|permission denied\b[^\n]{0,40}\b(?:repo(?:sitory)?|origin|github\.com|git\b|gh\b)"
@@ -27,13 +29,15 @@ _REPO_ACCESS_DIRECT = re.compile(
     re.I,
 )
 _REPO_ACCESS_CONTEXT = re.compile(
-    r"(?:\bgh\s+(?:pr|api|issue|repo)\b|\bgh:|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b"
+    r"(?:\bgh\s+(?:pr|api|issue|repo)\b|\bgh:|\bgraphql:|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b"
     r"|\b(?:remote|fatal):|api\.github\.com|https?://github\.com/|git@github\.com:"
     r"|\bgithub\s+token\b|\borg(?:anization)?\s+access\b)",
     re.I,
 )
 _REPO_ACCESS_ERROR = re.compile(
-    r"(?:\b(?:http|status)\s*[:=]?\s*40[134]\b|(?<![#/])\b40[134]\b"
+    r"(?:\b(?:http|status|code|error|returned)\s*[:=]?\s*40[134]\b"
+    r"|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b404\s+not\s+found\b"
+    r"|\brepository\s+not\s+found\b|\bcould\s+not\s+resolve\s+to\s+a\s+repository\b"
     r"|\b(?:cannot|could not|unable to)\s+(?:read|access)\b"
     r"|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)",
     re.I,
@@ -76,6 +80,8 @@ def _clear_repo_access(repo, number, ledger, withdraw_fn, cfg, dry):
 
 def _block_repo_access(repo, number, head, message, ledger, publish_fn, withdraw_fn, cfg, dry, journal_fn,
                        clear_on_clean=True):
+    if not isinstance(message, str) or not message.strip():
+        return None
     reason = _repo_access_failure(message, repo)
     if not reason:
         if clear_on_clean:
@@ -174,7 +180,7 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
         from lane_fix import _block_repo_access
         if blocked := _block_repo_access(repo, pr_number, expected_head or (pr or {}).get("headRefOid") or "",
                                          message, ledger, publish_decision, withdraw_decision, CFG, DRY, journal_event,
-                                         clear_on_clean=not lkey.startswith("continue:")):
+                                         clear_on_clean=lkey.startswith(("fix:", "prereview-fix:"))):
             return f"skip {lkey}: {blocked}"
     dropped_id = dropped_ledger_item(ledger[lkey]) if lkey in ledger else None
     if lkey in ledger and not dropped_id:
@@ -470,16 +476,18 @@ def prune_round_caps(snapshot, ledger):
     repository that is missing, stale or at the limit is unread or
     truncated, and keeps its keys.
     """
-    repos = snapshot.get("repos") or {}
+    repos = snapshot.get("repos") if isinstance(snapshot, dict) and isinstance(snapshot.get("repos"), dict) else {}
     for key in list(ledger):
         if key.startswith("repo-access:"):
             repo, _, num = key[len("repo-access:"):].rpartition("#")
-            if not num.isdigit() or repo not in repos or repos[repo].get("stale") is True \
-                    or len(repos[repo]["prs"]) >= OPEN_PR_LIMIT:
+            repo_data = repos.get(repo) if num.isdigit() else None
+            prs = repo_data.get("prs") if isinstance(repo_data, dict) else None
+            if not isinstance(prs, list) or repo_data.get("stale") is True or len(prs) >= OPEN_PR_LIMIT:
                 continue
-            pr = next((p for p in repos[repo]["prs"] if p["number"] == int(num)), None)
+            pr = next((p for p in prs if isinstance(p, dict) and p.get("number") == int(num)), None)
             head = pr.get("headRefOid") if pr else None
-            if pr is None or (head and any(k.startswith("journal-verdict:") and k.endswith(f":{head}:PASS") for k in ledger)):
+            pass_prefix = f"merge-pass:{repo}#{num}:{head}" if head else None
+            if pr is None or (pass_prefix and any(k == pass_prefix or k.startswith(pass_prefix + ":") for k in ledger)):
                 from lane_fix import _clear_repo_access
                 _clear_repo_access(repo, int(num), ledger, withdraw_decision, CFG, DRY)
             continue
@@ -490,10 +498,11 @@ def prune_round_caps(snapshot, ledger):
             del ledger[key]
             continue
         repo = value.get("repo")
-        if repo not in repos or repos[repo].get("stale") is True \
-                or len(repos[repo]["prs"]) >= OPEN_PR_LIMIT:
+        repo_data = repos.get(repo)
+        prs = repo_data.get("prs") if isinstance(repo_data, dict) else None
+        if not isinstance(prs, list) or repo_data.get("stale") is True or len(prs) >= OPEN_PR_LIMIT:
             continue
-        if value.get("pr") not in [pr["number"] for pr in repos[repo]["prs"]]:
+        if value.get("pr") not in [pr.get("number") for pr in prs if isinstance(pr, dict)]:
             del ledger[key]
 
 
@@ -505,7 +514,17 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     builder or an `Owner:` session gets the findings in the journal and no card.
     """
     sent = f"prereview-fix:{repo}#{number}:{head}"
-    thread = (json.load(open(RECEIPTS)) if os.path.exists(RECEIPTS) else {}).get(f"prereview:{repo}#{number}:{head}")
+    try:
+        if os.path.exists(RECEIPTS):
+            with open(RECEIPTS) as f:
+                receipts = json.load(f)
+        else:
+            receipts = {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(receipts, dict):
+        return None
+    thread = receipts.get(f"prereview:{repo}#{number}:{head}")
     if not thread or sent in ledger:
         return None
     try:
@@ -515,15 +534,18 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         journal_once("prereview_skipped", repo, number, head, ledger, sent, reason="the pre-review could not be read")
         return None
-    lines = [line.strip() for line in reply.splitlines()]
-    if "PREREVIEW: CLEAN" in lines:
+    lines = [line.strip() for line in reply.splitlines() if line.strip()] if isinstance(reply, str) else []
+    markers = {line for line in lines if line in ("PREREVIEW: CLEAN", "PREREVIEW: FINDINGS")}
+    verdict = lines[-1] if lines and lines[-1] in markers and len(markers) == 1 else None
+    if verdict == "PREREVIEW: CLEAN":
         from lane_fix import _clear_repo_access
         _clear_repo_access(repo, number, ledger, withdraw_decision, CFG, DRY)
-        if not DRY:
+        if not DRY and f"repo-access:{repo}#{number}" not in ledger:
             ledger[sent] = "clean"
         return None
-    if "PREREVIEW: FINDINGS" not in lines:
-        journal_once("prereview_skipped", repo, number, head, ledger, sent, reason="the reply has no PREREVIEW line")
+    if verdict != "PREREVIEW: FINDINGS":
+        reason = "the reply has conflicting or non-final PREREVIEW lines" if markers else "the reply has no PREREVIEW line"
+        journal_once("prereview_skipped", repo, number, head, ledger, sent, reason=reason)
         return None
     findings = "\n".join(line for line in reply.splitlines() if line.strip() != "PREREVIEW: FINDINGS")[-6000:]
     journal_event("prereview_findings", repo, number, head, findings=findings)

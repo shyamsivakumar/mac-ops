@@ -57,6 +57,15 @@ LANE_STATUSES = LIVE_STATUSES + ["waiting"]
 MAX_ATTEMPTS = 3
 STALE_PR_REFUSAL = "refused: current PR is unreadable, closed or draft"
 UNREADABLE_PR_REFUSAL = "refused: current PR reply is unreadable"
+PR_READ_REFUSAL = "refused: could not read the current PR and reviewer login"
+NON_REVIEWER_GATE_REFUSALS = (
+    UNREADABLE_PR_REFUSAL,
+    PR_READ_REFUSAL,
+    "refused: PR head SHA is unreadable",
+    "refused: PR base SHA is unreadable",
+    "refused: PR base ref is unreadable",
+    "refused: PR author is unreadable",
+)
 PROVIDER_BLOCK_SECONDS = 3600
 RATE_LIMIT_COOLDOWN_SECONDS = 120
 RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "rate-limit", "rate limited", "too many requests",
@@ -1101,22 +1110,34 @@ def call(tool, args, rules=None, project=None, *, runner=None):
         if not is_launch or not ids["pr"] or ids["head"] != pr["head"]["sha"]:
             return 1, "refused: review request does not name the PR head"
         try:
-            current, = gh_json(f"repos/{GATE_TRUST_REPO}/pulls/{ids['pr']}", fresh=True)
+            rows = gh_json(f"repos/{GATE_TRUST_REPO}/pulls/{ids['pr']}", fresh=True)
+        except subprocess.TimeoutExpired:
+            return 1, "dispatch step timed out reading the current PR or reviewer login"
+        except (GhReadError, ValueError, OSError, gh_gateway.ApiBudgetExhausted):
+            return 1, PR_READ_REFUSAL
+        if not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return 1, UNREADABLE_PR_REFUSAL
+        current = rows[0]
+        state = current.get("state")
+        draft = current.get("draft")
+        norm_state = state.strip().lower() if isinstance(state, str) else None
+        if norm_state not in ("open", "closed", "merged") or (draft is not None and not isinstance(draft, bool)):
+            return 1, UNREADABLE_PR_REFUSAL
+        if norm_state != "open" or draft is True:
+            return 1, STALE_PR_REFUSAL
+        if not isinstance(draft, bool):
+            return 1, UNREADABLE_PR_REFUSAL
+        head_sha = current["head"].get("sha") if isinstance(current.get("head"), dict) else None
+        if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            return 1, "refused: PR head SHA is unreadable"
+        if head_sha != ids["head"]:
+            return 1, "refused: review PR head changed while queued"
+        try:
             login = read_live_login()
         except subprocess.TimeoutExpired:
             return 1, "dispatch step timed out reading the current PR or reviewer login"
         except (GhReadError, ValueError, OSError, gh_gateway.ApiBudgetExhausted):
-            return 1, "refused: could not read the current PR and reviewer login"
-        if not isinstance(current, dict):
-            return 1, UNREADABLE_PR_REFUSAL
-        state = current.get("state")
-        draft = current.get("draft", False)
-        if not isinstance(state, str) or state.strip().lower() not in ("open", "closed", "merged") or not isinstance(draft, bool):
-            return 1, UNREADABLE_PR_REFUSAL
-        if state.strip().lower() != "open" or draft is True:
-            return 1, STALE_PR_REFUSAL
-        if not isinstance(current.get("head"), dict) or current["head"].get("sha") != ids["head"]:
-            return 1, "refused: review PR head changed while queued"
+            return 1, PR_READ_REFUSAL
         args["workspaceStrategy"] = review_workspace(pr["base"]["sha"])
         if refusal := gate_trust_refusal(args, {**current, "reviewerLogin": login}):
             return 1, f"refused: {refusal}"
@@ -2133,7 +2154,7 @@ def _drain_loop(q_lock):
                     continue
             item["attempts"] = item.get("attempts", 0) + 1
             item["last_error"] = out[:200]
-            if request_id and request_id.startswith("gate:") and out.strip() != UNREADABLE_PR_REFUSAL:
+            if request_id and request_id.startswith("gate:") and out.strip() not in NON_REVIEWER_GATE_REFUSALS:
                 key = ":".join(request_id.split(":")[:3])
                 pending_blocks.append((item["args"]["modelSelection"], {"error": out}, key))
                 model = failed_gate_reviewer(queue, key, item["args"]["modelSelection"], out, item.get("builderModels", []))
