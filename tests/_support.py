@@ -87,8 +87,14 @@ def _run_bucket(self, bucket):
                 if mod_ready and callable(teardown_mod):
                     teardown_mod()
             finally:
-                os.environ.clear()
-                os.environ.update(saved_env)
+                try:
+                    unittest.case.doModuleCleanups()
+                except Exception:
+                    with self.subTest(case=f"{getattr(mod, '__name__', repr(mod))}.doModuleCleanups"):
+                        self.fail(traceback.format_exc())
+                finally:
+                    os.environ.clear()
+                    os.environ.update(saved_env)
 
 
 def domain_load_tests(owner_name, class_name, case_modules, *, groups=12, extra_loader=None):
