@@ -575,7 +575,7 @@ def with_orbs(text, receipts, args):
     return json.dumps(data)
 
 
-def _amp_model_id(model):
+def _orb_model_id(model):
     model = model.split("/", 1)[1] if model.startswith("antigravity-acp/") else model
     model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "gemini": "google-vertex", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
     return model if model.startswith(("openai/", "anthropic/", "google-vertex/", "xai/")) and model not in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra", "google-vertex/gemini-4-carbon"} else None
@@ -589,7 +589,7 @@ def _router_amp_model(route, gate=False, list_name="build", ignore_blocked=False
     entry = model_list.router_entry(list_name)
     if entry:
         blocked = set() if ignore_blocked else model_list.blocked_identities()
-        chain = [s for s in ((entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()) if _amp_model_id(str(s))]
+        chain = [s for s in ((entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()) if _orb_model_id(str(s))]
         step = next((s for s in chain if model_list.pi_identity(s) not in blocked), None)
         if step or chain: return (step, None) if step else (None, f"all router models for {list_name}:{route} are blocked")
     return orb.BUILD_MODELS[0], None
@@ -601,8 +601,10 @@ def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_b
     if not model or model.startswith("task/"):
         model, err = _router_amp_model(model.split("/", 1)[1] if model.startswith("task/") else "standard", gate=gate, list_name=list_name, ignore_blocked=ignore_blocked)
         if err: return None, err
-    resolved = _amp_model_id(model)
-    return (resolved, None) if resolved else (None, f"caller model {model!r} is not available on Amp")
+    resolved = _orb_model_id(model)
+    if not resolved:
+        return None, f"caller model {model!r} is not available on Amp"
+    return resolved, None
 
 
 def supports_selection(selection, gate=False, list_name="build", ignore_blocked=False):
