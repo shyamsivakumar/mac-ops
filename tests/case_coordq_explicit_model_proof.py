@@ -86,7 +86,7 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
              patch.object(coordq.orb_bridge, "eligible", return_value=True), \
              patch.object(coordq.model_list, "blocked_identities", return_value=set()):
             # Amp-compatible explicit model passes on orb repo
-            ok_sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+            ok_sel = {"instanceId": "google-vertex", "model": "gemini-4-neon"}
             res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": ok_sel}, project=orb_proj)
             self.assertIsNone(ref)
             self.assertEqual(res["modelSelection"], ok_sel)
@@ -130,19 +130,19 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             blocked_file = Path(tmp) / "blocked.json"
             blocked_file.write_text(json.dumps({
                 "blocked": {
-                    "morph:morph-dsv41flash": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
+                    "google-vertex:gemini-4-neon": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
                 }
             }))
             with patch.object(coordq.orb_bridge, "on", return_value=True), \
                  patch.object(coordq.orb_bridge, "eligible", return_value=True), \
                  patch.object(coordq.model_list, "blocked_path", return_value=blocked_file):
                 # 1. Trailing whitespace cannot slip past block lookup
-                padded = {"instanceId": "morph", "model": "morph-dsv41flash "}
+                padded = {"instanceId": "google-vertex", "model": "gemini-4-neon "}
                 res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": padded}, project=orb_proj)
                 self.assertIsNone(res)
                 self.assertIn("runs on a model from the", ref)
                 # 2. Orb-enqueued explicit selection still enforces active block (even when defer=True)
-                sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+                sel = {"instanceId": "google-vertex", "model": "gemini-4-neon"}
                 res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": sel}, project=orb_proj)
                 self.assertIsNone(res)
                 self.assertIn("is blocked", ref)

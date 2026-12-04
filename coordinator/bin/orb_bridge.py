@@ -575,18 +575,24 @@ def with_orbs(text, receipts, args):
     return json.dumps(data)
 
 
+def _amp_model_id(model):
+    model = model.split("/", 1)[1] if model.startswith("antigravity-acp/") else model
+    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "gemini": "google-vertex", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
+    return model if model.startswith(("openai/", "anthropic/", "google-vertex/", "xai/")) and model not in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra", "google-vertex/gemini-4-carbon"} else None
+
+
 def _router_amp_model(route, gate=False, list_name="build", ignore_blocked=False):
     if gate: return os.environ.get("ORB_GATE_MODEL") or "openai/gpt-6.2-astra", None
     if os.environ.get("ORB_BUILDER_MODEL"): return os.environ["ORB_BUILDER_MODEL"], None
     try: import models as model_list
-    except ImportError: return "morph/morph-dsv41flash", None
+    except ImportError: return orb.BUILD_MODELS[0], None
     entry = model_list.router_entry(list_name)
     if entry:
         blocked = set() if ignore_blocked else model_list.blocked_identities()
-        chain = (entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()
+        chain = [s for s in ((entry.get("chains") or {}).get(route) or (entry.get("chains") or {}).get("standard") or ()) if _amp_model_id(str(s))]
         step = next((s for s in chain if model_list.pi_identity(s) not in blocked), None)
-        if step or chain: return (step, None) if step else (None, f"all Morph models for {list_name}:{route} are blocked")
-    return "morph/morph-dsv41flash", None
+        if step or chain: return (step, None) if step else (None, f"all router models for {list_name}:{route} are blocked")
+    return orb.BUILD_MODELS[0], None
 
 
 def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_blocked=False):
@@ -595,10 +601,8 @@ def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_b
     if not model or model.startswith("task/"):
         model, err = _router_amp_model(model.split("/", 1)[1] if model.startswith("task/") else "standard", gate=gate, list_name=list_name, ignore_blocked=ignore_blocked)
         if err: return None, err
-    model = model if "/" in model else {"gpt": "openai", "claude": "anthropic", "morph": "morph", "grok": "xai"}.get(model.split("-", 1)[0], "") + "/" + model
-    if not model.startswith(("openai/", "anthropic/", "morph/", "xai/")) or model in {"openai/gpt-6.1-terra", "openai/gpt-6.2-terra"}:
-        return None, f"caller model {model!r} is not available on Amp"
-    return model, None
+    resolved = _amp_model_id(model)
+    return (resolved, None) if resolved else (None, f"caller model {model!r} is not available on Amp")
 
 
 def supports_selection(selection, gate=False, list_name="build", ignore_blocked=False):

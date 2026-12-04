@@ -94,15 +94,17 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         explicit = {**args, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}}
         self.assertEqual(self.q.rebalance_launch_args(explicit, {"codex:gpt-6.2-sol": 2}), explicit)
 
-    def test_orb_risky_rebalance_skips_neon_and_cursor(self):
+    def test_orb_risky_rebalance_uses_neon_and_skips_cursor(self):
         args = {"projectId": "mcp:alpha", "taskType": "risky", "title": "SRW-2006 build"}
         rebalanced = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2})
-        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
-        rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2})
+        self.assertEqual(rebalanced["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
+        rebalanced_opus = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2})
+        self.assertEqual(rebalanced_opus["modelSelection"], {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+        rebalanced2 = self.q.rebalance_launch_args(args, {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2, "claudeAgent:claude-opus-5-5": 2})
         self.assertEqual(rebalanced2["modelSelection"], {"instanceId": "router", "model": "task/risky"})
         saturated = self.q.rebalance_launch_args(
             args,
-            {"codex:gpt-6.2-sol": 2, "claudeAgent:claude-opus-5-5": 2, "router:risky": 3},
+            {"codex:gpt-6.2-sol": 2, "antigravity:gemini-4-neon": 2, "claudeAgent:claude-opus-5-5": 2, "router:risky": 3},
         )
         self.assertTrue(orb_bridge.supports_selection(saturated["modelSelection"], list_name="build"))
 
@@ -201,7 +203,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         for i in range(3):
             tid = f"T-r{i}"
             orb_bridge.remember(tid, "mcp:alpha", f"AT-{i}", "running",
-                                model="morph/morph-dsv41flash", instance="router", selection_model="task/standard")
+                                model="google-vertex/gemini-4-neon", instance="router", selection_model="task/standard")
             receipts[f"ticket:r{i}"] = tid
         for i in range(2):
             tid = f"T-s{i}"
@@ -221,7 +223,13 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
 
     def test_orb_bridge_router_chain_skips_cooled_exhausts_cleanly_and_uses_fix_list(self):
         project = {"id": "mcp:alpha", "title": "alpha-agent", "workspaceRoot": str(Path.home())}
-        models.cool_provider(models.selection_of("pi:morph-dsv41flash"), reason="service_overloaded")
+        data = json.loads(self.models_file.read_text())
+        for entries in (data["build"], data["fix"]):
+            for entry in entries:
+                if entry["id"] == "router":
+                    entry["chains"]["standard"] = ["google-vertex/gemini-4-neon", "anthropic/claude-sonnet-5-5"]
+        self.models_file.write_text(json.dumps(data))
+        models.cool_provider(models.selection_of("pi:gemini-4-neon"), reason="service_overloaded")
         with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-m2"}) as picked:
             out = orb_bridge.call(
                 "t3_thread_launch",
@@ -230,10 +238,10 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                 project,
             )
         self.assertEqual(out["thread"]["threadId"], "T-m2")
-        self.assertEqual(picked.call_args.args[1], "morph/morph-dsv41flash-1017")
+        self.assertEqual(picked.call_args.args[1], "anthropic/claude-sonnet-5-5")
         self.assertEqual(orb_bridge.registry()[1]["T-m2"]["selectionModel"], "task/standard")
 
-        models.cool_provider(models.selection_of("pi:morph-dsv41flash-1017"), reason="service_overloaded")
+        models.cool_provider(models.selection_of("pi:claude-sonnet-5-5"), reason="service_overloaded")
         with patch.object(orb_bridge.orb, "launch") as picked:
             code, message = orb_bridge.call(
                 "t3_thread_launch",
@@ -242,7 +250,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                 project,
             )
         self.assertEqual(code, 1)
-        self.assertIn("all Morph models for build:standard are blocked", message)
+        self.assertIn("all router models for build:standard are blocked", message)
         picked.assert_not_called()
 
         resolved_model, err = orb_bridge.amp_model({"instanceId": "router", "model": "task/standard"}, explicit=True)
@@ -250,12 +258,11 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertIn("blocked", err)
         self.assertFalse(orb_bridge.supports_selection({"instanceId": "router", "model": "task/standard"}))
 
-        data = json.loads(SEED.read_text())
         for entry in data["build"]:
             if entry["id"] == "router":
-                entry["chains"]["standard"] = ["morph/morph-dsv41flash"]
+                entry["chains"]["standard"] = ["google-vertex/gemini-4-neon"]
         self.models_file.write_text(json.dumps(data))
-        models.unblock(models.selection_of("pi:morph-dsv41flash-1017"))
+        models.unblock(models.selection_of("pi:claude-sonnet-5-5"))
         with patch.object(orb_bridge.orb, "launch", return_value={"threadId": "T-fix"}) as picked:
             orb_bridge.call(
                 "t3_thread_launch",
@@ -263,7 +270,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
                  "modelSelection": {"instanceId": "router", "model": "task/standard"}},
                 project,
             )
-        self.assertEqual(picked.call_args.args[1], "morph/morph-dsv41flash-1017")
+        self.assertEqual(picked.call_args.args[1], "anthropic/claude-sonnet-5-5")
 
         # Explicit ORB_BUILDER_MODEL env override still wins.
         with patch.dict(os.environ, {"ORB_BUILDER_MODEL": "anthropic/claude-sonnet-5-5"}):
@@ -316,7 +323,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         # 2. Unreceipted live orb threads in registry still count toward maxConcurrent.
         for i in range(3):
             orb_bridge.remember(f"T-noreceipt-{i}", "mcp:alpha", f"AT-nr-{i}", "running",
-                                model="morph/morph-dsv41flash", instance="router", selection_model="task/standard")
+                                model="google-vertex/gemini-4-neon", instance="router", selection_model="task/standard")
         running = lambda tool, args: {"thread": {"threadId": args["threadId"], "status": "running"}}
         with patch.object(orb_bridge, "call", side_effect=running):
             merged = orb_bridge.with_orbs('{"total":0,"threads":[]}', {}, {"allProjects": True})
@@ -325,7 +332,7 @@ class OrbAmpModelResolutionTests(unittest.TestCase):
         self.assertEqual(len(ids), 3)
         self.assertEqual(self.q.LAST_ACTIVE_COUNTS["router:standard"], 3)
 
-        # 3. Malformed cooldown store propagates ModelsError instead of returning morph-dsv41flash.
+        # 3. Malformed cooldown store propagates ModelsError instead of returning default Neon.
         (self.dir / models.BLOCKED_FILE).write_text(json.dumps({"blocked": []}))
         with self.assertRaises(models.ModelsError):
             orb_bridge.amp_model({"instanceId": "router", "model": "task/standard"}, explicit=True)
