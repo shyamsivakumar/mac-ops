@@ -2326,6 +2326,17 @@ def start_ticket(a, locks):
             return
         if refusal is not None:
             raise refusal
+        builder = None
+        if getattr(a, "runner", None) is not None:
+            from cli_runner import ticket_builder
+
+            if cfg.get("RUNNER_PORT") is not True or any(Path(QUEUE_DIR, name).exists()
+                                                        for name in ("kill.switch", "dispatch.stopped")):
+                raise Refuse("runner start requires RUNNER_PORT and active dispatch")
+            try:
+                builder = ticket_builder(a.runner, repo, rcfg, t)
+            except ValueError as exc:
+                raise Refuse(str(exc)) from exc
         assert_not_active(cfg, t, ledger)
         prior = journal.open_attempt(repo, n)
         if prior and time.time() - prior["ts"] < journal.SIDE_EFFECT_WINDOW:
@@ -2348,7 +2359,7 @@ def start_ticket(a, locks):
         print("intent comment:\n" + intent_text + "\n")
         strategy = payload["workspaceStrategy"]
         print(f"workspace: {strategy['type']} from {strategy['baseRef']}")
-        print("command:\n" + shlex.join(command) + "\n")
+        print(f"runner: {a.runner}" if builder else "command:\n" + shlex.join(command) + "\n")
         print(f"receipt comment (after coordq):\n<!-- coordinator-ticket {{\"kind\":\"receipt\",\"attempt\":{attempt},\"requestId\":\"{request_id}\",\"coordq\":\"<coordq output>\"}} -->\n")
         print(f"then swap label stage:{t['stage']} for {STARTED_LABEL} in one edit")
         print(f"brief prefix sha256: {brief_prefix_sha(t)}")
@@ -2364,7 +2375,9 @@ def start_ticket(a, locks):
                                       **journal.parse_request_id(request_id)):
             claims.release(claim_id)
             die("refused: the stack could not be recorded", 2)
-        result = run(command, COORDQ_TIMEOUT)
+        def can_publish():
+            return runner_enabled() and not any(Path(QUEUE_DIR, name).exists() for name in ("kill.switch", "dispatch.stopped"))
+        result = builder(payload, partial(run_preflight, repo, n), can_publish) if builder else run(command, COORDQ_TIMEOUT)
     except GhError:
         claims.release(claim_id)
         raise
@@ -3312,6 +3325,7 @@ def main():
     s.add_argument("--alongside", action="store_true")
     s.add_argument("--print-brief", action="store_true",
                    help="print the brief this start would send, then stop without starting")
+    s.add_argument("--runner", help="select an explicit builder runner")
     s.set_defaults(fn=cmd_start)
     s = sub.add_parser("gate")
     s.add_argument("ref", help="the pull request to gate, owner/repo#number")

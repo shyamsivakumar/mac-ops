@@ -3712,6 +3712,19 @@ def issue_key(repo, number):
     return match.group(0) if match else None
 
 
+def runner_builder_models(repo, issue, pr, request_id=None):
+    head = pr.get("head") or {}
+    if repo != GATE_TRUST_REPO or not (branch := re.fullmatch(rf"mo{issue}-runner-a([1-9]\d*)", str(head.get("ref") or ""))):
+        return None
+    job = f"ticket:{repo}#{issue}:a{branch[1]}"
+    rows = journal.recent_rows() if request_id in (None, job) else ()
+    models = {row["model"] for row in rows if isinstance(row, dict) and row.get("event") == "job_ended"
+              and row.get("actor") == "ticket-runner" and row.get("attempt") == job and row.get("head") == head.get("sha")
+              and isinstance(data := row.get("data"), dict) and data.get("job_id") == job
+              and data.get("outcome") == "finished" and model_list.nonempty_string(row.get("model"))}
+    return sorted(models) if len(models) == 1 else []
+
+
 def builder_thread_for_key(key):
     code, out = call("t3_thread_list", {"allProjects": True, "titleContains": f"{key} ·", "limit": 100})
     if code:
@@ -5096,7 +5109,7 @@ def gate_candidates(config, rounds=None):
         if receipts.get(retarget_key(key, pr, receipts)) or lane_gated(receipts, key):
             return True
         refs = pr_ticket_refs(pr.get("title"), pr.get("body"), repo)
-        return any(recorded_builder(receipts, repo, issue) for issue in refs)
+        return any(recorded_builder(receipts, repo, issue) or runner_builder_models(repo, issue, pr) for issue in refs)
 
     def read_pulls(repo):
         endpoint = f"repos/{repo}/pulls?state=open&per_page=100"
@@ -5273,12 +5286,13 @@ def gate_candidates(config, rounds=None):
                 # The receipt names the builder run. A build that no receipt
                 # covers is found through the ticket key of the issue.
                 try:
-                    thread_id = receipts.get(receipt["requestId"]) or builder_thread_for_issue(repo, issue)
+                    runner_models = runner_builder_models(repo, issue, pr, receipt["requestId"])
+                    thread_id = None if runner_models is not None else receipts.get(receipt["requestId"]) or builder_thread_for_issue(repo, issue)
                 except GhReadError as e:
                     print(stamped(f"skip {repo}#{number}: {e}"), file=sys.stderr)
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head, "reason": str(e)}
                     break
-                if not thread_id:
+                if not thread_id and not runner_models:
                     if (repo, number) not in skipped:
                         print(stamped(f"skip {repo}#{number}: builder run not found"), file=sys.stderr)
                         skipped.add((repo, number))
@@ -5286,12 +5300,12 @@ def gate_candidates(config, rounds=None):
                                "reason": "builder run not found"}
                     continue
                 try:
-                    thread, runs = read_builder_thread(thread_id)
+                    thread, runs = read_builder_thread(thread_id) if thread_id else ({}, [])
                 except orb_bridge.BuilderReadDeferred as error:
                     print(stamped(f"skip {repo}#{number}: {error}"), file=sys.stderr)
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head, "reason": str(error)}
                     break
-                models = builder_models(thread, runs)
+                models = runner_models or builder_models(thread, runs)
                 exclude = prereview_vendor(queue, f"{repo}#{number}", head)
                 if models:
                     model = gate_model(models, key=gated_key, exclude_vendors=exclude)
@@ -5967,13 +5981,17 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
     ref_issues = (pr_ticket_refs(pr.get("title") or "", body, repo) if repo == GATE_TRUST_REPO
                   else list(dict.fromkeys(re.findall(r"\bRefs #(\d+)\b", body))))
     for issue in ref_issues:
-        thread_id = recorded_builder(receipts, repo, issue) if repo == GATE_TRUST_REPO else None
-        thread_id = thread_id or builder_thread_for_issue(repo, issue)
-        if not thread_id:
-            continue
+        runner_models = runner_builder_models(repo, issue, pr)
+        if runner_models == []:
+            return None
+        thread_id = None
+        if runner_models is None:
+            thread_id = recorded_builder(receipts, repo, issue) if repo == GATE_TRUST_REPO else None
+            thread_id = thread_id or builder_thread_for_issue(repo, issue)
+            if not thread_id:
+                continue
+        models = runner_models or builder_models(*read_builder_thread(thread_id))
         key = f"gate:{repo}#{number}:{head}"
-        thread, runs = read_builder_thread(thread_id)
-        models = builder_models(thread, runs)
         model = gate_model(models, key=key)
         if model is None:
             return None
