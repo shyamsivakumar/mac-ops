@@ -365,7 +365,9 @@ def _background_pass(q, rows, now):
     return actions
 
 
-def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None, handle_waits=None):
+def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_background=None, handle_waits=None,
+              step=lambda _: None):
+    step("supervisor read")
     now = time.time() if now is None else now
     try:
         path = Path(queue_path)
@@ -393,6 +395,7 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
     actions, managed = [], set()
     if handle_claims and rows is not None:
+        step("supervisor claims")
         try:
             held = [r for r in claim_board.live([r for r in rows if r["event"] == "claim"])
                     if r["data"]["owner"].lower().startswith(f"ticket:{r['repo']}#{r['ticket']}:a")]
@@ -401,6 +404,7 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             log(f"supervisor skipped claim hold actions: {exc}")
     if handle_waits:
+        step("supervisor waits")
         try:
             actions.extend(handle_waits(rows))
         except wait_graph.READ_ERRORS as exc:
@@ -445,6 +449,7 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         recorded_events += ("run_early_end",) if action == "resend" else ()
         if any((kind, key) in acted for kind in recorded_events):
             continue
+        step(f"supervisor {action}")
         try:
             if result := recover(action, key, {**row, "stale": now - row["ts"] >= build_limit}, queue):
                 journal.emit(result, "supervisor", key=key, **journal.parse_request_id(key))
@@ -454,6 +459,7 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, SystemExit) as exc:
             log(f"supervisor {action} {key} deferred: {exc}")
     if handle_background:
+        step("supervisor background")
         actions.extend(handle_background(rows, now))
     return actions
 def _recover(q, pulls, action, key, row, snapshot):
@@ -535,10 +541,11 @@ def dispatch(q):
                     if not drained:
                         raise RuntimeError("dispatch draining")
                     return _claim_pass(q, pulls, *args)
-            q.cmd_dispatch(argparse.Namespace(dry_run=False, thread_ended=on_thread_ended), supervise=lambda: pass_once(
+            args = argparse.Namespace(dry_run=False, thread_ended=on_thread_ended)
+            return q.cmd_dispatch(args, supervise=lambda: pass_once(
                 q.path("queue.json"), lambda *args: _recover(q, pulls, *args), log=q.log,
                 handle_claims=handle_claims, handle_background=lambda rows, now: _background_pass(q, rows, now),
-                handle_waits=partial(wait_graph.tick, q, pulls)))
+                handle_waits=partial(wait_graph.tick, q, pulls), step=partial(setattr, args, "dispatch_step")))
 def _ask_item(row, now):
     data, ev = (row.get("data") if isinstance(row.get("data"), dict) else {}), row["event"]
     if ev == "merge_held":
@@ -649,7 +656,10 @@ def run_once(*, path=None, now=None, free_capacity=0, stuck_limit=None):
 def main(argv=None):
     p = argparse.ArgumentParser(); p.add_argument("--once", action="store_true"); p.add_argument("--cursor", default=None)
     p.add_argument("--dispatch", action="store_true"); p.add_argument("--now", type=float, default=None); p.add_argument("--capacity", type=int, default=0); p.add_argument("--stuck-limit", type=float, default=None); a = p.parse_args(argv)
-    if a.dispatch: return dispatch(argparse.Namespace(**runpy.run_path(os.path.join(_BIN, "coordq")))) or 0
+    if a.dispatch:
+        if os.getpgrp() != os.getpid():
+            os.setpgid(0, 0)
+        return dispatch(argparse.Namespace(**runpy.run_path(os.path.join(_BIN, "coordq")))) or 0
     if not a.once: p.error("choose --once or --dispatch")
     if a.capacity < 0 or (a.now is not None and not _finite(a.now)) or (a.stuck_limit is not None and (not _finite(a.stuck_limit) or a.stuck_limit < 0)):
         print("supervisor: invalid numeric option", file=sys.stderr); return 2
