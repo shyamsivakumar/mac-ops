@@ -526,6 +526,21 @@ class LiveRunner:
         args.update(mode="queue", clientRequestId=request_id)
         return self._call("t3_thread_send", args, timeout=timeout)
 
+    def read_for_settlement(self, handle, head):
+        if legacy_amp_thread(handle):
+            from orb_bridge import read_thread
+
+            return read_thread(handle, head, timeout=10)
+        return self.read(handle, limit=1)
+
+    def settle(self, handle):
+        return self._call("t3_thread_organize", {"threadId": handle, "action": "settle"})
+
+    def archive_idle_threads(self, handles):
+        from orb_bridge import archive_amp_thread
+
+        return archive_amp_thread(handles)
+
     def stop(self, handle, run, *, queued=False, timeout=None):
         if queued:
             return self._call("t3_queue", dict(threadId=handle, action="cancel", queuedRunId=run), timeout=timeout)
@@ -540,12 +555,13 @@ def read_settings():
     return json.loads(config.read_text(encoding="utf-8"))
 
 
-def live_runner(transport, *, status=None):
+def live_runner(transport, *, status=None, require_explicit_flag=False):
     try:
         settings = read_settings()
     except (OSError, ValueError, RecursionError):
         return None
-    if isinstance(settings, dict) and settings.get("RUNNER_PORT", enabled()) is True:
+    default = False if require_explicit_flag else enabled()
+    if isinstance(settings, dict) and settings.get("RUNNER_PORT", default) is True:
         return LiveRunner(transport, status)
     return None
 
