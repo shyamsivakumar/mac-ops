@@ -11,8 +11,6 @@
     "claude-team/claude-sonnet-5-5",
     "claude-team/claude-haiku-5-5",
     "claude-team/claude-fable-5-2",
-    "morph/morph-dsv41flash",
-    "morph/morph-kimik31",
     "antigravity-acp/gemini-4-neon",
     "cursor-acp/gemini-4-neon",
     "zai/glm-5.4"
@@ -38,9 +36,6 @@
         "reserveTokens": 32000
       },
       "minimax/MiniMax-M2.7": {
-        "reserveTokens": 32000
-      },
-      "morph/morph-dsv41flash": {
         "reserveTokens": 32000
       },
       "zai/glm-5.4": {
