@@ -49,6 +49,17 @@ guards never ask git where a push would go.
   `timeout`, `bash -c` or `eval`. A protected branch name in a PR body, an `hc`
   message, a commit message or a heredoc is text, not a push.
 
+## CLI runner isolation
+
+The CLI builder runs `codex exec` with both `HOME` and `CODEX_HOME` set to
+the isolated subscription home named by `COORD_CLI_BUILD_HOME`. This must be
+an absolute directory that is not an ancestor of the user's HOME.
+
+The builder proposes a patch in a runner-owned checkout. Trusted launcher
+code applies the patch, runs the full check, pushes the branch and opens the
+PR. The builder process never reads, prints or copies the login file and
+has no GitHub or git write access.
+
 ## Where each rule is installed
 
 `runtime/agents/deny-rules.json` is the single list.
