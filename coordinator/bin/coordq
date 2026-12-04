@@ -1601,7 +1601,7 @@ def drain():
         return _drain_loop(q_lock)
 
 
-def _gate_receipt_fields(args):
+def _gate_receipt_fields(args, queued=None):
     request = args.get("clientRequestId") or ""
     message = args.get("message", "")
     if not isinstance(request, str) or not isinstance(message, str):
@@ -1609,11 +1609,18 @@ def _gate_receipt_fields(args):
     parts = request.split(":", 3)
     if len(parts) < 3 or parts[0] not in ("gate", "vote") or not parts[2]:
         return {}
-    from gate_policy import brief_base, brief_merger
+    if queued is not None and "base:" in queued:
+        fields = {key: queued[key] for key in ("base:", "brief:") if key in queued}
+    else:
+        from gate_policy import brief_base, brief_merger
 
-    fields = {"base:": brief_base(message, parts[2])}
-    if parts[0] == "gate":
-        fields["brief:"] = brief_merger(message)
+        fields = {"base:": brief_base(message, parts[2])}
+        if parts[0] == "gate":
+            fields["brief:"] = brief_merger(message)
+    if queued is None or "afterLaunch" not in queued:
+        fields["afterLaunch"] = []
+        if parts[0] == "gate" and fields.get("brief:") == "lane-merges":
+            fields["afterLaunch"].append(["gate-act", parts[1]])
     return fields
 
 
@@ -1787,8 +1794,8 @@ def _drain_loop(q_lock):
                 item.update(attempts=MAX_ATTEMPTS, last_error=f"claims: {exc}")
                 save(queue)
                 continue
-        if item["tool"] == "t3_thread_launch" and "base:" not in item:
-            item.update(_gate_receipt_fields(item["args"]))
+        if item["tool"] == "t3_thread_launch" and not {"base:", "afterLaunch"} <= item.keys():
+            item.update(_gate_receipt_fields(item["args"], item))
         reservation = str(item["id"])
         keys = [f"{reservation}:pre:{time.time_ns()}:{i}" for i in range(len(steps) - 1)] + [reservation]
         for key, step in zip(keys, steps):
@@ -1946,9 +1953,9 @@ def _drain_loop(q_lock):
             except (ValueError, TypeError, AttributeError) as e:
                 log(f"reservation #{reservation} retained: {e}")
         if code == 0:
+            started_id = started_thread(queue, item, reservation)
             if item["tool"] == "t3_thread_launch":
                 ident = model_list.identity(steps[-1]["args"].get("modelSelection"))
-                started_id = started_thread(queue, item, reservation)
                 if ident and started_id:
                     launched_models[started_id] = ident
             if request_id and item["tool"] == "t3_thread_launch":
@@ -1971,17 +1978,17 @@ def _drain_loop(q_lock):
                 with open(receipts_path + ".tmp", "w") as f:
                     json.dump(receipts, f)
                 os.replace(receipts_path + ".tmp", receipts_path)
-                if GATE_ACT and receipts.get("brief:" + thread_id) == "lane-merges":
-                    watch_gate(request_id.split(":")[1], thread_id)
             queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
-            record_started(queue, item, started_thread(queue, item, reservation))
+            record_started(queue, item, started_id)
             if item.get("actionKey"):
                 set_action_key_state(queue, item["actionKey"], "dispatched", item_id)
             save(queue)
             log(f"started #{item['id']} {item['tool']} {item['title']!r} (was {n}/{cap()})"
                 + (f" key {item['actionKey']}" if item.get("actionKey") else ""))
-            journal_item("launched", item, thread=started_thread(queue, item, reservation) or None,
+            journal_item("launched", item, thread=started_id or None,
                          live=n, reserved=len(queue["reserved"]), cap=cap())
+            if item["tool"] == "t3_thread_launch" and started_id:
+                start_after_launch(item, started_id)
         else:
             queue["reserved"].pop(reservation, None)
             queue["reservedThreads"].pop(reservation, None)
@@ -2484,6 +2491,7 @@ def cmd_start(a, sync_drain=True):
             prev_att = prev_raw.get("attempt") if isinstance(prev_raw, dict) and isinstance(prev_raw.get("attempt"), int) else 0
             attempt = max(prev_att, int(m_att[1]) if m_att else 1)
             heads[head_key] = {"id": item["id"], "retries": 0, "at": None, "givenUp": False, "attempt": attempt}
+            item.update(_gate_receipt_fields(args))
         parsed = head_title(explicit)
         if parsed:
             dropped = (drop_older_heads(queue, explicit, item["id"])
@@ -5757,17 +5765,51 @@ def record_gate_builder_models(receipts, thread_id, item):
         receipts["builder_models:" + thread_id] = models
 
 
-def watch_gate(ref, thread_id):
-    """Start the lane's check for a pull request once its gate thread ends.
+def start_after_launch(item, thread_id):
+    commands = item.get("afterLaunch", [])
+    if not isinstance(commands, list):
+        journal_item("after_launch_failed", item, thread=thread_id, reason="afterLaunch must be a list")
+        return
+    for command in commands:
+        job = json.dumps([item["id"], thread_id, item["args"].get("clientRequestId"), command])
+        try:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "after-launch", job],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            journal_item("after_launch_failed", item, thread=thread_id, reason=str(exc))
 
-    The lane merges on a PASS only in its own pass, so without this the
-    merge waits for that pass's timer after the verdict. A watcher that
-    cannot start leaves the scheduled pass to merge, as before."""
+
+def cmd_after_launch(a):
     try:
-        subprocess.Popen([GATE_ACT, "act", ref, "--after", thread_id], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError as e:
-        log(f"no watcher for {ref}: {e}")
+        item, thread, request, command = json.loads(a.job)
+        if type(item) is not int or not isinstance(thread, str) or not thread:
+            raise ValueError
+    except (TypeError, ValueError):
+        die("after-launch: invalid job")
+    handlers = {"gate-act": watch_gate}
+    try:
+        if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+            raise ValueError("expected a registered command and its arguments")
+        handler = handlers.get(command[0])
+        if handler is None:
+            raise ValueError("unknown afterLaunch command")
+        code = handler(command[1:], thread)
+        if code == 0:
+            return
+        reason = f"{command[0]} exited {code}"
+    except (OSError, ValueError) as exc:
+        reason = str(exc)
+    journal.emit("after_launch_failed", "coordq", item=item, thread=thread, reason=reason,
+                 **journal.parse_request_id(request))
+
+
+def watch_gate(args, thread_id):
+    if len(args) != 1 or not re.fullmatch(r"[\w.-]+/[\w.-]+#\d+", args[0]):
+        raise ValueError("gate-act expects one pull request reference")
+    if not GATE_ACT:
+        return 0
+    return subprocess.run([GATE_ACT, "act", args[0], f"--after={thread_id}"], check=False).returncode
 
 
 def load_counts():
@@ -6076,7 +6118,7 @@ def cmd_gate(a):
         if key in heads and not state["givenUp"]:
             die(f"refused: a gate for this head is already recorded as {gate_label(state)}")
         item = {"id": queue["next"], "tool": "t3_thread_launch", "args": args,
-                "title": args["title"], "priority": 5000, "builderModels": models}
+                "title": args["title"], "priority": 5000, "builderModels": models, **_gate_receipt_fields(args)}
         queue["next"] += 1
         queue["items"].append(item)
         # The explicit gate is recorded as undecided again, so a second
@@ -6173,6 +6215,9 @@ def cmd_actrate(a):
 def main():
     p = argparse.ArgumentParser(prog="coordq")
     sub = p.add_subparsers(dest="cmd", required=True)
+    after = sub.add_parser("after-launch")
+    after.add_argument("job")
+    after.set_defaults(fn=cmd_after_launch)
     runner = sub.add_parser("runner").add_subparsers(required=True)
     read = runner.add_parser("read")
     read.add_argument("operation", choices=("list", "job", "requests", "canary"))
