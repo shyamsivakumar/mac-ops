@@ -1,6 +1,24 @@
 #!/bin/sh
 if [ "$COORDINATOR_GH_VIA" != gateway ]; then
-    caller=${COORDINATOR_CALLER:-$(ps -o comm= -p "$PPID" 2>/dev/null)}
-    (python3 "${0%/*}/gh_gateway.py" log-shim "${caller##*/}" "$@" </dev/null >/dev/null 2>&1 &)
+    parent=$(/bin/ps -o comm= -p "$PPID" 2>/dev/null)
+    program=${parent##*/}
+    case "$program" in
+        Python|python|python[0-9]*)
+            script=$(/bin/ps -ww -o args= -p "$PPID" 2>/dev/null | /usr/bin/awk '
+                { i = 2; while ($i ~ /^-[BEsISu]+$/) i++
+                  if ($i == "-m" && $(i+1) ~ /^[A-Za-z_][A-Za-z0-9_.]*$/) print "-m " $(i+1)
+                  else if ($i !~ /^-/) {
+                      name = $i; sub(/^.*\//, "", name)
+                      if (name ~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*[.]py$/) print name
+                  }
+                }')
+            if [ -n "$script" ]; then
+                program=${script#-m }
+                parent="$parent $script"
+            fi
+            ;;
+    esac
+    (COORDINATOR_GH_PARENT_PID="$PPID" COORDINATOR_GH_PARENT_COMMAND="$parent" \
+        python3 "${0%/*}/gh_gateway.py" log-shim "${COORDINATOR_CALLER:-$program}" "$@" </dev/null >/dev/null 2>&1 &)
 fi
 exec "@REAL_GH@" "$@"
