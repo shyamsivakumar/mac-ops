@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from lane_driver import (
         ApiBudgetExhausted, CFG, COORDQ, DRY, LANE_CALLER, LANE_REPOS, MERGE_REPOS, PATHS,
-        _check_cancelled, gate_policy, gh_gateway, item_boundary, journal, last_reply, model_list, orb_bridge, pr_action_skip, read_json,
+        _check_cancelled, gate_policy, gh_gateway, item_boundary, journal, last_reply, model_list, orb_bridge, orb_dispatch, pr_action_skip, read_json,
         require_api_budget, run, stall_receipts, t3,
     )
     from lane_driver import DECISIONS_PATH, LIVE_THREAD_STATUSES, alarms, journal_event
@@ -18,8 +18,10 @@ if TYPE_CHECKING:
 def settle_dead_run(thread_id, ledger=None):
     if DRY:
         return False
+    runner = orb_dispatch.live_runner(t3)
     try:
-        receipt = t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
+        receipt = (runner.settle(thread_id) if runner is not None
+                   else t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"}))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         parts = [getattr(exc, "output", None), getattr(exc, "stderr", None)]
         reason = " ".join(part.decode(errors="replace") if isinstance(part, bytes) else part
@@ -69,6 +71,7 @@ def idle_completed_threads(immediate=(), statuses=("completed",)):
 
 
 def settle_idle_completed(ledger):
+    runner = orb_dispatch.live_runner(lambda tool, args, **_: t3(tool, args))
     receipts = stall_receipts()
     owned = {}
     for key, thread in receipts.items():
@@ -110,7 +113,10 @@ def settle_idle_completed(ledger):
             if head is None:
                 continue
             try:
-                result = orb_bridge.read_thread(thread_id, head, timeout=10) if is_amp else t3("t3_thread_read", {"threadId": thread_id, "limit": 1})
+                if runner is not None:
+                    result = runner.read_for_settlement(thread_id, head)
+                else:
+                    result = orb_bridge.read_thread(thread_id, head, timeout=10) if is_amp else t3("t3_thread_read", {"threadId": thread_id, "limit": 1})
                 run = result.get("thread") if isinstance(result, dict) else None
                 if (not isinstance(run, dict) or run.get("status") not in terminal or run.get("activeRunId")
                         or run.get("pendingRequestCount") or run.get("pinned") or run.get("pendingBackgroundTasks")
@@ -144,13 +150,17 @@ def settle_idle_completed(ledger):
             settled_count += 1
         print(f"IDLE-SETTLE {thread_id}: completed and idle, settle")
         with item_boundary("t3", thread_id, ledger):
-            reply = t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"})
+            reply = (runner.settle(thread_id) if runner is not None
+                     else t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"}))
             if not (isinstance(reply, dict) and "sequence" in reply):
                 print(f"IDLE-SETTLE {thread_id}: refused ({str(reply)[:160]}); left for the next pass")
     _check_cancelled()
-    for thread_id in orb_bridge.archive_amp_thread(archive) if archive else ():
-        if journal.emit("thread_archived", "lane", thread=thread_id):
-            ledger[f"thread_archived:{thread_id}"] = "archived"
+    if archive:
+        archived = (runner.archive_idle_threads(archive) if runner is not None
+                    else orb_bridge.archive_amp_thread(archive))
+        for thread_id in archived:
+            if journal.emit("thread_archived", "lane", thread=thread_id):
+                ledger[f"thread_archived:{thread_id}"] = "archived"
 
 
 def dead_run_model(thread, limit_failure):
