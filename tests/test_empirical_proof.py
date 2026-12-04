@@ -227,5 +227,153 @@ class HandoffCheckTests(unittest.TestCase):
         self.assertIn("handoff_check.py", rules)
 
 
+class TradingPathReadinessTest(unittest.TestCase):
+    def _trading_body(self, scope_in, acceptance, empirical=None, proof_cmd="`pytest tests/test_e2e.py`"):
+        emp = empirical or (
+            f"{LINE} `python3 scripts/replay_recorded_posts.py data/recorded-posts.jsonl` "
+            "prints 10 orders and 2 named refusals."
+        )
+        return (
+            "## Goal and why\nTighten trading path.\n\n"
+            "## Context\nReal posts must map cleanly.\n\n"
+            f"## Scope and non-goals\nIn:\n{scope_in}\nOut:\n- live keys.\n\n"
+            "## Design fit\nFits executor.\n\n"
+            "## Blocked by\nNone.\n\n"
+            f"## Acceptance and proof\n{acceptance}\nProof command: {proof_cmd}\n\n"
+            f"## Empirical proof\n{emp}\n\n"
+            "## CI\n`pytest`\n\n"
+            "## Must not cause\nUnintended orders.\n\n"
+            "## Data/secrets and stop conditions\nRecorded posts only.\n\n"
+            "## Failure behavior\nFail safe with named refusal.\n\n"
+            "## Rollback\nRevert PR.\n\n"
+            "## Gate\nStandard.\n\n"
+            "## Finish\nRefs #1.\n"
+        )
+
+    def test_trading_path_detection_repos_and_scope_paths(self):
+        self.assertTrue(ticket.touches_trading_path(
+            self._trading_body("- `src/ingest.py`: parse alert", "- ok"),
+            repo="shyamsivakumar/alpha-agent",
+        ))
+        self.assertTrue(ticket.touches_trading_path(
+            self._trading_body("- `src/replay.py`: replay fills", "- ok"),
+            repo="shyamsivakumar/strategy-replay-workbench",
+        ))
+        for path in ("bot1/executor.js", "src/orders/router.py", "src/execution/fill.py",
+                     "src/exit/stop_loss.py", "src/sizing/risk.py", "src/copy/trader.py",
+                     "live/runner.py", "shadow/copy_check.py"):
+            with self.subTest(path=path):
+                self.assertTrue(ticket.touches_trading_path(
+                    self._trading_body(f"- `{path}`: update", "- ok"), repo=None,
+                ))
+        self.assertFalse(ticket.touches_trading_path(
+            self._trading_body("- `docs/runbooks/bot1.md`: notes", "- ok"),
+            repo="shyamsivakumar/alpha-agent",
+        ))
+        self.assertFalse(ticket.touches_trading_path(
+            self._trading_body("- `web/src/Dashboard.tsx`: chart", "- ok"),
+            repo="shyamsivakumar/alpha-agent",
+        ))
+        self.assertFalse(ticket.touches_trading_path(
+            self._trading_body("- `coordinator/overnight/live_smoke.py`: timeout", "- ok"),
+            repo="shyamsivakumar/mac-ops",
+        ))
+        self.assertFalse(ticket.touches_trading_path(
+            self._trading_body("- `Sources/ReaderView.swift`: view", "- ok"),
+            repo="shyamsivakumar/scripture-scroll",
+        ))
+
+    def test_accepts_recorded_production_shaped_e2e_item_and_waiver(self):
+        full_cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
+        good = ticket.fill_standing_instruction(full_cfg, self._trading_body(
+            "- `bot1/executor.js`: update stop check",
+            "- Unit test with `tests/fixtures/zero_qty.json`.\n"
+            "- Run recorded production-shaped posts from `tests/fixtures/prod_capture.jsonl`\n"
+            "  end to end through Bot 1 to an order or named refusal.",
+        ))
+        self.assertIsNone(ticket.check_body(full_cfg, good, [], repo="shyamsivakumar/alpha-agent"))
+        self.assertIsNone(ticket.check_body(full_cfg, good, [], repo=None))
+
+        waived = ticket.fill_standing_instruction(full_cfg, self._trading_body(
+            "- `src/orders/schema.py`: rename docstring key",
+            "- Schema unit test passes.\n"
+            "- Waiver: recorded production-shaped posts — pure schema field rename, no order path change.",
+        ))
+        self.assertIsNone(ticket.check_body(full_cfg, waived, [], repo="shyamsivakumar/alpha-agent"))
+
+    def test_refuses_fixture_only_and_incomplete_trading_tickets(self):
+        full_cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
+        cases = [
+            (
+                "fixture_only",
+                "- Run builder-written fixtures in `tests/fixtures/orders.json` and assert order output.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "builder_written_disguised_e2e",
+                "- Run builder-written production-shaped fixture posts end to end to an order or named refusal.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "no_recorded_posts_negated",
+                "- Run synthetic fixtures (no recorded production posts) end to end to an order or named refusal.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "missing_e2e_and_named_refusal",
+                "- Parse recorded production-shaped posts and verify JSON fields.",
+                None,
+                "end to end",
+            ),
+            (
+                "unrelated_waiver_does_not_bypass",
+                "- Run builder-written fixtures.\n- Waiver: live broker fill — paper account only.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "fixture_only_empirical_proof",
+                "- Run recorded production-shaped posts end to end to an order or named refusal.",
+                f"{LINE} `pytest tests/test_order_fixture.py` using builder-written fixtures only.",
+                "fixture-only",
+            ),
+        ]
+        for name, acceptance, empirical, expected in cases:
+            with self.subTest(case=name):
+                b = ticket.fill_standing_instruction(
+                    full_cfg,
+                    self._trading_body("- `bot1/executor.js`: change exit", acceptance, empirical=empirical),
+                )
+                refusal = ticket.check_body(full_cfg, b, [], repo="shyamsivakumar/alpha-agent")
+                self.assertIsNotNone(refusal)
+                self.assertIn(expected, refusal)
+
+    def test_cmd_open_refuses_fixture_only_trading_ticket(self):
+        import argparse
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        full_cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
+        full_cfg["repos"]["shyamsivakumar/alpha-agent"] = {"key": "AT"}
+        bad = self._trading_body(
+            "- `bot1/executor.js`: update stop",
+            "- Run unit tests with builder-written fixtures only.",
+        )
+        args = argparse.Namespace(
+            repo="shyamsivakumar/alpha-agent", title="Update stop check", body=bad,
+            body_file=None, label="", require_key=False, dry_run=True, repo_dir=None,
+        )
+        err = io.StringIO()
+        with patch.object(ticket, "load_config", return_value=full_cfg), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                ticket.cmd_open(args)
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("recorded production-shaped posts", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
