@@ -83,7 +83,7 @@ MESSAGE_TTL = float(os.environ.get("COORDQ_MESSAGE_TTL", "1800"))
 RESERVATION_TIMEOUT = float(os.environ.get("COORDQ_RESERVATION_TIMEOUT", "180"))
 import models as model_list
 import orb_bridge
-from orb_dispatch import LiveRunner, legacy_amp_thread, live_runner, reusable_fixer_workspace
+from orb_dispatch import LiveRunner, live_runner, reusable_fixer_workspace
 import route
 
 BUILD_TASK_TYPES = ("standard", "large", "ui", "research", "rca", "chore", "worker", "risky", "design")
@@ -638,14 +638,14 @@ GATE_GONE_GRACE = 900
 
 
 def gone_gate_row(raw, data, now):
-    """`(row, stale)`: a head without a retry record whose Amp thread read as gone."""
+    """`(row, stale)`: a head without a retry record whose runner thread read as gone."""
     state = gate_state(raw)
     if state["at"] is not None:
         return raw, False
     row = raw if isinstance(raw, dict) else state
     text = gate_report(data)
     gone = (data.get("thread") or {}).get("status") == "preparing" and (
-        gate_thread_missing(text) or re.fullmatch(r"amp threads exited \d+", text))
+        gate_thread_missing(text) or re.fullmatch(r"[a-z]+ threads exited \d+", text))
     since = row.get("goneAt")
     if not gone:
         return ({k: v for k, v in row.items() if k != "goneAt"}, False) if since is not None else (raw, False)
@@ -1149,8 +1149,11 @@ def t3_call(tool, args, timeout=None, list_name="build", project=None, *, shadow
     if refusal:
         return 1, refusal
     mark = getattr(_DRAIN_LOCAL, "launch_transport", None) if tool == "t3_thread_launch" else None
-    runner_read = tool == "t3_thread_read" and legacy_amp_thread(args.get("threadId", ""))
-    if (orb_bridge.on() or runner_read) and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
+    if not orb_bridge.on() and tool.endswith("_read") and any(orb_bridge.orb.is_runner_job(v) for v in args.values()):
+        routed = orb_bridge.call(tool, args, None)
+        if routed is not None:
+            return routed if isinstance(routed, tuple) else (0, json.dumps(routed))
+    if orb_bridge.on() and not (tool == "t3_thread_launch" and gate_trust_applies(args)):
         extra = {"list_name": list_name} if tool == "t3_thread_launch" and list_name != "build" else {}
         proj = (project if project is not None else orb_project(args.get("projectId"))) if tool == "t3_thread_launch" else None
         if not mark or args.get("scratch") is True or mark("amp"):
