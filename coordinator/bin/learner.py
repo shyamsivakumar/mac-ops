@@ -252,8 +252,8 @@ def _snapshot(rows, now, closed_tickets):
         blocked_by = {repo + name if name.startswith("#") else name.lower()
                       for reason in reasons if reason["reason"] == "dependency" and not reason.get("hold")
                       for name in reason["blockers"]}
-        if closed := blocked_by & closed_tickets:
-            predicted["closed_dependencies"] = sorted(closed)
+        if closed := blocked_by & closed_tickets.keys():
+            predicted["closed_dependencies"] = {ref: closed_tickets[ref] for ref in sorted(closed)}
         result.append(_finding("wait", row, [ref], predicted))
     if capacity:
         maximum, live = capacity["data"]["max"], capacity["data"]["live"]
@@ -354,13 +354,14 @@ def liveness(ticks):
     for boundary, current in ticks:
         for finding in current:
             if finding["query"] == "ready":
-                pending.setdefault(finding["frees"][0], boundary)
+                ref = finding["frees"][0]
+                pending.setdefault(ref.lower(), (ref, boundary))
             elif finding["query"] in ("start", "queue_exit"):
-                pending.pop(finding["frees"][0], None)
-    waits = {f["frees"][0]: f["predicted"]["reasons"] for f in current if f["query"] == "wait"}
-    for ref, since in sorted(pending.items()):
+                pending.pop(finding["frees"][0].lower(), None)
+    waits = {f["frees"][0].lower(): f["predicted"]["reasons"] for f in current if f["query"] == "wait"}
+    for key, (ref, since) in sorted(pending.items()):
         if boundary - since >= 2 * TICK:
-            late.append({"ticket": ref, "reasons": waits.get(ref, [])})
+            late.append({"ticket": ref, "reasons": waits.get(key, [])})
     return {"late": late, "violations": sum(not any(reason["reason"] != "unknown" for reason in entry["reasons"])
                                              for entry in late)}
 
@@ -381,13 +382,31 @@ def _assess(ticks):
     return results
 
 
+def _receipt_closures(data, ts):
+    findings = data.get("findings")
+    for finding in findings if isinstance(findings, list) else ():
+        if not isinstance(finding, dict) or finding.get("query") != "wait" or finding.get("version") != VERSION:
+            continue
+        predicted = finding.get("predicted")
+        closed = predicted.get("closed_dependencies") if isinstance(predicted, dict) else None
+        for ref, stamp in closed.items() if isinstance(closed, dict) else ():
+            if (isinstance(ref, str) and not ref.startswith("#") and TICKET.fullmatch(ref)
+                and type(stamp) in (int, float) and -float("inf") < stamp <= ts):
+                yield ref.lower(), stamp
+
+
 def _source_activity(rows, now):
-    closed_evidence, ready_at, departed_at, started_at = set(), {}, {}, {}
+    closed_evidence, ready_at, departed_at, started_at, carried = set(), {}, {}, {}, {}
     for index, row in enumerate(rows):
         if not isinstance(row, dict) or type(ts := row.get("ts")) not in (int, float) or not ts <= now:
             continue
         event, data = row.get("event"), row.get("data")
-        if event not in ("enqueued", "refused", "ticket_started", *DEPARTURES) or not isinstance(data, dict):
+        if not isinstance(data, dict):
+            continue
+        if event == "learner_tick":
+            for ref, stamp in _receipt_closures(data, ts):
+                carried[ref] = max(stamp, carried.get(ref, stamp))
+        if event not in ("enqueued", "refused", "ticket_started", *DEPARTURES):
             continue
         repo, ticket = row.get("repo"), row.get("ticket")
         if not isinstance(repo, str) or not re.fullmatch(r"[1-9][0-9]*", str(ticket)):
@@ -404,7 +423,11 @@ def _source_activity(rows, now):
             closed_evidence.add(_evidence(row))
         if refused_closed or event in DEPARTURES:
             departed_at[ref] = max(stamp, departed_at.get(ref, stamp))
-    closed = {ref for ref, stamp in departed_at.items() if started_at.get(ref, stamp) <= stamp}
+    known_closed = departed_at.copy()
+    for ref, stamp in carried.items():
+        if ref not in known_closed or stamp > known_closed[ref][0]:
+            known_closed[ref] = (stamp, float("inf"))
+    closed = {ref: stamp[0] for ref, stamp in known_closed.items() if started_at.get(ref, stamp) <= stamp}
     return closed_evidence, ready_at, departed_at, closed
 
 

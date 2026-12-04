@@ -222,6 +222,32 @@ class FastLearnerTest(unittest.TestCase):
                     wait = next(f for f in findings if f["query"] == "wait" and f["frees"] == ["owner/one#1"])
                     self.assertEqual(wait["predicted"]["reasons"], [{"reason": "dependency", "blockers": ["#9"]}])
 
+    def test_closed_dependency_survives_the_journal_window_in_live_and_replay(self):
+        row = {"repo": "owner/repo", "ticket": 1, "event": "refused", "data": {"reason": "blocked by open #9"}}
+        capacity = {"event": "builder_capacity", "data": {"max": 6, "live": 3}}
+        closed = {**row, "ticket": 9, "event": "ticket_closed", "ts": 1700, "data": {}}
+        prior_at = 86400
+        prior = learner.tick([closed, {**row, "ts": prior_at - 2}, {**capacity, "ts": prior_at - 1}], now=prior_at)
+        receipt = {"event": "learner_tick", "ts": prior_at,
+                   "data": {"boundary": prior_at, "findings": prior}}
+        next_at = prior_at + learner.TICK
+        rows = [receipt, {**row, "ts": next_at - 2}, {**capacity, "ts": next_at - 1},
+                {**row, "ts": next_at + learner.TICK - 2}, {**capacity, "ts": next_at + learner.TICK - 1}]
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                inputs = rows + [{**closed, "event": "ticket_started", "ts": 2500}] if restarted else rows
+                for findings in (learner.tick(inputs, now=next_at),
+                                 learner.replay(inputs, next_at, next_at + learner.TICK)[-1][1]):
+                    candidates = [f["frees"] for f in findings if f["query"] == "top_lever" and f["checked"] is None]
+                    self.assertEqual(candidates, [["owner/repo#1"]] if restarted else [])
+
+    def test_liveness_matches_ticket_lifecycle_across_repository_casing(self):
+        ready = {"repo": "Owner/One", "ticket": 9, "ts": 1700,
+                 "event": "enqueued", "kind": "build", "data": {}}
+        closed = {**ready, "repo": "owner/one", "ts": 1900, "event": "ticket_closed"}
+        ticks = learner.replay([ready, closed], 1800, 5400)
+        self.assertEqual(learner.liveness(ticks)["violations"], 0)
+
     def test_live_tick_accepts_old_receipts_containing_closed_waits(self):
         capacity = {"event": "builder_capacity", "data": {"max": 6, "live": 3}}
         legacy = learner.tick([{**capacity, "ts": 1790}], now=1800)
