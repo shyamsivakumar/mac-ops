@@ -6833,7 +6833,7 @@ def liveness_cases():
                                  "COORD_JOURNAL_DIR": tempfile.mkdtemp(prefix="selftest-liveness-j-")}):
         seed()
         before = (signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL))
-        exact(w.shadow_pass(now=100.0, runner=lambda lines: time.sleep(2.5), alarm_seconds=1.0, beat_seconds=0.05, clock=lambda: 555.0), {"batches": 0, "lines": 0})
+        exact(w.shadow_pass(now=100.0, runner=lambda lines: time.sleep(0.5), alarm_seconds=0.15, beat_seconds=0.02, clock=lambda: 555.0), {"batches": 0, "lines": 0})
         exact((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)
         probe_lock = open(os.path.join(os.environ["COORD_INBOX_DIR"], w.LOCK), "w")
         fcntl.flock(probe_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -6847,14 +6847,14 @@ def liveness_cases():
         seen = []
 
         def runner(lines):
-            time.sleep(0.3)
+            time.sleep(0.08)
             seen.append(w._stamp(w.HEARTBEAT))
             return "NOTHING: x"
 
         probing = open(os.path.join(os.environ["COORD_INBOX_DIR"], w.LOCK), "w")
         fcntl.flock(probing, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        threading.Timer(0.1, probing.close).start()
-        exact(w.shadow_pass(now=100.0, runner=runner, retry_delay=0.4, beat_seconds=0.05, clock=lambda: 555.0)["batches"], 1)
+        threading.Timer(0.03, probing.close).start()
+        exact(w.shadow_pass(now=100.0, runner=runner, retry_delay=0.2, beat_seconds=0.02, clock=lambda: 555.0)["batches"], 1)
         exact(seen, [555.0])
 
     with patch.dict(os.environ, {"COORD_INBOX_DIR": tempfile.mkdtemp(prefix="selftest-liveness-"),
@@ -6870,7 +6870,6 @@ def liveness_cases():
 
 
 def inbox():
-    import functools
     import inbox as store
     import sqlite3
 
@@ -6946,7 +6945,13 @@ def inbox():
             raw.close()
         holder = sqlite3.connect(os.path.join(os.environ["COORD_INBOX_DIR"], "inbox.db"), isolation_level=None)
         holder.execute("BEGIN IMMEDIATE")
-        quick = functools.partial(sqlite3.connect, timeout=0.1)
+
+        real_connect = sqlite3.connect
+
+        def quick(*args, **kwargs):
+            kwargs["timeout"] = 0.1
+            return real_connect(*args, **kwargs)
+
         with patch.object(store.sqlite3, "connect", quick):
             try:
                 store.enqueue("recut", "recut:locked", **base)
