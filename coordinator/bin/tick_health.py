@@ -544,8 +544,13 @@ def refusal_alarm(now=None, *, scheduled=False):
     if record:
         try:
             findings = learner_record([*rows, *log_rows], now, directory)
-            if findings is not None and (notification := learner_notification(findings)):
-                warnings.append(notification)
+            if findings is not None:
+                last = next((r["data"].get("findings", []) for r in reversed(rows)
+                             if r["event"] == "learner_tick" and isinstance(r.get("data"), dict)), [])
+                if any(isinstance(f, dict) and f.get("query") == "top_lever" and f.get("checked") is None
+                       for f in [*findings, *(last if isinstance(last, list) else [])]):
+                    if notification := learner_notification(findings):
+                        warnings.append(notification)
         except OSError:
             warnings.append("ALARM: learner tick could not be recorded")
     alerts = [
