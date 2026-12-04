@@ -12,7 +12,7 @@ WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "rec
 read_rows = orb.read_rows
 
 def receipts(): return read_rows("dispatch-receipts.json")[1]
-def registry(): return read_rows("orb-projects.json")
+def registry(job=None, *, strict=False): return read_rows(job or "orb-projects.json", strict=strict)
 
 
 class BuilderReadDeferred(RuntimeError):
@@ -56,12 +56,12 @@ def read_builder_model(thread):
 
 
 def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None,
-             selection_model=None, native=None, request=None, reserve=False):
+             selection_model=None, native=None, request=None, reserve=False, receipt=False):
     end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
     if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
         raise orb.OrbError("the orb registry lock is busy")
     try:
-        path, _ = registry()
+        path, _ = registry(thread) if receipt else registry()
         with open(str(path) + ".lock", "a") as lock:
             while True:
                 try:
@@ -71,7 +71,7 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
                     if time.monotonic() >= end:
                         raise orb.OrbError("the orb registry lock is busy") from None
                     time.sleep(0.05)
-            path, rows = registry()
+            path, rows = read_rows(path.name, strict=True)
             prior = rows.get(thread)
             prior = prior if isinstance(prior, dict) else {}
             if reserve and thread in rows:
@@ -249,6 +249,8 @@ def provider_thread(thread, info=None):
         return thread
     info = registry()[1].get(thread) if info is None else info
     native = info.get("nativeThread") if isinstance(info, dict) else None
+    if not native and (receipt := registry(thread)[1].get(thread)):
+        native = receipt.get("nativeThread") if isinstance(receipt, dict) else None
     if not isinstance(native, str) or not re.fullmatch(r"T-[0-9A-Za-z-]+", native):
         raise orb.OrbError("runner job has no registered thread")
     return native
@@ -256,19 +258,26 @@ def provider_thread(thread, info=None):
 
 def start_runner_job(job, request, args, model, root, repo, selection):
     project, title = args.get("projectId"), args.get("title")
-    fields = dict(model=model, instance=selection.get("instanceId"), selection_model=selection.get("model"),
-                  request=request)
-    if remember(job, project, title, "starting", reserve=True, **fields):
-        try:
-            result = orb.launch(str(args.get("message", "")), model, root, **({"repo": repo} if repo else {}))
-        except orb.LaunchRefused:
+    fields = dict(instance=selection.get("instanceId"), selection_model=selection.get("model"))
+    if job and not remember(job, project, title, "starting", model=model, request=request, reserve=True, **fields):
+        return orb.amp_launch_reply(job, provider_thread(job), project)
+    try:
+        result = orb.launch(str(args.get("message", "")), model, root, **({"repo": repo} if repo else {}))
+    except orb.LaunchRefused:
+        if job:
             remember(job, project, title, "retryable")
-            raise
-        native = provider_thread(job, {"nativeThread": result["threadId"]})
+        raise
+    thread = result["threadId"]
+    if not job:
+        remember(thread, project, title, model=result.get("model") or model, **fields)
+        return {"thread": {"threadId": thread, "projectId": project, "status": "running"}}
+    native = provider_thread(job, {"nativeThread": thread})
+    try:
         remember(job, project, title, native=native)
-    else:
-        native = provider_thread(job)
+    except (OSError, orb.OrbError):
+        remember(job, project, title, native=native, receipt=True)
     return orb.amp_launch_reply(job, native, project)
+
 
 def read_runner_job(job, head, info, timeout):
     native = provider_thread(job, info)
@@ -416,6 +425,8 @@ def read_thread(thread, head="", *, persist=True, timeout=120):
         fresh_cached = _cache_get(thread) if info else None
         if fresh_cached and fresh_cached["status"] in {"completed", "failed"}:
             return _validated_cached(thread, fresh_cached["status"], fresh_cached["text"], head, known)
+        if orb.is_runner_job(thread):
+            return thread_result(thread, "preparing", **known)
         if persist and info:
             _cache_put(thread, "running", "")
         return thread_result(thread, "running", "", **known)
@@ -490,7 +501,7 @@ def thread_rows(receipts, project_id=None, all_projects=False, statuses=None):
         state = info.get("state")
         if state is not None and (not isinstance(state, str) or state in {"completed", "failed"}):
             continue
-        if orb.is_runner_job(thread) and not info.get("nativeThread"):
+        if orb.is_runner_job(thread) and not (info.get("nativeThread") or thread in registry(thread)[1]):
             continue
         seen.add(thread)
         jobs.append((info.get("title") or thread, thread, info))
@@ -584,15 +595,15 @@ def call(tool, args, project=None, cwd=None, list_name=None):
         return None
     request = args.get("clientRequestId")
     job = "runner:" + sha256(request.encode("utf-8", "surrogatepass")).hexdigest() if isinstance(request, str) and request.strip() else None
-    known = registry()[1].get(job) if job else None
-    if known is not None:
-        if not isinstance(known, dict) or known.get("projectId") != args.get("projectId"):
-            return 1, "runner request belongs to another project"
-        if known.get("state") != "retryable":
-            try:
+    try:
+        known = registry(strict=True)[1].get(job) if job else None
+        if known is not None:
+            if not isinstance(known, dict) or known.get("projectId") != args.get("projectId"):
+                return 1, "runner request belongs to another project"
+            if known.get("state") != "retryable":
                 return orb.amp_launch_reply(job, provider_thread(job, known), args.get("projectId"))
-            except orb.OrbError as error:
-                return 1, str(error)
+    except orb.OrbError as error:
+        return 1, str(error)
     if not eligible(project or {}):
         return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
@@ -615,15 +626,8 @@ def call(tool, args, project=None, cwd=None, list_name=None):
 
             journal.emit("refused", "orb_bridge", reason="launch_settings_unreadable", projectId=project_id)
             return 1, "cannot read repository launch settings"
-    launch_identity = {"repo": repo} if repo else {}
-    managed = job and (known is not None or orb.live_runner(None) is not None)
+    managed = job if known is not None or (job and orb.live_runner(None) is not None) else None
     try:
-        if managed:
-            return start_runner_job(job, request, args, model, root, repo, sel)
-        result = orb.launch(str(args.get("message", "")), model, root, **launch_identity)
-        thread = result["threadId"]
-        remember(thread, args.get("projectId"), args.get("title"), model=result.get("model") or model,
-                 instance=sel.get("instanceId"), selection_model=sel.get("model"))
+        return start_runner_job(managed, request, args, model, root, repo, sel)
     except orb.OrbError as error:
         return 1, "rate limit exceeded" if managed and isinstance(error, orb.RateLimited) else str(error)
-    return {"thread": {"threadId": thread, "projectId": args.get("projectId"), "status": "running"}}

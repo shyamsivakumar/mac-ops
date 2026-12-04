@@ -246,12 +246,18 @@ def _record_launch_refusal(job, reply):
                                                           kind=kind, provider=identity, reset=reset))
 
 
-def read_rows(filename):
+def read_rows(filename, *, strict=False):
     path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
     try:
         rows = json.loads(path.read_text())
+        if strict and not isinstance(rows, dict):
+            raise ValueError("registry must be an object")
         return path, rows if isinstance(rows, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError) as error:
+        if isinstance(error, RecursionError) and not strict:
+            raise
+        if strict and not isinstance(error, FileNotFoundError):
+            raise OrbError("runner registry unreadable") from None
         return path, {}
 
 

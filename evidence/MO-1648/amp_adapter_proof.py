@@ -172,25 +172,41 @@ class AmpAdapterProof(unittest.TestCase):
         self.assertEqual(len(self.states), 1)
         print("Two overlapping starts with one request reached the provider once.")
 
-    def test_accepted_launch_with_failed_receipt_write_is_not_relaunched(self):
+    def test_accepted_launch_recovers_from_failed_registry_write(self):
         request = {"projectId": self.project["id"], "clientRequestId": JOBS[0], "message": "fixture"}
         remember = self.bridge.remember
 
         def unavailable(*args, **kwargs):
-            if kwargs.get("native"):
+            if kwargs.get("native") and not kwargs.get("receipt"):
                 raise OSError("registry unavailable after provider acknowledged")
             return remember(*args, **kwargs)
 
-        with patch.object(self.bridge, "remember", side_effect=unavailable), self.assertRaises(OSError):
-            self.bridge.call("t3_thread_launch", request, self.project)
+        with patch.object(self.bridge, "remember", side_effect=unavailable):
+            job, = self.queue(JOBS[:1])
+        durable = self.bridge.registry(job)[1][job]
+        self.assertEqual(durable["nativeThread"], "T-fixture-1")
         self.config(RUNNER_PORT=False)
         result = self.bridge.call("t3_thread_launch", request, self.project)
-        self.assertIsInstance(result, tuple)
-        self.assertEqual(result[0], 1)
+        self.assertEqual(result["thread"]["threadId"], job)
         self.assertEqual(len(self.states), 1)
-        row, = self.bridge.registry()[1].values()
-        self.assertEqual(row["state"], "starting")
-        print("A failed receipt write left a pending request and did not relaunch it after rollback.")
+        self.states["T-fixture-1"] = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": "done"}]}]}
+        self.q.drain()
+        self.assertEqual([row["data"]["outcome"] for row in self.fixture.rows("job_ended")], ["finished"])
+        print("A separate receipt recovered one accepted launch and its completion after the registry write failed.")
+
+    def test_unreadable_registry_preserves_its_bytes_and_refuses_launch(self):
+        request = {"projectId": self.project["id"], "clientRequestId": JOBS[0], "message": "fixture"}
+        path, _ = self.bridge.registry()
+        for content in ("{", "[]", "[" * 2000):
+            for port in (True, False):
+                self.config(RUNNER_PORT=port)
+                path.write_text(content)
+                with self.subTest(content=content, port=port):
+                    self.assertEqual(self.bridge.call("t3_thread_launch", request, self.project),
+                                     (1, "runner registry unreadable"))
+                    self.assertEqual(path.read_text(), content)
+        self.assertEqual(self.calls, [])
+        print("Malformed and wrong-type registries stayed intact and sent zero launches.")
 
     def test_finish_during_archive_preserves_the_transcript_and_outcome(self):
         job, = self.queue(JOBS[:1])
@@ -213,6 +229,24 @@ class AmpAdapterProof(unittest.TestCase):
         self.q.drain()
         self.assertEqual([row["data"]["outcome"] for row in self.fixture.rows("job_ended")], ["finished"])
         print("A finish during archive preserved the final transcript and finished outcome.")
+
+    def test_throttled_export_after_archive_can_finish_on_replay(self):
+        job, = self.queue(JOBS[:1])
+        orb = self.bridge.orb
+
+        def throttled(args, cwd=None, timeout=None):
+            if args[:2] == ["threads", "export"]:
+                raise orb.ReadThrottled("fixture throttled")
+            return self.amp(args, cwd, timeout)
+
+        with patch.object(orb, "_run", side_effect=throttled):
+            code, _ = self.q.t3_call("t3_thread_interrupt", {"threadId": job, "stop": True})
+            self.assertEqual(code, 1)
+        self.assertEqual(self.bridge.registry()[1][job]["state"], "running")
+        self.states["T-fixture-1"] = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": "done"}]}]}
+        self.q.drain()
+        self.assertEqual([row["data"]["outcome"] for row in self.fixture.rows("job_ended")], ["finished"])
+        print("A throttled stop probe deferred the outcome and the next read recorded finished.")
 
     def test_confirmed_rate_limit_releases_reservation_for_retry(self):
         request = {"projectId": self.project["id"], "clientRequestId": JOBS[0], "message": "fixture"}
