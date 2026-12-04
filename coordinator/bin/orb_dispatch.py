@@ -5,6 +5,7 @@ The Amp CLI owns every credential: no key is read, written, passed in argv, or l
 from __future__ import annotations
 
 from collections import defaultdict
+from contextvars import ContextVar
 from datetime import datetime
 import fcntl
 import hashlib
@@ -30,8 +31,11 @@ PREREAD_MODEL = "morph/morph-kimik31"
 KIMI_TOKENS_PER_MINUTE = 24290
 DEFAULT_STATE = Path(os.path.expanduser("~")) / "Code" / "coordinator" / "queue" / "orb-bucket.json"
 
+_AMP_PORT_REPLY = ContextVar("amp_port_reply", default=None)
+
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
-class RateLimited(OrbError): """The provider refused for rate: the caller moves on instead of waiting."""
+class LaunchRefused(OrbError): pass
+class RateLimited(LaunchRefused): """The provider refused for rate: the caller moves on instead of waiting."""
 class ReadThrottled(OrbError): """Amp throttled repeated exports of this thread."""
 class ThreadNotFound(OrbError): """Amp confirmed the thread does not exist."""
 
@@ -47,13 +51,13 @@ def model_for(kind):
 def _run(args, cwd=None, timeout=300):
     binary = os.environ.get("AMP_BIN") or shutil.which("amp") or ""
     if not binary:
-        raise OrbError("the amp CLI is not on PATH; orb dispatch cannot start")
+        raise LaunchRefused("the amp CLI is not on PATH; orb dispatch cannot start")
     try:
         done = subprocess.run([binary, *args], cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise OrbError(f"amp {args[0]} timed out after {timeout}s") from None  # the command holds the brief
     except OSError as exc:
-        raise OrbError(f"amp {args[0]} could not run: {type(exc).__name__}") from None
+        raise LaunchRefused(f"amp {args[0]} could not run: {type(exc).__name__}") from None
     if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
         if args[:2] == ["threads", "export"]:
             err = done.stderr or ""
@@ -62,7 +66,10 @@ def _run(args, cwd=None, timeout=300):
             tid = re.escape(args[2]) if len(args) > 2 else ""
             if tid and any(re.fullmatch(rf"(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?", line.strip(), re.I) for line in err.splitlines()):
                 raise ThreadNotFound("thread not found")
-        raise OrbError(f"amp {args[0]} exited {done.returncode}")
+        refused = (args[0] == "--executor" and RATE_LIMIT.search(done.stderr or "")
+                   and not THREAD_URL.search((done.stdout or "") + (done.stderr or "")))
+        error_type = RateLimited if refused else OrbError
+        raise error_type(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
 
 def final_text(export):
@@ -77,7 +84,7 @@ def final_text(export):
 
 def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None, orb_provider=None):
     if not isinstance(brief, str) or not brief.strip():
-        raise OrbError("a launch needs a brief")
+        raise LaunchRefused("a launch needs a brief")
     import journal
 
     settings = None
@@ -87,7 +94,7 @@ def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None
             platform = settings.get("platform")
         except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
             journal.emit("refused", "orb_dispatch", repo=repo, reason="launch_settings_unreadable")
-            raise OrbError("cannot read repository launch settings") from None
+            raise LaunchRefused("cannot read repository launch settings") from None
     chosen = model or model_for("build")
     args = ["--executor", "orb", "--model", chosen]
     failure_reason = "ios_orb_launch_failed"
@@ -239,17 +246,35 @@ def _record_launch_refusal(job, reply):
                                                           kind=kind, provider=identity, reset=reset))
 
 
-def read_rows(filename):
+def read_rows(filename, *, strict=False):
     path = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")), filename)
     try:
         rows = json.loads(path.read_text())
+        if strict and not isinstance(rows, dict):
+            raise ValueError("registry must be an object")
         return path, rows if isinstance(rows, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError) as error:
+        if isinstance(error, RecursionError) and not strict:
+            raise
+        if strict and not isinstance(error, FileNotFoundError):
+            raise OrbError("runner registry unreadable") from None
         return path, {}
 
 
+def amp_launch_reply(job, native, project):
+    thread = dict(threadId=job, projectId=project, status="running")
+    if (port_reply := _AMP_PORT_REPLY.get()) is not None:
+        port_reply["thread"] = thread
+        thread = {**thread, "threadId": native}
+    return {"thread": thread}
+
+
+def is_runner_job(handle):
+    return isinstance(handle, str) and re.fullmatch(r"runner:[0-9a-f]{64}", handle) is not None
+
+
 def legacy_amp_thread(handle):
-    return str(handle).startswith("T-")
+    return str(handle).startswith("T-") or is_runner_job(handle)
 
 
 _FIRST_RUN_CHECKPOINTS = """
@@ -479,13 +504,18 @@ class LiveRunner:
         return selection, reusable_fixer_workspace(thread, head, branch)
 
     def start(self, job, **options):
-        code, reply = self._call("t3_thread_launch", job, **options)
+        port_reply = {}
+        token = _AMP_PORT_REPLY.set(port_reply)
+        try:
+            code, reply = self._call("t3_thread_launch", job, **options)
+        finally:
+            _AMP_PORT_REPLY.reset(token)
         if code and isinstance(reply, str):
             try:
                 _record_launch_refusal(job, reply)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 print(f"runner refusal receipt unavailable ({type(exc).__name__})", file=sys.stderr)
-        return code, reply
+        return code, json.dumps(port_reply) if code == 0 and port_reply else reply
 
     def send(self, handle=None, message=None, *, request_id=None, timeout=None, prepared=None):
         if prepared is not None:
@@ -515,7 +545,7 @@ def live_runner(transport, *, status=None):
         settings = read_settings()
     except (OSError, ValueError, RecursionError):
         return None
-    if isinstance(settings, dict) and settings.get("RUNNER_PORT") is True:
+    if isinstance(settings, dict) and settings.get("RUNNER_PORT", enabled()) is True:
         return LiveRunner(transport, status)
     return None
 
