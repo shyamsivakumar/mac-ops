@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,105 +29,44 @@ for folder in (BIN, OVERNIGHT):
 import prompt_paths  # noqa: E402
 
 
+
 class PromptPathTest(unittest.TestCase):
     """The paths that stop a pull request at the verdict."""
 
-    def test_the_prompt_paths_are_prompt_paths(self):
-        for path in ("AGENT-RULES.md",
-                     "coordinator/config/AGENT-RULES.md",
-                     "coordinator/bin/answer_format.py",
-                     "coordinator/bin/gate_bar.py",
-                     "coordinator/bin/gate_policy.py",
-                     "coordinator/overnight/playbook.md",
-                     "coordinator/config/agents/code-reviewer.md",
-                     "skills/animate/SKILL.md",
-                     "runtime/codex/skills/animate/SKILL.md",
-                     "prompts/builder.md"):
-            with self.subTest(path=path):
-                self.assertTrue(prompt_paths.is_prompt_path(path))
+    def test_prompt_path_classification(self):
+        cases = (
+            ("the_prompt_paths_are_prompt_paths", True,
+             ("AGENT-RULES.md",
+              "coordinator/config/AGENT-RULES.md",
+              "coordinator/bin/answer_format.py",
+              "coordinator/bin/gate_bar.py",
+              "coordinator/bin/gate_policy.py",
+              "coordinator/overnight/playbook.md",
+              "coordinator/config/agents/code-reviewer.md",
+              "skills/animate/SKILL.md",
+              "runtime/codex/skills/animate/SKILL.md",
+              "prompts/builder.md")),
+            ("runtime_code_is_not_a_prompt_path", False,
+             ("tools/ticket",
+              "coordinator/overnight/lane_driver.py",
+              "coordinator/bin/gate_reviewers.py",
+              "scripts/mac_ops_fast_check.py",
+              "docs/ticket-gate.md",
+              "evidence/MO-543/check-proof.md",
+              "tests/test_prompt_paths.py",
+              "",
+              None)),
+            ("a_skills_directory_at_the_top_counts", True,
+             ("skills/SKILL.md", "prompts/x.md")),
+        )
+        for case, expected, paths in cases:
+            check = self.assertTrue if expected else self.assertFalse
+            for path in paths:
+                with self.subTest(case=case, path=path):
+                    check(prompt_paths.is_prompt_path(path))
 
-    def test_runtime_code_is_not_a_prompt_path(self):
-        for path in ("tools/ticket",
-                     "coordinator/overnight/lane_driver.py",
-                     "coordinator/bin/gate_reviewers.py",
-                     "scripts/mac_ops_fast_check.py",
-                     "docs/ticket-gate.md",
-                     "evidence/MO-543/check-proof.md",
-                     "tests/test_prompt_paths.py",
-                     "",
-                     None):
-            with self.subTest(path=path):
-                self.assertFalse(prompt_paths.is_prompt_path(path))
-
-    def test_one_prompt_path_is_enough(self):
-        self.assertTrue(prompt_paths.prompt_change(
-            ["tools/ticket", "coordinator/config/AGENT-RULES.md"]))
-        self.assertFalse(prompt_paths.prompt_change(["tools/ticket"]))
-
-    def test_an_unreadable_list_is_unknown_never_clear(self):
-        """An unknown list must not read as clear: clear authorizes a merge."""
-        self.assertEqual(prompt_paths.prompt_scan(None), prompt_paths.UNKNOWN)
-        self.assertEqual(prompt_paths.prompt_scan([]), prompt_paths.CLEAR)
-        with self.assertRaises(ValueError):
-            prompt_paths.prompt_change(None)
-
-    def test_loop_code_does_not_ride_a_prompt_edit(self):
-        """Merging is the dangerous direction: loop code outranks prompt text.
-
-        A skill or playbook edit must not carry loop code past its release
-        label, while prompt text that lives under `coordinator/` still merges.
-        """
-        self.assertEqual(
-            prompt_paths.prompt_scan(["skills/x/SKILL.md",
-                                      "coordinator/overnight/lane_driver.py"]),
-            prompt_paths.LOOP_HOLD)
-        self.assertEqual(
-            prompt_paths.prompt_scan(["coordinator/overnight/playbook.md",
-                                      "coordinator/bin/heavy.py"]),
-            prompt_paths.LOOP_HOLD)
-        self.assertEqual(prompt_paths.prompt_scan(["coordinator/config/AGENT-RULES.md"]),
-                         prompt_paths.HOLD)
-        self.assertEqual(prompt_paths.prompt_scan([
-            "coordinator/overnight/lane_driver.py"]), prompt_paths.LOOP_HOLD)
-
-    def test_a_renamed_prompt_file_still_counts(self):
-        """Moving prompt text out of a prompt directory still changed it."""
-        entry = {"filename": "archive/reviewer.md",
-                 "previous_filename": "prompts/reviewer.md"}
-        self.assertEqual(prompt_paths.entry_paths(entry),
-                         ["archive/reviewer.md", "prompts/reviewer.md"])
-        self.assertEqual(prompt_paths.entries_paths([entry]), prompt_paths.entry_paths(entry))
-        self.assertEqual(prompt_paths.prompt_scan(prompt_paths.entries_paths([entry])),
-                         prompt_paths.HOLD)
-        self.assertEqual(prompt_paths.entry_paths(None), [])
-        self.assertEqual(prompt_paths.entry_paths("not an entry"), [])
-
-    def test_a_short_list_is_not_complete(self):
-        """GitHub stops the files endpoint at 3,000, so a short list hides files."""
-        entries = [{"filename": "tools/ticket"}]
-        self.assertFalse(prompt_paths.list_is_complete(entries, 3001))
-        self.assertTrue(prompt_paths.list_is_complete(entries, 1))
-        self.assertFalse(prompt_paths.list_is_complete(entries, None))
-        self.assertFalse(prompt_paths.list_is_complete(entries, []))
-
-    def test_slurped_pages_are_flattened(self):
-        """`--slurp` wraps every page, so 101 files arrive as two arrays."""
-        pages = [[{"filename": "a.py"}], [{"filename": "prompts/reviewer.md"}]]
-        self.assertEqual(prompt_paths.page_entries(pages),
-                         [{"filename": "a.py"}, {"filename": "prompts/reviewer.md"}])
-        self.assertIsNone(prompt_paths.page_entries([{"filename": "a.py"}]))
-        self.assertIsNone(prompt_paths.page_entries(None))
-        self.assertIsNone(prompt_paths.page_entries("not a page list"))
-
-    def test_an_entry_with_no_name_is_not_a_complete_list(self):
-        """A nameless entry could be the prompt file, so the list is unusable."""
-        self.assertFalse(prompt_paths.list_is_complete([{}], 1))
-        self.assertFalse(prompt_paths.list_is_complete([{"filename": ""}], 1))
-        self.assertTrue(prompt_paths.list_is_complete([{"filename": "a.py"}], 1))
-
-    def test_a_huge_code_pull_request_clears_from_its_trees(self):
-        """The files endpoint stops at 3,000, so the trees give the whole diff."""
-        def fetch(endpoint):
+    def test_tree_diff_paths(self):
+        def huge_code(endpoint):
             if "/compare/" in endpoint:
                 return {"merge_base_commit": {"sha": "base"}}
             if endpoint.endswith("/git/trees/base?recursive=1"):
@@ -136,14 +76,7 @@ class PromptPathTest(unittest.TestCase):
                                  {"type": "blob", "path": "prompts/reviewer.md", "sha": "3"}]}
             raise AssertionError(endpoint)
 
-        self.assertEqual(prompt_paths.tree_diff(fetch, "o/r", "main", "head"),
-                         ["bin/ticket", "prompts/reviewer.md"])
-        self.assertEqual(prompt_paths.prompt_scan(
-            prompt_paths.tree_diff(fetch, "o/r", "main", "head")), prompt_paths.HOLD)
-
-    def test_a_submodule_under_a_prompt_directory_is_a_change(self):
-        """A submodule is a `commit` entry, not a blob, and still counts."""
-        def fetch(endpoint):
+        def submodule(endpoint):
             if "/compare/" in endpoint:
                 return {"merge_base_commit": {"sha": "base"}}
             if endpoint.endswith("/git/trees/base?recursive=1"):
@@ -152,13 +85,7 @@ class PromptPathTest(unittest.TestCase):
                              {"type": "commit", "path": "skills/reviewer",
                               "mode": "160000", "sha": "abc"}]}
 
-        paths = prompt_paths.tree_diff(fetch, "o/r", "main", "head")
-        self.assertEqual(paths, ["a.py", "skills/reviewer"])
-        self.assertEqual(prompt_paths.prompt_scan(paths), prompt_paths.HOLD)
-
-    def test_a_mode_only_change_is_a_change(self):
-        """The blob sha stays the same, yet the path changed."""
-        def fetch(endpoint):
+        def mode_only(endpoint):
             if "/compare/" in endpoint:
                 return {"merge_base_commit": {"sha": "base"}}
             if endpoint.endswith("/git/trees/base?recursive=1"):
@@ -167,17 +94,7 @@ class PromptPathTest(unittest.TestCase):
             return {"tree": [{"type": "blob", "path": "prompts/reviewer.md",
                               "mode": "100755", "sha": "same"}]}
 
-        self.assertEqual(prompt_paths.tree_diff(fetch, "o/r", "main", "head"),
-                         ["prompts/reviewer.md"])
-        self.assertEqual(prompt_paths.prompt_scan(
-            prompt_paths.tree_diff(fetch, "o/r", "main", "head")), prompt_paths.HOLD)
-
-    def test_a_tree_entry_without_a_path_is_no_diff(self):
-        self.assertIsNone(prompt_paths.tree_entries({"tree": [{"type": "blob", "sha": "1"}]}))
-
-    def test_a_truncated_tree_is_walked_from_a_fresh_root(self):
-        """A cut-short listing is no list: walk the root, files included."""
-        def fetch(endpoint):
+        def truncated(endpoint):
             if "/compare/" in endpoint:
                 return [{"merge_base_commit": {"sha": "base"}}]
             if endpoint.endswith("/git/trees/head?recursive=1"):
@@ -195,9 +112,110 @@ class PromptPathTest(unittest.TestCase):
                 return {"tree": [{"type": "blob", "path": "a.py", "mode": "100644", "sha": "1"}]}
             raise AssertionError(endpoint)
 
-        paths = prompt_paths.tree_diff(fetch, "o/r", "main", "head")
-        self.assertEqual(paths, ["AGENT-RULES.md", "a.py", "skills/x/SKILL.md"])
-        self.assertEqual(prompt_paths.prompt_scan(paths), prompt_paths.HOLD)
+        cases = (
+            # The files endpoint stops at 3,000, so the trees give the whole diff.
+            ("a_huge_code_pull_request_clears_from_its_trees", huge_code,
+             ["bin/ticket", "prompts/reviewer.md"]),
+            # A submodule is a `commit` entry, not a blob, and still counts.
+            ("a_submodule_under_a_prompt_directory_is_a_change", submodule,
+             ["a.py", "skills/reviewer"]),
+            # The blob sha stays the same, yet the path changed.
+            ("a_mode_only_change_is_a_change", mode_only, ["prompts/reviewer.md"]),
+            # A cut-short listing is no list: walk the root, files included.
+            ("a_truncated_tree_is_walked_from_a_fresh_root", truncated,
+             ["AGENT-RULES.md", "a.py", "skills/x/SKILL.md"]),
+        )
+        for case, fetch, expected in cases:
+            with self.subTest(case=case):
+                paths = prompt_paths.tree_diff(fetch, "o/r", "main", "head")
+                self.assertEqual(paths, expected)
+                self.assertEqual(prompt_paths.prompt_scan(paths), prompt_paths.HOLD)
+
+    def test_path_list_helpers(self):
+        entry = {"filename": "archive/reviewer.md",
+                 "previous_filename": "prompts/reviewer.md"}
+        short_entries = [{"filename": "tools/ticket"}]
+        pages = [[{"filename": "a.py"}], [{"filename": "prompts/reviewer.md"}]]
+
+        def out_of_requests(endpoint):
+            if "/compare/" in endpoint:
+                return {"merge_base_commit": {"sha": "base"}}
+            if endpoint.endswith("?recursive=1"):
+                return {"truncated": True, "tree": []}
+            raise AssertionError(endpoint)
+
+        cases = (
+            ("one_prompt_path_is_enough", (
+                (lambda: prompt_paths.prompt_change(
+                    ["tools/ticket", "coordinator/config/AGENT-RULES.md"]), True),
+                (lambda: prompt_paths.prompt_change(["tools/ticket"]), False))),
+            # An unknown list must not read as clear: clear authorizes a merge.
+            ("an_unreadable_list_is_unknown_never_clear", (
+                (lambda: prompt_paths.prompt_scan(None), prompt_paths.UNKNOWN),
+                (lambda: prompt_paths.prompt_scan([]), prompt_paths.CLEAR),
+                (lambda: prompt_paths.prompt_change(None), ValueError))),
+            # Merging is the dangerous direction: loop code outranks prompt text.
+            # A skill or playbook edit must not carry loop code past its release
+            # label, while prompt text that lives under `coordinator/` still merges.
+            ("loop_code_does_not_ride_a_prompt_edit", (
+                (lambda: prompt_paths.prompt_scan(
+                    ["skills/x/SKILL.md", "coordinator/overnight/lane_driver.py"]),
+                 prompt_paths.LOOP_HOLD),
+                (lambda: prompt_paths.prompt_scan(
+                    ["coordinator/overnight/playbook.md", "coordinator/bin/heavy.py"]),
+                 prompt_paths.LOOP_HOLD),
+                (lambda: prompt_paths.prompt_scan(["coordinator/config/AGENT-RULES.md"]),
+                 prompt_paths.HOLD),
+                (lambda: prompt_paths.prompt_scan(["coordinator/overnight/lane_driver.py"]),
+                 prompt_paths.LOOP_HOLD))),
+            # Moving prompt text out of a prompt directory still changed it.
+            ("a_renamed_prompt_file_still_counts", (
+                (lambda: prompt_paths.entry_paths(entry),
+                 ["archive/reviewer.md", "prompts/reviewer.md"]),
+                (lambda: prompt_paths.entries_paths([entry]), prompt_paths.entry_paths(entry)),
+                (lambda: prompt_paths.prompt_scan(prompt_paths.entries_paths([entry])),
+                 prompt_paths.HOLD),
+                (lambda: prompt_paths.entry_paths(None), []),
+                (lambda: prompt_paths.entry_paths("not an entry"), []))),
+            # GitHub stops the files endpoint at 3,000, so a short list hides files.
+            ("a_short_list_is_not_complete", (
+                (lambda: prompt_paths.list_is_complete(short_entries, 3001), False),
+                (lambda: prompt_paths.list_is_complete(short_entries, 1), True),
+                (lambda: prompt_paths.list_is_complete(short_entries, None), False),
+                (lambda: prompt_paths.list_is_complete(short_entries, []), False))),
+            # `--slurp` wraps every page, so 101 files arrive as two arrays.
+            ("slurped_pages_are_flattened", (
+                (lambda: prompt_paths.page_entries(pages),
+                 [{"filename": "a.py"}, {"filename": "prompts/reviewer.md"}]),
+                (lambda: prompt_paths.page_entries([{"filename": "a.py"}]), None),
+                (lambda: prompt_paths.page_entries(None), None),
+                (lambda: prompt_paths.page_entries("not a page list"), None))),
+            # A nameless entry could be the prompt file, so the list is unusable.
+            ("an_entry_with_no_name_is_not_a_complete_list", (
+                (lambda: prompt_paths.list_is_complete([{}], 1), False),
+                (lambda: prompt_paths.list_is_complete([{"filename": ""}], 1), False),
+                (lambda: prompt_paths.list_is_complete([{"filename": "a.py"}], 1), True))),
+            ("a_tree_entry_without_a_path_is_no_diff", (
+                (lambda: prompt_paths.tree_entries({"tree": [{"type": "blob", "sha": "1"}]}),
+                 None),)),
+            ("a_walk_that_runs_out_of_requests_is_no_diff", (
+                (lambda: prompt_paths.tree_paths(out_of_requests, "o/r", "head", requests=[0]),
+                 None),
+                (lambda: prompt_paths.changed_paths(None, {}), None),
+                (lambda: prompt_paths.tree_entries([{"sha": "x"}]), None),
+                (lambda: prompt_paths.one_object([{"a": 1}]), {"a": 1}),
+                (lambda: prompt_paths.one_object([]), None))),
+        )
+        for case, checks in cases:
+            for index, (call, expected) in enumerate(checks):
+                with self.subTest(case=case, check=index):
+                    if expected is ValueError:
+                        with self.assertRaises(ValueError):
+                            call()
+                    elif expected is None or isinstance(expected, bool):
+                        self.assertIs(call(), expected)
+                    else:
+                        self.assertEqual(call(), expected)
 
     def test_a_walk_spends_its_requests_on_the_changed_directories(self):
         """Two truncated trees are walked in step, and equal subtrees are skipped.
@@ -237,24 +255,6 @@ class PromptPathTest(unittest.TestCase):
             self.assertNotIn("same-docs", endpoint)
             self.assertNotIn("same-vendor", endpoint)
 
-    def test_a_walk_that_runs_out_of_requests_is_no_diff(self):
-        def fetch(endpoint):
-            if "/compare/" in endpoint:
-                return {"merge_base_commit": {"sha": "base"}}
-            if endpoint.endswith("?recursive=1"):
-                return {"truncated": True, "tree": []}
-            raise AssertionError(endpoint)
-
-        self.assertIsNone(prompt_paths.tree_paths(fetch, "o/r", "head", requests=[0]))
-        self.assertIsNone(prompt_paths.changed_paths(None, {}))
-        self.assertIsNone(prompt_paths.tree_entries([{"sha": "x"}]))
-        self.assertEqual(prompt_paths.one_object([{"a": 1}]), {"a": 1})
-        self.assertIsNone(prompt_paths.one_object([]))
-
-    def test_a_skills_directory_at_the_top_counts(self):
-        self.assertTrue(prompt_paths.is_prompt_path("skills/SKILL.md"))
-        self.assertTrue(prompt_paths.is_prompt_path("prompts/x.md"))
-
 
 class GateBriefTest(unittest.TestCase):
     """The gate brief orders the same merge for prompt text as for code."""
@@ -266,31 +266,28 @@ class GateBriefTest(unittest.TestCase):
             proof="| syntax | passed |", proof_path="evidence/MO-543/check-proof.md",
             proof_state="found", **kwargs)
 
-    def test_a_prompt_change_keeps_the_merge_order(self):
-        text = self.brief(prompt=True)
-        self.assertNotIn("never auto-merges", text)
-        self.assertNotIn("gh pr merge", text)
-        self.assertIn("Merge owner: trusted launcher", text)
-        self.assertIn("review and merge", text)
-        self.assertIn("This pull request's task is prompt, skill or playbook text.", text)
-
-    def test_a_prompt_change_closes_its_issue_like_code(self):
-        text = self.brief(prompt=True)
-        self.assertIn("gh issue close", text)
-
-    def test_code_only_keeps_the_merge_order(self):
-        text = self.brief(prompt=False)
-        self.assertNotIn("gh pr merge", text)
-        self.assertIn("Merge owner: trusted launcher", text)
-        self.assertNotIn("never auto-merges", text)
-        self.assertIn("review and merge", text)
-
-    def test_the_verdict_lines_are_the_same_either_way(self):
-        for prompt in (True, False):
-            with self.subTest(prompt=prompt):
+    def test_brief_text(self):
+        prompt_task = "This pull request's task is prompt, skill or playbook text."
+        verdict = ("CHECK: PASS " + "a" * 40, "VERDICT: PASS")
+        cases = (
+            ("a_prompt_change_keeps_the_merge_order", True,
+             ("never auto-merges", "gh pr merge"),
+             ("Merge owner: trusted launcher", "review and merge", prompt_task)),
+            ("a_prompt_change_closes_its_issue_like_code", True,
+             (), ("gh issue close",)),
+            ("code_only_keeps_the_merge_order", False,
+             ("gh pr merge", "never auto-merges"),
+             ("Merge owner: trusted launcher", "review and merge")),
+            ("the_verdict_lines_are_the_same_either_way/prompt", True, (), verdict),
+            ("the_verdict_lines_are_the_same_either_way/code", False, (), verdict),
+        )
+        for case, prompt, absent, present in cases:
+            with self.subTest(case=case):
                 text = self.brief(prompt=prompt)
-                self.assertIn("CHECK: PASS " + "a" * 40, text)
-                self.assertIn("VERDICT: PASS", text)
+                for fragment in absent:
+                    self.assertNotIn(fragment, text)
+                for fragment in present:
+                    self.assertIn(fragment, text)
 
     def test_a_stale_launcher_brief_cannot_supply_the_old_merge_command(self):
         gate_policy = load(BIN / "gate_policy.py", "gate_policy")
@@ -310,26 +307,35 @@ class TicketGateTest(unittest.TestCase):
         with patch.object(self.ticket, "pull_files", return_value=paths):
             return self.ticket.prompt_pull("shyamsivakumar/mac-ops", 544, None)
 
-    def test_a_prompt_pull_request_is_held(self):
-        self.assertEqual(self.prompt_pull(["coordinator/config/AGENT-RULES.md"]),
-                         prompt_paths.HOLD)
+    def test_prompt_pull_state(self):
+        cases = (
+            ("a_prompt_pull_request_is_held",
+             ["coordinator/config/AGENT-RULES.md"], prompt_paths.HOLD),
+            ("a_code_pull_request_is_not_held",
+             ["tools/ticket", "docs/ticket-gate.md"], prompt_paths.CLEAR),
+            ("an_unreadable_list_is_unknown_and_holds_the_merge",
+             None, prompt_paths.UNKNOWN),
+        )
+        for case, paths, expected in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.prompt_pull(paths), expected)
 
-    def test_a_code_pull_request_is_not_held(self):
-        self.assertEqual(self.prompt_pull(["tools/ticket", "docs/ticket-gate.md"]),
-                         prompt_paths.CLEAR)
-
-    def test_an_unreadable_list_is_unknown_and_holds_the_merge(self):
-        self.assertEqual(self.prompt_pull(None), prompt_paths.UNKNOWN)
-
-    def test_the_brief_refuses_an_unreadable_list(self):
-        with patch.object(self.ticket, "pull_files", return_value=None):
-            with self.assertRaises(self.ticket.Refuse):
-                self.ticket.prompt_hold("shyamsivakumar/mac-ops", 544)
-
-    def test_the_brief_holds_a_renamed_prompt_file(self):
-        with patch.object(self.ticket, "pull_files",
-                          return_value=["archive/reviewer.md", "prompts/reviewer.md"]):
-            self.assertTrue(self.ticket.prompt_hold("shyamsivakumar/mac-ops", 544))
+    def test_prompt_hold_reads_the_file_list(self):
+        cases = (
+            ("the_brief_refuses_an_unreadable_list", None, self.ticket.Refuse),
+            ("the_brief_holds_a_renamed_prompt_file",
+             ["archive/reviewer.md", "prompts/reviewer.md"], True),
+            ("the_brief_does_not_hold_code", ["tools/ticket"], False),
+        )
+        for case, files, expected in cases:
+            with self.subTest(case=case), \
+                    patch.object(self.ticket, "pull_files", return_value=files):
+                if expected is self.ticket.Refuse:
+                    with self.assertRaises(self.ticket.Refuse):
+                        self.ticket.prompt_hold("shyamsivakumar/mac-ops", 544)
+                else:
+                    check = self.assertTrue if expected else self.assertFalse
+                    check(self.ticket.prompt_hold("shyamsivakumar/mac-ops", 544))
 
     def test_the_read_flattens_pages(self):
         """The files read is slurped, so 101 files arrive as two pages."""
@@ -361,10 +367,6 @@ class TicketGateTest(unittest.TestCase):
             self.assertTrue(self.ticket.prompt_hold("shyamsivakumar/mac-ops", 544,
                                                     base="main", head="head"))
 
-    def test_the_brief_does_not_hold_code(self):
-        with patch.object(self.ticket, "pull_files", return_value=["tools/ticket"]):
-            self.assertFalse(self.ticket.prompt_hold("shyamsivakumar/mac-ops", 544))
-
 
 class CoordqGateTest(unittest.TestCase):
     """The queue's own gatekeep builds the same held brief."""
@@ -380,28 +382,50 @@ class CoordqGateTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_the_queue_reads_the_same_list(self):
-        with patch.object(self.coordq, "gh_json",
-                          return_value=[{"filename": "coordinator/config/AGENT-RULES.md"}]):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.HOLD)
-        with patch.object(self.coordq, "gh_json",
-                          return_value=[{"filename": "tools/ticket"}]):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.CLEAR)
 
-    def test_a_renamed_prompt_file_is_held(self):
-        with patch.object(self.coordq, "gh_json",
-                          return_value=[{"filename": "archive/reviewer.md",
-                                         "previous_filename": "prompts/reviewer.md"}]):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.HOLD)
-
-    def test_a_missing_changed_count_is_read_from_the_pull_request(self):
-        """The list entry's count is not trusted by presence alone."""
+    def test_gate_prompt_state_from_the_file_list(self):
         files = [{"filename": "tools/ticket"}]
+        cases = (
+            ("the_queue_reads_the_same_list", (
+                ({"return_value": [{"filename": "coordinator/config/AGENT-RULES.md"}]},
+                 1, prompt_paths.HOLD),
+                ({"return_value": [{"filename": "tools/ticket"}]},
+                 1, prompt_paths.CLEAR)), None),
+            ("a_renamed_prompt_file_is_held", (
+                ({"return_value": [{"filename": "archive/reviewer.md",
+                                    "previous_filename": "prompts/reviewer.md"}]},
+                 1, prompt_paths.HOLD),), None),
+            # A 3,001-file PR may have dropped its one prompt file from the list.
+            ("a_truncated_list_is_unknown_never_clear", (
+                ({"return_value": files}, 3001, prompt_paths.UNKNOWN),
+                ({"return_value": files}, 1, prompt_paths.CLEAR)), None),
+            ("a_nameless_entry_is_unknown_never_clear", (
+                ({"return_value": [{}]}, 1, prompt_paths.UNKNOWN),), None),
+            # One slow read must not end the pass before later PRs are read.
+            ("a_timeout_defers_instead_of_stopping_the_scan", (
+                ({"side_effect": subprocess.TimeoutExpired("gh api", 40)},
+                 1, prompt_paths.UNKNOWN),), None),
+            # A transient GitHub error must not authorize the merge it once did.
+            ("a_failed_read_is_unknown_never_clear", (
+                ({"side_effect": RuntimeError("boom")}, 1, prompt_paths.UNKNOWN),), 2),
+        )
+        for case, steps, read_calls in cases:
+            for gh_kwargs, count, expected in steps:
+                with self.subTest(case=case, count=count):
+                    with patch.object(self.coordq, "gh_json", **gh_kwargs) as read:
+                        self.assertEqual(
+                            self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, count),
+                            expected)
+                    if read_calls is not None:
+                        self.assertEqual(read.call_count, read_calls)
 
-        def gh(endpoint):
+    def test_gate_prompt_state_from_counts_and_trees(self):
+        repo = "shyamsivakumar/mac-ops"
+        files = [{"filename": "tools/ticket"}]
+        two_files = [{"filename": "tools/ticket"},
+                     {"filename": "docs/ticket-gate.md"}]
+
+        def missing_count(endpoint):
             if endpoint.endswith("/files?per_page=100"):
                 return files
             self.assertEqual(endpoint, "repos/shyamsivakumar/mac-ops/pulls/544")
@@ -410,14 +434,7 @@ class CoordqGateTest(unittest.TestCase):
             # missing count deferred every code-only pull request.
             return [{"changed_files": 3001}]
 
-        with patch.object(self.coordq, "gh_json", gh):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544),
-                             prompt_paths.UNKNOWN)
-
-    def test_a_huge_code_pull_request_clears_through_the_trees(self):
-        """3,001 files never fit the list, so the trees decide it."""
-
-        def gh(endpoint):
+        def huge_code(endpoint):
             if endpoint.endswith("/files?per_page=100"):
                 return [{"filename": "coordinator/bin/coordq"}]
             if endpoint.endswith("/git/ref/heads/main"):
@@ -432,10 +449,55 @@ class CoordqGateTest(unittest.TestCase):
                 return [{"changed_files": 3001}]
             raise AssertionError(endpoint)
 
-        with patch.object(self.coordq, "gh_json", gh):
-            self.assertEqual(
-                self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, base="main", head="head"),
-                prompt_paths.CLEAR)
+        def counted_code(endpoint):
+            if endpoint.endswith("/files?per_page=100"):
+                return two_files
+            return [{"changed_files": len(two_files)}]
+
+        def failed_count(endpoint):
+            if endpoint.endswith("/files?per_page=100"):
+                return [{"filename": "tools/ticket"}]
+            raise RuntimeError("count read failed")
+
+        # The gate never decides from a file list read by pull-request number.
+        # Such a list describes whatever head GitHub holds at that moment, so a
+        # code-only revision with the same file count could clear a prompt
+        # head, and `--match-head-commit` still merges when that head is
+        # restored before the merge.
+        def pinned_head(endpoint):
+            if "/files" in endpoint:
+                raise AssertionError("a file list read by number describes a live head")
+            if endpoint.endswith("/git/ref/heads/main"):
+                return [{"object": {"sha": "mainsha"}}]
+            if "/compare/" in endpoint:
+                return [{"merge_base_commit": {"sha": "base"}}]
+            if endpoint.endswith("/git/trees/base?recursive=1"):
+                return [{"tree": [{"type": "blob", "path": "skills/x/SKILL.md", "sha": "1"}]}]
+            if endpoint.endswith(f"/git/trees/{self.HEAD}?recursive=1"):
+                return [{"tree": [{"type": "blob", "path": "skills/x/SKILL.md", "sha": "2"}]}]
+            raise AssertionError(f"unexpected endpoint {endpoint}")
+
+        cases = (
+            # The list entry's count is not trusted by presence alone.
+            ("a_missing_changed_count_is_read_from_the_pull_request",
+             missing_count, (repo, 544), {}, prompt_paths.UNKNOWN),
+            # 3,001 files never fit the list, so the trees decide it.
+            ("a_huge_code_pull_request_clears_through_the_trees",
+             huge_code, (repo, 544), {"base": "main", "head": "head"}, prompt_paths.CLEAR),
+            # The count read is a one-row list, and its count is used.
+            ("a_code_pull_request_without_a_list_count_is_clear",
+             counted_code, (repo, 544), {}, prompt_paths.CLEAR),
+            # No count means no completeness, and no completeness means no merge.
+            ("a_failed_changed_count_read_is_unknown",
+             failed_count, (repo, 544), {}, prompt_paths.UNKNOWN),
+            ("the_pinned_head_decides_the_paths",
+             pinned_head, (self.REPO, 7, 1), {"base": "main", "head": self.HEAD},
+             prompt_paths.HOLD),
+        )
+        for case, gh, args, kwargs, expected in cases:
+            self.coordq._base_pins.clear()
+            with self.subTest(case=case), patch.object(self.coordq, "gh_json", gh):
+                self.assertEqual(self.coordq.gate_prompt_state(*args, **kwargs), expected)
 
     def test_the_base_branch_is_pinned_once_and_an_unreadable_pin_is_unknown(self):
         reads = []
@@ -479,89 +541,6 @@ class CoordqGateTest(unittest.TestCase):
         for route in moving:
             self.assertFalse(gh_gateway.immutable(["gh", "api", route]), route)
         self.assertFalse(gh_gateway.immutable(["gh", "api", "-X", "POST", kept[0]]))
-
-    def test_a_code_pull_request_without_a_list_count_is_clear(self):
-        """The count read is a one-row list, and its count is used."""
-        files = [{"filename": "tools/ticket"},
-                 {"filename": "docs/ticket-gate.md"}]
-
-        def gh(endpoint):
-            if endpoint.endswith("/files?per_page=100"):
-                return files
-            return [{"changed_files": len(files)}]
-
-        with patch.object(self.coordq, "gh_json", gh):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544),
-                             prompt_paths.CLEAR)
-
-    def test_a_failed_changed_count_read_is_unknown(self):
-        """No count means no completeness, and no completeness means no merge."""
-        def gh(endpoint):
-            if endpoint.endswith("/files?per_page=100"):
-                return [{"filename": "tools/ticket"}]
-            raise RuntimeError("count read failed")
-
-        with patch.object(self.coordq, "gh_json", gh):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544),
-                             prompt_paths.UNKNOWN)
-
-    def test_a_nameless_entry_is_unknown_never_clear(self):
-        with patch.object(self.coordq, "gh_json", return_value=[{}]):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.UNKNOWN)
-
-    def test_a_timeout_defers_instead_of_stopping_the_scan(self):
-        """One slow read must not end the pass before later PRs are read."""
-        import subprocess as real_subprocess
-
-        with patch.object(self.coordq, "gh_json",
-                          side_effect=real_subprocess.TimeoutExpired("gh api", 40)):
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.UNKNOWN)
-
-    def test_a_failed_read_is_unknown_never_clear(self):
-        """A transient GitHub error must not authorize the merge it once did."""
-        with patch.object(self.coordq, "gh_json", side_effect=RuntimeError("boom")) as read:
-            self.assertEqual(self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.UNKNOWN)
-        self.assertEqual(read.call_count, 2)
-
-    def test_a_truncated_list_is_unknown_never_clear(self):
-        """A 3,001-file PR may have dropped its one prompt file from the list."""
-        files = [{"filename": "tools/ticket"}]
-        with patch.object(self.coordq, "gh_json", return_value=files):
-            self.assertEqual(
-                self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 3001),
-                prompt_paths.UNKNOWN)
-            self.assertEqual(
-                self.coordq.gate_prompt_state("shyamsivakumar/mac-ops", 544, 1),
-                prompt_paths.CLEAR)
-
-    def test_the_pinned_head_decides_the_paths(self):
-        """The gate never decides from a file list read by pull-request number.
-
-        Such a list describes whatever head GitHub holds at that moment, so a
-        code-only revision with the same file count could clear a prompt
-        head, and `--match-head-commit` still merges when that head is
-        restored before the merge.
-        """
-        def gh(endpoint):
-            if "/files" in endpoint:
-                raise AssertionError("a file list read by number describes a live head")
-            if endpoint.endswith("/git/ref/heads/main"):
-                return [{"object": {"sha": "mainsha"}}]
-            if "/compare/" in endpoint:
-                return [{"merge_base_commit": {"sha": "base"}}]
-            if endpoint.endswith("/git/trees/base?recursive=1"):
-                return [{"tree": [{"type": "blob", "path": "skills/x/SKILL.md", "sha": "1"}]}]
-            if endpoint.endswith(f"/git/trees/{self.HEAD}?recursive=1"):
-                return [{"tree": [{"type": "blob", "path": "skills/x/SKILL.md", "sha": "2"}]}]
-            raise AssertionError(f"unexpected endpoint {endpoint}")
-
-        with patch.object(self.coordq, "gh_json", gh):
-            self.assertEqual(
-                self.coordq.gate_prompt_state(self.REPO, 7, 1, base="main", head=self.HEAD),
-                prompt_paths.HOLD)
 
     def test_the_queued_brief_orders_the_merge(self):
         settings = {"key": "MO", "projectId": "fixture"}
@@ -628,18 +607,26 @@ class CoordqGateTest(unittest.TestCase):
         return messages[0]
 
     def test_the_gatekeep_queues_a_mergeable_gate(self):
-        message = self.gatekeep(["coordinator/config/AGENT-RULES.md"])
-        self.assertNotIn("never auto-merges", message)
-        self.assertIn("This pull request's task is prompt, skill or playbook text.", message)
-
-    def test_the_gatekeep_queues_a_mergeable_gate_for_code(self):
-        message = self.gatekeep(["tools/ticket"])
-        self.assertNotIn("gh pr merge", message)
-        self.assertIn("Merge owner: trusted launcher", message)
-        self.assertNotIn("never auto-merges", message)
-        labeled = self.gatekeep(["tools/ticket"], issue_labels=("merge:shyam-review",))
-        self.assertNotIn("Shyam merges passed PRs himself", labeled)
-        self.assertIn("Merge owner: trusted launcher", labeled)
+        trusted = "Merge owner: trusted launcher"
+        cases = (
+            ("the_gatekeep_queues_a_mergeable_gate", (
+                (["coordinator/config/AGENT-RULES.md"], (),
+                 ("never auto-merges",),
+                 ("This pull request's task is prompt, skill or playbook text.",)),)),
+            ("the_gatekeep_queues_a_mergeable_gate_for_code", (
+                (["tools/ticket"], (),
+                 ("gh pr merge", "never auto-merges"), (trusted,)),
+                (["tools/ticket"], ("merge:shyam-review",),
+                 ("Shyam merges passed PRs himself",), (trusted,)))),
+        )
+        for case, steps in cases:
+            for index, (changed, labels, absent, present) in enumerate(steps):
+                with self.subTest(case=case, step=index):
+                    message = self.gatekeep(changed, issue_labels=labels)
+                    for fragment in absent:
+                        self.assertNotIn(fragment, message)
+                    for fragment in present:
+                        self.assertIn(fragment, message)
 
     def test_backstop_gate_request_ignores_shyam_review_and_unreadable_labels(self):
         coordq = self.coordq
@@ -745,80 +732,65 @@ class LanePassTest(unittest.TestCase):
         self.assertIn("loop", self.item["title"])
         self.assertIn("gh pr merge 544 -R shyamsivakumar/mac-ops", self.item["why"])
 
-    def test_the_lane_reads_the_same_list(self):
-        with patch.object(self.lane, "run", return_value='[[{"filename": "skills/x/SKILL.md"}]]'):
-            self.assertEqual(self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.HOLD)
-        with patch.object(self.lane, "run", return_value='[[{"filename": "tools/ticket"}]]'):
-            self.assertEqual(self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.CLEAR)
+    def test_the_lane_reads_the_pull_request_list(self):
+        code = '[[{"filename": "tools/ticket"}]]'
+        cases = (
+            ("the_lane_reads_the_same_list", (
+                ('[[{"filename": "skills/x/SKILL.md"}]]', 1, prompt_paths.HOLD),
+                (code, 1, prompt_paths.CLEAR))),
+            ("a_renamed_prompt_file_is_held", (
+                ('[[{"filename": "archive/reviewer.md", '
+                 '"previous_filename": "prompts/reviewer.md"}]]', 1, prompt_paths.HOLD),)),
+            ("a_complete_list_of_code_is_clear", ((code, 1, prompt_paths.CLEAR),)),
+            # A 101-file PR arrives as two pages, and page 2 still counts.
+            ("a_multi_page_list_holds_its_prompt_file", (
+                ('[[{"filename": "tools/ticket"}],'
+                 ' [{"filename": "prompts/reviewer.md"}]]', 2, prompt_paths.HOLD),
+                ('[[{"filename": "tools/ticket"}],'
+                 ' [{"filename": "docs/ticket-gate.md"}]]', 2, prompt_paths.CLEAR))),
+        )
+        for case, steps in cases:
+            for output, count, expected in steps:
+                with self.subTest(case=case, output=output), \
+                        patch.object(self.lane, "run", return_value=output):
+                    self.assertEqual(
+                        self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, count), expected)
 
-    def test_a_renamed_prompt_file_is_held(self):
-        files = '[[{"filename": "archive/reviewer.md", "previous_filename": "prompts/reviewer.md"}]]'
-        with patch.object(self.lane, "run", return_value=files):
-            self.assertEqual(self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.HOLD)
-
-    def test_a_missing_changed_count_defers_the_pass(self):
-        """Without a count the lane cannot tell a capped list from a complete one."""
-        written = []
-
-        def command(cmd, timeout=150):
+    def test_a_list_the_lane_cannot_trust_defers_the_pass(self):
+        def missing_count(cmd, timeout=150):
             if cmd[:2] == ["gh", "api"] and cmd[2] != "--paginate":
                 self.assertEqual(cmd[2], "repos/shyamsivakumar/mac-ops/pulls/544")
                 return '{"changed_files": 3001}'
             return '[{"filename": "tools/ticket"}]'
 
-        with patch.object(self.lane, "run", command), \
-                patch.object(self.lane, "publish_decision", lambda item: written.append(item)):
-            state = self.lane.prompt_pull("shyamsivakumar/mac-ops", 544)
-            held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40, state)
-        self.assertEqual(state, prompt_paths.UNKNOWN)
-        self.assertIn("next run retries", held)
-        self.assertEqual(written, [])
-
-    def test_an_unreadable_list_defers_the_pass(self):
-        """A list the lane cannot read is retried, then merged nothing on."""
-        written = []
-        with patch.object(self.lane, "run", side_effect=RuntimeError("boom")), \
-                patch.object(self.lane, "publish_decision", lambda item: written.append(item)):
-            state = self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 1)
-            held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40, state)
-        self.assertEqual(state, prompt_paths.UNKNOWN)
-        self.assertIn("could not be read", held)
-        self.assertIn("next run retries", held)
-        self.assertEqual(written, [])
-
-    def test_a_truncated_list_defers_the_pass(self):
-        """A short list may have hidden the prompt file, so it is no list."""
-        written = []
-        with patch.object(self.lane, "run",
-                          return_value='[[{"filename": "tools/ticket"}]]'), \
-                patch.object(self.lane, "publish_decision", lambda item: written.append(item)):
-            state = self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 3001)
-            held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40, state)
-        self.assertEqual(state, prompt_paths.UNKNOWN)
-        self.assertIn("could not be read", held)
-        self.assertEqual(written, [])
-
-    def test_a_complete_list_of_code_is_clear(self):
-        with patch.object(self.lane, "run",
-                          return_value='[[{"filename": "tools/ticket"}]]'):
-            self.assertEqual(self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 1),
-                             prompt_paths.CLEAR)
-
-    def test_a_multi_page_list_holds_its_prompt_file(self):
-        """A 101-file PR arrives as two pages, and page 2 still counts."""
-        pages = ('[[{"filename": "tools/ticket"}],'
-                 ' [{"filename": "prompts/reviewer.md"}]]')
-        with patch.object(self.lane, "run", return_value=pages):
-            self.assertEqual(self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 2),
-                             prompt_paths.HOLD)
-        with patch.object(self.lane, "run",
-                          return_value='[[{"filename": "tools/ticket"}],'
-                                       ' [{"filename": "docs/ticket-gate.md"}]]'):
-            self.assertEqual(self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 2),
-                             prompt_paths.CLEAR)
+        repo = "shyamsivakumar/mac-ops"
+        cases = (
+            # Without a count the lane cannot tell a capped list from a complete one.
+            ("a_missing_changed_count_defers_the_pass",
+             {"new": missing_count}, (repo, 544), ("next run retries",)),
+            # A list the lane cannot read is retried, then merged nothing on.
+            ("an_unreadable_list_defers_the_pass",
+             {"side_effect": RuntimeError("boom")}, (repo, 544, 1),
+             ("could not be read", "next run retries")),
+            # A short list may have hidden the prompt file, so it is no list.
+            ("a_truncated_list_defers_the_pass",
+             {"return_value": '[[{"filename": "tools/ticket"}]]'}, (repo, 544, 3001),
+             ("could not be read",)),
+            ("a_timeout_defers_the_pass",
+             {"side_effect": subprocess.TimeoutExpired("gh api", 40)}, (repo, 544, 1),
+             ("next run retries",)),
+        )
+        for case, run_kwargs, pull_args, fragments in cases:
+            written = []
+            with self.subTest(case=case), \
+                    patch.object(self.lane, "run", **run_kwargs), \
+                    patch.object(self.lane, "publish_decision", written.append):
+                state = self.lane.prompt_pull(*pull_args)
+                held = self.lane.prompt_pass(repo, 544, "a" * 40, state)
+                self.assertEqual(state, prompt_paths.UNKNOWN)
+                for fragment in fragments:
+                    self.assertIn(fragment, held)
+                self.assertEqual(written, [])
 
     def test_a_huge_code_pull_request_merges_through_the_trees(self):
         """A 3,001-file PR of code must still merge, not defers for ever."""
@@ -841,18 +813,6 @@ class LanePassTest(unittest.TestCase):
                                                    base="main", head="head"),
                              prompt_paths.CLEAR)
 
-    def test_a_timeout_defers_the_pass(self):
-        import subprocess as real_subprocess
-        written = []
-        with patch.object(self.lane, "run",
-                          side_effect=real_subprocess.TimeoutExpired("gh api", 40)), \
-                patch.object(self.lane, "publish_decision", lambda item: written.append(item)):
-            state = self.lane.prompt_pull("shyamsivakumar/mac-ops", 544, 1)
-            held = self.lane.prompt_pass("shyamsivakumar/mac-ops", 544, "a" * 40, state)
-        self.assertEqual(state, prompt_paths.UNKNOWN)
-        self.assertIn("next run retries", held)
-        self.assertEqual(written, [])
-
     def test_a_dry_run_writes_no_board_item(self):
         """The board write is live state, so a dry run must not reach it."""
         written = []
@@ -862,13 +822,6 @@ class LanePassTest(unittest.TestCase):
                                          prompt_paths.LOOP_HOLD)
         self.assertEqual(held, "DRY hold #544 " + "a" * 40)
         self.assertEqual(written, [])
-
-    def test_a_prompt_change_merges(self):
-        """Prompt, skill and playbook text merges on its verdict (Refs #1296)."""
-        with patch.object(self.lane, "publish_decision",
-                          side_effect=AssertionError("a prompt pass writes no board item")):
-            self.assertIsNone(self.lane.prompt_pass("shyamsivakumar/mac-ops", 544,
-                                                    "a" * 40, prompt_paths.HOLD))
 
     def test_loop_code_waits_for_its_label(self):
         written = []
@@ -881,11 +834,20 @@ class LanePassTest(unittest.TestCase):
         self.assertIsNone(released)
         self.assertEqual([item["id"] for item in written], ["prompt-merge-MO-544"])
 
-    def test_a_code_pull_request_merges(self):
-        with patch.object(self.lane, "publish_decision",
-                          side_effect=AssertionError("a code pass writes no board item")):
-            self.assertIsNone(self.lane.prompt_pass("shyamsivakumar/mac-ops", 544,
-                                                    "a" * 40, prompt_paths.CLEAR))
+    def test_a_passing_pull_request_without_a_loop_hold_merges(self):
+        cases = (
+            # Prompt, skill and playbook text merges on its verdict (Refs #1296).
+            ("a_prompt_change_merges", prompt_paths.HOLD,
+             "a prompt pass writes no board item"),
+            ("a_code_pull_request_merges", prompt_paths.CLEAR,
+             "a code pass writes no board item"),
+        )
+        for case, state, message in cases:
+            with self.subTest(case=case), \
+                    patch.object(self.lane, "publish_decision",
+                                 side_effect=AssertionError(message)):
+                self.assertIsNone(self.lane.prompt_pass("shyamsivakumar/mac-ops", 544,
+                                                        "a" * 40, state))
 
     def test_a_failed_board_write_is_not_a_merge_ask(self):
         with patch.object(self.lane, "DRY", False), \
@@ -954,40 +916,40 @@ class BoardReconcileTest(unittest.TestCase):
             removed = self.lane.reconcile_prompt_items(self.snapshot)
         return removed, taken
 
-    def test_a_merged_prompt_request_is_taken_down(self):
-        """The pull request's own state says it is settled."""
-        removed, taken = self.reconcile()
-        self.assertEqual(taken, ["prompt-merge-MO-544"])
-        self.assertEqual(removed, 1)
-
-    def test_a_closed_prompt_request_is_taken_down(self):
-        removed, taken = self.reconcile(
-            states={544: {"state": "CLOSED", "mergedAt": None},
-                    546: {"state": "CLOSED", "mergedAt": None}})
-        self.assertEqual(taken, ["prompt-merge-MO-544", "prompt-merge-MO-546"])
-        self.assertEqual(removed, 2)
-
-    def test_an_open_request_outside_the_capped_list_stays(self):
-        """Absence from a 200-row snapshot is not proof of closure."""
-        removed, taken = self.reconcile()
-        self.assertNotIn("prompt-merge-MO-546", taken)
-        self.assertEqual(removed, 1)
-
-    def test_an_unread_state_leaves_the_card(self):
-        """A state that did not come back is not a closed pull request."""
-        removed, taken = self.reconcile(read_error=RuntimeError("gh failed"))
-        self.assertEqual((removed, taken), (0, []))
-
-    def test_an_open_prompt_request_stays(self):
-        self.assertNotIn("prompt-merge-MO-545", self.reconcile()[1])
-
-    def test_someone_elses_item_is_left_alone(self):
-        self.assertNotIn("unrelated", self.reconcile()[1])
-
-    def test_a_dry_run_takes_nothing_down(self):
-        with patch.object(self.lane, "DRY", True):
-            removed, taken = self.reconcile()
-        self.assertEqual((removed, taken), (0, []))
+    def test_the_board_after_reconcile(self):
+        merged = "prompt-merge-MO-544"
+        cases = (
+            # The pull request's own state says it is settled.
+            ("a_merged_prompt_request_is_taken_down", {}, False,
+             {"taken": [merged], "removed": 1}),
+            ("a_closed_prompt_request_is_taken_down",
+             {"states": {544: {"state": "CLOSED", "mergedAt": None},
+                         546: {"state": "CLOSED", "mergedAt": None}}}, False,
+             {"taken": [merged, "prompt-merge-MO-546"], "removed": 2}),
+            # Absence from a 200-row snapshot is not proof of closure.
+            ("an_open_request_outside_the_capped_list_stays", {}, False,
+             {"absent": ["prompt-merge-MO-546"], "removed": 1}),
+            # A state that did not come back is not a closed pull request.
+            ("an_unread_state_leaves_the_card",
+             {"read_error": RuntimeError("gh failed")}, False,
+             {"taken": [], "removed": 0}),
+            ("an_open_prompt_request_stays", {}, False,
+             {"absent": ["prompt-merge-MO-545"]}),
+            ("someone_elses_item_is_left_alone", {}, False,
+             {"absent": ["unrelated"]}),
+            ("a_dry_run_takes_nothing_down", {}, True,
+             {"taken": [], "removed": 0}),
+        )
+        for case, kwargs, dry, expect in cases:
+            with self.subTest(case=case), \
+                    (patch.object(self.lane, "DRY", True) if dry else nullcontext()):
+                removed, taken = self.reconcile(**kwargs)
+                if "removed" in expect:
+                    self.assertEqual(removed, expect["removed"])
+                if "taken" in expect:
+                    self.assertEqual(taken, expect["taken"])
+                for item_id in expect.get("absent", ()):
+                    self.assertNotIn(item_id, taken)
 
     def test_an_unreadable_board_is_not_an_error(self):
         with patch.object(self.lane.alarms, "read_board", return_value=(b"", None)):
@@ -1037,6 +999,7 @@ class LandedBaseTest(unittest.TestCase):
         self.assertIn("release/next", published[0]["title"])
 
 
+
 class MergeBaseGuardTest(unittest.TestCase):
     """A pull request is merged only when its base is still the reviewed one."""
 
@@ -1068,18 +1031,22 @@ class MergeBaseGuardTest(unittest.TestCase):
         self.assertEqual(note, "#544: merged " + "a" * 40)
         self.assertEqual(len([c for c in calls if c[:3] == ["gh", "pr", "merge"]]), 1)
 
-    def test_a_moved_base_merges_nothing(self):
-        """The merge cannot enforce the base, so a moved base is refused."""
-        merged, note, calls = self.merge("release/next")
-        self.assertFalse(merged)
-        self.assertIn("nothing merged", note)
-        self.assertEqual([c for c in calls if c[:3] == ["gh", "pr", "merge"]], [])
-
-    def test_a_moved_base_reverts_nothing(self):
-        """No merge is issued, so there is nothing to take back."""
-        merged, _note, calls = self.merge("release/next")
-        self.assertFalse(merged)
-        self.assertEqual([c for c in calls if "revert" in " ".join(c)], [])
+    def test_a_moved_base_issues_nothing(self):
+        cases = (
+            # The merge cannot enforce the base, so a moved base is refused.
+            ("a_moved_base_merges_nothing", "nothing merged",
+             lambda c: c[:3] == ["gh", "pr", "merge"]),
+            # No merge is issued, so there is nothing to take back.
+            ("a_moved_base_reverts_nothing", None,
+             lambda c: "revert" in " ".join(c)),
+        )
+        for case, note_fragment, issued in cases:
+            with self.subTest(case=case):
+                merged, note, calls = self.merge("release/next")
+                self.assertFalse(merged)
+                if note_fragment is not None:
+                    self.assertIn(note_fragment, note)
+                self.assertEqual([c for c in calls if issued(c)], [])
 
     def test_a_retarget_after_the_merge_is_reported_not_merged(self):
         """A base that moves in the merge call cannot be refused, so it is read again.
@@ -1125,10 +1092,10 @@ class MergeBaseGuardTest(unittest.TestCase):
 class BaseScopeTest(unittest.TestCase):
     """The classification reads the pull request's own base and nothing else."""
 
-    def test_a_prompt_change_against_the_own_base_holds(self):
+    def test_prompt_pull_reads_the_own_base(self):
         import lane_driver
 
-        def fetch(endpoint):
+        def own_base(endpoint):
             if "/compare/" in endpoint:
                 return {"merge_base_commit": {"sha": "base"}}
             if endpoint.endswith("/git/trees/base?recursive=1"):
@@ -1136,15 +1103,8 @@ class BaseScopeTest(unittest.TestCase):
             return {"tree": [{"type": "blob", "path": "skills/x/SKILL.md",
                               "mode": "100644", "sha": "2"}]}
 
-        with patch.object(lane_driver, "api_json", fetch):
-            self.assertEqual(lane_driver.prompt_pull("o/r", 544, base="feature", head="head"),
-                             prompt_paths.HOLD)
-
-    def test_an_inherited_prompt_change_does_not_hold_code_work(self):
-        """A feature branch's own prompt edit is not the child's change."""
-        import lane_driver
-
-        def fetch(endpoint):
+        # A feature branch's own prompt edit is not the child's change.
+        def inherited(endpoint):
             if "/compare/" in endpoint:
                 return {"merge_base_commit": {"sha": "base"}}
             if endpoint.endswith("/git/trees/base?recursive=1"):
@@ -1154,6 +1114,13 @@ class BaseScopeTest(unittest.TestCase):
                               "mode": "100644", "sha": "2"},
                              {"type": "blob", "path": "a.py", "mode": "100644", "sha": "3"}]}
 
-        with patch.object(lane_driver, "api_json", fetch):
-            self.assertEqual(lane_driver.prompt_pull("o/r", 544, base="feature", head="head"),
-                             prompt_paths.CLEAR)
+        cases = (
+            ("a_prompt_change_against_the_own_base_holds", own_base, prompt_paths.HOLD),
+            ("an_inherited_prompt_change_does_not_hold_code_work", inherited,
+             prompt_paths.CLEAR),
+        )
+        for case, fetch, expected in cases:
+            with self.subTest(case=case), patch.object(lane_driver, "api_json", fetch):
+                self.assertEqual(
+                    lane_driver.prompt_pull("o/r", 544, base="feature", head="head"),
+                    expected)
