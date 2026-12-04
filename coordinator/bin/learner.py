@@ -96,6 +96,15 @@ def deep(rows, days=7, *, end=None):
 
 def score(previous, rows):
     """Score count predictions against the next 24 hours of journal history."""
+    if isinstance(previous, dict):
+        predicted = previous["predicted"]
+        checked = None
+        if rows and rows[-1][0] - predicted["boundary"] == TICK:
+            observed = idle_while_blocked(rows[-1][1])
+            if observed is not None:
+                change = observed - predicted["idle"]
+                checked = {"count": observed, "change": change, "met": change <= predicted["change"]}
+        return {**previous, "checked": checked}
     rows = _dated(rows)
     scored, observed = [], {}
     for finding in previous:
@@ -121,7 +130,8 @@ CLAIM = re.compile(
 )
 WAIT_QUERIES = {
     "review_queue": ("open pull request", "a gate for this head", "review queue"),
-    "dependency": ("text blockers:", "blocked by open", "on hold ("),
+    "dependency": ("text blockers:", "blocked by open"),
+    "stacking": ("stack base unreadable", "stacking refused"),
     "load": ("maxBuilders=", "builder admission is busy", "every builder is blocked", "load guard"),
 }
 
@@ -129,6 +139,8 @@ WAIT_QUERIES = {
 def wait_reason(text):
     body = re.sub(r"^(?:(?:refused|claims): )+", "", text.strip())
     blockers = list(dict.fromkeys(TICKET.findall(body)))
+    if body.startswith("on hold ("):
+        return {"reason": "dependency", "blockers": blockers, "hold": True}
     if match := CLAIM.fullmatch(body):
         claim = next(part for part in match.groups() if part)
         if claim.startswith("coupled cell "):
@@ -146,11 +158,11 @@ def _finding(query, row, frees, predicted):
             "frees": frees, "predicted": predicted, "checked": None}
 
 
-def tick(rows, *, now=None):
-    now = time.time() if now is None else now
+def _snapshot(rows, now):
     current = (r for r in rows if isinstance(r, dict) and type(r.get("ts")) in (int, float)
                and now - WAIT_AGE < r["ts"] <= now and isinstance(r.get("data"), dict))
-    waiting, capacity = {}, None
+    waiting, activity, capacity = {}, [], None
+    lifecycle = {"enqueued": "ready", "launched": "start", "dropped": "queue_exit"}
     for row in sorted(current, key=lambda r: r["ts"]):
         event, data = row.get("event"), row["data"]
         repo, ticket = row.get("repo"), row.get("ticket")
@@ -159,6 +171,8 @@ def tick(rows, *, now=None):
         if not isinstance(repo, str) or not re.fullmatch(r"[1-9][0-9]*", str(ticket)):
             continue
         ref = f"{repo}#{ticket}"
+        if row["ts"] > now - TICK and isinstance(event, str) and event in lifecycle and row.get("kind") == "build":
+            activity.append(_finding(lifecycle[event], row, [ref], {"metric": "ready_tickets", "change": 0}))
         if event in ("ticket_started", "ticket_closed", "ticket_abandoned", "merged", "partial_merged") or (
             event == "launched" and row.get("kind") == "build"):
             waiting.pop(ref, None)
@@ -168,6 +182,8 @@ def tick(rows, *, now=None):
                        if isinstance(o, dict) and type(o.get("ref")) is int and isinstance(o.get("path"), str)
                        ] if isinstance(overlaps, list) else []
             waiting[ref] = (row, reasons or [wait_reason("")])
+        elif event == "stack_base_unreadable":
+            waiting[ref] = (row, [{"reason": "stacking", "blockers": []}])
         elif event == "refused":
             reason = wait_reason(str(data.get("reason") or ""))
             previous = waiting.get(ref)
@@ -180,11 +196,118 @@ def tick(rows, *, now=None):
         result.append(_finding("idle_capacity", capacity, [],
                                {"metric": "idle_builders", "change": 0, "max": maximum,
                                 "live": live, "idle": maximum - live}))
-    return result
+    return result + activity
 
 
 def replay(rows, start, end):
     rows = tuple(rows)
     first = int(-(-start // TICK)) * TICK
-    return [(boundary, tick(rows, now=boundary))
-            for boundary in range(first, int(end // TICK) * TICK + 1, TICK)]
+    ticks = []
+    for boundary in range(first, int(end // TICK) * TICK + 1, TICK):
+        ticks.append((boundary, _snapshot(rows, boundary)))
+        ticks[-1] = (boundary, _assess(ticks[-49:]))
+    return ticks
+
+LEVER_NAMES = {
+    "review_queue": "Fast-track review",
+    "coupled_cell": "Review function-level locking for",
+    "dependency": "Fast-track blocking ticket",
+    "file_claim": "Split the whole-file claim on",
+    "function_claim": "Review function claims on",
+    "load": "Review overflow capacity for",
+    "stacking": "Review stacking on",
+    "hold": "Review Shyam's hold on",
+    "review_slots": "Review available review slots for",
+}
+
+
+def idle_while_blocked(findings):
+    capacity = next((f["predicted"]["idle"] for f in findings if f["query"] == "idle_capacity"), None)
+    if capacity is None:
+        return None
+    return max(0, capacity) if any(f["query"] == "wait" for f in findings) else 0
+
+
+def levers(ticks):
+    if len(ticks) < 2:
+        return None
+    (prior, before), (boundary, current) = ticks[-2:]
+    idle = idle_while_blocked(current)
+    if boundary - prior != TICK or idle is None or idle <= 0 or not idle_while_blocked(before):
+        return None
+    groups = defaultdict(list)
+    holds = {f["frees"][0] for f in current if f["query"] == "wait"
+             and any(r.get("hold") for r in f["predicted"]["reasons"])}
+    for finding in current:
+        if finding["query"] != "wait":
+            continue
+        for reason in finding["predicted"]["reasons"]:
+            kind = reason["reason"]
+            if reason.get("hold") or (len(reason["blockers"]) == 1 and reason["blockers"][0] in holds):
+                kind = "hold"
+            if kind == "review_queue" and not reason["blockers"]:
+                kind = "review_slots"
+            if kind not in LEVER_NAMES:
+                continue
+            blockers = ", ".join(reason["blockers"])
+            target = " ".join(filter(None, (reason.get("cell") or reason.get("file"), blockers)))
+            groups[kind, target or finding["frees"][0]].append(finding)
+    if not groups:
+        return None
+    (kind, subject), waits = min(groups.items(), key=lambda item: (-len({r["frees"][0] for r in item[1]}), item[0]))
+    frees = sorted({ref for row in waits for ref in row["frees"]})
+    samples = [next(f for f in before if f["query"] == "wait"),
+               *(f for f in before + current if f["query"] == "idle_capacity")]
+    return {"version": VERSION, "query": "top_lever", "evidence": sorted({rid for row in waits + samples for rid in row["evidence"]}),
+            "lever": f"{LEVER_NAMES[kind]} {subject}", "frees": frees,
+            "predicted": {"metric": "idle_while_blocked", "change": -min(idle, len(frees)),
+                          "idle": idle, "boundary": boundary, "kind": kind, "subject": subject}, "checked": None}
+
+
+def liveness(ticks):
+    pending, late, current, boundary = {}, [], [], 0
+    for boundary, current in ticks:
+        for finding in current:
+            if finding["query"] == "ready":
+                pending.setdefault(finding["frees"][0], boundary)
+            elif finding["query"] in ("start", "queue_exit"):
+                pending.pop(finding["frees"][0], None)
+    waits = {f["frees"][0]: f["predicted"]["reasons"] for f in current if f["query"] == "wait"}
+    for ref, since in sorted(pending.items()):
+        if boundary - since >= 2 * TICK:
+            late.append({"ticket": ref, "reasons": waits.get(ref, [])})
+    return {"late": late, "violations": sum(not any(reason["reason"] != "unknown" for reason in entry["reasons"])
+                                             for entry in late)}
+
+
+def _assess(ticks):
+    _, current = ticks[-1]
+    ranked = levers(ticks)
+    results = current + ([ranked] if ranked else [])
+    previous = next((f for f in ticks[-2][1] if f["query"] == "top_lever" and f["checked"] is None
+                     and f["predicted"]["boundary"] == ticks[-2][0]), None) if len(ticks) > 1 else None
+    if previous is not None and (observed := score(previous, ticks))["checked"] is not None:
+        results.append(observed)
+    overdue = liveness(ticks)
+    if overdue["late"]:
+        results.append({"version": VERSION, "query": "liveness", "evidence": [], "lever": None,
+                        "frees": [item["ticket"] for item in overdue["late"]],
+                        "predicted": {"metric": "liveness_violations", "change": 0, **overdue}, "checked": None})
+    return results
+
+
+def tick(rows, *, now=None):
+    now = time.time() if now is None else now
+    boundary = int(now // TICK) * TICK
+    rows = tuple(rows)
+    history = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event") != "learner_tick" or not isinstance(data := row.get("data"), dict):
+            continue
+        at, findings = data.get("boundary"), data.get("findings")
+        if type(at) is int and at < boundary and isinstance(findings, list) and all(
+            isinstance(f, dict) and {"version", "query", "frees", "evidence", "predicted", "checked"} <= f.keys()
+            and f["version"] == VERSION and isinstance(f["predicted"], dict) for f in findings
+        ):
+            history[at] = findings
+    return _assess([*sorted(history.items()), (boundary, _snapshot(rows, now))])
