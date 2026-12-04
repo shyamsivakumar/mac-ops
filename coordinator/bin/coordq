@@ -5197,13 +5197,25 @@ def gate_candidates(config, rounds=None):
             else:
                 # The cached list supplies numbers only. All gate decisions use fresh PRs.
                 hint = gh_gateway.cached(["gh", "api", "--paginate", "--slurp", endpoint], allow_stale=True)
-                numbers = dict.fromkeys(pr["number"] for page in json.loads(hint or "[]") if isinstance(page, list)
-                                        for pr in page if has_receipt(repo, pr) and not pr.get("draft"))
+                hinted = [pr for page in json.loads(hint or "[]") if isinstance(page, list) for pr in page if isinstance(pr, dict)]
+                listed = [pr["number"] for pr in hinted if has_receipt(repo, pr) and not pr.get("draft")]
+                seen = {pr["number"] for pr in hinted if type(pr.get("number")) is int}
+                named = re.compile(rf"(?:gate|lane):{re.escape(repo)}#(\d+)")
+                recorded = {int(m[1]) for key in (*receipts, *queue.get("gatedHeads", {})) if (m := named.match(key))}
+                latest = {}
+                for row in journal.recent_rows():
+                    if (isinstance(row, dict) and row.get("repo") == repo and str(row.get("pr")).isdigit()
+                            and type(row.get("ts")) in (int, float)):
+                        latest[int(row["pr"])] = row
+                settled = ("merged", "merged_outside_lane", "partial_merged", "ticket_closed")
+                numbers = dict.fromkeys(listed + sorted(
+                    n for n in recorded if n in latest and latest[n]["ts"] >= time.time() - 86400
+                    and latest[n].get("event") not in settled and not (seen and n <= max(seen) and n not in seen)))
             rows = []
             for number in numbers:
                 try:
                     rows.extend(gh_json(f"repos/{repo}/pulls/{number}", fresh=True))
-                except (GhReadError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+                except (GhReadError, OSError, ValueError, subprocess.TimeoutExpired, gh_gateway.ApiBudgetExhausted) as error:
                     print(stamped(f"defer {repo}#{number}: {error}"), file=sys.stderr)
             return [pr for pr in rows if has_receipt(repo, pr)], None
         except Exception as e:
@@ -5273,14 +5285,25 @@ def gate_candidates(config, rounds=None):
 
     with timed("pr_list"):
         if receipt_only:
-            pulls = {repo: read_pulls(repo) for repo in scanned}
+            pulls = config.get("pulls") or {repo: read_pulls(repo) for repo in scanned}
             if not any(rows or error for rows, error in pulls.values()):
                 return
         else:
             with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
                 pulls = dict(zip(scanned, pool.map(read_pulls, scanned)))
+    if receipt_only and not only and "pulls" not in config:
+        for repo, (prs, error) in pulls.items():
+            if error:
+                raise error
+            for pr in prs:
+                try:
+                    yield from gate_candidates({**config, "pulls": {repo: ([pr], None)}}, rounds)
+                except (GhReadError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired,
+                        gh_gateway.ApiBudgetExhausted, orb_bridge.BuilderReadDeferred) as error:
+                    print(stamped(f"defer {repo}#{pr.get('number')}: {error}"), file=sys.stderr)
+        return
     login = gh_gateway.cached_login(DIR, read_login)
-    reviewer_login = read_live_login() if GATE_TRUST_REPO in scanned else None
+    reviewer_login = login if GATE_TRUST_REPO in scanned else None
     targets = []
     for repo in config["repos"]:
         if repo in pulls:
