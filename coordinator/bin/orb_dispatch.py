@@ -402,6 +402,8 @@ def lane_fixer_workspace(thread, pr, used, run):
     if branch.startswith("herdr/"):
         return None
     if enabled:
+        if not os.path.isfile(os.path.join(path, ".git")):
+            return None
         return reusable_fixer_workspace(thread, head, branch)
     try:
         sha, branch_name = run(["git", "-C", path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"], timeout=60).splitlines()
@@ -424,13 +426,13 @@ def reusable_fixer_workspace(thread, head, branch):
     ):
         return None
     try:
-        top, git_dir, common_dir, current_head, current_branch = subprocess.check_output(
-            ["git", "-C", path, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD"],
+        git_dir, common_dir, current_head, current_branch = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "--git-dir", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD"],
             text=True, stderr=subprocess.DEVNULL, timeout=30,
         ).splitlines()
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
-    if (current_head, current_branch) != (head, branch) or os.path.realpath(top) != os.path.realpath(path):
+    if (current_head, current_branch) != (head, branch):
         return None
     if os.path.realpath(os.path.join(path, git_dir)) == os.path.realpath(os.path.join(path, common_dir)):
         return None
