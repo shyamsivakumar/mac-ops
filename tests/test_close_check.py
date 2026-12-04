@@ -615,6 +615,44 @@ class ChecklistTest(unittest.TestCase):
                 else:
                     self.assertEqual(read(text), expected)
 
+    def test_partial_pr_auto_closing_keywords_block_close(self):
+        check = close_check()
+        proof = ("| Check | Command | Result |\n| --- | --- | --- |\n"
+                 "| lane selection | `x` | passed |")
+        cb = "coordinator/bin/close_check.py"
+        for label, pr_body, pr_title, expect_fail, token in (
+            ("partial_yes_closes", "Closes #524\nPartial: yes\n## Left for later\n- part 2", "", True, "Closes #524"),
+            ("partial_word_fixes", "Fixes #524\nPartial. Part 1.\n## Left for later\n- part 2", "", True, "Fixes #524"),
+            ("partial_title_resolves", "Resolves #524", "MO-524 slice 1 (partial)", True, "Resolves #524"),
+            ("partial_refs_passes", "Refs #524\nPartial: yes\n## Left for later\n- part 2", "", False, ""),
+            ("non_partial_closes_passes", "Closes #524", "MO-524 full change", False, ""),
+        ):
+            with self.subTest(case=label):
+                items = check.checklist("In: close_check.py.", pr_body, [cb], "found", proof,
+                                        "evidence/MO-524/check-proof.md", "absent", pr_title=pr_title)
+                self.assertEqual([item["item"] for item in items], ["scope", "proof file", "checks", "cost note"])
+                blocked = [item["item"] for item in check.blocking(items)]
+                if expect_fail:
+                    self.assertEqual(blocked, ["scope"])
+                    self.assertIn(token, items[0]["detail"])
+                    self.assertIn("Refs #N", items[0]["detail"])
+                else:
+                    self.assertEqual(blocked, [])
+        # run_check passes the PR title (not the overwritten ticket title) into checklist.
+        head = "a" * 40
+        def fake_gh(args, timeout=check.GH_TIMEOUT):
+            if args[:2] == ["pr", "view"]:
+                return {"state": "MERGED", "baseRefOid": "0" * 40, "headRefOid": head,
+                        "body": f"Resolves #524\nBuilder check: PASS {head}",
+                        "mergeCommit": {"oid": head}, "title": "SRW-524 first slice (partial)", "changedFiles": 1}
+            if args[:2] == ["issue", "view"]:
+                return {"title": "SRW-524 · Full feature", "body": "In: src/app.py"}
+            return [{"filename": "src/app.py"}]
+        with patch.object(check, "gh_json", side_effect=fake_gh):
+            res = check.run_check("shyamsivakumar/alpha-agent", 900, 524)
+        self.assertEqual([item["item"] for item in check.blocking(res["items"])], ["scope"])
+        self.assertIn("Resolves #524", res["items"][0]["detail"])
+
 
 class CloseStepTest(unittest.TestCase):
     """The ticket CLI closes only when the checklist passes."""

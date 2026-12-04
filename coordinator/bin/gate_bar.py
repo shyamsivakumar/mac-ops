@@ -19,6 +19,14 @@ Deletion-only exception (Shyam, 2026-12-01): a PR whose diff only deletes files 
 
 Size guidance (Shyam, 2026-12-01): for product repositories, the 150-line and 3-file PR cap is guidance, not a hard cap. A builder may exceed it when splitting would only create a dependent chain of PRs. Judge the PR on its findings, not size alone. New files under `web/` that change no existing behavior are never re-cut for size. Keep paper-only rules, review holds, `mac-ops` strict size rules, and landing rules as they are.
 
+Zero-witness proof (Major finding): a proof that reports zero witnesses (0 matched cases, 0 replayed records, 0 tests executed, or an empty sample) counts as unmet and is a Major finding (`VERDICT: FAIL`).
+
+Trading-path golden-path proof (Major finding): for any diff touching trading, order, exit, stop, fill, sizing, copy, or provider-gate execution paths, require an end-to-end golden-path run (recorded production-shaped input to order or named refusal) on the exact PR head. Builder-written fixture-only proofs are a Major finding (`VERDICT: FAIL`).
+
+Single state owner (Major finding): any new cache or duplicated state (in-memory cache, file cache, shadow table, or second copy of state) is a Major finding (`VERDICT: FAIL`) unless the ticket explicitly names its single owner.
+
+Partial PRs never close their issue (Major finding): a partial PR (declared partial, partial title, or `## Left for later` holding undelivered ticket scope) must use `Refs #N`; any GitHub auto-closing keyword (`Closes #N`, `Fixes #N`, `Resolves #N`) in its PR body is a Major finding (`VERDICT: FAIL`).
+
 Say in one line which bar you applied and why."""
 
 SEVERITY_BAR = """Severity bar (Shyam, 2026-11-19). This applies to every gate:

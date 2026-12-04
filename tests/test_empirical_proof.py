@@ -62,6 +62,38 @@ class EmpiricalProofGate(unittest.TestCase):
                                                        "a" * 40, publisher=False, base="main").split())
         self.assertIn("One command whose output covers several claims proves all of them.", brief)
 
+    def test_gate_bar_and_brief_carry_zero_witness_trading_owner_and_partial_close_rules(self):
+        import gate_policy
+        bar = " ".join(gate_bar.GATE_BAR.split())
+        for phrase in (
+            "Zero-witness proof (Major finding):",
+            "0 matched cases, 0 replayed records, 0 tests executed, or an empty sample",
+            "counts as unmet and is a Major finding (`VERDICT: FAIL`)",
+            "Trading-path golden-path proof (Major finding):",
+            "trading, order, exit, stop, fill, sizing, copy, or provider-gate execution paths",
+            "end-to-end golden-path run (recorded production-shaped input to order or named refusal) on the exact PR head",
+            "Builder-written fixture-only proofs are a Major finding (`VERDICT: FAIL`)",
+            "Single state owner (Major finding):",
+            "in-memory cache, file cache, shadow table, or second copy of state",
+            "unless the ticket explicitly names its single owner",
+            "Partial PRs never close their issue (Major finding):",
+            "`Closes #N`, `Fixes #N`, `Resolves #N`",
+            "must use `Refs #N`",
+        ):
+            self.assertIn(phrase, bar)
+        plain = " ".join(gate_policy.build_gate_brief({"key": "MO"}, "shyamsivakumar/mac-ops", 554, 554,
+                                                      "a" * 40, publisher=False, base="main").split())
+        self.assertIn("A zero-witness proof (0 matched cases, 0 replayed records, 0 tests executed, or an empty sample) counts as unmet.", plain)
+        self.assertIn("Trading-path golden-path proof (Major finding):", plain)
+        self.assertIn("Single state owner (Major finding):", plain)
+        self.assertIn("Partial PRs never close their issue (Major finding):", plain)
+        self.assertNotIn("Partial: yes", plain)
+        for partial_flag in (True, False):
+            partial_brief = " ".join(gate_policy.build_gate_brief(
+                {"key": "MO"}, "shyamsivakumar/mac-ops", 554, 554, "a" * 40,
+                publisher=False, base="main", partial=partial_flag).split())
+            self.assertIn("replace it with `Refs #N`", partial_brief)
+
     def test_the_recut_brief_names_the_section_ticket_open_requires(self):
         import lane_briefs
         self.assertIn("Empirical proof, CI", lane_briefs.RECUT_BRIEF)

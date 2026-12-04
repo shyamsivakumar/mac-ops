@@ -64,23 +64,30 @@ def verdict(report, head=None, *, check_names=None):
 PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
 PARTIAL_WORD = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial\.\**(?:[ \t]|$)")
 PARTIAL_TITLE = re.compile(r"(?i)(?<![\w-])partial(?![\w-])")
-LEFT_HEADING = re.compile(r"(?im)^#{2,3}[ \t]+Left for later[ \t]*:?[ \t]*$")
+LEFT_HEADING = re.compile(r"(?im)^(#{2,3})[ \t]+Left for later[ \t]*:?[ \t]*$")
 NEXT_HEADING = re.compile(r"(?m)^#{1,2}[ \t]")
 ACCEPTANCE_HEADING = re.compile(r"(?im)^#{2,3}[ \t]+Acceptance\b[^\n]*$")
 ACCEPTANCE_ITEM = re.compile(r"(?m)^(?:[-*]|\d+[.)])[ \t]+(\S.*?)[ \t]*$")
 ACCEPTANCE_ASK = ("Check every Acceptance item of the ticket on head {head}. Before the final CHECK and VERDICT lines, write one "
                   "line per item as `ACCEPTANCE <n>: met | <evidence on head>` or `ACCEPTANCE <n>: unmet | <what is missing>`. "
+                  "A zero-witness proof (0 matched cases, 0 replayed records, 0 tests executed, or an empty sample) counts as unmet. "
                   "An unmet item is a Major finding with `VERDICT: FAIL` unless the pull request is a declared partial that "
                   "names the item under `## Left for later`.")
 PARTIAL_MARKER_ASK = (" When the title or body calls the work partial, or `## Left for later` names ticket scope this diff "
                       "does not deliver, and the body lacks the exact line `Partial: yes`, report a Major finding that tells "
-                      "the builder to add the line `Partial: yes`.")
+                      "the builder to add the line `Partial: yes`. If a partial PR body contains any GitHub auto-closing "
+                      "keyword (`Closes #N`, `Fixes #N`, `Resolves #N`), report a Major finding (`VERDICT: FAIL`) telling "
+                      "the builder to replace it with `Refs #N`.")
+CLOSING_WORD = re.compile(r"(?i)\b(?:closes?|closed|fix(?:es|ed)?|resolves?|resolved)\b")
+CLOSING_URL = re.compile(r"^[ \t]*:?[ \t]*https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b", re.IGNORECASE)
 SIZE_EXCLUDED_PREFIXES = ("evidence/", "docs/", "evals/harbor/tasks/")
 RECUT_LINES = 300
 PARTIAL_MIN_LINES = 200
 PARTIAL_ASK = ("This pull request is partial: its body has `Partial: yes` and lists the rest under `## Left for later`. "
                "Work listed there is no finding; anything missing that the list does not name is. "
-               "The delivered part must be complete, safe and proven on its own. Nothing closes the issue.")
+               "The delivered part must be complete, safe and proven on its own. Nothing closes the issue. "
+               "If the PR body uses any GitHub auto-closing keyword (`Closes #N`, `Fixes #N`, `Resolves #N`), "
+               "report a Major finding (`VERDICT: FAIL`) telling the builder to replace it with `Refs #N`.")
 PARTIAL_PROVIDES = ("Verify only the Provides claims the delivered part makes on head {head}; a claim the left work "
                     "delivers is not checked. Include the exact line `PROVIDES: PASS {head}` before the final CHECK and "
                     "VERDICT lines whenever every claim of the delivered part holds, and `PROVIDES: FAIL {head}` with "
@@ -101,7 +108,41 @@ def partial_claim(body, title=""):
     if not (PARTIAL_LINE.search(text) or PARTIAL_WORD.search(text) or PARTIAL_TITLE.search(title or "")):
         return None
     heading = LEFT_HEADING.search(text)
-    return NEXT_HEADING.split(text[heading.end():], 1)[0].strip() if heading else ""
+    if not heading:
+        return ""
+    next_heading = re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]")
+    return next_heading.split(text[heading.end():], 1)[0].strip()
+
+
+def closing_issue_refs(body):
+    """GitHub auto-closing issue references (`Closes #N`, `Fixes #N`, `Resolves #N`) outside code spans."""
+    from pr_refs import FENCED_BLOCK, PR_REF_NUMBER, reference_numbers
+    text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    text = re.sub(r"`[^`\n]*`", " ", text)
+    found = []
+    for line in text.splitlines():
+        qualified = [token.span() for token in PR_REF_NUMBER.finditer(line)]
+        for match in CLOSING_WORD.finditer(line):
+            if any(start <= match.start() < end for start, end in qualified):
+                continue
+            if match.start() and line[match.start() - 1] in "'\"`":
+                continue
+            verb = match.group(0)
+            url = CLOSING_URL.match(line[match.end():])
+            if url:
+                found.append(f"{verb} {url.group(1)}#{url.group(2)}")
+                continue
+            for named_repo, number in reference_numbers(line, match.end()):
+                ref = f"{named_repo}#{number}" if named_repo else f"#{number}"
+                found.append(f"{verb} {ref}")
+    return found
+
+
+def partial_closing_refs(body, title=""):
+    """Auto-closing issue references on a partial PR (empty when not partial or none present)."""
+    if partial_claim(body, title) is None:
+        return []
+    return closing_issue_refs(body)
 
 
 def is_test_file(f):
