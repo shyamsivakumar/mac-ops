@@ -77,6 +77,10 @@ class CoordTickFallbackProofTests(unittest.TestCase):
                 "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             with patch.dict(os.environ, env):
+                # Retired Morph models are never cooled into the shared block store.
+                self.assertIsNone(models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded"))
+                self.assertEqual(models.blocked_identities(), set())
+
                 models.cool_provider({"instanceId": "antigravity", "model": "gemini-4-neon"}, reason="service_overloaded")
                 self.assertEqual(
                     tick.candidate_models(),
