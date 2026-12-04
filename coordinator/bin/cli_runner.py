@@ -40,7 +40,7 @@ def sandbox(scratch, home):
   (subpath {literal(host / ".local/lib/node_modules")}) (subpath {literal(host / ".local/share/claude/versions")})
   (subpath {literal(host / ".hermes/node")}))
 (deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))
-(deny file-write*)(allow file-write* (subpath {literal(scratch)}))
+(deny file-write*)(allow file-write* (subpath {literal(scratch)}) (subpath {literal(Path(home) / ".codex")}))
 (deny file-write* (subpath {literal(Path(scratch) / "checkout")}))"""]
 
 
@@ -124,7 +124,8 @@ class CliRunner:
             with checkout as (cwd, env):
                 scratch = Path(cwd).parent
                 env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if os.path.isabs(p))
-                env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+                # Codex writes its own state under CODEX_HOME; without it the app-server fails with EPERM (#1660, 2026-12-04).
+                env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
                 if self.name == "pi":
                     wrapper = scratch / "pi-shadow"
                     wrapper.write_text("#!/bin/sh\nexec pi --no-tools --no-extensions --no-mcp --no-skills --no-context-files "
