@@ -2,9 +2,10 @@
 import ast
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
-import time
+import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -12,32 +13,74 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+FIXTURE_FILES = ("scripts/mac_ops_fast_check.py", "coordinator/bin/gh_isolation.py", "scripts/ruff-baseline.txt",
+                 "tests/__init__.py")
+
+
+def proofs(root):
+    return {p: p.read_bytes() for p in root.glob("evidence/**/check-proof.md")}
+
+
 @unittest.skipIf(os.environ.get("MAC_OPS_FAST_CHECK_QUICK"), "started by --quick itself")
 class Quick(unittest.TestCase):
+    """--quick runs in a small git checkout: one changed module and its test differ from origin/main."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="fast-check-quick-")
+        cls.root = Path(cls.tmp.name) / "repo"
+        cls.tmpdir = Path(cls.tmp.name) / "tmp"
+        cls.tmpdir.mkdir()
+        for name in FIXTURE_FILES:
+            (cls.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, cls.root / name)
+        for name in ("evidence/check-proof.md", "evidence/old/check-proof.md"):
+            (cls.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (cls.root / name).write_bytes(f"# proof {name}\n".encode())
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(cls.root), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True,
+                           stdin=subprocess.DEVNULL)
+        git("init", "-q", "-b", "main")
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (cls.root / "tiny.py").write_text("def double(n):\n    return n * 2\n")
+        (cls.root / "tests/test_tiny.py").write_text(
+            "import unittest\n\nimport tiny\n\n\nclass Tiny(unittest.TestCase):\n"
+            "    def test_double(self):\n        self.assertEqual(tiny.double(2), 4)\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "change")
+        cls.proofs, cls.live_proofs = proofs(cls.root), proofs(ROOT)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
     def run_quick(self, path):
-        started = time.monotonic()
-        env = {**os.environ, "PATH": path}
-        result = subprocess.run([sys.executable, "scripts/mac_ops_fast_check.py", "--quick"], cwd=ROOT, env=env,
-                                capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-        return result, time.monotonic() - started
+        env = {**os.environ, "PATH": path, "TMPDIR": str(self.tmpdir)}
+        return subprocess.run([sys.executable, "scripts/mac_ops_fast_check.py", "--quick"], cwd=self.root, env=env,
+                              capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
 
     def test_a_missing_tool_fails_quick(self):
-        result, _ = self.run_quick("/usr/bin:/bin")  # no uvx, so Ruff is `not run`
+        result = self.run_quick("/usr/bin:/bin")  # no uvx, so Ruff is `not run`
         self.assertEqual(result.returncode, 1, result.stdout[-400:])
         self.assertIn("not run", result.stdout)
         self.assertIn("quick: failed", result.stdout)
 
     def test_quick_writes_no_proof_file(self):
         """Neither a failing nor a passing --quick run changes any proof file's bytes."""
-        def proofs():
-            return {p: p.read_bytes() for p in ROOT.glob("evidence/**/check-proof.md")}
-        before = proofs()
-        failing, _ = self.run_quick("/usr/bin:/bin")
-        passing, seconds = self.run_quick(os.environ["PATH"])
+        self.assertEqual(len(self.proofs), 2)
+        failing = self.run_quick("/usr/bin:/bin")
+        passing = self.run_quick(os.environ["PATH"])
         self.assertEqual(failing.returncode, 1)
         self.assertEqual(passing.returncode, 0, passing.stdout[-400:])
         self.assertIn("quick: passed", passing.stdout)
-        self.assertEqual(proofs(), before)
+        self.assertRegex(passing.stdout, r"passed .*tests: tests/test_tiny\.py")
+        self.assertRegex(passing.stdout, r"passed .*python syntax: tiny\.py")
+        self.assertEqual(proofs(self.root), self.proofs)
+        self.assertEqual(proofs(ROOT), self.live_proofs)
 
 
 def load_script():
