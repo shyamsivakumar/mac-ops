@@ -1,5 +1,8 @@
 import unittest
-from coordinator.bin import learner
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from coordinator.bin import learner, status_line
 
 
 class FastLearnerTest(unittest.TestCase):
@@ -30,3 +33,13 @@ class FastLearnerTest(unittest.TestCase):
         self.assertEqual(wait["evidence"], ["journal:1"])
         self.assertEqual(capacity["predicted"]["idle"], 2)
         self.assertEqual(second, (3600, []))
+
+    def test_wait_survives_a_suppressed_retry_and_uses_canonical_evidence(self):
+        with TemporaryDirectory() as directory:
+            Path(directory, "events-1970-01.jsonl").write_text(
+                '{"ts":1700,"event":"refused","repo":"owner/repo","ticket":1,"data":{"reason":"text blockers: #9"}}\n'
+            )
+            rows, _ = status_line.read_journal(directory, 0, 5400)
+        ticks = learner.replay(rows, 1800, 5400)
+        self.assertEqual(ticks[1][1][0]["evidence"], ["events-1970-01.jsonl:1"])
+        self.assertEqual(ticks[2], (5400, []))

@@ -114,6 +114,7 @@ def score(previous, rows):
 
 
 TICK = 30 * 60
+WAIT_AGE = 2 * TICK
 TICKET = re.compile(r"[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*", re.ASCII)
 CLAIM = re.compile(
     r"overlaps #[1-9]\d* on (.+)|(.+?) held by .+|hot file (.+?) is changed by open PR #[1-9]\d*"
@@ -148,12 +149,12 @@ def _finding(query, row, frees, predicted):
 def tick(rows, *, now=None):
     now = time.time() if now is None else now
     current = (r for r in rows if isinstance(r, dict) and type(r.get("ts")) in (int, float)
-               and now - TICK < r["ts"] <= now and isinstance(r.get("data"), dict))
+               and now - WAIT_AGE < r["ts"] <= now and isinstance(r.get("data"), dict))
     waiting, capacity = {}, None
     for row in sorted(current, key=lambda r: r["ts"]):
         event, data = row.get("event"), row["data"]
         repo, ticket = row.get("repo"), row.get("ticket")
-        if event == "builder_capacity" and all(type(data.get(k)) is int and data[k] >= 0 for k in ("max", "live")):
+        if event == "builder_capacity" and row["ts"] > now - TICK and all(type(data.get(k)) is int and data[k] >= 0 for k in ("max", "live")):
             capacity = row
         if not isinstance(repo, str) or not re.fullmatch(r"[1-9][0-9]*", str(ticket)):
             continue
