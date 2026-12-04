@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -129,10 +130,13 @@ class TicketStartProofTest(unittest.TestCase):
             "ticket_start_proof", ROOT / "tests" / "ticket_start_proof.py")
         proof = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(proof)
-        for case, expected in proof.CASES:
-            _, result = proof.run_case(case)
-            output = result.stdout + result.stderr
-            self.assertIn(expected, output, case)
+        cases = dict(proof.CASES)
+        with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            results = dict(pool.map(lambda case: (case, proof.run_case(case)[1]), cases))
+        for case, expected in cases.items():
+            with self.subTest(case=case):
+                output = results[case].stdout + results[case].stderr
+                self.assertIn(expected, output, case)
 
 
 class AssembleBriefResearchSkillTest(unittest.TestCase):

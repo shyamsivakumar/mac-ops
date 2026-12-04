@@ -74,13 +74,15 @@ class CallBoundTests(unittest.TestCase):
     def test_a_call_that_ignores_the_first_signal_still_ends(self):
         stderr = io.StringIO()
         started = time.monotonic()
-        with redirect_stderr(stderr):
-            out = self.overnight.run(
-                ["/bin/sh", "-c", "trap '' TERM; sleep 30"],
-                1,
-                time.monotonic() + 60,
-                optional=True,
-            )
+        orig_end = self.overnight.end_group
+        with patch.object(self.overnight, "end_group", lambda proc, grace=0.15: orig_end(proc, grace=0.15)):
+            with redirect_stderr(stderr):
+                out = self.overnight.run(
+                    ["/bin/sh", "-c", "trap '' TERM; sleep 30"],
+                    1,
+                    time.monotonic() + 60,
+                    optional=True,
+                )
         elapsed = time.monotonic() - started
         self.assertIsNone(out)
         self.assertLess(elapsed, 15, "the call held the tick past its bound")
@@ -103,7 +105,13 @@ class CallBoundTests(unittest.TestCase):
                 )
             self.assertIsNone(out)
             pid = int(marker.read_text().strip())
-            time.sleep(1)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 
@@ -246,7 +254,7 @@ class CoordqCallBoundTests(unittest.TestCase):
         script.write_text("#!/bin/sh\nsleep 30\n")
         script.chmod(0o755)
         with patch.object(self.coordq, "T3MCP", str(script)):
-            with patch.object(self.coordq, "T3MCP_TIMEOUT", 1):
+            with patch.object(self.coordq, "T3MCP_TIMEOUT", 0.2):
                 started = time.monotonic()
                 code, out = self.coordq.call("t3_thread_list", {})
                 elapsed = time.monotonic() - started
@@ -271,14 +279,16 @@ class ModelCheckBoundTests(unittest.TestCase):
             text=True,
             start_new_session=True,
         )
+        orig_end = self.tick.end_group
         with tempfile.TemporaryDirectory() as scratch:
             log = Path(scratch) / "tick.log"
             with patch.object(self.tick, "LOG_PATH", log):
-                with patch.object(self.tick, "MODEL_CHECK_TIMEOUT", 1):
-                    with patch.object(self.tick.subprocess, "Popen", return_value=process):
-                        started = time.monotonic()
-                        answer = self.tick.model_available({})
-                        elapsed = time.monotonic() - started
+                with patch.object(self.tick, "MODEL_CHECK_TIMEOUT", 0.2):
+                    with patch.object(self.tick, "end_group", lambda proc, grace=0.15: orig_end(proc, grace=0.15)):
+                        with patch.object(self.tick.subprocess, "Popen", return_value=process):
+                            started = time.monotonic()
+                            answer = self.tick.model_available({})
+                            elapsed = time.monotonic() - started
                     written = log.read_text() if log.exists() else ""
         self.assertTrue(answer, "a check that cannot answer says yes")
         self.assertLess(elapsed, 15, "the model check was not bounded")
@@ -308,16 +318,24 @@ class TickRunStopTests(unittest.TestCase):
                 start_new_session=True,
             )
             log = Path(scratch) / "tick.log"
+            orig_end = self.tick.end_group
             with patch.object(self.tick, "LOG_PATH", log):
-                with patch.object(self.tick, "TIMEOUT_S", 1):
-                    with patch.object(self.tick, "RUNNING", []):
-                        with patch.object(
-                            self.tick.subprocess, "Popen", return_value=process
-                        ):
-                            code = self.tick.run_tick({}, os.open(os.devnull, 0))
+                with patch.object(self.tick, "TIMEOUT_S", 0.3):
+                    with patch.object(self.tick, "end_group", lambda proc, grace=0.15: orig_end(proc, grace=0.15)):
+                        with patch.object(self.tick, "RUNNING", []):
+                            with patch.object(
+                                self.tick.subprocess, "Popen", return_value=process
+                            ):
+                                code = self.tick.run_tick({}, os.open(os.devnull, 0))
             self.assertEqual(code, 124, "a killed run reports the kill")
             pid = int(marker.read_text().strip())
-            time.sleep(1)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 

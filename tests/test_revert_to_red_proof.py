@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,13 +19,64 @@ OVERNIGHT = "coordinator/overnight"
 SELFTEST = f"{OVERNIGHT}/selftest.py"
 
 
+GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
+           "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com"}
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True, capture_output=True, text=True, timeout=15, env=GIT_ENV,
+    ).stdout.strip()
+
+
+def write_test(repo, path, assertions):
+    (repo / path).write_text(
+        "import unittest\nfrom pathlib import Path\n\n"
+        "class Fixture(unittest.TestCase):\n"
+        f"    def test_value(self):\n        {assertions}\n"
+    )
+
+
+def commit(repo, message):
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
 class RevertToRedProof(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.template_root = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.template_root.cleanup)
+        cls.template = Path(cls.template_root.name) / "repo"
+        cls.template.mkdir()
+        repo = cls.template
+        git(repo, "init", "-qb", "main")
+        (repo / "value").write_text("broken")
+        (repo / "tests").mkdir()
+        (repo / "tests/__init__.py").touch()
+        (repo / "tests/fixtures").mkdir()
+        (repo / "tests/fixtures/removed").touch()
+        (repo / "tests/fixtures/changed").write_text("original")
+        write_test(repo, CONTROL, "self.assertEqual(1 + 1, 2)")
+        overnight = repo / OVERNIGHT
+        overnight.mkdir(parents=True)
+        (overnight / "overnight").write_text("import selftest\nselftest.run()\n")
+        (overnight / "selftest.py").write_text("def run():\n    print('PASS fixture')\n")
+        (overnight / "fixture_impl.py").write_text("original = True\n")
+        cls.base = commit(repo, "base")
+        (repo / "base-only").touch()
+        cls.target = commit(repo, "target advanced after branch")
+        git(repo, "switch", "-qc", "build", cls.base)
+
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.repo = root / "repo"
-        self.repo.mkdir()
+        shutil.copytree(self.template, self.repo, symlinks=True)
         self.journal = root / "journal"
         self.bin = Path(__file__).resolve().parents[1] / "coordinator/bin"
         stack.enter_context(patch.object(sys, "path", [str(self.bin), *sys.path]))
@@ -46,46 +98,20 @@ class RevertToRedProof(unittest.TestCase):
         ):
             stack.enter_context(patcher)
         (root / "queue").mkdir()
-        self.git("init", "-qb", "main")
+        self.base, self.target = self.__class__.base, self.__class__.target
         self.git("remote", "add", "origin", str(self.repo))
-        (self.repo / "value").write_text("broken")
-        (self.repo / "tests").mkdir()
-        (self.repo / "tests/__init__.py").touch()
-        (self.repo / "tests/fixtures").mkdir()
-        (self.repo / "tests/fixtures/removed").touch()
-        (self.repo / "tests/fixtures/changed").write_text("original")
-        self.write_test(CONTROL, "self.assertEqual(1 + 1, 2)")
-        overnight = self.repo / OVERNIGHT
-        overnight.mkdir(parents=True)
-        (overnight / "overnight").write_text("import selftest\nselftest.run()\n")
-        (overnight / "selftest.py").write_text("def run():\n    print('PASS fixture')\n")
-        (overnight / "fixture_impl.py").write_text("original = True\n")
-        self.base = self.commit("base")
-        (self.repo / "base-only").touch()
-        self.target = self.commit("target advanced after branch")
-        self.git("switch", "-qc", "build", self.base)
         (self.repo / "value").write_text("fixed")
         self.coordq.journal.emit("ticket_opened", "ticket", repo=REPO, ticket=1561,
                                  proof="red", proofSha=hashlib.sha256(PROOF.encode()).hexdigest())
 
     def git(self, *args):
-        return subprocess.run(
-            ["git", "-C", str(self.repo), "-c", "user.name=fixture",
-             "-c", "user.email=fixture@example.com", *args],
-            check=True, capture_output=True, text=True, timeout=15,
-        ).stdout.strip()
+        return git(self.repo, *args)
 
     def commit(self, message):
-        self.git("add", ".")
-        self.git("commit", "-qm", message)
-        return self.git("rev-parse", "HEAD")
+        return commit(self.repo, message)
 
     def write_test(self, path, assertions):
-        (self.repo / path).write_text(
-            "import unittest\nfrom pathlib import Path\n\n"
-            "class Fixture(unittest.TestCase):\n"
-            f"    def test_value(self):\n        {assertions}\n"
-        )
+        write_test(self.repo, path, assertions)
 
     def gate(self, *paths, fetched_head=None):
         head = self.commit("fixture PR")
