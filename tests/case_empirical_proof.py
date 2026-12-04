@@ -309,6 +309,13 @@ class TradingPathReadinessTest(unittest.TestCase):
         )
         self.assertIsNone(ticket.trading_readiness_gap({}, mixed, repo="alpha-agent"))
 
+        scoped = self._trading_body(
+            "- `bot1/executor.js`",
+            "- " + item,
+            item + " Use fixtures only for malformed inputs.",
+        )
+        self.assertIsNone(ticket.trading_readiness_gap({}, scoped, repo="alpha-agent"))
+
     def test_refuses_fixture_only_and_incomplete_trading_tickets(self):
         full_cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
         cases = [
@@ -345,6 +352,12 @@ class TradingPathReadinessTest(unittest.TestCase):
             (
                 "unrelated_posts_waiver_does_not_bypass",
                 "- Run builder-written fixtures only.\n- Waiver: duplicate posts — deduplication is unchanged.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "unrelated_dashboard_e2e_waiver_does_not_bypass",
+                "- Run builder-written fixtures only.\n- Waiver: dashboard e2e — browser unavailable.",
                 None,
                 "fixture-only",
             ),

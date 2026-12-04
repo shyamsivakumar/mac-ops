@@ -982,10 +982,6 @@ _ORDER_RE = re.compile(r"(?i)\borders?\b")
 _NAMED_REFUSAL_RE = re.compile(
     r"(?i)\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b"
 )
-_STRICT_FIXTURE_ONLY_RE = re.compile(
-    r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )"
-    r"\b(?:fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?)\b"
-)
 _FIXTURE_ONLY_RE = re.compile(
     r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )"
     r"\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|"
@@ -993,7 +989,8 @@ _FIXTURE_ONLY_RE = re.compile(
 )
 _TRADING_WAIVER_RE = re.compile(r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|-|:)[ \t]*(\S[^\n]*)$")
 _TRADING_WAIVER_TOPIC_RE = re.compile(
-    r"(?i)\b(?:recorded|production[-\s]+shaped|prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e|trading[-\s]+path|golden[-\s]+path|order\s+replay)\b"
+    r"(?i)\b(?:recorded|production[-\s]+shaped|prod[-\s]+shaped|"
+    r"(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|golden[-\s]+path)\b"
 )
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
@@ -1048,6 +1045,17 @@ def _has_recorded_e2e_item(text):
     return False
 
 
+def _has_recorded_e2e_clause(text):
+    for block in _acceptance_blocks(text):
+        for clause in re.split(r"[.!?;]+", block):
+            norm = " ".join(clause.split())
+            if norm and not _FIXTURE_ONLY_RE.search(norm) and all(
+                pat.search(norm) for pat in (_RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE)
+            ):
+                return True
+    return False
+
+
 def trading_readiness_gap(cfg, body, repo=None):
     """Why a trading-path ticket is not ready to open, or None when it holds."""
     if not touches_trading_path(body, repo=repo):
@@ -1064,10 +1072,7 @@ def trading_readiness_gap(cfg, body, repo=None):
                     "that runs recorded production-shaped posts end to end to an order or named refusal (or an explicit `Waiver: <case> — <reason>`)")
         return ("trading-path ticket requires an Acceptance and proof item that runs recorded production-shaped posts end to end "
                 "to an order or named refusal (fixture-only proof is refused; or add an explicit `Waiver: <case> — <reason>`)")
-    emp_has_replay = all(
-        pat.search(emp_norm) for pat in (_RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE)
-    )
-    if _STRICT_FIXTURE_ONLY_RE.search(emp_norm) or (_FIXTURE_ONLY_RE.search(emp_norm) and not emp_has_replay):
+    if _FIXTURE_ONLY_RE.search(emp_norm) and not _has_recorded_e2e_clause(empirical):
         return ("trading-path ticket Empirical proof cannot be builder-written fixture-only; "
                 "include the recorded production-shaped end-to-end command to an order or named refusal")
     return None
