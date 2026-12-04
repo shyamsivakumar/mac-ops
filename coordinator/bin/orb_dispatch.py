@@ -555,12 +555,13 @@ def read_settings():
     return json.loads(config.read_text(encoding="utf-8"))
 
 
-def live_runner(transport, *, status=None):
+def live_runner(transport, *, status=None, require_explicit_flag=False):
     try:
         settings = read_settings()
     except (OSError, ValueError, RecursionError):
         return None
-    if isinstance(settings, dict) and settings.get("RUNNER_PORT", enabled()) is True:
+    default = False if require_explicit_flag else enabled()
+    if isinstance(settings, dict) and settings.get("RUNNER_PORT", default) is True:
         return LiveRunner(transport, status)
     return None
 

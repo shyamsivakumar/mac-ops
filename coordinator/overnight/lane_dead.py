@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 def settle_dead_run(thread_id, ledger=None):
     if DRY:
         return False
-    runner = orb_dispatch.live_runner(t3)
+    runner = orb_dispatch.live_runner(t3, require_explicit_flag=True)
     try:
         receipt = (runner.settle(thread_id) if runner is not None
                    else t3("t3_thread_organize", {"threadId": thread_id, "action": "settle"}))
@@ -71,7 +71,7 @@ def idle_completed_threads(immediate=(), statuses=("completed",)):
 
 
 def settle_idle_completed(ledger):
-    runner = orb_dispatch.live_runner(lambda tool, args, **_: t3(tool, args))
+    runner = orb_dispatch.live_runner(lambda tool, args, **_: t3(tool, args), require_explicit_flag=True)
     receipts = stall_receipts()
     owned = {}
     for key, thread in receipts.items():
