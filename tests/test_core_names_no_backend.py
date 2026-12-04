@@ -230,3 +230,16 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
         queue = self.q.load()
         self.assertEqual([item["args"] for item in queue["items"]], [job])
         self.assertEqual(queue["fixedHeads"], {fix_key: queue["items"][0]["id"]})
+
+    def test_send_and_probe_reads_go_through_the_runner(self):
+        done = {"thread": {"latestRunId": "r", "settled": False},
+                "recentRuns": [{"runId": "r", "status": "completed"}],
+                "items": [{"type": "assistant_message", "text": "ok"}]}
+        self.runner.read.return_value = (0, json.dumps(done))
+        with patch.object(self.q, "t3_call", side_effect=AssertionError("runner read bypassed")):
+            self.q.unsettle_before_send("sent")
+            self.assertEqual(self.q.probe_reply("probe", self.q.time.monotonic() + 5), ("completed", "ok"))
+        self.assertEqual(self.runner.read.call_args_list[0], call("sent", limit=1))
+        self.assertEqual(self.runner.read.call_args_list[1][0], ("probe",))
+        self.assertEqual({k: v for k, v in self.runner.read.call_args_list[1][1].items() if k != "timeout"},
+                         {"limit": 20, "runLimit": 5})
