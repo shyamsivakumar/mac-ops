@@ -119,7 +119,8 @@ class CloseCheckIsolationProofTest(unittest.TestCase):
                     )
 
                 self.assertEqual(json.loads(sentinel_board.read_text())["items"], [])
-                iso_items = json.loads(isolated_board.read_text())["items"]
+                # mac-ops partial cards go to the owner board beside the isolated decisions board (t1j, 2026-12-04).
+                iso_items = json.loads(isolated_board.with_name("mac-ops-owner.json").read_text())["items"]
                 self.assertEqual([i["id"] for i in iso_items], ["partial-mac-ops-524-12"])
 
                 clean_env = {
@@ -135,7 +136,7 @@ class CloseCheckIsolationProofTest(unittest.TestCase):
                     )
 
                 self.assertEqual(json.loads(sentinel_board.read_text())["items"], [])
-                iso_dir_items = json.loads((iso_dir / "decisions.json").read_text())["items"]
+                iso_dir_items = json.loads((iso_dir / "mac-ops-owner.json").read_text())["items"]
                 self.assertEqual([i["id"] for i in iso_dir_items], ["partial-mac-ops-525-13"])
 
 

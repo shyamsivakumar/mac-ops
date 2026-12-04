@@ -256,7 +256,7 @@ def board_update(target, alarm_id, action, item=None, attempts=5, create=False):
 
 
 OWNER_IDS = re.compile(
-    r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch"
+    r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch|partial-mac-ops-\d+-\d+"
     r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest")
 
 
