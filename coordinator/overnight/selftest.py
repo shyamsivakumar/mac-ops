@@ -2909,6 +2909,11 @@ def prereview_gate_cases():
              "user": {"login": "contributor"}, "reviewerLogin": "me"}
     loop["args"] = coordq.gate_args(settings, repo, 10, 30, head, False, selection, pr=facts)
     thread = {"status": "running"}
+    read_error = None
+
+    def read_status(handle, *, limit):
+        exact((handle, limit), ("thread-1", 1))
+        return read_error if read_error is not None else (0, json.dumps({"thread": thread}))
 
     def gate(event=loop, dry=False):
         return coordq.prereview_gate(settings, repo, "30", event, gate_key, dry)
@@ -2924,7 +2929,8 @@ def prereview_gate_cases():
          patch.object(coordq, "DIR", scratch), \
          patch.dict(os.environ, {"COORD_JOURNAL_DIR": scratch}), \
          patch.object(coordq, "reviewer_model", lambda models: selection), \
-         patch.object(coordq, "call", lambda tool, args, rules=None: (0, json.dumps({"thread": thread}))):
+         patch.object(coordq, "LiveRunner", return_value=SimpleNamespace(read=read_status)), \
+         patch.object(coordq, "call", side_effect=AssertionError("pre-review bypassed the runner")):
         exact((gate(other), coordq.load().get("prereviewHeads")), (True, None))
         exact((gate(dry=True), coordq.load().get("prereviewHeads"), coordq.load()["items"]), (False, None, []))
         exact(gate(), False)
@@ -2942,15 +2948,16 @@ def prereview_gate_cases():
             queue = coordq.load()
             queue["prereviewHeads"][key] = {"id": 1, "at": time.time()}
             coordq.save(queue)
-        with patch.object(coordq, "call", lambda tool, args, rules=None: (1, "unreadable")):
-            exact((gate(dry=True), coordq.load()["prereviewHeads"][key].get("skipped")), (True, None))
-            exact((gate(), gate(), rows(scratch).count("prereview_skipped")), (True, True, 2))
+        read_error = (1, "unreadable")
+        exact((gate(dry=True), coordq.load()["prereviewHeads"][key].get("skipped")), (True, None))
+        exact((gate(), gate(), rows(scratch).count("prereview_skipped")), (True, True, 2))
         with coordq.Lock(True):
             queue = coordq.load()
             queue["prereviewHeads"][key] = {"id": 1, "at": time.time()}
             coordq.save(queue)
-        with patch.object(coordq, "call", lambda tool, args, rules=None: (0, "not json")):
-            exact((gate(), gate(), rows(scratch).count("prereview_skipped")), (True, True, 3))
+        read_error = (0, "not json")
+        exact((gate(), gate(), rows(scratch).count("prereview_skipped")), (True, True, 3))
+        read_error = None
         with coordq.Lock(True):
             queue = coordq.load()
             queue["prereviewHeads"][key] = {"id": 1, "at": time.time() - coordq.PREREVIEW_WAIT_SECONDS - 1}

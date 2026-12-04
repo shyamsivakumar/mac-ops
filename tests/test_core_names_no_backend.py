@@ -12,7 +12,8 @@ from tests.test_gatekeep_backstop_reviewer import load_coordq
 
 ADAPTERS = ("t3_runner.py", "amp_runner.py", "cli_runner.py", "orb_dispatch.py")
 BACKEND = re.compile(
-    r"\bt3(?:_\w+)?\b|t3mcp|\bthreadId\b|(?-i:\bORB_DISPATCH\b)|\bamp(?:_\w+)?\b|['\"]T-|\bcli_runner\b"
+    r"(?<![A-Za-z0-9])(?:t3|amp)(?:_\w+)?\b|\b(?:t3|amp|cli)runner\b|['\"]cli['\"]"
+    r"|t3mcp|\bthreadId\b|(?-i:\bORB_DISPATCH\b)|['\"]T-|\bcli_runner\b"
     r"|\bcodex(?:\s+|['\"]\s*,\s*['\"])exec\b|\b(?:claude|pi)(?:\s+|['\"]\s*,\s*['\"])-p\b",
     re.IGNORECASE,
 )
@@ -23,7 +24,8 @@ def added_backend_names(root):
     base = git(root, "merge-base", "origin/main", "HEAD").decode().strip()
     diff = git(root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
                "--no-prefix", "--no-relative", "--text", "--unified=0", "--inter-hunk-context=0", base,
-               "--", *DIRS, *(f":(exclude)coordinator/bin/{name}" for name in ADAPTERS))
+               "--", *DIRS, ":(exclude,glob,icase)**/*.md",
+               *(f":(exclude)coordinator/bin/{name}" for name in ADAPTERS))
     sites = []
     path, number = "", 0
     for line in diff.decode(errors="replace").split("\n"):
@@ -60,6 +62,7 @@ class CoreNamesTests(unittest.TestCase):
 
             for name in ADAPTERS:
                 core.with_name(name).write_text('read = "t3_thread_read"\n')
+            core.with_name("README.MD").write_text("Run T3 through the CLI.\n")
             git(root, "add", ".")
             self.assertEqual(added_backend_names(root), [])
 
@@ -69,11 +72,17 @@ class CoreNamesTests(unittest.TestCase):
             core.write_text('read = "t3_thread_read"\n')
             new_file = root / "coordinator/overnight/new core.py"
             new_file.parent.mkdir()
-            new_file.write_text('backend = "amp"\ndispatch = ["codex", "exec"]\n')
+            new_file.write_text('backend = "cli"\nuse = is_amp_thread(handle)\n'
+                                'runner = T3Runner(config)\nlocal = CliRunner(config)\n'
+                                'fallback = "amp"\ndispatch = ["codex", "exec"]\n')
             git(root, "add", ".")
             self.assertEqual(added_backend_names(root), [
-                "coordinator/overnight/new core.py:1: amp",
-                'coordinator/overnight/new core.py:2: codex", "exec',
+                'coordinator/overnight/new core.py:1: "cli"',
+                "coordinator/overnight/new core.py:2: amp_thread",
+                "coordinator/overnight/new core.py:3: T3Runner",
+                "coordinator/overnight/new core.py:4: CliRunner",
+                "coordinator/overnight/new core.py:5: amp",
+                'coordinator/overnight/new core.py:6: codex", "exec',
             ])
 
     def test_status_reads_keep_the_same_results_with_the_flag_off(self):
