@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as work:
         output = health.refusal_alarm(now)
         assert "ALARM: refusal drive log unreadable" in output, output
         assert "ALARM: refusal journal unreadable" in output, output
-        assert "checked base changed (4 refusals)" in output, output
+        assert "checked base changed (4 in 30 min, 4 in episode)" in output, output
         print(output)
         with patch.dict(health.os.environ, {"COORD_REFUSAL_SPIKES": "off"}), \
                 patch.object(health, "read_journal", side_effect=AssertionError("read while disabled")):
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as work:
 PY
 ```
 
-The probe printed `ALARM: refusal drive log unreadable`, `ALARM: refusal journal unreadable`, a `checked base changed (4 refusals)` alert and `PASS refusal spike off`.
+The probe printed `ALARM: refusal drive log unreadable`, `ALARM: refusal journal unreadable`, a `checked base changed (4 in 30 min, 4 in episode)` alert and `PASS refusal spike off`.
 
 ## Full check control
 
@@ -121,3 +121,8 @@ with TemporaryDirectory() as home, patch.dict(health.os.environ, {"HOME": home, 
     print("PASS diagnostic leaves the journal untouched")
 PY
 ```
+
+
+## Refill input and current-window output
+
+On the previous detector, the new dispatch-only case returned an empty alert and the current-window case raised KeyError for window_count. The command above ran the four tests and reproduced both errors before the fixes. After the fixes all four tests passed. The dispatch-only alert names four refs from example/other. The sustained merge case reports 12 in the current window and 21 in the episode. It retains #1729 in the episode references while the current window names #1737.
