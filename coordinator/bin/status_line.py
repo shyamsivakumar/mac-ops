@@ -57,7 +57,7 @@ def read_journal(journal_dir, cutoff, now):
             continue
         try:
             with open(path, "rb") as fh:
-                for raw in fh:
+                for number, raw in enumerate(fh, 1):
                     if not raw.strip():
                         continue
                     try:
@@ -68,6 +68,7 @@ def read_journal(journal_dir, cutoff, now):
                     if ts is None or not isinstance(row.get("event"), str) or not row["event"]:
                         unreadable += 1
                     elif cutoff <= ts <= now:
+                        row["row_id"] = f"{os.path.basename(path)}:{number}"
                         rows.append((ts, row))
         except OSError:
             unreadable += 1
@@ -116,17 +117,50 @@ def summarize(journal_dir, blocked_file, now=None, hours=24.0, stall_minutes=120
     if waiting:
         item_id, since = min(waiting.items(), key=lambda kv: (kv[1], kv[0]))
         oldest = {"id": " ".join(item_id.split()), "age_minutes": max(0, int((now - since) // 60))}
-    return {"merges": len(merges), "open_prs_at_gate": len(at_gate), "round_cap_prs": len(round_cap),
+    result = {"merges": len(merges), "open_prs_at_gate": len(at_gate), "round_cap_prs": len(round_cap),
             "stalled_attempts": len(stalled | aged), "blocked_providers": count_blocked_providers(blocked_file, now),
             "oldest_waiting_on_shyam": oldest, "unreadable_lines": unreadable}
+
+
+    if os.environ.get("COORD_LEARNER") != "off":
+        receipt = next((r["data"] for r in reversed(rows) if r["event"] == "learner_tick"
+                        and now - r["ts"] < 1800 and isinstance(r.get("data"), dict)), {})
+        findings = receipt.get("findings")
+        if isinstance(findings, list):
+            for finding in findings:
+                if not isinstance(finding, dict):
+                    continue
+                if finding.get("query") == "top_lever":
+                    result["learner_score" if finding.get("checked") else "learner_lever"] = finding
+                if finding.get("query") == "liveness":
+                    result["learner_liveness"] = finding.get("predicted", {})
+    return result
+
+
+def learner_notice(status):
+    finding = status.get("learner_lever") or {}
+    lever, refs = finding.get("lever"), finding.get("frees")
+    if not isinstance(lever, str) or not isinstance(refs, list):
+        return ""
+    tickets = ", ".join(ref for ref in refs if isinstance(ref, str))
+    text = f"{lever} could free {tickets}" if tickets else ""
+    predicted = finding.get("predicted")
+    if text and isinstance(predicted, dict) and type(predicted.get("change")) is int and predicted["change"] < 0:
+        text += f". Expected {abs(predicted['change'])} fewer idle builders while tickets are blocked"
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 def format_line(s):
     o = s["oldest_waiting_on_shyam"]
     hrs, rem = divmod(o["age_minutes"], 60) if o else (0, 0)
     age = f"{rem}m" if not hrs else (f"{hrs}h{rem}m" if rem else f"{hrs}h")
     wait = "none" if o is None else f"{o['id']}({age})"
-    return (f"merges={s['merges']} gate={s['open_prs_at_gate']} round_cap={s['round_cap_prs']} "
+    line = (f"merges={s['merges']} gate={s['open_prs_at_gate']} round_cap={s['round_cap_prs']} "
             f"stalled={s['stalled_attempts']} blocked={s['blocked_providers']} waiting_shyam={wait} unreadable={s['unreadable_lines']}")
+    if notice := learner_notice(s):
+        line += f" learner={notice}"
+    if overdue := s.get("learner_liveness"):
+        line += f" liveness_violations={overdue.get('violations', 0)}"
+    return line
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="One-line factory status from the last 24 h of journal.")

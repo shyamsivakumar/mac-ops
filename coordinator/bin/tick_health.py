@@ -16,7 +16,7 @@ import time
 import journal
 import learner
 from coord_logs import redact
-from status_line import read_journal
+from status_line import learner_notice, read_journal
 
 TICK_JOB = "dev.coordinator.tick"
 HOLD_REASONS = ("loop code hold", "prompt hold")
@@ -404,7 +404,8 @@ def drive_refusals(lines, *, captured_at, cutoff):
             following = stamp
             if stamp.timestamp() <= cutoff:
                 break
-            rows.extend(dict(row, ts=stamp.timestamp()) for row in pending)
+            rows.extend(dict(row, ts=stamp.timestamp(), row_id=f"drive.log:{int(stamp.timestamp())}:{index}")
+                        for index, row in enumerate(pending))
             pending.clear()
             continue
         if match := DRIVE_LOAD.search(line):
@@ -440,7 +441,7 @@ def dispatch_refusals(lines):
             except (ValueError, OverflowError, OSError):
                 continue
             yield {"event": "refused", "ts": ts, "repo": repo, "ticket": number,
-                   "data": {"reason": redact(reason)}}
+                   "row_id": f"dispatch.log:{stamp}:{repo}#{number}", "data": {"reason": redact(reason)}}
 
 
 def refusal_spikes(rows, *, now=None):
@@ -488,7 +489,28 @@ def learner_record(rows, now, directory):
         if any(r["event"] == "learner_tick" and (r.get("data") or {}).get("boundary") == boundary
                for r in recorded if isinstance(r.get("data"), dict)):
             return
-        journal.emit("learner_tick", "tick_health", boundary=boundary, findings=learner.tick(rows, now=now))
+        findings = learner.tick(rows, now=now)
+        if journal.emit("learner_tick", "tick_health", boundary=boundary, findings=findings) is None:
+            raise OSError("learner tick journal append failed")
+        return findings
+
+
+def learner_notification(findings):
+    card_id = "learner-fast-speed"
+    suggestion = next((f for f in findings if f["query"] == "top_lever" and f["checked"] is None), None)
+    notice = learner_notice({"learner_lever": suggestion})
+    args = [sys.executable, str(Path(__file__).with_name("board.py"))]
+    if notice:
+        card = {"id": card_id, "owner": "shyam", "group": "Coordinator", "kind": "info", "title": notice}
+        args.extend(("raise", json.dumps(card)))
+    else:
+        args.extend(("remove", card_id))
+    try:
+        if subprocess.run(args, capture_output=True, timeout=5).returncode == 0:
+            return ""
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "ALARM: learner notification could not be written"
 
 
 def refusal_alarm(now=None, *, scheduled=False):
@@ -521,7 +543,14 @@ def refusal_alarm(now=None, *, scheduled=False):
         warnings.append("ALARM: refusal journal unreadable")
     if record:
         try:
-            learner_record([*rows, *log_rows], now, directory)
+            findings = learner_record([*rows, *log_rows], now, directory)
+            if findings is not None:
+                last = next((r["data"].get("findings", []) for r in reversed(rows)
+                             if r["event"] == "learner_tick" and isinstance(r.get("data"), dict)), [])
+                if any(isinstance(f, dict) and f.get("query") == "top_lever" and f.get("checked") is None
+                       for f in [*findings, *(last if isinstance(last, list) else [])]):
+                    if notification := learner_notification(findings):
+                        warnings.append(notification)
         except OSError:
             warnings.append("ALARM: learner tick could not be recorded")
     alerts = [
