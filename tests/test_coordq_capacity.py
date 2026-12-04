@@ -868,3 +868,64 @@ class QueueCrashSafetyTests(unittest.TestCase):
                 self.q.cmd_dispatch(argparse.Namespace(dry_run=False))
             call.assert_not_called()
             self.assertTrue(self.stopped())
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_api_floor_priority,
+        case_capacity_15_agents,
+        case_coord_tick_budget_proof,
+        case_coord_tick_fallback_proof,
+        case_coordq_action_key,
+        case_coordq_dynamic_load_proof,
+        case_coordq_explicit_model_proof,
+        case_coordq_message_dedupe,
+        case_coordq_rate_limit,
+        case_coordq_runner_launch,
+        case_coordq_runner_reads,
+        case_coordq_start_not_blocked_proof,
+        case_coordq_t3_board,
+        case_dispatch_pass_bounded,
+        case_gh_read_helper_coordq_proof,
+        case_insufficient_balance_block,
+        case_morph_daily_limit_learned,
+        case_morph_minute_only,
+        case_neon_uncapped,
+        case_quota_record_proof,
+        case_refusal_spike_detector,
+        case_start_lock_replay,
+        case_tick_dead_page_proof,
+        case_tick_health,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "CoordqDomainTests",
+        [
+            case_api_floor_priority,
+            case_capacity_15_agents,
+            case_coord_tick_budget_proof,
+            case_coord_tick_fallback_proof,
+            case_coordq_action_key,
+            case_coordq_dynamic_load_proof,
+            case_coordq_explicit_model_proof,
+            case_coordq_message_dedupe,
+            case_coordq_rate_limit,
+            case_coordq_runner_launch,
+            case_coordq_runner_reads,
+            case_coordq_start_not_blocked_proof,
+            case_coordq_t3_board,
+            case_dispatch_pass_bounded,
+            case_gh_read_helper_coordq_proof,
+            case_insufficient_balance_block,
+            case_morph_daily_limit_learned,
+            case_morph_minute_only,
+            case_neon_uncapped,
+            case_quota_record_proof,
+            case_refusal_spike_detector,
+            case_start_lock_replay,
+            case_tick_dead_page_proof,
+            case_tick_health,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
