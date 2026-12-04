@@ -46,14 +46,13 @@ class CoordTickFallbackProofTests(unittest.TestCase):
     def test_plist_preserves_primary_model_and_adds_verified_fallback_list(self):
         plist = ROOT / "coordinator/launchd/dev.coordinator.tick.plist"
         env = plistlib.loads(plist.read_bytes())["EnvironmentVariables"]
-        self.assertEqual(env["COORD_TICK_MODEL"], "morph/morph-dsv41flash")
+        self.assertEqual(env["COORD_TICK_MODEL"], "antigravity-acp/gemini-4-neon")
         self.assertEqual(
             env["COORD_TICK_MODELS"].split(","),
             [
-                "morph/morph-dsv41flash",
-                "morph/morph-dsv41flash-1017",
-                "morph/morph-kimik31",
+                "antigravity-acp/gemini-4-neon",
                 "claude-team/claude-sonnet-5-5",
+                "cursor-acp/gemini-4-neon",
                 "cursor-acp/default",
             ],
         )
