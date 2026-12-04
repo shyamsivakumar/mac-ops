@@ -339,7 +339,7 @@ class StartTest(unittest.TestCase):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     started = self.start(**kwargs)
-                self.assertEqual(started["builderAlias"], "router")
+                self.assertEqual(started["builderAlias"], "neon")
                 if notice is not None:
                     self.assertIn(notice, err.getvalue())
 
