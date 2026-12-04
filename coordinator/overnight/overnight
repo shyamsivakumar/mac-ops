@@ -169,6 +169,7 @@ from tick_health import finished_ticks, tick_alarm
 import alarms
 import gh_gateway
 import orb_bridge
+import queue_file
 import stall
 from tickets_config import load as load_tickets, path as config_path
 
@@ -3049,9 +3050,6 @@ COORDQ_DIR = os.environ.get(
 # "gate:<repo>#<pull request>:<head sha>", so the receipt names the head
 # the gate looked at.
 RECEIPTS_FILE = "dispatch-receipts.json"
-# The queue's own file. It names every head a gate was queued for, so the
-# coordinator never gates one head twice.
-QUEUE_FILE = "queue.json"
 # The board key in a thread's title. The builder threads are titled
 # "<key> · <title>", so the key says which ticket a live thread owns.
 THREAD_KEY = re.compile(r"^([A-Za-z]{2,5}-\d+)\s*[·:\-]")
@@ -3519,7 +3517,6 @@ def read_queue_state() -> dict:
     so a head in it is a head the coordinator must not gate a second time.
     It names every ticket it holds too, so the coordinator does not start
     a ticket that is already on its way."""
-    path = Path(COORDQ_DIR) / QUEUE_FILE
     state: dict = {
         "gatedHeads": set(),
         "queuedTickets": set(),
@@ -3528,22 +3525,34 @@ def read_queue_state() -> dict:
         "unresolvedProofHeads": set(),
         "error": "",
     }
+    queue_path = Path(COORDQ_DIR) / queue_file._QUEUE_FILE
+
+    def refuse_backup(reason):
+        raise queue_file.Unreadable(reason)
+
     try:
-        data = json.loads(path.read_text())
+        snapshot = queue_file.load(queue_path.parent)
+        if isinstance(snapshot, queue_file.Unreadable):
+            state["error"] = f"the queue {queue_path} could not be read: {snapshot}"
+            legacy = queue_file.load_for_dispatch(queue_path.parent, refuse_backup)
+            if not isinstance(legacy, dict) or "items" in legacy:
+                return state
+            metadata = {key: legacy[key] for key in ("gatedHeads", "fixedHeads", "scopeHeads", "proofHeads")
+                        if isinstance(legacy.get(key), dict)}
+            if not metadata:
+                return state
+            snapshot = queue_file.Queue(queue_path.parent, {"items": [], **metadata})
+            state["error"] = ""
+        elif snapshot.data == {"items": []} and queue_file.load_for_dispatch(queue_path.parent, refuse_backup) != snapshot.data:
+            raise queue_file.Unreadable("queue is missing or changed during read")
     except (OSError, ValueError) as exc:
-        state["error"] = f"the queue {path} could not be read: {exc}"
+        if not state["error"]:
+            state["error"] = f"the queue {queue_path} could not be read: {exc}"
         return state
-    if not isinstance(data, dict):
-        state["error"] = f"the queue {path} is not a mapping"
-        return state
-    heads = data.get("gatedHeads")
-    if isinstance(heads, dict):
-        state["gatedHeads"] = {str(key) for key in heads}
-    for item in data.get("items") or []:
-        if not isinstance(item, dict):
-            continue
-        args = item.get("args") or {}
-        request_id = str(args.get("clientRequestId") or "")
+    data = snapshot.data
+    state["gatedHeads"] = set(snapshot.gated_heads)
+    for item in snapshot.items:
+        request_id = str(item.get("args", {}).get("clientRequestId") or "")
         if request_id.startswith("ticket:"):
             state["queuedTickets"].add(request_id)
     fixed = data.get("fixedHeads")
