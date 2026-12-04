@@ -3134,9 +3134,8 @@ def cmd_size(a):
         if numbers["files"] > cap_files:
             problems.append(f"over the cap: {numbers['files']} code files, cap {cap_files}")
     edited = [name for name in edited_proof_or_test(files, cap_lines) if name != proof_path]
-    if edited:
-        named = ticket_scope_files(repo, a.issue) if strict else set()
-        problems += [f"edited an existing proof or test: {name}" for name in edited if name not in named]
+    named = ticket_scope_files(repo, a.issue) if edited else set()  # read the ticket only when a scoped edit could matter
+    problems += [f"edited an existing proof or test: {name}" for name in edited if name not in named]
     if problems:
         die("\n".join(problems), 1)
 
