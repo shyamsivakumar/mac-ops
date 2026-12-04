@@ -56,6 +56,48 @@ The first missing-stage refusal was recorded at 19:22:39. The first tick after i
 
 ## Red and green
 
-`python3 -m unittest tests.test_refusal_spike_detector` on base `d7580443879e23763bc782117c5cc5595e7fab2b` exited 1 with `ModuleNotFoundError: No module named 'tests.test_refusal_spike_detector'`. The same command on the change ran 6 tests and printed `OK`.
+`python3 -m unittest tests.test_refusal_spike_detector` on base `d7580443879e23763bc782117c5cc5595e7fab2b` exited 1 with `ModuleNotFoundError: No module named 'tests.test_refusal_spike_detector'`. The same command on the change ran 2 tests, including six threshold cases, and printed `OK`.
 
 Owner-board delivery, GitHub auto-fixes, learner ingestion and the STATUS display are unverified in this part. The replay uses the same detector as the tick diagnostic. It performs no writes to active issues, claims or boards.
+
+## Input failure and rollback
+
+The isolated probe uses a directory in place of the drive log and a journal with one invalid byte row followed by four valid refusals. The result preserves the valid alert and reports both input failures. With the off switch set, the probe rejects any journal read.
+
+```sh
+PYTHONPATH=coordinator/bin python3 - <<'PY'
+import json
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import tick_health as health
+
+with tempfile.TemporaryDirectory() as work:
+    home = Path(work)
+    (home / health.DRIVE_LOG).mkdir(parents=True)
+    now = time.time()
+    journal = home / time.strftime("events-%Y-%m.jsonl", time.gmtime(now))
+    rows = [{"ts": now, "event": "refused", "pr": n, "repo": "shyamsivakumar/mac-ops",
+             "data": {"reason": "checked base changed"}} for n in range(1737, 1741)]
+    journal.write_bytes(b"\xff\n" + b"".join(json.dumps(r).encode() + b"\n" for r in rows))
+    with patch.object(Path, "home", return_value=home), \
+            patch.dict(health.os.environ, {"COORD_JOURNAL_DIR": work, "COORD_REFUSAL_SPIKES": ""}):
+        output = health.refusal_alarm(now)
+        assert "ALARM: refusal drive log unreadable" in output, output
+        assert "ALARM: refusal journal unreadable" in output, output
+        assert "checked base changed (4 refusals)" in output, output
+        print(output)
+        with patch.dict(health.os.environ, {"COORD_REFUSAL_SPIKES": "off"}), \
+                patch.object(health, "read_journal", side_effect=AssertionError("read while disabled")):
+            assert health.refusal_alarm(now) == ""
+            print("PASS refusal spike off")
+PY
+```
+
+The probe printed `ALARM: refusal drive log unreadable`, `ALARM: refusal journal unreadable`, a `checked base changed (4 refusals)` alert and `PASS refusal spike off`.
+
+## Full check control
+
+The full fast-check on detached `origin/main` at `d7580443879e23763bc782117c5cc5595e7fab2b` exited 1. Its test isolation check recorded `the run needed a call the fake gh does not answer: api repos/shyamsivakumar/alpha-agent/issues/501`. The isolated existing `HarnessSpeedRulesSlice2ProofTests.test_ticket_check_body_and_cmd_size_product_guidance_vs_mac_ops_strict` case on that checkout recorded unhandled reads for issues 501, 502 and 503. PR #1827 added the unconditional issue scope read to `ticket size`.

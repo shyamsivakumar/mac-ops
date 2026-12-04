@@ -14,6 +14,7 @@ import time
 
 import journal
 from coord_logs import redact
+from status_line import read_journal
 
 TICK_JOB = "dev.coordinator.tick"
 HOLD_REASONS = ("loop code hold", "prompt hold")
@@ -470,8 +471,9 @@ def refusal_alarm(now=None):
         pass
     except OSError:
         warning = "ALARM: refusal drive log unreadable"
-    alerts = refusal_spikes(chain(drive, journal.recent_rows(now)), now=now)
-    return "\n".join(filter(None, [warning, *(
+    rows, unreadable = read_journal(journal.journal_dir(), now - REFUSAL_HISTORY, now)
+    alerts = refusal_spikes(chain(drive, rows), now=now)
+    return "\n".join(filter(None, [warning, "ALARM: refusal journal unreadable" if unreadable else "", *(
         f"ALARM: refusal spike: {hit['reason']} ({hit['count']} refusals): {', '.join(hit['tickets'])}"
         for hit in alerts
     )]))
