@@ -674,6 +674,9 @@ def split_cells(line):
         inner = inner[:-1]
     return [cell.strip().replace("\\|", "|") for cell in PIPE_SPLIT.split(inner)]
 
+# #1782 folded the timed header into PROOF_HEADERS; lane_driver still names the revert set (main crash 2026-12-04).
+REVERT_PROOF_HEADERS = PROOF_HEADERS
+
 
 def proof_rows(text, *, headers=PROOF_HEADERS):
     """Every check the proof file lists, with the result it recorded.
