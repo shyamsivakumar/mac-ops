@@ -87,3 +87,42 @@ class LaneWatchRunnerTest(unittest.TestCase):
             "items": [{"type": "assistant_message", "runId": f"run-{handle}", "position": 1,
                        "text": f"VERDICT: {self.canary.known[int(handle)]}"}],
         }))
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_background_wake_resend_proof,
+        case_dirty_primary_fence_proof,
+        case_floor_wake_proof,
+        case_gated_autocontinue_proof,
+        case_lane_close_product_scope_proof,
+        case_lane_dead_fix_runner,
+        case_lane_decision_queue_proof,
+        case_lane_decisions_board,
+        case_lane_duplicate_suppression,
+        case_lane_resend_and_floor_proof,
+        case_lane_snapshot_tolerance,
+        case_lane_true_journal_switch_proof,
+        case_two_lanes_proof,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "LaneDomainTests",
+        [
+            case_background_wake_resend_proof,
+            case_dirty_primary_fence_proof,
+            case_floor_wake_proof,
+            case_gated_autocontinue_proof,
+            case_lane_close_product_scope_proof,
+            case_lane_dead_fix_runner,
+            case_lane_decision_queue_proof,
+            case_lane_decisions_board,
+            case_lane_duplicate_suppression,
+            case_lane_resend_and_floor_proof,
+            case_lane_snapshot_tolerance,
+            case_lane_true_journal_switch_proof,
+            case_two_lanes_proof,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
