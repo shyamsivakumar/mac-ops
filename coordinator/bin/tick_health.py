@@ -3,8 +3,10 @@ import math
 import os
 from pathlib import Path
 import re
+from signal import SIGKILL
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 import journal
@@ -419,3 +421,74 @@ def merge_health_tick(rows, *, head, selftest, journal_write, pending, load):
     if unreadable:
         journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable)
     return {"event": "merge_health_tick", "ts": time.time(), "head": head, "data": signals}
+
+
+def attribute_selftest_failure(checkout, baseline, head, failure):
+    if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (baseline, head)):
+        return None
+    observed = re.fullmatch(r"FAIL ([a-z][a-z0-9-]*): [^\r\n]+", failure) if isinstance(failure, str) else None
+    if observed is None or not isinstance(checkout, (str, os.PathLike)):
+        return None
+    checkout = Path(checkout)
+    if not checkout.is_absolute() or not checkout.is_dir() or baseline == head:
+        return None
+    with TemporaryDirectory(prefix="mac-ops-selftest-replay-") as directory:
+        scratch = Path(directory).resolve()
+        source = scratch / "checkout"
+        env = {
+            "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(scratch), "TMPDIR": str(scratch), "LANG": "C",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
+        }
+        profile = f"""(version 1)(allow default)(deny network*)
+(deny file-read-data (subpath {json.dumps(str(Path.home().resolve()))})
+  (subpath "/private/tmp") (subpath "/private/var/folders"))
+(allow file-read-data (subpath {json.dumps(str(scratch))}))
+(deny file-read-data (regex #"/[.]env([./]|$)"))
+(deny file-write*)(allow file-write* (subpath {json.dumps(str(scratch))}))
+(deny file-write* (subpath {json.dumps(str(source))}))"""
+        expected_pass = f"PASS {observed[1]}"
+        expected_fail = f"FAIL {observed[1]}:"
+        deadline = time.monotonic() + 240
+
+        def git(*args, cwd=source):
+            return subprocess.check_output(["git", *args], cwd=cwd, env=env, stderr=subprocess.PIPE,
+                                           text=True, timeout=20).splitlines()
+
+        try:
+            chain = git("rev-list", "--first-parent", "--max-count=5", head, cwd=checkout)
+            if baseline not in chain:
+                return None
+            git("clone", "--quiet", "--local", "--no-checkout", "--no-hardlinks", "--no-tags",
+                "--", str(checkout), str(source), cwd=scratch)
+            culprit = None
+            for revision in chain[:chain.index(baseline) + 1]:
+                git("checkout", "--quiet", "--detach", revision)
+                home = scratch / revision
+                home.mkdir()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                with subprocess.Popen(
+                    ["/usr/bin/sandbox-exec", "-p", profile, sys.executable,
+                     str(source / "coordinator/overnight/overnight"), "selftest"],
+                    cwd=source, env={**env, "HOME": str(home), "TMPDIR": str(home),
+                                     "COORDINATOR_TEST_ISOLATION_DIR": str(home / "isolation")},
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+                ) as replay:
+                    try:
+                        output, _ = replay.communicate(timeout=min(remaining, 90))
+                    except subprocess.TimeoutExpired:
+                        os.killpg(replay.pid, SIGKILL)
+                        raise
+                rows = [line for line in output.splitlines() if line == expected_pass or line.startswith(expected_fail)]
+                if len(rows) != 1 or replay.returncode not in (0, 1):
+                    return None
+                if rows[0] == expected_pass:
+                    return culprit
+                if replay.returncode != 1 or rows[0] != failure:
+                    return None
+                culprit = revision
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return None
+    return None
