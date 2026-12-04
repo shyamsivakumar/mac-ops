@@ -310,7 +310,7 @@ def live_log_counts(isolation):
 MIN_TESTS = 150
 
 
-HEAVY_MODULES = ("tests.test_install_coordinator", "tests.test_lane_watch_runner",
+HEAVY_MODULES = ("tests.test_install_deny_rules", "tests.test_lane_watch_runner",
                  "tests.test_merge_watch", "tests.test_coordq_capacity",
                  "tests.test_runner_ticket", "tests.test_supervisor_events_proof",
                  "tests.test_close_check", "tests.test_gate_trust",
