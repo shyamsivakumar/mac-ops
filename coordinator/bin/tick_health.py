@@ -757,17 +757,25 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
     if journal.installation_receipt() != receipt:
         return
     cutoff = max(installed, last["ts"] if last else now - 1800)
-    rows, unreadable = read_journal(journal.journal_dir(), cutoff, now)
-    pending = {
-        "gate_runs": any(row["event"] == "gate_queued" for row in rows),
-        "builder_starts": any(row["event"] == "enqueued" and row.get("kind") == "build" for row in rows),
-    }
+    rows, unreadable = read_journal(journal.journal_dir(), min(cutoff, now - 5400), now)
+    gate_waiting, builder_waiting = {}, {}
+    for row in rows:
+        event = row["event"]
+        if event in ("gate_queued", "gate_verdict", "merged", "merged_outside_lane") or (
+            event == "dropped" and row.get("kind") == "gate"
+        ):
+            key = tuple(str(row.get(field)) for field in ("repo", "pr", "head"))
+            gate_waiting[key] = event == "gate_queued"
+        elif row.get("kind") == "build" and event in ("enqueued", "launched", "dropped"):
+            builder_waiting[str(row.get("item"))] = event == "enqueued"
+    pending = {} if unreadable else {"gate_runs": any(gate_waiting.values()),
+                                      "builder_starts": any(builder_waiting.values())}
     probe = journal.emit("merge_health_probe", "tick_health", repo=HEAL_REPO, head=head)
     try:
         load = os.getloadavg()[2]
     except OSError:
         load = None
-    sample = merge_health_tick(None if unreadable else rows, head=head, selftest=selftest,
+    sample = merge_health_tick([row for row in rows if row["ts"] >= cutoff], head=head, selftest=selftest,
                                journal_write=bool(probe) and not probe.get("spooled"),
                                pending=pending, load=load, reported=reported)
     sample["ts"] = now
@@ -780,26 +788,41 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
         green = head
     elif green == head and selftest == "FAIL":
         green = window_green
-    alarm = state.get("alarm") if same_head else None
-    if observing and baseline:
+    settled = state.get("healed")
+    repair = state.get("repair")
+    reconciling = repair is not None
+    regressions = []
+    if observing and baseline and settled != head:
         window = {"sha": head, "parent": baseline["head"], "ts": samples[0]["ts"]}
-        regressions = post_merge_watch([baseline, *samples], window)
-        if regressions and state.get("healed") != head:
-            ident = f"merge-health-{head[:12]}-MO-1741"
-            regression = next((r for r in regressions if r["signal"] == "selftest"), None)
-            culprit = attribute_selftest_failure(checkout, window_green, head, failure) if regression and failure else None
-            if culprit and revert_merge(HEAL_REPO, culprit, signal=regression["signal"],
-                                        before=regression["before"], after=regression["after"], observed_head=head):
-                state["healed"] = head
-                if alarm and publish_card(ident, "remove") == "wrote":
-                    alarm = False
-            elif not alarm:
-                signals = ", ".join(r["signal"] for r in regressions)
-                item = {"id": ident, "group": "Coordinator", "kind": "action",
-                        "title": f"Merge health needs review for {head[:12]}", "why": signals}
-                if publish_card(ident, "raise", item) == "wrote":
-                    alarm = True
-                    journal.emit("merge_health_needs_review", "tick_health", repo=HEAL_REPO, head=head, signals=signals)
-    hourly_selftest.save(path, dict(last=sample, baseline=baseline, samples=samples,
-                                     green=green, window_green=window_green, reported=reported,
-                                     alarm=alarm, healed=state.get("healed")))
+        before = baseline
+        if window_green and failure:
+            before = {**baseline, "data": {**baseline["data"], "selftest": True}}
+        regressions = post_merge_watch([before, *samples], window)
+        if repair is None and failure and any(r["signal"] == "selftest" for r in regressions):
+            culprit = attribute_selftest_failure(checkout, window_green, head, failure)
+            if culprit:
+                repair = {"merge": culprit, "observed_head": head}
+    updated = dict(last=sample, baseline=baseline, samples=samples, green=green,
+                   window_green=window_green, reported=reported, repair=repair,
+                   alarm=state.get("alarm") if same_head else None, healed=settled)
+    if repair:
+        if not reconciling:
+            hourly_selftest.save(path, updated)
+        observed = repair["observed_head"]
+        if revert_merge(HEAL_REPO, repair["merge"], signal="selftest", before=True, after=False, observed_head=observed):
+            updated.update(repair=None, healed=observed)
+            if reconciling and publish_card(f"merge-health-{observed[:12]}-MO-1741", "remove") == "wrote" and observed == head:
+                updated["alarm"] = False
+        elif reconciling:
+            updated["repair"] = None
+            if observed == head and not regressions:
+                regressions = [{"signal": "selftest"}]
+    if regressions and updated["healed"] != head and not updated["alarm"]:
+        ident = f"merge-health-{head[:12]}-MO-1741"
+        signals = ", ".join(r["signal"] for r in regressions)
+        item = {"id": ident, "group": "Coordinator", "kind": "action",
+                "title": f"Merge health needs review for {head[:12]}", "why": signals}
+        if publish_card(ident, "raise", item) == "wrote":
+            updated["alarm"] = True
+            journal.emit("merge_health_needs_review", "tick_health", repo=HEAL_REPO, head=head, signals=signals)
+    hourly_selftest.save(path, updated)
