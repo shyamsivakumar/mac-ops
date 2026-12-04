@@ -982,13 +982,19 @@ _ORDER_RE = re.compile(r"(?i)\borders?\b")
 _NAMED_REFUSAL_RE = re.compile(
     r"(?i)\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b"
 )
+_STRICT_FIXTURE_ONLY_RE = re.compile(
+    r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )"
+    r"\b(?:fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?)\b"
+)
 _FIXTURE_ONLY_RE = re.compile(
     r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )"
     r"\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|"
     r"synthetic\s+(?:only\s+)?fixtures?|hand[-\s]+crafted\s+fixtures?)\b"
 )
 _TRADING_WAIVER_RE = re.compile(r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|-|:)[ \t]*(\S[^\n]*)$")
-_TRADING_WAIVER_TOPIC_RE = re.compile(r"(?i)\b(?:recorded|production(?:[-\s]+shaped)?|prod(?:[-\s]+shaped)?|end[-\s]+to[-\s]+end|e2e|trading[-\s]+path|posts?)\b")
+_TRADING_WAIVER_TOPIC_RE = re.compile(
+    r"(?i)\b(?:recorded|production[-\s]+shaped|prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e|trading[-\s]+path|golden[-\s]+path|order\s+replay)\b"
+)
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
 
@@ -1058,7 +1064,10 @@ def trading_readiness_gap(cfg, body, repo=None):
                     "that runs recorded production-shaped posts end to end to an order or named refusal (or an explicit `Waiver: <case> — <reason>`)")
         return ("trading-path ticket requires an Acceptance and proof item that runs recorded production-shaped posts end to end "
                 "to an order or named refusal (fixture-only proof is refused; or add an explicit `Waiver: <case> — <reason>`)")
-    if _FIXTURE_ONLY_RE.search(emp_norm):
+    emp_has_replay = all(
+        pat.search(emp_norm) for pat in (_RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE)
+    )
+    if _STRICT_FIXTURE_ONLY_RE.search(emp_norm) or (_FIXTURE_ONLY_RE.search(emp_norm) and not emp_has_replay):
         return ("trading-path ticket Empirical proof cannot be builder-written fixture-only; "
                 "include the recorded production-shaped end-to-end command to an order or named refusal")
     return None
@@ -1215,7 +1224,7 @@ def referencing_pulls(repo, number):
             "mergedAt": pull.get("merged_at"),
             "createdAt": pull.get("created_at"),
             "changedFiles": pull.get("changed_files"),
-            "partial": partial_claim(pull.get("body"), pull.get("title") or source.get("title") or "") is not None,
+            "partial": partial_close_left(pull.get("body"), pull.get("title") or source.get("title") or "") is not None,
         }
     return sorted(found.values(), key=lambda pull: pull["number"])
 

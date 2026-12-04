@@ -38,8 +38,14 @@ class PartialMergeIsNotDelivery(unittest.TestCase):
         self.assertEqual(ticket.pull_guard_reasons(REPO, {"number": 433, "comments": []}, notices), [])
         self.assertIn("merged PR #670 says Partial: yes; not treated as delivery", notices)
 
-    def test_full_merge_still_refuses(self):
+    def test_left_for_later_only_merge_lets_the_rest_start(self):
         self.pulls(BODY.replace("Partial: yes\n", ""))
+        self.assertEqual(ticket.pull_guard_reasons(REPO, {"number": 433, "comments": []}), [])
+
+    def test_full_merge_still_refuses(self):
+        self.pulls("Refs #433\n")
+        self.assertEqual(ticket.pull_guard_reasons(REPO, {"number": 433, "comments": []}), ["already merged via #670; close the issue"])
+        self.pulls("Refs #433\n\n## Left for later\nNone.\n")
         self.assertEqual(ticket.pull_guard_reasons(REPO, {"number": 433, "comments": []}), ["already merged via #670; close the issue"])
 
 

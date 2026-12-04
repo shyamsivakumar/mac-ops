@@ -301,6 +301,14 @@ class TradingPathReadinessTest(unittest.TestCase):
         ))
         self.assertIsNone(ticket.check_body(full_cfg, waived, [], repo="shyamsivakumar/alpha-agent"))
 
+        item = "Run recorded production-shaped posts end to end to an order or named refusal."
+        mixed = self._trading_body(
+            "- `bot1/executor.js`",
+            "- " + item,
+            item + " Run builder-written fixtures for boundary cases too.",
+        )
+        self.assertIsNone(ticket.trading_readiness_gap({}, mixed, repo="alpha-agent"))
+
     def test_refuses_fixture_only_and_incomplete_trading_tickets(self):
         full_cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
         cases = [
@@ -331,6 +339,12 @@ class TradingPathReadinessTest(unittest.TestCase):
             (
                 "unrelated_waiver_does_not_bypass",
                 "- Run builder-written fixtures.\n- Waiver: live broker fill — paper account only.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "unrelated_posts_waiver_does_not_bypass",
+                "- Run builder-written fixtures only.\n- Waiver: duplicate posts — deduplication is unchanged.",
                 None,
                 "fixture-only",
             ),
