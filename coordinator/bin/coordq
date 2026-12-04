@@ -581,7 +581,7 @@ def read_dead_gate(queue, key, *, persist=False):
         return None
     if orb_bridge.is_amp_thread(thread_id):
         return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "", timeout=T3MCP_TIMEOUT, persist=persist)
-    code, out = call("t3_thread_read", {"threadId": thread_id, "maxCharsPerItem": 20000})
+    code, out = LiveRunner(_read_transport, None).read(thread_id, maxCharsPerItem=20000)
     if not code:
         return (thread_id, json.loads(out))
     return (GATE_THREAD_MISSING, thread_id) if gate_thread_missing(out) else None
@@ -3724,7 +3724,7 @@ def runner_builder_models(repo, issue, pr, request_id=None):
 
 
 def builder_thread_for_key(key):
-    code, out = call("t3_thread_list", {"allProjects": True, "titleContains": f"{key} ·", "limit": 100})
+    code, out = LiveRunner(_read_transport, None).read(allProjects=True, titleContains=f"{key} ·", limit=100)
     if code:
         raise RuntimeError(f"cannot list the threads of {key}")
     threads = [t for t in json.loads(out).get("threads", [])
@@ -3782,7 +3782,7 @@ def read_builder_thread(thread_id):
     if is_orb and orb_bridge.on():
         model = orb_bridge.read_builder_model(thread_id)
     else:
-        code, out = call("t3_thread_read", {"threadId": thread_id, "limit": 1, "runLimit": 5})
+        code, out = LiveRunner(_read_transport, None).read(thread_id, limit=1, runLimit=5)
         if code:
             if not is_orb:
                 raise RuntimeError("cannot read builder run")
@@ -5875,7 +5875,7 @@ def cmd_fix(a):
     gate_thread = receipts.get(f"gate:{repo}#{number}:{head}")
     if not gate_thread:
         die(f"refused: no gate has looked at {repo}#{number} at {head}")
-    code, out = call("t3_thread_read", {"threadId": gate_thread, "maxCharsPerItem": 20000})
+    code, out = LiveRunner(_read_transport, None).read(gate_thread, maxCharsPerItem=20000)
     if code:
         die("refused: the gate thread could not be read")
     try:
