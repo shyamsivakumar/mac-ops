@@ -41,6 +41,12 @@ GITHUB_ORIGIN_RE = re.compile(r"^(?:https://(?:[^@/\s]+@)?|ssh://git@|git@)githu
 WORKERS = 8
 COMMIT_CACHE_TTL = 7 * 24 * 3600
 MISSING_COMMIT_TTL = 30 * 60
+# The inventory reuses a branch's PR list for this long. A removal never
+# does: it reads the list fresh before it acts.
+PR_CACHE_TTL = 60 * 60
+# The scheduled clean and the board scan share one lock and one interval, so
+# they often start together. The second waits for the first.
+LOCK_WAIT_SECONDS = 300
 # The scan runs its refreshes in threads over one shared cache object. Each
 # writer takes this lock around its mutation and save, so two evictions
 # cannot race: a later snapshot never drops an earlier eviction.
@@ -192,23 +198,28 @@ def detached_idle_seconds(path: Path) -> int | None:
 
 YOUNG_PR_SECONDS = 24 * 60 * 60
 PROTECTED_REASONS = {"main_checkout", "worktree_outside_scope", "t3_thread_unfinished", "process_cwd_inside", "worktree_locked"}
-process_cwd_cache: list[Path] = []
+process_cwd_cache: list[str] = []
 
 
-def process_cwds(*, refresh: bool = False) -> list[Path]:
+def process_cwds(*, refresh: bool = False) -> list[str]:
     if refresh or not process_cwd_cache:
         result = run(["lsof", "-d", "cwd", "-Fn"])
         if not result.stdout:
             raise SafetyError("process_cwd_unavailable")
-        fresh = [Path(line[1:]) for line in result.stdout.splitlines() if line.startswith("n/")]
+        fresh = [canonical(line[1:]) for line in result.stdout.splitlines() if line.startswith("n/")]
         process_cwd_cache[:] = fresh
         return fresh
     return process_cwd_cache
 
 
+def holds_cwd(path: Path, *, refresh: bool) -> bool:
+    target = canonical(path)
+    return any(holder == target or holder.startswith(target.rstrip(os.sep) + os.sep) for holder in process_cwds(refresh=refresh))
+
+
 def cwd_held(path: Path) -> bool:
     try:
-        return any(inside(holder, path) for holder in process_cwds(refresh=True))
+        return holds_cwd(path, refresh=True)
     except SafetyError:
         return True
 
@@ -387,6 +398,16 @@ class GitHub:
         self.repos: dict[str, str | None] = {}
         self.commits: dict[tuple[str, str], bool] = {}
         self.pull_requests: dict[tuple[str, str, str], list[dict[str, Any]] | None] = {}
+        self.pr_cache_path = cache_path.with_name("github-prs.json") if cache_path else None
+        self.pr_cache: dict[str, dict[str, Any]] = {}
+        if self.pr_cache_path:
+            try:
+                loaded = json.loads(self.pr_cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                self.pr_cache = {key: entry for key, entry in loaded.items()
+                                 if isinstance(entry, dict) and type(entry.get("at")) in (int, float) and isinstance(entry.get("prs"), list)}
 
     def repo(self, root: Path, *, refresh: bool = False) -> str | None:
         key = canonical(root)
@@ -465,6 +486,8 @@ class GitHub:
                 self.verified.pop(cache_key, None)
                 self.missing.pop(cache_key, None)
                 self.save_cache()
+            if not refresh:
+                return False
             raise SafetyError("command_unavailable:gh") from exc
         except SafetyError:
             self.commits[key] = False
@@ -501,6 +524,9 @@ class GitHub:
         self.missing = {key: stamp for key, stamp in self.missing.items() if now - MISSING_COMMIT_TTL < stamp <= now}
         try:
             atomic_write(self.cache_path, json.dumps({**self.verified, "missing": self.missing}, sort_keys=True))
+            if self.pr_cache_path:
+                self.pr_cache = {key: entry for key, entry in self.pr_cache.items() if now - PR_CACHE_TTL < entry["at"] <= now}
+                atomic_write(self.pr_cache_path, json.dumps(self.pr_cache, sort_keys=True))
         except OSError:
             if not self.cache_write_failed:
                 print("worktree-cleaner: could not write commit cache", file=sys.stderr)
@@ -511,6 +537,11 @@ class GitHub:
         key = (repo, owner, branch)
         if key in self.pull_requests and not refresh:
             return self.pull_requests[key]
+        cache_key = f"{repo}\t{branch}"
+        cached = self.pr_cache.get(cache_key)
+        if not refresh and cached and time.time() - PR_CACHE_TTL < cached["at"] <= time.time():
+            self.pull_requests[key] = cached["prs"]
+            return cached["prs"]
         try:
             result = run([
                 "gh", "pr", "list", "--repo", repo, "--head", branch,
@@ -526,6 +557,8 @@ class GitHub:
                 if not isinstance(value, list) or len(value) >= 1000 or any(not isinstance(row, dict) for row in value):
                     raise ValueError
                 self.pull_requests[key] = value
+                with VERIFIED_LOCK:
+                    self.pr_cache[cache_key] = {"at": time.time(), "prs": value}
             except (ValueError, json.JSONDecodeError):
                 self.pull_requests[key] = None
         return self.pull_requests[key]
@@ -585,7 +618,7 @@ def evaluate(repo_root: Path, record: dict[str, Any], code_root: Path, github: G
     if any(reason != "t3_thread_unfinished" for reason in reasons):
         result["reasons"] = reasons
         return result
-    if any(inside(holder, path) for holder in process_cwds(refresh=refresh and refresh_cwds)):
+    if holds_cwd(path, refresh=refresh and refresh_cwds):
         reasons.append("process_cwd_inside")
     if record.get("locked"):
         reasons.append("worktree_locked")
@@ -766,10 +799,15 @@ def cleaner_lock(state_root: Path):
         raise SafetyError("unsafe_lock_file")
     with lock_path.open("a+") as lock:
         os.chmod(lock_path, 0o600)
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise SafetyError("cleaner_already_running") from exc
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise SafetyError("cleaner_already_running") from exc
+                time.sleep(1)
         yield
 
 

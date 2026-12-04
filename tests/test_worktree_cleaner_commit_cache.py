@@ -105,3 +105,69 @@ class CommitCacheTests(unittest.TestCase):
                 release.set()
             self.assertTrue(first.result(timeout=5) and second.result(timeout=5))
         self.assertEqual(self.charged(), 1)
+
+    def test_inventory_timeout_leaves_commit_unverified(self):
+        def stalled(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, 30)
+
+        with patch.object(cleaner.gh_gateway, "_launch", return_value=stalled):
+            self.assertFalse(cleaner.GitHub(self.cache).commit_present(*KNOWN))
+            with self.assertRaisesRegex(cleaner.SafetyError, "command_unavailable:gh"):
+                cleaner.GitHub(self.cache).commit_present(*KNOWN, refresh=True)
+
+    def test_pr_lists_reused_across_scans_until_ttl(self):
+        calls = []
+
+        def gh(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps([{"number": 1, "state": "MERGED", "headRefName": argv[6]}]), "")
+
+        with patch.object(cleaner, "run", gh):
+            lists, counts = [], []
+            for refresh, step in ((False, 0), (False, 900), (True, 0), (False, cleaner.PR_CACHE_TTL)):
+                self.now += step
+                client = cleaner.GitHub(self.cache)
+                lists.append([client.prs("fixture/one", branch, refresh=refresh) for branch in ("a", "b")])
+                client.save_cache()
+                counts.append(len(calls) - sum(counts))
+        print(f"gh pr list calls per scan: {counts}")
+        self.assertEqual(counts, [2, 0, 2, 2])
+        self.assertEqual([[found[0]["headRefName"] for found in row] for row in lists], [["a", "b"]] * 4)
+
+
+class CleanerLockTests(unittest.TestCase):
+    def test_second_run_waits_for_the_first(self):
+        with TemporaryDirectory() as scratch, ExitStack() as stack:
+            root = Path(scratch)
+            stack.enter_context(cleaner.cleaner_lock(root))
+            def second_run():
+                with cleaner.cleaner_lock(root):
+                    pass
+
+            with ThreadPoolExecutor(1) as pool:
+                started = time.monotonic()
+                waiting = pool.submit(second_run)
+                time.sleep(0.3)
+                self.assertFalse(waiting.done())
+                stack.close()
+                waiting.result(timeout=5)
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_lock_still_refused_after_the_wait(self):
+        with TemporaryDirectory() as scratch, cleaner.cleaner_lock(Path(scratch)):
+            with patch.object(cleaner, "LOCK_WAIT_SECONDS", 0), self.assertRaisesRegex(cleaner.SafetyError, "cleaner_already_running"):
+                with cleaner.cleaner_lock(Path(scratch)):
+                    pass
+
+
+class ProcessCwdTests(unittest.TestCase):
+    def test_held_only_inside_the_worktree(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            for name in ("a/src", "wt", "wt2"):
+                (root / name).mkdir(parents=True)
+            listing = f"p1\nn{root}/a/src\np2\nn{root}/wt2\n"
+            with patch.object(cleaner, "run", return_value=subprocess.CompletedProcess([], 0, listing, "")):
+                cleaner.process_cwds(refresh=True)
+                held = [cleaner.holds_cwd(root / name, refresh=False) for name in ("a", "a/src", "wt", "wt2")]
+        self.assertEqual(held, [True, True, False, True])
