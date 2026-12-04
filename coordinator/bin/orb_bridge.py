@@ -186,13 +186,26 @@ def _placement_settings():
 
 
 def _ios_project(project, settings):
-    repos = settings.get("repos")
     project_id = project.get("id")
-    if not project_id or not isinstance(repos, dict):
+    if not isinstance(project_id, str) or not project_id:
         return None, None
-    return next(((repo, row) for repo, row in repos.items()
-                 if isinstance(row, dict) and row.get("projectId") == project_id
-                 and row.get("platform") == "ios"), (None, None))
+
+    def registered(repos):
+        return next(((repo, row) for repo, row in repos.items()
+                     if isinstance(row, dict) and row.get("projectId") == project_id
+                     and row.get("platform") == "ios"), None) if isinstance(repos, dict) else None
+
+    if current := registered(settings.get("repos")):
+        return current
+    if project_id.startswith("mcp:"):
+        try:
+            defaults = Path(__file__).resolve().parents[1] / "config/tickets.json"
+            known = registered(json.loads(defaults.read_text(encoding="utf-8"))["repos"])
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            known = None
+        if known:
+            return known[0], None
+    return None, None
 
 
 def _log_placement(where, reason):
@@ -209,8 +222,10 @@ def _log_placement(where, reason):
 def place(project, live_local, load, *, settings=None):
     overflow = "amp"
     settings = _placement_settings() if settings is None else settings
-    _, ios = _ios_project(project, settings)
-    if ios:
+    ios_repo, ios = _ios_project(project, settings)
+    if ios_repo:
+        if ios is None:
+            return _log_placement(None, "iOS launch settings unreadable")
         from route import place as route_place
 
         manifests = {overflow: {"workspace": "remote", "provider": "m1"}}
@@ -607,17 +622,21 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     if tool != "t3_thread_launch" or args.get("scratch") is True:
         return None
     project = project or {}
+    if not project.get("id") and args.get("projectId"):
+        project = {**project, "id": args["projectId"]}
     repo = (project.get("repositoryIdentity") or {}).get("displayName")
     values = [project.get(key) for key in ("id", "title", "workspaceRoot")] + [repo]
-    if project.get("id") != "mac-ops" and not any(values[1:]):
-        return 1, "orb dispatch cannot resolve the project identity; local start refused"
     settings = _placement_settings()
-    ios_repo, _ = _ios_project(project, settings)
+    ios_repo, ios = _ios_project(project, settings)
+    if not ios_repo and project.get("id") != "mac-ops" and not any(values[1:]):
+        return 1, "orb dispatch cannot resolve the project identity; local start refused"
     if not ios_repo and any(str(value).lower().split("/")[-1] in {name.lower() for name in LOCAL - {"mac-ops"}} for value in values if value):
         place(project, None, None)
         return None
     request = args.get("clientRequestId")
     job = "runner:" + sha256(request.encode("utf-8", "surrogatepass")).hexdigest() if isinstance(request, str) and request.strip() else None
+    pending_receipt = (1, "dispatch step timed out awaiting the M1 launch receipt")
+    known = None
     try:
         known = registry(strict=True)[1].get(job) if job else None
         if known is not None:
@@ -626,14 +645,17 @@ def call(tool, args, project=None, cwd=None, list_name=None):
             if known.get("state") != "retryable":
                 return orb.amp_launch_reply(job, provider_thread(job, known), args.get("projectId"))
     except orb.OrbError as error:
+        if ios_repo and known and known.get("state") == "starting":
+            return pending_receipt
         return 1, str(error)
     if ios_repo:
         repo = ios_repo
         if place(project, None, None, settings=settings) is None:
             import journal
 
-            journal.emit("refused", "orb_bridge", repo=repo, reason="ios_runner_unavailable")
-            return 1, "iOS job requires the M1 runner"
+            reason = "launch_settings_unreadable" if ios is None else "ios_runner_unavailable"
+            journal.emit("refused", "orb_bridge", repo=repo, reason=reason)
+            return 1, "cannot read repository launch settings" if ios is None else "iOS job requires the M1 runner"
     elif not eligible(project):
         return None
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
@@ -660,4 +682,9 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     try:
         return start_runner_job(managed, request, args, model, root, repo, sel)
     except orb.OrbError as error:
+        if ios_repo and managed and not isinstance(error, orb.LaunchRefused):
+            if str(error) == "iOS dispatch needs the M1 runner and an absolute checkout path":
+                remember(managed, args.get("projectId"), args.get("title"), "retryable")
+                return 1, str(error)
+            return pending_receipt
         return 1, "rate limit exceeded" if managed and isinstance(error, orb.RateLimited) else str(error)
