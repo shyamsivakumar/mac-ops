@@ -634,6 +634,26 @@ def gate_thread_missing(diagnostic):
     return coded(diagnostic)
 
 
+GATE_GONE_GRACE = 900
+
+
+def gone_gate_row(raw, data, now):
+    """`(row, stale)`: a head without a retry record whose Amp thread read as gone."""
+    state = gate_state(raw)
+    if state["at"] is not None:
+        return raw, False
+    row = raw if isinstance(raw, dict) else state
+    text = gate_report(data)
+    gone = (data.get("thread") or {}).get("status") == "preparing" and (
+        gate_thread_missing(text) or re.fullmatch(r"amp threads exited \d+", text))
+    since = row.get("goneAt")
+    if not gone:
+        return ({k: v for k, v in row.items() if k != "goneAt"}, False) if since is not None else (raw, False)
+    if isinstance(since, bool) or not isinstance(since, (int, float)):
+        return {**row, "goneAt": now}, False
+    return raw, now - since >= GATE_GONE_GRACE
+
+
 def read_dead_gate(queue, key, *, persist=False):
     """The recorded gate of a head and its thread read, or None when the head
     has no gate thread to judge. Read before any lock is taken.
@@ -5656,6 +5676,13 @@ def gatekeep_run(a, config, only):
                     if dead is None or state != gate_state(observed.get("gatedHeads", {}).get(key)):
                         continue
                     missing_thread = dead[0] is GATE_THREAD_MISSING
+                    if not missing_thread and key in heads:
+                        row, stale = gone_gate_row(heads[key], dead[1], time.time())
+                        if row is not heads[key] and not a.dry_run:
+                            heads[key] = row
+                            save(queue)
+                        if stale:
+                            missing_thread, dead = True, (GATE_THREAD_MISSING, dead[0])
                     if missing_thread:
                         # Lane-only receipts without a local row are out of scope.
                         if key not in heads:

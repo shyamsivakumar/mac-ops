@@ -81,3 +81,37 @@ class CheckRecordTests(unittest.TestCase):
             with patch.object(q.orb_bridge, "call") as call, patch.object(q.subprocess, "run", return_value=done):
                 q.t3_call("t3_thread_read", {"threadId": "thr_plain"})
                 call.assert_not_called()
+
+
+class GoneGateRowTests(unittest.TestCase):
+    GONE = ("amp threads exited 1", '{"code": "thread_not_found"}')
+
+    def read(self, text):
+        q = load_coordq()
+        return q, q.orb_bridge.thread_result("T-1", "preparing", text)
+
+    def test_gone_read_stamps_then_goes_stale_after_grace(self):
+        for raw in (7, {"id": 7, "retries": 0, "at": None, "givenUp": False}):
+            for text in self.GONE:
+                q, data = self.read(text)
+                row, stale = q.gone_gate_row(raw, data, 5000.0)
+                self.assertEqual((row["goneAt"], stale), (5000.0, False))
+                self.assertEqual(q.gone_gate_row(row, data, 5600.0), (row, False))
+                self.assertEqual(q.gone_gate_row(row, data, 5900.0), (row, True))
+
+    def test_recorded_retry_time_is_untouched(self):
+        q, data = self.read(self.GONE[0])
+        raw = {"id": 7, "retries": 1, "at": 1000.0, "givenUp": False}
+        row, stale = q.gone_gate_row(raw, data, 5000.0)
+        self.assertIs(row, raw)
+        self.assertFalse(stale)
+
+    def test_live_read_clears_goneat(self):
+        q = load_coordq()
+        live = q.orb_bridge.thread_result("T-1", "running")
+        raw = {"id": 7, "retries": 0, "at": None, "givenUp": False, "goneAt": 100.0}
+        row, stale = q.gone_gate_row(raw, live, 5000.0)
+        self.assertNotIn("goneAt", row)
+        self.assertFalse(stale)
+        plain = {"id": 7, "retries": 0, "at": None, "givenUp": False}
+        self.assertIs(q.gone_gate_row(plain, live, 5000.0)[0], plain)
