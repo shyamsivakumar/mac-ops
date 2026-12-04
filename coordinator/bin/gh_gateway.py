@@ -1032,12 +1032,21 @@ def record(argv, count=1, caller_name=None, via=None, free=None):
     or a GraphQL read as a core call."""
     if not _gh(argv) or count <= 0:
         return
-    # No argument is written: `gh api -H "Authorization: ..."` carries a
-    # credential in one. The caller, the quota and the verb are enough for
-    # the report and safe to keep.
+    if via == "shim":
+        pid = os.environ.get("COORDINATOR_GH_PARENT_PID", "")
+        parent_pid = int(pid) if re.fullmatch(r"[1-9][0-9]{0,9}", pid) else None
+        command = os.environ.get("COORDINATOR_GH_PARENT_COMMAND") or caller_name or "unknown"
+    else:
+        parent_pid = os.getpid()
+        command = os.path.basename(sys.argv[0]) if sys.argv[0] and not sys.argv[0].startswith("-") else "python"
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
     row = {"ts": round(time.time(), 3), "caller": caller_name or caller(),
            "resource": resource(argv), "verb": verb(argv),
-           "route": route(argv), "call": uuid.uuid4().hex[:12]}
+           "route": route(argv), "call": uuid.uuid4().hex[:12],
+           "pid": parent_pid, "parent_command": command, "cwd": cwd}
     if free:
         row["cost"] = 0
         row["cache"] = free
@@ -1204,7 +1213,7 @@ def _merge_scores(now, log, journal_rows, _journal_dir):
 def priority(call, *, journal_rows=None, caller_name=None, now=None):
     """Count distinct merged heads with this call type in the 30s before a gate or merge."""
     if journal_rows is None:
-        return 0
+        journal_rows = journal.recent_rows
     at = int(time.time() // 60) * 60 if now is None else now
     try:
         scores = _merge_scores(at, USAGE_LOG, journal_rows, os.environ.get("COORD_JOURNAL_DIR"))
