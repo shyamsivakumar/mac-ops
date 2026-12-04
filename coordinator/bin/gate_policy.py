@@ -62,8 +62,19 @@ def verdict(report, head=None, *, check_names=None):
 
 
 PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
+PARTIAL_WORD = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial\.\**(?:[ \t]|$)")
+PARTIAL_TITLE = re.compile(r"(?i)(?<![\w-])partial(?![\w-])")
 LEFT_HEADING = re.compile(r"(?im)^#{2,3}[ \t]+Left for later[ \t]*:?[ \t]*$")
 NEXT_HEADING = re.compile(r"(?m)^#{1,2}[ \t]")
+ACCEPTANCE_HEADING = re.compile(r"(?im)^#{2,3}[ \t]+Acceptance\b[^\n]*$")
+ACCEPTANCE_ITEM = re.compile(r"(?m)^(?:[-*]|\d+[.)])[ \t]+(\S.*?)[ \t]*$")
+ACCEPTANCE_ASK = ("Check every Acceptance item of the ticket on head {head}. Before the final CHECK and VERDICT lines, write one "
+                  "line per item as `ACCEPTANCE <n>: met | <evidence on head>` or `ACCEPTANCE <n>: unmet | <what is missing>`. "
+                  "An unmet item is a Major finding with `VERDICT: FAIL` unless the pull request is a declared partial that "
+                  "names the item under `## Left for later`.")
+PARTIAL_MARKER_ASK = (" When the title or body calls the work partial, or `## Left for later` names ticket scope this diff "
+                      "does not deliver, and the body lacks the exact line `Partial: yes`, report a Major finding that tells "
+                      "the builder to add the line `Partial: yes`.")
 SIZE_EXCLUDED_PREFIXES = ("evidence/", "docs/", "evals/harbor/tasks/")
 RECUT_LINES = 300
 PARTIAL_MIN_LINES = 200
@@ -76,10 +87,18 @@ PARTIAL_PROVIDES = ("Verify only the Provides claims the delivered part makes on
                     "`VERDICT: FAIL` when one does not. A PASS reply without the PROVIDES line is read as no verdict.")
 
 
-def partial_claim(body):
+def acceptance_items(body):
+    text = (body or "").replace("\r\n", "\n")
+    heading = ACCEPTANCE_HEADING.search(text)
+    if not heading:
+        return []
+    return ACCEPTANCE_ITEM.findall(NEXT_HEADING.split(text[heading.end():], 1)[0])
+
+
+def partial_claim(body, title=""):
     from pr_refs import FENCED_BLOCK
     text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
-    if not PARTIAL_LINE.search(text):
+    if not (PARTIAL_LINE.search(text) or PARTIAL_WORD.search(text) or PARTIAL_TITLE.search(title or "")):
         return None
     heading = LEFT_HEADING.search(text)
     return NEXT_HEADING.split(text[heading.end():], 1)[0].strip() if heading else ""
@@ -256,8 +275,8 @@ def diff_files(base="origin/main", cwd=None, timeout=30):
     return files
 
 
-def partial_state(body, read_files):
-    claim = partial_claim(body)
+def partial_state(body, read_files, title=""):
+    claim = partial_claim(body, title)
     if claim is None:
         return None
     return bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
@@ -395,7 +414,7 @@ def gate_brief_prefix_sha(json_verdict=False):
     return hashlib.sha256(gate_brief_prefix(json_verdict=json_verdict).encode()).hexdigest()
 
 
-def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None, manual=False):
+def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None, manual=False, acceptance=None):
     import proof_file
     mode = merge_mode(repo, settings, ascend_override, manual=manual)
     merge = ("Ascend repo: do not merge; stop at the verdict." if mode == "ascend" else
@@ -469,11 +488,17 @@ def build_gate_brief(settings, repo, issue, number, head, publisher, base="main"
             "When you cannot write one, say `Failing test: none (<why>)` and use `none (<why>)` as the JSON field. "
             "The harness runs the test. Keep the severity even when there is no test."
         )
+    acceptance_ask = ""
+    if issue is not None:
+        listed = ("The ticket's Acceptance items:\n" + "\n".join(f"{n}. {item}" for n, item in enumerate(acceptance, 1))
+                  if acceptance else "Number the items in the order the ticket lists them.")
+        marker_ask = PARTIAL_MARKER_ASK if partial is False else ""
+        acceptance_ask = "\n" + ACCEPTANCE_ASK.format(head=head) + marker_ask + " " + listed
     tail = f"""{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}
 Task: {task}
 Read the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.
 {check}
 {proof_text}
 Reconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.
-{manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask}"""
+{manual_gate_ending() if mode == "manual" else merge + fast_forward + close} {provides_ask}{acceptance_ask}"""
     return prefix + "\n\n" + ("Merge owner: trusted launcher\n" if mode == "reviewer" else "") + tail

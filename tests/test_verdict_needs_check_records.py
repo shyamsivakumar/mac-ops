@@ -1,3 +1,5 @@
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +10,7 @@ sys.path[:0] = [str(ROOT / part) for part in ("bin", "overnight")]
 
 import gate_policy as gate
 import lane_driver as lane
+from tests.test_gatekeep_backstop_reviewer import load_coordq
 
 REPO = "shyamsivakumar/mac-ops"
 HEAD, OLD = "a" * 40, "b" * 40
@@ -47,3 +50,68 @@ class CheckRecordTests(unittest.TestCase):
                              ([passing, {"name": "other", "state": "PENDING"}], "none"), ([passing], "merge")):
             self.assertEqual(lane.pr_action({**pr, "statusCheckRollup": rows}, "builder", "PASS",
                                            repo=REPO, cfg=CFG)[1], action)
+
+    def test_partial_signals_beyond_the_exact_line(self):
+        self.assertEqual(gate.partial_claim("Partial. Adds x.\n## Left for later\n- runtime veto"), "- runtime veto")
+        self.assertEqual(gate.partial_claim("Refs #1", "AT-168 add preview (Partial)"), "")
+        self.assertEqual(gate.partial_claim("Partial: yes\n## Left for later\n- more"), "- more")
+        for body, title in (("- Partial failure is covered by test_x.\n## Left for later\n- a note", "Bound the live dispatch pass (Refs #1789)"),
+                            ("Refs #1", "partial-mac-ops cards go to the owner board")):
+            self.assertIsNone(gate.partial_claim(body, title))
+
+    def test_gate_brief_asks_for_every_acceptance_item(self):
+        body = "## Acceptance and proof\n- one\n  - nested\n2. two\n## Empirical proof\n- not this"
+        self.assertEqual(gate.acceptance_items(body), ["one", "two"])
+        self.assertEqual(gate.acceptance_items("## Provides\n- x"), [])
+        listed = gate.build_gate_brief(CFG[REPO], REPO, 1704, 7, HEAD, False, acceptance=["one", "two"])
+        for text in ("1. one", "2. two", "ACCEPTANCE <n>: met"):
+            self.assertIn(text, listed)
+        self.assertNotIn("Partial: yes", listed)
+        self.assertIn("Partial: yes", gate.build_gate_brief(CFG[REPO], REPO, 1704, 7, HEAD, False, partial=False, acceptance=["one"]))
+        self.assertIn("Number the items", gate.build_gate_brief(CFG[REPO], REPO, 1704, 7, HEAD, False, acceptance=None))
+
+    def test_runner_thread_reads_go_through_the_orb_registry_without_orb_dispatch(self):
+        q = load_coordq()
+        done = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with patch.dict(os.environ, clear=False) as env:
+            env.pop("ORB_DISPATCH", None)
+            with patch.object(q.orb_bridge, "call", return_value={"thread": {"status": "completed"}}) as call:
+                self.assertEqual(q.t3_call("t3_thread_read", {"threadId": "runner:" + "a" * 64})[0], 0)
+                call.assert_called_once()
+            with patch.object(q.orb_bridge, "call") as call, patch.object(q.subprocess, "run", return_value=done):
+                q.t3_call("t3_thread_read", {"threadId": "thr_plain"})
+                call.assert_not_called()
+
+
+class GoneGateRowTests(unittest.TestCase):
+    GONE = ("amp threads exited 1", '{"code": "thread_not_found"}')
+
+    def read(self, text):
+        q = load_coordq()
+        return q, q.orb_bridge.thread_result("T-1", "preparing", text)
+
+    def test_gone_read_stamps_then_goes_stale_after_grace(self):
+        for raw in (7, {"id": 7, "retries": 0, "at": None, "givenUp": False}):
+            for text in self.GONE:
+                q, data = self.read(text)
+                row, stale = q.gone_gate_row(raw, data, 5000.0)
+                self.assertEqual((row["goneAt"], stale), (5000.0, False))
+                self.assertEqual(q.gone_gate_row(row, data, 5600.0), (row, False))
+                self.assertEqual(q.gone_gate_row(row, data, 5900.0), (row, True))
+
+    def test_recorded_retry_time_is_untouched(self):
+        q, data = self.read(self.GONE[0])
+        raw = {"id": 7, "retries": 1, "at": 1000.0, "givenUp": False}
+        row, stale = q.gone_gate_row(raw, data, 5000.0)
+        self.assertIs(row, raw)
+        self.assertFalse(stale)
+
+    def test_live_read_clears_goneat(self):
+        q = load_coordq()
+        live = q.orb_bridge.thread_result("T-1", "running")
+        raw = {"id": 7, "retries": 0, "at": None, "givenUp": False, "goneAt": 100.0}
+        row, stale = q.gone_gate_row(raw, live, 5000.0)
+        self.assertNotIn("goneAt", row)
+        self.assertFalse(stale)
+        plain = {"id": 7, "retries": 0, "at": None, "givenUp": False}
+        self.assertIs(q.gone_gate_row(plain, live, 5000.0)[0], plain)
