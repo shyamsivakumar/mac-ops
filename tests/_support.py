@@ -1,5 +1,6 @@
 """Domain test-suite aggregation that preserves every leaf test and lifecycle hook."""
 
+import os
 import sys
 import traceback
 import unittest
@@ -39,14 +40,17 @@ def _bundle_slug(bundles, index):
 def _run_bucket(self, bucket):
     global EXECUTED_LEAVES
     for mod, class_groups in bucket:
+        saved_env = os.environ.copy()
         setup_mod = getattr(mod, "setUpModule", None)
         teardown_mod = getattr(mod, "tearDownModule", None)
-        if callable(setup_mod):
-            try:
-                setup_mod()
-            except unittest.SkipTest:
-                continue
+        mod_ready = False
         try:
+            if callable(setup_mod):
+                try:
+                    setup_mod()
+                except unittest.SkipTest:
+                    continue
+            mod_ready = True
             for cls, leaves in class_groups:
                 if getattr(cls, "__unittest_skip__", False):
                     continue
@@ -79,8 +83,12 @@ def _run_bucket(self, bucket):
                             with self.subTest(case=f"{cls.__module__}.{cls.__qualname__}.tearDown"):
                                 self.fail("".join(traceback.format_exception(*exc_info)))
         finally:
-            if callable(teardown_mod):
-                teardown_mod()
+            try:
+                if mod_ready and callable(teardown_mod):
+                    teardown_mod()
+            finally:
+                os.environ.clear()
+                os.environ.update(saved_env)
 
 
 def domain_load_tests(owner_name, class_name, case_modules, *, groups=12, extra_loader=None):
