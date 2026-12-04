@@ -10,7 +10,10 @@ import signal
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .proof_run import _checkout
+if __package__:
+    from .proof_run import _checkout
+else:
+    from proof_run import _checkout
 
 COMMANDS = {
     "codex": shlex.split("""codex exec --sandbox read-only --ephemeral --ignore-user-config
@@ -82,7 +85,7 @@ class CliRunner:
     async def run(self, head, prompt):
         return await self._run(_checkout(self.checkout, head), prompt)
 
-    async def run_workspace(self, job_id, base_ref, branch, prompt):
+    async def run_workspace(self, job_id, base_ref, branch, prompt, *, deliver=None):
         head = None
 
         @contextmanager
@@ -107,12 +110,12 @@ class CliRunner:
                 head = git(cwd, "rev-parse", "--verify", "HEAD")
 
         try:
-            final, evidence = await self._run(workspace(), prompt)
+            final, evidence = await self._run(workspace(), prompt, deliver=deliver)
         except subprocess.SubprocessError as exc:
             return None, {"outcome": "failed", "reason": type(exc).__name__}, None
         return final, evidence, head
 
-    async def _run(self, checkout, prompt):
+    async def _run(self, checkout, prompt, *, deliver=None):
         if self.included_only is not True:
             return None, dict(outcome="refused", kind="quota_or_billing")
         if not self.home.is_dir() or Path.home().resolve().is_relative_to(self.home):
@@ -130,6 +133,8 @@ class CliRunner:
                     env.update(PI_ACP_PI_COMMAND=str(wrapper), PI_ACP_DIR=str(scratch / "acp"),
                                PI_CODING_AGENT_SESSION_DIR=env["TMPDIR"], npm_config_cache=str(scratch / "npm"),
                                npm_config_ignore_scripts="true", npm_config_userconfig=os.devnull)
+                if callable(prompt):
+                    prompt = prompt(Path(cwd))
                 process = await asyncio.create_subprocess_exec(
                     *sandbox(scratch, self.home), *COMMANDS[self.name], cwd=cwd, env=env, start_new_session=True,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -147,6 +152,8 @@ class CliRunner:
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                     await process.communicate()
+                if deliver and final and final.rstrip().endswith("\nVERDICT: PASS"):
+                    deliver(Path(cwd), final.rstrip().removesuffix("\nVERDICT: PASS"))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, asyncio.TimeoutError) as exc:
             return None, dict(outcome="failed", reason=type(exc).__name__)
         if final is None:
@@ -154,3 +161,80 @@ class CliRunner:
         verdict = re.search(r"^VERDICT: (PASS|FAIL)\Z", final.strip(), re.M)
         return final, (dict(outcome="completed", verdict=verdict[1]) if verdict
                        else dict(outcome="failed", reason="missing_verdict"))
+
+
+def ticket_builder(selection, repo, settings, ticket):
+    import close_check
+    import gh_gateway
+    import journal
+    from proof_file import path_for
+
+    home = os.environ.get("COORD_CLI_BUILD_HOME")
+    if selection != "cli:codex" or repo != close_check.MAC_OPS_REPO or ticket["builderAlias"] != "sol":
+        raise ValueError("the pilot requires cli:codex on a mac-ops ticket assigned to sol")
+    if not home or not Path(home).is_absolute() or not Path(home).is_dir() or Path.home().resolve().is_relative_to(Path(home).resolve()):
+        raise ValueError("an isolated subscription home must be set in COORD_CLI_BUILD_HOME")
+    paths = close_check.scope_tokens(ticket["body"])
+    docs = [p for p in paths if re.fullmatch(r"docs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.]md", p)]
+    if len(docs) != 1 or ticket.get("stackedOn") or not settings.get("checkout"):
+        raise ValueError("the pilot needs one existing document under docs/ and an unstacked checkout")
+    path, number, title = docs[0], ticket["number"], ticket["title"]
+    proof = path_for(settings["key"], number)
+    backend = CliRunner("codex", Path(settings["checkout"]).expanduser(), home, included_only=True)
+
+    def launch(payload, preflight, may_publish):
+        job = payload["clientRequestId"]
+        attempt = journal.parse_request_id(job)["attempt"]
+        branch = f"mo{number}-runner-a{attempt}"
+        base = payload["workspaceStrategy"]["baseRef"]
+        pushed = None
+
+        def prompt(cwd):
+            file = cwd.resolve() / path
+            if file.resolve() != file or not file.is_file() or file.stat().st_size > 24_000:
+                raise ValueError("the pilot document must be a small regular file")
+            return (f"{payload['message']}\n\nEdit only {path}. Return a raw Git unified diff followed by "
+                    f"VERDICT: PASS on its own line. The current file follows.\n\n{file.read_text()}")
+
+        def deliver(cwd, diff):
+            nonlocal pushed
+            env = {"PATH": os.defpath, "HOME": str(cwd.parent), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+            def git(*args, stdin=None):
+                return subprocess.run(["git", *args], cwd=cwd, env=env, timeout=30, check=True,
+                                      input=stdin, capture_output=True, text=True).stdout.strip()
+            if len(diff) > 32_000 or not diff.startswith(f"diff --git a/{path} b/{path}\n"):
+                raise ValueError("missing or oversized pilot patch")
+            git("apply", "--index", "--whitespace=error", "-", stdin=diff + "\n")
+            if git("diff", "--cached", "--name-status", "--no-renames") != f"M\t{path}" or not git("ls-files", "-s", "--", path).startswith("100644 "):
+                raise ValueError("patch must only edit the pilot document")
+            git("remote", "set-url", "origin", f"https://github.com/{repo}.git")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            commit = ("-c", "user.name=mac-ops", "-c", "user.email=mac-ops@users.noreply.github.com", "commit")
+            git(*commit, "-m", f"Update {path} (Refs #{number})")
+            subprocess.run(["/usr/bin/python3", "scripts/mac_ops_fast_check.py", "--proof", proof],
+                           cwd=cwd, env={**env, "PATH": os.environ["PATH"], "HOME": str(Path.home()), "UV_OFFLINE": "true"},
+                           check=True, timeout=270, capture_output=True)
+            git("add", "--", proof)
+            git(*commit, "-m", f"Record builder checks (Refs #{number})")
+            if not all(ok for _, ok, _ in preflight(repo_dir=cwd)) or not may_publish():
+                raise ValueError("preflight failed or publication paused")
+            pushed = gh_gateway.push_branch(cwd, branch)
+
+        try:
+            _, evidence, head = asyncio.run(backend.run_workspace(job, base, branch, prompt, deliver=deliver))
+            finished = pushed is not None and pushed == head and evidence.get("outcome") == "completed"
+        except KeyboardInterrupt:
+            evidence, finished = {"outcome": "stopped"}, False
+        outcome = "finished" if finished else evidence["outcome"].replace("completed", "failed")
+        if not journal.emit("job_ended", "ticket-runner", job_id=job, outcome=outcome, head=pushed,
+                            repo=repo, ticket=number, attempt=job, kind="build", model=COMMANDS["codex"][COMMANDS["codex"].index("-m") + 1]):
+            return subprocess.CompletedProcess([], 1, "", "refused: builder completion could not be recorded")
+        if not finished:
+            return subprocess.CompletedProcess([], 1, "", f"refused: builder {outcome} ({evidence.get('reason', 'no checked patch')})")
+        output = gh_gateway.run_text(["pr", "create", "-R", repo, "--base", "main", "--head", branch,
+                                      "--title", f"{title} (Refs #{number})", "--body",
+                                      f"Refs #{number}\n\nBuilder check: PASS {head}\n\n## Proof\n\n{proof}"], timeout=40)
+        return subprocess.CompletedProcess([], 0, output, "")
+
+    return launch
