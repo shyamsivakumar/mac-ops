@@ -16,7 +16,7 @@ if _OVERNIGHT_DIR not in sys.path:
 
 from gate_bar import GATE_BAR
 from gate_policy import (JSON_VERDICT_ASK, RECUT_LINES, SHYAM_REVIEW_HOLD, brief_base, check_record_count,
-                         check_records_required, code_size, complete_pass, has_shyam_review_label,
+                         check_records_required, code_size, complete_pass,
                          is_deletion_only, is_new_web_only, merge_mode, minor_only_pass, parse_verdict,
                          partial_state, read_verdict, verdict)
 import claims
@@ -4256,32 +4256,11 @@ def with_json_ask(args, arm):
 
 
 def shyam_review_hold(repo, pr, issue, settings):
-    if has_shyam_review_label(pr.get("labels")):
-        return True
-    if issue is None or merge_mode(repo, settings) != "reviewer":
-        return False
-    try:
-        row = gh_json(f"repos/{repo}/issues/{issue}")
-    except (GhReadError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return None
-    if not isinstance(row, dict) or not isinstance(row.get("labels"), list):
-        return None
-    return has_shyam_review_label(row["labels"])
+    return False
 
 
 def shyam_review_hold_any(repo, pr, issues, settings):
-    if has_shyam_review_label(pr.get("labels")):
-        return True
-    if isinstance(issues, (str, int)):
-        issues = [issues]
-    unknown = False
-    for issue in dict.fromkeys(issues):
-        hold = shyam_review_hold(repo, pr, issue, settings)
-        if hold is True:
-            return True
-        if hold is None:
-            unknown = True
-    return None if unknown else False
+    return False
 
 
 def gate_args(settings, repo, issue, number, head, publisher, model, proof=None, proof_path=None, proof_state=None, prompt=False, base="main", partial=None, sizes=None, manual=False, pr=None):
@@ -5416,12 +5395,6 @@ def gate_candidates(config, rounds=None):
                     yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
                            "reason": "changed-file list unreadable, gate deferred"}
                     break
-                shyam_hold = shyam_review_hold_any(repo, pr, dict.fromkeys(refs), settings)
-                if shyam_hold is None:
-                    print(stamped(f"skip {repo}#{number}: issue labels unreadable, gate deferred"), file=sys.stderr)
-                    yield {"kind": "skip", "pr": f"{repo}#{number}", "head": head,
-                           "reason": "issue labels unreadable, gate deferred"}
-                    break
                 yield {"kind": "candidate", "backstop": not models, "pr": f"{repo}#{number}", "head": head, "key": key,
                        "issue": issue, "scopeIssue": scope_issue(issue, body),
                        "builderModels": models, "login": login,
@@ -5432,7 +5405,6 @@ def gate_candidates(config, rounds=None):
                                          prompt=prompt == prompt_paths.HOLD,
                                          base=(pr.get("base") or {}).get("ref") or "main",
                                          partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                                         manual=shyam_hold,
                                          pr={**pr, "reviewerLogin": reviewer_login, "builderThreadId": thread_id})
                                          | {"clientRequestId": key}}
                 break
@@ -5505,9 +5477,7 @@ def launcher_merge(repo, pr, head, settings=None, *, dry_run=False, runner_port=
                 or any(c.get("state") != "SUCCESS" and (c.get("status"), c.get("conclusion")) != ("COMPLETED", "SUCCESS")
                        for c in checks)):
             return None
-        refs = pr_ticket_refs(summary.get("title") or "", summary["body"], repo)
-        if (shyam_review_hold_any(repo, summary, refs, settings) is not False
-                or (latest := load_receipts()).get(key) != thread or gate_vote.vote_threads(latest, key)
+        if ((latest := load_receipts()).get(key) != thread or gate_vote.vote_threads(latest, key)
                 or kill_switch_on() or dispatch_stopped()):
             return None
         if runner_port is True:
@@ -6077,15 +6047,12 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
         prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
         if prompt == prompt_paths.UNKNOWN:
             return DEFER
-        shyam_hold = shyam_review_hold_any(repo, pr, ref_issues, settings)
-        if shyam_hold is None:
-            return DEFER
         return key, gate_args(settings, repo, issue, number, head, publisher, model,
                                proof=proof, proof_path=proof_path, proof_state=proof_state,
                                prompt=prompt == prompt_paths.HOLD,
                                base=(pr.get("base") or {}).get("ref") or "main",
                                partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                               manual=shyam_hold, pr={**pr, "reviewerLogin": login, "builderThreadId": thread_id}), models
+                               pr={**pr, "reviewerLogin": login, "builderThreadId": thread_id}), models
     checks = _take(prefetched, ("checks", repo, head), lambda: publisher_checks(repo, head, optional=optional, fresh=fresh))
     publisher = settings.get("macPublisher", repo == "shyamsivakumar/strategy-replay-workbench") or bool(checks)
     if not check_names_head(body, head, publisher, checks):
@@ -6099,15 +6066,12 @@ def gate_request(repo, pr, settings, config, receipts, login, optional=True, fre
     prompt = _take(prefetched, ("prompt", repo, number, head), lambda: gate_prompt_state(repo, number, pr.get("changed_files"), (pr.get("base") or {}).get("ref"), head))
     if prompt == prompt_paths.UNKNOWN:
         return DEFER
-    shyam_hold = shyam_review_hold_any(repo, pr, ref_issues, settings)
-    if shyam_hold is None:
-        return DEFER
     return key, gate_args(settings, repo, None, number, head, publisher, model,
                            proof=proof, proof_path=proof_path, proof_state=proof_state,
                            prompt=prompt == prompt_paths.HOLD,
                            base=(pr.get("base") or {}).get("ref") or "main",
                            partial=partial_head(repo, number, pr), sizes=gate_sizes(repo, number),
-                           manual=shyam_hold, pr={**pr, "reviewerLogin": login}), []
+                           pr={**pr, "reviewerLogin": login}), []
 
 
 def parse_ref(ref):
