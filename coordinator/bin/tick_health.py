@@ -471,11 +471,11 @@ def refusal_alarm(now=None):
         pass
     except OSError:
         warning = "ALARM: refusal drive log unreadable"
-    rows, unreadable = read_journal(journal.journal_dir(), now - REFUSAL_HISTORY, now)
-    alerts = refusal_spikes(chain(drive, rows), now=now)
+    directory = os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR)
+    rows, unreadable = read_journal(directory, now - REFUSAL_HISTORY, now)
     return "\n".join(filter(None, [warning, "ALARM: refusal journal unreadable" if unreadable else "", *(
         f"ALARM: refusal spike: {hit['reason']} ({hit['count']} refusals): {', '.join(hit['tickets'])}"
-        for hit in alerts
+        for hit in refusal_spikes(chain(drive, rows), now=now)
     )]))
 
 

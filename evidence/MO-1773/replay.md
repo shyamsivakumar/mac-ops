@@ -101,3 +101,23 @@ The probe printed `ALARM: refusal drive log unreadable`, `ALARM: refusal journal
 ## Full check control
 
 The full fast-check on detached `origin/main` at `d7580443879e23763bc782117c5cc5595e7fab2b` exited 1. Its test isolation check recorded `the run needed a call the fake gh does not answer: api repos/shyamsivakumar/alpha-agent/issues/501`. The isolated existing `HarnessSpeedRulesSlice2ProofTests.test_ticket_check_body_and_cmd_size_product_guidance_vs_mac_ops_strict` case on that checkout recorded unhandled reads for issues 501, 502 and 503. PR #1827 added the unconditional issue scope read to `ticket size`.
+
+## Read-only journal path regression
+
+I ran this probe against the first PR head `e20f169bd8a1f2ab2b0505fe6ad8c14f406f514b` and got `PermissionError: legacy journal is read-only`. The fixed code prints `PASS diagnostic leaves the journal untouched` under the same conditions.
+
+```sh
+PYTHONPATH=coordinator/bin python3 - <<'PY'
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import tick_health as health
+
+with TemporaryDirectory() as home, patch.dict(health.os.environ, {"HOME": home, "COORD_JOURNAL_DIR": "", "COORD_REFUSAL_SPIKES": ""}):
+    with patch.object(health.journal, "_migrate_legacy", side_effect=PermissionError("legacy journal is read-only")) as migrate:
+        assert health.refusal_alarm(1796313600) == ""
+        migrate.assert_not_called()
+    assert list(Path(home).iterdir()) == []
+    print("PASS diagnostic leaves the journal untouched")
+PY
+```
