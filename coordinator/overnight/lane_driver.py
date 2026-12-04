@@ -875,14 +875,17 @@ def pr_action_skip(repo, number, fresh=False):
 def claim_options(repo, number, pr, owner):
     query = ["gh", "pr", "view", str(number), "-R", repo, "--json", "headRefOid,baseRefName,baseRefOid,state"]
     current = read_json(query, fresh=True)
-    pages = read_json(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"], fresh=True)
-    entries = prompt_paths.page_entries(pages)
+    check_only = (owner.startswith("check:") and not owner.endswith(":conflict")
+                  and pr.get("mergeable") != "CONFLICTING")
+    entries = [] if check_only else prompt_paths.page_entries(
+        read_json(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"], fresh=True))
     head, base, base_sha = current["headRefOid"], current["baseRefName"], current["baseRefOid"]
     if (not head or not base_sha or current["state"] != "OPEN" or (head, base) != (pr["headRefOid"], pr["baseRefName"])
-            or entries is None or not prompt_paths.list_is_complete(entries, pr.get("changedFiles"))
+            or entries is None or (not check_only and not prompt_paths.list_is_complete(entries, pr.get("changedFiles")))
             or current != read_json(query, fresh=True)):
         raise ValueError("PR head, base or files could not be verified")
-    return ["--claim", json.dumps([repo, number, prompt_paths.entries_paths(entries), owner, head, base, base_sha])]
+    files = [] if check_only else prompt_paths.entries_paths(entries)
+    return ["--claim", json.dumps([repo, number, files, owner, head, base, base_sha])]
 
 
 NEVER_START = {("shyamsivakumar/strategy-replay-workbench", 468)}

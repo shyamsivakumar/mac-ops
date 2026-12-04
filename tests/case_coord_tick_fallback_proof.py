@@ -59,27 +59,41 @@ class CoordTickFallbackProofTests(unittest.TestCase):
 
     def test_tick_models_resolution_and_skipping_cooled_models(self):
         tick = _load_tick()
+        self.assertEqual(
+            tick.DEFAULT_MODELS,
+            (
+                "antigravity-acp/gemini-4-neon",
+                "claude-team/claude-sonnet-5-5",
+                "cursor-acp/gemini-4-neon",
+                "cursor-acp/default",
+            ),
+        )
+        self.assertIsNone(tick.tick_model_selection("morph/morph-dsv41flash"))
         with tempfile.TemporaryDirectory() as td:
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017,claude-team/claude-sonnet-5-5",
+                "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             with patch.dict(os.environ, env):
-                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded")
+                # Retired Morph models are never cooled into the shared block store.
+                self.assertIsNone(models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, reason="service_overloaded"))
+                self.assertEqual(models.blocked_identities(), set())
+
+                models.cool_provider({"instanceId": "antigravity", "model": "gemini-4-neon"}, reason="service_overloaded")
                 self.assertEqual(
                     tick.candidate_models(),
-                    ["morph/morph-dsv41flash-1017", "claude-team/claude-sonnet-5-5"],
+                    ["claude-team/claude-sonnet-5-5", "cursor-acp/default"],
                 )
                 # When every candidate is cooled, fall back to the full list rather than returning empty.
-                models.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash-1017"}, reason="service_overloaded")
                 models.cool_provider({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, reason="rate_limit")
+                models.cool_provider({"instanceId": "cursor", "model": "default"}, reason="service_overloaded")
                 self.assertEqual(
                     tick.candidate_models(),
                     [
-                        "morph/morph-dsv41flash",
-                        "morph/morph-dsv41flash-1017",
+                        "antigravity-acp/gemini-4-neon",
                         "claude-team/claude-sonnet-5-5",
+                        "cursor-acp/default",
                     ],
                 )
 
@@ -90,14 +104,14 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017,claude-team/claude-sonnet-5-5",
+                "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             called_models = []
 
             def fake_popen(cmd, **_kwargs):
                 model = cmd[cmd.index("--model") + 1]
                 called_models.append(model)
-                if model == "morph/morph-dsv41flash":
+                if model == "antigravity-acp/gemini-4-neon":
                     return FakeProcess(
                         1,
                         stderr='429: {"message":"Service overloaded","type":"rate_limit_error","code":"service_overloaded"}',
@@ -112,12 +126,12 @@ class CoordTickFallbackProofTests(unittest.TestCase):
                 tick._LAST_MODEL_LIST[0] = None
                 code = tick.run_tick({}, os.open(os.devnull, 0))
                 self.assertEqual(code, 0)
-                self.assertEqual(called_models, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
-                self.assertIn("pi:morph-dsv41flash", models.blocked_identities())
-                self.assertNotIn("pi:morph-dsv41flash-1017", models.blocked_identities())
+                self.assertEqual(called_models, ["antigravity-acp/gemini-4-neon", "claude-team/claude-sonnet-5-5"])
+                self.assertIn("antigravity:gemini-4-neon", models.blocked_identities())
+                self.assertNotIn("claudeAgent:claude-sonnet-5-5", models.blocked_identities())
             log_text = log_path.read_text()
-            self.assertIn("cooled shared provider pi:morph-dsv41flash", log_text)
-            self.assertIn("fallback: morph/morph-dsv41flash -> morph/morph-dsv41flash-1017", log_text)
+            self.assertIn("cooled shared provider antigravity:gemini-4-neon", log_text)
+            self.assertIn("fallback: antigravity-acp/gemini-4-neon -> claude-team/claude-sonnet-5-5", log_text)
 
     def test_non_limit_failure_does_not_cool_provider_or_fall_back(self):
         tick = _load_tick()
@@ -126,7 +140,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017",
+                "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5",
             }
             called_models = []
 
@@ -142,7 +156,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
                 tick._LAST_MODEL_LIST[0] = None
                 code = tick.run_tick({}, os.open(os.devnull, 0))
                 self.assertEqual(code, 2)
-                self.assertEqual(called_models, ["morph/morph-dsv41flash"])
+                self.assertEqual(called_models, ["antigravity-acp/gemini-4-neon"])
                 self.assertEqual(models.blocked_identities(), set())
 
     def test_corrupt_blocked_store_is_never_clobbered_and_all_failures_return_nonzero(self):
@@ -154,7 +168,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017",
+                "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5",
             }
             called_models = []
 
@@ -170,7 +184,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
                 tick._LAST_MODEL_LIST[0] = None
                 code = tick.run_tick({}, os.open(os.devnull, 0))
             self.assertEqual(code, 1)
-            self.assertEqual(called_models, ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
+            self.assertEqual(called_models, ["antigravity-acp/gemini-4-neon", "claude-team/claude-sonnet-5-5"])
             self.assertEqual(blocked_file.read_text(), "{corrupt")
             # Confirm valid JSON was not corrupted by a missing file case too.
             self.assertIn("all tick models failed on provider limits", log_path.read_text())
@@ -182,17 +196,17 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             env = {
                 "COORDQ_DIR": td,
                 "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
-                "COORD_TICK_MODELS": "morph/morph-dsv41flash,morph/morph-dsv41flash-1017,claude-team/claude-sonnet-5-5",
+                "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,antigravity-acp/gemini-4-neon-exp,claude-team/claude-sonnet-5-5",
             }
             with patch.dict(os.environ, env), \
                  patch.object(tick, "LOG_PATH", log_path):
-                # When morph-dsv41flash-1017 is listed but morph-dsv41flash is dropped, substring matching must NOT falsely match morph-dsv41flash.
-                overlap = "morph            morph-dsv41flash-1017      1M       32K      yes       yes\n"
+                # When gemini-4-neon-exp is listed but gemini-4-neon is dropped, substring matching must NOT falsely match gemini-4-neon.
+                overlap = "antigravity-acp  gemini-4-neon-exp          1M       32K      yes       yes\n"
                 with patch.object(tick.subprocess, "Popen", return_value=FakeProcess(0, stdout=overlap)):
                     self.assertTrue(tick.model_available({}))
-                    self.assertFalse(tick.model_listed(overlap, "morph/morph-dsv41flash"))
-                    self.assertTrue(tick.model_listed(overlap, "morph/morph-dsv41flash-1017"))
-                    self.assertEqual(tick.candidate_models(tick._LAST_MODEL_LIST[0]), ["morph/morph-dsv41flash-1017"])
+                    self.assertFalse(tick.model_listed(overlap, "antigravity-acp/gemini-4-neon"))
+                    self.assertTrue(tick.model_listed(overlap, "antigravity-acp/gemini-4-neon-exp"))
+                    self.assertEqual(tick.candidate_models(tick._LAST_MODEL_LIST[0]), ["antigravity-acp/gemini-4-neon-exp"])
                 # Provider mismatch must not match either (cursor-acp sonnet != claude-team sonnet).
                 wrong_provider = "cursor-acp       claude-sonnet-5-5          1M       65.5K    yes       yes\n"
                 self.assertFalse(tick.model_listed(wrong_provider, "claude-team/claude-sonnet-5-5"))
