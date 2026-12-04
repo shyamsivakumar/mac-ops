@@ -91,5 +91,9 @@ With only the new tests overlaid onto `047e5f52`, the scheduled seeded
 case failed with `AssertionError: 0 != 1`. It expected one revert receipt
 and read no rows. On the fix, `python3 scripts/mac_ops_fast_check.py --quick`
 ran `tests.test_post_merge_heal` with 17 cases and returned `OK`.
-A simulated host write failure that passes historical replay raises a
-single owner card and does not call GitHub.
+The healthy control drops probes with a missing or mismatched installed
+revision. Without passing that revision and recreating the installation
+receipt, the replay tried to revert the healthy commit. The fixture failed
+at `Unexpected gh command` before a PR could be opened. With the pinned
+probe, both journal cases passed. A host write failure that passes the
+historical probe raises one owner card and makes no GitHub calls.

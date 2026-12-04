@@ -134,7 +134,7 @@ class ScheduledPostMergeHeal(unittest.TestCase):
 
             def replay_inside_parent(argv, *args, **kwargs):
                 if (argv[:2] == ["/usr/bin/sandbox-exec", "-p"]
-                        and argv[-1] in ("selftest", getattr(tick_health, "JOURNAL_PROBE", None))):
+                        and (argv[-1] == "selftest" or argv[-2] == getattr(tick_health, "JOURNAL_PROBE", None))):
                     argv = argv[3:]
                 return launch(argv, *args, **kwargs)
 
@@ -251,9 +251,17 @@ class ScheduledPostMergeHeal(unittest.TestCase):
         self.commit_script("PASS seeded-regression", 0)
         writer = self.fixture.checkout / "coordinator/bin/journal.py"
         writer.parent.mkdir(parents=True)
-        self.fixture.commit(str(writer.relative_to(self.fixture.checkout)), (BIN / "journal.py").read_text())
+        source = (BIN / "journal.py").read_text()
+        path = str(writer.relative_to(self.fixture.checkout))
+        self.fixture.commit(path, source)
         base = self.git("rev-parse", "HEAD")
-        self.fixture.commit("benign-tick", "An unrelated change.\n")
+        self.fixture.commit(path, source + """
+original_emit = emit
+def emit(event, actor, **fields):
+    if fields.get("head") != installed_sha() or not installed_sha():
+        return None
+    return original_emit(event, actor, **fields)
+""")
         healthy = self.git("rev-parse", "HEAD")
         self.install(base, 900)
         self.tick(1000)

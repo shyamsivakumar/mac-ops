@@ -22,13 +22,22 @@ from status_line import learner_notice, read_journal
 
 TICK_JOB = "dev.coordinator.tick"
 HEAL_REPO = "shyamsivakumar/mac-ops"
-JOURNAL_PROBE_FAILURE = "FAIL journal-write: probe not durable"
-JOURNAL_PROBE = f"""import sys
+JOURNAL_PROBE = f"""import json
+from pathlib import Path
+import sys
+import time
 sys.path.insert(0, "coordinator/bin")
 import journal
-row = journal.emit("merge_health_probe", "tick_health", repo={HEAL_REPO!r})
+head = sys.argv[1]
+receipt = Path.home() / ".local/state/mac-ops/coordinator-installation.json"
+receipt.parent.mkdir(parents=True)
+receipt.write_text(json.dumps({{"source_sha": head, "checkout": str(Path.cwd()),
+                               "installed_at": time.time(), "manifest": {{}}}}))
+row = journal.emit("merge_health_probe", "tick_health", repo={HEAL_REPO!r}, head=head)
 durable = isinstance(row, dict) and not row.get("spooled") and row in journal.recent_rows()
-print("PASS journal-write" if durable else {JOURNAL_PROBE_FAILURE!r})
+reason = ("missing receipt" if row is None
+          else "spooled receipt" if isinstance(row, dict) and row.get("spooled") else "unreadable receipt")
+print("PASS journal-write" if durable else "FAIL journal-write: " + reason)
 raise SystemExit(0 if durable else 1)
 """
 HOLD_REASONS = ("loop code hold", "prompt hold")
@@ -657,8 +666,6 @@ def attribute_selftest_failure(checkout, baseline, head, failure, *, run_journal
         expected_pass = f"PASS {observed[1]}"
         expected_fail = f"FAIL {observed[1]}:"
         deadline = time.monotonic() + 240
-        command = ([sys.executable, "-B", "-c", JOURNAL_PROBE] if run_journal_probe
-                   else [sys.executable, str(source / "coordinator/overnight/overnight"), "selftest"])
 
         def git(*args, cwd=source):
             return subprocess.check_output(["git", *args], cwd=cwd, env=env, stderr=subprocess.PIPE,
@@ -678,6 +685,8 @@ def attribute_selftest_failure(checkout, baseline, head, failure, *, run_journal
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
+                command = ([sys.executable, "-B", "-c", JOURNAL_PROBE, revision] if run_journal_probe
+                           else [sys.executable, str(source / "coordinator/overnight/overnight"), "selftest"])
                 with subprocess.Popen(
                     ["/usr/bin/sandbox-exec", "-p", profile, *command],
                     cwd=source, env={**env, "HOME": str(home), "TMPDIR": str(home),
@@ -814,7 +823,8 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
                 if signal == "selftest" and failure:
                     culprit = attribute_selftest_failure(checkout, window_green, head, failure)
                 elif signal == "journal_writes":
-                    culprit = attribute_selftest_failure(checkout, baseline["head"], head, JOURNAL_PROBE_FAILURE,
+                    reason = "missing receipt" if probe is None else "spooled receipt"
+                    culprit = attribute_selftest_failure(checkout, baseline["head"], head, f"FAIL journal-write: {reason}",
                                                          run_journal_probe=True)
                 else:
                     continue
