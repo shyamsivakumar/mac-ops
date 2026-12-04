@@ -229,5 +229,38 @@ class GovernorRecoveryTests(unittest.TestCase):
         self.assertEqual(published, [0, 2])
 
 
+
+def load_tests(loader, standard_tests, pattern):
+    from tests import (
+        case_agent_heavy_wait_pause,
+        case_alarm_heal_proof,
+        case_alarms_mute_path_proof,
+        case_heavy_review_slots,
+        case_hourly_selftest_reason,
+        case_inbox_pass_alarm_race,
+        case_overnight_shift_lock,
+        case_selftest_isolation,
+        case_spool_read_under_load,
+    )
+    from tests._support import domain_load_tests
+
+    return domain_load_tests(
+        __name__,
+        "HeavyDomainTests",
+        [
+            case_agent_heavy_wait_pause,
+            case_alarm_heal_proof,
+            case_alarms_mute_path_proof,
+            case_heavy_review_slots,
+            case_hourly_selftest_reason,
+            case_inbox_pass_alarm_race,
+            case_overnight_shift_lock,
+            case_selftest_isolation,
+            case_spool_read_under_load,
+        ],
+        groups=12,
+    )(loader, standard_tests, pattern)
+
+
 if __name__ == "__main__":
     unittest.main()
