@@ -594,8 +594,10 @@ def gate_retry_decided(report, repo, number, head, base, settings, receipts):
     if voters or receipts.get(f"voters:{current}", 1) > 1:
         report = gate_vote.merge_reports([report, *(replies.get(t, "") for t in voters if t != current)],
                                          head, check_names=names)
-    return any(has_verdict(text, head, check_names=names)
-               for text in (report, *(replies.get(t, "") for t in alternates)))
+    if has_verdict(report, head, check_names=names):
+        return True
+    return any(complete_pass(replies[thread], head) and check_record_count(replies[thread], head, names)
+               for thread in alternates if thread in replies)
 
 
 def gate_thread_to_judge(queue, key, receipts):

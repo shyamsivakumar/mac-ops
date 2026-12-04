@@ -146,6 +146,12 @@ Run result: passed
                 self.assertEqual(gate_policy.check_record_count(report, HEAD), 1)
                 self.assertTrue(self.queue_finished())
 
+    def test_alternate_failure_does_not_finish_uncited_primary(self):
+        self.receipts.update({f"{KEY}:lane": "alternate", "base:alternate": "main"})
+        self.replies["alternate"] = reply(outcome="FAIL")
+        self.assertEqual(self.verdict()[0], "none")
+        self.assertFalse(self.queue_finished())
+
     def test_voted_pass_preserves_citations_when_primary_omits_record(self):
         self.receipts.update({VOTE: "second", VOTE[:-1] + "3": "third", "voters:primary": 3,
                               "base:second": "main", "base:third": "main"})
