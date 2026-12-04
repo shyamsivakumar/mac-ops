@@ -53,7 +53,7 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
     def test_explicit_model_kept_for_all_task_types_and_guards_held(self):
         selections = [
             {"instanceId": "antigravity", "model": "gemini-4-neon"},
-            {"instanceId": "morph", "model": "morph-dsv41flash"},
+            {"instanceId": "cursor", "model": "default"},
             {"instanceId": "claudeAgent", "model": "claude-fable-5-2"},
             {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "high"}]},
         ]
@@ -65,6 +65,11 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
                     self.assertEqual(resolved["modelSelection"], sel)
                     kept = coordq.rebalance_launch_args(resolved, {})
                     self.assertEqual(kept["modelSelection"], sel)
+            # Retired Morph and router:task/* selections resolve cleanly to Neon for build/fix task types.
+            for retired in ({"instanceId": "morph", "model": "morph-dsv41flash"}, {"instanceId": "router", "model": "task/standard"}):
+                resolved, refusal = coordq.with_model({"taskType": "standard", "modelSelection": retired})
+                self.assertIsNone(refusal)
+                self.assertEqual(resolved["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
 
             # Shape guard still refuses bad inputs, while any healthy explicit non-router provider (including openai-api) is kept.
             for bad in ({}, "", [], {"instanceId": "morph", "model": " "}, {"instanceId": "codex", "model": "task/gpt-6.2-sol"},
@@ -231,47 +236,49 @@ class CoordinatorPicksModelProofTest(unittest.TestCase):
 
     def test_self_review_regressions_pi_block_router_route_legacy_mtime_and_nonfinite(self):
         now = 1_800_000_000.0
-        # 1a. Healthy direct pi model covered by router is kept as direct pi through with_model and rebalance (never rewritten to router).
+        neon = {"instanceId": "antigravity", "model": "gemini-4-neon"}
+        # 1a. Retired pi:morph and router:task/* selections resolve cleanly to Neon through with_model, rebalance, and fix reuse.
         pi_sel = {"instanceId": "pi", "model": "morph/morph-dsv41flash"}
         with patch.object(coordq.orb_bridge, "on", return_value=False):
             kept_wm, kept_ref = coordq.with_model({"taskType": "standard", "modelSelection": pi_sel})
             self.assertIsNone(kept_ref)
-            self.assertEqual(kept_wm["modelSelection"], pi_sel)
-            kept_rb = coordq.rebalance_launch_args(kept_wm, {})
-            self.assertEqual(kept_rb["modelSelection"], pi_sel)
+            self.assertEqual(kept_wm["modelSelection"], neon)
+            kept_rb = coordq.rebalance_launch_args({"taskType": "standard", "modelSelection": pi_sel}, {})
+            self.assertEqual(kept_rb["modelSelection"], neon)
 
-        # 1a2. Healthy explicit configured router route on a different taskType is preserved (not overwritten with task default),
-        # and a model-less fix reusing a recorded builder router route preserves that exact route too.
         rca_route = {"instanceId": "router", "model": "task/rca"}
         with patch.object(coordq.orb_bridge, "on", return_value=False):
             r_wm, r_ref = coordq.with_model({"taskType": "standard", "modelSelection": rca_route})
             self.assertIsNone(r_ref)
-            self.assertEqual(r_wm["modelSelection"], rca_route)
-            self.assertEqual(coordq.rebalance_launch_args(r_wm, {})["modelSelection"], rca_route)
+            self.assertEqual(r_wm["modelSelection"], neon)
+            self.assertEqual(coordq.rebalance_launch_args({"taskType": "standard", "modelSelection": rca_route}, {})["modelSelection"], neon)
             h = "c" * 40
             self.receipts_file.write_text(json.dumps({"ticket:shyamsivakumar/mac-ops#1447:a3": "b-rca", "model:b-rca": rca_route}))
             rf_wm, rf_ref = coordq.with_model({"taskType": "fix", "clientRequestId": f"fix:shyamsivakumar/mac-ops#88:{h}", "message": "Refs #1447 fix"})
             self.assertIsNone(rf_ref)
-            self.assertEqual(rf_wm["modelSelection"], rca_route)
+            self.assertEqual(rf_wm["modelSelection"], neon)
 
         # 1b. Active load does not replace an explicit healthy route.
         sol_sel = {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]}
         with patch.object(coordq.orb_bridge, "on", return_value=False):
             self.assertEqual(coordq.rebalance_launch_args({"taskType": "risky", "modelSelection": sol_sel}, {"codex:gpt-6.2-sol": 99})["modelSelection"], sol_sel)
 
-        # 1c. Direct pi model covered by router is refused when that specific pi identity is blocked.
+        # 1c. Retired pi:morph is never blocked; active explicit model is refused when blocked.
         models.block_provider(pi_sel, now + 3600, now=now, reason="rate exhausted")
-        with patch.object(models.time, "time", return_value=now + 10),              patch.object(coordq.orb_bridge, "on", return_value=False):
-            res, ref = coordq.with_model({"taskType": "standard", "modelSelection": pi_sel}, require_unblocked=True)
+        self.assertNotIn("pi:morph-dsv41flash", models.blocked_identities())
+        cursor = {"instanceId": "cursor", "model": "default"}
+        models.block_provider(cursor, now + 3600, now=now, reason="rate exhausted")
+        with patch.object(models.time, "time", return_value=now + 10), patch.object(coordq.orb_bridge, "on", return_value=False):
+            res, ref = coordq.with_model({"taskType": "standard", "modelSelection": cursor}, require_unblocked=True)
         self.assertIsNone(res)
         self.assertIn("rate exhausted", ref)
 
-        # 2. Router route block on router:rca refuses taskType=rca resolving to task/rca.
-        self.blocked_file.write_text(json.dumps({"blocked": {"router:rca": {"expires_at": now + 3600, "reason": "rca outage"}}}))
-        with patch.object(models.time, "time", return_value=now + 10),              patch.object(coordq.orb_bridge, "on", return_value=False):
+        # 2. Blocking Neon causes retired router:task/rca to fall back to the next healthy build model (sol).
+        self.blocked_file.write_text(json.dumps({"blocked": {"antigravity:gemini-4-neon": {"expires_at": now + 3600, "reason": "neon outage"}}}))
+        with patch.object(models.time, "time", return_value=now + 10), patch.object(coordq.orb_bridge, "on", return_value=False):
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "router", "model": "task/rca"}})
-        self.assertIsNone(res)
-        self.assertIn("rca outage", ref)
+        self.assertIsNone(ref)
+        self.assertEqual(res["modelSelection"]["instanceId"], "codex")
 
         # 3. Non-finite blocked_at (1e309) cannot create an infinite deadline.
         self.assertTrue(math.isfinite(models.expiry({"blocked_at": float("inf")}, now=now)))

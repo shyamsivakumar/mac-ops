@@ -30,9 +30,14 @@ coordq = _load_coordq()
 
 
 class CoordqExplicitModelProofTest(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict("os.environ", {"COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_explicit_model_allowed_for_rca_research_chore(self):
         selections = [
-            {"instanceId": "morph", "model": "morph-dsv41flash"},
+            {"instanceId": "antigravity", "model": "gemini-4-neon"},
             {"instanceId": "claudeAgent", "model": "claude-fable-5-2"},
             {"instanceId": "codex", "model": "gpt-6.2-astra"},
         ]
@@ -45,10 +50,15 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
                     self.assertEqual(resolved["modelSelection"], sel)
                     kept = coordq.rebalance_launch_args(resolved, {})
                     self.assertEqual(kept["modelSelection"], sel)
+                # Retired Morph / router selections resolve cleanly to Neon.
+                for retired in ({"instanceId": "morph", "model": "morph-dsv41flash"}, {"instanceId": "router", "model": f"task/{task_type}"}):
+                    resolved, refusal = coordq.with_model({"taskType": task_type, "modelSelection": retired})
+                    self.assertIsNone(refusal)
+                    self.assertEqual(resolved["modelSelection"], {"instanceId": "antigravity", "model": "gemini-4-neon"})
 
     def test_strict_task_types_still_refuse_out_of_list_models(self):
         # MO-1447: explicit models are accepted for all task types while guards still apply.
-        sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+        sel = {"instanceId": "claudeAgent", "model": "claude-fable-5-2"}
         with patch.object(coordq.orb_bridge, "on", return_value=False), \
              patch.object(coordq.model_list, "blocked_identities", return_value=set()):
             for task_type in ("standard", "fix", "review", "panel", "ui", "risky", "design"):
@@ -58,7 +68,7 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
 
     def test_safety_and_block_and_amp_guards_still_enforced(self):
         with patch.object(coordq.orb_bridge, "on", return_value=False), \
-             patch.object(coordq.model_list, "blocked_identities", return_value={"morph:morph-dsv41flash"}):
+             patch.object(coordq.model_list, "blocked_identities", return_value={"claudeAgent:claude-fable-5-2"}):
             # MO-1447: any healthy explicit non-router model (including openai-api) is accepted unless blocked or refused by guards.
             oa = {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"}
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": oa})
@@ -72,8 +82,8 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": {"instanceId": "morph", "model": "   "}})
             self.assertIsNone(res)
             self.assertIsNotNone(ref)
-            # blocked explicit model refused at with_model and rerouted in rebalance_launch_args
-            sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+            # blocked explicit model refused at with_model and refused in rebalance_launch_args
+            sel = {"instanceId": "claudeAgent", "model": "claude-fable-5-2"}
             res, ref = coordq.with_model({"taskType": "rca", "modelSelection": sel})
             self.assertIsNone(res)
             self.assertIn("is blocked", ref)
@@ -86,7 +96,7 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
              patch.object(coordq.orb_bridge, "eligible", return_value=True), \
              patch.object(coordq.model_list, "blocked_identities", return_value=set()):
             # Amp-compatible explicit model passes on orb repo
-            ok_sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+            ok_sel = {"instanceId": "claudeAgent", "model": "claude-fable-5-2"}
             res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": ok_sel}, project=orb_proj)
             self.assertIsNone(ref)
             self.assertEqual(res["modelSelection"], ok_sel)
@@ -102,12 +112,12 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             self.assertIn("runs on a model from the", ref)
 
     def test_unconfigured_block_file_and_empty_model_selection_refused(self):
-        sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+        sel = {"instanceId": "claudeAgent", "model": "claude-fable-5-2"}
         with tempfile.TemporaryDirectory() as tmp:
             blocked_file = Path(tmp) / "blocked.json"
             blocked_file.write_text(json.dumps({
                 "blocked": {
-                    "morph:morph-dsv41flash": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
+                    "claudeAgent:claude-fable-5-2": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
                 }
             }))
             with patch.object(coordq.orb_bridge, "on", return_value=False), \
@@ -130,19 +140,19 @@ class CoordqExplicitModelProofTest(unittest.TestCase):
             blocked_file = Path(tmp) / "blocked.json"
             blocked_file.write_text(json.dumps({
                 "blocked": {
-                    "morph:morph-dsv41flash": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
+                    "claudeAgent:claude-fable-5-2": {"reason": "quota", "blocked_at": time.time(), "until": time.time() + 3600}
                 }
             }))
             with patch.object(coordq.orb_bridge, "on", return_value=True), \
                  patch.object(coordq.orb_bridge, "eligible", return_value=True), \
                  patch.object(coordq.model_list, "blocked_path", return_value=blocked_file):
                 # 1. Trailing whitespace cannot slip past block lookup
-                padded = {"instanceId": "morph", "model": "morph-dsv41flash "}
+                padded = {"instanceId": "claudeAgent", "model": "claude-fable-5-2 "}
                 res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": padded}, project=orb_proj)
                 self.assertIsNone(res)
                 self.assertIn("runs on a model from the", ref)
                 # 2. Orb-enqueued explicit selection still enforces active block (even when defer=True)
-                sel = {"instanceId": "morph", "model": "morph-dsv41flash"}
+                sel = {"instanceId": "claudeAgent", "model": "claude-fable-5-2"}
                 res, ref = coordq.with_model({"taskType": "rca", "projectId": "mcp:at", "modelSelection": sel}, project=orb_proj)
                 self.assertIsNone(res)
                 self.assertIn("is blocked", ref)

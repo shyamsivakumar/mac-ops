@@ -23,7 +23,7 @@ JOURNAL_LAUNCHES = (
     (20176, "risky", "codex", "gpt-6.2-sol", "max"),
     (20259, "standard", "codex", "gpt-6.2-sol", "max"),
 )
-BASE_OUTPUT_SHA256 = "0951f9f79487fa5fdd4038dc360c2f60d5aee610d7586c0c8118eed1c908a655"
+BASE_OUTPUT_SHA256 = "9d44b58c816a618a0f06487f3c855e3ea3ac31c6df3b2f3d0cb7429469ded758"
 
 
 def load_coordq():
