@@ -57,7 +57,7 @@ def read_journal(journal_dir, cutoff, now):
             continue
         try:
             with open(path, "rb") as fh:
-                for raw in fh:
+                for number, raw in enumerate(fh, 1):
                     if not raw.strip():
                         continue
                     try:
@@ -68,6 +68,7 @@ def read_journal(journal_dir, cutoff, now):
                     if ts is None or not isinstance(row.get("event"), str) or not row["event"]:
                         unreadable += 1
                     elif cutoff <= ts <= now:
+                        row.setdefault("row_id", f"{os.path.basename(path)}:{number}")
                         rows.append((ts, row))
         except OSError:
             unreadable += 1
