@@ -3,7 +3,7 @@ import re
 import time
 from datetime import datetime
 
-from gate_policy import JSON_VERDICT_ASK, parse_verdict, read_verdict
+from gate_policy import JSON_VERDICT_ASK, check_record_count, evidence_lines, parse_verdict, read_verdict
 
 VOTERS = 3
 AGREE = 2
@@ -35,11 +35,18 @@ def overdue(since):
     return time.time() - since >= VOTER_WAIT_HOURS * 3600
 
 
-def vote_threads(receipts, key):
+def vote_threads(receipts, key, *, base=None):
     prefix = "vote:" + key.removeprefix("gate:") + ":"
-    return [
+    voters = [
         thread for name, thread in sorted(receipts.items()) if name.startswith(prefix)
     ]
+    if base is not None:
+        current = receipts.get(key)
+        if any(name.startswith(key + ":") and ":retry:" in name and thread == current
+               for name, thread in receipts.items()):
+            return []
+        voters = [thread for thread in dict.fromkeys(voters) if receipts.get(f"base:{thread}") == base]
+    return voters
 
 
 def same(a, b):
@@ -77,10 +84,12 @@ def counts(report, outcome, head):
     )
 
 
-def merge_reports(reports, head):
+def merge_reports(reports, head, *, check_names=None):
     counted = [(report, *read_verdict(report)) for report in reports]
     counted = [row for row in counted if counts(row[0], row[1], head)]
     if len(counted) < AGREE:
+        if check_names is not None:
+            return ""
         return f"Merged gate review of {len(reports)} reports on {head}: only {len(counted)} carried a JSON verdict block with its own CHECK and PROVIDES lines for this head.\nVERDICT: FAIL"
     kept = survivors([findings for _, _, findings in counted])
     unparsed = sum(
@@ -105,6 +114,12 @@ def merge_reports(reports, head):
         lines.append(
             f"{unparsed} reports ended FAIL without a finding line the merge could read."
         )
+    if not failed and check_names is not None:
+        cited = [evidence_lines(report) for report, _, _ in counted
+                 if f"CHECK: PASS {head}" in evidence_lines(report) and check_record_count(report, head, check_names)]
+        if len(cited) < AGREE:
+            return ""
+        lines.extend(sorted({line for reply in cited for line in reply if line.startswith("CHECK RECORD:")}))
     lines += [f"{tag}: {mechanical[tag]} {head}" for tag in ("PROVIDES", "CHECK")]
     lines.append(f"VERDICT: {'FAIL' if failed else 'PASS'}")
     return "\n".join(lines)
