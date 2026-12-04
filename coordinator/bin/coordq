@@ -1045,7 +1045,7 @@ def with_rules(args, rules):
 
 
 def unsettle_before_send(thread_id):
-    code, out = LiveRunner(_read_transport, None).read(thread_id, limit=1)
+    code, out = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 1})
     if code:
         log(f"thread {thread_id} not read before the send: {out[:200]}")
         return
@@ -2643,7 +2643,7 @@ def live_lane_repositories(config):
                 "includeSubagents": False}
         if cursor is not None:
             args["cursor"] = cursor
-        code, out = call("t3_thread_list", args)
+        code, out = LiveRunner(_read_transport, None).read(**args)
         if code:
             raise RuntimeError("cannot read live lane threads")
         result = json.loads(out)
