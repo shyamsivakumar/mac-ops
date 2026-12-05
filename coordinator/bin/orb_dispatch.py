@@ -105,17 +105,27 @@ def find_thread_by_title(tag, timeout=15):
         args = ["threads", "list", "--include-archived", "--limit", str(_LIST_PAGE_SIZE)]
         if offset: args += ["--offset", str(offset)]
         out = _run(args, timeout=remaining)
-        if not re.search(r"thread url|─{3,}|no threads", out, re.I): raise OrbError("thread listing unreadable")
-        page_rows, new_ids = 0, 0
+        header_seen, empty_seen, page_rows, new_ids = False, False, 0, 0
         for line in out.splitlines():
             s = line.strip()
-            if not s or re.search(r"thread url|^no threads\b", s, re.I) or re.fullmatch(r"[─\-\s]+", s): continue
-            found = THREAD_URL.search(s)
-            if not found: raise OrbError("thread listing unreadable")
-            tid = found.group(1)
-            page_rows += 1
-            if tid not in seen: seen.add(tid); new_ids += 1
-            if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()): return tid
+            if not s: continue
+            matches = THREAD_URL.findall(s)
+            if matches:
+                if not header_seen or empty_seen: raise OrbError("thread listing unreadable")
+                tid = matches[-1]
+                page_rows += 1
+                if tid not in seen: seen.add(tid); new_ids += 1
+                if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()): return tid
+                continue
+            if not page_rows and not empty_seen and re.fullmatch(r"title\b.*\bthread url", s, re.I):
+                header_seen = True; continue
+            if not page_rows and not empty_seen and re.fullmatch(r"[─\-\s]+", s):
+                if "───" in s: header_seen = True
+                continue
+            if not page_rows and re.match(r"^no threads\b", s, re.I):
+                empty_seen = True; continue
+            raise OrbError("thread listing unreadable")
+        if not (header_seen or empty_seen): raise OrbError("thread listing unreadable")
         if offset:
             if page_rows < _LIST_PAGE_SIZE or not new_ids: raise OrbError("thread listing inconclusive after first page")
         elif page_rows < _LIST_PAGE_SIZE:
