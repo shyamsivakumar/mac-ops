@@ -90,7 +90,7 @@ def _exec(stage, argv, *, dry_run=False, cwd=None, runner=None, timeout=900):
     if dry_run: return cmd, True
     try: return cmd, subprocess.run(cmd, cwd=cwd, env={**os.environ, "LIVE_TRADING": "0", "ALPACA_PAPER": "1"}, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.SubprocessError): return cmd, False
-def _journal_rows():
+def _journal_rows(cur_now=None):
     jdir, rows, disk_keys = Path(journal.journal_dir()), [], set()
     if jdir.exists():
         for name in sorted(os.listdir(jdir)):
@@ -100,7 +100,7 @@ def _journal_rows():
                     try: r = json.loads(line)
                     except ValueError: continue
                     if isinstance(r, dict) and r.get("repo") == REPO and isinstance(r.get("head"), str): rows.append(r); disk_keys.add(json.dumps(r, sort_keys=True))
-    for r in journal.recent_rows():
+    for r in (journal.recent_rows(cur_now) if cur_now is not None else journal.recent_rows()):
         if isinstance(r, dict) and r.get("repo") == REPO and isinstance(r.get("head"), str) and json.dumps(r, sort_keys=True) not in disk_keys: rows.append(r)
     return rows
 def _emit_durable(event, **fields):
@@ -134,22 +134,25 @@ def _unrecovered(jrows):
     open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue, pending_reports = {}, set(), set(), set(), set(), set(), set(), {}
     for r in jrows:
         ev, d, h = r.get("event"), (r.get("data") if isinstance(r.get("data"), dict) else r), r["head"]
-        if ev == "auto_release_started": open_heads[h] = d.get("previous_sha"); [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]; pending_reports.pop(h, None); dm_done.clear(); issue_done.clear()
+        if ev == "auto_release_started": open_heads[h] = d.get("previous_sha"); [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]; dm_done.clear(); issue_done.clear()
         elif ev == "auto_release_verified" and h in open_heads and h not in rb_failed: verified.add(h)
         elif ev == "auto_release_rollback_started" or (ev == "auto_release" and d.get("status") == "rollback_failed"): open_heads.setdefault(h, d.get("previous_sha")); verified.discard(h); rb_failed.add(h)
         elif ev == "auto_release_reported":
-            (d.get("dm_sent") and rep_dm.add(h)); (d.get("issue_sent") and rep_issue.add(h))
-            if h in pending_reports:
-                if d.get("dm_sent"): pending_reports[h]["dm_sent"] = True
-                if d.get("issue_sent"): pending_reports[h]["issue_sent"] = True
-                if pending_reports[h]["dm_sent"] and pending_reports[h]["issue_sent"]: pending_reports.pop(h, None)
+            dm_ok, issue_ok, rid = (d.get("dm_sent") is True), (d.get("issue_sent") is True), d.get("report_id")
+            if dm_ok: rep_dm.add(h)
+            if issue_ok: rep_issue.add(h)
+            targets = [rid] if (isinstance(rid, str) and rid in pending_reports) else ([k for k, v in pending_reports.items() if v.get("head", k) == h] if not isinstance(rid, str) else [])
+            for k in targets:
+                if dm_ok: pending_reports[k]["dm_sent"] = True
+                if issue_ok: pending_reports[k]["issue_sent"] = True
+                if pending_reports[k]["dm_sent"] and pending_reports[k]["issue_sent"]: pending_reports.pop(k, None)
         elif (ev == "auto_release" and d.get("status") in ("passed", "rolled_back")) or ev == "auto_release_reconciled":
             open_heads.pop(h, None)
-            if ev == "auto_release_reconciled" and d.get("report_pending") and d.get("outcome") in ("passed", "rolled_back"):
-                dm_ok, issue_ok = bool(d.get("dm_sent") or h in rep_dm), bool(d.get("issue_sent") or h in rep_issue)
-                if not (dm_ok and issue_ok): pending_reports[h] = {"outcome": d["outcome"], "serving_sha": d.get("serving_sha") if isinstance(d.get("serving_sha"), str) else h, "failed_stage": d.get("failed_stage") if isinstance(d.get("failed_stage"), str) else None, "dm_sent": dm_ok, "issue_sent": issue_ok}
-                else: pending_reports.pop(h, None)
-            else: pending_reports.pop(h, None)
+            if ev == "auto_release_reconciled" and d.get("report_pending") is True and d.get("outcome") in ("passed", "rolled_back"):
+                dm_ok, issue_ok = (d.get("dm_sent") is True or h in rep_dm), (d.get("issue_sent") is True or h in rep_issue)
+                rid = d.get("report_id") if (isinstance(d.get("report_id"), str) and d["report_id"]) else h
+                if not (dm_ok and issue_ok): pending_reports[rid] = {"head": h, "outcome": d["outcome"], "serving_sha": d.get("serving_sha") if isinstance(d.get("serving_sha"), str) else h, "failed_stage": d.get("failed_stage") if isinstance(d.get("failed_stage"), str) else None, "dm_sent": dm_ok, "issue_sent": issue_ok}
+                else: pending_reports.pop(rid, None)
             [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]
         elif ev == "auto_release_blocked":
             if d.get("dm_sent", not d.get("dm_error")): dm_done.add(h)
@@ -251,17 +254,17 @@ def _verify_serving_head(head, prev, h_url, *, repo_dir=None, watch_seconds=WATC
             except (OSError, subprocess.SubprocessError): pass
             try: (os.path.isdir(wt_dir) and os.rmdir(wt_dir))
             except OSError: pass
-def reconcile(*, health_url=None, health_reader=None, deploy_status_reader=None, verify=False, repo_dir=None, watch_seconds=WATCH_SECONDS, runner=None, dm_sender=None, is_enabled=None, report=None, dry_run=False, sleep=time.sleep, mono=time.monotonic):
-    if isinstance(watch_seconds, bool) or not isinstance(watch_seconds, (int, float)) or not math.isfinite(watch_seconds) or watch_seconds < (0 if (dry_run or runner is not None or health_reader is not None) else WATCH_SECONDS): raise ValueError("invalid watch_seconds")
-    h_url, check_on, do_rep, lock_fh, lpath = (health_url or (os.environ.get("AUTO_RELEASE_HEALTH_URL", "").strip() if health_reader is None else "") or None), (is_enabled or enabled), (dm_sender is not None if report is None else bool(report)), None, os.path.join(journal.journal_dir(), ".auto-release.lock")
+def _reconcile_open(jdir, h_url, health_reader, deploy_status_reader, verify, repo_dir, watch_seconds, runner, check_on, do_rep, dry_run, sleep, mono, resolved_rids, rep_flag):
+    lock_fh, lpath = None, os.path.join(jdir, ".auto-release.lock")
     if not dry_run or os.path.exists(lpath):
-        try: (not dry_run and os.makedirs(journal.journal_dir(), exist_ok=True)); lock_fh = open(lpath, "r" if dry_run else "a+"); fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try: (not dry_run and os.makedirs(jdir, exist_ok=True)); lock_fh = open(lpath, "r" if dry_run else "a+"); fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: (lock_fh and lock_fh.close()); return {"status": "failed", "failed_stage": "reconcile_deploy_active", "resolved": []}
     try:
         try: open_heads, _, _, verified, rb_failed, rep_dm, rep_issue, pending_reports = _unrecovered(_journal_rows())
         except (OSError, UnicodeError): return {"status": "failed", "failed_stage": "journal_unreadable", "resolved": []}
-        if not open_heads and not (do_rep and pending_reports): return {"status": "clean", "resolved": []}
-        resolved, resolved_heads, rb_ret = [], set(), None
+        if do_rep and pending_reports: rep_flag[0] = True
+        if not open_heads: return {"status": "reconciled", "dry_run": bool(dry_run), "resolved": []} if rep_flag[0] else {"status": "clean", "resolved": []}
+        resolved, rb_ret = [], None
         if open_heads:
             def read_deploy():
                 try: return deploy_status_reader() if deploy_status_reader is not None else _read_deploy_status()
@@ -285,40 +288,65 @@ def reconcile(*, health_url=None, health_reader=None, deploy_status_reader=None,
                 elif prev and serving == prev: outcome = "rolled_back" if (head in rb_failed or head in verified) else "aborted_before_deploy"
                 else: return {"status": "failed", "failed_stage": "reconcile_mismatch", "head": head, "serving": serving, "resolved": resolved}
                 need_rep = bool(do_rep and outcome in ("passed", "rolled_back") and not (head in rep_dm and head in rep_issue))
-                rec_meta = {"report_pending": need_rep, "dm_sent": head in rep_dm, "issue_sent": head in rep_issue} if (do_rep and outcome in ("passed", "rolled_back")) else {}
+                rid = f"{head}:{os.getpid()}:{time.time_ns()}"
+                rec_meta = {"report_pending": need_rep, "report_id": rid, "dm_sent": head in rep_dm, "issue_sent": head in rep_issue} if (do_rep and outcome in ("passed", "rolled_back")) else {}
                 if not dry_run and _emit_durable("auto_release_reconciled", repo=REPO, head=head, previous_sha=prev, outcome=outcome, serving_sha=target_sha, **extra, **rec_meta) is None: return {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head, "resolved": resolved}
-                resolved.append({"head": head, "outcome": outcome, "serving_sha": target_sha, **extra}); resolved_heads.add(head)
-                if need_rep: pending_reports[head] = {"outcome": outcome, "serving_sha": target_sha, "failed_stage": extra.get("failed_stage"), "dm_sent": head in rep_dm, "issue_sent": head in rep_issue}
+                resolved.append({"head": head, "outcome": outcome, "serving_sha": target_sha, **extra}); resolved_rids.add(rid)
+                if need_rep: rep_flag[0] = True
                 if v_rb: rb_ret = {"status": "rolled_back", "failed_stage": extra["failed_stage"], "head": head, "rolled_back": True}; break
-        rep_fail = None
-        if do_rep and pending_reports:
-            for head, info in pending_reports.items():
-                entry = {"head": head, "outcome": info["outcome"], "serving_sha": info["serving_sha"], **({"failed_stage": info["failed_stage"]} if info.get("failed_stage") else {})}
-                if dry_run:
-                    if head not in resolved_heads: resolved.append(entry); resolved_heads.add(head)
-                    continue
-                rres = {"head": head, "status": info["outcome"], "prs": [], "failed_stage": info.get("failed_stage"), "rolled_back": info["outcome"] == "rolled_back", "miss_to_fix_s": None}; rres["dm_line"], rres["issue_table"] = format_dm(rres), format_issue_table(rres)
-                dm_ok, issue_ok = _send_reports(rres, runner, dm_sender, not info["dm_sent"], not info["issue_sent"]); rep_meta = {"dm_sent": bool(info["dm_sent"] or dm_ok), "issue_sent": bool(info["issue_sent"] or issue_ok), "dm_error": rres.get("dm_error"), "issue_error": rres.get("issue_error")}
-                rep_emitted = _emit_durable("auto_release_reported", repo=REPO, head=head, **rep_meta)
-                if not (rep_meta["dm_sent"] and rep_meta["issue_sent"]):
-                    if rep_fail is None: rep_fail = {"status": "failed", "failed_stage": "reconcile_report_failed", "head": head, "outcome": info["outcome"], **rep_meta, **({"journal_error": "journal_emit_failed"} if rep_emitted is None else {})}
-                elif rep_emitted is None:
-                    if rep_fail is None: rep_fail = {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head}
-                elif head not in resolved_heads: resolved.append(entry); resolved_heads.add(head)
-        if rep_fail is not None: return {**rep_fail, "resolved": resolved}
-        if rb_ret is not None: return {**rb_ret, "resolved": resolved}
-        return {"status": "reconciled", "dry_run": bool(dry_run), "resolved": resolved}
+        return {**rb_ret, "resolved": resolved} if rb_ret is not None else {"status": "reconciled", "dry_run": bool(dry_run), "resolved": resolved}
     finally: (lock_fh and lock_fh.close())
+def _drain_pending_reports(jdir, runner, dm_sender, dry_run, resolved, resolved_rids):
+    rlfh, rlpath = None, os.path.join(jdir, ".auto-release-report.lock")
+    if not dry_run or os.path.exists(rlpath):
+        try: (not dry_run and os.makedirs(jdir, exist_ok=True)); rlfh = open(rlpath, "r" if dry_run else "a+"); fcntl.flock(rlfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: (rlfh and rlfh.close()); return {"status": "failed", "failed_stage": "reconcile_report_active"}
+    try:
+        try: pending_reports = _unrecovered(_journal_rows())[-1]
+        except (OSError, UnicodeError): return {"status": "failed", "failed_stage": "journal_unreadable"}
+        rep_fail = None
+        for rid, info in pending_reports.items():
+            head = info.get("head", rid); entry = {"head": head, "outcome": info["outcome"], "serving_sha": info["serving_sha"], **({"failed_stage": info["failed_stage"]} if info.get("failed_stage") else {})}
+            if dry_run:
+                if rid not in resolved_rids: resolved.append(entry); resolved_rids.add(rid)
+                continue
+            rres = {"head": head, "status": info["outcome"], "prs": [], "failed_stage": info.get("failed_stage"), "rolled_back": info["outcome"] == "rolled_back", "miss_to_fix_s": None}; rres["dm_line"], rres["issue_table"] = format_dm(rres), format_issue_table(rres)
+            dm_sent, issue_sent, need_issue, rep_emitted = info["dm_sent"], info["issue_sent"], (not info["issue_sent"]), None
+            if not dm_sent:
+                dm_ok, _ = _send_reports(rres, runner, dm_sender, True, False)
+                if dm_ok: dm_sent = True; rep_emitted = _emit_durable("auto_release_reported", repo=REPO, head=head, report_id=rid, dm_sent=True, issue_sent=issue_sent, dm_error=None, issue_error=None)
+            if need_issue:
+                _, issue_ok = _send_reports(rres, runner, dm_sender, False, True)
+                if issue_ok: issue_sent = True
+            if need_issue or not dm_sent: rep_emitted = _emit_durable("auto_release_reported", repo=REPO, head=head, report_id=rid, dm_sent=dm_sent, issue_sent=issue_sent, dm_error=rres.get("dm_error"), issue_error=rres.get("issue_error"))
+            rep_meta = {"dm_sent": dm_sent, "issue_sent": issue_sent, "dm_error": rres.get("dm_error"), "issue_error": rres.get("issue_error")}
+            if not (dm_sent and issue_sent):
+                if rep_fail is None: rep_fail = {"status": "failed", "failed_stage": "reconcile_report_failed", "head": head, "outcome": info["outcome"], **rep_meta, **({"journal_error": "journal_emit_failed"} if rep_emitted is None else {})}
+            elif rep_emitted is None:
+                if rep_fail is None: rep_fail = {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head}
+            elif rid not in resolved_rids: resolved.append(entry); resolved_rids.add(rid)
+        return rep_fail
+    finally: (rlfh and rlfh.close())
+def reconcile(*, health_url=None, health_reader=None, deploy_status_reader=None, verify=False, repo_dir=None, watch_seconds=WATCH_SECONDS, runner=None, dm_sender=None, is_enabled=None, report=None, dry_run=False, sleep=time.sleep, mono=time.monotonic):
+    if isinstance(watch_seconds, bool) or not isinstance(watch_seconds, (int, float)) or not math.isfinite(watch_seconds) or watch_seconds < (0 if (dry_run or runner is not None or health_reader is not None) else WATCH_SECONDS): raise ValueError("invalid watch_seconds")
+    h_url, check_on, do_rep, jdir, resolved_rids, rep_flag = (health_url or (os.environ.get("AUTO_RELEASE_HEALTH_URL", "").strip() if health_reader is None else "") or None), (is_enabled or enabled), (dm_sender is not None if report is None else bool(report)), journal.journal_dir(), set(), [False]
+    res = _reconcile_open(jdir, h_url, health_reader, deploy_status_reader, verify, repo_dir, watch_seconds, runner, check_on, do_rep, dry_run, sleep, mono, resolved_rids, rep_flag)
+    if not rep_flag[0]: return res
+    rep_fail = _drain_pending_reports(jdir, runner, dm_sender, dry_run, res["resolved"], resolved_rids)
+    return res if res["status"] == "failed" else ({**rep_fail, "resolved": res["resolved"]} if rep_fail is not None else res)
 def _journal_state(cur_now, fallback_ts=None):
     seen, non_main, merges, pre_fails, last_ok = set(), set(), [], {}, None
-    for row in journal.recent_rows(cur_now):
-        if not isinstance(row, dict) or row.get("repo") != REPO or not isinstance(row.get("head"), str) or not SHA_RE.fullmatch(row["head"]): continue
-        ev, data = row.get("event"), (row.get("data") if isinstance(row.get("data"), dict) else {})
+    for row in _journal_rows(cur_now):
+        if not SHA_RE.fullmatch(row["head"]): continue
+        ev, data = row.get("event"), (row.get("data") if isinstance(row.get("data"), dict) else row)
         if ev == "auto_release":
             if data.get("status") in TERMINAL_STATUSES: seen.add(row["head"])
             if data.get("status") == "passed": last_ok = row["head"]
         elif ev == "auto_release_reconciled" and data.get("outcome") in ("passed", "rolled_back"): seen.add(row["head"]); last_ok = row["head"] if data.get("outcome") == "passed" else last_ok
-        elif ev == "auto_release_preflight_failed": pre_fails[row["head"]] = pre_fails.get(row["head"], 0) + 1; (pre_fails[row["head"]] >= MAX_PREFLIGHT_RETRIES and seen.add(row["head"]))
+    for row in journal.recent_rows(cur_now):
+        if not isinstance(row, dict) or row.get("repo") != REPO or not isinstance(row.get("head"), str) or not SHA_RE.fullmatch(row["head"]): continue
+        ev, data = row.get("event"), (row.get("data") if isinstance(row.get("data"), dict) else {})
+        if ev == "auto_release_preflight_failed": pre_fails[row["head"]] = pre_fails.get(row["head"], 0) + 1; (pre_fails[row["head"]] >= MAX_PREFLIGHT_RETRIES and seen.add(row["head"]))
         elif ev == "merged":
             if data.get("landed_base", data.get("base", "main")) == "main": merges.append({"repo": REPO, "branch": "main", "head": data.get("merge_commit") or row["head"], "pr": row.get("pr"), "merged_at": data.get("merged_at") or row.get("ts") or fallback_ts, **({"miss_at": data["miss_at"]} if data.get("miss_at") is not None else {})})
             else: non_main.add((row.get("pr"), row["head"]))
