@@ -140,15 +140,16 @@ def design_note_id(repo, number):
 def design_note_item(repo, number, head, rounds=None, gate=None, cap=3):
     """Coordinator design-note item raised once a PR hits the 3-round gate cap."""
     count = rounds if type(rounds) is int and rounds >= cap else cap
+    short = str(head or "")[:8]
     gate_ref = f" (last gate thread {gate})" if isinstance(gate, str) and gate else ""
     return {
         "id": design_note_id(repo, number),
         "group": "Coordinator",
         "kind": "action",
         "title": f"Design note needed for {repo}#{number}: stopped after {count} failed gate rounds.",
-        "cause": f"{repo}#{number} head {head[:8]}: {count} failed gate rounds (cap {cap})",
+        "cause": f"{repo}#{number} head {short}: {count} failed gate rounds (cap {cap})",
         "why": (
-            f"{repo}#{number} hit the {cap}-round gate convergence cap on head {head[:8]} "
+            f"{repo}#{number} hit the {cap}-round gate convergence cap on head {short} "
             f"({count} failed reviews){gate_ref}. Gate and fix launches are stopped instead of "
             "running a 4th findings round. Bring a design note to the Coordinator or re-cut the PR "
             "(add `gate:keep-fixing` only after resolving the design issue)."

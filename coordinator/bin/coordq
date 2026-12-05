@@ -4413,7 +4413,7 @@ def round_cap_report():
 
 KEEP_FIXING_LABEL = "gate:keep-fixing"
 MAX_ESCALATION_GRANTS = 2
-_GATE_REQ_RE = re.compile(r"^(?:gate|regate|vote):([^#:\s]+)#(\d+):([^:\s]+)(?::.*)?$")
+_GATE_REQ_RE = re.compile(r"^(?:gate|regate|vote):([^#:\s/]+/[^#:\s/]+)#(\d+):([^:\s]+)(?::.*)?$")
 ESCALATION_DECISION_RE = re.compile(
     r"^[ ]{0,3}(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?(?:\s*\([^)\n]*\))?\s*:\s*"
     r"(?:no\s+re-?cut|keep\s+fixing|(?:allow\s+)?(?:one\s+more|an?\s+(?:extra|additional)|extra|additional)\s+gate(?:\s+approved)?)"
