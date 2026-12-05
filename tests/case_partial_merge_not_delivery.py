@@ -151,15 +151,17 @@ class PartialCloseNeverClosesIssueTest(unittest.TestCase):
         self.assertTrue(ticket.gate_partial_state(body, lambda: files, "AT-185 slice"))
         self.assertIsNone(ticket.gate_partial_state("Refs #709\n\n## Left for later\nNone.\n", lambda: files, "AT-185 slice"))
 
-    def test_keep_open_partial_retry_reconciles_reopen_and_missing_journal_without_duplicating_comment(self):
+    def test_keep_open_partial_replay_repairs_missing_journal_without_mutating_issue(self):
         gh_calls = []
+        stage_calls = []
         head = "a" * 40
         merge = "b" * 40
         marker = "<!-- partial-merged #710 -->"
 
         def fake_gh_json(args, **kw):
             return {"state": "CLOSED", "stateReason": "COMPLETED",
-                    "labels": [{"name": "stage:started"}], "comments": [{"body": f"Prior\n{marker}"}]}
+                    "labels": [{"name": "stage:started"}],
+                    "comments": [{"body": 123}, {"body": f"Prior\n{marker}"}, {"body": "Completed by follow-up #711"}]}
 
         with tempfile.TemporaryDirectory() as tmp:
             board = Path(tmp) / "decisions.json"
@@ -173,26 +175,21 @@ class PartialCloseNeverClosesIssueTest(unittest.TestCase):
             with patch.dict(os.environ, env, clear=False), \
                  patch.object(ticket, "gh_json", side_effect=fake_gh_json), \
                  patch.object(ticket, "gh", side_effect=lambda args, **kw: gh_calls.append(args) or ""), \
-                 patch.object(ticket, "swap_stage", return_value=None), \
+                 patch.object(ticket, "swap_stage", side_effect=lambda *a: stage_calls.append(a)), \
+                 patch.object(ticket.claims, "release") as release, \
                  contextlib.redirect_stdout(io.StringIO()):
                 ticket.keep_open_partial("shyamsivakumar/alpha-agent", 709, 710, head, merge, "- remaining")
-                ticket.keep_open_partial("shyamsivakumar/alpha-agent", 709, 710, head, merge, "- remaining")
-            self.assertTrue(any(c[:2] == ["issue", "reopen"] for c in gh_calls))
-            self.assertFalse(any(c[:2] == ["issue", "comment"] for c in gh_calls))
-            rows = [line for p in jdir.glob("*.jsonl") for line in p.read_text().splitlines() if "partial_merged" in line]
-            self.assertEqual(len(rows), 1)
-            # Replaying after both marker and journal exist must NOT reopen an issue later closed by a full PR.
-            gh_calls.clear()
-            with patch.dict(os.environ, env, clear=False), \
-                 patch.object(ticket, "gh_json", side_effect=fake_gh_json), \
-                 patch.object(ticket, "gh", side_effect=lambda args, **kw: gh_calls.append(args) or ""), \
-                 contextlib.redirect_stdout(io.StringIO()):
                 ticket.keep_open_partial("shyamsivakumar/alpha-agent", 709, 710, head, merge, "- remaining")
             self.assertEqual(gh_calls, [])
+            self.assertEqual(stage_calls, [])
+            release.assert_not_called()
+            rows = [line for p in jdir.glob("*.jsonl") for line in p.read_text().splitlines() if "partial_merged" in line]
+            self.assertEqual(len(rows), 1)
 
     def test_prereview_edge_cases_quoted_refs_depth_and_merge_commit(self):
         head = "a" * 40
-        for body in ("Partial: yes\n\n> Refs #709\n", "Partial: yes\n\nSee `Refs #709`.\n"):
+        for body in ("Partial: yes\n\n> Refs #709\n", "Partial: yes\n\nSee `Refs #709`.\n",
+                     "Partial: yes\n\n~~~\nCloses #709\n~~~\n", "Partial: yes\n\n```\nCloses #709\n"):
             pull = {"state": "MERGED", "headRefOid": head, "title": "AT-185 partial", "body": body,
                     "mergeCommit": {"oid": "b" * 40}, "baseRefName": "main"}
             with self.assertRaises(ticket.Refuse):

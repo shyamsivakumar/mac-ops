@@ -2789,11 +2789,14 @@ def decisions_path():
 
 _EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
 _LEFT_SECTION_HEAD = re.compile(r"(?im)^(#{1,6})\s+left for later\s*$")
+_TILDE_BLOCK = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)")
+_UNCLOSED_TICK = re.compile(r"(?ms)^`{3,}.*\Z")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
 
 
 def _unquoted_body(body):
     text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    text = _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text))
     return "\n".join(re.sub(r"`[^`\n]*`", " ", line) for line in text.splitlines() if not line.lstrip().startswith(">"))
 
 
@@ -2820,7 +2823,7 @@ def partial_close_left(body, title=""):
     left = partial_claim(body, title or "")
     if left is not None:
         return left
-    text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    text = _TILDE_BLOCK.sub(" ", FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n")))
     for heading in _LEFT_SECTION_HEAD.finditer(text):
         depth = len(heading.group(1))
         section = re.split(rf"(?m)^#{{1,{depth}}}\s+", text[heading.end():], maxsplit=1)[0].strip()
@@ -2876,17 +2879,20 @@ def _has_partial_journal(repo, number, pr, head):
 
 def keep_open_partial(repo, number, pr, head, merge, left):
     issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
-    if not isinstance(issue, dict) or not isinstance(issue.get("comments"), list) or not isinstance(issue.get("labels"), list):
+    if (not isinstance(issue, dict) or issue.get("state") not in ("OPEN", "CLOSED")
+            or not isinstance(issue.get("comments"), list) or not isinstance(issue.get("labels"), list)):
         raise Refuse(f"{repo}#{number} issue metadata is unreadable")
     marker = f"<!-- partial-merged #{pr} -->"
-    has_marker = any(isinstance(c, dict) and marker in (c.get("body") or "") for c in issue["comments"])
+    has_marker = any(isinstance(c, dict) and isinstance(c.get("body"), str) and marker in c["body"] for c in issue["comments"])
     has_journal = _has_partial_journal(repo, number, pr, head)
-    if has_marker and has_journal:
+    if has_marker:
+        if not has_journal:
+            journal.emit("partial_merged", "ticket", repo=repo, ticket=number, pr=pr, head=head, merge=merge)
         print(f"{repo}#{number} already has the partial record for #{pr}; nothing to do")
         return
-    if issue.get("state") == "CLOSED" and issue.get("stateReason") == "COMPLETED":
+    if issue["state"] == "CLOSED" and issue.get("stateReason") == "COMPLETED":
         gh(["issue", "reopen", str(number), "-R", repo])
-    elif issue.get("state") == "CLOSED":
+    elif issue["state"] == "CLOSED":
         print(f"{repo}#{number} was closed as {issue.get('stateReason')}, not by a merge keyword; left closed")
     staged = [label["name"] for label in issue["labels"] if isinstance(label, dict) and label.get("name") in (STARTED_LABEL, "stage:todo")]
     if staged:
@@ -2896,11 +2902,10 @@ def keep_open_partial(repo, number, pr, head, merge, left):
             "why": f"The pull request is partial, so {repo}#{number} stays open. Left for later: {left[:500]}"}
     if alarms.route_update(decisions_path(), item["id"], "raise", item) != "wrote":
         die(f"{repo}#{number} is partial but the decisions item could not be raised; run ticket close again")
-    if not has_marker:
-        claims.release(ticket=f"{repo.lower()}#{number}")
-        gh(["issue", "comment", str(number), "-R", repo, "--body",
-            f"Merged via #{pr} ({merge}) as a partial pull request, so this issue stays open.\n\n"
-            f"## Left for later\n\n{left or 'The pull request lists nothing.'}\n\n{marker}"])
+    claims.release(ticket=f"{repo.lower()}#{number}")
+    gh(["issue", "comment", str(number), "-R", repo, "--body",
+        f"Merged via #{pr} ({merge}) as a partial pull request, so this issue stays open.\n\n"
+        f"## Left for later\n\n{left or 'The pull request lists nothing.'}\n\n{marker}"])
     if not has_journal:
         journal.emit("partial_merged", "ticket", repo=repo, ticket=number, pr=pr, head=head, merge=merge)
     print(f"recorded {repo}#{number}: #{pr} is partial")
