@@ -268,10 +268,47 @@ sys.exit(2)
                 self.assertIn("(bad ## Fake)", filed_bad[0])
 
                 # Bytes stderr from TimeoutExpired is decoded cleanly
-                with mock.patch.object(daily3.subprocess, "run", side_effect=subprocess.TimeoutExpired(["ticket"], 120, stderr=b"timed out bytes")):
+                with mock.patch.object(daily3, "_remote_lesson_titles", return_value={}), mock.patch.object(daily3.subprocess, "run", side_effect=subprocess.TimeoutExpired(["ticket"], 120, stderr=b"timed out bytes")):
                     filed_to, errs_to = daily3.file_lessons([{"id": "timeout-case", "enforceable": True, "title": "t", "summary": "s", "day": "2026-12-04"}], ledger_path=ledger, opener=None, repo_dir=repo_dir)
                 self.assertEqual(filed_to, [])
                 self.assertTrue(errs_to and "timed out bytes" in errs_to[0])
+
+                # Failed ledger append after successful `ticket open` reconciles on retry (1 external issue, 1 recovered ledger row)
+                before_n = len(json.loads(state_path.read_text(encoding="utf-8")))
+                crash_lesson = [{"id": "crash-after-create", "enforceable": True, "title": "Crash after create", "summary": "disk full after create", "day": "2026-12-04"}]
+                with mock.patch.object(daily3, "append_jsonl", side_effect=OSError("disk full")):
+                    f_c1, e_c1 = daily3.file_lessons(crash_lesson, ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual(f_c1, [])
+                self.assertTrue(e_c1 and "disk full" in e_c1[0])
+                self.assertEqual(len(json.loads(state_path.read_text(encoding="utf-8"))), before_n + 1)
+                f_c2, e_c2 = daily3.file_lessons(crash_lesson, ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual((f_c2, e_c2), ([], []))
+                self.assertEqual(len(json.loads(state_path.read_text(encoding="utf-8"))), before_n + 1)
+                reconciled = [r for r in daily3.read_jsonl(ledger) if r.get("lesson_id") == "crash-after-create"]
+                self.assertEqual(len(reconciled), 1)
+                self.assertEqual(reconciled[0].get("result"), "reconciled")
+
+                # Summary containing "already has this title" on transient failure stays retryable and files once on recovery
+                phrase_lesson = [{"id": "title-phrase-lesson", "enforceable": True, "title": "Enforce phrase check", "summary": "log says already has this title in prose", "day": "2026-12-04"}]
+                flaky_flag.write_text("1", encoding="utf-8")
+                gh_src = gh_bin.read_text(encoding="utf-8").replace("[gate-cache-deadlock]", "[title-phrase-lesson]")
+                gh_bin.write_text(gh_src, encoding="utf-8")
+                f_p1, e_p1 = daily3.file_lessons(phrase_lesson, ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual(f_p1, [])
+                self.assertTrue(e_p1 and "rate limit" in e_p1[0].lower())
+                self.assertFalse(any(r.get("lesson_id") == "title-phrase-lesson" for r in daily3.read_jsonl(ledger)))
+                f_p2, e_p2 = daily3.file_lessons(phrase_lesson, ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual(e_p2, [])
+                self.assertEqual(len(f_p2), 1)
+                self.assertIn("(title-phrase-lesson)", f_p2[0])
+
+                # Remote reconciliation failure fails closed without invoking `ticket open`
+                before_fc = len(json.loads(state_path.read_text(encoding="utf-8")))
+                with mock.patch.object(daily3, "_remote_lesson_titles", side_effect=RuntimeError("gh offline")):
+                    f_fc, e_fc = daily3.file_lessons([{"id": "fail-closed-lesson", "enforceable": True, "title": "t", "summary": "s", "day": "2026-12-04"}], ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual(f_fc, [])
+                self.assertTrue(e_fc and "ticket-reconcile" in e_fc[0])
+                self.assertEqual(len(json.loads(state_path.read_text(encoding="utf-8"))), before_fc)
 
     def test_committed_2026_12_04_v3_replay_receipt_witnesses_filing(self):
         report = (EV / "morning-report-2026-12-04-v3.md").read_text(encoding="utf-8")
