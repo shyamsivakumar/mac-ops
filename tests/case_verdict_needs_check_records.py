@@ -55,9 +55,24 @@ class CheckRecordTests(unittest.TestCase):
         self.assertEqual(gate.partial_claim("Partial. Adds x.\n## Left for later\n- runtime veto"), "- runtime veto")
         self.assertEqual(gate.partial_claim("Refs #1", "AT-168 add preview (Partial)"), "")
         self.assertEqual(gate.partial_claim("Partial: yes\n## Left for later\n- more"), "- more")
+        self.assertEqual(gate.partial_claim("Partial: yes\n### Left for later\n- item\n### Checks\n- ok"), "- item")
+        self.assertEqual(gate.partial_claim("Partial: yes\n### Left for later\n\n### Checks\n- ok"), "")
         for body, title in (("- Partial failure is covered by test_x.\n## Left for later\n- a note", "Bound the live dispatch pass (Refs #1789)"),
                             ("Refs #1", "partial-mac-ops cards go to the owner board")):
             self.assertIsNone(gate.partial_claim(body, title))
+
+    def test_partial_closing_refs_catches_auto_closing_keywords(self):
+        for body, title, expected in (
+            ("Closes #12\nPartial: yes\n## Left for later\n- rest", "", ["Closes #12"]),
+            ("Fixes #34, #35\nPartial. Slice 1.\n## Left for later\n- slice 2", "", ["Fixes #34", "Fixes #35"]),
+            ("Resolves: owner/repo#56", "MO-56 first part (partial)", ["Resolves owner/repo#56"]),
+            ("Closed https://github.com/shyamsivakumar/mac-ops/issues/99\nPartial: yes", "", ["Closed shyamsivakumar/mac-ops#99"]),
+            ("Refs #12\nPartial: yes\n## Left for later\n- rest", "", []),
+            ("Refs #12\nNever write `Closes #12`.\n```\nFixes #12\n```\nPartial: yes\n## Left for later\n- rest", "", []),
+            ("A bug fix. Refs #12\nPartial: yes\n## Left for later\n- rest", "", []),
+            ("Closes #12\nComplete implementation.", "MO-12 full change", []),
+        ):
+            self.assertEqual(gate.partial_closing_refs(body, title), expected, (body, title))
 
     def test_gate_brief_asks_for_every_acceptance_item(self):
         body = "## Acceptance and proof\n- one\n  - nested\n2. two\n## Empirical proof\n- not this"
