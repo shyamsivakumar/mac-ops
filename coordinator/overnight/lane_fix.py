@@ -319,7 +319,10 @@ def gate_round_item(repo, number, head):
 
 def cap_waived(pr):
     """True when the pull request carries the owner's keep-fixing label."""
-    return any(label["name"] == KEEP_FIXING_LABEL for label in pr.get("labels") or [])
+    labels = pr.get("labels") if isinstance(pr, dict) else None
+    return isinstance(labels, list) and any(
+        isinstance(label, dict) and label.get("name") == KEEP_FIXING_LABEL for label in labels
+    )
 
 
 def waive_round_cap(repo, number, head, pr, ledger):

@@ -311,7 +311,7 @@ QUEUE = os.path.join(QUEUE_DIR, "queue.json")
 # and never to the board Shyam reads.
 DECISIONS_PATH = alarms.DECISIONS_PATH
 gate_rounds_used = gate_rounds.used
-KEEP_FIXING_LABEL = "gate:keep-fixing"
+KEEP_FIXING_LABEL = "gate:keep-fixing"  # Read by lane_fix.cap_waived / waive_round_cap (bound into this namespace)
 DRY = False
 SNAPSHOT = {}
 # Where each lane repository is checked out. The path is the shared root
@@ -1385,8 +1385,11 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
     if verdict == "FAIL":
         reviews = record_failed_review(repo, number, head, ledger)
         if reviews is None:
-            return f"#{number}: at the gate round cap (round count unreadable)"
-        gate_state = gate_state._replace(reviews=reviews)
+            if not waive_round_cap(repo, number, head, pr, ledger):
+                return f"#{number}: at the gate round cap (round count unreadable)"
+            gate_state = gate_state._replace(waived=True)
+        else:
+            gate_state = gate_state._replace(reviews=reviews)
         action = decide_pr_action(pr_state, gate_state, ledger)
         if action == "check_waiver":
             gate_state = gate_state._replace(waived=waive_round_cap(repo, number, head, pr, ledger))
@@ -1409,7 +1412,7 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                    and not SIZE_BLOCKER.search(f["text"].split(". ", 1)[0]) for f in read_verdict(reply)[1]):
                 return result + ". Re-cut proposal: at most two ordered tickets."
             return result
-        if (reviews < GATE_ROUND_CAP and repo in gate_policy.STRICT_SIZE_REPOS and issue
+        if (reviews is not None and reviews < GATE_ROUND_CAP and repo in gate_policy.STRICT_SIZE_REPOS and issue
                 and route_for(classify_failure(reply, size, {})) == "recut" and CFG[repo].get("build") != "here"
                 and gate_policy.partial_claim(body) is None):
             return park(repo, number, issue, head, reply, ledger, f"is over the {OVER_CAP_LINES} code line cap")
@@ -1448,12 +1451,14 @@ def act_on_pr(repo, number, ledger, allow_merge_repo=False):
                                         pr_number=number, force_fresh=True, expected_head=head if extra_fixer else None)
     reviews = gate_rounds.rounds(repo, number, ledger)
     if reviews is None:
-        return f"#{number}: at the gate round cap (round count unreadable)"
-    gate_state = gate_state._replace(reviews=reviews)
-    if decide_pr_action(pr_state, gate_state, ledger) == "check_waiver" and not (
-            waive_round_cap(repo, number, head, pr, ledger)
-            or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):
-        return gate_round_decision(repo, number, head, ledger, gate)
+        if not waive_round_cap(repo, number, head, pr, ledger):
+            return f"#{number}: at the gate round cap (round count unreadable)"
+    else:
+        gate_state = gate_state._replace(reviews=reviews)
+        if decide_pr_action(pr_state, gate_state, ledger) == "check_waiver" and not (
+                waive_round_cap(repo, number, head, pr, ledger)
+                or bind_round_cap_head(repo, number, head, base, ledger, extension_key)):
+            return gate_round_decision(repo, number, head, ledger, gate)
     if verdict == "none" and gatekeep_gave_up(repo, number, head):
         ledger[f"needs-you:{repo}#{number}:{head}"] = "gate ended without verdict after gatekeep retries"
         return f"#{number}: needs-you, gate ended without verdict after gatekeep retries"
