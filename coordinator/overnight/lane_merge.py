@@ -144,6 +144,12 @@ def after_merge(repo, number, head, issue, gate):
                       "--gate-thread", gate["threadId"]])
         if "is already closed" in output:
             print(f"already-closed:{ref}: {output}")
+    if repo == "shyamsivakumar/alpha-agent":
+        import auto_release  # local: lane_driver rebinds this function to its own globals
+        try:
+            auto_release.after_merge(repo, number, head, issue=issue, dry_run=globals().get("DRY", False))
+        except (OSError, ValueError) as exc:
+            print(f"auto-release:{repo}#{number}: {exc}")
 
 
 def failed_checklist_lines(repo, number, issue, exc):

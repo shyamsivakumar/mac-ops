@@ -1,3 +1,194 @@
 from importlib import import_module
 
 AutoReleasePipelineTests = import_module("evidence.MO-1912.auto_release_proof").AutoReleasePipelineTests
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _sub in ("coordinator/bin", "coordinator/overnight"):
+    _p = str(_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import auto_release as ar
+import journal
+import lane_driver
+
+_H0 = "0" * 40
+_H1 = "a" * 40
+_H2 = "b" * 40
+_H3 = "c" * 40
+
+
+class AutoReleaseHardeningAndWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {
+            "COORD_JOURNAL_DIR": self.tmp.name,
+            "AUTO_RELEASE": "",
+            "AUTO_RELEASE_HEALTH_URL": "",
+            "DISCORD_BOT_TOKEN": "",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_f1_two_retries_remain_blocked_and_report_once(self):
+        head = _H1
+        rows = [dict(event="auto_release_started", repo=ar.REPO, head=head)]
+        dms = []
+
+        def emit(event, part, **data):
+            rows.append(dict(event=event, **data))
+
+        with mock.patch.object(ar.journal, "journal_dir", return_value=self.tmp.name),                 mock.patch.object(ar.journal, "recent_rows", side_effect=lambda *a, **kw: list(rows)),                 mock.patch.object(ar.journal, "emit", side_effect=emit):
+            for _ in range(2):
+                result = ar.run(
+                    dict(head=head),
+                    previous_sha=_H2,
+                    is_enabled=lambda: True,
+                    runner=lambda *args: True,
+                    dm_sender=lambda line: (dms.append(line) or True, None),
+                )
+                self.assertEqual(result["failed_stage"], "blocked_unrecovered")
+                self.assertEqual(result["stages"], [])
+        self.assertEqual(len(dms), 1)
+
+        # Real journal path: disabled run, prior gate_failed, and rollback_failed never clear unrecovered state.
+        journal.emit("auto_release", "auto_release", repo=ar.REPO, head=head, status="gate_failed")
+        journal.emit("auto_release_started", "auto_release", repo=ar.REPO, head=head, previous_sha=_H2, phase="deploy")
+        skipped = ar.run(dict(head=head), previous_sha=_H2, is_enabled=lambda: False, runner=lambda *a: True)
+        self.assertEqual((skipped["status"], skipped["failed_stage"]), ("skipped", "disabled"))
+        for _ in range(2):
+            blocked = ar.run(dict(head=head), previous_sha=_H2, is_enabled=lambda: True,
+                             runner=lambda *a: True, dm_sender=lambda _: (True, None))
+            self.assertEqual((blocked["status"], blocked["failed_stage"]), ("failed", "blocked_unrecovered"))
+        journal.emit("auto_release", "auto_release", repo=ar.REPO, head=head, status="rollback_failed")
+        still_blocked = ar.run(dict(head=head), previous_sha=_H2, is_enabled=lambda: True,
+                               runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual(still_blocked["failed_stage"], "blocked_unrecovered")
+        journal.emit("auto_release", "auto_release", repo=ar.REPO, head=head, status="rolled_back")
+        recovered = ar.run(dict(head=_H3), previous_sha=_H2, is_enabled=lambda: True,
+                           runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual(recovered["status"], "passed")
+
+    def test_f2_stale_previous_sha_uses_observed_serving_sha_and_blocks_invalid_serving(self):
+        serving = _H3
+        calls = {}
+
+        def runner(stage, cmd):
+            calls[stage] = cmd
+            return stage != "canary"
+
+        res = ar.run(
+            dict(head=_H1),
+            previous_sha=_H2,
+            is_enabled=lambda: True,
+            health_reader=lambda: ({"sourceSha": serving}, {"live": False}),
+            runner=runner,
+            dm_sender=lambda line: (True, None),
+        )
+        self.assertEqual((res["status"], res["failed_stage"], res["rolled_back"], res["previous_sha"]),
+                         ("rolled_back", "canary", True, serving))
+        self.assertIn("deploy", calls)
+        self.assertIn(serving, calls["rollback"])
+
+        # Already serving head, mismatched short SHA, or missing sourceSha all fail closed before deploy.
+        for bad_health in (
+            ({"sourceSha": _H1}, {"live": False}),
+            ({"sourceSha": _H3[:8]}, {"live": False}),
+            ({"sourceSha": ""}, {"live": False}),
+            ({}, {"live": False}),
+        ):
+            bad_calls = []
+            bad = ar.run(
+                dict(head=_H1),
+                previous_sha=_H2,
+                is_enabled=lambda: True,
+                health_reader=lambda bh=bad_health: bh,
+                runner=lambda s, c, bc=bad_calls: (bc.append(s) or True),
+                dm_sender=lambda _: (True, None),
+            )
+            self.assertEqual((bad["status"], bad["failed_stage"], bad["stages"]), ("failed", "preflight", []))
+            self.assertNotIn("deploy", bad_calls)
+
+        # Matching short SHA confirms caller previous_sha.
+        ok = ar.run(
+            dict(head=_H1),
+            previous_sha=_H2,
+            is_enabled=lambda: True,
+            health_reader=lambda: ({"sourceSha": _H2[:8]}, {"live": False}),
+            runner=lambda s, c: s != "canary",
+            dm_sender=lambda _: (True, None),
+        )
+        self.assertEqual((ok["status"], ok["previous_sha"]), ("rolled_back", _H2))
+
+    def test_after_merge_skips_non_main_landed_base_and_ignores_blocked_or_skipped(self):
+        now = time.time()
+        journal.emit("merged", "lane", repo=ar.REPO, pr=801, head=_H1, base="feature", landed_base="feature", merged_at=now - 700)
+        res = ar.after_merge(ar.REPO, 801, _H1, merged_at=now - 700, now=now, previous_sha=_H0,
+                             runner=lambda s, c: True, dm_sender=lambda _: (True, None))
+        self.assertIsNone(res)
+
+        journal.emit("auto_release_skipped", "auto_release", repo=ar.REPO, head=_H2, status="skipped", failed_stage="disabled")
+        journal.emit("auto_release_blocked", "auto_release", repo=ar.REPO, head=_H2, status="failed", failed_stage="blocked_unrecovered")
+        ran = ar.after_merge(ar.REPO, 802, _H2, merged_at=now - 700, now=now, previous_sha=_H0,
+                             runner=lambda s, c: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((ran["status"], ran["head"]), ("passed", _H2))
+
+    def test_lane_merge_after_merge_wires_alpha_agent_and_skips_other_repos(self):
+        close_calls = []
+        release_calls = []
+
+        def fake_run(cmd):
+            close_calls.append(cmd)
+            return "closed"
+
+        def fake_after_merge(repo, number, head, **kw):
+            release_calls.append((repo, number, head, kw))
+            return {"status": "queued"}
+
+        with mock.patch.object(lane_driver, "run", side_effect=fake_run),                 mock.patch.object(lane_driver, "DRY", False),                 mock.patch.object(ar, "after_merge", side_effect=fake_after_merge):
+            lane_driver.after_merge("shyamsivakumar/mac-ops", 10, _H1, "1912", {"threadId": "t1"})
+            lane_driver.after_merge(ar.REPO, 761, _H1, "726", {"threadId": "t2"})
+            lane_driver.after_merge(ar.REPO, 762, _H2, None, {"threadId": "t3"})
+        self.assertEqual(len(close_calls), 2)
+        self.assertEqual(release_calls, [
+            (ar.REPO, 761, _H1, {"issue": "726", "dry_run": False}),
+            (ar.REPO, 762, _H2, {"issue": None, "dry_run": False}),
+        ])
+
+        # DRY=True forwards dry_run=True; ValueError/OSError is logged without breaking close_after_merge.
+        buf = io.StringIO()
+        with mock.patch.object(lane_driver, "run", return_value="closed"),                 mock.patch.object(lane_driver, "DRY", True),                 mock.patch.object(ar, "after_merge", side_effect=ValueError("invalid sha")),                 contextlib.redirect_stdout(buf):
+            lane_driver.after_merge(ar.REPO, 763, "bad-sha", "727", {"threadId": "t4"})
+        self.assertIn("auto-release:shyamsivakumar/alpha-agent#763: invalid sha", buf.getvalue())
+
+    def test_live_mode_uses_health_url_env_and_fails_closed_when_unset(self):
+        batch = ar.plan([{"pr": 763, "head": _H2, "merged_at": 1240}])[0]
+        with mock.patch.object(ar, "_exec", return_value=(["gh"], True)):
+            unset = ar.run(batch, previous_sha=_H0, dry_run=False, dm_sender=lambda _: (True, None))
+        self.assertEqual((unset["status"], unset["failed_stage"]), ("failed", "preflight_live"))
+
+        seen_urls = []
+
+        def fake_read(url):
+            seen_urls.append(url)
+            return ({"sourceSha": _H0}, {"live": True})
+
+        with mock.patch.dict(os.environ, {"AUTO_RELEASE_HEALTH_URL": "https://alpha-trader.example"}),                 mock.patch.object(ar, "_read_health", side_effect=fake_read),                 mock.patch.object(ar, "_exec", return_value=(["gh"], True)):
+            live = ar.run(batch, previous_sha=_H0, dry_run=False, dm_sender=lambda _: (True, None))
+        self.assertEqual(seen_urls, ["https://alpha-trader.example"])
+        self.assertEqual((live["status"], live["failed_stage"]), ("failed", "preflight_live"))
+
+        # Offline runner tests ignore host AUTO_RELEASE_HEALTH_URL.
+        with mock.patch.dict(os.environ, {"AUTO_RELEASE_HEALTH_URL": "https://alpha-trader.example"}):
+            ok = ar.run(batch, previous_sha=_H0, runner=lambda s, c: True, dm_sender=lambda _: (True, None))
+        self.assertEqual(ok["status"], "passed")
