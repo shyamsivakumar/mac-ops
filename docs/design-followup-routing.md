@@ -56,7 +56,7 @@ After Stage 2 (target resolution) and Stage 3 (safety/approval check) complete f
 
 When Shyam sends a batch containing both actionable follow-ups and a summary/status ask (or when multiple target sessions are actively executing routed follow-ups):
 - **Hold back summary synthesis** (`summary_holdback: true`) until routed follow-ups are acknowledged/dispatched (or until the next bounded summary window), rather than interrupting worker tabs with redundant status polls or flooding the main chat with stale pre-route summaries.
-- Pure read-only status questions ("where is PR #1337?") are answered directly by the Coordinator from local state (`overnight board --json`, which reports open PR, ticket, and lane state) without poking worker tabs.
+- Pure read-only status questions ("where is PR #1337?") are answered directly by the Coordinator without poking worker tabs.
 
 ## 4. Integration With Existing `inbox_worker.py`
 
