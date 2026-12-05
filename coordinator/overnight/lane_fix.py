@@ -18,34 +18,25 @@ if TYPE_CHECKING:
         time, withdraw_decision,
     )
 
-_REPO_ACCESS_DIRECT = re.compile(
-    r"(?:could not resolve to a repository|(?:remote|fatal|gh|graphql|error):\s*(?:repository\b[^\n]*\bnot found|[^\n]*\brepository not found)|could not read username|resource not accessible by integration|permission denied\s*\(publickey\)|permission denied to\s+\S+|permission denied\b[^\n]{0,40}\b(?:repo(?:sitory)?|origin|github\.com|git\b|gh\b)|(?:cannot|could not|unable to)\s+(?:read|access)\s+(?:the\s+)?(?:repo(?:sitory)?|origin\b|github\b))", re.I)
-_REPO_ACCESS_CONTEXT = re.compile(
-    r"(?:\bgh\s+(?:pr|api|issue|repo)\b|\bgh:|\bgraphql:|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b|\b(?:remote|fatal):|api\.github\.com|https?://github\.com/|git@github\.com:|\bgithub\s+token\b|\borg(?:anization)?\s+access\b)", re.I)
-_REPO_ACCESS_ERROR = re.compile(
-    r"(?:\b(?:http|status|code|error|returned)\s*[:=]?\s*40[134]\b|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b404\s+not\s+found\b|\brepository\s+not\s+found\b|\bcould\s+not\s+resolve\s+to\s+a\s+repository\b|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)", re.I)
-_FINDING_HEAD = re.compile(r"^(?:[-*]\s*)?(?:critical|major|minor|nit)\s*:", re.I)
+_REPO_ACCESS_DIRECT = re.compile(r"(?:could not resolve to a repository|(?:remote|fatal|gh|graphql|error):\s*(?:repository\b[^\n]*\bnot found|[^\n]*\brepository not found)|could not read username|resource not accessible by integration|permission denied\s*\(publickey\)|permission denied to\s+\S+|permission denied\b[^\n]{0,40}\b(?:repo(?:sitory)?|origin|github\.com|git\b|gh\b)|(?:cannot|could not|unable to)\s+(?:read|access)\s+(?:the\s+)?(?:repo(?:sitory)?|origin\b|github\b))", re.I)
+_REPO_ACCESS_CONTEXT = re.compile(r"(?:\bgh\s+(?:pr|api|issue|repo)\b|\bgh:|\bgraphql:|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b|\b(?:remote|fatal):|api\.github\.com|https?://github\.com/|git@github\.com:|\bgithub\s+token\b|\borg(?:anization)?\s+access\b)", re.I)
+_REPO_ACCESS_ERROR = re.compile(r"(?:\b(?:http|status|code|error|returned)\s*[:=]?\s*40[134]\b|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b404\s+not\s+found\b|\brepository\s+not\s+found\b|\bcould\s+not\s+resolve\s+to\s+a\s+repository\b|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)", re.I)
+_FINDING_HEAD = re.compile(r"^(?:[-*]|\d+[.)])?\s*(?:\*{1,2})?(?:(?:F\d+\s*[·:–-]\s*)?(?:critical|major|minor|nit)|F\d+)\b(?:\s*[·:–-]|\s*\*{1,2})", re.I)
+_REPORT_FOOTER = re.compile(r"^(?:(?:VERDICT|CHECK|PROVIDES|PREREVIEW|CHECK RECORD)\s*:|```)", re.I)
 _TRANSIENT_NET = re.compile(r"\b(?:timed?\s+out|timeout|connection\s+(?:refused|reset|closed)|econnreset|etimedout|rate\s+limit|too\s+many\s+requests|abuse\s+detection|http\s*(?:429|50[0234]))\b", re.I)
 _CODE_LOC = re.compile(r"(?:^|[\s(`'\"])(?!https?://)[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+:\d+(?:[–-]\d+)?")
 _REPO_MENTION = re.compile(r"(?:github\.com[:/]|repos/|repository\s+['\"`]?|(?:-R|--repo)(?:=|\s+)['\"`]?)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?=[\s'\"`#:/,.)]|$)", re.I)
 
-
-def _skip_access_line(line):
-    return bool(_TRANSIENT_NET.search(line) or _CODE_LOC.search(line))
-
 def _mentions_only_other_repo(window, repo):
-    if not isinstance(repo, str) or "/" not in repo:
-        return False
-    mentioned = {m.group(1).lower() for m in _REPO_MENTION.finditer(window)}
+    mentioned = {m.group(1).lower() for m in _REPO_MENTION.finditer(window)} if isinstance(repo, str) and "/" in repo else set()
     return bool(mentioned) and repo.strip().lower() not in mentioned
 
-def _repo_access_failure(text, repo=None):
-    lines = [raw.strip() for raw in text.splitlines() if raw.strip()] if isinstance(text, str) and text else []
+def _access_reason(lines, repo=None):
     for idx, line in enumerate(lines):
-        if _skip_access_line(line):
+        if _TRANSIENT_NET.search(line) or _CODE_LOC.search(line):
             continue
         tail = lines[idx + 1:idx + 3]
-        tail = tail[:next((i for i, nxt in enumerate(tail) if _FINDING_HEAD.match(nxt)), len(tail))]
+        tail = tail[:next((i for i, nxt in enumerate(tail) if _FINDING_HEAD.match(nxt) or _REPORT_FOOTER.match(nxt)), len(tail))]
         if any(_TRANSIENT_NET.search(nxt) for nxt in tail):
             continue
         has_ctx, err = bool(_REPO_ACCESS_CONTEXT.search(line)), _REPO_ACCESS_ERROR.search(line)
@@ -67,13 +58,33 @@ def _repo_access_failure(text, repo=None):
                 return err.group(0)
     return None
 
+def _repo_access_failure(text, repo=None):
+    lines = [raw.strip() for raw in text.splitlines() if raw.strip()] if isinstance(text, str) and text else []
+    if not lines or any(_CODE_LOC.search(line) for line in lines):
+        return None
+    for line in lines:
+        if line.startswith("{") and '"findings"' in line:
+            try:
+                items = __import__("json").loads(line).get("findings")
+            except ValueError:
+                continue
+            if isinstance(items, list) and items and not all(
+                    isinstance(f, dict) and not (f.get("path") and f.get("line"))
+                    and _access_reason([ln.strip() for ln in str(f.get("text") or "").splitlines() if ln.strip()], repo) for f in items):
+                return None
+    heads = [i for i, line in enumerate(lines) if _FINDING_HEAD.match(line)]
+    if heads:
+        blocks = [lines[s:heads[p + 1] if p + 1 < len(heads) else len(lines)] for p, s in enumerate(heads)]
+        reasons = [_access_reason(b[:next((i for i, ln in enumerate(b) if _REPORT_FOOTER.match(ln)), len(b))], repo) for b in blocks]
+        return next((r for r in reasons if r), None) if all(reasons) else None
+    return _access_reason(lines, repo)
+
 def _clear_repo_access(repo, number, ledger, withdraw_fn, cfg, dry):
     card_key = f"repo-access:{repo}#{number}"
     if dry or card_key not in ledger or repo not in cfg or withdraw_fn(f"lane-repo-access-{cfg[repo]['key']}-{number}") != "wrote":
         return False
     ledger.pop(card_key, None)
     return True
-
 
 def _block_repo_access(repo, number, head, message, ledger, publish_fn, withdraw_fn, cfg, dry, journal_fn, clear_on_clean=True):
     if not isinstance(message, str) or not message.strip():
@@ -479,10 +490,7 @@ def record_round_cap(repo, number, head, ledger, gate):
 
 def _valid_pr_inventory(repo_data, limit):
     prs = repo_data.get("prs") if isinstance(repo_data, dict) and repo_data.get("stale") is not True else None
-    if isinstance(prs, list) and len(prs) < limit and all(isinstance(p, dict) and type(p.get("number")) is int for p in prs):
-        return prs
-    return None
-
+    return prs if isinstance(prs, list) and len(prs) < limit and all(isinstance(p, dict) and type(p.get("number")) is int for p in prs) else None
 
 def prune_round_caps(snapshot, ledger):
     """Drop the round cap keys of pull requests that are no longer open.
@@ -528,8 +536,7 @@ def prereview_findings(repo, number, head, body, builder, proof_path, ledger):
     def skip(reason):
         journal_once("prereview_skipped", repo, number, head, ledger, sent, reason=reason)
     try:
-        with open(RECEIPTS) as f:
-            receipts = json.load(f)
+        receipts = json.loads(Path(RECEIPTS).read_text())
     except (OSError, json.JSONDecodeError, ValueError):
         return skip("the pre-review receipts file could not be read")
     if not isinstance(receipts, dict):

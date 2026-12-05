@@ -453,6 +453,29 @@ class LaneResendAndFloorProof(unittest.TestCase):
                 blocked = self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger)
             self.assertIn("blocked by GitHub repo-access failure", blocked)
 
+    def test_mixed_gate_report_keeps_fixer_eligible(self):
+        import runpy
+        from unittest.mock import Mock
+        block = runpy.run_path(str(Path(__file__).resolve().parents[1] / "coordinator/overnight/lane_fix.py"))["_block_repo_access"]
+        mixed_reports = (
+            "Major: coordinator/overnight/lane_fix.py:80 drops queued work.\nMinor: gh pr diff failed with HTTP 403\nVERDICT: FAIL",
+            "Critical: gh pr diff 20\nHTTP 403\nMajor: drops queued work on retry.\nVERDICT: FAIL",
+            "**F1 · Major** — drops queued work.\n**F2 · Minor** — gh pr diff failed with HTTP 403\nVERDICT: FAIL",
+            '{"verdict":"FAIL","findings":[{"severity":"major","text":"drops queued work"},{"severity":"minor","text":"gh pr diff failed with HTTP 403"}]}\nVERDICT: FAIL',
+        )
+        for report in mixed_reports:
+            with self.subTest(report=report.splitlines()[0]):
+                self.assertIsNone(block("org/repo", 20, "a" * 40, report, {}, Mock(return_value="wrote"), Mock(), {"org/repo": {"key": "MO"}}, False, Mock()))
+                self.pr(20)
+                self.ledger.clear()
+                self.launches.clear()
+                self.owner_board.unlink(missing_ok=True)
+                self.lane.gate_verdict.return_value = ("FAIL", None, report)
+                self.assertIn("queued #1", self.lane.act_on_pr(REPO, 20, self.ledger))
+                self.assertEqual(self.board_items(self.owner_board), [])
+        multi_access = f"Critical: gh pr diff 20 -R {REPO} failed with HTTP 403\nMinor: gh api repos/{REPO}/pulls/20 returned 404\nVERDICT: FAIL"
+        self.assertIn("blocked by GitHub repo-access failure", block(REPO, 20, "a" * 40, multi_access, {}, Mock(return_value="wrote"), Mock(), {REPO: {"key": "AT"}}, False, Mock()))
+
 
 if __name__ == "__main__":
     unittest.main()
