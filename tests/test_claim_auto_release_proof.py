@@ -69,10 +69,10 @@ class ClaimsAutoReleaseBoardProof(unittest.TestCase):
 
     def test_partial_merge_releases_only_merged_pr_and_keeps_ticket_claim(self):
         ticket_claim = claims.claim(f"{REPO}#10", ["src/a.py"], f"ticket:{REPO}#10:a1", 3600, None)["data"]
-        pr_claim = claims.claim(
+        claims.claim(
             f"{REPO}#25", ["src/b.py"], f"fix:{REPO}#25:{HEAD} (coordq #1)", 3600, None,
             pr=25, thread="th-fix-25",
-        )["data"]
+        )
         journal.emit("partial_merged", "ticket", repo=REPO, pr=25, ticket=10, head=HEAD)
         claims.claim(f"{REPO}#99", ["src/b.py"], "next-owner", 60, None, preview=True)
         with self.assertRaisesRegex(claims.Refused, "src/a.py held"):
@@ -88,10 +88,10 @@ class ClaimsAutoReleaseBoardProof(unittest.TestCase):
         self.assertEqual([r["data"]["claim_id"] for r in claims.live()], [second["claim_id"]])
 
     def test_holder_thread_completion_releases_non_ticket_claim_and_preserves_active_and_reused_threads(self):
-        pr_claim = claims.claim(
+        claims.claim(
             f"{REPO}#41", ["src/a.py"], f"fix:{REPO}#41:{HEAD} (coordq #2)", 3600, None,
             pr=41, thread="th-run-1",
-        )["data"]
+        )
         active_claim = claims.claim(
             f"{REPO}#42", ["src/b.py"], f"fix:{REPO}#42:{HEAD} (coordq #3)", 3600, None,
             pr=42, thread="th-run-2",
