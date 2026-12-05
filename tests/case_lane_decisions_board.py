@@ -102,6 +102,36 @@ class DecisionsBoardTests(unittest.TestCase):
                 self.assertEqual(removed, 1)
                 self.assertEqual(json.loads(board.read_text())["items"], [])
 
+    def test_decisions_path_respects_isolation_dir_and_dynamic_env(self):
+        repo = "shyamsivakumar/alpha-agent"
+        head = "b" * 40
+        with tempfile.TemporaryDirectory() as scratch:
+            iso = Path(scratch) / "iso"
+            env_board = Path(scratch) / "env-decisions.json"
+            env_board.write_text('{"items": []}\n')
+            snapshot = {"repos": {repo: {"prs": [{"number": 716}, {"number": 717}]}}}
+            with patch.object(lane, "DECISIONS_PATH", str(REAL_BOARD)), \
+                    patch.object(lane.alarms, "DECISIONS_PATH", str(REAL_BOARD)), \
+                    patch.object(lane, "CFG", {repo: {"key": "AT"}}), \
+                    patch.object(lane, "LANE_REPOS", [repo]), \
+                    patch.object(lane, "SNAPSHOT", snapshot), \
+                    patch.object(lane, "DRY", False):
+                with patch.dict(os.environ, {"COORDINATOR_TEST_ISOLATION_DIR": str(iso)}, clear=False):
+                    os.environ.pop("COORDINATOR_DECISIONS", None)
+                    lane.gate_round_decision(repo, 716, head, {f"rounds:{repo}#716": {"count": 3, "head": head}})
+                    iso_board = iso / "decisions.json"
+                    self.assertEqual([i["id"] for i in json.loads(iso_board.read_text())["items"]],
+                                     ["design-note-shyamsivakumar-alpha-agent-716"])
+                    with patch.object(lane, "pull_settled", return_value=True):
+                        self.assertEqual(lane.reconcile_prompt_items({"repos": {repo: {"prs": []}}}), 1)
+                    self.assertEqual(json.loads(iso_board.read_text())["items"], [])
+                with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(env_board)}, clear=False):
+                    lane.gate_round_decision(repo, 717, head, {f"rounds:{repo}#717": {"count": 3, "head": head}})
+                    self.assertEqual([i["id"] for i in json.loads(env_board.read_text())["items"]],
+                                     ["design-note-shyamsivakumar-alpha-agent-717"])
+                    self.assertTrue(lane.clear_gate_round_decision(repo, 717, {}))
+                    self.assertEqual(json.loads(env_board.read_text())["items"], [])
+
 
 class LedgerTests(unittest.TestCase):
     def test_a_missing_ledger_starts_empty(self):
