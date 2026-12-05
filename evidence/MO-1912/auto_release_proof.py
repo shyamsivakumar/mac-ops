@@ -227,8 +227,16 @@ class AutoReleasePipelineTests(unittest.TestCase):
 
     def test_live_checkout_preflight_fails_closed_when_repo_missing(self):
         batch = ar.plan([{"pr": 763, "head": H2, "merged_at": 1240}])[0]
-        res = ar.run(batch, previous_sha=H0, dry_run=False, repo_dir=str(Path(self.tmp.name) / "no-repo"),
-                     health_reader=lambda: ({"sourceSha": H0}, {"live": False}), dm_sender=lambda _: (True, None))
+        real_run = ar.subprocess.run
+
+        def fake_run(cmd, *args, **kw):
+            if cmd and cmd[0] == "gh":
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return real_run(cmd, *args, **kw)
+
+        with mock.patch.object(ar.subprocess, "run", side_effect=fake_run):
+            res = ar.run(batch, previous_sha=H0, dry_run=False, repo_dir=str(Path(self.tmp.name) / "no-repo"),
+                         health_reader=lambda: ({"sourceSha": H0}, {"live": False}), dm_sender=lambda _: (True, None))
         self.assertEqual((res["status"], res["failed_stage"]), ("failed", "preflight_checkout"))
 
 
