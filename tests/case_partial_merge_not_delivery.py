@@ -134,7 +134,7 @@ class PartialCloseNeverClosesIssueTest(unittest.TestCase):
         head = "a" * 40
         base = {"state": "MERGED", "headRefOid": head, "mergeCommit": {"oid": "b" * 40}, "baseRefName": "main"}
         for bad in (
-            {**base, "body": "Refs #709"},
+            {**base, "title": None, "body": "Refs #709"},
             {**base, "title": "ok"},
             {**base, "title": 123, "body": "Refs #709"},
             {**base, "title": "ok", "body": ["bad"]},

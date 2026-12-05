@@ -2803,9 +2803,9 @@ def _validated_pr_text(pull, pr_number, *, fallback_title=None):
     body = pull["body"]
     if body is not None and not isinstance(body, str):
         raise Refuse(f"PR #{pr_number} metadata has non-string body")
-    title = pull["title"] if "title" in pull else fallback_title
+    title = pull["title"] if "title" in pull else (fallback_title if fallback_title is not None else "")
     if not isinstance(title, str):
-        raise Refuse(f"PR #{pr_number} metadata is missing or invalid title")
+        raise Refuse(f"PR #{pr_number} metadata has invalid title")
     return body or "", title
 
 
@@ -2860,7 +2860,12 @@ def keep_open_partial(repo, number, pr, head, merge, left):
     issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
     marker = f"<!-- partial-merged #{pr} -->"
     has_marker = any(marker in (c.get("body") or "") for c in issue["comments"])
-    if issue["state"] == "CLOSED" and issue.get("stateReason") == "COMPLETED":
+    has_journal = _has_partial_journal(repo, number, pr, head)
+    needs_reopen = issue["state"] == "CLOSED" and issue.get("stateReason") == "COMPLETED"
+    if has_marker and has_journal and not needs_reopen:
+        print(f"{repo}#{number} already has the partial record for #{pr}; nothing to do")
+        return
+    if needs_reopen:
         gh(["issue", "reopen", str(number), "-R", repo])
     elif issue["state"] == "CLOSED":
         print(f"{repo}#{number} was closed as {issue.get('stateReason')}, not by a merge keyword; left closed")
@@ -2872,12 +2877,12 @@ def keep_open_partial(repo, number, pr, head, merge, left):
             "why": f"The pull request is partial, so {repo}#{number} stays open. Left for later: {left[:500]}"}
     if alarms.route_update(decisions_path(), item["id"], "raise", item) != "wrote":
         die(f"{repo}#{number} is partial but the decisions item could not be raised; run ticket close again")
-    claims.release(ticket=f"{repo.lower()}#{number}")
     if not has_marker:
+        claims.release(ticket=f"{repo.lower()}#{number}")
         gh(["issue", "comment", str(number), "-R", repo, "--body",
             f"Merged via #{pr} ({merge}) as a partial pull request, so this issue stays open.\n\n"
             f"## Left for later\n\n{left or 'The pull request lists nothing.'}\n\n{marker}"])
-    if not _has_partial_journal(repo, number, pr, head):
+    if not has_journal:
         journal.emit("partial_merged", "ticket", repo=repo, ticket=number, pr=pr, head=head, merge=merge)
     print(f"recorded {repo}#{number}: #{pr} is partial")
 
