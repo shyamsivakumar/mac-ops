@@ -20,8 +20,7 @@ The [restart latch](../../.agents/skills/verify-restart-latch/SKILL.md) skill
 checks that one agent exit is restarted once when the watcher finishes its
 tick.
 
-The [governor](../../.agents/skills/verify-governor/SKILL.md) and
-[capacity](../../.agents/skills/verify-capacity/SKILL.md) skills name the
+The [governor](../../.agents/skills/verify-governor/SKILL.md) skill names the
 bounded checks and their limits. Native process checks and live controller
 logs are also required.
 

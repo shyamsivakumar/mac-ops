@@ -42,12 +42,6 @@
 1	heavy.py	B023	Function definition does not bind loop variable `current`
 3	heavy.py	B904	Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None` to distinguish them from errors in exception handling
 1	install.py	F841	Local variable `new` is assigned to but never used
-2	replay_controller.py	B023	Function definition does not bind loop variable `board`
-1	replay_controller.py	B023	Function definition does not bind loop variable `boot`
-3	replay_controller.py	B023	Function definition does not bind loop variable `clock`
-8	replay_controller.py	B023	Function definition does not bind loop variable `context`
-1	replay_controller.py	B023	Function definition does not bind loop variable `helper`
-2	replay_controller.py	B023	Function definition does not bind loop variable `store`
 2	scripts/worktree-cleaner/cleaner.py	B905	`zip()` without an explicit `strict=` parameter
 1	tests/test_check_proof.py	F401	`sys` imported but unused
 1	tests/test_coordq_action_key.py	F541	f-string without any placeholders
@@ -58,4 +52,3 @@
 1	tests/test_tick_external_call_bounds.py	F401	`sys` imported but unused
 1	tests/test_tick_external_call_bounds.py	F841	Local variable `script` is assigned to but never used
 1	verification/verify_cursor_protocol.py	B905	`zip()` without an explicit `strict=` parameter
-1	verify_capacity.py	B020	Loop control variable `reading` overrides iterable it iterates

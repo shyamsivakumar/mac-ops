@@ -86,16 +86,6 @@ The board ceiling is the smaller of memory capacity after reserve divided by the
 
 Before writing a larger board limit, the controller rereads the limit and active task identities and checks that the sample remains fresh and the board response stays inside its time budget. A floor restoration may jump directly to the floor, and a catch-up may jump directly to the active count. Growth above the active count must be exactly one. The controller reads the setting back after each write.
 
-`replay_controller.py --boardfloor` selects the captured controller row near Unix time `1793150983.444375` with board limit 0, six active tasks, and `await_healthy_window`. It replays the exact logged host, compressor, census, and board fields through `controller_tick()` with board commands mocked. The expected production result is a board floor of 7 in that tick. The output record preserves the source row under `source_fields`.
-
-The bounded replay command is:
-
-```bash
-heavy /usr/bin/python3 -I replay_controller.py \
-  --boardfloor ~/.local/state/mac-ops/controller.jsonl \
-  --output /Users/shyamsivakumar/.herdr-projects/reports/mac-ops/2/controller-replays
-```
-
 ## Transition guards in code
 
 | Transition | Guard in the source |

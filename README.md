@@ -221,8 +221,7 @@ from the local llmwiki checkout and an existing OpenJDK 17 installation; neither
 is a runtime dependency. Run `heavy --review bash formal/governor/check.sh` for
 heavy lifecycle safety and liveness, then `heavy --review bash
 formal/governor/check-board-floor.sh` for the current board floor, queued-start
-liveness and above-floor growth. Run these sequentially. Use `heavy python3
-verify_capacity.py --mutation-check` for the actual-code checks. The older
+liveness and above-floor growth. Run these sequentially. The older
 combined model retains a historical board submodel; the separate board model
 owns current board claims.
 
