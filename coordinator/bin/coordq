@@ -4469,8 +4469,9 @@ def _explicit_round_cap_refusal(repo, number, head, pr=None, rounds=None):
                     "to the Coordinator instead of a 4th findings review")
         if cap_waived(pr):
             return None
-    base = (pr.get("base") or {}).get("ref") if isinstance(pr, dict) else None
-    if _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
+    base = pr["base"].get("ref") if isinstance(pr, dict) and isinstance(pr.get("base"), dict) else None
+    pr_head = pr["head"].get("sha") if isinstance(pr, dict) and isinstance(pr.get("head"), dict) else None
+    if (pr_head is None or pr_head == head) and _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
         return None
     return (f"{repo}#{number} reached the {gate_rounds.GATE_ROUND_CAP}-round gate cap "
             f"({count} failed reviews); stop and bring a design note to the Coordinator "

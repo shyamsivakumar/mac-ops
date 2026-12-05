@@ -20,8 +20,11 @@ def _merge_fail_heads(repo, number, ledger):
 
 
 def _failed_heads(repo, number, ledger):
-    prefix = f"fix:{repo}#{number}:"
-    return {key[len(prefix):] for key in ledger if key.startswith(prefix)} | _merge_fail_heads(repo, number, ledger)
+    heads = _merge_fail_heads(repo, number, ledger)
+    for tag in ("fix", "failed"):
+        prefix = f"{tag}:{repo}#{number}:"
+        heads.update(key[len(prefix):] for key in ledger if key.startswith(prefix) and key[len(prefix):])
+    return heads
 
 
 def failed_reviews(repo, number, ledger):
@@ -48,8 +51,10 @@ def record_failed(repo, number, head, ledger) -> tuple[int | None, bool]:
         return None, False
     seen = _failed_heads(repo, number, ledger)
     count = max(raw_count, len(seen))
-    if state.get("head") == head or f"fix:{repo}#{number}:{head}" in ledger:
+    fail_key = f"failed:{repo}#{number}:{head}"
+    if state.get("head") == head or f"fix:{repo}#{number}:{head}" in ledger or fail_key in ledger:
         return count, False
     count = max(raw_count, len(seen - {head})) + 1
+    ledger[fail_key] = True
     ledger[_round_key(repo, number)] = {"count": count, "head": head}
     return count, True

@@ -126,6 +126,8 @@ class GateStateProof(unittest.TestCase):
             # Recording h1 does not double-count the already-counted merge-pass failure.
             self.assertEqual(lane.record_failed_review(REPO, NUMBER, h1, ledger), 1)
             self.assertEqual(lane.record_failed_review(REPO, NUMBER, h2, ledger), 2)
+            # Replaying an earlier manually failed head after a newer failure must not double-count it.
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h1, ledger), 2)
             # Round 3 hits GATE_ROUND_CAP = 3 even when round 1 only had merge-pass FAIL.
             self.assertEqual(lane.record_failed_review(REPO, NUMBER, h3, ledger), 3)
             emit.assert_called_once_with("round_cap", REPO, NUMBER, h3, reviews=3)
