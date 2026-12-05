@@ -929,7 +929,7 @@ _RECORDED_RE = re.compile(r"(?i)(?<!\bno )(?<!\bnot )(?<!\bwithout )\b(?:recorde
 _PROD_SHAPED_RE = re.compile(r"(?i)\b(?:production(?:[-\s]+shaped)?|prod(?:[-\s]+shaped)?)\b")
 _POST_INPUT_RE = re.compile(r"(?i)\b(?:posts?|messages?|alerts?|signals?|events?|payloads?|inputs?|trades?)\b")
 _E2E_RE = re.compile(r"(?i)\b(?:end[-\s]+to[-\s]+end|e2e)\b")
-_OUTCOME_RE = re.compile(r"(?i)(?:\b(?:to|into|assert(?:s|ing)?|verif(?:y|ies|ying)|expect(?:s|ing)?|check(?:s|ing)?|produc(?:e|es|ing)|emit(?:s|ting)?|yield(?:s|ing)?|print(?:s|ing)?|output(?:s|ting)?|show(?:s|ing)?|result(?:s|ing)?\s+in|reach(?:es|ing)?|confirm(?:s|ing)?)\b|->|=>)[^.!?;]{0,60}(?:\b(?:an?\s+|the\s+|\d+\s+|valid\s+|submitted\s+|paper\s+)?orders?\b(?!\s+(?:messages?|posts?|alerts?|signals?|events?|payloads?|inputs?|files?|replays?|failures?|paths?|schema|entry))|\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b)")
+_OUTCOME_RE = re.compile(r"(?i)(?:\b(?:to|into|assert(?:s|ing)?|verif(?:y|ies|ying)|expect(?:s|ing)?|check(?:s|ing)?|produc(?:e|es|ing)|emit(?:s|ting)?|yield(?:s|ing)?|print(?:s|ing)?|output(?:s|ting)?|show(?:s|ing)?|result(?:s|ing)?\s+in|reach(?:es|ing)?|confirm(?:s|ing)?)\b|->|=>)[^.!?;]{0,60}(?:(?<!\bzero )(?<!\b0 )(?<!\bno )(?<!\bnone )\b(?:an?\s+|the\s+|[1-9]\d*\s+|valid\s+|submitted\s+|paper\s+)?orders?\b(?!\s+(?:messages?|posts?|alerts?|signals?|events?|payloads?|inputs?|files?|replays?|failures?|paths?|schema|entry))|\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b)")
 _FIXTURE_ONLY_RE = re.compile(r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|synthetic\s+(?:only\s+)?fixtures?|hand[-\s]+crafted\s+fixtures?)\b")
 _SOLE_FIXTURE_RE = re.compile(r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )\b(?:fixture[-\s]+only|fixtures?\s+only|(?:only|solely(?:\s+(?:from|on|with|using))?)\s+(?:builder[-\s]+written\s+|synthetic\s+|hand[-\s]+crafted\s+)?fixtures?)\b")
 _TRADING_WAIVER_RE = re.compile(r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|:[ \t]+|[ \t]+-[ \t]+)[ \t]*([^\n]*[A-Za-z0-9][^\n]*)$")
@@ -938,11 +938,12 @@ _REPLAY_ACTION_RE = re.compile(r"(?i)\b(?:run|runs|running|replay|replays|replay
 _NEGATED_REPLAY_RE = re.compile(r"(?i)\b(?:skip|skips|skipping|omit|omits|omitting|defer|defers|waive|waives|without|no|not|never|do\s+not|don't|cannot|can't)\b.{0,40}\b(?:recorded|replay|run|running|execute|production[-\s]+shaped|prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e)\b")
 _LIVE_DISCLAIMER_RE = re.compile(r"(?i)\b(?:without|no|not|never)\s+(?:(?:check|plac|submitt|send|execut|touch|hitt|requir|trigger|us)ing\s+|(?:check|place|submit|send|execute|touch|hit|require|trigger|use)\s+)?(?:live|real|broker|production)\s+(?:order\s+)?(?:submission|execution|fills?|placement|trading|keys?|orders?)\b")
 _NEGATED_OUTCOME_RE = re.compile(r"(?i)(?:\b(?:without|skip|skips|skipping|omit|omits|omitting|ignore|ignores|ignoring)\b.{0,30}\b(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?)\b|\b(?:do\s+not|don't|not|never)\s+(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|produce|emit|expect)\b.{0,25}\b(?:orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?|assertions?)\b|\bno\s+(?:orders?|refusals?|outcome)\s+(?:check|assertion|verification)\b)")
-_CONDITIONAL_RE = re.compile(r"(?i)\b(?:if\s+(?:possible|available|needed|applicable|recorded\b|captured\b|real\b|time\s+permits)|when\s+available|optional(?:ly)?|best[-\s]+effort|nice\s+to\s+have)\b")
-_PLACEHOLDER_WAIVER_RE = re.compile(r"(?i)\b(?:tbd|todo|pending|to\s+follow|later|placeholder|n/a|none|unknown|wip)\b")
-_WAIVER_REASON_RE = re.compile(r"(?i)\b(?:no|not|only|unchanged|pure|schema|docs?|comment|rename|refactor|format|lint|log(?:ging)?|metric|ui|css|config|read[-\s]?only|non[-\s]?trading|display|cosmetic|typo|dead|delet(?:e|ed|ion)|remov(?:e|ed)|helper)\b")
-_EMPIRICAL_CMD_RE = re.compile(r"(?:\b(?:python3?|pytest|node|npm|npx|pnpm|yarn|bash|sh|uv|cargo|go|make|ts-node|tsx|bun)\s+(?:-[mk]\s+\S+|(?:run|test|exec)\s+\S+|[A-Za-z0-9_./-]*[/\.][A-Za-z0-9_./-]+|(?:replay|golden|e2e)[A-Za-z0-9_./-]*)|\./[A-Za-z0-9_./-]+)")
-_TRIVIAL_CMD_RE = re.compile(r"(?i)(?:^|[\s`'\"])(?:--version|-V|--help|-h)(?=[\s`'\",.;:]|$)")
+_CONDITIONAL_RE = re.compile(r"(?i)\b(?:(?:if|when|once)\s+(?:possible|available|needed|applicable|ready|present|readable|accessible|recorded\b|captured\b|real\b|time\s+permits|(?:the\s+)?(?:recorded\s+|captured\s+|real\s+|prod(?:uction)?\s+|input\s+|replay\s+|capture\s+)?(?:files?|captures?|posts?|data|inputs?|logs?)\s+(?:is|are|can\s+be|becomes?)\s+(?:available|present|read(?:able)?|ready|delivered|accessible|found|exist))|optional(?:ly)?|best[-\s]+effort|nice\s+to\s+have)\b")
+_PLACEHOLDER_WAIVER_RE = re.compile(r"(?i)\b(?:tbd|todo|pending|to\s+follow|later|placeholder|n/a|none|unknown|wip|no\s+(?:reason|rationale|justification|explanation|details?)|(?:reason|rationale|justification)\s+(?:not|un)(?:provided|supplied|given|available)|not\s+(?:provided|supplied|given))\b")
+_WAIVER_REASON_RE = re.compile(r"(?i)\b(?:no\s+(?:trading|order|execution|path|runtime|logic|behavior|code)|unchanged|pure|schema|docs?|comment|rename|refactor|format|lint|log(?:ging)?|metric|ui|css|config|read[-\s]?only|non[-\s]?trading|display|cosmetic|typo|dead|delet(?:e|ed|ion)|remov(?:e|ed)|helper)\b")
+_EMPIRICAL_CMD_RE = re.compile(r"(?:\b(?:python3?|pytest|node|npm|npx|pnpm|yarn|bash|sh|uv|cargo|go|make|ts-node|tsx|bun)\s+(?:-[A-Za-z0-9_-]+\s+)?(?:(?:run|test|exec)\s+)?(?:[A-Za-z0-9_./-]*[/\.][A-Za-z0-9_./-]+|(?:replay|golden|e2e)[A-Za-z0-9_./-]*)(?:\s+(?:--?[A-Za-z0-9_=-]+|[A-Za-z0-9_./-]*[/\.][A-Za-z0-9_./-]+))*|\./[A-Za-z0-9_./-]+(?:\s+(?:--?[A-Za-z0-9_=-]+|[A-Za-z0-9_./-]*[/\.][A-Za-z0-9_./-]+))*)")
+_REPLAY_CMD_TARGET_RE = re.compile(r"(?i)(?:replay|golden|recorded|capture|e2e|end[_-]?to[_-]?end)")
+_TRIVIAL_CMD_RE = re.compile(r"(?i)(?:^|[\s`'\"/.-])(?:--version|-V|--help|-h|lint|ruff|mypy|flake8|black|eslint|prettier|tsc)(?=[\s`'\".,;:/-]|$)")
 _GOLDEN_RE = re.compile(r"(?i)\b(?:trading|order|recorded)[-\s]+golden[-\s]+path\b|\bgolden[-\s]+path\b")
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
@@ -989,11 +990,14 @@ def _active_blocks(text):
             cur.append(line)
     for block in blocks + ([" ".join(cur)] if cur else []):
         norm = " ".join(block.split())
-        check = _LIVE_DISCLAIMER_RE.sub(" ", norm)
-        if norm and not _NEGATED_REPLAY_RE.search(check) and not _NEGATED_OUTCOME_RE.search(check):
-            sents = [s.strip() for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm) if s.strip() and not _CONDITIONAL_RE.search(_LIVE_DISCLAIMER_RE.sub(" ", s))]
-            if sents:
-                yield " ".join(sents), sents
+        sents = []
+        for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm):
+            s = s.strip()
+            check = _LIVE_DISCLAIMER_RE.sub(" ", s)
+            if s and not (_CONDITIONAL_RE.search(check) or _NEGATED_REPLAY_RE.search(check) or _NEGATED_OUTCOME_RE.search(check)):
+                sents.append(s)
+        if sents:
+            yield " ".join(sents), sents
 
 
 def _valid_trading_waiver(text):
@@ -1016,12 +1020,21 @@ def _has_recorded_e2e_clause(text):
     )
 
 
+def _has_replay_command(s):
+    spans = re.findall(r"`([^`\n]+)`", s) or [m.group(0) for m in _EMPIRICAL_CMD_RE.finditer(s)]
+    for cmd in spans:
+        m = _EMPIRICAL_CMD_RE.search(cmd)
+        if m and _REPLAY_CMD_TARGET_RE.search(cmd) and not _TRIVIAL_CMD_RE.search(cmd):
+            return True
+    return False
+
+
 def _has_empirical_replay_proof(text):
     if _valid_trading_waiver(text):
         return True
     return any(
         any((_RECORDED_RE.search(s) or _GOLDEN_RE.search(s)) and not _SOLE_FIXTURE_RE.search(s)
-            and _OUTCOME_RE.search(s) and _EMPIRICAL_CMD_RE.search(s) and not _TRIVIAL_CMD_RE.search(s) for s in sents)
+            and _OUTCOME_RE.search(s) and _has_replay_command(s) for s in sents)
         for _, sents in _active_blocks(text)
     )
 
