@@ -11,7 +11,7 @@ import models as model_list
 from answer_format import ANSWER_FORMAT
 from close_check import STANDING_INSTRUCTION, markdown_section
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import (STRICT_SIZE_REPOS, partial_claim, complete_pass, deletion_only_summary, diff_files,
+from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
                          edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
                          recorded_pass, size_numbers, size_text, thread_is_gone)
 import claims
@@ -39,7 +39,6 @@ LIST_WORKERS = 6
 CALL_TIMEOUT = 30
 COORDQ_TIMEOUT = 120
 LIVE_STATUSES = ["preparing", "queued", "starting", "running", "waiting"]
-STAGES = ("stage:backlog", "stage:todo")
 # The hold label is named `stage:hold` so it reads as a stage on the board, but
 # it is a family of its own: a hold says the ticket waits for Shyam, and it
 # never counts as the one stage label a ticket needs.
@@ -237,37 +236,6 @@ def repo_config(cfg, repo):
     return cfg["repos"][repo]
 
 
-def ensure_labels(a):
-    cfg = load_config()
-    wanted = label_names(cfg) + [("stage", STARTED_LABEL)]
-    for repo in cfg["repos"]:
-        existing = {l["name"].lower(): l for l in gh_json(["label", "list", "-R", repo, "--limit", "1000", "--json", "name,color"])}
-        create, recolor, ok = [], [], 0
-        for family, name in wanted:
-            color = FAMILY_COLORS[family]
-            have = existing.get(name.lower())
-            if have is None:
-                create.append((name, color))
-            elif have["color"].lower() != color:
-                recolor.append((name, color))
-            else:
-                ok += 1
-        line = f"{repo}: {ok} ok, {len(create)} to create, {len(recolor)} to recolor"
-        if create and len(create) < len(wanted):
-            line += " [create: " + ", ".join(n for n, _ in create) + "]"
-        if recolor:
-            line += " [recolor: " + ", ".join(n for n, _ in recolor) + "]"
-        print(line)
-        if not a.apply:
-            continue
-        for name, color in create:
-            gh(["label", "create", name, "-R", repo, "--color", color])
-        for name, color in recolor:
-            gh(["label", "edit", name, "-R", repo, "--color", color])
-    if not a.apply:
-        print(f"plan only ({len(wanted)} labels per repo); rerun with --apply to create and recolor")
-
-
 def split_labels(cfg, names):
     groups = {f: [] for f in FAMILIES}
     other = []
@@ -338,16 +306,6 @@ def normalize_issue(cfg, repo, raw):
         "problems": problems,
         "updatedAt": raw["updatedAt"],
     }
-
-
-def search_owner(owner, stage):
-    limit = 100
-    while True:
-        rows = gh_json(["search", "issues", "--owner", owner, "--state", "open", "--label", stage, "--limit", str(limit),
-                        "--json", "repository,number,title,labels,updatedAt,url"])
-        if len(rows) < limit or limit >= 1000:
-            return rows
-        limit = min(limit * 2, 1000)
 
 
 def read_repo_issues(cfg, repo, fresh, optional):
@@ -882,9 +840,6 @@ def body_section(body, name):
                 break
         return "\n".join(lines[i + 1:end]).strip()
     return None
-
-
-NON_OVERLAPPING_PREFIXES = ("evidence/", "docs/")
 
 
 def _scope_in_lines(body, include_inline=False):
@@ -2816,23 +2771,6 @@ def close_check_module():
     return close_check
 
 
-def builder_thread(repo, number):
-    """The thread that built the ticket, when the ledger knows it."""
-    try:
-        cfg = load_config()
-        repo_config(cfg, repo)
-        issue = fetch_issue(repo, number)
-        ticket = parse_ticket(cfg, repo, issue)
-        ledger = ledger_of(issue, authed_login())
-        for attempt in sorted(intents(ledger), key=lambda entry: entry["attempt"], reverse=True):
-            thread = thread_for_attempt(cfg, ticket, [attempt])
-            if thread:
-                return thread["threadId"]
-    except (Refuse, GhError, OSError, ValueError, KeyError, SystemExit):
-        return None
-    return None
-
-
 DEFAULT_DECISIONS = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
 
 
@@ -2981,101 +2919,6 @@ def cmd_abandon(a):
     claims.release(ticket=f"{repo.lower()}#{n}")
     if not queued and not live_threads:
         print("no live thread or queued item to stop")
-
-
-def cmd_show(a):
-    cfg = load_config()
-    repo, n = parse_ref(a.ref)
-    try:
-        repo_config(cfg, repo)
-        issue = fetch_issue(repo, n)
-        t = parse_ticket(cfg, repo, issue)
-        ledger = ledger_of(issue, authed_login())
-        thread = thread_for_attempt(cfg, t, ledger) if t["key"] and intents(ledger) else None
-        queued = queue_items(repo, n)
-        out = {
-            "repo": repo,
-            "number": n,
-            "id": issue["id"],
-            "url": t["url"],
-            "key": t["key"],
-            "title": t["title"],
-            "state": t["state"],
-            "body": t["body"],
-            "bodyHash": hashlib.sha256(t["body"].encode()).hexdigest()[:16],
-            "stage": t["stage"],
-            "priority": int(t["priority"]) if t["priority"] else None,
-            "type": t["type"],
-            "builder": t["builder"],
-            "reviewer": t["reviewer"],
-            "problems": t["problems"],
-            "template": template_status(cfg, t["body"]),
-            "blockers": blockers_of(issue),
-            "ledger": ledger,
-            "queued": [{"id": i["id"], "title": i["title"]} for i in queued],
-            "latestAttempt": {
-                "attempt": max((e["attempt"] for e in intents(ledger)), default=None),
-                "threadId": thread["threadId"] if thread else None,
-                "status": thread["status"] if thread else ("queued" if queued else
-                          ("not running (no thread recorded)" if intents(ledger) else None)),
-            },
-        }
-    except Refuse as e:
-        die(f"refused: {e}", 2)
-    except GhError as e:
-        die(f"gh failed ({e.kind}): {e}")
-    print(json.dumps(out, indent=1))
-
-
-def set_target(cfg, family, value):
-    if value == "none":
-        return None
-    valid = {
-        "stage": cfg["labels"]["stage"],
-        "priority": cfg["labels"]["priority"],
-        "builder": builder_ids(),
-        "reviewer": reviewer_ids(),
-    }[family]
-    if value not in valid:
-        raise Refuse(f"unknown {family} {value!r}, expected one of: {', '.join(valid)}, none")
-    return value
-
-
-def cmd_set(a):
-    cfg = load_config()
-    repo, n = parse_ref(a.ref)
-    wanted = {f: getattr(a, f) for f in ("stage", "priority", "builder", "reviewer") if getattr(a, f) is not None}
-    if not wanted:
-        die("nothing to set: pass --priority, --builder, --reviewer or --stage", 2)
-    try:
-        repo_config(cfg, repo)
-        targets = {f: set_target(cfg, f, v) for f, v in wanted.items()}
-        issue = gh_json(["issue", "view", str(n), "-R", repo, "--json", "labels"])
-        names = [l["name"] for l in issue["labels"]]
-        groups, _ = split_labels(cfg, names)
-        pair = {f: targets[f] if f in targets else one(groups[f]) for f in ("builder", "reviewer")}
-        if pair["builder"] and pair["reviewer"]:
-            builder_vendor = next(e["vendor"] for e in model_list.entries("build") if e["id"] == pair["builder"])
-            reviewer_vendor = next(e["vendor"] for e in model_list.entries("review") if e["id"] == pair["reviewer"])
-            if builder_vendor == reviewer_vendor:
-                raise Refuse(f"builder {pair['builder']} and reviewer {pair['reviewer']} are both vendor {builder_vendor}")
-        add, remove = [], []
-        for family, value in targets.items():
-            remove += [f"{family}:{v}" for v in groups[family] if v != value]
-            if value and value not in groups[family]:
-                add.append(f"{family}:{value}")
-        if add or remove:
-            args = ["issue", "edit", str(n), "-R", repo]
-            if add:
-                args += ["--add-label", ",".join(add)]
-            if remove:
-                args += ["--remove-label", ",".join(remove)]
-            gh(args)
-    except Refuse as e:
-        die(f"refused: {e}", 2)
-    except GhError as e:
-        die(f"gh failed ({e.kind}): {e}")
-    print(json.dumps(sorted((set(names) | set(add)) - set(remove))))
 
 
 def size_caps(cfg):
@@ -3310,9 +3153,6 @@ def cmd_preflight(a):
 def main():
     p = argparse.ArgumentParser(prog="ticket")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("labels")
-    s.add_argument("--apply", action="store_true")
-    s.set_defaults(fn=ensure_labels)
     s = sub.add_parser("open", help="open a ticket with a minted key")
     s.add_argument("--repo", required=True, help="owner/repo")
     s.add_argument("--title", required=True, help="the ticket title; the key is minted when it has none")
@@ -3361,13 +3201,6 @@ def main():
     s.add_argument("ref")
     s.add_argument("--reason", required=True)
     s.set_defaults(fn=cmd_abandon)
-    s = sub.add_parser("set")
-    s.add_argument("ref")
-    s.add_argument("--priority")
-    s.add_argument("--builder")
-    s.add_argument("--reviewer")
-    s.add_argument("--stage")
-    s.set_defaults(fn=cmd_set)
     s = sub.add_parser("size", help="print the runtime and proof line counts of this branch against the caps")
     s.add_argument("--issue", type=int)
     s.add_argument("--repo", default=None)
@@ -3379,10 +3212,6 @@ def main():
     s.add_argument("--repo-dir")
     s.add_argument("--base", default=None)
     s.set_defaults(fn=cmd_preflight)
-    s = sub.add_parser("show")
-    s.add_argument("ref")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(fn=cmd_show)
     a = p.parse_args()
     try:
         a.fn(a)

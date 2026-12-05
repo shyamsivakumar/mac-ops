@@ -6477,6 +6477,8 @@ def cmd_park(args: argparse.Namespace) -> int:
     which is how the rule is proved without a live approval dialog."""
     deadline = time.monotonic() + args.deadline
     root = report_root(args.root)
+    if args.fixture:
+        return cmd_fixture_park(args, root, deadline)
     policy = policy_snapshot(root)
     budget = budget_of(policy)
     allowed = cycle_allow(policy)
@@ -6568,6 +6570,175 @@ def cmd_park(args: argparse.Namespace) -> int:
         f"{len(parked)} parked, {len(snags)} problems"
     )
     write_shift_line(root, f"park | {len(parked)} parked | {len(snags)} problems")
+    return 0
+
+
+def cmd_fixture_park(args: argparse.Namespace, root: Path, deadline: float) -> int:
+    """Park a fixture's pending request, and never answer it.
+
+    The fixture names the thread that holds the request. The command
+    reads that thread through T3, exactly as it reads a real thread, so
+    the request it parks is the request the real path would park. The
+    proof runs it with a T3 stub that fails on every call but a read, so
+    an answer would fail loudly instead of passing quietly."""
+    file = Path(args.fixture).expanduser()
+    text = read_text(file)
+    if not text.strip():
+        die(f"the fixture {file} is empty or cannot be read")
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        die(f"the fixture {file} is not JSON: {exc}")
+    if not isinstance(data, dict):
+        die(f"the fixture {file} is not a JSON object")
+    thread = str(data.get("thread") or "")
+    if not thread:
+        die(f"the fixture {file} names no thread")
+    record, error = read_thread_record(thread, deadline)
+    if error == THREAD_MISSING:
+        snags = [missing_thread_snag(stamp_line(), str(args.fixture), thread)]
+        if args.dry_run:
+            emit("--- parking lot (dry run, nothing written) ---")
+            emit(parking_lot_text([]))
+            emit("--- snag log (dry run, nothing written) ---")
+            emit(snag_log_text([snag_section(title, fields) for title, fields in snags]))
+            return 0
+        outcome = write_parking_lot(root, [])
+        snag_outcome = write_snag_log(root, snags)
+        emit(
+            f"overnight: parking lot {outcome}; snag log {snag_outcome}; "
+            f"0 parked, {len(snags)} problems (thread missing after retry)"
+        )
+        write_shift_line(
+            root, f"park | 0 parked | {len(snags)} problems | thread missing"
+        )
+        return 0
+    if error:
+        snags = [
+            (
+                f"{stamp_line()} · {args.fixture}",
+                [
+                    (
+                        "Problem",
+                        "a thread could not be read, so the parking lot was not "
+                        "rewritten",
+                    ),
+                    ("What the shift did", error),
+                    (
+                        "Next",
+                        "the shift reads the thread again on the next cycle",
+                    ),
+                ],
+            )
+        ]
+        if args.dry_run:
+            emit(
+                f"overnight: REFUSED: the parking lot was not written: {error}",
+                err=True,
+            )
+            emit(snag_log_text([snag_section(title, fields) for title, fields in snags]))
+            return 1
+        outcome = write_snag_log(root, snags)
+        emit(
+            f"overnight: REFUSED: the parking lot was not written: {error}",
+            err=True,
+        )
+        emit(f"overnight: snag log {outcome}")
+        return 1
+    if not record:
+        emit(
+            f"overnight: REFUSED: the thread {thread} could not be read",
+            err=True,
+        )
+        return 1
+    request = pending_request_from(record)
+    if not request["pending"]:
+        emit(
+            f"overnight: REFUSED: the thread {thread} holds no pending request",
+            err=True,
+        )
+        return 1
+    repo = str(data.get("repo") or "")
+    key = str(data.get("key") or "")
+    number = data.get("number")
+    label = f"{key} (#{number})" if key else f"{repo}#{number}"
+    title = " ".join(str(data.get("title") or data.get("item") or "").split())
+    stamp = datetime.now(PT).strftime("%Y-%m-%d %I:%M %p PT")
+    fields = [
+        ("Repo", repo),
+        ("Ticket", key),
+        ("Kind", request["kind"]),
+        ("Thread", thread),
+        ("Parked at", stamp),
+        (
+            "Default",
+            "the request stays unanswered and the item stays parked",
+        ),
+        (
+            "Recommend",
+            "answer the request in the morning; the shift never answers one",
+        ),
+        (
+            "Next",
+            "Shyam answers the request, and the shift works the item again",
+        ),
+    ]
+    heading = f"{label} · {title}" if title else label
+    if request["text"]:
+        parked = [
+            parking_section(heading, fields)
+            + "\n"
+            + "The request, quoted exactly as the tool showed it:\n"
+            + "\n"
+            + quoted_text(request["text"])
+        ]
+        snags: list[tuple[str, list[tuple[str, str]]]] = []
+    else:
+        parked = [
+            parking_section(
+                heading,
+                fields + [("Request", "the text of the request could not be read")],
+            )
+        ]
+        snags = [
+            (
+                f"{stamp} · {heading}",
+                [
+                    ("Repo", repo),
+                    ("Ticket", key),
+                    (
+                        "Problem",
+                        "a thread waits on a person and the request's text could "
+                        "not be read",
+                    ),
+                    ("Thread", thread),
+                    (
+                        "What the shift did",
+                        "the item was parked without the request's text, and the "
+                        "request was not answered",
+                    ),
+                    ("Next", "Shyam reads the thread and answers it"),
+                ],
+            )
+        ]
+    if args.dry_run:
+        emit("--- parking lot (dry run, nothing written) ---")
+        emit(parking_lot_text(parked))
+        emit("--- snag log (dry run, nothing written) ---")
+        emit(snag_log_text([snag_section(title, fields) for title, fields in snags]))
+        return 0
+    outcome = write_parking_lot(root, parked)
+    snag_outcome = write_snag_log(root, snags)
+    if outcome.startswith("failed") or snag_outcome.startswith("failed"):
+        emit(
+            f"overnight: the records were not written: {outcome}, {snag_outcome}",
+            err=True,
+        )
+        return 1
+    emit(f"overnight: parking lot {outcome}; snag log {snag_outcome}")
+    emit(parking_lot_text(parked))
+    if snags:
+        emit(snag_log_text([snag_section(title, fields) for title, fields in snags]))
     return 0
 
 
@@ -6723,6 +6894,11 @@ def main() -> int:
     park = sub.add_parser(
         "park",
         help="write the parking lot and the snag log (spec part T10)",
+    )
+    park.add_argument(
+        "--fixture",
+        default=None,
+        help="a JSON file that names the thread that holds a pending request",
     )
     park.add_argument(
         "--root",
