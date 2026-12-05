@@ -23,7 +23,8 @@ from contextlib import closing
 
 TRUTHY = {"1", "true", "yes", "on"}
 FALSY = {"0", "false", "no", "off"}
-AMBIGUOUS_EXIT = re.compile(r"timed? out|connection (?:closed|reset)|broken pipe|unexpected eof", re.I)
+_OPAQUE_TOKEN = re.compile(r"(?<![A-Za-z0-9/._-])(?=[A-Za-z0-9_-]{24,})(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]+")
+_DIAG_WORDS = frozenset({"error", "fatal", "warning", "model", "limit", "credits", "usage", "quota", "rate", "invalid", "unknown", "unsupported", "failed", "failure", "denied", "unauthorized", "authentication", "timeout", "timed", "connection", "reset", "closed", "broken", "pipe", "unavailable", "overloaded", "orb", "runner", "executor", "thread", "amp", "status", "code", "http", "monthly", "balance", "spend", "need", "least", "start", "resume", "your", "with", "from", "that", "this", "have", "been", "not", "for", "and", "the", "are", "was", "use", "work", "without", "machine", "local", "own", "cli", "option", "flag", "argument", "write", "response", "logged", "api", "key", "too", "many", "requests", "bad", "gateway", "502", "503", "504", "429"})
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
 RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
@@ -42,6 +43,7 @@ KIMI_TOKENS_PER_MINUTE = 24290
 DEFAULT_STATE = Path(os.path.expanduser("~")) / "Code" / "coordinator" / "queue" / "orb-bucket.json"
 
 _AMP_PORT_REPLY = ContextVar("amp_port_reply", default=None)
+_LAUNCH_TAG = ContextVar("orb_launch_tag", default=None)
 
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class LaunchRefused(OrbError): pass
@@ -56,30 +58,51 @@ def enabled(env=None):
 def launch_recovery_on(env=None):
     return ((env if env is not None else os.environ).get("ORB_LAUNCH_RECOVERY", "")).strip().lower() not in FALSY
 
+def job_tag(job):
+    return f"req:{job[7:19]}" if is_runner_job(job) else None
+
+def find_thread_by_title(tag, timeout=15):
+    if not isinstance(tag, str) or not tag: raise OrbError("thread lookup needs a job tag")
+    out = _run(["threads", "list", "--include-archived", "--limit", "50"], timeout=timeout)
+    if not re.search(r"thread url|─{3,}|no threads", out, re.I): raise OrbError("thread listing unreadable")
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()):
+            found = THREAD_URL.search(s)
+            if found: return found.group(1)
+    return None
+
 def extract_thread_id(result):
     tid = result.get("threadId") if isinstance(result, dict) else None
     if not isinstance(tid, str) or not re.fullmatch(r"T-[0-9A-Za-z-]+", tid):
         raise OrbError("runner job has no registered thread")
     return tid
 
-def format_launch_errors(failures):
-    if len(failures) <= 1: return failures[0][1] if failures else "amp --executor exited 1"
+def format_launch_errors(failures, max_len=196):
+    if not failures: return "amp --executor exited 1"
+    if len(failures) == 1: return failures[0][1][:max_len].rstrip()
     parsed = [(str(m).rsplit("/", 1)[-1], *msg.partition(": ")[::2]) for m, msg in failures]
     head = parsed[0][1] if len({p for _, p, _ in parsed}) == 1 else "amp launch failed"
     if len({d for _, _, d in parsed}) == 1:
         names = ", ".join(m for m, _, _ in parsed)
-        return f"{head} ({names})" + (f": {parsed[0][2]}" if parsed[0][2] else "")
-    budget = max(16, max(32, 196 - len(head) - 2 - 3 * (len(parsed) - 1)) // len(parsed))
-    return f"{head}: " + " | ".join(f"{m}: {d or p}"[:budget].rstrip() for m, p, d in parsed)
+        return (f"{head} ({names})" + (f": {parsed[0][2]}" if parsed[0][2] else ""))[:max_len].rstrip()
+    budget = max(16, max(32, max_len - len(head) - 2 - 3 * (len(parsed) - 1)) // len(parsed))
+    tag_cap = min(12, max(4, budget // 3))
+    parts = [f"{m[:tag_cap]}: {(d or p)[:max(8, budget - len(m[:tag_cap]) - 2)]}".rstrip() for m, p, d in parsed]
+    return f"{head}: " + " | ".join(parts)
 
 def _safe_stderr(err, args, limit=160):
     text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(err or "")).replace("\r", "\n").replace("\x00", "")
     brief = str(args[args.index("-x") + 1]) if "-x" in args and args.index("-x") + 1 < len(args) else ""
-    for part in ({brief, brief.strip(), *(ln.strip() for ln in brief.splitlines() if len(ln.strip()) >= 6)} - {""}) if brief else ():
-        text = text.replace(part, "")
+    if brief:
+        for part in sorted({brief, brief.strip(), *(ln.strip() for ln in brief.splitlines() if ln.strip())}, key=len, reverse=True):
+            if part: text = text.replace(part, "")
+        for tok in sorted({t for t in re.findall(r"[A-Za-z0-9_./:-]{3,}", brief) if t.lower() not in _DIAG_WORDS}, key=len, reverse=True):
+            text = re.sub(r"(?i)(?<![A-Za-z0-9_./:-])" + re.escape(tok) + r"(?![A-Za-z0-9_./:-])", "", text)
     if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
     from coord_logs import redact
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in redact(text).splitlines() if ln.strip()]
+    text = _OPAQUE_TOKEN.sub("[redacted]", redact(text))
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
     if any(re.match(r"^(?:error|fatal):", ln, re.I) for ln in lines): lines = [ln for ln in lines if not re.match(r"^warning:", ln, re.I)]
     return "; ".join(lines)[:limit].strip()
 
@@ -115,9 +138,7 @@ def _run(args, cwd=None, timeout=300):
         else:
             error_type = OrbError
         detail = _safe_stderr(err, args) if args[0] == "--executor" and launch_recovery_on() else ""
-        exc = error_type(f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else ""))
-        exc.no_thread, exc.ambiguous = bool(no_thread and not is_ios_runner), bool(AMBIGUOUS_EXIT.search(err))
-        raise exc
+        raise error_type(f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else ""))
     return done.stdout
 
 def final_text(export):
@@ -164,7 +185,9 @@ def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None
                 raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
             args += ["--orb-execute", "--orb-provider", orb_provider]
     try:
-        out = _run([*args, "-x", brief], cwd, timeout)
+        tag = _LAUNCH_TAG.get()
+        extra = ["--title", tag] if isinstance(tag, str) and tag and platform != "ios" else []
+        out = _run([*args, *extra, "-x", brief], cwd, timeout)
         found = THREAD_URL.search(out)
         if not found:
             raise OrbError("no thread URL in the launch output, so the job would be lost")
@@ -308,6 +331,8 @@ def read_rows(filename, *, strict=False):
             raise OrbError("runner registry unreadable") from None
         return path, {}
 
+
+def native_reply(thread, project): return {"thread": {"threadId": thread, "projectId": project, "status": "running"}}
 
 def amp_launch_reply(job, native, project):
     thread = dict(threadId=job, projectId=project, status="running")
