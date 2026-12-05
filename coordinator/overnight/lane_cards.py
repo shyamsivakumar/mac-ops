@@ -1,7 +1,23 @@
 """lane_cards: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
+from contextvars import ContextVar
+import os
 from pathlib import Path
 import subprocess
 from typing import TYPE_CHECKING
+
+_KEEP_DESIGN_NOTE = ContextVar("lane_keep_design_note", default=None)
+
+def _decisions_path(configured, default=None):
+    live = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
+    if str(configured) != live:
+        return configured
+    base = (default if default and str(default) != live else None) or os.environ.get("COORDINATOR_DECISIONS") or live
+    if str(base) == live and (iso := os.environ.get("COORDINATOR_TEST_ISOLATION_DIR")):
+        path = Path(iso) / "decisions.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.exists() or path.write_text('{"items": []}\n')
+        return str(path)
+    return base
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
@@ -121,13 +137,28 @@ def card_on_board(alarm_id):
     reads as no card, so a missing card is raised again instead of being
     trusted to a ledger key.
     """
-    _, board = alarms.read_board(alarms.board_for(DECISIONS_PATH, alarm_id))
+    from lane_cards import _decisions_path
+    _, board = alarms.read_board(alarms.board_for(_decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH), alarm_id))
     return any(isinstance(entry, dict) and entry.get("id") == alarm_id
                for entry in (board or {"items": []})["items"])
 
 
 def round_cap_to_board(repo):
     return CFG[repo].get("build") == "here"
+
+
+def design_note_id(repo, number):
+    return f"design-note-{repo.replace('/', '-')}-{number}"
+
+
+def design_note_item(repo, number, head, rounds=None, gate=None, cap=3):
+    count, short = (rounds if type(rounds) is int and rounds >= cap else cap), str(head or "")[:8]
+    gate_ref = f" (last gate thread {gate})" if isinstance(gate, str) and gate else ""
+    return {"id": design_note_id(repo, number), "group": "Coordinator", "kind": "action",
+            "title": f"Design note needed for {repo}#{number}: stopped after {count} failed gate rounds.",
+            "cause": f"{repo}#{number} head {short}: {count} failed gate rounds (cap {cap})",
+            "why": (f"{repo}#{number} hit the {cap}-round gate convergence cap on head {short} ({count} failed reviews){gate_ref}. "
+                    "Gate and fix launches are stopped instead of running a 4th findings round. Bring a design note to the Coordinator or re-cut the PR (add `gate:keep-fixing` only after resolving the design issue).")}
 
 
 def gate_round_decision(repo, number, head, ledger, gate=None):
@@ -139,23 +170,33 @@ def gate_round_decision(repo, number, head, ledger, gate=None):
     that the card is there: a card that was withdrawn or never written is
     raised again, so the ledger and the board cannot disagree.
     """
+    from lane_cards import _KEEP_DESIGN_NOTE, _decisions_path, design_note_item
+    board = _decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH)
     if not round_cap_to_board(repo):
-        return record_round_cap(repo, number, head, ledger, gate)
+        token = _KEEP_DESIGN_NOTE.set((repo, number))
+        try:
+            note = record_round_cap(repo, number, head, ledger, gate)
+        finally:
+            _KEEP_DESIGN_NOTE.reset(token)
+        if not DRY and isinstance(entry := ledger.get(f"roundcap:{repo}#{number}"), dict):
+            item = design_note_item(repo, number, head, entry.get("rounds"), entry.get("gate"), GATE_ROUND_CAP)
+            alarms.route_update(board, item["id"], "raise", item)
+        return note
     lkey = f"rounds-decision:{repo}#{number}"
-    item = gate_round_item(repo, number, head)
+    item = {**gate_round_item(repo, number, head), "why": f"The lane stopped after {GATE_ROUND_CAP} failed gate rounds instead of running a 4th findings round. Bring a design note or re-cut the PR before requesting another gate."}
     if lkey in ledger:
         if DRY:
             return f"DRY #{number}: no fix round, the decisions item is on the board"
-        if alarms.migrate_stale(DECISIONS_PATH, item["id"]) != "wrote":
+        if alarms.migrate_stale(board, item["id"]) != "wrote":
             return f"#{number}: the decisions item could not be published"
         if card_on_board(item["id"]):
             return f"#{number}: no fix round, the decisions item is on the board"
-        if alarms.route_update(DECISIONS_PATH, item["id"], "raise", item) != "wrote":
+        if alarms.route_update(board, item["id"], "raise", item) != "wrote":
             return f"#{number}: the decisions item could not be published"
         return f"#{number}: no fix round, the decisions item was raised again"
     if DRY:
         return f"DRY #{number}: no fix round, one decisions item"
-    if alarms.route_update(DECISIONS_PATH, item["id"], "raise", item) != "wrote":
+    if alarms.route_update(board, item["id"], "raise", item) != "wrote":
         return f"#{number}: the decisions item could not be published"
     ledger[lkey] = item["id"]
     return (f"#{number}: no fix round after {GATE_ROUND_CAP} failed reviews, "
@@ -168,17 +209,19 @@ def clear_gate_round_decision(repo, number, ledger):
     Returns False when the item is still on the board. The ledger key
     stays, so the next pass retries the removal.
     """
+    from lane_cards import _KEEP_DESIGN_NOTE, _decisions_path, design_note_id
+    board = _decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH)
     ledger.pop(f"roundcap:{repo}#{number}", None)
-    lkey = f"rounds-decision:{repo}#{number}"
-    if lkey not in ledger:
-        alarm_id = gate_round_item(repo, number, "")["id"]
-        if DRY or not (card_on_board(alarm_id) or alarms._has_alarm(DECISIONS_PATH, alarm_id)):
-            return True
-    item = gate_round_item(repo, number, "")
-    if not DRY and alarms.route_update(DECISIONS_PATH, item["id"], "remove") != "wrote":
-        return False
-    ledger.pop(lkey, None)
-    return True
+    ok, lkey, alarm_id = True, f"rounds-decision:{repo}#{number}", gate_round_item(repo, number, "")["id"]
+    if lkey in ledger or (not DRY and (card_on_board(alarm_id) or alarms._has_alarm(board, alarm_id))):
+        if not DRY and alarms.route_update(board, alarm_id, "remove") != "wrote":
+            ok = False
+        else:
+            ledger.pop(lkey, None)
+    note_id = design_note_id(repo, number)
+    if not DRY and _KEEP_DESIGN_NOTE.get() != (repo, number) and (card_on_board(note_id) or alarms._has_alarm(board, note_id)):
+        ok &= alarms.route_update(board, note_id, "remove") == "wrote"
+    return ok
 
 
 def decision_route(item):
@@ -198,7 +241,7 @@ def decision_route(item):
 
 
 def publish_decision(item, *, queue=None, legacy=False):
-    from lane_cards import decision_route
+    from lane_cards import _decisions_path, decision_route
 
     _check_cancelled()
     if DRY:
@@ -207,15 +250,16 @@ def publish_decision(item, *, queue=None, legacy=False):
     if not isinstance(subject, str) or not subject.strip() or "\x00" in subject:
         sys.stderr.write("lane: decision item needs a valid id\n")
         return "failed"
+    board = _decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH)
     if legacy:
-        return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
+        return alarms.route_update(board, subject, "raise", item)
     route = decision_route(item)
     if route is None:
         if subject.startswith("promoted-"):
             return "wrote"
-        if subject.startswith(("lane-gate-rounds-", "herdr-build-", "lane-fix-idle-", "promote-click-")):
+        if subject.startswith(("lane-gate-rounds-", "design-note-", "herdr-build-", "lane-fix-idle-", "promote-click-")):
             if journal.latest_decision(subject) is None:
-                return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
+                return alarms.route_update(board, subject, "raise", item)
             return "wrote"
         return "skipped"
 
@@ -229,12 +273,12 @@ def publish_decision(item, *, queue=None, legacy=False):
         {"subject": subject, "category": category, "default": default, "deadline": time.time() + 86400,
          "title": title, "group": item.get("group"),
          "options": [option["label"] for option in item.get("options") or []]},
-        once=True, fallback=lambda _: alarms.route_update(DECISIONS_PATH, subject, "raise", item),
+        once=True, fallback=lambda _: alarms.route_update(board, subject, "raise", item),
     )["status"]
     if status == "answered":
         return withdraw_decision(subject, queue=queue)
-    if status != "fallback" and (card_on_board(subject) or alarms._has_alarm(DECISIONS_PATH, subject)):
-        alarms.route_update(DECISIONS_PATH, subject, "remove")
+    if status != "fallback" and (card_on_board(subject) or alarms._has_alarm(board, subject)):
+        alarms.route_update(board, subject, "remove")
     return "wrote"
 
 
@@ -271,8 +315,10 @@ def withdraw_decision(item_id, *, queue=None):
             queue.withdraw(item_id)
         except (OSError, ValueError) as exc:
             sys.stderr.write(f"lane: could not withdraw queued decision {item_id}: {exc}\n")
-    if card_on_board(item_id) or alarms._has_alarm(DECISIONS_PATH, item_id):
-        return alarms.route_update(DECISIONS_PATH, item_id, "remove", None)
+    from lane_cards import _decisions_path
+    board = _decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH)
+    if card_on_board(item_id) or alarms._has_alarm(board, item_id):
+        return alarms.route_update(board, item_id, "remove", None)
     return "wrote"
 
 
@@ -311,6 +357,9 @@ def card_candidate(item, lane_by_key, all_by_key, repos_by_dashed, open_prs):
     if match and match.group(1) in repos_by_dashed:
         repo, number = repos_by_dashed[match.group(1)], int(match.group(2))
         return None if (repo, number) in open_prs else ("pull", repo, number)
+    if (match := re.fullmatch(r"design-note-(.+)-(\d+)", item_id)) and match.group(1) in (dashed := {**{r.replace("/", "-"): r for r in all_by_key.values()}, **repos_by_dashed}):
+        repo, number = dashed[match.group(1)], int(match.group(2))
+        return None if (repo, number) in open_prs else ("pull", repo, number)
     match = re.fullmatch(r"(?:recut|proof|herdr-build)-([A-Za-z0-9]+)-(\d+)", item_id)
     if match and match.group(1) in all_by_key:
         repo, number = all_by_key[match.group(1)], int(match.group(2))
@@ -341,8 +390,9 @@ def reconcile_prompt_items(snapshot):
     is still open, so each candidate's own state is read before its card
     goes. Return how many were removed.
     """
-    boards = []
-    for path in (Path(DECISIONS_PATH), alarms.board_for(DECISIONS_PATH, "prompt-merge-MO-0")):
+    from lane_cards import _decisions_path
+    board, boards = _decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH), []
+    for path in (Path(board), alarms.board_for(board, "prompt-merge-MO-0")):
         try:
             boards.append(alarms.read_board(path)[1])
         except OSError:

@@ -1,7 +1,9 @@
 import json
 import subprocess
+import tempfile
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 from tests.test_lane_snapshot_tolerance import load_lane
@@ -23,8 +25,12 @@ class ConflictResolverProof(unittest.TestCase):
         self.ledger, self.dispatches = {}, []
         patches = ExitStack()
         self.addCleanup(patches.close)
+        scratch = Path(patches.enter_context(tempfile.TemporaryDirectory()))
+        self.decisions = scratch / "decisions.json"
+        self.decisions.write_text('{"items": []}\n')
         for name, value in {
             "CFG": {REPO: {"key": "AT", "projectId": "alpha"}},
+            "DECISIONS_PATH": str(self.decisions),
             "LANE_REPOS": [REPO], "DRY": False, "PASS_PRS": {},
             "SNAPSHOT": {"repos": {REPO: {"prs": [self.pr], "issues": [{"number": 468, "labels": []}]}}},
         }.items():

@@ -26,8 +26,12 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         self.ledger = {f"fix:{self.ident}:{head}": "sent" for head in self.heads[:2]}
         self.events_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.events_dir.cleanup)
+        self.decisions_path = Path(self.events_dir.name) / "decisions.json"
+        self.decisions_path.write_text(json.dumps({"items": []}))
         stack.enter_context(patch.dict(os.environ, {"COORD_JOURNAL_DIR": self.events_dir.name,
                                                   "COORD_INBOX_HOOK": "off"}))
+        stack.enter_context(patch.object(lane, "DECISIONS_PATH", str(self.decisions_path)))
+        stack.enter_context(patch.object(lane, "t3", return_value={}))
         stack.enter_context(patch.object(lane.journal, "installation_receipt", return_value={}))
         stack.enter_context(patch.object(lane, "CFG", {self.repo: {"key": "AA", "build": "here"}}))
         stack.enter_context(patch.object(lane, "MERGE_REPOS", [self.repo]))
@@ -37,8 +41,6 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         stack.enter_context(patch.object(lane, "publisher_status", return_value=None))
         stack.enter_context(patch.object(lane, "prereview_findings", return_value=None))
         stack.enter_context(patch.object(lane, "round_cap_to_board", return_value=False))
-        stack.enter_context(patch.object(lane, "card_on_board", return_value=False))
-        stack.enter_context(patch.object(lane.alarms, "_has_alarm", return_value=False))
         stack.enter_context(patch.object(lane, "scope_refused", return_value=False))
         stack.enter_context(patch.object(lane, "gatekeep_gave_up", return_value=False))
         self.receipts = {}
@@ -140,6 +142,13 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         self.merge.assert_not_called()
         self.park.assert_not_called()
         self.assertEqual(self.candidates([new]), [(new, "skip")])
+        items = json.loads(self.decisions_path.read_text())["items"]
+        self.assertEqual([item["id"] for item in items], [f"design-note-shyamsivakumar-alpha-agent-{self.number}"])
+        self.assertEqual(items[0]["group"], "Coordinator")
+        self.assertIn("design note", items[0]["why"].lower())
+        self.assertFalse(self.decisions_path.with_name("mac-ops-owner.json").exists())
+        self.assertTrue(lane.clear_gate_round_decision(self.repo, self.number, self.ledger))
+        self.assertEqual(json.loads(self.decisions_path.read_text())["items"], [])
 
     def test_round_cap_journal_write_failure_stops_before_dispatch(self):
         old = self.heads[2]

@@ -77,6 +77,71 @@ class DecisionsBoardTests(unittest.TestCase):
         ids = [item.get("id") for item in board.get("items", [])]
         self.assertNotIn("lane-gate-rounds-fixture-repo-20", ids)
 
+    def test_non_here_repo_raises_coordinator_design_note_and_reconciles(self):
+        repo = "shyamsivakumar/alpha-agent"
+        head = "a" * 40
+        ledger = {f"rounds:{repo}#715": {"count": 3, "head": head}}
+        snapshot = {"repos": {repo: {"prs": [{"number": 715}]}}}
+        with tempfile.TemporaryDirectory() as scratch:
+            board = Path(scratch) / "decisions.json"
+            board.write_text(json.dumps({"items": []}))
+            with patch.object(lane, "DECISIONS_PATH", str(board)), \
+                    patch.object(lane, "CFG", {repo: {"key": "AT"}}), \
+                    patch.object(lane, "LANE_REPOS", [repo]), \
+                    patch.object(lane, "SNAPSHOT", snapshot), \
+                    patch.object(lane, "DRY", False):
+                lane.gate_round_decision(repo, 715, head, ledger, gate={"threadId": "t-gate-3"})
+                lane.gate_round_decision(repo, 715, head, ledger, gate={"threadId": "t-gate-3"})
+                items = json.loads(board.read_text())["items"]
+                self.assertEqual([item["id"] for item in items], ["design-note-shyamsivakumar-alpha-agent-715"])
+                self.assertEqual(items[0]["group"], "Coordinator")
+                self.assertIn("t-gate-3", items[0]["why"])
+                self.assertFalse(board.with_name("mac-ops-owner.json").exists())
+                with patch.object(lane, "pull_settled", return_value=True):
+                    removed = lane.reconcile_prompt_items({"repos": {repo: {"prs": []}}})
+                self.assertEqual(removed, 1)
+                self.assertEqual(json.loads(board.read_text())["items"], [])
+
+    def test_decisions_path_respects_isolation_dir_and_dynamic_env(self):
+        repo = "shyamsivakumar/alpha-agent"
+        head = "b" * 40
+        with tempfile.TemporaryDirectory() as scratch:
+            iso = Path(scratch) / "iso"
+            env_board = Path(scratch) / "env-decisions.json"
+            env_board.write_text('{"items": []}\n')
+            snapshot = {"repos": {repo: {"prs": [{"number": 716}, {"number": 717}]}}}
+            with patch.object(lane, "DECISIONS_PATH", str(REAL_BOARD)), \
+                    patch.object(lane.alarms, "DECISIONS_PATH", str(REAL_BOARD)), \
+                    patch.object(lane, "CFG", {repo: {"key": "AT"}}), \
+                    patch.object(lane, "LANE_REPOS", [repo]), \
+                    patch.object(lane, "SNAPSHOT", snapshot), \
+                    patch.object(lane, "DRY", False):
+                with patch.dict(os.environ, {"COORDINATOR_TEST_ISOLATION_DIR": str(iso)}, clear=False):
+                    os.environ.pop("COORDINATOR_DECISIONS", None)
+                    lane.gate_round_decision(repo, 716, head, {f"rounds:{repo}#716": {"count": 3, "head": head}})
+                    iso_board = iso / "decisions.json"
+                    self.assertEqual([i["id"] for i in json.loads(iso_board.read_text())["items"]],
+                                     ["design-note-shyamsivakumar-alpha-agent-716"])
+                    with patch.object(lane, "pull_settled", return_value=True):
+                        self.assertEqual(lane.reconcile_prompt_items({"repos": {repo: {"prs": []}}}), 1)
+                    self.assertEqual(json.loads(iso_board.read_text())["items"], [])
+                with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(env_board)}, clear=False):
+                    lane.gate_round_decision(repo, 717, head, {f"rounds:{repo}#717": {"count": 3, "head": head}})
+                    self.assertEqual([i["id"] for i in json.loads(env_board.read_text())["items"]],
+                                     ["design-note-shyamsivakumar-alpha-agent-717"])
+                    self.assertTrue(lane.clear_gate_round_decision(repo, 717, {}))
+                    self.assertEqual(json.loads(env_board.read_text())["items"], [])
+                patched = Path(scratch) / "patched-decisions.json"
+                patched.write_text('{"items": []}\n')
+                with patch.object(lane, "DECISIONS_PATH", str(patched)), \
+                        patch.object(lane.alarms, "DECISIONS_PATH", str(patched)), \
+                        patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(env_board),
+                                                "COORDINATOR_TEST_ISOLATION_DIR": str(iso)}, clear=False):
+                    lane.gate_round_decision(repo, 718, head, {f"rounds:{repo}#718": {"count": 3, "head": head}})
+                    self.assertEqual([i["id"] for i in json.loads(patched.read_text())["items"]],
+                                     ["design-note-shyamsivakumar-alpha-agent-718"])
+                    self.assertEqual(json.loads(env_board.read_text())["items"], [])
+
 
 class LedgerTests(unittest.TestCase):
     def test_a_missing_ledger_starts_empty(self):
@@ -116,6 +181,18 @@ class LedgerTests(unittest.TestCase):
             with patch.object(lane.alarms.os, "replace", side_effect=OSError("disk")):
                 self.assertFalse(lane.alarms.write_board(board, {"items": []}))
             self.assertEqual(list(Path(scratch).iterdir()), [])
+
+    def test_publish_decision_routes_design_note_to_override_board(self):
+        live = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
+        override = "/fixture/decisions.json"
+        alarms = unittest.mock.Mock(DECISIONS_PATH=live)
+        journal = unittest.mock.Mock()
+        journal.latest_decision.return_value = None
+        item = {"id": "design-note-fixture-repo-667"}
+        with patch.dict(os.environ, {"COORDINATOR_DECISIONS": override}), \
+                patch.multiple(lane, DECISIONS_PATH=live, DRY=False, alarms=alarms, journal=journal, _check_cancelled=unittest.mock.Mock()):
+            lane.publish_decision(item)
+        alarms.route_update.assert_called_once_with(override, item["id"], "raise", item)
 
 
 if __name__ == "__main__":
