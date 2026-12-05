@@ -1,13 +1,11 @@
 """Empirical proof suite for MO-1912 (alpha-agent auto-release pipeline)."""
 import contextlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest import mock
@@ -175,34 +173,31 @@ class AutoReleasePipelineTests(unittest.TestCase):
             res = ar.run(batch, previous_sha=H0, dry_run=True)
             self.assertEqual((res["status"], res["failed_stage"], res["stages"]), ("skipped", "disabled", []))
 
-    def test_send_dm_loopback_posts_to_owner_id_without_mentions(self):
+    def test_send_dm_posts_to_owner_id_without_mentions_and_never_leaks_token(self):
         seen = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
-                seen.append((self.path, body))
-                payload = {"id": "999999"} if self.path == "/users/@me/channels" else {"id": "123456"}
-                raw = json.dumps(payload).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+        class FakeResp:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode()
 
-            def log_message(self, *args):
-                pass
+            def read(self):
+                return self._raw
 
-        srv = HTTPServer(("127.0.0.1", 0), Handler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(srv.shutdown)
-        self.addCleanup(srv.server_close)
-        with mock.patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}):
-            ok, err = ar._send_dm("alpha-agent auto-release PASSED", api_base=f"http://127.0.0.1:{srv.server_port}")
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=15):
+            seen.append((req.full_url, json.loads(req.data.decode()), req.headers.get("Authorization")))
+            return FakeResp({"id": "999999"} if req.full_url.endswith("/users/@me/channels") else {"id": "123456"})
+
+        with mock.patch.dict(os.environ, {"DISCORD_BOT_TOKEN": "test-token"}),                 mock.patch.object(ar.urllib.request, "urlopen", side_effect=fake_urlopen):
+            ok, err = ar._send_dm("alpha-agent auto-release PASSED", api_base="https://discord.example/api/v10")
         self.assertEqual((ok, err), (True, None))
-        self.assertEqual(seen[0], ("/users/@me/channels", {"recipient_id": "710164108754026670"}))
-        self.assertEqual(seen[1], ("/channels/999999/messages", {"content": "alpha-agent auto-release PASSED", "allowed_mentions": {"parse": []}}))
+        self.assertEqual(seen[0], ("https://discord.example/api/v10/users/@me/channels", {"recipient_id": "710164108754026670"}, "Bot test-token"))
+        self.assertEqual(seen[1], ("https://discord.example/api/v10/channels/999999/messages", {"content": "alpha-agent auto-release PASSED", "allowed_mentions": {"parse": []}}, "Bot test-token"))
 
 
 if __name__ == "__main__":

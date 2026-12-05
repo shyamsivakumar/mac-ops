@@ -35,11 +35,11 @@ test_failing_gate_stops_before_deploy (evidence.MO-1912.auto_release_proof.AutoR
 test_failing_watch_and_partial_rollback_and_report_failures (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 test_mid_wait_state_changes_abort_before_deploy (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 test_off_switch_flag_disables_release (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
-test_send_dm_loopback_posts_to_owner_id_without_mentions (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
+test_send_dm_posts_to_owner_id_without_mentions_and_never_leaks_token (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 test_two_merges_4m_apart_make_one_batch_on_latest_head_and_later_merge_splits (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 11 tests in 0.517s
+Ran 11 tests in 0.008s
 
 OK
 ```
