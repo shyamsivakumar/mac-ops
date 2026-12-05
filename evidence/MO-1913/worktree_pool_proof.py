@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -266,13 +269,169 @@ class WorktreePoolTests(unittest.TestCase):
             r1c = wp.take(repo1, branch="b3", pool_dir=pool, deps_installer=_fake_deps())
             r2a = wp.take(repo2, pool_dir=pool, deps_installer=_fake_deps())
 
-            self.assertEqual((r1a["source"], r1b["source"], r1c["source"]), ("pool", "pool", "fresh"))
+            self.assertEqual((r1a["source"], r1b["source"], r1c["source"]), ("fresh", "pool", "pool"))
+            self.assertEqual(r1a["fallback_reason"], "non_relocatable_dest")
             self.assertEqual(Path(r1a["path"]), dest1.resolve())
             self.assertTrue((dest1 / ".venv" / "installed.txt").is_file())
-            self.assertEqual(r1c["fallback_reason"], "pool_empty")
+            r1d = wp.take(repo1, branch="b4", pool_dir=pool, deps_installer=_fake_deps())
+            self.assertEqual((r1d["source"], r1d["fallback_reason"]), ("fresh", "pool_empty"))
             self.assertEqual(r2a["source"], "pool")
             self.assertEqual(r2a["sha"], sha2)
             self.assertEqual(_git(Path(r2a["path"]), "rev-parse", "HEAD"), sha2)
+
+    def test_ref_advance_while_blocked_on_lock_never_hands_out_stale(self):
+        with tempfile.TemporaryDirectory(prefix="wp-lockrace-") as tmp:
+            base = Path(tmp)
+            origin, repo, sha1 = _make_repo_with_origin(base)
+            pool = base / "pool"
+            wp.refresh(repo, size=1, pool_dir=pool, deps_installer=_fake_deps())
+            lock_path = wp._pool_root(repo.resolve(), pool) / ".pool.lock"
+            started = threading.Event()
+            holder: dict[str, dict] = {}
+
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+
+                def taker():
+                    started.set()
+                    holder["res"] = wp.take(repo, pool_dir=pool, deps_installer=_fake_deps())
+
+                t = threading.Thread(target=taker)
+                t.start()
+                started.wait(timeout=5)
+                time.sleep(0.1)
+                sha2 = _push_new_commit(origin, base, "app.py", "VALUE = 2\n", "advance while taker blocked")
+                _git(repo, "fetch", "origin")
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            t.join(timeout=30)
+            self.assertIn("res", holder)
+            self.assertEqual(holder["res"]["sha"], sha2)
+            self.assertNotEqual(holder["res"]["sha"], sha1)
+            self.assertEqual(_git(Path(holder["res"]["path"]), "rev-parse", "HEAD"), sha2)
+
+    def test_claimed_checkout_protected_from_refresh_and_symlink_pool_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="wp-claimed-") as tmp:
+            base = Path(tmp)
+            _, repo, sha = _make_repo_with_origin(base)
+            pool = base / "pool"
+            wp.refresh(repo, size=1, pool_dir=pool, deps_installer=_fake_deps())
+            taken = wp.take(repo, pool_dir=pool, deps_installer=_fake_deps())
+            wt = Path(taken["path"])
+            wip = wt / "builder-wip.txt"
+            wip.write_text("uncommitted work\n", encoding="utf-8")
+
+            # Plant corrupt/duplicate metadata targeting the claimed slot id in ready/.
+            repo_pool = wp._pool_root(repo.resolve(), pool)
+            (repo_pool / "ready" / f"{wt.name}.json").write_text("{corrupt", encoding="utf-8")
+            wp.refresh(repo, size=1, pool_dir=pool, fetch=False, deps_installer=_fake_deps())
+            self.assertTrue(wip.is_file())
+            self.assertEqual(wip.read_text(encoding="utf-8"), "uncommitted work\n")
+
+            # Symlinked pool_dir and symlinked slots dir must be rejected.
+            real_dir = base / "real-pool"
+            real_dir.mkdir()
+            sym_pool = base / "sym-pool"
+            sym_pool.symlink_to(real_dir)
+            with self.assertRaises(ValueError):
+                wp.refresh(repo, size=1, pool_dir=sym_pool, deps_installer=_fake_deps())
+            other_pool = base / "bad-slots-pool"
+            other_root = wp._pool_root(repo.resolve(), other_pool)
+            other_root.mkdir(parents=True)
+            (other_root / "slots").symlink_to(real_dir)
+            with self.assertRaises(ValueError):
+                wp.take(repo, pool_dir=other_pool, deps_installer=_fake_deps())
+
+    def test_real_venv_entrypoint_executes_for_pool_and_custom_dest(self):
+        with tempfile.TemporaryDirectory(prefix="wp-venv-exec-") as tmp:
+            base = Path(tmp)
+            _, repo, sha = _make_repo_with_origin(base)
+            pool = base / "pool"
+
+            def install_venv_cli(wt: Path) -> str:
+                subprocess.run([sys.executable, "-m", "venv", str(wt / ".venv")], check=True, capture_output=True, stdin=subprocess.DEVNULL)
+                cli = wt / ".venv" / "bin" / "demo-cli"
+                cli.write_text(f"#!{wt / '.venv' / 'bin' / 'python'}\nimport sys\nprint(sys.prefix)\n", encoding="utf-8")
+                cli.chmod(cli.stat().st_mode | stat.S_IXUSR)
+                return ".venv"
+
+            wp.refresh(repo, size=1, pool_dir=pool, deps_installer=install_venv_cli)
+            dest = base / "custom-venv-dest"
+            at_dest = wp.take(repo, dest=dest, pool_dir=pool, deps_installer=install_venv_cli)
+            self.assertEqual((at_dest["source"], at_dest["fallback_reason"]), ("fresh", "non_relocatable_dest"))
+            run_dest = subprocess.run([str(dest / ".venv" / "bin" / "demo-cli")], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(Path(run_dest.stdout.strip()).resolve(), (dest / ".venv").resolve())
+
+            # Warm slot was preserved for a non-dest caller and executes natively.
+            from_pool = wp.take(repo, pool_dir=pool, deps_installer=install_venv_cli)
+            self.assertEqual(from_pool["source"], "pool")
+            wt = Path(from_pool["path"])
+            run_pool = subprocess.run([str(wt / ".venv" / "bin" / "demo-cli")], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(Path(run_pool.stdout.strip()).resolve(), (wt / ".venv").resolve())
+
+    def test_deps_validation_cleanliness_orphan_reconcile_and_branch_retry(self):
+        with tempfile.TemporaryDirectory(prefix="wp-harden-") as tmp:
+            base = Path(tmp)
+            _, repo, sha = _make_repo_with_origin(base)
+            pool = base / "pool"
+            repo_pool = wp._pool_root(repo.resolve(), pool)
+
+            # Regular file at .venv fails validation; dirty post-install fails provisioning.
+            def file_instead_of_dir(wt: Path) -> str:
+                (wt / ".venv").write_text("not a dir", encoding="utf-8")
+                return ".venv"
+            with self.assertRaises(RuntimeError):
+                wp.refresh(repo, size=1, pool_dir=pool, deps_installer=file_instead_of_dir)
+            self.assertEqual(list((repo_pool / "slots").iterdir()), [])
+
+            def dirty_installer(wt: Path) -> str:
+                _fake_deps()(wt)
+                (wt / "untracked.txt").write_text("dirty", encoding="utf-8")
+                return ".venv"
+            with self.assertRaises(RuntimeError):
+                wp.refresh(repo, size=1, pool_dir=pool, deps_installer=dirty_installer)
+            self.assertEqual(list((repo_pool / "slots").iterdir()), [])
+
+            # Metadata rename failure rolls back worktree cleanly.
+            with mock.patch.object(wp.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    wp.refresh(repo, size=1, pool_dir=pool, deps_installer=_fake_deps())
+            self.assertEqual(list((repo_pool / "slots").iterdir()), [])
+            self.assertEqual(list((repo_pool / "ready").glob("*.json")), [])
+
+            # Corrupting a real slot's only metadata record reconciles the orphan on next refresh.
+            warmed = wp.refresh(repo, size=1, pool_dir=pool, deps_installer=_fake_deps())
+            old_slot = Path(warmed[0]["path"])
+            (repo_pool / "ready" / f"{old_slot.name}.json").write_text("{broken", encoding="utf-8")
+            wp.refresh(repo, size=1, pool_dir=pool, deps_installer=_fake_deps())
+            self.assertFalse(old_slot.exists())
+
+            # Fresh fallback with branch= fails install without creating branch, so retry succeeds.
+            dest = base / "retry-dest"
+            with self.assertRaises(RuntimeError):
+                wp.take(repo, branch="retry-me", dest=dest, pool_dir=pool, deps_installer=lambda _wt: (_ for _ in ()).throw(RuntimeError("boom")))
+            self.assertFalse(dest.exists())
+            retried = wp.take(repo, branch="retry-me", dest=dest, pool_dir=pool, deps_installer=_fake_deps())
+            self.assertEqual(retried["branch"], "retry-me")
+            self.assertEqual(_git(dest, "branch", "--show-current"), "retry-me")
+
+            # Dangling destination symlink is rejected without creating its target.
+            dangling_target = base / "dangling-target"
+            dangling_link = base / "dangling-link"
+            dangling_link.symlink_to(dangling_target)
+            with self.assertRaises(ValueError):
+                wp.take(repo, dest=dangling_link, pool_dir=pool, deps_installer=_fake_deps())
+            self.assertFalse(dangling_target.exists())
+
+            # Disabled refresh makes no fetch call even when origin is unreachable.
+            _git(repo, "remote", "set-url", "origin", str(base / "nonexistent-origin.git"))
+            with mock.patch.dict(os.environ, {wp.FLAG_ENV: "off"}):
+                self.assertEqual(wp.refresh(repo, size=1, pool_dir=pool, fetch=True, deps_installer=_fake_deps()), [])
+
+            # Swift Package.resolved expects .build directory.
+            swift_dir = base / "swift-check"
+            swift_dir.mkdir()
+            (swift_dir / "Package.resolved").write_text("{}", encoding="utf-8")
+            self.assertEqual(wp._expected_deps(swift_dir), ".build")
 
 
 if __name__ == "__main__":

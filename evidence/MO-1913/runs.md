@@ -36,15 +36,19 @@ Command:
 Output (exit 0):
 ```
 test_bad_inputs_rejected_without_burning_warm_slot (<run_path>.WorktreePoolTests) ... ok
+test_claimed_checkout_protected_from_refresh_and_symlink_pool_rejected (<run_path>.WorktreePoolTests) ... ok
+test_deps_validation_cleanliness_orphan_reconcile_and_branch_retry (<run_path>.WorktreePoolTests) ... ok
 test_empty_pool_and_flag_off_fallback_to_fresh (<run_path>.WorktreePoolTests) ... ok
 test_main_move_refreshes_pool_and_never_hands_out_stale (<run_path>.WorktreePoolTests) ... ok
 test_mid_wait_state_change_during_refresh_dirty_slot_and_concurrent_take (<run_path>.WorktreePoolTests) ... ok
 test_multi_repo_isolation_multi_slot_pool_and_custom_dest (<run_path>.WorktreePoolTests) ... ok
 test_partial_failure_cleanup_and_corrupt_metadata_isolation (<run_path>.WorktreePoolTests) ... ok
+test_real_venv_entrypoint_executes_for_pool_and_custom_dest (<run_path>.WorktreePoolTests) ... ok
+test_ref_advance_while_blocked_on_lock_never_hands_out_stale (<run_path>.WorktreePoolTests) ... ok
 test_warm_take_at_origin_main_with_deps_under_5s (<run_path>.WorktreePoolTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 7 tests in 4.113s
+Ran 11 tests in 11.129s
 
 OK
 ```
