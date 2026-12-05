@@ -65,10 +65,9 @@ def file_lock(path: str | Path, *, exclusive: bool = True, blocking: bool = True
 def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    resolved_mode = mode
-    if resolved_mode is None:
+    if mode is None:
         with suppress(FileNotFoundError):
-            resolved_mode = stat.S_IMODE(target.stat().st_mode)
+            mode = stat.S_IMODE(target.stat().st_mode)
     fd, raw_tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp, closed = Path(raw_tmp), False
     try:
@@ -77,8 +76,8 @@ def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        if resolved_mode is not None:
-            os.chmod(tmp, resolved_mode)
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
         if not closed:
@@ -87,73 +86,60 @@ def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -
             tmp.unlink()
         raise
 
-
 def atomic_write_json(path: str | Path, payload: Any, *, indent: int | None = 1, mode: int | None = None) -> None:
     atomic_write_text(path, json.dumps(payload, indent=indent), mode=mode)
-
 
 def load_queue(directory: str | Path) -> Queue | Unreadable:
     root = Path(directory)
     try:
-        with (root / _QUEUE_FILE).open(encoding="utf-8") as stream:
-            data = json.load(stream)
+        data = json.loads((root / _QUEUE_FILE).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return Queue(root, {"items": []})
     except (OSError, ValueError) as exc:
         return Unreadable(f"cannot read {_QUEUE_FILE} ({type(exc).__name__})")
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return Unreadable(f"{_QUEUE_FILE} has no valid items list")
-    if any(not isinstance(item, dict) or type(item.get("id")) is not int
-           or not isinstance(item.get("args", {}), dict) for item in data["items"]):
+    if any(not isinstance(it, dict) or type(it.get("id")) is not int or not isinstance(it.get("args", {}), dict)
+           for it in data["items"]):
         return Unreadable(f"{_QUEUE_FILE} has an invalid item")
     heads = data.get("gatedHeads")
     if heads is not None and (not isinstance(heads, dict) or any(
-            type(record.get("id") if isinstance(record, dict) else record) not in (int, type(None))
-            for record in heads.values())):
+            type(rec.get("id") if isinstance(rec, dict) else rec) not in (int, type(None)) for rec in heads.values())):
         return Unreadable(f"{_QUEUE_FILE} has an invalid gatedHeads map")
     return Queue(root, data)
-
 
 def load_queue_for_dispatch(directory: str | Path, stop_dispatch: Callable[[str], None]) -> dict[str, Any]:
     primary = Path(directory) / _QUEUE_FILE
     if not primary.exists():
         return {"next": 1, "items": []}
-    with primary.open(encoding="utf-8") as stream:
-        try:
-            return cast(dict[str, Any], json.load(stream))
-        except json.JSONDecodeError:
-            previous = primary.with_suffix(".json.prev")
-            if previous.exists():
-                stop_dispatch(f"{_QUEUE_FILE} is not valid JSON, read {_QUEUE_FILE}.prev")
-                with previous.open(encoding="utf-8") as snapshot:
-                    return cast(dict[str, Any], json.load(snapshot))
-            stop_dispatch(f"{_QUEUE_FILE} invalid and no {_QUEUE_FILE}.prev")
-            return {"next": 1, "items": []}
-
+    try:
+        return cast(dict[str, Any], json.loads(primary.read_text(encoding="utf-8")))
+    except json.JSONDecodeError:
+        previous = primary.with_suffix(".json.prev")
+        if previous.exists():
+            stop_dispatch(f"{_QUEUE_FILE} is not valid JSON, read {_QUEUE_FILE}.prev")
+            return cast(dict[str, Any], json.loads(previous.read_text(encoding="utf-8")))
+        stop_dispatch(f"{_QUEUE_FILE} invalid and no {_QUEUE_FILE}.prev")
+        return {"next": 1, "items": []}
 
 def save_queue(queue: Queue) -> None:
     primary = queue.directory / _QUEUE_FILE
-    payload = json.dumps(queue.data, indent=1)
     if primary.exists() and not (queue.directory / "dispatch.stopped").exists():
         shutil.copyfile(primary, primary.with_suffix(".json.prev"))
-    atomic_write_text(primary, payload)
-
+    atomic_write_json(primary, queue.data)
 
 def tickets_config_path(module_file: str | Path = __file__) -> Path:
     if override := os.environ.get("COORDQ_TICKETS_CONFIG"):
         return Path(override)
     local = Path.home() / ".coordinator" / "tickets.json"
-    try:
-        local.lstat()
-    except FileNotFoundError:
-        return Path(module_file).resolve().parents[1] / "config" / "tickets.json"
-    return local
-
+    if local.is_symlink() or local.exists():
+        return local
+    return Path(module_file).resolve().parents[1] / "config" / "tickets.json"
 
 def load_tickets_config(module_file: str | Path = __file__) -> dict[str, Any]:
     source = tickets_config_path(module_file)
-    with source.open(encoding="utf-8") as stream:
-        config = json.load(stream)
+    config = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError(f"{source} must contain a JSON object")
     return config
+
