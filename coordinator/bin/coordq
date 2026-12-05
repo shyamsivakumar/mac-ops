@@ -2544,7 +2544,7 @@ def cmd_start(a, sync_drain=True):
     refusal = schema_refusal(tool, judged)
     if refusal:
         refuse_start(refusal, args, tool, label)
-    if tool == "t3_thread_launch":
+    if is_launch:
         gate_target = _gate_request_target(args.get("clientRequestId"))
         if gate_target is not None:
             if refusal := _explicit_round_cap_refusal(*gate_target):
