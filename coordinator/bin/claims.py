@@ -8,6 +8,9 @@ from journal import emit, journal_dir, parse_request_id
 class Refused(RuntimeError):
     pass
 
+class NoLiveClaim(Refused):
+    pass
+
 _NO_HINT = object()
 MERGED_EVENTS = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 TERMINAL_STATUSES = frozenset(("completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"))
@@ -185,7 +188,7 @@ def _change(action, claim_id=None, *, ticket=None, expected=None, **updates):
                 raise Refused("claims changed before release")
         found = [r for r in held if r["data"]["claim_id"] == claim_id or f"{r['repo']}#{r['ticket']}" == ticket]
         if not found and ticket is None:
-            raise Refused(f"no live claim with ID {claim_id}")
+            raise NoLiveClaim(f"no live claim with ID {claim_id}")
         return [_append(r["repo"], r["ticket"], **{**r["data"], **updates, "action": action}) for r in found]
 
 release = functools.partial(_change, "release")
@@ -200,6 +203,28 @@ def release_for_thread(thread=None, *, owner=None, reason="thread_completed"):
 
 def handover(claim_id, new_owner):
     return _change("handover", claim_id, owner=new_owner)
+
+def renew(claim_id, expires_at, *, reacquire=False):
+    if type(expires_at) not in (int, float) or not 0 < expires_at < float("inf"):
+        raise Refused("renew needs a positive finite expiry")
+    with _board(True, expire=True) as rows:
+        held = _unreleased(rows)
+        found = [r for r in held if r["data"]["claim_id"] == claim_id]
+        if found:
+            return _append(found[0]["repo"], found[0]["ticket"], **{**found[0]["data"], "expires_at": expires_at, "action": "handover"})
+        if reacquire:
+            prior = next((r for r in reversed(rows) if r["data"]["claim_id"] == claim_id), None)
+            if prior and prior["data"]["action"] == "release" and prior["data"].get("reason") == "lease_expired":
+                repo, ticket, data = prior["repo"], prior["ticket"], prior["data"]
+                latest = next((r for r in reversed(rows) if (r["repo"], r["ticket"]) == (repo, ticket)), None)
+                if latest and latest["data"]["claim_id"] == claim_id:
+                    for row in (r for r in held if r["repo"] == repo and r["ticket"] != ticket):
+                        for other in row["data"]["files"]:
+                            if any(_overlap(path, other) for path in data["files"]):
+                                raise NoLiveClaim(f"claim {claim_id} expired; {other} held by {row['data']['owner']} ({repo}#{row['ticket']})")
+                    kept = {k: data[k] for k in ("files", "owner", "cost", "thread", "pr") if k in data}
+                    return _append(repo, ticket, action="acquire", claim_id=uuid4().hex, expires_at=expires_at, **kept)
+        raise NoLiveClaim(f"no live claim with ID {claim_id}")
 
 def stuck(claim_id, reason, hint=_NO_HINT):
     if hint is _NO_HINT:

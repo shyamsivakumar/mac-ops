@@ -318,8 +318,15 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             if record["claimExpiry"] <= now + RESERVATION_TIMEOUT / 2:
                 try:
                     expiry = now + RESERVATION_TIMEOUT
-                    claims._change("handover", record["claim"], expires_at=expiry)
+                    is_live = record["fields"]["item"] in waiting or thread in active
+                    renewed = claims.renew(record["claim"], expiry, reacquire=is_live)
+                    record["claim"] = renewed["data"]["claim_id"]
                     record["claimExpiry"] = expiry
+                    changed = True
+                except claims.NoLiveClaim as exc:
+                    log(f"claims: clearing stale claim {record['claim']} on {key}: {exc}")
+                    record.pop("claim", None)
+                    record.pop("claimExpiry", None)
                     changed = True
                 except claims.Refused as exc:
                     log(f"claims: {exc}")
@@ -359,10 +366,11 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
         if record.get("claim"):
             try:
                 claims.release(record["claim"], reason="thread_completed")
+            except claims.NoLiveClaim:
+                pass
             except claims.Refused as exc:
-                if not str(exc).startswith("no live claim with ID "):
-                    log(f"claims: {exc}")
-                    continue
+                log(f"claims: {exc}")
+                continue
         elif record.get("thread") and not key.lower().startswith("ticket:"):
             _release_thread_claims(record["thread"])
         del attempts[key]
@@ -2621,6 +2629,11 @@ def cmd_start(a, sync_drain=True):
     refusal = schema_refusal(tool, judged)
     if refusal:
         refuse_start(refusal, args, tool, label)
+    if is_launch:
+        gate_target = _gate_request_target(args.get("clientRequestId"))
+        if gate_target is not None:
+            if refusal := _explicit_round_cap_refusal(*gate_target):
+                refuse_start(f"refused: {refusal}", args, tool, label)
     # The thread list is read before the writer lock is taken: a slow t3 call
     # under it would hold every other start for its length. The started-message
     # records it speaks for are snapshotted first, because a record added since
@@ -4484,6 +4497,8 @@ def round_cap_report():
 
 
 KEEP_FIXING_LABEL = "gate:keep-fixing"
+MAX_ESCALATION_GRANTS = 2
+_GATE_REQ_RE = re.compile(r"^(?:gate|regate|vote):([^#:\s/]+/[^#:\s/]+)#(\d+):([^:\s]+)(?::.*)?$")
 ESCALATION_DECISION_RE = re.compile(
     r"^[ ]{0,3}(?:\*\*|__)?coordinator\s+escalation\s+decision(?:\*\*|__)?(?:\s*\([^)\n]*\))?\s*:\s*"
     r"(?:no\s+re-?cut|keep\s+fixing|(?:allow\s+)?(?:one\s+more|an?\s+(?:extra|additional)|extra|additional)\s+gate(?:\s+approved)?)"
@@ -4499,6 +4514,42 @@ def _valid_comment_id(value):
 def cap_waived(pr):
     labels = pr.get("labels") if isinstance(pr, dict) else None
     return isinstance(labels, list) and any(isinstance(l, dict) and l.get("name") == KEEP_FIXING_LABEL for l in labels)
+
+
+def _gate_request_target(request_id):
+    match = _GATE_REQ_RE.match(str(request_id or ""))
+    return (match.group(1), int(match.group(2)), match.group(3)) if match else None
+
+def _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
+    grant = rounds.get(f"round-cap-extension:{repo}#{number}") if isinstance(rounds, dict) else None
+    return bool(count == gate_rounds.GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
+                and failed_head and failed_head != head and grant.get("base")
+                and grant.get("from") == failed_head and grant.get("head") == head and grant.get("base") == base)
+
+def _explicit_round_cap_refusal(repo, number, head, pr=None, rounds=None):
+    """Refusal reason when an explicit gate launch exceeds the 3-round convergence cap."""
+    rounds = lane_ledger() if rounds is None else rounds
+    count, failed_head = gate_rounds.failed_reviews(repo, number, rounds)
+    cap = gate_rounds.GATE_ROUND_CAP
+    if count is None:
+        return f"{repo}#{number} is at the {cap}-round gate cap (round count unreadable); bring a design note to the Coordinator"
+    if count < cap or (pr is not None and cap_waived(pr)):
+        return None
+    if pr is None:
+        try:
+            run = gh_gateway.run(["gh", "api", f"repos/{repo}/pulls/{number}"], timeout=40, fresh=True)
+            pr = json.loads(run.stdout) if not run.returncode else None
+        except (GhReadError, ValueError, OSError, subprocess.TimeoutExpired, gh_gateway.ApiBudgetExhausted):
+            pr = None
+        if not isinstance(pr, dict):
+            return f"{repo}#{number} reached the {cap}-round gate cap ({count} failed reviews; waiver check unavailable); stop and bring a design note to the Coordinator instead of a 4th findings review"
+        if cap_waived(pr):
+            return None
+    base = pr["base"].get("ref") if isinstance(pr, dict) and isinstance(pr.get("base"), dict) else None
+    pr_head = pr["head"].get("sha") if isinstance(pr, dict) and isinstance(pr.get("head"), dict) else None
+    if (pr_head is None or pr_head == head) and _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
+        return None
+    return f"{repo}#{number} reached the {cap}-round gate cap ({count} failed reviews); stop and bring a design note to the Coordinator instead of a 4th findings review (add {KEEP_FIXING_LABEL} to waive)"
 
 
 def escalation_decision_ids(comments, login):
@@ -5340,11 +5391,7 @@ def gate_candidates(config, rounds=None):
             return "at the gate round cap (round count unreadable)", None
         if count < gate_rounds.GATE_ROUND_CAP:
             return None, None
-        grant = rounds.get(f"round-cap-extension:{repo}#{number}")
-        if (count == gate_rounds.GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
-                and failed_head and failed_head != head and grant.get("base")
-                and grant.get("from") == failed_head and grant.get("head") == head
-                and grant.get("base") == (pr.get("base") or {}).get("ref")):
+        if _auto_round_cap_allowed(repo, number, head, (pr.get("base") or {}).get("ref"), rounds, count, failed_head):
             return None, f"auto-round-cap:{repo}#{number}"
         if only is None:
             return "at the gate round cap", None
@@ -5357,7 +5404,7 @@ def gate_candidates(config, rounds=None):
                 comments = read_pr_comments(repo, number)
         except (GhReadError, ValueError, subprocess.TimeoutExpired, OSError):
             return "at the gate round cap (PR comments could not be read)", None
-        ids = escalation_decision_ids(comments, live_login)
+        ids = escalation_decision_ids(comments, live_login)[:MAX_ESCALATION_GRANTS]
         grants = queue.get("escalationGrants")
         if grants is not None and not isinstance(grants, dict):
             return "at the gate round cap (escalation grants unreadable)", None
@@ -6280,6 +6327,8 @@ def cmd_gate(a):
     if pr.get("draft"):
         die(f"refused: {repo}#{number} is a draft")
     head = pr["head"]["sha"]
+    if refusal := _explicit_round_cap_refusal(repo, number, head, pr=pr):
+        die(f"refused: {refusal}")
     key = f"gate:{repo}#{number}:{head}"
     with Lock(True):
         heads = load().setdefault("gatedHeads", {})
