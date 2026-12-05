@@ -28,9 +28,13 @@ _DIAG_WORDS = frozenset({"error", "fatal", "warning", "model", "limit", "credits
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
 RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
-DEFINITE_LAUNCH_REFUSAL = re.compile(
+QUOTA_REFUSAL = re.compile(
     r"monthly limit|need at least \$\d+ in credits|spend limit|usage limit|quota (?:exhausted|exceeded)|"
-    r"insufficient_quota|exceeded your current quota|no credits remaining|credit balance|insufficient balance|"
+    r"insufficient_quota|exceeded your current quota|no credits remaining|credit balance|insufficient balance",
+    re.I,
+)
+DEFINITE_LAUNCH_REFUSAL = re.compile(
+    QUOTA_REFUSAL.pattern + r"|"
     r"(?:unknown|unsupported|invalid) model|model [^\n]*not (?:found|available|supported)|"
     r"(?:unknown|invalid) (?:option|flag|argument)|not logged in|authentication (?:failed|required)|"
     r"invalid api key|\bunauthorized\b",
@@ -48,6 +52,10 @@ _LAUNCH_TAG = ContextVar("orb_launch_tag", default=None)
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class LaunchRefused(OrbError): pass
 class RateLimited(LaunchRefused): """The provider refused for rate: the caller moves on instead of waiting."""
+class QuotaRefused(LaunchRefused):
+    def __init__(self, message, reset_at=None):
+        super().__init__(message)
+        self.reset_at = reset_at
 class ReadThrottled(OrbError): """Amp throttled repeated exports of this thread."""
 class ThreadNotFound(OrbError): """Amp confirmed the thread does not exist."""
 
@@ -61,16 +69,52 @@ def launch_recovery_on(env=None):
 def job_tag(job):
     return f"req:{job[7:19]}" if is_runner_job(job) else None
 
+_LIST_PAGE_SIZE = 50
+_LIST_MAX_PAGES = 20
+
+def parse_quota_reset(text, now=None):
+    now = time.time() if now is None else float(now)
+    msg = str(text or "")
+    if m := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", msg, re.I):
+        return now + int(m.group(1))
+    if m := re.search(r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\s*(Z|[+-]\d{2}:\d{2}|UTC))?", msg, re.I):
+        raw, tz = m.group(1), m.group(2)
+        if len(raw) == 10: raw, tz = raw + "T00:00:00", tz or "+00:00"
+        if tz:
+            try:
+                ts = datetime.fromisoformat(raw + ("+00:00" if tz.upper() in ("Z", "UTC") else tz)).timestamp()
+                if ts > now: return ts
+            except (ValueError, OverflowError, OSError):
+                pass
+    if m := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", msg, re.I):
+        reset = now // 86400 * 86400 + int(m.group(1)) * 3600 + int(m.group(2)) * 60
+        return reset + 86400 if reset <= now else reset
+    return None
+
 def find_thread_by_title(tag, timeout=15):
     if not isinstance(tag, str) or not tag: raise OrbError("thread lookup needs a job tag")
-    out = _run(["threads", "list", "--include-archived", "--limit", "50"], timeout=timeout)
-    if not re.search(r"thread url|─{3,}|no threads", out, re.I): raise OrbError("thread listing unreadable")
-    for line in out.splitlines():
-        s = line.strip()
-        if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()):
+    deadline = time.monotonic() + float(timeout)
+    seen, offset = set(), 0
+    for _ in range(_LIST_MAX_PAGES):
+        remaining = deadline - time.monotonic()
+        if not (remaining > 0): raise OrbError("thread listing timed out")
+        args = ["threads", "list", "--include-archived", "--limit", str(_LIST_PAGE_SIZE)]
+        if offset: args += ["--offset", str(offset)]
+        out = _run(args, timeout=remaining)
+        if not re.search(r"thread url|─{3,}|no threads", out, re.I): raise OrbError("thread listing unreadable")
+        page_rows, new_ids = 0, 0
+        for line in out.splitlines():
+            s = line.strip()
             found = THREAD_URL.search(s)
-            if found: return found.group(1)
-    return None
+            if not found: continue
+            tid = found.group(1)
+            page_rows += 1
+            if tid not in seen: seen.add(tid); new_ids += 1
+            if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()): return tid
+        if page_rows < _LIST_PAGE_SIZE: return None
+        if offset and not new_ids: raise OrbError("thread listing did not advance")
+        offset += _LIST_PAGE_SIZE
+    raise OrbError("thread listing truncated")
 
 def extract_thread_id(result):
     tid = result.get("threadId") if isinstance(result, dict) else None
@@ -131,14 +175,18 @@ def _run(args, cwd=None, timeout=300):
                 raise ThreadNotFound("thread not found")
         is_ios_runner = len(args) > 1 and str(args[1]).startswith("runner:")
         no_thread = done.returncode > 0 and args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + err)
+        reset_at = None
         if no_thread and RATE_LIMIT.search(err):
             error_type = RateLimited
+        elif no_thread and not is_ios_runner and launch_recovery_on() and QUOTA_REFUSAL.search(err):
+            error_type, reset_at = QuotaRefused, parse_quota_reset(err)
         elif no_thread and not is_ios_runner and DEFINITE_LAUNCH_REFUSAL.search(err):
             error_type = LaunchRefused
         else:
             error_type = OrbError
         detail = _safe_stderr(err, args) if args[0] == "--executor" and launch_recovery_on() else ""
-        raise error_type(f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else ""))
+        msg = f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else "")
+        raise (QuotaRefused(msg, reset_at=reset_at) if error_type is QuotaRefused else error_type(msg))
     return done.stdout
 
 def final_text(export):
@@ -253,12 +301,6 @@ class Bucket:
         return True
 
 
-QUOTA_REFUSAL = re.compile(
-    r"spend limit|usage limit|quota (?:exhausted|exceeded)|insufficient_quota|exceeded your current quota|"
-    r"no credits remaining|credit balance|insufficient balance", re.I,
-)
-
-
 def _record_launch_refusal(job, reply):
     import journal
     from route import refusal_response
@@ -283,12 +325,8 @@ def _record_launch_refusal(job, reply):
         kind = "rate_limit"
     else:
         return
-    if reset is None and (delay := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", message, re.I)):
-        reset = now + int(delay[1])
-    if reset is None and (clock := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", message, re.I)):
-        reset = now // 86400 * 86400 + int(clock[1]) * 3600 + int(clock[2]) * 60
-        if reset <= now:
-            reset += 86400
+    if reset is None:
+        reset = parse_quota_reset(message, now)
     identity = f"{provider}:{model}"
     fields = journal.parse_request_id(request)
     key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request

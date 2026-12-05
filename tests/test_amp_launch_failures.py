@@ -76,6 +76,20 @@ class GatewayAck(unittest.TestCase):
         self.assertEqual(executor.call_count, 1)
 
 
+class RecoveryWindow(unittest.TestCase):
+    def test_older_accepted_thread_is_not_declared_absent(self):
+        tag = "req:abcdef123456"
+        rows = [f"new-{i} https://ampcode.com/threads/T-{i}" for i in range(50)]
+        first = "Title Thread URL\n" + "\n".join(rows)
+        older = f"Title Thread URL\n{tag} https://ampcode.com/threads/T-old"
+        with patch.object(orb, "_run", side_effect=[first, older]):
+            try:
+                found = orb.find_thread_by_title(tag)
+            except orb.OrbError:
+                return
+        self.assertEqual(found, "T-old")
+
+
 class AmpLaunchFailureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -109,6 +123,7 @@ class AmpLaunchFailureTests(unittest.TestCase):
             "COORDINATOR_MODELS": str(self.models_path),
             "COORDQ_TICKETS_CONFIG": str(self.tickets_path),
             "COORDQ_RULES": str(self.rules_path),
+            "COORD_QUOTA_PATH": str(self.root / "quota.jsonl"),
             "COORD_INBOX_HOOK": "off",
         }, clear=False)
         self.env.start()
@@ -130,20 +145,29 @@ class AmpLaunchFailureTests(unittest.TestCase):
                     rows.append(row)
         return rows
 
-    def _drain_item(self, item, amp_bin):
+    def _drain_item(self, item, amp_bin, *, t3mcp_bin=None, passes=4, force_eligible=True):
         q = _load_coordq()
         q.DIR = str(self.queue_dir)
         q.TICKETS_CONFIG = str(self.tickets_path)
         q.RULES_PATH = str(self.rules_path)
         q.save({"next": item["id"] + 1, "items": [item]})
-        with patch.dict(os.environ, {"AMP_BIN": amp_bin}, clear=False), \
-             patch.object(q, "live", return_value=0), \
-             patch.object(q, "active_thread_ids", return_value=set()), \
-             patch.object(q, "orb_project", return_value=self.project), \
-             patch.object(q.orb_bridge, "eligible", return_value=True), \
-             patch.object(q, "T3MCP", str(self.root / "no-t3mcp")):
-            for _ in range(4):
-                q.drain()
+        patches = [
+            patch.dict(os.environ, {"AMP_BIN": amp_bin}, clear=False),
+            patch.object(q, "live", return_value=0),
+            patch.object(q, "active_thread_ids", return_value=set()),
+            patch.object(q, "orb_project", return_value=self.project),
+            patch.object(q, "T3MCP", t3mcp_bin or str(self.root / "no-t3mcp")),
+        ]
+        if force_eligible:
+            patches.append(patch.object(q.orb_bridge, "eligible", return_value=True))
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            if force_eligible:
+                with patches[5]:
+                    for _ in range(passes):
+                        q.drain()
+            else:
+                for _ in range(passes):
+                    q.drain()
         return q.load()
 
     def test_fake_executor_exit_1_records_every_stderr_in_drop_row(self):
@@ -196,7 +220,7 @@ exit 1''',
         amp = _make_amp_stub(
             self.root,
             '''echo "Warning: No Amp project matches the Git remotes in the current directory; running the orb without a repository" >&2
-echo "Error: Your included Megawatt usage is at its monthly limit, and you need at least \\$2 in credits to start or resume an orb. Extra padding text to exceed two hundred characters cleanly." >&2
+echo "Error: unknown model gemini-4-neon for this orb workspace. Extra padding text to exceed two hundred characters cleanly so drop-row truncation and warning filtering are exercised." >&2
 exit 1''',
         )
         req = f"check:{REPO}#763:{'b' * 40}"
@@ -218,7 +242,7 @@ exit 1''',
         self.assertEqual(len(state["failed"]), 1)
         err = state["failed"][0]["last_error"]
         self.assertLessEqual(len(err), 196)
-        self.assertIn("monthly limit", err)
+        self.assertIn("unknown model", err)
         self.assertNotIn("Warning:", err)
 
         # Long model names cannot starve diagnostics in format_launch_errors.
@@ -564,6 +588,240 @@ exit 1''',
                 "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
             }, self.project), (1, "amp --executor exited 1"))
         self.assertEqual(len(off_calls.read_text(encoding="utf-8").splitlines()), 1)
+
+
+    def test_recovery_window_pagination_truncation_stall_and_reclaim_under_local_placement(self):
+        # 1. Exact multiple of 50 followed by empty page 2 confirms absence (returns None).
+        page1 = "Title Thread URL\n" + "\n".join(f"new-{i} https://ampcode.com/threads/T-{i}" for i in range(50))
+        with patch.object(orb, "_run", side_effect=[page1, "No threads found.\n"]) as run_mock:
+            self.assertIsNone(orb.find_thread_by_title("req:absent123456"))
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertIn("--offset", run_mock.call_args_list[1].args[0])
+        self.assertIn("50", run_mock.call_args_list[1].args[0])
+
+        # 2. Truncated full pages fail closed (OrbError), mark unacknowledged, and never relaunch.
+        page2 = "Title Thread URL\n" + "\n".join(f"old-{i} https://ampcode.com/threads/T-old-{i}" for i in range(50))
+        req_tr = f"fix:{REPO}#761:{'a' * 40}"
+        job_tr = "runner:" + sha256(req_tr.encode("utf-8")).hexdigest()
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_tr: {"projectId": PROJECT_ID, "title": "AT#761 trunc", "state": "starting"},
+        }), encoding="utf-8")
+        with patch.object(orb, "_LIST_MAX_PAGES", 2), \
+             patch.object(orb, "_run", side_effect=[page1, page2]), \
+             patch.object(orb, "launch", side_effect=AssertionError("must not relaunch")):
+            res_tr = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#761 trunc", "message": "go",
+                "clientRequestId": req_tr, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertEqual(res_tr, (1, "runner job has no registered thread"))
+        self.assertTrue(bridge.registry()[1][job_tr].get("unacknowledged"))
+
+        # 3. Non-advancing page (same IDs repeated), bad timeout, and unreadable page 2 all fail closed.
+        with patch.object(orb, "_run", side_effect=[page1, page1]) as stuck_mock:
+            with self.assertRaises(orb.OrbError):
+                orb.find_thread_by_title("req:stuck1234567")
+        self.assertEqual(stuck_mock.call_count, 2)
+        with self.assertRaises(orb.OrbError):
+            orb.find_thread_by_title("req:timeout12345", timeout=0)
+        with self.assertRaises(orb.OrbError):
+            orb.find_thread_by_title("req:nan123456789", timeout=float("nan"))
+        with patch.object(orb, "_run", side_effect=[page1, "corrupt garbage"]):
+            with self.assertRaises(orb.OrbError):
+                orb.find_thread_by_title("req:badpage23456")
+
+        # 4. Unresolved starting Amp job when place() is now local: adopts remote thread if found,
+        #    fails closed if truncated, and returns None (for local T3) only when absence is confirmed.
+        req_loc = f"fix:{REPO}#761:{'b' * 40}"
+        job_loc = "runner:" + sha256(req_loc.encode("utf-8")).hexdigest()
+        tag_loc = orb.job_tag(job_loc)
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_loc: {"projectId": PROJECT_ID, "title": "AT#761 local-reclaim", "state": "starting"},
+        }), encoding="utf-8")
+        older_match = f"Title Thread URL\n{tag_loc} https://ampcode.com/threads/T-adopted-page2"
+        with patch.object(bridge, "eligible", return_value=False), \
+             patch.object(orb, "_run", side_effect=[page1, older_match]):
+            adopted = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#761 local-reclaim", "message": "go",
+                "clientRequestId": req_loc, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsInstance(adopted, dict)
+        self.assertEqual(bridge.provider_thread(job_loc), "T-adopted-page2")
+
+        req_abs = f"fix:{REPO}#761:{'c' * 40}"
+        job_abs = "runner:" + sha256(req_abs.encode("utf-8")).hexdigest()
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_abs: {"projectId": PROJECT_ID, "title": "AT#761 abs-local", "state": "starting"},
+        }), encoding="utf-8")
+        with patch.object(bridge, "eligible", return_value=False), \
+             patch.object(orb, "_run", return_value=EMPTY_LIST), \
+             patch.object(orb, "launch", side_effect=AssertionError("must not call amp launch")):
+            re_placed = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#761 abs-local", "message": "go",
+                "clientRequestId": req_abs, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsNone(re_placed)
+        self.assertEqual(bridge.registry()[1][job_abs]["state"], "retryable")
+
+    def test_megawatt_quota_circuit_breaker_places_local_and_launches_in_same_pass(self):
+        amp_calls = self.root / "mw-amp.log"
+        t3_calls = self.root / "mw-t3.log"
+        amp = _make_amp_stub(
+            self.root,
+            f'''echo "$1 $2" >> "{amp_calls}"
+echo "Warning: No Amp project matches the Git remotes in the current directory; running the orb without a repository" >&2
+echo "Error: Your included Megawatt usage is at its monthly limit, and you need at least \\$2 in credits to start or resume an orb." >&2
+exit 1''',
+            name="amp-megawatt",
+        )
+        t3mcp = _make_amp_stub(
+            self.root,
+            f'''if [ "$2" = "t3_thread_launch" ]; then
+  cat >> "{t3_calls}"
+  echo "" >> "{t3_calls}"
+  echo '{{"thread":{{"threadId":"t3-local-21264","projectId":"{PROJECT_ID}","status":"running"}}}}'
+  exit 0
+fi
+echo '{{"total":0,"threads":[]}}'
+exit 0''',
+            name="fake-t3mcp",
+        )
+        req1 = f"check:{REPO}#763:{'1' * 40}"
+        item1 = {
+            "id": 21264,
+            "priority": 1,
+            "tool": "t3_thread_launch",
+            "title": f"AT#763 check {'1' * 40}",
+            "args": {
+                "projectId": PROJECT_ID,
+                "taskType": "fix",
+                "title": f"AT#763 check {'1' * 40}",
+                "message": "run check",
+                "clientRequestId": req1,
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+            },
+        }
+        before = bridge.time.time()
+        state = self._drain_item(item1, amp, t3mcp_bin=t3mcp, passes=1, force_eligible=False)
+        self.assertEqual(state["items"], [])
+        self.assertEqual(state.get("failed", []), [])
+        self.assertEqual(len(amp_calls.read_text(encoding="utf-8").splitlines()), 1)
+        t3_lines = [ln for ln in t3_calls.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(t3_lines), 1)
+        self.assertEqual(json.loads(t3_lines[0])["clientRequestId"], req1)
+        receipts = json.loads((self.queue_dir / "dispatch-receipts.json").read_text(encoding="utf-8"))
+        self.assertEqual(receipts.get(req1), "t3-local-21264")
+
+        exhausted = self._journal_rows("provider_exhausted")
+        self.assertEqual(len(exhausted), 1)
+        ev = exhausted[0]
+        self.assertEqual(ev["actor"], "orb_bridge")
+        self.assertEqual(ev["data"]["provider"], "amp")
+        self.assertEqual(ev["data"]["refusal_kind"], "quota_or_billing")
+        self.assertIn("monthly limit", ev["data"]["reason"])
+        self.assertNotIn("Warning:", ev["data"]["reason"])
+        reset_at = ev["data"]["reset_at"]
+        self.assertGreaterEqual(reset_at, before + 86390)
+        self.assertLessEqual(reset_at, before + 86420)
+
+        # While cooldown is active, orb_bridge.place returns local in BOTH RUNNER_PORT and legacy modes.
+        self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+        self.assertEqual(bridge.place(self.project, 4, 100.0, settings={}), "local")
+
+        # Next job skips Amp completely and launches directly on local T3.
+        req2 = f"check:{REPO}#763:{'2' * 40}"
+        item2 = {
+            "id": 21265,
+            "priority": 1,
+            "tool": "t3_thread_launch",
+            "title": f"AT#763 check {'2' * 40}",
+            "args": {
+                "projectId": PROJECT_ID,
+                "taskType": "fix",
+                "title": f"AT#763 check {'2' * 40}",
+                "message": "run check 2",
+                "clientRequestId": req2,
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+            },
+        }
+        state2 = self._drain_item(item2, amp, t3mcp_bin=t3mcp, passes=1, force_eligible=False)
+        self.assertEqual(state2["items"], [])
+        self.assertEqual(state2.get("failed", []), [])
+        self.assertEqual(len(amp_calls.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(len([ln for ln in t3_calls.read_text(encoding="utf-8").splitlines() if ln.strip()]), 2)
+
+        # Once cooldown expires, place() resumes overflowing to amp.
+        import route
+        with patch.object(route.time, "time", return_value=reset_at + 1):
+            self.assertEqual(bridge.place(self.project, 4, 100.0), "amp")
+        with patch.object(bridge.time, "time", return_value=reset_at + 1):
+            self.assertEqual(bridge.place(self.project, 4, 100.0, settings={}), "amp")
+
+    def test_quota_reset_parsing_partial_thread_guard_custom_provider_and_rollback(self):
+        # 1. Reported reset timestamps (delay, UTC clock, ISO date/timestamp) are honored; past/bad -> None.
+        now = 1796192280.0
+        self.assertEqual(orb.parse_quota_reset("usage limit; requested 3600s retry delay", now), now + 3600)
+        self.assertEqual(orb.parse_quota_reset("monthly limit; resets at 2027-01-01T00:00:00Z", now), 1798761600.0)
+        self.assertEqual(orb.parse_quota_reset("monthly limit; resets on 2027-01-01", now), 1798761600.0)
+        self.assertIsNone(orb.parse_quota_reset("monthly limit; resets at 2020-01-01T00:00:00Z", now))
+        self.assertIsNone(orb.parse_quota_reset("monthly limit; resets on 2027-99-99", now))
+
+        # 2. Reported reset propagates to provider_exhausted and custom placement.providers.amp name.
+        self.tickets_path.write_text(json.dumps({
+            "RUNNER_PORT": True,
+            "placement": {"providers": {"amp": "amp-orb"}},
+            "repos": {REPO: {"projectId": PROJECT_ID, "key": "AT"}},
+        }), encoding="utf-8")
+        amp_rst = _make_amp_stub(
+            self.root,
+            'echo "Error: monthly limit; requested 7200s retry delay" >&2\nexit 1',
+            name="amp-rst",
+        )
+        t0 = bridge.time.time()
+        with patch.dict(os.environ, {"AMP_BIN": amp_rst}, clear=False):
+            res = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 rst", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'3' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsNone(res)
+        ev = self._journal_rows("provider_exhausted")[-1]
+        self.assertEqual(ev["data"]["provider"], "amp-orb")
+        self.assertGreaterEqual(ev["data"]["reset_at"], t0 + 7190)
+        self.assertLessEqual(ev["data"]["reset_at"], t0 + 7220)
+        self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+
+        # 3. Partial failure: if a thread URL was already printed before exit 1 with quota text, do NOT place locally.
+        amp_partial = _make_amp_stub(
+            self.root,
+            'echo "https://ampcode.com/threads/T-already-started"\necho "Error: Your included Megawatt usage is at its monthly limit" >&2\nexit 1',
+            name="amp-partial",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_partial}, clear=False), \
+             patch.object(bridge, "eligible", return_value=True):
+            res_p = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 partial", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'4' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsInstance(res_p, tuple)
+        self.assertEqual(res_p[0], 1)
+
+        # 4. Rollback flag (ORB_LAUNCH_RECOVERY=0) disables the quota circuit breaker.
+        amp_mw = _make_amp_stub(
+            self.root,
+            'echo "Error: Your included Megawatt usage is at its monthly limit, and you need at least $2 in credits" >&2\nexit 1',
+            name="amp-mw-off",
+        )
+        before_rows = len(self._journal_rows("provider_exhausted"))
+        with patch.dict(os.environ, {"AMP_BIN": amp_mw, "ORB_LAUNCH_RECOVERY": "0"}, clear=False), \
+             patch.object(bridge, "eligible", return_value=True):
+            res_off = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 off-mw", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'5' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertEqual(res_off, (1, "amp --executor exited 1"))
+        self.assertEqual(len(self._journal_rows("provider_exhausted")), before_rows)
 
 
 if __name__ == "__main__":
