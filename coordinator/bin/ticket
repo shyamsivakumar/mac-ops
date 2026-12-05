@@ -941,11 +941,17 @@ _FIXTURE_ONLY_RE = re.compile(
     r"\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|"
     r"synthetic\s+(?:only\s+)?fixtures?|hand[-\s]+crafted\s+fixtures?)\b"
 )
+_SOLE_FIXTURE_RE = re.compile(
+    r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )"
+    r"\b(?:fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+|synthetic\s+|hand[-\s]+crafted\s+)?fixtures?|"
+    r"solely\s+(?:from\s+|on\s+|with\s+|using\s+)?(?:builder[-\s]+written\s+|synthetic\s+|hand[-\s]+crafted\s+)?fixtures?)\b"
+)
 _TRADING_WAIVER_RE = re.compile(
     r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|:[ \t]+|[ \t]+-[ \t]+)[ \t]*([^\n]*[A-Za-z0-9][^\n]*)$"
 )
 _TRADING_WAIVER_TOPIC_RE = re.compile(
-    r"(?i)\b(?:recorded|production[-\s]+shaped|prod[-\s]+shaped|"
+    r"(?i)\b(?:(?:recorded|production[-\s]+shaped|prod[-\s]+shaped)\s+(?:(?:trading|production[-\s]+shaped|prod[-\s]+shaped)\s+)?"
+    r"(?:posts?|messages?|alerts?|signals?|events?|replay|e2e|end[-\s]+to[-\s]+end)|"
     r"(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|golden[-\s]+path)\b"
 )
 _REPLAY_ACTION_RE = re.compile(
@@ -957,6 +963,15 @@ _NEGATED_REPLAY_RE = re.compile(
     r"do\s+not|don't|cannot|can't)\b.{0,40}\b(?:recorded|replay|run|running|execute|production[-\s]+shaped|"
     r"prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e)\b"
 )
+_NEGATED_OUTCOME_RE = re.compile(
+    r"(?i)(?:\b(?:without|skip|skips|skipping|omit|omits|omitting|ignore|ignores|ignoring)\b.{0,30}"
+    r"\b(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?)\b"
+    r"|\b(?:do\s+not|don't|not|never)\s+(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|produce|emit|expect)\b.{0,25}"
+    r"\b(?:orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?|assertions?)\b"
+    r"|\bno\s+(?:orders?|refusals?|outcome)\s+(?:check|assertion|verification)\b)"
+)
+_EMPIRICAL_CMD_RE = re.compile(r"(?:`[^`\n]+`|\b(?:python3?|pytest|node|npm|bash|sh|uv|cargo|go)\s+\S+)")
+_GOLDEN_RE = re.compile(r"(?i)\bgolden[-\s]+path\b")
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
 
@@ -971,7 +986,7 @@ def _scope_in_paths(body):
 
 
 def touches_trading_path(body, repo=None):
-    """True when a ticket modifies trading paths (trading repo code or trading-path Scope In)."""
+    """True for trading paths, False for non-trading/docs, None when repo is missing on ambiguous paths."""
     files = _scope_in_paths(body)
     if not files and is_evidence_or_docs_only(body):
         return False
@@ -980,7 +995,11 @@ def touches_trading_path(body, repo=None):
         return False
     if (repo or "").rsplit("/", 1)[-1].lower() in TRADING_REPOS:
         return any(TRADING_PATH_RE.search(f) for f in files) if (files and all(f.startswith("web/") for f in files)) else True
-    return False if repo in STRICT_SIZE_REPOS else any(TRADING_PATH_RE.search(f) for f in files)
+    if repo in STRICT_SIZE_REPOS:
+        return False
+    if any(TRADING_PATH_RE.search(f) for f in files):
+        return True
+    return None if not repo else False
 
 
 def _acceptance_blocks(text):
@@ -1000,25 +1019,55 @@ def _acceptance_blocks(text):
     return blocks + ([" ".join(cur)] if cur else [])
 
 
+def _valid_trading_waiver(text):
+    for m in _TRADING_WAIVER_RE.finditer(text):
+        reason = m.group(2).strip()
+        if _TRADING_WAIVER_TOPIC_RE.search(m.group(1)) and len(reason) >= 15 and len(re.findall(r"[A-Za-z0-9]{2,}", reason)) >= 3:
+            return True
+    return False
+
+
 def _has_recorded_e2e_clause(text):
     for block in _acceptance_blocks(text):
-        for clause in re.split(r"(?:[.!?;](?:\s+|$))+", block):
-            norm = " ".join(clause.split())
-            if (norm and not _FIXTURE_ONLY_RE.search(norm) and not _NEGATED_REPLAY_RE.search(norm)
-                    and _REPLAY_ACTION_RE.search(norm)
-                    and all(pat.search(norm) for pat in (_RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE))):
-                return True
+        norm = " ".join(block.split())
+        if not norm or _NEGATED_REPLAY_RE.search(norm) or _NEGATED_OUTCOME_RE.search(norm):
+            continue
+        if not all(pat.search(norm) for pat in (_REPLAY_ACTION_RE, _RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE)):
+            continue
+        sents = [s.strip() for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm) if s.strip()]
+        if any(_REPLAY_ACTION_RE.search(s) and _RECORDED_RE.search(s) and _PROD_SHAPED_RE.search(s)
+               and _POST_INPUT_RE.search(s) and not _SOLE_FIXTURE_RE.search(s) for s in sents):
+            return True
+    return False
+
+
+def _has_empirical_replay_proof(text):
+    if _valid_trading_waiver(text):
+        return True
+    for block in _acceptance_blocks(text):
+        norm = " ".join(block.split())
+        if not norm or _NEGATED_REPLAY_RE.search(norm) or _NEGATED_OUTCOME_RE.search(norm):
+            continue
+        sents = [s.strip() for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm) if s.strip()]
+        has_replay = any((_RECORDED_RE.search(s) or _GOLDEN_RE.search(s)) and not _SOLE_FIXTURE_RE.search(s)
+                         and (_EMPIRICAL_CMD_RE.search(s) or _REPLAY_ACTION_RE.search(s)) for s in sents)
+        has_outcome = _ORDER_RE.search(norm) or _NAMED_REFUSAL_RE.search(norm) or re.search(r"(?i)\brefusals?\b", norm)
+        if has_replay and has_outcome:
+            return True
     return False
 
 
 def trading_readiness_gap(cfg, body, repo=None):
     """Why a trading-path ticket is not ready to open, or None when it holds."""
-    if not touches_trading_path(body, repo=repo):
+    touched = touches_trading_path(body, repo=repo)
+    if touched is False:
         return None
+    if touched is None:
+        return "repository identity is required to check trading-path readiness when Scope In paths are not self-identifying"
     texts = section_texts(cfg, body) if "template" in cfg else {}
     acceptance = FENCED_BLOCK.sub(" ", (texts.get("Acceptance and proof") if "template" in cfg else body_section(body, "Acceptance and proof")) or "")
     empirical = FENCED_BLOCK.sub(" ", (texts.get("Empirical proof") if "template" in cfg else body_section(body, "Empirical proof")) or "")
-    if any(_TRADING_WAIVER_TOPIC_RE.search(m.group(1)) for m in _TRADING_WAIVER_RE.finditer(acceptance)):
+    if _valid_trading_waiver(acceptance):
         return None
     acc_norm, emp_norm = " ".join(acceptance.split()), " ".join(empirical.split())
     if not _has_recorded_e2e_clause(acceptance):
@@ -1027,9 +1076,12 @@ def trading_readiness_gap(cfg, body, repo=None):
                     "that runs recorded production-shaped posts end to end to an order or named refusal (or an explicit `Waiver: <case> — <reason>`)")
         return ("trading-path ticket requires an Acceptance and proof item that runs recorded production-shaped posts end to end "
                 "to an order or named refusal (fixture-only proof is refused; or add an explicit `Waiver: <case> — <reason>`)")
-    if _FIXTURE_ONLY_RE.search(emp_norm) and not _has_recorded_e2e_clause(empirical):
-        return ("trading-path ticket Empirical proof cannot be builder-written fixture-only; "
-                "include the recorded production-shaped end-to-end command to an order or named refusal")
+    if (emp_norm or "Empirical proof" in cfg.get("template", ())) and not _has_empirical_replay_proof(empirical):
+        if _FIXTURE_ONLY_RE.search(emp_norm) or re.search(r"(?i)\bfixtures?\b", emp_norm):
+            return ("trading-path ticket Empirical proof cannot be builder-written fixture-only; "
+                    "identify the recorded replay command and expected order or named refusal outcome")
+        return ("trading-path ticket Empirical proof must identify the recorded replay command and expected "
+                "order or named refusal outcome (or an explicit trading replay waiver)")
     return None
 
 

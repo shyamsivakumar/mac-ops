@@ -429,6 +429,47 @@ class TradingPathReadinessTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("recorded production-shaped posts", err.getvalue())
 
+    def test_prereview_edge_cases(self):
+        full_cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
+        for bad_acc, bad_emp, expected in (
+            (
+                "- Run recorded production posts end to end without checking the order or named refusal.",
+                None,
+                "end to end",
+            ),
+            (
+                "- Run unit tests.\n- Waiver: recorded screenshots — x",
+                None,
+                "end to end",
+            ),
+            (
+                "- Run recorded production-shaped posts end to end to an order or named refusal.",
+                f"{LINE} `pytest tests/test_order_fixture.py`",
+                "recorded replay command",
+            ),
+        ):
+            with self.subTest(bad_acc=bad_acc, bad_emp=bad_emp):
+                b = ticket.fill_standing_instruction(
+                    full_cfg,
+                    self._trading_body("- `bot1/executor.js`: update", bad_acc, empirical=bad_emp),
+                )
+                refusal = ticket.check_body(full_cfg, b, [], repo="shyamsivakumar/alpha-agent")
+                self.assertIsNotNone(refusal)
+                self.assertIn(expected, refusal)
+        for good_acc in (
+            "- Run recorded production posts end to end. Assert an order or named refusal.",
+            "- Run recorded production-shaped posts end to end to an order or named refusal, using synthetic fixtures for a separate control.",
+        ):
+            with self.subTest(good_acc=good_acc):
+                b = ticket.fill_standing_instruction(
+                    full_cfg,
+                    self._trading_body("- `bot1/executor.js`: update", good_acc),
+                )
+                self.assertIsNone(ticket.check_body(full_cfg, b, [], repo="shyamsivakumar/alpha-agent"))
+        ambiguous = self._trading_body("- `src/ingest.py`: parse alert", "- Unit tests.")
+        self.assertIsNone(ticket.touches_trading_path(ambiguous, repo=None))
+        self.assertIn("repository identity is required", ticket.trading_readiness_gap(full_cfg, ambiguous, repo=None))
+
 
 if __name__ == "__main__":
     unittest.main()
