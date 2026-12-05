@@ -420,7 +420,7 @@ def _remote_lesson_titles(repo):
     raise RuntimeError(f"issue list for {repo} exceeded 200 pages")
 def file_lessons(lessons, *, ledger_path=None, opener=None, dry_run=False, repo_dir=None):
     ledger, repo = Path(ledger_path) if ledger_path is not None else TRACE_FILED, "shyamsivakumar/mac-ops"
-    filed, errors, seen, remote = [], [], {r.get("lesson_id") for r in read_jsonl(ledger) if r.get("lesson_id")}, None
+    filed, errors, seen = [], [], {r.get("lesson_id") for r in read_jsonl(ledger) if r.get("lesson_id")}
     if not dry_run: ledger.parent.mkdir(parents=True, exist_ok=True)
     lock_fh = open(str(ledger) + ".lock", "w") if not dry_run else None
     try:
@@ -435,13 +435,13 @@ def file_lessons(lessons, *, ledger_path=None, opener=None, dry_run=False, repo_
             enf, cat = " ".join(str(item.get("enforcement") or "test").split()), " ".join(str(item.get("category") or "incident").split())
             body = f"## Goal and why\nDaily trace lesson ({item.get('day') or ''}): {' '.join(_scrub(item.get('summary') or lid).split())}\n\n## Context\n`{lid}` ({cat}, {enf}); evidence: {ev_s}\n\n## Scope and non-goals\nIn: `coordinator/bin/`, `tests/test_enforce_{slug}.py`. Out: AGENT-RULES.md, secrets.\n\n## Design fit\nDeterministic {enf} check.\n\n## Blocked by\nNone.\n\n## Acceptance and proof\n- Regression check catches `{lid}`.\n\n## Empirical proof\nBe empirical. Prove it empirically.\n- `python3 -m unittest tests.test_enforce_{slug}` is red on origin/main and green on head.\n\nProof command:\n```\npython3 -m unittest tests.test_enforce_{slug}\n```\nExpected red signature: (No module named|ModuleNotFoundError|AssertionError)\n\n## CI\n`python3 scripts/mac_ops_fast_check.py --quick`\n\n## Must not cause\n- Duplicate tickets\n\n## Data/secrets and stop conditions\nNo secrets.\n\n## Failure behavior\nFail closed.\n\n## Rollback\nRevert PR.\n\n## Gate\nSol.\n\n## Finish\nRefs #ISSUE, Builder check: PASS <head>.\n"
             if dry_run: filed.append(f"dry-run:{lid}"); seen.add(lid); continue
+            existing = None
             if opener is None:
-                if remote is None:
-                    try: remote = _remote_lesson_titles(repo)
-                    except Exception as exc: raw = getattr(exc, "stderr", "") or ""; errors.append(f"ticket-reconcile({repo}): {(raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw).strip() or exc}"); break
+                try: existing = _remote_lesson_titles(repo).get(lid)
+                except Exception as exc: raw = getattr(exc, "stderr", "") or ""; errors.append(f"ticket-reconcile({repo}): {(raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw).strip() or exc}"); break
             try:
-                if remote is not None and lid in remote:
-                    append_jsonl(ledger, {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": remote[lid], "result": "reconciled"}); seen.add(lid); continue
+                if existing is not None:
+                    append_jsonl(ledger, {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": existing, "result": "reconciled"}); seen.add(lid); continue
                 cmd = [sys.executable, str(BIN_DIR / "ticket"), "open", "--repo", repo, "--title", title, "--body", body, "--label", "stage:todo,type:standard,priority:2"] + (["--repo-dir", str(repo_dir)] if repo_dir is not None else [])
                 res = opener(repo, title, body, "stage:todo,type:standard,priority:2") if opener else subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True).stdout.strip()
                 info = None
@@ -453,7 +453,6 @@ def file_lessons(lessons, *, ledger_path=None, opener=None, dry_run=False, repo_
                 row = {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": title, "result": str(res)}
                 if key: row["key"] = key
                 if url: row["url"] = url
-                if remote is not None: remote[lid] = (info.get("title") if isinstance(info, dict) and info.get("title") else title)
                 append_jsonl(ledger, row); seen.add(lid); filed.append(f"{key} ({lid})" if key else lid)
             except Exception as exc:
                 raw_err = getattr(exc, "stderr", "") or ""

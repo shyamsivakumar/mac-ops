@@ -331,5 +331,74 @@ sys.exit(2)
             self.assertEqual(payload["proof"], "red")
             self.assertTrue(r["key"].startswith("MO-"))
 
+    def test_file_lessons_queries_remote_fresh_without_batch_cache(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ledger = base / "filed.jsonl"
+
+            # Mid-wait state change + multi-value input: lesson-b appears remotely while lesson-a is opened
+            remote_state = {"pre-existing": "MO-90: Pre-existing [pre-existing]"}
+            reconcile_calls = []
+            opened_titles = []
+
+            def fake_remote(repo):
+                reconcile_calls.append(repo)
+                return dict(remote_state)
+
+            def fake_run(cmd, **kwargs):
+                title = cmd[cmd.index("--title") + 1]
+                opened_titles.append(title)
+                if "[lesson-a]" in title:
+                    remote_state["lesson-a"] = f"MO-91: {title}"
+                    remote_state["lesson-b"] = "MO-92: External mid-batch [lesson-b]"
+                    out = json.dumps({"key": "MO-91", "title": f"MO-91: {title}", "url": "https://replay.local/91"})
+                    return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+                raise AssertionError(f"unexpected duplicate ticket open: {title}")
+
+            batch = [
+                {"id": "pre-existing", "enforceable": True, "title": "Pre", "summary": "s", "day": "2026-12-04"},
+                {"id": "lesson-a", "enforceable": True, "title": "Lesson A", "summary": "s", "day": "2026-12-04"},
+                {"id": "lesson-b", "enforceable": True, "title": "Lesson B", "summary": "s", "day": "2026-12-04"},
+            ]
+            with mock.patch.object(daily3, "_remote_lesson_titles", side_effect=fake_remote), mock.patch.object(daily3.subprocess, "run", side_effect=fake_run):
+                filed, errors = daily3.file_lessons(batch, ledger_path=ledger, opener=None)
+            self.assertEqual((filed, errors), (["MO-91 (lesson-a)"], []))
+            self.assertEqual(len(reconcile_calls), 3)
+            self.assertEqual(len(opened_titles), 1)
+            by_id = {r["lesson_id"]: r for r in daily3.read_jsonl(ledger)}
+            self.assertEqual(by_id["pre-existing"]["result"], "reconciled")
+            self.assertEqual(by_id["lesson-b"]["result"], "reconciled")
+            self.assertEqual(by_id["lesson-b"]["title"], "MO-92: External mid-batch [lesson-b]")
+
+            # Partial failure: reconcile succeeds for part-1 then fails on part-2; fails closed for part-2 and part-3
+            ledger2 = base / "filed2.jsonl"
+            part_calls = []
+            def partial_remote(repo):
+                if not part_calls:
+                    part_calls.append(1)
+                    return {}
+                raise subprocess.TimeoutExpired(["gh"], 40, stderr=b"reconcile mid-batch timeout")
+            def part_run(cmd, **kwargs):
+                title = cmd[cmd.index("--title") + 1]
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"key": "MO-93", "title": f"MO-93: {title}"}), stderr="")
+            partial_batch = [
+                {"id": "part-1", "enforceable": True, "title": "Part 1", "summary": "s", "day": "2026-12-04"},
+                {"id": "part-2", "enforceable": True, "title": "Part 2", "summary": "s", "day": "2026-12-04"},
+                {"id": "part-3", "enforceable": True, "title": "Part 3", "summary": "s", "day": "2026-12-04"},
+            ]
+            with mock.patch.object(daily3, "_remote_lesson_titles", side_effect=partial_remote), mock.patch.object(daily3.subprocess, "run", side_effect=part_run) as run_mock:
+                f_part, e_part = daily3.file_lessons(partial_batch, ledger_path=ledger2, opener=None)
+            self.assertEqual(f_part, ["MO-93 (part-1)"])
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertTrue(len(e_part) == 1 and "reconcile mid-batch timeout" in e_part[0])
+
+            # Bad remote payload fails closed without invoking ticket open
+            with mock.patch.object(daily3, "_remote_lesson_titles", return_value=None), mock.patch.object(daily3.subprocess, "run") as bad_run:
+                f_bad, e_bad = daily3.file_lessons([{"id": "bad-remote", "enforceable": True, "title": "Bad", "summary": "s", "day": "2026-12-04"}], ledger_path=ledger2, opener=None)
+            self.assertEqual(f_bad, [])
+            self.assertEqual(bad_run.call_count, 0)
+            self.assertTrue(len(e_bad) == 1 and "ticket-reconcile" in e_bad[0])
+
 if __name__ == "__main__":
     unittest.main()
