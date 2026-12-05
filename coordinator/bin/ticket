@@ -1058,10 +1058,11 @@ def referencing_pulls(repo, number):
         pull_number = source.get("number")
         if pull_number in found:
             continue
-        if not references_issue(source.get("body") or "", number, repo):
+        if not references_issue(_unquoted_body(source.get("body") if isinstance(source.get("body"), str) else ""), number, repo):
             continue
         pull = gh_json(["api", f"repos/{repo}/pulls/{pull_number}"])
-        if not references_issue(pull.get("body") or "", number, repo):
+        body, title = _validated_pr_text(pull, pull_number, fallback_title=source.get("title") if isinstance(source.get("title"), str) else None)
+        if not references_issue(_unquoted_body(body), number, repo):
             continue
         found[pull_number] = {
             "number": pull_number,
@@ -1070,7 +1071,7 @@ def referencing_pulls(repo, number):
             "mergedAt": pull.get("merged_at"),
             "createdAt": pull.get("created_at"),
             "changedFiles": pull.get("changed_files"),
-            "partial": partial_claim(pull.get("body")) is not None,
+            "partial": partial_close_left(body, title) is not None,
         }
     return sorted(found.values(), key=lambda pull: pull["number"])
 
@@ -2697,7 +2698,7 @@ def cmd_gate(a):
         brief = gate_brief(repo, rcfg, issue_number, number, head, base, publisher, ascend,
                            proof=proof, proof_path=proof_path, proof_state=proof_state,
                            prompt=prompt_hold(repo, number, changed, base, head),
-                           partial=partial_state(pull.get("body"), lambda: files),
+                           partial=gate_partial_state(pull.get("body"), lambda: files, pull.get("title") or ""),
                            sizes=size_text(files, *size_caps(cfg),
                                            guidance=(repo not in STRICT_SIZE_REPOS and not incomplete)))
         gate_id = f"gate:{repo}#{number}:{head}"
@@ -2786,6 +2787,65 @@ def decisions_path():
     return alarms.DECISIONS_PATH
 
 
+_EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
+_LEFT_SECTION_HEAD = re.compile(r"(?im)^(#{1,6})[ \t]+left for later[ \t]*:?[ \t]*$")
+_TILDE_BLOCK = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)")
+_UNCLOSED_TICK = re.compile(r"(?ms)^`{3,}.*\Z")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
+
+
+def _strip_fences(body):
+    text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    return _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text))
+
+
+def _unquoted_body(body):
+    return "\n".join(re.sub(r"`[^`\n]*`", " ", line) for line in _strip_fences(body).splitlines()
+                     if not line.lstrip().startswith(">"))
+
+
+def _validated_pr_text(pull, pr_number, *, fallback_title=None):
+    if not isinstance(pull, dict):
+        raise Refuse(f"PR #{pr_number} metadata is unreadable")
+    if "body" not in pull:
+        raise Refuse(f"PR #{pr_number} metadata is missing body")
+    body = pull["body"]
+    if body is not None and not isinstance(body, str):
+        raise Refuse(f"PR #{pr_number} metadata has non-string body")
+    title = pull["title"] if "title" in pull else (fallback_title if fallback_title is not None else "")
+    if not isinstance(title, str):
+        raise Refuse(f"PR #{pr_number} metadata has invalid title")
+    return body or "", title
+
+
+def partial_close_left(body, title=""):
+    """Remaining work text when a PR is partial (body/title marker or non-empty Left for later), else None."""
+    if body is not None and not isinstance(body, str):
+        raise Refuse("PR metadata has non-string body")
+    if title is not None and not isinstance(title, str):
+        raise Refuse("PR metadata has invalid title")
+    text = _strip_fences(body)
+    left = partial_claim(text, title or "")
+    if left is not None:
+        return left
+    for heading in _LEFT_SECTION_HEAD.finditer(text):
+        depth = len(heading.group(1))
+        section = re.split(rf"(?m)^#{{1,{depth}}}[ \t]+", text[heading.end():], maxsplit=1)[0].strip()
+        lines = [line.strip() for line in section.splitlines() if line.strip()]
+        if lines and not all(_EMPTY_LEFT.match(line) for line in lines):
+            return section
+    return None
+
+
+def gate_partial_state(body, read_files, title=""):
+    """Classify partial PRs identically to start/close before applying gate size rules."""
+    left = partial_close_left(body, title or "")
+    if left is None:
+        return None
+    marker_body = f"Partial: yes\n\n## Left for later\n{left}" if left else "Partial: yes"
+    return partial_state(marker_body, read_files, "")
+
+
 def keep_open_partial(repo, number, pr, head, merge, left):
     issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
     marker = f"<!-- partial-merged #{pr} -->"
@@ -2817,15 +2877,20 @@ def cmd_close(a):
     if repo.split("/")[0] != "shyamsivakumar":
         raise Refuse("issue completion is personal repositories only")
     pull = gh_json(["pr", "view", str(a.pr), "-R", repo, "--json",
-                    "state,headRefOid,body,mergeCommit,baseRefName"])
+                    "state,headRefOid,title,body,mergeCommit,baseRefName"])
+    body, title = _validated_pr_text(pull, a.pr)
+    left = partial_close_left(body, title)
+    clean_body = _unquoted_body(body)
+    linked = (refs_issue(repo, clean_body) == number
+              or (left is not None and references_issue(clean_body, number, repo)))
+    mc = pull.get("mergeCommit")
+    merge_oid = mc.get("oid") if isinstance(mc, dict) else None
     if (pull.get("state") != "MERGED" or pull.get("headRefOid") != a.head
-            or refs_issue(repo, pull.get("body")) != number
-            or not (pull.get("mergeCommit") or {}).get("oid")):
+            or not linked or not (isinstance(merge_oid, str) and _SHA_RE.match(merge_oid))):
         raise Refuse("completion requires the referenced merged PR on the exact reviewed head")
     _lock = with_ticket_lock(repo, number)
-    left = partial_claim(pull.get("body"))
     if left is not None:
-        keep_open_partial(repo, number, a.pr, a.head, pull["mergeCommit"]["oid"], left)
+        keep_open_partial(repo, number, a.pr, a.head, merge_oid, left)
         return
     report = t3_call("t3_thread_read", {"threadId": a.gate_thread, "view": "messages",
                                       "limit": 80, "maxCharsPerItem": 12000})
