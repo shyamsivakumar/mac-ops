@@ -174,14 +174,13 @@ def builder_ids():
     return [e["id"] for e in model_list.entries("build")]
 
 
-# A ticket labelled before the router entry existed names the Morph model it
-# wanted. Both Morph models now run through the router entry, so the retired
-# labels are read as that entry instead of refused.
-LEGACY_BUILDER_ALIASES = {"deepseek": "router", "kimi": "router"}
+# A ticket labelled with a retired Morph or router builder still starts on the
+# default Neon entry instead of being refused.
+LEGACY_BUILDER_ALIASES = {"deepseek": "neon", "kimi": "neon", "router": "neon"}
 
 
 def builder_alias(name):
-    """The builder entry a label names, with the retired Morph labels read as the router."""
+    """The builder entry a label names, with retired Morph/router labels read as neon."""
     return LEGACY_BUILDER_ALIASES.get(name, name)
 
 
