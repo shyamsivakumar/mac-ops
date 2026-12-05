@@ -1045,3 +1045,95 @@ class AutoReleaseReportOutageDecouplingTests(unittest.TestCase):
         self.assertEqual(open_h, {})
         self.assertEqual(list(pend.keys()), [_H3])
         self.assertEqual((pend[_H3]["serving_sha"], pend[_H3]["failed_stage"]), (_H3, None))
+
+
+class AutoReleaseReportHardeningSelfReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {
+            "COORD_JOURNAL_DIR": self.tmp.name,
+            "AUTO_RELEASE": "",
+            "AUTO_RELEASE_HEALTH_URL": "",
+            "DISCORD_BOT_TOKEN": "",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_lock_release_before_reporting_separate_report_lock_and_incremental_dm_receipt(self):
+        # Major #1 + Minor #1: .auto-release.lock is released before reporting so run() proceeds concurrently,
+        # DM receipt is durably persisted before #313 starts, and .auto-release-report.lock serializes report retries.
+        for ev in ("auto_release_started", "auto_release_verified"):
+            self.assertIsNotNone(ar._emit_durable(ev, repo=ar.REPO, head=_H1, previous_sha=_H0))
+        nested_run, dm_persisted_before_issue = {}, []
+
+        def slow_issue_runner(stage, cmd):
+            pend_mid = ar._unrecovered(ar._journal_rows())[-1]
+            dm_persisted_before_issue.append(bool(pend_mid) and all(v["dm_sent"] is True for v in pend_mid.values()))
+            nested_run["res"] = ar.run(dict(head=_H2), previous_sha=_H1, is_enabled=lambda: True,
+                                       runner=lambda s, c: True, dm_sender=lambda _: (True, None))
+            return False
+
+        rec = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": _H1}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=slow_issue_runner,
+            dm_sender=lambda _: (True, None),
+            report=True,
+        )
+        self.assertEqual(rec["failed_stage"], "reconcile_report_failed")
+        self.assertEqual(dm_persisted_before_issue, [True])
+        self.assertEqual(nested_run["res"]["status"], "passed")
+
+        import fcntl as _fcntl
+        with open(Path(self.tmp.name) / ".auto-release-report.lock", "w") as held:
+            _fcntl.flock(held, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            busy = ar.reconcile(report=True, runner=lambda *_: (_ for _ in ()).throw(AssertionError("report locked")))
+            self.assertEqual(busy["failed_stage"], "reconcile_report_active")
+
+    def test_attempt_report_preservation_unverified_isolation_rollover_and_literal_bool_receipts(self):
+        # Major #2 + Major #3: starting a new attempt at the same SHA preserves the prior pending report,
+        # and an unverified open head does not starve draining previously terminal pending reports.
+        for ev in ("auto_release_started", "auto_release_verified"):
+            self.assertIsNotNone(ar._emit_durable(ev, repo=ar.REPO, head=_H1, previous_sha=_H0))
+        rec1 = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": _H1}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: False,
+            dm_sender=lambda _: (True, None),
+            report=True,
+        )
+        self.assertEqual(rec1["failed_stage"], "reconcile_report_failed")
+        self.assertIsNotNone(ar._emit_durable("auto_release_started", repo=ar.REPO, head=_H1, previous_sha=_H2))
+        self.assertEqual(len(ar._unrecovered(ar._journal_rows())[-1]), 1)
+
+        retried = []
+        rec_unv = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": _H1}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: (retried.append(c[-1]) or True),
+            dm_sender=lambda _: (_ for _ in ()).throw(AssertionError("dm already persisted")),
+            report=True,
+        )
+        self.assertEqual((rec_unv["status"], rec_unv["failed_stage"]), ("failed", "reconcile_unverified"))
+        self.assertEqual(len(retried), 1)
+        self.assertEqual(ar._unrecovered(ar._journal_rows())[-1], {})
+
+        # Major #2 rollover: retained terminal history in an older month stops drain_due() from redeploying.
+        old_j = Path(self.tmp.name) / "events-2025-01.jsonl"
+        old_j.write_text(_json.dumps({"event": "auto_release_reconciled", "repo": ar.REPO, "head": _H3, "ts": 100.0, "data": {"outcome": "rolled_back"}}) + "\n", encoding="utf-8")
+        ar._mutate_state(lambda s: s.update(pending=[{"repo": ar.REPO, "branch": "main", "head": _H3, "pr": 99, "merged_at": 100.0}]))
+        with mock.patch.object(ar.journal, "recent_rows", return_value=[]):
+            drained = ar.drain_due(wait=False, now_fn=lambda: 2000.0, runner=lambda *_: (_ for _ in ()).throw(AssertionError("must not redeploy")))
+        self.assertEqual((drained, ar._load_state().get("pending")), ([], []))
+
+        # Minor #2: truthy string "false" in dm_sent never clears a pending report.
+        malformed = [
+            {"event": "auto_release_reconciled", "repo": ar.REPO, "head": _H2,
+             "data": {"outcome": "passed", "report_pending": True, "report_id": "r-str", "dm_sent": "false", "issue_sent": True}},
+            {"event": "auto_release_reported", "repo": ar.REPO, "head": _H2,
+             "data": {"report_id": "r-str", "dm_sent": "false", "issue_sent": True}},
+        ]
+        pend = ar._unrecovered(malformed)[-1]
+        self.assertEqual(list(pend.keys()), ["r-str"])
+        self.assertEqual((pend["r-str"]["dm_sent"], pend["r-str"]["issue_sent"]), (False, True))
