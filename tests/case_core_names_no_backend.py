@@ -71,11 +71,8 @@ class CoreNamesTests(unittest.TestCase):
             git(root, "add", ".")
             self.assertEqual(added_backend_names(root), [])
 
-            retired = core.with_name("t3_runner.py")
-            retired.write_text('read = "t3_thread_read"\n')
-            git(root, "add", str(retired))
-            self.assertEqual(added_backend_names(root), ["coordinator/bin/t3_runner.py:1: t3_thread_read"])
-            git(root, "rm", "-qf", str(retired))
+            retired = core.with_name("t3_runner.py"); retired.write_text('read = "t3_thread_read"\n'); git(root, "add", str(retired))
+            self.assertEqual(added_backend_names(root), ["coordinator/bin/t3_runner.py:1: t3_thread_read"]); git(root, "rm", "-qf", str(retired))
 
             core.write_text('read = "t3_thread_send"\n')
             self.assertEqual(added_backend_names(root), ["coordinator/bin/coordq:1: t3_thread_send"])
