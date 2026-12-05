@@ -185,14 +185,14 @@ def drain_due(*, wait=True, now_fn=time.time, sleep=time.sleep, **kw):
         while True:
             cur_now = now_fn(); pending = [m for m in _load_state().get("pending") or () if isinstance(m, dict)]; seen, _, _, last_ok = _journal_state(None, cur_now); batches = [b for b in plan(pending) if b["head"] not in seen]
             if not batches:
-                if pending: _mutate_state(lambda s: s.__setitem__("pending", [m for m in s.get("pending") or () if isinstance(m, dict) and m.get("head") not in seen]))
+                if pending: _mutate_state(lambda s, drop=seen: s.__setitem__("pending", [m for m in s.get("pending") or () if isinstance(m, dict) and m.get("head") not in drop]))
                 break
             batch = batches[0]; rem = batch["started_at"] + BATCH_WINDOW - cur_now
             if rem > 0:
                 if not wait: break
                 sleep(rem); continue
             res = run(batch, previous_sha=(prev or last_ok), now_fn=now_fn, sleep=sleep, **kw); results.append(res)
-            if res["status"] in TERMINAL_STATUSES: done = {m["head"] for m in batch["merges"]}; _mutate_state(lambda s: s.__setitem__("pending", [m for m in s.get("pending") or () if isinstance(m, dict) and m.get("head") not in done]))
+            if res["status"] in TERMINAL_STATUSES: done = {m["head"] for m in batch["merges"]}; _mutate_state(lambda s, drop=done: s.__setitem__("pending", [m for m in s.get("pending") or () if isinstance(m, dict) and m.get("head") not in drop]))
             if res["status"] != "passed": break
             prev = res["head"]
         return results
