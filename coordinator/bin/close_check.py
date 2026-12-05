@@ -28,6 +28,7 @@ _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
+import gate_policy
 import gh_gateway
 import prompt_paths
 import proof_file
@@ -771,7 +772,7 @@ def item_cost(body, report_state, detail=""):
             "detail": "the cost report exists, but the pull request body carries no cost note"}
 
 
-def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None):
+def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None, pr_title=""):
     """The four items, in the order the checklist reads them.
 
     Outside mac-ops, repo_items is the (proof, checks) pair that replaces
@@ -787,6 +788,14 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
                 and markdown_section(pr_body, OPEN_QUESTIONS) is None):
             scope = {"item": "scope", "status": FAIL, "required": True,
                      "detail": f"the pull request body is missing the '{OPEN_QUESTIONS}' section"}
+    closing = gate_policy.partial_closing_refs(pr_body, pr_title)
+    if closing:
+        detail = (f"partial pull request uses GitHub auto-closing keyword(s): {', '.join(closing)} "
+                  "(must use `Refs #N`, never closing keywords on a partial PR)")
+        scope = dict(scope)
+        if scope["status"] == FAIL:
+            detail = f'{scope["detail"]}. {detail}'
+        scope.update(status=FAIL, required=True, unknown=False, detail=detail)
     return [
         scope,
         proof_item,
@@ -1140,7 +1149,8 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
                           "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
-                      strict_scope=is_mac_ops, scope_override=scope_override)
+                      strict_scope=is_mac_ops, scope_override=scope_override,
+                      pr_title=pull.get("title") or "")
     if is_mac_ops and not revert:
         _check_provided_files(items[0], body, repo, head)
     if proof_unknown:
