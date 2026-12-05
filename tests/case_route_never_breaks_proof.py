@@ -211,6 +211,111 @@ class LaunchRefusalProof(unittest.TestCase):
         self.assertTrue(all(coordq.model_list.vendor_of(model) != "openai" for model in reviewers))
         self.assertEqual(coordq.load()["items"], [])
 
+    def test_stale_head_and_base_changed_review_refusals_drop_on_first_attempt(self):
+        head, base, other = "a" * 40, "b" * 40, "c" * 40
+        model = {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}
+        settings = {"projectId": "proj", "key": "MO", "reviewBase": "main"}
+        valid_pr = {
+            "state": "open", "draft": False,
+            "head": {"sha": head}, "base": {"sha": base, "ref": "main"},
+            "user": {"login": "contributor"}, "builderThreadId": "builder",
+        }
+        gate_args = {
+            **coordq.gate_args(settings, coordq.GATE_TRUST_REPO, 7, 1869, head, False, model),
+            "gateTrust": valid_pr,
+            "workspaceStrategy": {"type": "worktree", "baseRef": base, "startFromOrigin": True},
+        }
+        cases = (
+            ("closed", {**valid_pr, "state": "CLOSED"}, coordq.STALE_PR_REFUSAL),
+            ("merged", {**valid_pr, "state": "MERGED"}, coordq.STALE_PR_REFUSAL),
+            ("draft", {**valid_pr, "draft": True}, coordq.STALE_PR_REFUSAL),
+            ("head-changed", {**valid_pr, "head": {"sha": other}}, coordq.HEAD_CHANGED_REFUSAL),
+            ("base-changed", {**valid_pr, "base": {"sha": other, "ref": "main"}}, coordq.BASE_WORKTREE_REFUSAL),
+        )
+        for label, reply, expected in cases:
+            with self.subTest(case=label):
+                coordq.save({"next": 2, "items": [], "failed": []})
+                self.events.reset_mock()
+                self.enqueue(args=dict(gate_args))
+                queue = coordq.load()
+                queue["items"][0]["actionKey"] = f"k-{label}"
+                queue.setdefault("actionKeys", {})[f"k-{label}"] = {"id": queue["items"][0]["id"], "state": "queued"}
+                coordq.save(queue)
+                with patch.object(coordq.time, "time", return_value=NOW), \
+                     patch.object(coordq, "gh_json", return_value=[reply]) as gh_read, \
+                     patch.object(coordq, "read_live_login", side_effect=AssertionError("unused login read")), \
+                     patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"gate-started"}')) as launch:
+                    coordq.drain()
+                self.assertEqual(gh_read.call_count, 1)
+                launch.assert_not_called()
+                queue = coordq.load()
+                self.assertEqual(queue["items"], [])
+                self.assertEqual(len(queue["failed"]), 1)
+                self.assertEqual(queue["failed"][0]["attempts"], 1)
+                self.assertEqual(queue["failed"][0]["last_error"], expected)
+                self.assertNotIn(f"k-{label}", queue.get("actionKeys", {}))
+                self.assertNotIn("gateInfrastructure", queue)
+
+    def test_malformed_pr_read_and_timeouts_defer_across_drains_without_charging_reviewer(self):
+        head, base = "a" * 40, "b" * 40
+        model = {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}
+        settings = {"projectId": "proj", "key": "MO", "reviewBase": "main"}
+        valid_pr = {
+            "state": "open", "draft": False,
+            "head": {"sha": head}, "base": {"sha": base, "ref": "main"},
+            "user": {"login": "contributor"}, "builderThreadId": "builder",
+        }
+        gate_args = {
+            **coordq.gate_args(settings, coordq.GATE_TRUST_REPO, 7, 1869, head, False, model),
+            "gateTrust": valid_pr,
+            "workspaceStrategy": {"type": "worktree", "baseRef": base, "startFromOrigin": True},
+        }
+        # Malformed reply defers to next drain (does not consume all 3 attempts in one drain)
+        coordq.save({"next": 2, "items": [], "failed": []})
+        self.enqueue(args=dict(gate_args))
+        with patch.object(coordq.time, "time", return_value=NOW), \
+             patch.object(coordq, "pending_blocks", []), \
+             patch.object(coordq, "gh_json", return_value=[{"state": "unknown", "draft": False}]) as gh_read, \
+             patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"gate-started"}')) as launch:
+            coordq.drain()
+            self.assertEqual(gh_read.call_count, 1)
+            self.assertEqual(len(coordq.load()["items"]), 1)
+            self.assertEqual(coordq.load()["items"][0]["attempts"], 1)
+            self.assertEqual(coordq.pending_blocks, [])
+            launch.assert_not_called()
+        with patch.object(coordq.time, "time", return_value=NOW + 10), \
+             patch.object(coordq, "gh_json", return_value=[valid_pr]), \
+             patch.object(coordq, "t3_call", return_value=(0, '{"threadId":"gate-started"}')) as launch:
+            coordq.drain()
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(coordq.load()["items"], [])
+
+        # Persistent timeouts drop after MAX_TIMEOUT_RETRIES
+        coordq.save({"next": 2, "items": [], "failed": []})
+        self.enqueue(args=dict(gate_args))
+        queue = coordq.load()
+        queue["items"][0]["actionKey"] = "k-timeout"
+        queue.setdefault("actionKeys", {})["k-timeout"] = {"id": queue["items"][0]["id"], "state": "queued"}
+        coordq.save(queue)
+        for idx in range(coordq.MAX_TIMEOUT_RETRIES):
+            with patch.object(coordq.time, "time", return_value=NOW + idx), \
+                 patch.object(coordq, "gh_json", side_effect=coordq.subprocess.TimeoutExpired("gh", 15)):
+                coordq.drain()
+        queue = coordq.load()
+        self.assertEqual(queue["items"], [])
+        self.assertEqual(len(queue["failed"]), 1)
+        self.assertEqual(queue["failed"][0]["timeout_retries"], coordq.MAX_TIMEOUT_RETRIES)
+        self.assertNotIn("k-timeout", queue.get("actionKeys", {}))
+
+    def test_standard_build_survives_outage(self):
+        self.enqueue()
+        for tick in range(coordq.MAX_TIMEOUT_RETRIES):
+            self.drain(NOW + tick, lambda *args: (1, "dispatch step timed out"))
+        self.assertEqual([i["id"] for i in coordq.load()["items"]], [1])
+        calls = self.drain(NOW + coordq.MAX_TIMEOUT_RETRIES, lambda *args: (0, '{"threadId":"started"}'))
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(coordq.load().get("failed"))
+
 
 class LearnedRouteProof(unittest.TestCase):
     def setUp(self):
