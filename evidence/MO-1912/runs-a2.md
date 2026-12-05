@@ -1,4 +1,4 @@
-# MO-1912 Attempt 2 Proof Runs (F1, F2, and `lane_merge::after_merge` wiring)
+# MO-1912 Attempt 2 Proof Runs (F1, F2, `lane_merge::after_merge` wiring, and self-review fixes)
 
 ## 1. Red baseline on `origin/main` (`cf24ffeaecacea63304f1deedfdd1a5b0459390b`)
 
@@ -16,20 +16,20 @@ FAILED (failures=5)
 ```
 
 Key red assertions on `origin/main`:
-- F1 (`test_f1_two_retries_remain_blocked_and_report_once`): `AssertionError: None != 'blocked_unrecovered'` (second retry passed unrecovered check after first retry wrote `event='auto_release'`).
-- F2 (`test_f2_stale_previous_sha_uses_observed_serving_sha_and_blocks_invalid_serving`): `AssertionError: ('rollback_failed', 'canary', False, 'bbbb...bbbb') != ('rolled_back', 'canary', True, 'cccc...cccc')` (stale `previous_sha` overrode observed `sourceSha`).
-- `lane_merge::after_merge`: `AssertionError: Lists differ: [] != [('shyamsivakumar/alpha-agent', 761, ...)]`.
+- F1: `AssertionError: None != 'blocked_unrecovered'` (second retry passed unrecovered check after first retry wrote `event='auto_release'`).
+- F2: `AssertionError: ('rollback_failed', 'canary', False, 'bbbb...bbbb') != ('rolled_back', 'canary', True, 'cccc...cccc')` (stale `previous_sha` overrode observed `sourceSha`).
+- `lane_merge::after_merge`: `AssertionError: Lists differ: [] != [...]`.
 
-## 2. Green on branch (sandboxed, network denied)
+## 2. Green on head after addressing `gpt-6.2-astra` self-review findings (sandboxed, network denied)
 
 Command: `/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' /bin/sh -c 'python3 -m unittest tests.test_auto_release_pipeline -v'`
 
 ```text
-test_after_merge_skips_non_main_landed_base_and_ignores_blocked_or_skipped (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
-test_f1_two_retries_remain_blocked_and_report_once (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
-test_f2_stale_previous_sha_uses_observed_serving_sha_and_blocks_invalid_serving (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
-test_lane_merge_after_merge_wires_alpha_agent_and_skips_other_repos (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
-test_live_mode_uses_health_url_env_and_fails_closed_when_unset (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
+test_after_merge_skips_non_main_and_live_mode_health_url_env (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
+test_f1_recovery_retries_durable_state_start_confirm_and_per_dest_dedup (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
+test_f2_full_sha_only_and_pre_deploy_reread_catches_mid_gate_drift (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
+test_lane_merge_after_merge_verifies_merge_commit_and_landed_base (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
+test_two_merges_4m_apart_drain_without_third_callback_and_retry_transient_preflight (tests.test_auto_release_pipeline.AutoReleaseHardeningAndWiringTests) ... ok
 test_after_merge_drains_oldest_mature_batch_before_queueing_newer_batch (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 test_cli_advances_previous_sha_across_batches_and_fails_on_report_error (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 test_daily_miss_to_fix_metric_groups_by_utc_release_day (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
@@ -45,7 +45,7 @@ test_send_dm_handles_valid_and_malformed_json_responses (evidence.MO-1912.auto_r
 test_two_merges_4m_apart_make_one_batch_on_latest_head_and_later_merge_splits (evidence.MO-1912.auto_release_proof.AutoReleasePipelineTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 18 tests in 0.045s
+Ran 18 tests in 0.052s
 
 OK
 ```

@@ -3,7 +3,8 @@ import argparse, fcntl, json, math, os, re, subprocess, sys, tempfile, time, url
 from datetime import datetime, timezone; from pathlib import Path; sys.path[:0] = [str(Path(__file__).resolve().parent)]; import journal, tickets_config
 REPO, PROJECT, SERVICE, ENV_ID = "shyamsivakumar/alpha-agent", "b00a19ea-e989-4c5b-a385-fa3e6daf0b95", "d609e19a-70bb-4ce9-8d0e-a0fe876d16ab", "cbdf2e73-bb69-460e-aac6-554f67c02657"
 CANARY_CHANNEL, OWNER_ID, REPORT_ISSUE, BATCH_WINDOW, WATCH_SECONDS, DEFAULT_REPO_DIR = "#botalerts_test", "710164108754026670", 313, 600, 600, str(Path.home() / "Code/alpha-trader")
-SHA_RE, SHORT_SHA_RE, GATES = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{8,40}$"), (("sim", ("node", "sim/run.cjs", "--seconds", "60", "--max-seed", "100")), ("replay", ("node", "replay/run.cjs", "--full")), ("golden", ("node", "evidence/golden-path/run.cjs")), ("staging", ("heavy", "bash", "staging/replay.sh", "{head}")))
+SHA_RE, GATES = re.compile(r"^[0-9a-f]{40}$"), (("sim", ("node", "sim/run.cjs", "--seconds", "60", "--max-seed", "100")), ("replay", ("node", "replay/run.cjs", "--full")), ("golden", ("node", "evidence/golden-path/run.cjs")), ("staging", ("heavy", "bash", "staging/replay.sh", "{head}")))
+TERMINAL_STATUSES, MAX_PREFLIGHT_RETRIES = ("passed", "rolled_back", "rollback_failed", "gate_failed", "superseded"), 3
 def enabled():
     if os.environ.get("AUTO_RELEASE", "").strip().lower() in ("0", "off", "false"): return False
     try: return tickets_config.load().get("autoRelease") not in (False, "off")
@@ -21,6 +22,19 @@ def _check_cmd(argv):
     if cmd[0] == "railway" and (len(cmd) != 11 or cmd[:3] != ["railway", "redeploy", "--commit"] or cmd[4:] != ["--project", PROJECT, "--environment", ENV_ID, "--service", SERVICE, "--yes"] or not SHA_RE.fullmatch(cmd[3])): raise ValueError(f"forbidden railway command: {cmd!r}")
     return cmd
 def _rw_cmd(sha): return _check_cmd(["railway", "redeploy", "--commit", _sha(sha), "--project", PROJECT, "--environment", ENV_ID, "--service", SERVICE, "--yes"])
+def _state_path(): return os.path.join(journal.journal_dir(), "auto-release-state.json")
+def _load_state():
+    try:
+        data = json.loads(Path(_state_path()).read_text(encoding="utf-8"))
+        if not isinstance(data, dict): raise ValueError("invalid auto-release state")
+        return data
+    except FileNotFoundError: return {}
+def _mutate_state(fn):
+    os.makedirs(journal.journal_dir(), exist_ok=True); path = _state_path(); tmp = f"{path}.{os.getpid()}.tmp"
+    with open(os.path.join(journal.journal_dir(), ".auto-release-state.lock"), "w") as lfh:
+        fcntl.flock(lfh, fcntl.LOCK_EX); st = _load_state(); out = fn(st)
+        with open(tmp, "w", encoding="utf-8") as fh: json.dump(st, fh, sort_keys=True); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path); return out
 def plan(merges, window=BATCH_WINDOW):
     if isinstance(merges, (str, bytes, dict)) or isinstance(window, bool) or not isinstance(window, (int, float)) or not math.isfinite(window) or window < 0: raise ValueError("invalid merges or window")
     items, batches = [], []
@@ -58,33 +72,49 @@ def _read_health(url):
 def _watch(head, secs, health_url, health_reader=None, sleep=time.sleep):
     read, end = (health_reader or ((lambda: _read_health(health_url)) if health_url else None)), time.monotonic() + secs
     while read is not None:
-        h, lv = read(); got = str(h.get("sourceSha") or "") if isinstance(h, dict) else ""
-        if not isinstance(lv, dict) or lv.get("live") is not False or not (got == head or (len(got) >= 8 and head.startswith(got))): return False
+        h, lv = read(); got = h.get("sourceSha") if isinstance(h, dict) and isinstance(h.get("sourceSha"), str) else ""
+        if not isinstance(lv, dict) or lv.get("live") is not False or got != head: return False
         if end - time.monotonic() <= 0: return True
         sleep(min(30.0, max(0.0, end - time.monotonic())))
     return False
+def _check_serving(health_reader, h_url, head, res):
+    h, lv = (health_reader() if health_reader else (_read_health(h_url) if h_url else (None, None)))
+    if not isinstance(h, dict) or not isinstance(lv, dict) or lv.get("live") is not False: return None, "preflight_live"
+    serving = h.get("sourceSha") if isinstance(h.get("sourceSha"), str) else ""
+    if not SHA_RE.fullmatch(serving): return None, "preflight"
+    res["previous_sha"] = serving
+    return (serving, None) if serving != head else (None, "preflight")
 def _exec(stage, argv, *, dry_run=False, cwd=None, runner=None, timeout=900):
     cmd = _check_cmd(argv)
     if runner is not None: out = runner(stage, cmd); return cmd, (out if isinstance(out, bool) else (out[0] == 0 if isinstance(out, tuple) else getattr(out, "returncode", 1) == 0))
     if dry_run: return cmd, True
     try: return cmd, subprocess.run(cmd, cwd=cwd, env={**os.environ, "LIVE_TRADING": "0", "ALPACA_PAPER": "1"}, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.SubprocessError): return cmd, False
-def _unrecovered(jrows):
-    open_heads, reported = set(), set()
+def _unrecovered(jrows, state=None):
+    open_heads, dm_done, issue_done = dict((state or {}).get("unrecovered") or {}), set(), set()
     for r in jrows:
-        ev, d = r.get("event"), (r.get("data") if isinstance(r.get("data"), dict) else r)
-        if ev == "auto_release_started": open_heads.add(r["head"]); reported.clear()
-        elif ev == "auto_release" and d.get("status") in ("passed", "rolled_back"): open_heads.discard(r["head"])
-        elif ev == "auto_release_blocked": reported.add(r["head"])
-    return open_heads, reported
-def _finish(res, dry_run, runner, dm_sender, report=True, now_fn=time.time, event="auto_release"):
+        ev, d, h = r.get("event"), (r.get("data") if isinstance(r.get("data"), dict) else r), r["head"]
+        if ev == "auto_release_started": open_heads[h] = r.get("ts") or 0; dm_done.clear(); issue_done.clear()
+        elif ev == "auto_release":
+            st = d.get("status")
+            if st == "rollback_failed": open_heads[h] = r.get("ts") or 0
+            elif st in ("passed", "rolled_back") and h in open_heads and (r.get("ts") is None or r.get("ts") >= open_heads[h]): open_heads.pop(h, None)
+        elif ev == "auto_release_blocked":
+            if d.get("dm_sent", not d.get("dm_error")): dm_done.add(h)
+            if d.get("issue_sent", not d.get("issue_error")): issue_done.add(h)
+    return set(open_heads), dm_done, issue_done
+def _finish(res, dry_run, runner, dm_sender, report=True, now_fn=time.time, event="auto_release", report_dm=None, report_issue=None):
     if res["status"] == "passed": res["released_at"] = now_fn(); res["miss_to_fix_s"] = round(max(0.0, res["released_at"] - res["miss_at"]), 3) if isinstance(res.get("miss_at"), (int, float)) else res.get("miss_to_fix_s")
     res["dm_line"], res["issue_table"] = format_dm(res), format_issue_table(res)
     if dry_run: (report and print(res["dm_line"] + "\n" + res["issue_table"])); return res
-    if report:
-        ok, err = dm_sender(res["dm_line"]) if dm_sender else _send_dm(res["dm_line"]); (not ok and res.__setitem__("dm_error", err or "dm_failed"))
-        if not _exec("report_issue", ["gh", "issue", "comment", str(REPORT_ISSUE), "-R", REPO, "--body", res["issue_table"]], runner=runner, timeout=60)[1]: res["issue_error"] = "issue_comment_failed"
-    journal.emit(event, "auto_release", repo=REPO, head=res["head"], status=res["status"], failed_stage=res["failed_stage"], rolled_back=res["rolled_back"], prs=res["prs"], miss_to_fix_s=res["miss_to_fix_s"], released_at=res.get("released_at"), dm_error=res.get("dm_error"), issue_error=res.get("issue_error")); return res
+    do_dm, do_issue = (report if report_dm is None else report_dm), (report if report_issue is None else report_issue)
+    dm_ok, issue_ok = False, False
+    if do_dm:
+        ok, err = dm_sender(res["dm_line"]) if dm_sender else _send_dm(res["dm_line"]); dm_ok = bool(ok); (not ok and res.__setitem__("dm_error", err or "dm_failed"))
+    if do_issue:
+        issue_ok = _exec("report_issue", ["gh", "issue", "comment", str(REPORT_ISSUE), "-R", REPO, "--body", res["issue_table"]], runner=runner, timeout=60)[1]
+        if not issue_ok: res["issue_error"] = "issue_comment_failed"
+    journal.emit(event, "auto_release", repo=REPO, head=res["head"], status=res["status"], failed_stage=res["failed_stage"], rolled_back=res["rolled_back"], prs=res["prs"], miss_to_fix_s=res["miss_to_fix_s"], released_at=res.get("released_at"), dm_error=res.get("dm_error"), issue_error=res.get("issue_error"), dm_sent=dm_ok, issue_sent=issue_ok); return res
 def run(batch, *, previous_sha=None, dry_run=False, repo_dir=None, health_url=None, watch_seconds=WATCH_SECONDS, runner=None, dm_sender=None, head_check=None, is_enabled=None, health_reader=None, now_fn=time.time, sleep=time.sleep):
     if not isinstance(batch, dict) or batch.get("repo", REPO) != REPO or isinstance(watch_seconds, bool) or not isinstance(watch_seconds, (int, float)) or not math.isfinite(watch_seconds) or watch_seconds < 0: raise ValueError("invalid batch or watch_seconds")
     head, check_on, lock_fh, wt_dir, work_cwd, prev = _sha(batch.get("head")), (is_enabled or enabled), None, None, repo_dir, (_sha(previous_sha) if previous_sha is not None else ("0" * 40 if dry_run else None))
@@ -96,58 +126,124 @@ def run(batch, *, previous_sha=None, dry_run=False, repo_dir=None, health_url=No
         try: fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: lock_fh.close(); res["status"], res["failed_stage"] = "busy", "lock"; return res
     try:
+        try: state = {} if dry_run else _load_state()
+        except (OSError, ValueError): res["status"], res["failed_stage"] = "failed", "state_unreadable"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
         jrows = [] if dry_run else [r for r in journal.recent_rows() if isinstance(r, dict) and r.get("repo") == REPO and isinstance(r.get("head"), str)]
-        open_heads, reported = _unrecovered(jrows)
-        if open_heads: res["status"], res["failed_stage"] = "failed", "blocked_unrecovered"; return _finish(res, dry_run, runner, dm_sender, report=head not in reported, now_fn=now_fn, event="auto_release_blocked")
+        open_heads, dm_done, issue_done = _unrecovered(jrows, state)
+        if open_heads: res["status"], res["failed_stage"] = "failed", "blocked_unrecovered"; return _finish(res, dry_run, runner, dm_sender, report=False, report_dm=head not in dm_done, report_issue=head not in issue_done, now_fn=now_fn, event="auto_release_blocked")
         if not dry_run and (health_reader or h_url or runner is None):
-            h, lv = (health_reader() if health_reader else (_read_health(h_url) if h_url else (None, None)))
-            if not isinstance(h, dict) or not isinstance(lv, dict) or lv.get("live") is not False: res["status"], res["failed_stage"] = "failed", "preflight_live"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
-            serving = h.get("sourceSha") if isinstance(h.get("sourceSha"), str) else ""
-            if SHA_RE.fullmatch(serving): prev = res["previous_sha"] = serving
-            elif not (prev and SHORT_SHA_RE.fullmatch(serving) and prev.startswith(serving)): prev = res["previous_sha"] = None
-        if not dry_run and (prev is None or prev == head): res["status"], res["failed_stage"] = "failed", "preflight"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
+            prev, err = _check_serving(health_reader, h_url, head, res)
+            if err: res["status"], res["failed_stage"] = "failed", err; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
+        if not dry_run and (prev is None or prev == head): res["status"], res["failed_stage"] = "failed", "preflight"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
         if not dry_run and runner is None:
             rdir, wt_dir = (repo_dir or DEFAULT_REPO_DIR), tempfile.mkdtemp(prefix="auto-release-"); ok_add = subprocess.run(["git", "-C", rdir, "worktree", "add", "--detach", wt_dir, head], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).returncode == 0; got = subprocess.run(["git", "-C", wt_dir, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL).stdout.strip() if ok_add else ""
-            if not ok_add or got != head or not all((Path(wt_dir) / p).is_file() for p in ("staging/replay.sh", "bot1/canary.cjs")): res["status"], res["failed_stage"] = "failed", "preflight_checkout"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
+            if not ok_add or got != head or not all((Path(wt_dir) / p).is_file() for p in ("staging/replay.sh", "bot1/canary.cjs")): res["status"], res["failed_stage"] = "failed", "preflight_checkout"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
             work_cwd = wt_dir
         def step(stage, argv): cmd, ok = _exec(stage, argv, dry_run=dry_run, cwd=work_cwd, runner=runner); res["commands"].append((stage, cmd)); res["stages"].append((stage, "passed" if ok else "failed")); return ok
         for stage, tmpl in GATES:
             if not step(stage, [p.format(head=head) for p in tmpl]): res["status"], res["failed_stage"] = "gate_failed", stage; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
         still_on = check_on()
-        if not still_on or (head_check is not None and head_check() != head): res["status"], res["failed_stage"] = ("aborted", "disabled") if not still_on else ("superseded", "superseded"); return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
-        if not dry_run: journal.emit("auto_release_started", "auto_release", repo=REPO, head=head, previous_sha=prev, phase="deploy")
+        if not still_on or (head_check is not None and head_check() != head): res["status"], res["failed_stage"] = ("aborted", "disabled") if not still_on else ("superseded", "superseded"); return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_skipped" if not still_on else "auto_release")
+        if not dry_run and h_url and health_reader is None:
+            prev, err = _check_serving(None, h_url, head, res)
+            if err: res["status"], res["failed_stage"] = "failed", err; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
+        if not dry_run:
+            try: _mutate_state(lambda s: s.setdefault("unrecovered", {}).__setitem__(head, now_fn()))
+            except (OSError, ValueError): res["status"], res["failed_stage"] = "failed", "start_state_failed"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
+            if journal.emit("auto_release_started", "auto_release", repo=REPO, head=head, previous_sha=prev, phase="deploy") is None:
+                try: _mutate_state(lambda s: s.get("unrecovered", {}).pop(head, None))
+                except (OSError, ValueError): pass
+                res["status"], res["failed_stage"] = "failed", "start_journal_failed"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
+        def clear_rec():
+            if not dry_run:
+                try: _mutate_state(lambda s: s.get("unrecovered", {}).pop(head, None))
+                except (OSError, ValueError): pass
         def rollback(failed):
             res["failed_stage"], ok_rb = failed, step("rollback", _rw_cmd(prev))
             if ok_rb and not dry_run and (health_reader or h_url): ok_rb = _watch(prev, 0, h_url, health_reader=health_reader, sleep=sleep)
-            res["rolled_back"], res["status"] = ok_rb, ("rolled_back" if ok_rb else "rollback_failed"); return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
+            res["rolled_back"], res["status"] = ok_rb, ("rolled_back" if ok_rb else "rollback_failed")
+            if ok_rb: clear_rec()
+            return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
         for stage, cmd in (("deploy", _rw_cmd(head)), ("canary", ["node", "bot1/canary.cjs", "--post-release", "--sha", head, "--channel", CANARY_CHANNEL])):
             if not step(stage, cmd): return rollback(stage)
         watch_ok = step("watch", ["watch", head, str(int(watch_seconds))]) if (runner is not None or dry_run) else _watch(head, watch_seconds, h_url, health_reader=health_reader, sleep=sleep); (runner is None and not dry_run and res["stages"].append(("watch", "passed" if watch_ok else "failed")))
-        return rollback("watch") if not watch_ok else _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
+        if not watch_ok: return rollback("watch")
+        clear_rec(); return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn)
     finally:
         if wt_dir: subprocess.run(["git", "-C", repo_dir or DEFAULT_REPO_DIR, "worktree", "remove", "--force", wt_dir], capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
         if lock_fh: lock_fh.close()
-def after_merge(repo, number, head, issue=None, merged_at=None, miss_at=None, dry_run=False, now=None, flush=False, **kw):
-    if repo != REPO or dry_run or not enabled(): return None
-    ts, cur_now, seen, non_main, merges, last_ok, result, prev = (time.time() if merged_at is None else _ts(merged_at)), (time.time() if now is None else _ts(now)), set(), set(), [], None, None, kw.pop("previous_sha", None)
+def _journal_state(cur_now, fallback_ts=None):
+    seen, non_main, merges, pre_fails, last_ok = set(), set(), [], {}, None
     for row in journal.recent_rows(cur_now):
         if not isinstance(row, dict) or row.get("repo") != REPO or not isinstance(row.get("head"), str) or not SHA_RE.fullmatch(row["head"]): continue
-        data = row.get("data") if isinstance(row.get("data"), dict) else {}
-        if row.get("event") == "auto_release": seen.add(row["head"]); last_ok = row["head"] if data.get("status") == "passed" else last_ok
-        elif row.get("event") == "merged":
-            if data.get("landed_base", data.get("base", "main")) == "main": merges.append({"repo": REPO, "branch": "main", "head": row["head"], "pr": row.get("pr"), "merged_at": data.get("merged_at") or row.get("ts") or ts, **({"miss_at": data["miss_at"]} if data.get("miss_at") is not None else {})})
+        ev, data = row.get("event"), (row.get("data") if isinstance(row.get("data"), dict) else {})
+        if ev == "auto_release":
+            if data.get("status") in TERMINAL_STATUSES: seen.add(row["head"])
+            if data.get("status") == "passed": last_ok = row["head"]
+        elif ev == "auto_release_preflight_failed":
+            pre_fails[row["head"]] = pre_fails.get(row["head"], 0) + 1
+            if pre_fails[row["head"]] >= MAX_PREFLIGHT_RETRIES: seen.add(row["head"])
+        elif ev == "merged":
+            if data.get("landed_base", data.get("base", "main")) == "main": merges.append({"repo": REPO, "branch": "main", "head": data.get("merge_commit") or row["head"], "pr": row.get("pr"), "merged_at": data.get("merged_at") or row.get("ts") or fallback_ts, **({"miss_at": data["miss_at"]} if data.get("miss_at") is not None else {})})
             else: non_main.add((row.get("pr"), row["head"]))
-    if (number, head) not in non_main and not any(m["head"] == head and m.get("pr") == number for m in merges): merges.append({"repo": REPO, "branch": "main", "head": _sha(head), "pr": number, "merged_at": ts, **({"miss_at": _ts(miss_at)} if miss_at is not None else {})})
+    return seen, non_main, merges, last_ok
+def record_and_schedule(repo, number, head, *, issue=None, merged_at=None, miss_at=None, landed_base=None, dry_run=False, spawner=None):
+    if repo != REPO or dry_run or not enabled() or landed_base != "main": return None
+    oid, ts = _sha(head), (time.time() if merged_at is None else _ts(merged_at))
+    entry = {"repo": REPO, "branch": "main", "head": oid, "pr": number, "merged_at": ts, **({"miss_at": _ts(miss_at)} if miss_at is not None else {})}
+    def add(st):
+        pend = [m for m in st.get("pending") or () if isinstance(m, dict)]
+        if not any(m.get("head") == oid and m.get("pr") == number for m in pend): pend.append(entry)
+        st["pending"] = pend
+    _mutate_state(add)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--drain"]
+    if spawner is not None: spawner(cmd)
+    else: subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return {"status": "scheduled", "merge": entry}
+def drain_due(*, wait=True, now_fn=time.time, sleep=time.sleep, **kw):
+    if not enabled(): return []
+    os.makedirs(journal.journal_dir(), exist_ok=True); dlfh = open(os.path.join(journal.journal_dir(), ".auto-release-drain.lock"), "w")
+    try:
+        try: fcntl.flock(dlfh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return []
+        results, prev = [], kw.pop("previous_sha", None)
+        while True:
+            cur_now = now_fn(); pending = [m for m in _load_state().get("pending") or () if isinstance(m, dict)]
+            seen, _, _, last_ok = _journal_state(None, cur_now)
+            batches = [b for b in plan(pending) if b["head"] not in seen]
+            if not batches:
+                if pending: _mutate_state(lambda s: s.__setitem__("pending", [m for m in s.get("pending") or () if isinstance(m, dict) and m.get("head") not in seen]))
+                break
+            batch = batches[0]; rem = batch["started_at"] + BATCH_WINDOW - cur_now
+            if rem > 0:
+                if not wait: break
+                sleep(rem); continue
+            res = run(batch, previous_sha=(prev or last_ok), now_fn=now_fn, sleep=sleep, **kw); results.append(res)
+            if res["status"] in TERMINAL_STATUSES:
+                done = {m["head"] for m in batch["merges"]}
+                _mutate_state(lambda s: s.__setitem__("pending", [m for m in s.get("pending") or () if isinstance(m, dict) and m.get("head") not in done]))
+            if res["status"] != "passed": break
+            prev = res["head"]
+        return results
+    finally: dlfh.close()
+def after_merge(repo, number, head, issue=None, merged_at=None, miss_at=None, dry_run=False, now=None, flush=False, landed_base=None, merge_commit=None, **kw):
+    if repo != REPO or dry_run or not enabled() or (landed_base is not None and landed_base != "main"): return None
+    ts, cur_now, prev = (time.time() if merged_at is None else _ts(merged_at)), (time.time() if now is None else _ts(now)), kw.pop("previous_sha", None)
+    seen, non_main, merges, last_ok = _journal_state(cur_now, ts); target = _sha(merge_commit) if merge_commit is not None else _sha(head); result = None
+    if (number, head) not in non_main and (number, target) not in non_main and not any(m["head"] == target and m.get("pr") == number for m in merges): merges.append({"repo": REPO, "branch": "main", "head": target, "pr": number, "merged_at": ts, **({"miss_at": _ts(miss_at)} if miss_at is not None else {})})
     for batch in plan(merges):
         if batch["head"] in seen: continue
         if not flush and cur_now - batch["started_at"] < BATCH_WINDOW: return {"status": "queued", "batch": batch}
-        result = run(batch, previous_sha=(prev or last_ok), dry_run=dry_run, **kw); seen.add(result["head"])
+        result = run(batch, previous_sha=(prev or last_ok), dry_run=dry_run, **kw)
+        if result["status"] in TERMINAL_STATUSES: seen.add(result["head"])
         if result["status"] != "passed": return result
         prev = last_ok = result["head"]
     return result
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="auto_release"); [p.add_argument(f, **kw) for f, kw in (("--merges", {"required": True}), ("--dry-run", {"action": "store_true"}), ("--previous-sha", {}), ("--repo-dir", {}), ("--health-url", {}), ("--watch-seconds", {"type": int, "default": WATCH_SECONDS}))]; a = p.parse_args(argv)
+    p = argparse.ArgumentParser(prog="auto_release"); [p.add_argument(f, **kw) for f, kw in (("--merges", {}), ("--drain", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--previous-sha", {}), ("--repo-dir", {}), ("--health-url", {}), ("--watch-seconds", {"type": int, "default": WATCH_SECONDS}))]; a = p.parse_args(argv)
     try:
+        if a.drain: return 0 if all(r["status"] == "passed" and not r.get("dm_error") and not r.get("issue_error") for r in drain_due(previous_sha=a.previous_sha, repo_dir=a.repo_dir, health_url=a.health_url, watch_seconds=a.watch_seconds)) else 1
+        if not a.merges: raise ValueError("--merges or --drain is required")
         batches, prev = plan(json.loads(Path(a.merges).read_text(encoding="utf-8"))), a.previous_sha
         if not batches: raise ValueError("no eligible alpha-agent main merges")
         for b in batches:

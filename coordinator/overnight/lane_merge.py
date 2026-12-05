@@ -144,11 +144,17 @@ def after_merge(repo, number, head, issue, gate):
                       "--gate-thread", gate["threadId"]])
         if "is already closed" in output:
             print(f"already-closed:{ref}: {output}")
-    if repo == "shyamsivakumar/alpha-agent":
+    if repo == "shyamsivakumar/alpha-agent" and not globals().get("DRY", False):
         import auto_release  # local: lane_driver rebinds this function to its own globals
         try:
-            auto_release.after_merge(repo, number, head, issue=issue, dry_run=globals().get("DRY", False))
-        except (OSError, ValueError) as exc:
+            info = json.loads(run(["gh", "pr", "view", str(number), "-R", repo,
+                                   "--json", "state,baseRefName,mergeCommit,mergedAt"]) or "{}")
+            oid = (info.get("mergeCommit") or {}).get("oid") if isinstance(info, dict) else None
+            if not isinstance(info, dict) or info.get("state") != "MERGED" or info.get("baseRefName") != "main" or not isinstance(oid, str):
+                print(f"auto-release:{repo}#{number}: skipped unverified merge")
+            else:
+                auto_release.record_and_schedule(repo, number, oid, issue=issue, merged_at=info.get("mergedAt"), landed_base="main")
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
             print(f"auto-release:{repo}#{number}: {exc}")
 
 
