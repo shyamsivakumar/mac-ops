@@ -666,10 +666,6 @@ def load_tests(loader, standard_tests, pattern):
         case_learner_deep,
         case_learner_levers,
         case_learner_tick,
-        case_rescore,
-        case_scorecard_policy,
-        case_shadow,
-        case_shadow_prompt,
     )
     from tests._support import domain_load_tests
 
@@ -687,10 +683,6 @@ def load_tests(loader, standard_tests, pattern):
             case_learner_deep,
             case_learner_levers,
             case_learner_tick,
-            case_rescore,
-            case_scorecard_policy,
-            case_shadow,
-            case_shadow_prompt,
         ],
         groups=12,
     )(loader, standard_tests, pattern)

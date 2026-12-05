@@ -55,9 +55,9 @@ class OrbBridgeTests(unittest.TestCase):
                 self.assertEqual((out["thread"]["threadId"], out["thread"]["status"]), ("T-abc", "running"))
                 read = bridge.call("t3_thread_read", {"threadId": "T-abc"})
                 self.assertEqual((read["thread"]["status"], read["items"][0]["text"]), ("completed", "final report"))
-        for selected, expected in (("gpt-6.2-astra", "openai/gpt-6.2-astra"), ("openai/gpt-6.2-sol", "openai/gpt-6.2-sol"), ("anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"), ("morph/morph-dsv41flash-1017", "morph/morph-dsv41flash-1017"), ("grok-4.7", "xai/grok-4.7")):
+        for selected, expected in (("gpt-6.2-astra", "openai/gpt-6.2-astra"), ("openai/gpt-6.2-sol", "openai/gpt-6.2-sol"), ("anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"), ("gemini-4-neon", "google-vertex/gemini-4-neon"), ("antigravity-acp/gemini-4-neon", "google-vertex/gemini-4-neon"), ("grok-4.7", "xai/grok-4.7")):
             with patch.object(bridge.orb, "launch", return_value={"threadId": "T-model"}) as picked: bridge.call("t3_thread_launch", {"modelSelection": {"model": selected}, "projectId": "p1"}, self.project); self.assertEqual(picked.call_args.args[1], expected)
-        self.assertTrue(all(bridge.call("t3_thread_launch", {"modelSelection": selected, "projectId": "p1"}, self.project)[0] == 1 for selected in ({"model": "default"}, {"instanceId": "cursor"}, {"model": ""}, {"id": "openscan", "title": "iOS workspace", "repositoryIdentity": None})))
+        self.assertTrue(all(bridge.call("t3_thread_launch", {"modelSelection": selected, "projectId": "p1"}, self.project)[0] == 1 for selected in ({"model": "default"}, {"instanceId": "cursor"}, {"model": ""}, {"model": "morph/morph-dsv41flash"}, {"id": "openscan", "title": "iOS workspace", "repositoryIdentity": None})))
         with patch.object(bridge.orb, "transcript", side_effect=bridge.orb.RateLimited("limited")): self.assertEqual(bridge.call("t3_thread_read", {"threadId": "T-rate"})["thread"]["status"], "failed")
 
     def test_a_footer_with_two_checks_never_passes_a_head(self):
@@ -147,7 +147,7 @@ class OrbBridgeTests(unittest.TestCase):
 
 
     def test_router_task_aliases_reach_role_models(self):
-        for title, expected in (("ticket:SRW#1907", "morph/morph-dsv41flash"), ("gate:SRW#1", "openai/gpt-6.2-astra")):
+        for title, expected in (("ticket:SRW#1907", "google-vertex/gemini-4-neon"), ("gate:SRW#1", "openai/gpt-6.2-astra")):
             with patch.object(bridge.orb, "launch", return_value={"threadId": "T-router"}) as picked:
                 bridge.call("t3_thread_launch", {"title": title, "message": "probe", "projectId": "p1",
                                                  "modelSelection": {"instanceId": "router", "model": "task/standard"}}, self.project)

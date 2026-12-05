@@ -428,15 +428,6 @@ every image a container still uses are kept. See
 [docs/srw-image-prune.md](docs/srw-image-prune.md); command:
 `python3 scripts/srw_image_prune.py`.
 
-## Reviewer agreement audit (MO-10)
-
-Advisory weekly scorecard for board reviewer flip rate, defect recall, false
-blocks, and loop percentiles. Shadow replay uses live `reviewer.instructions`
-(ship-and-score). See
-[docs/reviewer-audit.md](docs/reviewer-audit.md); weekly command:
-`./scripts/weekly-reviewer-scorecard.sh` (or `python3 mo10 scorecard --heavy
---review-policy board --out <report-dir>`).
-
 The [automatic ticket gate](docs/coordq-gatekeep.md) queues checked PR heads through coordq.
 The [one pull request gate](docs/ticket-gate.md) (`ticket gate owner/repo#number`) builds the same brief by hand for one pull request.
 

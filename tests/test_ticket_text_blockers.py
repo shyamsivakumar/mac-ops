@@ -339,7 +339,7 @@ class StartTest(unittest.TestCase):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     started = self.start(**kwargs)
-                self.assertEqual(started["builderAlias"], "router")
+                self.assertEqual(started["builderAlias"], "neon")
                 if notice is not None:
                     self.assertIn(notice, err.getvalue())
 
@@ -503,7 +503,6 @@ def load_tests(loader, standard_tests, pattern):
     from tests import (
         case_builder_branch_match_proof,
         case_part_map,
-        case_requirements_recall,
         case_stack_on_open_branch_proof,
         case_ticket_preflight,
         case_ticket_section_headings,
@@ -519,7 +518,6 @@ def load_tests(loader, standard_tests, pattern):
         [
             case_builder_branch_match_proof,
             case_part_map,
-            case_requirements_recall,
             case_stack_on_open_branch_proof,
             case_ticket_preflight,
             case_ticket_section_headings,

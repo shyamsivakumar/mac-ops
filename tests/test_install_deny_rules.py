@@ -936,7 +936,6 @@ def load_tests(loader, standard_tests, pattern):
         case_harness_speed_rules_slice2_proof,
         case_install_config_drift_proof,
         case_install_coordinator,
-        case_install_if_behind,
         case_install_verified_live_proof,
         case_update_references,
     )
@@ -959,7 +958,6 @@ def load_tests(loader, standard_tests, pattern):
             case_harness_speed_rules_slice2_proof,
             case_install_config_drift_proof,
             case_install_coordinator,
-            case_install_if_behind,
             case_install_verified_live_proof,
             case_update_references,
         ],

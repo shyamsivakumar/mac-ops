@@ -145,8 +145,8 @@ def start_routing():
             _, _, payload = ticket.build_start(cfg, item, 1, {})
             exact(payload["workspaceStrategy"], {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": True})
             exact(payload["modelSelection"], {"model": "fixture-implementation"})
-    for kind, label, expected in [("standard", None, "task/standard"), ("risky", None, "gpt-6.2-sol"),
-                                  ("chore", "cursor", "default"), ("chore", "kimi", "task/standard")]:
+    for kind, label, expected in [("standard", None, "gemini-4-neon"), ("risky", None, "gemini-4-neon"),
+                                  ("chore", "cursor", "default"), ("chore", "kimi", "gemini-4-neon")]:
         item = dict(board[3], type=kind, builder=label, reviewer=None)
         builder, reviewer = ticket.resolve_models(cfg, item)
         item.update(builderAlias=builder["id"], reviewerAlias=reviewer["id"], builderSelection=builder["selection"])
@@ -169,21 +169,21 @@ def start_routing():
             ticket.cmd_start(Namespace(ref=f"{item['repo']}#{item['number']}", force_text_blockers=False,
                                        print_brief=False, dry_run=False, alongside=False))
         exact(len(commands), 1)
-    # A ticket labelled before the router entry existed still starts.
-    exact(ticket.builder_alias("kimi"), "router")
-    exact(ticket.builder_alias("deepseek"), "router")
+    # A ticket labelled with a retired Morph or router alias still starts on neon.
+    exact(ticket.builder_alias("kimi"), "neon")
+    exact(ticket.builder_alias("deepseek"), "neon")
+    exact(ticket.builder_alias("router"), "neon")
     exact(ticket.builder_alias("cursor"), "cursor")
     labels_cfg = {"labels": {"stage": ["todo"], "type": ["standard"], "priority": ["1"]}}
     exact(ticket.label_problems(labels_cfg, {"stage": ["todo"], "type": ["standard"],
-                                             "priority": ["1"], "builder": ["kimi"], "reviewer": []}), [])
-    morph = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
-    for kind, walk in [("standard", ["cursor", "terra", "sonnet", "carbon"]), ("risky", ["sol", "neon", "opus", "cursor"])]:
-        blocked = set(morph)
+                                             "priority": ["1"], "builder": ["router"], "reviewer": []}), [])
+    for kind, walk in [("standard", ["neon", "cursor", "terra", "sonnet", "carbon"]), ("risky", ["neon", "sol", "opus", "cursor"])]:
+        blocked = set()
         for expected_id in walk:
             exact(lane.model_list.first_available("build", None, blocked, kind)["id"], expected_id)
             blocked.add(lane.model_list.identity(lane.model_list.first_available("build", None, blocked, kind)["selection"]))
-    exact(lane.model_list.first_available("fix")["selection"]["model"], "gpt-6.2-sol")
-    exact(lane.model_list.entries("fix")[0]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
+    exact(lane.model_list.first_available("fix")["selection"]["model"], "gemini-4-neon")
+    exact(lane.model_list.entries("fix")[1]["selection"]["options"], [{"id": "reasoningEffort", "value": "max"}])
     actions.clear()
     chains = [dict(repo=repos[1], number=n, key=f"F-{n}", stage="todo", problems=[],
                    priority=1, title=title) for n, title in [(10, "bot"), (11, "census"), (12, "dashboard")]]
@@ -5148,99 +5148,79 @@ def alarm_mute():
 
 
 def router_build():
-    """A build or fix launch runs on the router, so a Morph rate limit falls back in-thread.
-
-    The router entry names the route its task type runs, and a payload that
-    still names a direct `pi` Morph model is mapped to the router entry
-    instead of refused.
-    """
+    """All build and fix launches default to Neon; retired router/Morph selections resolve to Neon."""
     import lane_driver as lane
     queue = load_coordq()
-    sol_max = {"instanceId": "codex", "model": "gpt-6.2-sol",
-               "options": [{"id": "reasoningEffort", "value": "max"}]}
-    for task_type, expected in [("standard", {"instanceId": "router", "model": "task/standard"}),
-                                ("chore", {"instanceId": "router", "model": "task/standard"}),
-                                ("rca", sol_max), ("risky", sol_max),
-                                ("design", sol_max), ("fix", sol_max)]:
+    neon = {"instanceId": "antigravity", "model": "gemini-4-neon"}
+    for task_type in ("standard", "chore", "rca", "risky", "design", "fix"):
         resolved, refusal = queue.with_model({"taskType": task_type})
         exact(refusal, None)
-        exact(resolved["modelSelection"], expected)
-    # MO-1447: an explicit direct `pi` Morph model is kept as given, not rewritten to the router.
-    for task_type, model in [("standard", "morph/morph-dsv41flash"),
-                             ("rca", "morph/morph-dsv41flash-1017"),
-                             ("fix", "morph/morph-dsv41flash")]:
-        resolved, refusal = queue.with_model({"taskType": task_type,
-                                              "modelSelection": {"instanceId": "pi", "model": model}})
+        exact(resolved["modelSelection"], neon)
+    # Retired direct `pi` Morph models and router `task/<route>` selections resolve cleanly to Neon.
+    for task_type, sel in [("standard", {"instanceId": "pi", "model": "morph/morph-dsv41flash"}),
+                           ("rca", {"instanceId": "pi", "model": "morph/morph-dsv41flash-1017"}),
+                           ("fix", {"instanceId": "morph", "model": "morph-dsv41flash"}),
+                           ("standard", {"instanceId": "router", "model": "task/standard"}),
+                           ("rca", {"instanceId": "router", "model": "task/rca"}),
+                           ("ui", {"instanceId": "router", "model": "task/ui"}),
+                           ("research", {"instanceId": "router", "model": "task/research"}),
+                           ("chore", {"instanceId": "router", "model": "task/chore"})]:
+        resolved, refusal = queue.with_model({"taskType": task_type, "modelSelection": sel})
         exact(refusal, None)
-        exact(resolved["modelSelection"], {"instanceId": "pi", "model": model})
-    # MO-1447: an explicit configured router route is preserved as supplied, not overwritten with the task default.
-    resolved, refusal = queue.with_model({"taskType": "rca",
-                                          "modelSelection": {"instanceId": "router", "model": "task/standard"}})
-    exact(refusal, None)
-    exact(resolved["modelSelection"], {"instanceId": "router", "model": "task/standard"})
-    # A route the entry does not configure is refused, not silently defaulted.
+        exact(resolved["modelSelection"], neon)
+    # A bogus router route is still refused.
     _, refusal = queue.with_model({"taskType": "standard",
                                    "modelSelection": {"instanceId": "router", "model": "task/bogus"}})
     exact(refusal is not None, True)
-    # A model of another instance is kept as explicit selection, not mapped to the router (MO-1447).
-    resolved, refusal = queue.with_model({"taskType": "standard",
-                                          "modelSelection": {"instanceId": "cursor", "model": "morph/morph-dsv41flash"}})
-    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "cursor", "model": "morph/morph-dsv41flash"}))
-    # The router entry is blocked only when every Morph identity it covers is.
-    router = lane.model_list.router_entry("build")
-    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash"}), False)
-    exact(lane.model_list.entry_blocked(router, {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}), True)
-    exact(lane.model_list.selection_identities({"instanceId": "router", "model": "task/standard"}),
-          {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"})
-    exact(lane.model_list.pi_routes("hard"), ["morph/morph-dsv41flash", "morph/morph-dsv41flash-1017"])
-    # MO-1447: an explicit model is kept for review launches too unless blocked or refused by guards.
-    resolved, refusal = queue.with_model({"taskType": "review",
-                                          "modelSelection": {"instanceId": "pi", "model": "morph/morph-dsv41flash"}})
-    exact((refusal, resolved["modelSelection"]), (None, {"instanceId": "pi", "model": "morph/morph-dsv41flash"}))
+    # Zero Morph in pi_routes, pi_identities, or known_identities; Neon leads every pi route.
+    exact(lane.model_list.router_entry("build"), None)
+    exact(lane.model_list.pi_routes("hard"), ["antigravity-acp/gemini-4-neon"])
+    exact(lane.model_list.pi_routes("standard"), ["antigravity-acp/gemini-4-neon", "antigravity-acp/gemini-4-carbon"])
+    exact(lane.model_list.pi_identities(), {
+        "antigravity-acp/gemini-4-neon": "antigravity:gemini-4-neon",
+        "antigravity-acp/gemini-4-carbon": "antigravity:gemini-4-carbon",
+    })
+    exact(any("morph" in k.lower() for k in lane.model_list.known_identities()), False)
+    # Healthy explicit non-morph model is kept for review launches too.
+    explicit_rev = {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}
+    resolved, refusal = queue.with_model({"taskType": "review", "modelSelection": explicit_rev})
+    exact((refusal, resolved["modelSelection"]), (None, explicit_rev))
 
 
 def router_blocked():
-    """A router entry with every Morph identity blocked falls to the next entry.
-
-    The shared provider store blocks one identity per Morph model, so the
-    router is out only when both are blocked; then the build list continues
-    on Cursor, Terra, Sonnet and Carbon.
-    """
+    """Blocking Neon falls back through the configured build and fix lists; Morph is never cooled or probed."""
     import lane_driver as lane
     queue = load_coordq()
-    both = {"pi:morph-dsv41flash", "pi:morph-dsv41flash-1017"}
-    exact(lane.model_list.first_available("build", None, both, "standard")["id"], "cursor")
-    exact(lane.model_list.first_available("build", None, both, "rca")["id"], "sol")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol"}, "rca")["id"], "neon")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon"}, "rca")["id"], "opus")
-    exact(lane.model_list.first_available("build", None, both | {"codex:gpt-6.2-sol", "antigravity:gemini-4-neon", "claudeAgent:claude-opus-5-5"}, "rca")["id"], "cursor")
-    exact(lane.model_list.first_available("fix", None, both, "fix")["id"], "sol-max")
-    exact(lane.model_list.first_available("fix", None, both | {"codex:gpt-6.2-sol"}, "fix")["id"], "cursor")
-    # One blocked Morph model leaves the router in place.
-    exact(lane.model_list.first_available("build", None, {"pi:morph-dsv41flash"}, "standard")["id"], "router")
-    # A quick task walks Terra, Sonnet and Carbon once Morph and Cursor are out.
-    exact(lane.model_list.first_available("build", None, both | {"cursor:default"}, "quick")["id"], "terra")
-    exact(lane.model_list.first_available("build", None, both | {"cursor:default", "codex:gpt-6.1-terra"}, "quick")["id"], "sonnet")
-    exact(lane.model_list.first_available("build", None, both | {"cursor:default", "codex:gpt-6.1-terra", "claudeAgent:claude-sonnet-5-5"}, "quick")["id"], "carbon")
-    # The CLI lookup behind `models.py first build` skips a blocked router too.
-    with patch.object(lane.model_list, "blocked_identities", return_value=both):
+    neon_id = {"antigravity:gemini-4-neon"}
+    exact(lane.model_list.first_available("build", None, neon_id, "standard")["id"], "cursor")
+    exact(lane.model_list.first_available("build", None, neon_id, "rca")["id"], "sol")
+    exact(lane.model_list.first_available("build", None, neon_id | {"codex:gpt-6.2-sol"}, "rca")["id"], "opus")
+    exact(lane.model_list.first_available("build", None, neon_id | {"codex:gpt-6.2-sol", "claudeAgent:claude-opus-5-5"}, "rca")["id"], "cursor")
+    exact(lane.model_list.first_available("fix", None, neon_id, "fix")["id"], "sol-max")
+    exact(lane.model_list.first_available("fix", None, neon_id | {"codex:gpt-6.2-sol"}, "fix")["id"], "cursor")
+    # A quick task walks Terra, Sonnet and Carbon once Neon and Cursor are out.
+    exact(lane.model_list.first_available("build", None, neon_id | {"cursor:default"}, "quick")["id"], "terra")
+    exact(lane.model_list.first_available("build", None, neon_id | {"cursor:default", "codex:gpt-6.1-terra"}, "quick")["id"], "sonnet")
+    exact(lane.model_list.first_available("build", None, neon_id | {"cursor:default", "codex:gpt-6.1-terra", "claudeAgent:claude-sonnet-5-5"}, "quick")["id"], "carbon")
+    # The CLI lookup behind `models.py first build` skips a blocked Neon too.
+    with patch.object(lane.model_list, "blocked_identities", return_value=neon_id):
         exact(lane.model_list.first_other("build")["id"], "cursor")
-    # A dead run on a usage limit skips the router entry, so Cursor gets the next attempt.
-    thread = {"providerInstanceId": "router", "model": "task/standard"}
+    # A dead run on a usage limit skips Neon, so Cursor gets the next attempt.
+    thread = {"providerInstanceId": "antigravity", "model": "gemini-4-neon"}
     exact(lane.dead_run_model(thread, True), {"instanceId": "cursor", "model": "default"})
-    exact(lane.dead_run_model(thread, False), {"instanceId": "router", "model": "task/standard"})
-    # The same payload resolves to Cursor from a temp providers-blocked.json.
+    exact(lane.dead_run_model(thread, False), {"instanceId": "antigravity", "model": "gemini-4-neon"})
+    # The same payload resolves to Cursor from a temp providers-blocked.json, and stale pi:morph-* is ignored.
     with tempfile.TemporaryDirectory() as scratch:
         store = Path(scratch) / lane.model_list.BLOCKED_FILE
-        store.write_text(json.dumps({"blocked": {key: {"expires_at": 4102444800} for key in both}}))
-
-        def from_store():
-            return {key for key, entry in lane.model_list.read_blocked_file(str(store))["blocked"].items()
-                    if lane.model_list.expiry(entry) > time.time()}
-
+        store.write_text(json.dumps({"blocked": {
+            "antigravity:gemini-4-neon": {"expires_at": 4102444800},
+            "pi:morph-dsv41flash": {"cooldown": True, "probe_after": 1, "expires_at": 4102444800},
+        }}))
         with patch.dict(os.environ, {"COORDQ_DIR": scratch}), \
-             patch.object(lane.model_list, "blocked_identities", side_effect=from_store):
-            exact(from_store(), both)
+             patch.object(lane.model_list, "blocked_identities", side_effect=lambda: set(lane.model_list.active_blocks())):
+            exact(lane.model_list.blocked_identities(), neon_id)
+            exact(lane.model_list.due_cooldown_probes(), [])
+            exact(lane.model_list.cool_provider({"instanceId": "pi", "model": "morph/morph-dsv41flash"}), None)
             resolved, refusal = queue.with_model({"taskType": "standard"})
     exact(refusal, None)
     exact(resolved["modelSelection"], {"instanceId": "cursor", "model": "default"})
@@ -5309,7 +5289,7 @@ def credit_block():
         provider_held = threading.Event()
         reached_queue = []
 
-        def call(tool, args, rules=None):
+        def call(tool, args, rules=None, project=None, *, runner=None):
             if tool == "t3_thread_list":
                 return 0, json.dumps({"total": 0, "threads": []})
             queue_held.set()

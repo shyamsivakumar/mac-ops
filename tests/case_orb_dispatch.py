@@ -18,8 +18,8 @@ class OrbDispatch(unittest.TestCase):
 
     def test_flag_and_model_policy(self):
         self.assertFalse(od.enabled({})); self.assertTrue(od.enabled({"ORB_DISPATCH": "1"}))
-        self.assertEqual(od.model_for("build"), "morph/morph-dsv41flash")
-        self.assertEqual(od.model_for("preread"), "morph/morph-kimik31")
+        self.assertEqual(od.model_for("build"), "google-vertex/gemini-4-neon")
+        self.assertEqual(od.model_for("preread"), "google-vertex/gemini-4-neon")
         self.assertNotEqual(od.model_for("gate").split("/")[0], od.model_for("build").split("/")[0])
 
     def test_launch_reads_the_thread_id_and_refuses_a_lost_job(self):
