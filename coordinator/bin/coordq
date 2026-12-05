@@ -2137,22 +2137,6 @@ def _drain_loop(q_lock):
             queue.get("reservedClass", {}).pop(reservation, None)
             if item.get("actionKey"):
                 set_action_key_state(queue, item["actionKey"], "queued", item_id)
-            refused_args = (refused_step or item).get("args") or {}
-            refused_req = refused_args.get("clientRequestId") or request_id or ""
-            if (out.strip() in STALE_PR_REFUSALS
-                    and (refused_args.get("taskType") == "review"
-                         or refused_req.startswith(("gate:", "prereview:", "review:", "vote:")))):
-                item["attempts"] = item.get("attempts", 0) + 1
-                item["last_error"] = out[:200]
-                queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
-                queue.setdefault("failed", []).append(item)
-                release_action_key(queue, item)
-                save(queue)
-                log(f"DROPPED #{item['id']} after {item['attempts']} attempts: {out[:200]}")
-                journal_item("dropped", item, tries=item["attempts"], error=out[:200])
-                if _drain_expired():
-                    return
-                continue
             if re.match(r"(?:t3 call \w+|amp \S+|dispatch step) timed out", out):
                 item["timeout_retries"] = item.get("timeout_retries", 0) + 1
                 item["last_error"] = out[:200]
@@ -2168,6 +2152,22 @@ def _drain_loop(q_lock):
                     save(queue)
                     log(f"#{item_id} deferred: dispatch step timed out")
                     journal_item("launch_deferred", item, reason="dispatch step timed out")
+                continue
+            refused_args = (refused_step or item).get("args") or {}
+            refused_req = refused_args.get("clientRequestId") or request_id or ""
+            if (out.strip() in STALE_PR_REFUSALS
+                    and (refused_args.get("taskType") == "review"
+                         or refused_req.startswith(("gate:", "prereview:", "review:", "vote:")))):
+                item["attempts"] = item.get("attempts", 0) + 1
+                item["last_error"] = out[:200]
+                queue["items"] = [i for i in queue["items"] if i["id"] != item["id"]]
+                queue.setdefault("failed", []).append(item)
+                release_action_key(queue, item)
+                save(queue)
+                log(f"DROPPED #{item['id']} after {item['attempts']} attempts: {out[:200]}")
+                journal_item("dropped", item, tries=item["attempts"], error=out[:200])
+                if _drain_expired():
+                    return
                 continue
             if request_id and request_id.startswith("gate:") and refused_step is not None and gate_limited(out):
                 key = ":".join(request_id.split(":")[:3])
