@@ -3,7 +3,6 @@
   "Cards -> Drive",
   "Claims -> Drive",
   "Claims -> Intake",
-  "Close -> Schedule",
   "Drive -> Close",
   "Drive -> Dispatch",
   "Drive -> Gate",
