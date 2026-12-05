@@ -1,38 +1,26 @@
 import json
+import sqlite3
 from collections import Counter
 from datetime import datetime
-from pathlib import Path
 
-from coordinator.bin import journal, learner
+from coordinator.bin import history_store, learner
 
 
 REPO = "shyamsivakumar/mac-ops"
 END = datetime.fromisoformat("2026-12-03T23:33:00+00:00").timestamp()
-START = END - 8 * learner.DAY
-KEYS = ("ts", "event", "repo", "ticket", "pr", "head", "kind", "data")
-rows = []
+KEYS = ("row_id", "ts", "event", "repo", "ticket", "pr", "head", "kind", "data")
+sql = f"SELECT {', '.join(KEYS)} FROM journal WHERE ts > ? AND ts <= ? AND (repo = ? OR repo IS NULL)"
 try:
-    journal_dir = Path(journal.journal_path(END)).parent
-    for path in sorted(journal_dir.iterdir()):
-        if not path.match("events-[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl"):
-            continue
-        with path.open("rb") as stream:
-            for number, line in enumerate(stream, 1):
-                try:
-                    raw = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(raw, dict) or not isinstance(raw.get("event"), str):
-                    continue
-                ts, repo = raw.get("ts"), raw.get("repo")
-                if isinstance(ts, (int, float)) and START < ts <= END and repo in (REPO, None):
-                    rows.append({"row_id": f"{path.name}:{number}", **{key: raw.get(key) for key in KEYS}})
-except OSError as exc:
-    raise SystemExit(f"learner replay: cannot read journal ({type(exc).__name__})") from None
-if not rows:
+    records = history_store.query(sql, (END - 8 * learner.DAY, END, REPO))
+except (OSError, ValueError, ImportError, sqlite3.DatabaseError) as exc:
+    raise SystemExit(f"learner replay: cannot read history store ({type(exc).__name__})") from None
+if not records:
     raise SystemExit("learner replay: no journal rows in the replay window")
+rows = [{key: record[index] for index, key in enumerate(KEYS)} for record in records]
+for row in rows:
+    row["data"] = json.loads(row["data"])
 recent = [row for row in rows if row["ts"] > END - 7 * learner.DAY]
-print("Journal replay rows", len(recent),
+print("History store version", history_store.VERSION, "journal rows", len(recent),
       "event types", len({row["event"] for row in recent}))
 findings = learner.deep(rows, end=END)
 print("Finding totals", dict(sorted(Counter(item["query"] for item in findings).items())))
