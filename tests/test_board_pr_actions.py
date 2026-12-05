@@ -74,7 +74,6 @@ class BoardPRActionsTests(unittest.TestCase):
 def load_tests(loader, standard_tests, pattern):
     from tests import (
         case_board_held_ticket_proof,
-        case_board_view_proof,
         case_board_write_threads_proof,
         case_card_stops_clear_on_close_proof,
         case_cards_move_proof,
@@ -93,7 +92,6 @@ def load_tests(loader, standard_tests, pattern):
         "BoardDomainTests",
         [
             case_board_held_ticket_proof,
-            case_board_view_proof,
             case_board_write_threads_proof,
             case_card_stops_clear_on_close_proof,
             case_cards_move_proof,

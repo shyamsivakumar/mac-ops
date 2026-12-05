@@ -104,7 +104,18 @@ class ValidExperimentsTest(unittest.TestCase):
             self.assertEqual(cfg.read_text(), body)
         self.assertEqual(repo_path.read_bytes(), real_before)
 
+    def test_legacy_job_ended_emit_records_actor_without_spool(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "journal.jsonl"
+            with mock.patch.object(sys, "path", [str(ROOT / "coordinator/bin"), *sys.path]), \
+                    mock.patch.dict(os.environ, {"COORD_JOURNAL_PATH": str(jpath), "COORD_JOURNAL_DIR": tmp}):
+                self.journal.emit("job_ended", "legacy", job_id="job-1", head="a" * 40, outcome="finished")
+                rows = [row for row in self.journal.recent_rows() if row["event"] == "job_ended"]
+            self.assertEqual([row["actor"] for row in rows], ["legacy"])
+            self.assertFalse(jpath.with_name(jpath.name + ".spool").exists())
 
 
 if __name__ == "__main__":
     unittest.main()
+
