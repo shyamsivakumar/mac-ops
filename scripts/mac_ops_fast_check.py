@@ -43,6 +43,8 @@ LOADED_SCRIPTS = (
 )
 
 DEFAULT_PROOF = "evidence/check-proof.md"
+FAST_CORE_FLAG = "MAC_OPS_FAST_CORE"
+FAST_CORE_OFF = frozenset({"0", "false", "no", "off"})
 
 # Every lint tool runs through uvx at the version pinned here, so the check
 # never installs an unpinned tool. This table is the only place a version lives.
@@ -466,7 +468,10 @@ def installed_selftest(root):
 
 
 def imports(path):
-    tree = ast.parse(path.read_bytes(), filename=str(path))
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except SyntaxError:
+        return set()
     names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -711,6 +716,74 @@ def check_lane_selection():
     print("PASS lane-one-active", flush=True)
 
 
+def fast_core_enabled():
+    """Return True unless MAC_OPS_FAST_CORE explicitly disables --core mode."""
+    return os.environ.get(FAST_CORE_FLAG, "1").strip().lower() not in FAST_CORE_OFF
+
+
+def fast_core(base, changes, tests, changed_python, changed_shell, run, env, proof=None):
+    """Run only the push-time fast core checks in parallel (no proof file written).
+
+    Skips the full unittest/overnight-selftest isolation suite, installed selftest,
+    and TLC model check, which belong to the full pre-merge check.
+    """
+    proof = proof if proof is not None else Proof(DEFAULT_PROOF)
+    ruff = ruff_command()
+    changed_files = sorted(name for name in changes if (ROOT / name).is_file())
+    lane = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"]
+    heavy = ["python3", "heavy.py", "--help"]
+    core_env = {**env, "MAC_OPS_FAST_CHECK_CORE": "1"}
+
+    def finding_rules():
+        found = check_finding_rules(changed_files, base=base)
+        if found:
+            raise AssertionError("; ".join(found))
+
+    def run_test_shard(shard):
+        result = run(["python3", "-m", "unittest", *shard], timeout=110, check=False,
+                     capture=True, child_env=core_env)
+        output = result.stdout + result.stderr
+        counts = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)]
+        if result.returncode != 0:
+            failing = [line for line in output.splitlines() if line.startswith(("FAIL:", "ERROR:"))]
+            tail = output.strip().splitlines()[-1] if output.strip() else f"exit {result.returncode}"
+            raise AssertionError(f"unittest exited {result.returncode}: {' | '.join(failing[:3]) or tail}")
+        if not counts or sum(counts) < 1:
+            raise AssertionError("unittest ran 0 tests")
+        return f"{sum(counts)} tests passed"
+
+    checks = [
+        (f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff),
+        ("mypy", shlex.join(mypy_command()), check_mypy),
+        ("finding rules", "check_finding_rules(changed files)", finding_rules),
+        ("lane selection", shlex.join(lane), lambda: run(lane, timeout=60, capture=True, child_env=core_env)),
+        ("heavy help", shlex.join(heavy), lambda: run(heavy, timeout=60, capture=True, child_env=core_env)),
+    ]
+    checks += [(f"python syntax: {name}", name, lambda name=name: ast.parse((ROOT / name).read_bytes(), name))
+               for name in changed_python]
+    checks += [(f"shell syntax: {name}", shlex.join(["/bin/sh", "-n", name]),
+                lambda name=name: run(["/bin/sh", "-n", name], timeout=60, capture=True, child_env=core_env))
+               for name in changed_shell]
+    test_modules = [name[:-3].replace("/", ".") for name in tests if name.endswith(".py")]
+    if test_modules:
+        try:
+            shards = [shard for shard in shard_modules(test_modules) if shard]
+        except ValueError as exc:
+            proof.record(("test sharding", "shard_modules", "failed", str(exc), 0.0))
+            shards = []
+        for index, shard in enumerate(shards, 1):
+            cmd = ["python3", "-m", "unittest", *shard]
+            checks.append((f"tests shard {index}/{len(shards)}", shlex.join(cmd),
+                           lambda shard=shard: run_test_shard(shard)))
+    proof.parallel(checks, workers=min(8, max(4, len(checks))))
+    for name, _, status, detail, seconds in proof.rows:
+        print(f"fast-check core: {status:7} {seconds:6.1f}s {name} {detail[:120]}", flush=True)
+    ok = not (proof.failed or proof.incomplete)
+    print(f"fast-check core: {'passed' if ok else 'failed'} in {time.monotonic() - proof.started:.1f}s; not a full proof run",
+          flush=True)
+    return ok, proof
+
+
 def main():
     resolved = shutil.which(PINNED_PYTHON)
     if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
@@ -720,12 +793,18 @@ def main():
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--quick", action="store_true",
                         help="iteration check: syntax, Ruff and the tests of touched files; writes no proof")
+    parser.add_argument("--core", action="store_true",
+                        help="push-time fast core check (<2m): lint, types, finding rules, syntax, smoke and sharded affected tests; writes no proof")
     parser.add_argument("--lane-selection", action="store_true")
-    parser.add_argument("--proof", default=DEFAULT_PROOF,
-                        help="the proof file this run writes")
+    parser.add_argument("--proof", default=None,
+                        help=f"the proof file this run writes (default: {DEFAULT_PROOF})")
     parser.add_argument("--write-ruff-baseline", action="store_true",
                         help="write the Ruff baseline file and stop")
     args = parser.parse_args()
+    if args.core and args.quick:
+        parser.error("--core cannot be combined with --quick")
+    if args.core and args.proof is not None:
+        parser.error("--core cannot be combined with --proof")
     if args.write_ruff_baseline:
         write_baseline(ruff_counts())
         print(f"fast-check: wrote {RUFF_BASELINE}", flush=True)
@@ -775,10 +854,11 @@ def main():
     entry_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
                  "COORD_JOURNAL_DIR": env["COORD_JOURNAL_DIR"],
                  "COORDQ_DIR": env["COORDQ_DIR"]}
-    proof = Proof(args.proof)
+    proof_target = args.proof or DEFAULT_PROOF
+    proof = Proof(proof_target)
     head = git("rev-parse", "HEAD").decode().strip()
     dirty = [line for line in git("status", "--porcelain", "--untracked-files=all").decode().splitlines()
-             if line[3:].strip() != args.proof]
+             if line[3:].strip() != proof_target]
 
     def run(command, cwd=ROOT, timeout=300, check=True, capture=False, child_env=None):
         actual = [PINNED_PYTHON if part == "python3" else part for part in command]
@@ -801,6 +881,12 @@ def main():
         ok = not (proof.failed or proof.incomplete)
         print(f"fast-check quick: {'passed' if ok else 'failed'} in {time.monotonic() - proof.started:.0f}s; not a proof run", flush=True)
         sys.exit(0 if ok else 1)
+
+    if args.core:
+        if fast_core_enabled():
+            ok, _ = fast_core(base, changes, tests, changed_python, changed_shell, run, env, proof)
+            sys.exit(0 if ok else 1)
+        print(f"fast-check core: disabled via {FAST_CORE_FLAG}; running full check", flush=True)
 
     def installed():
         ok, detail = installed_selftest(ROOT)
@@ -856,12 +942,13 @@ def main():
         command = ["/bin/sh", "-n", name]
         proof.check(f"shell syntax: {name}", shlex.join(command),
                     lambda command=command: run(command, timeout=120))
-    proof.write(head, bool(dirty))
+    if not args.core:
+        proof.write(head, bool(dirty))
     if proof.failed:
-        print(f"fast-check: failed; the proof file is {args.proof}", flush=True)
+        print(f"fast-check: failed; the proof file is {proof_target}" if not args.core else "fast-check: failed (core fallback)", flush=True)
         sys.exit(1)
     if proof.incomplete:
-        print(f"fast-check: incomplete; a check did not run and the proof file is {args.proof}",
+        print(f"fast-check: incomplete; a check did not run and the proof file is {proof_target}" if not args.core else "fast-check: incomplete (core fallback)",
               flush=True)
         sys.exit(1)
     print("fast-check: passed; selected checks are not the full suite", flush=True)
