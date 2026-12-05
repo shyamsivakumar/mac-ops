@@ -3,24 +3,24 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `93d80ca386d25bc9fd226409d053660072c8ce03`
+Checked commit: `7a10083a7ae167ee46a34d5d4cb1caa54384912f`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 69
+Wall seconds: 63
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 13431 -> 13643; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 200 tests ran (unittest exited 0, selftest exited 0) | 68.8 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 14475 -> 14552; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 205 tests ran (unittest exited 0, selftest exited 0) | 62.6 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 9.1 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 66 findings, all in the baseline | 0.5 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.3 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 8.3 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 66 findings, all in the baseline | 0.2 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.6 |
 | finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-adav_m20 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-adav_m20/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.8 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
-| python syntax: coordinator/overnight/lane_fix.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/overnight/lane_fix.py` | passed |  | 0.0 |
-| python syntax: tests/case_lane_resend_and_floor_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_lane_resend_and_floor_proof.py` | passed |  | 0.0 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-5h92ak_w -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-5h92ak_w/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
+| python syntax: coordinator/bin/orb_dispatch.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/orb_dispatch.py` | passed |  | 0.0 |
+| python syntax: tests/test_orb_retry_and_stale_claim_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_orb_retry_and_stale_claim_proof.py` | passed |  | 0.0 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
 failed check does not stop the others. A tool that is not on this machine
