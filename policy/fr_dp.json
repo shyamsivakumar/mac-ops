@@ -1,5 +1,5 @@
 {
-  "Cards": {"fr": "Publish, reconcile and withdraw decision cards", "units": ["alarms", "board", "decision_queue", "views", "lane_cards", "curator"], "state": ["decisions.json"]},
+  "Cards": {"fr": "Publish, reconcile and withdraw decision cards", "units": ["alarms", "board", "decision_queue", "lane_cards", "curator"], "state": ["decisions.json"]},
   "Claims": {"fr": "Reserve file scopes and release or transfer leases", "units": ["claims", "ticket:ticket_claim", "lane_driver:claim_options"]},
   "Close": {"fr": "Land accepted changes and settle their tickets", "units": ["lane_merge", "close_check", "merge_watch", "ticket:cmd_close", "overnight:cmd_close", "lane_driver:merge_on_reviewed_base"]},
   "Dispatch": {"fr": "Queue and launch builder, fixer and reviewer work", "units": ["coordq", "queue_file", "runner", "cli_runner", "t3_runner", "orb_bridge", "orb_dispatch", "lane_driver:start"], "state": ["queue.json", "T3 launch"]},
@@ -11,9 +11,9 @@
   "Journal": {"fr": "Record and retrieve coordinator events", "units": ["journal", "request_id"]},
   "Model": {"fr": "Maintain model availability and provider quota", "units": ["models", "quota", "gate_reviewers"], "state": ["providers-blocked.json"]},
   "Recover": {"fr": "Recover stale work and release dead runs", "units": ["lane_dead", "supervisor", "wait_graph", "turn_cap", "lane_driver:unstick", "coordq:reconcile_launch_attempts"]},
-  "Report": {"fr": "Summarize progress, incidents and experiment outcomes", "units": ["scorecard", "coord_logs", "journal_coverage", "history_store", "learner", "status_line", "turn_summary", "script_results", "board_integrity",
+  "Report": {"fr": "Summarize progress, incidents and experiment outcomes", "units": ["scorecard", "coord_logs", "journal_coverage", "learner", "status_line", "turn_summary", "script_results", "board_integrity",
       "invariant_check", "policy_gym", "live_smoke", "overnight:cmd_report", "overnight:write_morning_report", "lane_watch:daily_scorecard", "lane_watch:scorecard_running"]},
   "Route": {"fr": "Choose a model and placement for an eligible task", "units": ["route", "orb_bridge:place", "orb_bridge:eligible", "ticket:gate_reviewer"]},
-  "Schedule": {"fr": "Wake the coordinator and run scheduled passes", "units": ["overnight", "coord-watch", "coordinator-refresh", "standby_watcher"]},
+  "Schedule": {"fr": "Wake the coordinator and run scheduled passes", "units": ["overnight", "coord-watch", "coordinator-refresh"]},
   "Stall": {"fr": "Detect missing progress and raise stall signals", "units": ["stall", "lane_watch", "tick_health", "overnight:cmd_stall", "overnight:stall_alert", "overnight:stall_records", "lane_driver:stall_markers", "lane_driver:stall_receipts"]}
 }
