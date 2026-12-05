@@ -453,3 +453,92 @@ class AutoReleaseDrainRetryDryAndSingleOwnerTests(unittest.TestCase):
             unreadable = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
                                 runner=lambda *a: True, dm_sender=lambda _: (True, None))
         self.assertEqual((unreadable["status"], unreadable["failed_stage"], unreadable["stages"]), ("failed", "journal_unreadable", []))
+
+
+    def test_self_review_dry_run_config_error_and_empty_merges_flag(self):
+        bad_cfg = Path(self.tmp.name) / "bad-tickets.json"
+        bad_cfg.write_text("{broken", encoding="utf-8")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"COORDQ_TICKETS_CONFIG": str(bad_cfg)}),              mock.patch.object(ar.journal, "emit") as emit_spy,              contextlib.redirect_stderr(err):
+            rc = ar.main(["--drain", "--dry-run"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(emit_spy.call_count, 0)
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err2 = io.StringIO()
+        with contextlib.redirect_stderr(err2):
+            rc2 = ar.main(["--drain", "--merges", ""])
+        self.assertEqual(rc2, 1)
+        self.assertNotIn("Traceback", err2.getvalue())
+
+    def test_self_review_durable_start_short_write_and_fsync_failure_block_deploy(self):
+        # 1) Short write (truncated line without newline) aborts before deploy.
+        real_emit = journal.emit
+        def short_emit(ev, actor, **kw):
+            if ev == "auto_release_started":
+                ts = time.time()
+                jpath = Path(journal.journal_path(ts))
+                jpath.parent.mkdir(parents=True, exist_ok=True)
+                jpath.write_text('{"event":"auto_release_started","head":"' + _H1[:10], encoding="utf-8")
+                return {"v": 1, "ts": ts, "event": ev, "head": _H1}
+            return real_emit(ev, actor, **kw)
+        with mock.patch.object(ar.journal, "emit", side_effect=short_emit):
+            res_short = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                               runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((res_short["status"], res_short["failed_stage"]), ("failed", "start_journal_failed"))
+        self.assertNotIn("deploy", [s for s, _ in res_short["stages"]])
+
+        # 2) os.fsync failure aborts before deploy.
+        with mock.patch.object(ar.os, "fsync", side_effect=OSError("EIO")):
+            res_sync = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                              runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((res_sync["status"], res_sync["failed_stage"]), ("failed", "start_journal_failed"))
+        self.assertNotIn("deploy", [s for s, _ in res_sync["stages"]])
+
+    def test_self_review_reconcile_pre_deploy_kill_terminal_append_failure_and_clock_step(self):
+        # 1) Killed after auto_release_started succeeded and before deploy ran.
+        ar._mutate_state(lambda s: s.update(pending=[{"repo": ar.REPO, "branch": "main", "head": _H1, "pr": 11, "merged_at": 100.0}]))
+        self.assertIsNotNone(ar._emit_durable("auto_release_started", repo=ar.REPO, head=_H1, previous_sha=_H0, phase="deploy"))
+        blocked = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                         runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual(blocked["failed_stage"], "blocked_unrecovered")
+
+        # Reconcile fails closed when deploy active, live=True, or serving SHA mismatches.
+        self.assertEqual(ar.reconcile(health_reader=lambda: ({"sourceSha": _H0}, {"live": False}), deploy_status_reader=lambda: "DEPLOYING")["failed_stage"], "reconcile_deploy_active")
+        self.assertEqual(ar.reconcile(health_reader=lambda: ({"sourceSha": _H0}, {"live": True}), deploy_status_reader=lambda: "idle")["failed_stage"], "reconcile_health")
+        self.assertEqual(ar.reconcile(health_reader=lambda: ({"sourceSha": _H3}, {"live": False}), deploy_status_reader=lambda: "idle")["failed_stage"], "reconcile_mismatch")
+
+        # Dry-run reconcile writes nothing; live reconcile resolves aborted_before_deploy so drain retries H1 cleanly.
+        dry = ar.reconcile(health_reader=lambda: ({"sourceSha": _H0}, {"live": False}), deploy_status_reader=lambda: "idle", dry_run=True)
+        self.assertEqual((dry["status"], dry["resolved"][0]["outcome"]), ("reconciled", "aborted_before_deploy"))
+        self.assertEqual(ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True, runner=lambda *a: True, dm_sender=lambda _: (True, None))["failed_stage"], "blocked_unrecovered")
+        rec = ar.reconcile(health_reader=lambda: ({"sourceSha": _H0}, {"live": False}), deploy_status_reader=lambda: "idle")
+        self.assertEqual((rec["status"], rec["resolved"][0]["outcome"]), ("reconciled", "aborted_before_deploy"))
+        drained = ar.drain_due(wait=False, now_fn=lambda: 2000.0, previous_sha=_H0,
+                               runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((len(drained), drained[0]["status"], drained[0]["head"]), (1, "passed", _H1))
+        self.assertEqual(ar._load_state().get("pending"), [])
+
+        # 2) Terminal journal append failure after successful deploy blocks retries and reconciles without re-deploying.
+        ar._mutate_state(lambda s: s.update(pending=[{"repo": ar.REPO, "branch": "main", "head": _H2, "pr": 12, "merged_at": 100.0}]))
+        real_durable = ar._emit_durable
+        deploys = []
+        with mock.patch.object(ar, "_emit_durable", side_effect=lambda ev, **kw: None if ev == "auto_release" else real_durable(ev, **kw)):
+            failed_fin = ar.drain_due(wait=True, now_fn=lambda: 2000.0, sleep=lambda _: None, previous_sha=_H1,
+                                      runner=lambda s, c: (deploys.append(s) or True), dm_sender=lambda _: (True, None))
+        self.assertEqual((len(failed_fin), failed_fin[0]["status"], failed_fin[0]["failed_stage"], failed_fin[0]["journal_error"]),
+                         (1, "failed", "journal_finish_failed", "journal_emit_failed"))
+        self.assertEqual(deploys.count("deploy"), 1)
+        self.assertEqual(len(ar._load_state().get("pending") or []), 1)
+        self.assertEqual(ar.run(dict(head=_H2), previous_sha=_H1, is_enabled=lambda: True, runner=lambda *a: True, dm_sender=lambda _: (True, None))["failed_stage"], "blocked_unrecovered")
+        rec2 = ar.reconcile(health_reader=lambda: ({"sourceSha": _H2}, {"live": False}), deploy_status_reader=lambda: False)
+        self.assertEqual((rec2["status"], rec2["resolved"][0]["outcome"]), ("reconciled", "passed"))
+        after_rec = ar.drain_due(wait=False, now_fn=lambda: 2000.0, runner=lambda s, c: (deploys.append(s) or True), dm_sender=lambda _: (True, None))
+        self.assertEqual((after_rec, deploys.count("deploy"), ar._load_state().get("pending")), ([], 1, []))
+
+        # 3) Backward wall-clock step between start and completion still clears recovery state.
+        rows = [
+            {"event": "auto_release_started", "repo": ar.REPO, "head": _H3, "ts": 2000.0, "data": {"previous_sha": _H2}},
+            {"event": "auto_release", "repo": ar.REPO, "head": _H3, "ts": 1000.0, "data": {"status": "passed"}},
+        ]
+        self.assertEqual(ar._unrecovered(rows)[0], {})
