@@ -887,3 +887,161 @@ class AutoReleaseReconcileHardeningTests(unittest.TestCase):
         self.assertEqual((rec_p2["status"], rec_p2["resolved"][0]["outcome"]), ("reconciled", "rolled_back"))
         self.assertEqual((len(dms), len(issues)), (1, 2))
         self.assertEqual(ar._unrecovered(ar._journal_rows())[0], {})
+
+
+class AutoReleaseReportOutageDecouplingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {
+            "COORD_JOURNAL_DIR": self.tmp.name,
+            "AUTO_RELEASE": "",
+            "AUTO_RELEASE_HEALTH_URL": "",
+            "DISCORD_BOT_TOKEN": "",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_f1_verified_head_is_terminal_despite_report_outage_and_next_release_unblocked(self):
+        # Exact gate F1 reproducer: verified head becomes terminal even when #313 comment fails.
+        head, prev, nxt = _H1, _H0, _H2
+        for event in ("auto_release_started", "auto_release_verified"):
+            self.assertIsNotNone(ar._emit_durable(event, repo=ar.REPO, head=head, previous_sha=prev))
+        dms, issues = [], []
+        rec1 = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": head}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: (issues.append((s, c)) or False),
+            dm_sender=lambda line: (dms.append(line) or True, None),
+            report=True,
+        )
+        self.assertNotIn(head, ar._unrecovered(ar._journal_rows())[0])
+        self.assertEqual((rec1["status"], rec1["failed_stage"], rec1["dm_sent"], rec1["issue_sent"]),
+                         ("failed", "reconcile_report_failed", True, False))
+        seen, _, _, last_ok = ar._journal_state(None)
+        self.assertIn(head, seen)
+        self.assertEqual(last_ok, head)
+
+        # Subsequent release via drain_due drops already-reconciled head and deploys next head cleanly.
+        ar._mutate_state(lambda s: s.update(pending=[
+            {"repo": ar.REPO, "branch": "main", "head": head, "pr": 41, "merged_at": 100.0},
+            {"repo": ar.REPO, "branch": "main", "head": nxt, "pr": 42, "merged_at": 900.0},
+        ]))
+        deploys = []
+        drained = ar.drain_due(
+            wait=False,
+            now_fn=lambda: 2000.0,
+            runner=lambda s, c: (deploys.append((s, c)) or True),
+            dm_sender=lambda _: (True, None),
+        )
+        self.assertEqual((len(drained), drained[0]["status"], drained[0]["head"]), (1, "passed", nxt))
+        self.assertEqual(ar._load_state().get("pending"), [])
+        self.assertEqual([c[3] for s, c in deploys if s == "deploy"], [nxt])
+
+        # Once #313 recovers (even after nxt is serving on Railway), reconcile retries only #313 for head.
+        rec2 = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": nxt}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: (issues.append((s, c)) or True),
+            dm_sender=lambda line: (dms.append(line) or True, None),
+            report=True,
+        )
+        self.assertEqual((rec2["status"], rec2["resolved"][0]["head"], rec2["resolved"][0]["outcome"]),
+                         ("reconciled", head, "passed"))
+        self.assertEqual((len(dms), len(issues)), (1, 2))
+        rec3 = ar.reconcile(
+            runner=lambda s, c: (issues.append((s, c)) or True),
+            dm_sender=lambda line: (dms.append(line) or True, None),
+            report=True,
+        )
+        self.assertEqual((rec3["status"], rec3["resolved"], len(dms), len(issues)), ("clean", [], 1, 2))
+
+    def test_report_retry_edge_paths_multi_head_rollback_stage_dry_run_lock_and_journal_fail(self):
+        # 1) verify=True canary failure -> rollback succeeds -> #313 outage: terminal + failed_stage preserved on retry.
+        self.assertIsNotNone(ar._emit_durable("auto_release_started", repo=ar.REPO, head=_H1, previous_sha=_H0))
+        rb_reads = iter([({"sourceSha": _H1}, {"live": False}), ({"sourceSha": _H0}, {"live": False})])
+        dms, issue_bodies = [], []
+        rec_rb = ar.reconcile(
+            health_reader=lambda: next(rb_reads),
+            deploy_status_reader=lambda: "idle",
+            verify=True,
+            watch_seconds=0,
+            runner=lambda s, c: (issue_bodies.append(c[-1]) or False) if s == "report_issue" else (s != "canary"),
+            dm_sender=lambda line: (dms.append(line) or False, "discord_down"),
+            report=True,
+        )
+        self.assertEqual((rec_rb["failed_stage"], rec_rb["dm_sent"], rec_rb["issue_sent"]),
+                         ("reconcile_report_failed", False, False))
+        self.assertEqual(ar._unrecovered(ar._journal_rows())[0], {})
+
+        # 2) Second head H2 also reconciles during the same outage (multi-value pending reports).
+        for ev in ("auto_release_started", "auto_release_verified"):
+            self.assertIsNotNone(ar._emit_durable(ev, repo=ar.REPO, head=_H2, previous_sha=_H0))
+        rec_h2 = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": _H2}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: (issue_bodies.append(c[-1]) or False),
+            dm_sender=lambda line: (dms.append(line) or True, None),
+            report=True,
+        )
+        self.assertEqual(rec_h2["failed_stage"], "reconcile_report_failed")
+        self.assertEqual(ar._unrecovered(ar._journal_rows())[0], {})
+        # Both H1 and H2 got DM delivered on this pass (H1 retried DM, H2 sent DM).
+        self.assertEqual(len(dms), 3)
+
+        # Dry-run and report=False are side-effect free and do not consume pending reports.
+        rows_before = len(ar._journal_rows())
+        dry = ar.reconcile(dry_run=True, report=True, runner=lambda *_: (_ for _ in ()).throw(AssertionError("no send")),
+                           dm_sender=lambda _: (_ for _ in ()).throw(AssertionError("no dm")))
+        self.assertEqual((dry["status"], dry["dry_run"], len(dry["resolved"])), ("reconciled", True, 2))
+        self.assertEqual(len(ar._journal_rows()), rows_before)
+        self.assertEqual(ar.reconcile(report=False)["status"], "clean")
+
+        # Concurrent lock held during retry fails closed without sending.
+        import fcntl as _fcntl
+        with open(Path(self.tmp.name) / ".auto-release.lock", "w") as held:
+            _fcntl.flock(held, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            locked = ar.reconcile(report=True, runner=lambda *_: (_ for _ in ()).throw(AssertionError("locked")))
+            self.assertEqual(locked["failed_stage"], "reconcile_deploy_active")
+
+        # Partial multi-head recovery: H1 #313 succeeds (with failed_stage=canary intact), H2 #313 still fails.
+        h1_h2_seq = iter([True, False, True])
+        retried_bodies = []
+        rec_part = ar.reconcile(
+            report=True,
+            runner=lambda s, c: (retried_bodies.append(c[-1]) or next(h1_h2_seq)),
+            dm_sender=lambda line: (_ for _ in ()).throw(AssertionError("dm already sent")),
+        )
+        self.assertEqual((rec_part["failed_stage"], rec_part["head"]), ("reconcile_report_failed", _H2))
+        self.assertIn("canary", retried_bodies[0])
+        self.assertIn("rolled_back", retried_bodies[0])
+
+        # Journal emit failure on auto_release_reported refuses to falsely claim reconciled.
+        with mock.patch.object(ar, "_emit_durable", return_value=None):
+            rec_jfail = ar.reconcile(
+                report=True,
+                runner=lambda s, c: True,
+                dm_sender=lambda line: (_ for _ in ()).throw(AssertionError("dm already sent")),
+            )
+        self.assertEqual((rec_jfail["status"], rec_jfail["failed_stage"]), ("failed", "reconcile_journal_failed"))
+        self.assertEqual(ar._unrecovered(ar._journal_rows())[0], {})
+
+        # Final CLI --reconcile retry succeeds with no --health-url and clears H2 without duplicating H1.
+        cli_issues = []
+        with mock.patch.object(ar, "_exec", side_effect=lambda s, cmd, **kw: (cli_issues.append(cmd[-1]) or (list(cmd), True))):
+            self.assertEqual(ar.main(["--reconcile"]), 0)
+        self.assertEqual(len(cli_issues), 1)
+        self.assertIn(_H2[:8], cli_issues[0])
+        self.assertEqual(ar.reconcile(report=True)["status"], "clean")
+
+        # Malformed auto_release_reconciled fields never crash _unrecovered.
+        bad_rows = [
+            {"event": "auto_release_reconciled", "repo": ar.REPO, "head": _H3,
+             "data": {"outcome": "passed", "report_pending": True, "serving_sha": 123, "failed_stage": ["bad"]}},
+            {"event": "auto_release_reconciled", "repo": ar.REPO, "head": _H1,
+             "data": {"outcome": "bogus", "report_pending": True}},
+        ]
+        open_h, *_, pend = ar._unrecovered(bad_rows)
+        self.assertEqual(open_h, {})
+        self.assertEqual(list(pend.keys()), [_H3])
+        self.assertEqual((pend[_H3]["serving_sha"], pend[_H3]["failed_stage"]), (_H3, None))
