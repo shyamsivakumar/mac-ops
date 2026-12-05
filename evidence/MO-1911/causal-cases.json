@@ -1,0 +1,529 @@
+[
+  {
+    "name": "cross_day_active_hold_shuffled_positive",
+    "rows": [
+      {
+        "row_id": "m_held",
+        "ts": 1796342460.0,
+        "event": "merged",
+        "repo": "o/r",
+        "pr": 10,
+        "head": "h1",
+        "data": {
+          "path": "lane"
+        }
+      },
+      {
+        "row_id": "h_prev",
+        "ts": 1796342340.0,
+        "event": "merge_held",
+        "repo": "o/r",
+        "pr": 10,
+        "head": "h1",
+        "data": {
+          "reason": "shyam review hold"
+        }
+      }
+    ],
+    "present": {
+      "lane-merged-held-pr:o/r#10": {
+        "caught_by": "check",
+        "evidence": [
+          "h_prev",
+          "m_held"
+        ]
+      }
+    },
+    "absent": [],
+    "report_in": [
+      "Incidents found: Shyam=0 vs checks=1 (unknown=0)"
+    ]
+  },
+  {
+    "name": "cleared_hold_and_different_head_not_flagged",
+    "rows": [
+      {
+        "row_id": "h1",
+        "ts": 1796342410.0,
+        "event": "merge_held",
+        "repo": "o/r",
+        "pr": 12,
+        "head": "old",
+        "data": {
+          "reason": "shyam review hold"
+        }
+      },
+      {
+        "row_id": "w1",
+        "ts": 1796342420.0,
+        "event": "approval_wait_started",
+        "data": {
+          "wait_id": "l5-12",
+          "owner": "shyam"
+        }
+      },
+      {
+        "row_id": "w2",
+        "ts": 1796342450.0,
+        "event": "approval_wait_ended",
+        "data": {
+          "wait_id": "l5-12"
+        }
+      },
+      {
+        "row_id": "m1",
+        "ts": 1796342490.0,
+        "event": "merged",
+        "repo": "o/r",
+        "pr": 12,
+        "head": "new",
+        "data": {
+          "path": "lane"
+        }
+      },
+      {
+        "row_id": "h2",
+        "ts": 1796342500.0,
+        "event": "merge_held",
+        "repo": "o/r",
+        "pr": 13,
+        "head": "a",
+        "data": {
+          "reason": "shyam review hold"
+        }
+      },
+      {
+        "row_id": "m2",
+        "ts": 1796342520.0,
+        "event": "merged",
+        "repo": "o/r",
+        "pr": 13,
+        "head": "b",
+        "data": {
+          "path": "lane"
+        }
+      }
+    ],
+    "present": {},
+    "absent": [
+      "lane-merged-held-pr:o/r#12",
+      "lane-merged-held-pr:o/r#13",
+      "human-relay-delays"
+    ],
+    "report_in": [
+      "Incidents found: Shyam=0 vs checks=0 (unknown=0)"
+    ]
+  },
+  {
+    "name": "partial_close_requires_partial_marker_and_keeps_both_ids",
+    "rows": [
+      {
+        "row_id": "c_unrel",
+        "ts": 1796342410.0,
+        "event": "ticket_closed",
+        "repo": "o/r",
+        "pr": 1,
+        "ticket": 9,
+        "data": {}
+      },
+      {
+        "row_id": "m_unrel",
+        "ts": 1796342420.0,
+        "event": "merged",
+        "repo": "o/r",
+        "pr": 2,
+        "ticket": 9,
+        "data": {}
+      },
+      {
+        "row_id": "pm3",
+        "ts": 1796342340.0,
+        "event": "partial_merged",
+        "repo": "o/r",
+        "pr": 3,
+        "ticket": 8,
+        "data": {}
+      },
+      {
+        "row_id": "c3",
+        "ts": 1796342430.0,
+        "event": "ticket_closed",
+        "repo": "o/r",
+        "pr": 3,
+        "ticket": 8,
+        "data": {}
+      }
+    ],
+    "present": {
+      "partial-pr-closes-issue": {
+        "caught_by": "check",
+        "evidence": [
+          "c3",
+          "pm3"
+        ]
+      }
+    },
+    "absent": [],
+    "report_in": [
+      "Incidents found: Shyam=0 vs checks=1 (unknown=0)"
+    ]
+  },
+  {
+    "name": "prose_command_ignored_only_observed_unwrapped_command_flagged",
+    "rows": [
+      {
+        "row_id": "prose1",
+        "ts": 1796342410.0,
+        "thread": "t1",
+        "event": "trace_message",
+        "data": {
+          "role": "assistant",
+          "text": "xcodebuild paused under heavy"
+        }
+      },
+      {
+        "row_id": "wrapped1",
+        "ts": 1796342420.0,
+        "thread": "t1",
+        "event": "trace_message",
+        "data": {
+          "role": "tool_call",
+          "command": "heavy xcodebuild test"
+        }
+      },
+      {
+        "row_id": "unwrapped1",
+        "ts": 1796342430.0,
+        "thread": "t1",
+        "event": "trace_message",
+        "data": {
+          "role": "tool_call",
+          "command": "xcodebuild test"
+        }
+      }
+    ],
+    "present": {
+      "rule-heavy-wrapper": {
+        "caught_by": "check",
+        "evidence": [
+          "unwrapped1"
+        ]
+      }
+    },
+    "absent": [],
+    "report_in": [
+      "Incidents found: Shyam=0 vs checks=0 (unknown=0)"
+    ]
+  },
+  {
+    "name": "no_cross_thread_shyam_credit_and_unknown_retained",
+    "rows": [
+      {
+        "row_id": "u_other",
+        "ts": 1796342410.0,
+        "thread": "t_other",
+        "event": "trace_message",
+        "data": {
+          "role": "user",
+          "text": "there is a bug in billing"
+        }
+      },
+      {
+        "row_id": "a_stale",
+        "ts": 1796342460.0,
+        "thread": "t_main",
+        "event": "trace_message",
+        "data": {
+          "role": "assistant",
+          "text": "Two lanes blocked on stale busy markers."
+        }
+      }
+    ],
+    "present": {
+      "stale-busy-markers": {
+        "caught_by": "unknown",
+        "evidence": [
+          "a_stale"
+        ]
+      }
+    },
+    "absent": [],
+    "report_in": [
+      "Incidents found: Shyam=0 vs checks=0 (unknown=1)",
+      "Miss-to-fix time: n/a (n=0)"
+    ]
+  },
+  {
+    "name": "round_cap_reconciled_with_distinct_verdicts_and_fix_time",
+    "rows": [
+      {
+        "row_id": "rc3",
+        "ts": 1796342460.0,
+        "event": "round_cap",
+        "repo": "o/r",
+        "pr": 5,
+        "data": {
+          "reviews": 3
+        }
+      },
+      {
+        "row_id": "v1",
+        "ts": 1796342410.0,
+        "event": "gate_verdict",
+        "repo": "o/r",
+        "pr": 5,
+        "head": "h1",
+        "thread": "g1",
+        "data": {}
+      },
+      {
+        "row_id": "v1_dup",
+        "ts": 1796342411.0,
+        "event": "gate_verdict",
+        "repo": "o/r",
+        "pr": 5,
+        "head": "h1",
+        "thread": "g1",
+        "data": {}
+      },
+      {
+        "row_id": "v2",
+        "ts": 1796342420.0,
+        "event": "gate_verdict",
+        "repo": "o/r",
+        "pr": 5,
+        "head": "h2",
+        "thread": "g2",
+        "data": {}
+      },
+      {
+        "row_id": "v3",
+        "ts": 1796342430.0,
+        "event": "gate_verdict",
+        "repo": "o/r",
+        "pr": 5,
+        "head": "h3",
+        "thread": "g3",
+        "data": {}
+      },
+      {
+        "row_id": "v4",
+        "ts": 1796342520.0,
+        "event": "gate_verdict",
+        "repo": "o/r",
+        "pr": 5,
+        "head": "h4",
+        "thread": "g4",
+        "data": {}
+      },
+      {
+        "row_id": "m5",
+        "ts": 1796343010.0,
+        "event": "merged",
+        "repo": "o/r",
+        "pr": 5,
+        "data": {}
+      },
+      {
+        "row_id": "to_ord",
+        "ts": 1796342410.0,
+        "event": "ticket_opened",
+        "repo": "o/r",
+        "ticket": 99,
+        "data": {}
+      },
+      {
+        "row_id": "m_ord",
+        "ts": 1796342470.0,
+        "event": "merged",
+        "repo": "o/r",
+        "pr": 99,
+        "ticket": 99,
+        "data": {}
+      }
+    ],
+    "present": {
+      "review-over-3:o/r#5": {
+        "caught_by": "check",
+        "rounds": 4,
+        "evidence": [
+          "rc3",
+          "v1",
+          "v2",
+          "v3",
+          "v4"
+        ]
+      }
+    },
+    "absent": [],
+    "report_in": [
+      "Miss-to-fix time: 10.0 min (n=1)",
+      "Review rounds per PR: 4.00",
+      "Merged PRs: none"
+    ]
+  },
+  {
+    "name": "wasted_run_dedup_paired_relay_and_enforced_truncation",
+    "rows": [
+      {
+        "row_id": "d1",
+        "ts": 1796342410.0,
+        "event": "dead_run_reported",
+        "thread": "run-x",
+        "data": {}
+      },
+      {
+        "row_id": "f1",
+        "ts": 1796342420.0,
+        "event": "attempt_ended",
+        "thread": "run-x",
+        "data": {
+          "status": "failed"
+        }
+      },
+      {
+        "row_id": "f1_dup",
+        "ts": 1796342420.0,
+        "event": "attempt_ended",
+        "thread": "run-x",
+        "data": {
+          "status": "failed"
+        }
+      },
+      {
+        "row_id": "ws1",
+        "ts": 1796342340.0,
+        "event": "approval_wait_started",
+        "data": {
+          "wait_id": "w-cross",
+          "owner": "shyam"
+        }
+      },
+      {
+        "row_id": "we1",
+        "ts": 1796342520.0,
+        "event": "approval_wait_ended",
+        "data": {
+          "wait_id": "w-cross"
+        }
+      },
+      {
+        "row_id": "em0",
+        "ts": 1796342600.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 100,
+        "data": {}
+      },
+      {
+        "row_id": "em1",
+        "ts": 1796342601.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 101,
+        "data": {}
+      },
+      {
+        "row_id": "em2",
+        "ts": 1796342602.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 102,
+        "data": {}
+      },
+      {
+        "row_id": "em3",
+        "ts": 1796342603.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 103,
+        "data": {}
+      },
+      {
+        "row_id": "em4",
+        "ts": 1796342604.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 104,
+        "data": {}
+      },
+      {
+        "row_id": "em5",
+        "ts": 1796342605.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 105,
+        "data": {}
+      },
+      {
+        "row_id": "em6",
+        "ts": 1796342606.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 106,
+        "data": {}
+      },
+      {
+        "row_id": "em7",
+        "ts": 1796342607.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 107,
+        "data": {}
+      },
+      {
+        "row_id": "em8",
+        "ts": 1796342608.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 108,
+        "data": {}
+      },
+      {
+        "row_id": "em9",
+        "ts": 1796342609.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 109,
+        "data": {}
+      },
+      {
+        "row_id": "em10",
+        "ts": 1796342610.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 110,
+        "data": {}
+      },
+      {
+        "row_id": "em11",
+        "ts": 1796342611.0,
+        "event": "merged",
+        "repo": "shyamsivakumar/mac-ops",
+        "pr": 111,
+        "data": {}
+      }
+    ],
+    "present": {
+      "wasted-runs": {
+        "evidence": [
+          "d1",
+          "f1",
+          "f1_dup"
+        ]
+      },
+      "human-relay-delays": {
+        "evidence": [
+          "we1",
+          "ws1"
+        ]
+      }
+    },
+    "absent": [],
+    "report_in": [
+      "Wasted runs: 1",
+      "(+2 more)",
+      "Eliminate human-relay delays (1 waits on 2026-12-04)"
+    ]
+  }
+]

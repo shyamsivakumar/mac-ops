@@ -1,5 +1,570 @@
-from pathlib import Path
-import runpy
+"""Proof tests for Amp launch stderr capture, reconciliation, retry, and fallback (Refs #1910)."""
 
-PROOF = Path(__file__).resolve().parents[1] / "evidence/MO-1910/amp_launch_failures_proof.py"
-AmpLaunchFailureTests = runpy.run_path(str(PROOF))["AmpLaunchFailureTests"]
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "coordinator" / "bin"
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import orb_bridge as bridge  # noqa: E402
+import orb_dispatch as orb  # noqa: E402
+
+SEED_MODELS = ROOT / "coordinator" / "models.json"
+REPO = "shyamsivakumar/alpha-agent"
+PROJECT_ID = "mcp:92fa409f-f141-45d3-8306-1c79355025c8"
+EMPTY_LIST = "Title                 Last Updated  Visibility  Messages  Thread URL\n────────────────────  ────────────  ──────────  ────────  ──────────\n"
+
+
+def _load_coordq():
+    loader = importlib.machinery.SourceFileLoader("coordq_amp_launch_test", str(BIN / "coordq"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _make_amp_stub(directory, body, name="fake-amp"):
+    path = Path(directory) / name
+    path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+class RegistrationGuard(unittest.TestCase):
+    def test_guard_covers_native_registration(self):
+        job = "runner:example"
+
+        def remember(*args, **kwargs):
+            if kwargs.get("native"):
+                self.assertTrue(bridge._is_in_flight(job), "job is reclaimable before native registration")
+            return True
+
+        with TemporaryDirectory() as tmp, \
+                patch.object(bridge, "_inflight_lock", return_value=Path(tmp) / "lock"), \
+                patch.object(bridge, "remember", side_effect=remember), \
+                patch.object(bridge.orb, "launch", return_value={"threadId": "T-ok"}), \
+                patch.object(bridge, "provider_thread", return_value="T-ok"), \
+                patch.object(bridge.orb, "amp_launch_reply"):
+            bridge.start_runner_job(job, "request", {"projectId": "project"}, "model", tmp, None, {})
+
+
+class GatewayAck(unittest.TestCase):
+    def test_gateway_failure_does_not_relaunch(self):
+        def start(*args, **kwargs):
+            return bridge.orb._run(["--executor", "orb", "-x", "job"])
+
+        response = subprocess.CompletedProcess([], 1, "", "Error: 502 Bad Gateway")
+        with patch.dict("os.environ", {"AMP_BIN": "fake", "ORB_LAUNCH_RECOVERY": "1"}), \
+                patch.object(bridge.orb.subprocess, "run", return_value=response) as executor, \
+                patch.object(bridge, "start_runner_job", side_effect=start), \
+                patch.object(bridge, "_fallback_candidates", return_value=[("first", {}), ("second", {})]):
+            bridge._launch_with_fallback("runner:example", "request", {}, "first", {}, ".", None, "fix", False, False)
+        self.assertEqual(executor.call_count, 1)
+
+
+class AmpLaunchFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.queue_dir = self.root / "queue"
+        self.queue_dir.mkdir()
+        self.journal_dir = self.root / "journal"
+        self.journal_dir.mkdir()
+        self.models_path = self.root / "models.json"
+        self.models_path.write_text(SEED_MODELS.read_text(encoding="utf-8"), encoding="utf-8")
+        self.tickets_path = self.root / "tickets.json"
+        self.tickets_path.write_text(json.dumps({
+            "RUNNER_PORT": True,
+            "repos": {REPO: {"projectId": PROJECT_ID, "key": "AT"}},
+        }), encoding="utf-8")
+        (self.queue_dir / "config.json").write_text(json.dumps({"cap": 10, "localSlots": 4}), encoding="utf-8")
+        self.rules_path = self.root / "AGENT-RULES.md"
+        self.rules_path.write_text("rules\n", encoding="utf-8")
+        self.project = {
+            "id": PROJECT_ID,
+            "title": "alpha-agent",
+            "repositoryIdentity": {"displayName": REPO},
+            "workspaceRoot": str(self.root),
+        }
+        self.env = patch.dict(os.environ, {
+            "ORB_DISPATCH": "1",
+            "ORB_LAUNCH_RECOVERY": "1",
+            "COORDQ_DIR": str(self.queue_dir),
+            "COORD_JOURNAL_DIR": str(self.journal_dir),
+            "COORDINATOR_MODELS": str(self.models_path),
+            "COORDQ_TICKETS_CONFIG": str(self.tickets_path),
+            "COORDQ_RULES": str(self.rules_path),
+            "COORD_INBOX_HOOK": "off",
+        }, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        os.environ.pop("ORB_BUILDER_MODEL", None)
+        os.environ.pop("ORB_GATE_MODEL", None)
+        self.load_patch = patch.object(bridge, "_read_load", return_value=100.0)
+        self.load_patch.start()
+        self.addCleanup(self.load_patch.stop)
+
+    def _journal_rows(self, event=None):
+        rows = []
+        for path in sorted(self.journal_dir.glob("events-*.jsonl")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if event is None or row.get("event") == event:
+                    rows.append(row)
+        return rows
+
+    def _drain_item(self, item, amp_bin):
+        q = _load_coordq()
+        q.DIR = str(self.queue_dir)
+        q.TICKETS_CONFIG = str(self.tickets_path)
+        q.RULES_PATH = str(self.rules_path)
+        q.save({"next": item["id"] + 1, "items": [item]})
+        with patch.dict(os.environ, {"AMP_BIN": amp_bin}, clear=False), \
+             patch.object(q, "live", return_value=0), \
+             patch.object(q, "active_thread_ids", return_value=set()), \
+             patch.object(q, "orb_project", return_value=self.project), \
+             patch.object(q.orb_bridge, "eligible", return_value=True), \
+             patch.object(q, "T3MCP", str(self.root / "no-t3mcp")):
+            for _ in range(4):
+                q.drain()
+        return q.load()
+
+    def test_fake_executor_exit_1_records_every_stderr_in_drop_row(self):
+        calls_log = self.root / "calls.log"
+        amp = _make_amp_stub(
+            self.root,
+            f'''model=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--model" ]; then shift; model="$1"; fi
+  shift
+done
+if [ -n "$model" ]; then echo "$model" >> "{calls_log}"; fi
+case "$model" in
+  *gemini-4-neon*) echo "Error: unknown model neon-err" >&2 ;;
+  *gpt-6.2-sol*) echo "Error: invalid model sol-err" >&2 ;;
+  *claude-sonnet-5-5*) echo "Error: unsupported model sonnet-err" >&2 ;;
+  *) echo "Error: unknown model other" >&2 ;;
+esac
+exit 1''',
+        )
+        req = f"check:{REPO}#763:{'a' * 40}"
+        item = {
+            "id": 21241,
+            "priority": 1,
+            "tool": "t3_thread_launch",
+            "title": f"AT#763 check {'a' * 40}",
+            "args": {
+                "projectId": PROJECT_ID,
+                "taskType": "fix",
+                "title": f"AT#763 check {'a' * 40}",
+                "message": "run check",
+                "clientRequestId": req,
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+            },
+        }
+        state = self._drain_item(item, amp)
+        self.assertEqual(state["items"], [])
+        self.assertEqual(len(state["failed"]), 1)
+        last_error = state["failed"][0]["last_error"]
+        for needle in ("neon-err", "sol-err", "sonnet-err"):
+            self.assertIn(needle, last_error)
+        dispatch_log = (self.queue_dir / "dispatch.log").read_text(encoding="utf-8")
+        self.assertIn("DROPPED #21241 after 3 attempts:", dispatch_log)
+        dropped = self._journal_rows("dropped")
+        self.assertEqual(len(dropped), 1)
+        for needle in ("neon-err", "sol-err", "sonnet-err"):
+            self.assertIn(needle, dropped[0]["data"]["error"])
+
+    def test_real_megawatt_warning_and_error_stderr_bounded_in_drop_row(self):
+        amp = _make_amp_stub(
+            self.root,
+            '''echo "Warning: No Amp project matches the Git remotes in the current directory; running the orb without a repository" >&2
+echo "Error: Your included Megawatt usage is at its monthly limit, and you need at least \\$2 in credits to start or resume an orb. Extra padding text to exceed two hundred characters cleanly." >&2
+exit 1''',
+        )
+        req = f"check:{REPO}#763:{'b' * 40}"
+        item = {
+            "id": 21246,
+            "priority": 1,
+            "tool": "t3_thread_launch",
+            "title": f"AT#763 check {'b' * 40}",
+            "args": {
+                "projectId": PROJECT_ID,
+                "taskType": "fix",
+                "title": f"AT#763 check {'b' * 40}",
+                "message": "run check",
+                "clientRequestId": req,
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+            },
+        }
+        state = self._drain_item(item, amp)
+        self.assertEqual(len(state["failed"]), 1)
+        err = state["failed"][0]["last_error"]
+        self.assertLessEqual(len(err), 196)
+        self.assertIn("monthly limit", err)
+        self.assertNotIn("Warning:", err)
+
+        # Long model names cannot starve diagnostics in format_launch_errors.
+        formatted = orb.format_launch_errors([
+            ("vendor/extremely-long-model-identifier-alpha-v1", "amp --executor exited 1: diag-alpha"),
+            ("vendor/extremely-long-model-identifier-beta-v2", "amp --executor exited 1: diag-beta"),
+            ("vendor/extremely-long-model-identifier-gamma-v3", "amp --executor exited 1: diag-gamma"),
+        ])
+        self.assertLessEqual(len(formatted), 196)
+        for diag in ("diag-alpha", "diag-beta", "diag-gamma"):
+            self.assertIn(diag, formatted)
+
+    def test_fallback_order_middle_entry_router_chain_and_review_task_filter(self):
+        # 1. Middle entry (gpt-6.2-sol in fix list [neon, sol-max, sonnet]) continues to sonnet, never wraps to neon.
+        calls_log = self.root / "mid-calls.log"
+        amp = _make_amp_stub(
+            self.root,
+            f'''model=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--model" ]; then shift; model="$1"; fi
+  shift
+done
+if [ -n "$model" ]; then echo "$model" >> "{calls_log}"; fi
+if [ "$model" = "openai/gpt-6.2-sol" ]; then
+  echo "Error: unknown model $model" >&2
+  exit 1
+fi
+echo "https://ampcode.com/threads/T-mid-ok"
+exit 0''',
+        )
+        req = f"check:{REPO}#763:{'c' * 40}"
+        with patch.dict(os.environ, {"AMP_BIN": amp}, clear=False):
+            reply = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 mid", "message": "fix",
+                "clientRequestId": req, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsInstance(reply, dict)
+        self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(),
+                         ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"])
+
+        # 2. Router chain and task-restricted review entry are resolved and filtered properly.
+        custom = json.loads(SEED_MODELS.read_text(encoding="utf-8"))
+        custom["build"].insert(0, {
+            "id": "router",
+            "vendor": "router",
+            "selection": {"instanceId": "router", "model": "task/standard"},
+            "chains": {"standard": ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"]},
+            "routes": {"standard": "standard"},
+        })
+        custom["review"].insert(0, {
+            "id": "restricted-only-audit",
+            "vendor": "xai",
+            "selection": {"instanceId": "cursor", "model": "grok-4.7"},
+            "only": ["audit"],
+        })
+        self.models_path.write_text(json.dumps(custom), encoding="utf-8")
+        cands_build = [m for m, _ in bridge._fallback_candidates(
+            "openai/gpt-6.2-sol", {"instanceId": "router", "model": "task/standard"}, "build", "standard", False)]
+        self.assertEqual(cands_build[:2], ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"])
+        cands_rev = [m for m, _ in bridge._fallback_candidates(
+            "openai/gpt-6.2-astra", {"instanceId": "codex", "model": "gpt-6.2-astra"}, "review", "review", True)]
+        self.assertNotIn("xai/grok-4.7", cands_rev)
+        self.assertEqual(cands_rev[0], "openai/gpt-6.2-astra")
+
+    def test_missing_thread_registration_reconciles_retries_once_then_falls_back(self):
+        # 1. Dead starting row whose remote thread ALREADY exists in amp threads list -> adopts without relaunch.
+        req_adopt = f"gate:{REPO}#761:{'1' * 40}"
+        job_adopt = "runner:" + sha256(req_adopt.encode("utf-8")).hexdigest()
+        tag_adopt = orb.job_tag(job_adopt)
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_adopt: {"projectId": PROJECT_ID, "title": "AT-PR #761", "state": "starting", "model": "openai/gpt-6.2-sol"},
+        }), encoding="utf-8")
+        adopt_calls = self.root / "adopt-calls.log"
+        amp_adopt = _make_amp_stub(
+            self.root,
+            f'''echo "$1 $2" >> "{adopt_calls}"
+if [ "$1" = "threads" ] && [ "$2" = "list" ]; then
+  printf '%s' "{EMPTY_LIST}{tag_adopt}  1m ago  Private  1  https://ampcode.com/threads/T-adopted-1\\n"
+  exit 0
+fi
+echo "SHOULD NOT LAUNCH" >&2
+exit 99''',
+            name="amp-adopt",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_adopt}, clear=False):
+            res_adopt = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT-PR #761", "message": "fix",
+                "clientRequestId": req_adopt, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsInstance(res_adopt, dict)
+        self.assertEqual(bridge.provider_thread(job_adopt), "T-adopted-1")
+        self.assertEqual(adopt_calls.read_text(encoding="utf-8").splitlines(), ["threads list"])
+
+        # 2. Dead starting row when threads list is unreadable -> fails closed, marks unacknowledged, zero relaunch.
+        req_unavail = f"gate:{REPO}#761:{'2' * 40}"
+        job_unavail = "runner:" + sha256(req_unavail.encode("utf-8")).hexdigest()
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_unavail: {"projectId": PROJECT_ID, "title": "AT-PR #761", "state": "starting"},
+        }), encoding="utf-8")
+        amp_unavail = _make_amp_stub(self.root, 'echo "network error" >&2\nexit 1', name="amp-unavail")
+        with patch.dict(os.environ, {"AMP_BIN": amp_unavail}, clear=False):
+            res_u = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT-PR #761", "message": "fix",
+                "clientRequestId": req_unavail, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertEqual(res_u, (1, "runner job has no registered thread"))
+        self.assertTrue(bridge.registry()[1][job_unavail].get("unacknowledged"))
+
+        # 3. Dead starting row confirmed absent by threads list -> retries once on sol, falls back to sonnet.
+        req_fb = f"fix:{REPO}#761:{'3' * 40}"
+        job_fb = "runner:" + sha256(req_fb.encode("utf-8")).hexdigest()
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_fb: {"projectId": PROJECT_ID, "title": "AT#761 fix", "state": "starting", "model": "openai/gpt-6.2-sol"},
+        }), encoding="utf-8")
+        fb_calls = self.root / "unreg-fb.log"
+        amp_fb = _make_amp_stub(
+            self.root,
+            f'''if [ "$1" = "threads" ] && [ "$2" = "list" ]; then
+  printf '%s' "{EMPTY_LIST}"
+  exit 0
+fi
+model=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--model" ]; then shift; model="$1"; fi
+  shift
+done
+echo "$model" >> "{fb_calls}"
+if [ "$model" = "openai/gpt-6.2-sol" ]; then
+  echo "Error: unknown model sol" >&2
+  exit 1
+fi
+echo "https://ampcode.com/threads/T-retried-fb"
+exit 0''',
+            name="amp-fb",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_fb}, clear=False):
+            res_fb = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#761 fix", "message": "fix",
+                "clientRequestId": req_fb, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertIsInstance(res_fb, dict)
+        self.assertEqual(bridge.provider_thread(job_fb), "T-retried-fb")
+        self.assertEqual(bridge.registry()[1][job_fb].get("unregisteredRetries"), 1)
+        self.assertEqual(fb_calls.read_text(encoding="utf-8").splitlines(),
+                         ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"])
+
+    def test_no_duplicate_launch_during_post_launch_registration_and_unknown_exits(self):
+        # 1. Barrier immediately AFTER orb.launch returns and BEFORE native registration finishes.
+        req_reg = f"fix:{REPO}#763:{'4' * 40}"
+        args_reg = {
+            "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 barrier", "message": "go",
+            "clientRequestId": req_reg, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+        }
+        at_register, release = Event(), Event()
+        launch_calls = []
+        orig_remember = bridge.remember
+
+        def slow_remember(*a, **kw):
+            if kw.get("native"):
+                at_register.set()
+                self.assertTrue(release.wait(3))
+            return orig_remember(*a, **kw)
+
+        def fake_launch(brief, model, root, **kw):
+            launch_calls.append(model)
+            return {"threadId": "T-barrier-1", "model": model}
+
+        with patch.object(bridge, "remember", side_effect=slow_remember), \
+                patch.object(orb, "launch", side_effect=fake_launch), \
+                ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(bridge.call, "t3_thread_launch", args_reg, self.project)
+            try:
+                self.assertTrue(at_register.wait(3))
+                second = bridge.call("t3_thread_launch", args_reg, self.project)
+                self.assertEqual(second, (1, "runner job has no registered thread"))
+            finally:
+                release.set()
+            first = fut.result(timeout=3)
+        self.assertIsInstance(first, dict)
+        self.assertEqual(launch_calls, ["openai/gpt-6.2-sol"])
+
+        # 2. Unrecognized failure (e.g. "failed to write response" / 502) does NOT fall back or duplicate.
+        calls_log = self.root / "unk.log"
+        amp_unk = _make_amp_stub(
+            self.root,
+            f'echo x >> "{calls_log}"\necho "Error: failed to write response" >&2\nexit 1',
+            name="amp-unk",
+        )
+        req_unk = f"fix:{REPO}#763:{'5' * 40}"
+        args_unk = {
+            "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 unk", "message": "go",
+            "clientRequestId": req_unk, "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+        }
+        with patch.dict(os.environ, {"AMP_BIN": amp_unk}, clear=False):
+            r1 = bridge.call("t3_thread_launch", args_unk, self.project)
+            r2 = bridge.call("t3_thread_launch", args_unk, self.project)
+        self.assertEqual(r1[0], 1)
+        self.assertIn("failed to write response", r1[1])
+        self.assertEqual(r2, (1, "runner job has no registered thread"))
+        self.assertEqual(len(calls_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_diagnostics_preserved_across_rate_limit_and_ambiguous_after_refusal(self):
+        # Model 1 refuses (unknown model), Model 2 hits 429 -> keeps "rate limit exceeded" AND Model 1 stderr.
+        amp_rl = _make_amp_stub(
+            self.root,
+            '''model=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--model" ]; then shift; model="$1"; fi
+  shift
+done
+if [ "$model" = "openai/gpt-6.2-sol" ]; then
+  echo "Error: unknown model sol-missing" >&2
+  exit 1
+fi
+echo "HTTP 429 Too Many Requests" >&2
+exit 1''',
+            name="amp-rl",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_rl}, clear=False):
+            code, err = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 rl", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'6' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertEqual(code, 1)
+        self.assertTrue(err.startswith("rate limit exceeded"))
+        self.assertIn("sol-missing", err)
+
+        # Model 1 refuses, Model 2 hits 502 Bad Gateway -> preserves BOTH diagnostics.
+        amp_gw = _make_amp_stub(
+            self.root,
+            '''model=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--model" ]; then shift; model="$1"; fi
+  shift
+done
+if [ "$model" = "openai/gpt-6.2-sol" ]; then
+  echo "Error: unknown model sol-first" >&2
+  exit 1
+fi
+echo "Error: 502 Bad Gateway" >&2
+exit 1''',
+            name="amp-gw",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_gw}, clear=False):
+            code2, err2 = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 gw", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'7' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertEqual(code2, 1)
+        self.assertIn("sol-first", err2)
+        self.assertIn("502 Bad Gateway", err2)
+
+    def test_partial_brief_echo_malformed_state_cleanup_and_rollback(self):
+        # 1. Partial brief substring, short multiline line, and secret token never reach drop row.
+        secret = "ghp_1234567890abcdefghij1234567890"
+        brief = "Please inspect alpha-private-9988 in service\npqr"
+        amp_echo = _make_amp_stub(
+            self.root,
+            f'echo "Error: unknown model near alpha-private-9988 and pqr token={secret}" >&2\nexit 1',
+            name="amp-echo",
+        )
+        item = {
+            "id": 21249,
+            "priority": 1,
+            "tool": "t3_thread_launch",
+            "title": "AT#763 scrub",
+            "args": {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 scrub", "message": brief,
+                "clientRequestId": f"check:{REPO}#763:{'8' * 40}",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
+            },
+        }
+        state = self._drain_item(item, amp_echo)
+        last_error = state["failed"][0]["last_error"]
+        self.assertIn("unknown model", last_error)
+        self.assertNotIn("alpha-private-9988", last_error)
+        self.assertNotIn("pqr", last_error)
+        self.assertNotIn(secret, last_error)
+
+        # 2. Malformed recovery state and unreadable receipt file fail closed without launch.
+        for label, row_extra in (
+            ("neg", {"unregisteredRetries": -1}),
+            ("str", {"unregisteredRetries": "bad"}),
+            ("bool", {"unregisteredRetries": True}),
+            ("list-native", {"nativeThread": []}),
+            ("bad-unack", {"unacknowledged": "yes"}),
+        ):
+            req_b = f"fix:{REPO}#763:{sha256(label.encode()).hexdigest()[:40]}"
+            job_b = "runner:" + sha256(req_b.encode("utf-8")).hexdigest()
+            (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+                job_b: {"projectId": PROJECT_ID, "title": "bad", "state": "starting", **row_extra},
+            }), encoding="utf-8")
+            with patch.object(orb, "launch", side_effect=AssertionError("must not launch")):
+                res_b = bridge.call("t3_thread_launch", {
+                    "projectId": PROJECT_ID, "taskType": "fix", "title": "bad", "message": "go",
+                    "clientRequestId": req_b, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+                }, self.project)
+            self.assertEqual(res_b, (1, "runner job has no registered thread"), label)
+
+        req_cr = f"fix:{REPO}#763:{'9' * 40}"
+        job_cr = "runner:" + sha256(req_cr.encode("utf-8")).hexdigest()
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_cr: {"projectId": PROJECT_ID, "title": "corrupt-rcpt", "state": "starting"},
+        }), encoding="utf-8")
+        (self.queue_dir / job_cr).write_text("{corrupt", encoding="utf-8")
+        with patch.object(orb, "launch", side_effect=AssertionError("must not launch")):
+            res_cr = bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "corrupt-rcpt", "message": "go",
+                "clientRequestId": req_cr, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project)
+        self.assertEqual(res_cr, (1, "runner registry unreadable"))
+
+        # 3. _inflight_guard cleans up _IN_FLIGHT if lock setup fails.
+        job_setup = "runner:" + "f" * 64
+        with patch.object(bridge, "_inflight_lock", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                with bridge._inflight_guard(job_setup):
+                    pass
+        self.assertFalse(bridge._is_in_flight(job_setup))
+
+        # 4. Good launch is unchanged and idempotent; ORB_LAUNCH_RECOVERY=0 rolls back.
+        good_calls = self.root / "good.log"
+        amp_good = _make_amp_stub(self.root, f'echo x >> "{good_calls}"\necho "https://ampcode.com/threads/T-good-1"\nexit 0', name="amp-good")
+        args_good = {
+            "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 good", "message": "ok",
+            "clientRequestId": f"check:{REPO}#763:{'e' * 40}",
+            "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
+        }
+        with patch.dict(os.environ, {"AMP_BIN": amp_good}, clear=False):
+            r_good1 = bridge.call("t3_thread_launch", args_good, self.project)
+            r_good2 = bridge.call("t3_thread_launch", args_good, self.project)
+        self.assertEqual(r_good1, r_good2)
+        self.assertEqual(len(good_calls.read_text(encoding="utf-8").splitlines()), 1)
+
+        off_calls = self.root / "off.log"
+        amp_off = _make_amp_stub(self.root, f'echo x >> "{off_calls}"\necho "Error: unknown model hidden" >&2\nexit 1', name="amp-off")
+        with patch.dict(os.environ, {"AMP_BIN": amp_off, "ORB_LAUNCH_RECOVERY": "0"}, clear=False):
+            self.assertEqual(bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 off", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'d' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project), (1, "amp --executor exited 1"))
+        self.assertEqual(len(off_calls.read_text(encoding="utf-8").splitlines()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
