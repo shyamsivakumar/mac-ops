@@ -77,7 +77,8 @@ def claim_actions(rows, claims, prs, *, now=None, inactive=None, limits=None):
         if event in MERGED | CLOSED | {"ticket_abandoned"}:
             closed[key] = row["ts"]
         if event in MERGED:
-            merged[key] = row["ts"]
+            if event != "partial_merged":
+                merged[key] = row["ts"]
             if type(row.get("pr")) is int:
                 closed[(repo_l, row["pr"])] = merged[(repo_l, row["pr"])] = row["ts"]
         if event in ("thread_ended", "attempt_ended") and isinstance(row.get("thread"), str):
@@ -97,14 +98,16 @@ def claim_actions(rows, claims, prs, *, now=None, inactive=None, limits=None):
         if not _is_ticket_claim(claim):
             data = claim["data"]
             pr_num = data.get("pr") if type(data.get("pr")) is int else claim_board._owner_pr(data["owner"], repo)
-            open_nums = {p["number"] for p in prs[repo] if type(p.get("number")) is int}
-            done = key in inactive if inactive is not None else ended_threads.get(data.get("thread"), -math.inf) >= since
-            if ((pr_num is not None and (merged.get((repo, pr_num), -math.inf) >= since or pr_num not in open_nums))
-                    or merged.get(key, -math.inf) >= since or done):
+            repo_prs = prs.get(repo)
+            closed_pr = (pr_num is not None and isinstance(repo_prs, list) and len(repo_prs) < 100
+                         and pr_num not in {p["number"] for p in repo_prs if type(p.get("number")) is int})
+            done = key in inactive if inactive is not None else ended_threads.get(data.get("thread"), -math.inf) > since
+            if (closed_pr or (pr_num is not None and merged.get((repo, pr_num), -math.inf) > since)
+                    or merged.get(key, -math.inf) > since or done):
                 actions.append({"action": "release", "key": data["owner"], "claim": claim})
             continue
         if ticket in _open_refs(repo, prs[repo]) or (
-                merged.get(key, -math.inf) < since and (running.get(key) if inactive is None else key not in inactive)):
+                merged.get(key, -math.inf) <= since and (running.get(key) if inactive is None else key not in inactive)):
             continue
         if closed.get(key, -math.inf) >= since:
             action = "release"
@@ -127,7 +130,7 @@ def _claim_pass(q, pulls, rows, queue, now, held):
             q.merge_mode(r["repo"], {"ascend": repos[r["repo"]][1].get("ascend")}) != "ascend"]
     runner = live_runner(q.t3_call, status=q.thread_status_or_none)
     read_status = partial(runner.read, status_only=True) if runner else q.thread_status_or_none
-    inactive, observed = {}, list(rows)
+    inactive, inflight, observed = {}, set(), list(rows)
     drops = {_attempt(r): r["ts"] for r in rows if (r["event"], r.get("kind")) == ("dropped", "build")}
     for claim in held:
         repo, number = key = claim["repo"], claim["ticket"]
@@ -135,8 +138,9 @@ def _claim_pass(q, pulls, rows, queue, now, held):
         owner = claim["data"]["owner"]
         if not _is_ticket_claim(claim):
             cid = claim["data"]["claim_id"]
-            if (any(r.get("claim") == cid and not r.get("outcome") for r in queue.get("launchAttempts", {}).values())
-                    or any(isinstance(i.get("claim"), list) and len(i["claim"]) >= 4 and i["claim"][3] == owner for i in queue["items"])):
+            if (any(isinstance(r, dict) and r.get("claim") == cid and not r.get("outcome") for r in (queue.get("launchAttempts") or {}).values())
+                    or any(isinstance(i, dict) and isinstance(i.get("claim"), list) and len(i["claim"]) >= 4 and i["claim"][3] == owner for i in queue.get("items") or [])):
+                inflight.add(cid)
                 continue
             thread = claim["data"].get("thread") or receipts.get(owner.partition(" (coordq #")[0])
             if thread and read_status(thread) in q.TERMINAL_STATUSES:
@@ -161,7 +165,8 @@ def _claim_pass(q, pulls, rows, queue, now, held):
                 not isinstance(pr.get("title") or pr.get("body"), str) for pr in prs):
             raise ValueError("open PR list unreadable")
         pulls[repo] = pulls[repos[repo][0]] = prs
-    planned = {r["claim"]["data"]["claim_id"]: r["action"] for r in claim_actions(observed, held, pulls, now=now, inactive=inactive, limits=limits)}
+    planned = {r["claim"]["data"]["claim_id"]: r["action"] for r in claim_actions(
+        observed, [c for c in held if c["data"]["claim_id"] not in inflight], pulls, now=now, inactive=inactive, limits=limits)}
     actions = []
     for claim in held:
         data, repo, ticket = claim["data"], claim["repo"], claim["ticket"]

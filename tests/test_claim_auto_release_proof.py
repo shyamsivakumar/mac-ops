@@ -42,7 +42,7 @@ class ClaimsAutoReleaseBoardProof(unittest.TestCase):
         self.stack.enter_context(patch.object(claims.time, "time", side_effect=lambda: self.clock))
 
     def test_pr_merge_events_release_ticket_and_pr_claims_and_unblock_preview(self):
-        for event in ("merged", "merged_outside_lane", "partial_merged"):
+        for event in ("merged", "merged_outside_lane"):
             with self.subTest(event=event):
                 for held in claims.live():
                     claims.release(held["data"]["claim_id"])
@@ -67,9 +67,22 @@ class ClaimsAutoReleaseBoardProof(unittest.TestCase):
                                 if r["data"]["claim_id"] == cid and r["data"]["action"] == "release"]
                     self.assertEqual([r["reason"] for r in releases], ["pr_merged"])
 
-    def test_reacquired_claim_after_partial_merge_stays_held_even_at_same_timestamp(self):
-        first = claims.claim(f"{REPO}#10", ["src/a.py"], f"ticket:{REPO}#10:a1", 3600, None)["data"]
+    def test_partial_merge_releases_only_merged_pr_and_keeps_ticket_claim(self):
+        ticket_claim = claims.claim(f"{REPO}#10", ["src/a.py"], f"ticket:{REPO}#10:a1", 3600, None)["data"]
+        pr_claim = claims.claim(
+            f"{REPO}#25", ["src/b.py"], f"fix:{REPO}#25:{HEAD} (coordq #1)", 3600, None,
+            pr=25, thread="th-fix-25",
+        )["data"]
         journal.emit("partial_merged", "ticket", repo=REPO, pr=25, ticket=10, head=HEAD)
+        claims.claim(f"{REPO}#99", ["src/b.py"], "next-owner", 60, None, preview=True)
+        with self.assertRaisesRegex(claims.Refused, "src/a.py held"):
+            claims.claim(f"{REPO}#99", ["src/a.py"], "next-owner", 60, None, preview=True)
+        self.assertEqual([r["data"]["claim_id"] for r in claims.live()], [ticket_claim["claim_id"]])
+        self.assertEqual(claims.audit(f"{REPO}#25")[-1]["data"]["reason"], "pr_merged")
+
+    def test_reacquired_claim_after_merge_stays_held_even_at_same_timestamp(self):
+        first = claims.claim(f"{REPO}#10", ["src/a.py"], f"ticket:{REPO}#10:a1", 3600, None)["data"]
+        journal.emit("merged", "merge_watch", repo=REPO, pr=25, ticket=10, head=HEAD)
         second = claims.claim(f"{REPO}#10", ["src/a.py"], f"ticket:{REPO}#10:a2", 3600, None)["data"]
         self.assertNotEqual(second["claim_id"], first["claim_id"])
         self.assertEqual([r["data"]["claim_id"] for r in claims.live()], [second["claim_id"]])
@@ -329,6 +342,30 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
         prs = {REPO: [{"number": 50, "title": "Open 50"}, {"number": 51, "title": "Open 51"}]}
         actions = self.sup.claim_actions(rows, [open_c, done_c], prs, now=120.0)
         self.assertEqual([(a["action"], a["key"]) for a in actions], [("release", done_c["data"]["owner"])])
+
+    def test_supervisor_edge_cases_partial_merge_same_ts_and_truncated_pr_list(self):
+        # 1. release_for_thread never releases ticket: claims by thread match.
+        t_claim = claims.claim(f"{REPO}#300", ["src/t300.py"], f"ticket:{REPO}#300:a1", 3600, None, thread="th-t300")["data"]
+        self.assertEqual(claims.release_for_thread("th-t300"), [])
+        self.assertEqual([r["data"]["claim_id"] for r in claims.live()], [t_claim["claim_id"]])
+
+        # 2. partial_merged does not release running ticket claim or ticket claim with sibling PR.
+        running_ticket = {"repo": REPO, "ticket": 301, "ts": 100.0, "data": {"claim_id": "c-t301", "owner": f"ticket:{REPO}#301:a1"}}
+        sibling_ticket = {"repo": REPO, "ticket": 302, "ts": 100.0, "data": {"claim_id": "c-t302", "owner": f"ticket:{REPO}#302:a1"}}
+        same_ts_pr = {"repo": REPO, "ticket": 52, "ts": 100.0, "data": {"claim_id": "c-52", "owner": f"fix:{REPO}#52:{HEAD}", "pr": 52, "thread": "th-52"}}
+        truncated_pr = {"repo": REPO, "ticket": 500, "ts": 100.0, "data": {"claim_id": "c-500", "owner": f"fix:{REPO}#500:{HEAD}", "pr": 500, "thread": "th-500"}}
+        rows = [
+            row(90.0, "ticket_started", repo=REPO, ticket=301, attempt=1, kind="build"),
+            row(100.0, "thread_ended", thread="th-52", data={"status": "completed"}),
+            row(100.0, "merged", repo=REPO, pr=52, ticket=52, head=HEAD),
+            row(110.0, "partial_merged", repo=REPO, pr=401, ticket=301, head=HEAD),
+            row(110.0, "partial_merged", repo=REPO, pr=402, ticket=302, head=HEAD),
+        ]
+        prs = {REPO: [{"number": 52, "title": "Open 52"}, {"number": 403, "title": "Refs #302"}]}
+        self.assertEqual(self.sup.claim_actions(rows, [running_ticket, sibling_ticket, same_ts_pr], prs, now=120.0), [])
+        # Truncated 100-PR page must not falsely treat PR #500 as closed.
+        hundred = {REPO: [{"number": n, "title": f"Open {n}"} for n in range(1, 101)]}
+        self.assertEqual(self.sup.claim_actions([], [truncated_pr], hundred, now=120.0), [])
 
 
 if __name__ == "__main__":

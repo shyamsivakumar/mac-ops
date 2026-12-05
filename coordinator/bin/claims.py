@@ -63,7 +63,7 @@ def _board_rows(write=False, *, expire=False):
                                     th_seq[cid], th_val[cid] = seq, data.get("thread")
                         elif ev in MERGED_EVENTS and isinstance(row.get("repo"), str):
                             repo_l = row["repo"].lower()
-                            for field in ("pr", "ticket"):
+                            for field in (("pr",) if ev == "partial_merged" else ("pr", "ticket")):
                                 if type(row.get(field)) is int:
                                     merged_seq[(repo_l, row[field])] = seq
                         elif ev in ("thread_ended", "attempt_ended") and isinstance(row.get("thread"), str):
@@ -198,8 +198,8 @@ def release_for_thread(thread=None, *, owner=None, reason="thread_completed"):
     if not (isinstance(thread, str) and thread.strip()) and not (isinstance(owner, str) and owner.strip()):
         return []
     with _board(True, expire=True) as rows:
-        found = [r for r in _unreleased(rows) if (thread and r["data"].get("thread") == thread)
-                 or (owner and r["data"]["owner"] == owner)]
+        found = [r for r in _unreleased(rows) if (owner and r["data"]["owner"] == owner)
+                 or (thread and r["data"].get("thread") == thread and not r["data"]["owner"].lower().startswith("ticket:"))]
         return [_append(r["repo"], r["ticket"], **{**r["data"], "action": "release", "reason": reason}) for r in found]
 
 def handover(claim_id, new_owner):
