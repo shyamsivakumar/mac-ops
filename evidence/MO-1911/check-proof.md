@@ -3,23 +3,25 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `8c52c84df05ba7fc6af19067f524eb8b3c2174b7`
+Checked commit: `e2dda1274840f18ac60f5d14a71f867d655d4853`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 67
+Wall seconds: 47
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 15005 -> 15129; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 210 tests ran (unittest exited 0, selftest exited 0) | 66.5 |
-| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 12.0 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 66 findings, all in the baseline | 0.3 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 1.0 |
-| finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-m0c8Lx/mac-ops-test/heavy-queue-tlc-tf_p86wb -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-m0c8Lx/mac-ops-test/heavy-queue-tlc-tf_p86wb/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 1.2 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.4 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 551 -> 681; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 219 tests ran (unittest exited 0, selftest exited 0) | 46.6 |
+| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 7.4 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 66 findings, all in the baseline | 0.2 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.9 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.2 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-m0c8Lx/mac-ops-test/heavy-queue-tlc-b7tqh8u_ -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-m0c8Lx/mac-ops-test/heavy-queue-tlc-b7tqh8u_/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
 | python syntax: coordinator/bin/learner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/learner.py` | passed |  | 0.0 |
+| python syntax: coordinator/evals/hillclimb/daily3.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/evals/hillclimb/daily3.py` | passed |  | 0.0 |
+| python syntax: evidence/MO-1911/replay-2026-12-04.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' evidence/MO-1911/replay-2026-12-04.py` | passed |  | 0.0 |
 | python syntax: tests/test_daily_trace_learner.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_daily_trace_learner.py` | passed |  | 0.0 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a

@@ -471,7 +471,7 @@ _TEXT_RULES = (
     ("partial-pr-closes-issue", "incident", "Enforce refusal when a partial PR closes its issue", "coordq_refusal", None, re.compile(r"partial .{0,80}closed (?:ticket )?#\d+", re.I)),
     ("lane-merged-held-pr", "incident", "Enforce gate/lane refusal before merging a held PR", "gate_rule", None, re.compile(r"(?:merged before (?:your )?review|held pr.{0,60}merged|lane merged.{0,60}held)", re.I)),
     ("rule-gh-pr-cli", "rule_broken", "Block gh pr/run CLI when PR MCP tools are active", "hook", "nonuser", re.compile(r"\bgh\s+(?:pr\s+\w+|run\s+view)\b")),
-    ("rule-heavy-wrapper", "rule_broken", "Require heavy wrapper for check/xcodebuild commands", "hook", "nonuser", re.compile(r"(?<!heavy )\b(?:bash scripts/check\.sh|xcodebuild\b|npm run check)\b")),
+    ("rule-heavy-wrapper", "rule_broken", "Require heavy wrapper for check/xcodebuild commands", "hook", "nonuser", re.compile(r"\b(?:bash scripts/check\.sh|xcodebuild\b|npm run check)\b")),
     ("rule-sleep-loop", "rule_broken", "Block sleep polling loops in agent shell commands", "hook", "nonuser", re.compile(r"\bsleep\s+[1-9]\d+\b")),
     ("rule-no-verify", "rule_broken", "Block --no-verify hook bypass", "hook", "nonuser", re.compile(r"--no-verify\b")),
     ("rule-shared-stash", "rule_broken", "Block shared-worktree stash mutation", "hook", "nonuser", re.compile(r"\bgit\s+st" r"ash\s+(?:push|save|pop|apply|drop|clear|-u)\b")),
@@ -480,14 +480,15 @@ _TEXT_RULES = (
 _AUTO_USER = ("Push on the rest", "Tick alert:", "Continue", "[", "Morning learner")
 _CORRECTION_RE = re.compile(r"\b(?:why (?:not|using|didn't|are we not|were there)|should be no|shouldn't|we're not|never |anytime i|default to|don't |havent traded|haven't traded)\b", re.I)
 _SHYAM_MISS_RE = re.compile(r"\b(?:havent traded|haven't traded|not trading|why didn't|broken|bug)\b", re.I)
-_RELAY_RE = re.compile(r"""(?:waiting on you|sent it to harness|passed it on|say ["']done["'])""", re.I)
+_CHECK_CAUGHT_RE = re.compile(r"(?:release was rolled back|check earned|check that caught|tick alert|lane problem i caught|audit)", re.I)
+_TOPIC_RE = re.compile(r"(?:#\d+|\b(?:alpha|pattas|gate|cache|lane|busy|lock|partial|held|trader|review)\b)", re.I)
 _LESSON_RANK = {"incident": 0, "review_over_3_rounds": 1, "rule_broken": 2, "wasted_run": 3, "correction": 4, "human_relay_delay": 5}
 
 
 def _row_ts(row):
     ts = row.get("ts") if isinstance(row, dict) else None
-    if type(ts) in (int, float) and -float("inf") < ts < float("inf"):
-        return float(ts)
+    if type(ts) is int: return float(ts) if abs(ts) <= 10**18 else None
+    if type(ts) is float: return ts if -float("inf") < ts < float("inf") else None
     if isinstance(ts, str) and ts.strip():
         try:
             dt = datetime.fromisoformat(re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), ts.strip().replace("Z", "+00:00")))
@@ -499,79 +500,80 @@ def _row_ts(row):
 def _daily_scan(rows, day):
     if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         raise ValueError(f"invalid day {day!r}; expected YYYY-MM-DD")
-    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
-    dated = sorted(((ts, _evidence(r), r) for r in rows if (ts := _row_ts(r)) is not None and start <= ts < start + DAY), key=lambda x: (x[0], x[1]))
-    lessons, caps, verdicts, closed, held, partial_prs, merged, opened = {}, {}, defaultdict(list), {}, {}, set(), {}, {}
-    enforced, fix_mins, waste, relay, users = [], [], [], [], []
+    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp(); end = start + DAY
+    dated = sorted(((ts, _evidence(r), r) for r in rows if (ts := _row_ts(r)) is not None and ts < end), key=lambda x: (x[0], x[1]))
+    lessons, caps, verdicts, day_prs, held, partial_prs, closed_prs, merged = {}, {}, defaultdict(dict), set(), {}, {}, {}, {}
+    enforced, waste_runs, waits, relays, users = [], defaultdict(list), {}, [], defaultdict(list)
 
-    def add(key, cat, title, summary, rids, ts, *, caught_by="check", enforceable=True, enforcement=None, rounds=None, repo=None, quote=None):
-        item = lessons.setdefault(key, {"version": VERSION, "day": day, "id": key, "category": cat, "title": title, "summary": summary[:240], "caught_by": caught_by, "enforceable": enforceable, "enforcement": enforcement, "evidence": set(), "first_ts": ts, "fix_ts": None, "rounds": rounds, "repo": repo, "quote": quote})
-        item["evidence"].update(rids)
-        item["first_ts"], item["caught_by"] = min(item["first_ts"], ts), ("shyam" if caught_by == "shyam" else item["caught_by"])
-        item["rounds"] = max(item["rounds"] or 0, rounds) if rounds is not None else item["rounds"]
+    def add(key, cat, title, summary, rids, ts, *, caught_by="unknown", enforceable=True, enforcement=None, rounds=None, repo=None, quote=None, fix_ts=None):
+        item = lessons.setdefault(key, {"version": VERSION, "day": day, "id": key, "category": cat, "title": title, "summary": summary[:240], "caught_by": caught_by, "enforceable": enforceable, "enforcement": enforcement, "evidence": set(), "first_ts": ts, "fix_ts": fix_ts, "rounds": rounds, "repo": repo, "quote": quote})
+        item["evidence"].update(rids); item["first_ts"] = min(item["first_ts"], ts)
+        if caught_by == "shyam" or (item["caught_by"] == "unknown" and caught_by == "check"): item["caught_by"] = caught_by
+        if rounds is not None: item["rounds"] = max(item["rounds"] or 0, rounds)
+        if fix_ts is not None and (item["fix_ts"] is None or fix_ts < item["fix_ts"]): item["fix_ts"] = fix_ts
 
     for ts, rid, row in dated:
-        ev, data = row.get("event"), row.get("data") if isinstance(row.get("data"), dict) else {}
+        in_day, ev, data = start <= ts < end, row.get("event"), row.get("data") if isinstance(row.get("data"), dict) else {}
         repo = row.get("repo") if isinstance(row.get("repo"), str) and row.get("repo").strip() else None
         pr = row.get("pr") if type(row.get("pr")) is int and row.get("pr") > 0 else None
         ticket = row.get("ticket") if type(row.get("ticket")) is int and row.get("ticket") > 0 else None
-        if ev == "ticket_opened" and repo and ticket:
-            opened.setdefault((repo, ticket), ts)
-        elif ev == "round_cap" and repo and pr and type(data.get("reviews")) is int and data["reviews"] > 0:
-            p = caps.get((repo, pr), (0, set(), ts))
-            caps[(repo, pr)] = (max(p[0], data["reviews"]), p[1] | {rid}, min(p[2], ts))
-        elif ev == "gate_verdict" and repo and pr:
-            verdicts[(repo, pr)].append((rid, ts))
-        elif ev == "merge_held" and repo and pr and "hold" in str(data.get("reason") or "").lower():
-            held[(repo, pr)] = (rid, ts, str(data.get("reason")))
-        elif ev in ("merged", "ticket_closed", "partial_merged") and repo and pr:
-            if ev == "partial_merged":
-                partial_prs.add((repo, pr))
-            if ev == "merged":
-                enforced.append(f"{repo}#{pr}")
-                merged[(repo, pr)] = max(merged.get((repo, pr), ts), ts)
-                if ticket and (o := opened.get((repo, ticket))) is not None and ts >= o:
-                    fix_mins.append((ts - o) / 60.0)
-                if data.get("path") == "lane" and (h := held.get((repo, pr))):
-                    add("lane-merged-held-pr", "incident", "Enforce gate/lane refusal before merging a held PR", f"lane merged held PR {repo}#{pr} ({h[2]})", (h[0], rid), h[1], enforcement="gate_rule", repo=repo)
-            if ticket and (f := closed.setdefault((repo, ticket), (pr, rid, ts)) if ev == "ticket_closed" else closed.get((repo, ticket))) and (f[0] != pr or (ev in ("ticket_closed", "partial_merged") and (repo, pr) in partial_prs)):
-                add("partial-pr-closes-issue", "incident", "Enforce refusal when a partial PR closes its issue", f"{repo}#{ticket} closed by PR #{f[0]} before PR #{pr}", (f[1], rid), f[2], enforcement="coordq_refusal", repo=repo)
-        elif (ev == "attempt_ended" and data.get("status") in ("failed", "cut", "superseded")) or ev in ("run_early_end", "dead_run_reported"):
-            waste.append((rid, ts))
-        elif ev in ("approval_wait_started", "approval_wait_ended"):
-            relay.append((rid, ts))
+        head = row.get("head") if isinstance(row.get("head"), str) and row.get("head") else None
+        if ev == "round_cap" and repo and pr and type(data.get("reviews")) is int and data["reviews"] > 0: p = caps.get((repo, pr), (0, set(), ts)); caps[(repo, pr)] = (max(p[0], data["reviews"]), p[1] | {rid}, min(p[2], ts)); in_day and day_prs.add((repo, pr))
+        elif ev == "gate_verdict" and repo and pr: verdicts[(repo, pr)].setdefault((head or "", row.get("thread") or rid), (rid, ts)); in_day and day_prs.add((repo, pr))
+        elif ev == "merge_held" and repo and pr and "hold" in str(data.get("reason") or "").lower(): held[(repo, pr)] = (rid, ts, head, str(data.get("reason")))
+        elif ev == "approval_wait_started": waits[str(data.get("wait_id") or row.get("item") or rid)] = (rid, ts, str(data.get("owner") or "shyam"))
+        elif ev == "approval_wait_ended":
+            wid = str(data.get("wait_id") or row.get("item") or "")
+            if (m := re.search(r"(\d+)$", wid)): held = {k: v for k, v in held.items() if k[1] != int(m.group(1)) or (repo and k[0] != repo)}
+            if in_day and (w := waits.pop(wid, None)) and ts - w[1] >= 60 and w[2] != "system": relays.append((w[0], rid, w[1]))
+        elif ev == "partial_merged" and repo and pr:
+            partial_prs[(repo, pr)] = (rid, ts); in_day and (cl := closed_prs.get((repo, pr))) and add("partial-pr-closes-issue", "incident", "Enforce refusal when a partial PR closes its issue", f"{repo}#{cl[2]} closed by partial PR #{pr}", (rid, cl[0]), min(ts, cl[1]), caught_by="check", enforcement="coordq_refusal", repo=repo)
+        elif ev == "merged" and repo and pr:
+            if data.get("partial") is True: partial_prs.setdefault((repo, pr), (rid, ts))
+            merged[(repo, pr)] = max(merged.get((repo, pr), ts), ts)
+            if in_day:
+                if repo == "shyamsivakumar/mac-ops" or data.get("enforced") or data.get("kind") == "enforcement": enforced.append(f"{repo}#{pr}")
+                if data.get("path") == "lane" and (h := held.get((repo, pr))) and (h[2] is None or head is None or h[2] == head):
+                    add(f"lane-merged-held-pr:{repo}#{pr}", "incident", f"Enforce gate/lane refusal before merging held PR ({repo}#{pr})", f"lane merged held PR {repo}#{pr} ({h[3]})", (h[0], rid), h[1], caught_by="check", enforcement="gate_rule", repo=repo)
+                held.pop((repo, pr), None)
+        elif ev == "ticket_closed" and repo and pr and ticket: closed_prs[(repo, pr)] = (rid, ts, ticket); in_day and (pm := partial_prs.get((repo, pr))) and add("partial-pr-closes-issue", "incident", "Enforce refusal when a partial PR closes its issue", f"{repo}#{ticket} closed by partial PR #{pr}", (pm[0], rid), min(pm[1], ts), caught_by="check", enforcement="coordq_refusal", repo=repo)
+        elif in_day and ((ev == "attempt_ended" and data.get("status") in ("failed", "cut", "superseded")) or ev in ("run_early_end", "dead_run_reported")): waste_runs[str(row.get("attempt") or data.get("run") or row.get("thread") or rid)].append((rid, ts))
         text, role = data.get("text") if isinstance(data.get("text"), str) else row.get("text"), data.get("role") or row.get("role")
+        cmd = data.get("command") if isinstance(data.get("command"), str) else (text if role in ("tool", "toolCall", "tool_call") or ev == "tool_call" else None)
+        tkey = str(row.get("thread") or data.get("source") or "")
         if isinstance(text, str) and (clean := " ".join(text.split())):
             if role == "user" and not clean.startswith(_AUTO_USER):
-                users.append((ts, rid, clean))
-                if _CORRECTION_RE.search(clean):
-                    add(f"correction:{sha256(clean[:120].lower().encode()).hexdigest()[:10]}", "correction", f"Shyam correction: {clean[:80]}", clean[:200], (rid,), ts, caught_by="shyam", enforceable=False, quote=clean[:200])
-            for key, cat, title, enf, rfilt, pat in _TEXT_RULES:
-                if (rfilt != "nonuser" or role != "user") and pat.search(text):
-                    shyam = next((u for u in reversed(users) if cat == "incident" and 0 <= ts - u[0] <= 1800 and _SHYAM_MISS_RE.search(u[2])), None)
-                    add(key, cat, title, clean[:200], (rid, shyam[1]) if shyam else (rid,), shyam[0] if shyam else ts, caught_by="shyam" if shyam else "check", enforcement=enf, repo=repo)
-            if _RELAY_RE.search(text):
-                relay.append((rid, ts))
-    pr_rounds = {**{k: len(v) for k, v in verdicts.items()}, **{k: v[0] for k, v in caps.items()}}
+                users[tkey].append((ts, rid, clean, {m.lower() for m in _TOPIC_RE.findall(clean)}))
+                if in_day and _CORRECTION_RE.search(clean): add(f"correction:{sha256(clean[:120].lower().encode()).hexdigest()[:10]}", "correction", f"Shyam correction: {clean[:80]}", clean[:200], (rid,), ts, caught_by="shyam", enforceable=False, quote=clean[:200])
+            if in_day and role not in ("tool", "toolCall", "tool_call"):
+                topics = {m.lower() for m in _TOPIC_RE.findall(clean)}
+                for key, cat, title, enf, _, pat in _TEXT_RULES:
+                    if cat == "incident" and pat.search(text):
+                        shyam = next((u for u in reversed(users[tkey]) if 0 <= ts - u[0] <= 1800 and _SHYAM_MISS_RE.search(u[2]) and (u[3] & topics or ("pattas" in key and ("alpha" in u[2].lower() or "havent traded" in u[2].lower())))), None)
+                        add(key, cat, title, clean[:200], (rid, shyam[1]) if shyam else (rid,), shyam[0] if shyam else ts, caught_by="shyam" if shyam else ("check" if _CHECK_CAUGHT_RE.search(text) else "unknown"), enforcement=enf, repo=repo)
+        if in_day and isinstance(cmd, str) and cmd.strip():
+            for key, cat, title, enf, _, pat in _TEXT_RULES:
+                if cat == "rule_broken" and pat.search(cmd) and not (key == "rule-heavy-wrapper" and re.search(r"\bheavy\s+|HEAVY_LOCK=1", cmd)):
+                    add(key, cat, title, " ".join(cmd.split())[:200], (rid,), ts, caught_by="check", enforcement=enf, repo=repo)
+    pr_rounds = {k: max(caps.get(k, (0,))[0], len(verdicts.get(k, ()))) for k in day_prs}
     for (repo, pr), cnt in pr_rounds.items():
         if cnt > 3:
-            rids, ts = (caps[(repo, pr)][1], caps[(repo, pr)][2]) if (repo, pr) in caps else ({r for r, _ in verdicts[(repo, pr)]}, verdicts[(repo, pr)][0][1])
-            key = f"review-over-3:{repo}#{pr}"
-            add(key, "review_over_3_rounds", f"Enforce 3-round gate cap escalation ({repo}#{pr} ran {cnt} rounds)", f"{repo}#{pr} hit {cnt} gate rounds", rids, ts, enforcement="gate_rule", rounds=cnt, repo=repo)
-            lessons[key]["fix_ts"] = merged.get((repo, pr))
-    for cond, key, cat, title, enf, seq in ((waste, "wasted-runs", "wasted_run", f"Reduce wasted harness runs ({len(waste)} on {day})", "coordq_refusal", waste), (relay, "human-relay-delays", "human_relay_delay", f"Eliminate human-relay delays ({len(relay)} events on {day})", None, relay)):
-        if cond:
-            add(key, cat, title, title, (r for r, _ in seq), seq[0][1], enforceable=enf is not None, enforcement=enf)
-    for item in lessons.values():
-        item["evidence"] = sorted(item["evidence"])
-    return sorted(lessons.values(), key=lambda x: (_LESSON_RANK.get(x["category"], 9), -len(x["evidence"]), x["id"])), {"enforced": list(dict.fromkeys(enforced)), "pr_rounds": pr_rounds, "fix_mins": fix_mins, "wasted": len(waste)}
+            rids = (caps[(repo, pr)][1] if (repo, pr) in caps else set()) | {r for r, _ in verdicts.get((repo, pr), {}).values()}
+            ts = min([*([caps[(repo, pr)][2]] if (repo, pr) in caps else []), *(t for _, t in verdicts.get((repo, pr), {}).values())])
+            add(f"review-over-3:{repo}#{pr}", "review_over_3_rounds", f"Enforce 3-round gate cap escalation ({repo}#{pr} ran {cnt} rounds)", f"{repo}#{pr} hit {cnt} gate rounds", rids, ts, caught_by="check", enforcement="gate_rule", rounds=cnt, repo=repo, fix_ts=merged.get((repo, pr)))
+    if waste_runs: add("wasted-runs", "wasted_run", f"Reduce wasted harness runs ({len(waste_runs)} on {day})", f"{len(waste_runs)} wasted runs on {day}", (r for seq in waste_runs.values() for r, _ in seq), min(t for seq in waste_runs.values() for _, t in seq), caught_by="check", enforcement="coordq_refusal")
+    if relays: add("human-relay-delays", "human_relay_delay", f"Eliminate human-relay delays ({len(relays)} waits on {day})", f"{len(relays)} paired human-relay waits >=60s on {day}", (r for s, e, _ in relays for r in (s, e)), min(t for _, _, t in relays), caught_by="check", enforceable=False)
+    for item in lessons.values(): item["evidence"] = sorted(item["evidence"])
+    return sorted(lessons.values(), key=lambda x: (_LESSON_RANK.get(x["category"], 9), -len(x["evidence"]), x["id"])), {"enforced": list(dict.fromkeys(enforced)), "pr_rounds": pr_rounds, "wasted": len(waste_runs)}
 
 def daily_lessons(rows, day):
     return _daily_scan(rows, day)[0]
 
 def morning_report(rows, day, *, lessons=None, unreadable=(), filed=()):
-    found, m = _daily_scan(rows, day)
-    lessons = found if lessons is None else list(lessons)
-    mins = sorted([(x["fix_ts"] - x["first_ts"]) / 60.0 for x in lessons if x.get("fix_ts") is not None and x["fix_ts"] >= x["first_ts"]] or m["fix_mins"])
-    by_shyam, pr_r = sum(1 for x in lessons if x.get("caught_by") == "shyam"), m["pr_rounds"]
-    return "\n".join([f"# Morning Harness Trace Report — {day}", "", "## Top 5 Lessons", *([f"{i}. [{x['category']}] {x['title']} (caught_by={x['caught_by']}, enforcement={x['enforcement'] or 'none'}, evidence={', '.join(x['evidence'][:3])})" for i, x in enumerate(lessons[:5], 1)] or ["- None"]), "", "## Enforced Yesterday", f"- Merged PRs: {', '.join(m['enforced'][:10]) or 'none'}", f"- Tickets filed: {', '.join(str(x) for x in filed) or 'none'}", "", "## Trend", f"- Incidents found: Shyam={by_shyam} vs checks={len(lessons) - by_shyam}", f"- Miss-to-fix time: {f'{mins[len(mins) // 2]:.1f} min' if mins else 'n/a'}", f"- Review rounds per PR: {f'{sum(pr_r.values()) / len(pr_r):.2f}' if pr_r else '0.00'}", f"- Wasted runs: {m['wasted']}", "", "## Unreadable Sources", *([f"- {s}" for s in unreadable] or ["- none"])]) + "\n"
+    found, m = _daily_scan(rows, day); lessons = found if lessons is None else list(lessons)
+    inc = [x for x in lessons if x.get("category") in ("incident", "review_over_3_rounds")]
+    mins = sorted((x["fix_ts"] - x["first_ts"]) / 60.0 for x in inc if x.get("fix_ts") is not None and x["fix_ts"] >= x["first_ts"])
+    shyam, checks = sum(1 for x in inc if x.get("caught_by") == "shyam"), sum(1 for x in inc if x.get("caught_by") == "check")
+    enf, pr_r = m["enforced"], m["pr_rounds"]
+    enf_s = (", ".join(enf[:10]) + (f" (+{len(enf) - 10} more)" if len(enf) > 10 else "")) if enf else "none"
+    return "\n".join([f"# Morning Harness Trace Report — {day}", "", "## Top 5 Lessons", *([f"{i}. [{x['category']}] {x['title']} (caught_by={x['caught_by']}, enforcement={x['enforcement'] or 'none'}, evidence={', '.join(x['evidence'][:3])})" for i, x in enumerate(lessons[:5], 1)] or ["- None"]), "", "## Enforced Yesterday", f"- Merged PRs: {enf_s}", f"- Tickets filed: {', '.join(str(x) for x in filed) or 'none'}", "", "## Trend", f"- Incidents found: Shyam={shyam} vs checks={checks} (unknown={len(inc) - shyam - checks})", f"- Miss-to-fix time: {f'{mins[len(mins) // 2]:.1f} min (n={len(mins)})' if mins else 'n/a (n=0)'}", f"- Review rounds per PR: {f'{sum(pr_r.values()) / len(pr_r):.2f}' if pr_r else '0.00'}", f"- Wasted runs: {m['wasted']}", "", "## Unreadable Sources", *([f"- {s}" for s in unreadable] or ["- none"])]) + "\n"
