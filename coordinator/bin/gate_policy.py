@@ -114,10 +114,27 @@ def partial_claim(body, title=""):
     return next_heading.split(text[heading.end():], 1)[0].strip()
 
 
+_EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
+_TILDE_BLOCK = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)")
+_UNCLOSED_TICK = re.compile(r"(?ms)^`{3,}.*\Z")
+_HTML_COMMENT = re.compile(r"(?s)<!--.*?-->")
+
+
+def _left_for_later_section(text):
+    for heading in LEFT_HEADING.finditer(text):
+        next_heading = re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]")
+        section = next_heading.split(text[heading.end():], 1)[0].strip()
+        lines = [line.strip() for line in section.splitlines() if line.strip()]
+        if lines and not all(_EMPTY_LEFT.match(line) for line in lines):
+            return section
+    return ""
+
+
 def closing_issue_refs(body):
     """GitHub auto-closing issue references (`Closes #N`, `Fixes #N`, `Resolves #N`) outside code spans."""
     from pr_refs import FENCED_BLOCK, PR_REF_NUMBER, reference_numbers
     text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    text = _HTML_COMMENT.sub(" ", _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text)))
     text = re.sub(r"`[^`\n]*`", " ", text)
     found = []
     for line in text.splitlines():
@@ -140,7 +157,9 @@ def closing_issue_refs(body):
 
 def partial_closing_refs(body, title=""):
     """Auto-closing issue references on a partial PR (empty when not partial or none present)."""
-    if partial_claim(body, title) is None:
+    from pr_refs import FENCED_BLOCK
+    text = _TILDE_BLOCK.sub(" ", FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n")))
+    if partial_claim(body, title) is None and not _left_for_later_section(text):
         return []
     return closing_issue_refs(body)
 

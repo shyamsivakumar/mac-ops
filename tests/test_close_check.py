@@ -624,8 +624,10 @@ class ChecklistTest(unittest.TestCase):
             ("partial_yes_closes", "Closes #524\nPartial: yes\n## Left for later\n- part 2", "", True, "Closes #524"),
             ("partial_word_fixes", "Fixes #524\nPartial. Part 1.\n## Left for later\n- part 2", "", True, "Fixes #524"),
             ("partial_title_resolves", "Resolves #524", "MO-524 slice 1 (partial)", True, "Resolves #524"),
+            ("left_for_later_only_closes", "Closes #524\n## Left for later\n- wire live order path", "", True, "Closes #524"),
             ("partial_refs_passes", "Refs #524\nPartial: yes\n## Left for later\n- part 2", "", False, ""),
-            ("non_partial_closes_passes", "Closes #524", "MO-524 full change", False, ""),
+            ("partial_fenced_and_comment_closes_passes", "Refs #524\nPartial: yes\n<!-- Closes #524 -->\n~~~\nFixes #524\n~~~", "", False, ""),
+            ("non_partial_closes_passes", "Closes #524\n## Left for later\nNone.", "MO-524 full change", False, ""),
         ):
             with self.subTest(case=label):
                 items = check.checklist("In: close_check.py.", pr_body, [cb], "found", proof,
