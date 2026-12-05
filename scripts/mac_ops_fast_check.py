@@ -711,6 +711,20 @@ def check_lane_selection():
     print("PASS lane-one-active", flush=True)
 
 
+def fast_core(proof, run, env, ruff, finding_rules, changed_python, changed_shell, tests):
+    """Fast core push check (<2m): lint, types, finding rules, syntax and affected tests."""
+    lane, heavy, core_env = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"], ["python3", "heavy.py", "--help"], {**env, "MAC_OPS_FAST_CHECK_QUICK": "1"}
+    checks = [(f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff), ("mypy", shlex.join(mypy_command()), check_mypy),
+              ("finding rules", "check_finding_rules(changed files)", finding_rules), ("lane selection", shlex.join(lane), lambda: run(lane, timeout=120)),
+              ("heavy help", shlex.join(heavy), lambda: run(heavy, timeout=120)),
+              *((f"python syntax: {n}", n, lambda n=n: ast.parse((ROOT / n).read_bytes(), n)) for n in changed_python),
+              *((f"shell syntax: {n}", n, lambda n=n: run(["/bin/sh", "-n", n], timeout=120)) for n in changed_shell),
+              *((f"tests: {n}", n, lambda n=n: run(["python3", "-m", "unittest", n[:-3].replace("/", ".")], child_env=core_env)) for n in tests)]
+    proof.parallel(checks)
+    for name, _, status, detail, seconds in proof.rows: print(f"fast-check core: {status:7} {seconds:6.1f}s {name} {detail[:120]}", flush=True)
+    ok = not (proof.failed or proof.incomplete)
+    print(f"fast-check core: {'passed' if ok else 'failed'} in {time.monotonic() - proof.started:.0f}s; not a proof run", flush=True)
+    return ok
 def main():
     resolved = shutil.which(PINNED_PYTHON)
     if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
@@ -720,6 +734,7 @@ def main():
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--quick", action="store_true",
                         help="iteration check: syntax, Ruff and the tests of touched files; writes no proof")
+    parser.add_argument("--core", action="store_true", help="fast core push check (<2m); writes no proof")
     parser.add_argument("--lane-selection", action="store_true")
     parser.add_argument("--proof", default=DEFAULT_PROOF,
                         help="the proof file this run writes")
@@ -815,6 +830,7 @@ def main():
         if found:
             raise AssertionError("; ".join(found))
 
+    if args.core: sys.exit(0 if fast_core(proof, run, env, ruff, finding_rules, changed_python, changed_shell, tests) else 1)
     scratch = isolation.make_dir("heavy-queue-tlc-")
     model_dir = ROOT / "formal" / "heavy-queue"
     java = os.environ.get("MAC_OPS_JAVA_BIN", "/opt/homebrew/opt/openjdk@17/bin/java" if Path("/opt/homebrew/opt/openjdk@17/bin/java").is_file() else "java")
