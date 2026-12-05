@@ -148,7 +148,7 @@ def after_merge(repo, number, head, issue, gate):
         import auto_release  # local: lane_driver rebinds this function to its own globals
         try:
             auto_release.after_merge(repo, number, head, issue=issue, dry_run=globals().get("DRY", False))
-        except (OSError, ValueError) as exc:
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
             print(f"auto-release:{repo}#{number}: {exc}")
 
 
