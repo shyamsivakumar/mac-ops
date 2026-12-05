@@ -25,6 +25,14 @@ TRUTHY = {"1", "true", "yes", "on"}
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
 RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
+DEFINITE_LAUNCH_REFUSAL = re.compile(
+    r"monthly limit|need at least \$\d+ in credits|spend limit|usage limit|quota (?:exhausted|exceeded)|"
+    r"insufficient_quota|exceeded your current quota|no credits remaining|credit balance|insufficient balance|"
+    r"(?:unknown|unsupported|invalid) model|model [^\n]*not (?:found|available|supported)|"
+    r"(?:unknown|invalid) (?:option|flag|argument)|not logged in|authentication (?:failed|required)|"
+    r"invalid api key|\bunauthorized\b",
+    re.I,
+)
 BUILD_MODELS = ("google-vertex/gemini-4-neon",)
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "google-vertex/gemini-4-neon"
@@ -59,15 +67,21 @@ def _run(args, cwd=None, timeout=300):
     except OSError as exc:
         raise LaunchRefused(f"amp {args[0]} could not run: {type(exc).__name__}") from None
     if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
+        err = done.stderr or ""
         if args[:2] == ["threads", "export"]:
-            err = done.stderr or ""
             if re.search(r"too many full reads", err, re.I):
                 raise ReadThrottled("amp threads export read-throttled")
             tid = re.escape(args[2]) if len(args) > 2 else ""
             if tid and any(re.fullmatch(rf"(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?", line.strip(), re.I) for line in err.splitlines()):
                 raise ThreadNotFound("thread not found")
-        no_thread = args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + (done.stderr or ""))
-        error_type = RateLimited if (no_thread and RATE_LIMIT.search(done.stderr or "")) else LaunchRefused if no_thread else OrbError
+        is_ios_runner = len(args) > 1 and str(args[1]).startswith("runner:")
+        no_thread = done.returncode > 0 and args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + err)
+        if no_thread and RATE_LIMIT.search(err):
+            error_type = RateLimited
+        elif no_thread and not is_ios_runner and DEFINITE_LAUNCH_REFUSAL.search(err):
+            error_type = LaunchRefused
+        else:
+            error_type = OrbError
         raise error_type(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
 

@@ -127,5 +127,43 @@ class OrbDispatch(unittest.TestCase):
         self.assertEqual((v["provides"], v["verdict"]), ("PROVIDES: PASS abc", "VERDICT: PASS"))
         self.assertEqual(od.verdict("nothing here"), {})
 
+    def test_definite_refusal_retryable_and_uncertain_exits_stay_orb_error(self):
+        import sys
+        if str(ROOT / "coordinator/bin") not in sys.path:
+            sys.path.insert(0, str(ROOT / "coordinator/bin"))
+        import orb_bridge as bridge
+        with tempfile.TemporaryDirectory() as tmp:
+            amp_fail = stub(tmp, "echo 'Error: Your included Megawatt usage is at its monthly limit, and you need at least $2 in credits to start or resume an orb.' >&2", 1)
+            reg_path = Path(tmp) / "orb-projects.json"
+            req = "gate:shyamsivakumar/alpha-agent#761:" + "1" * 40
+            args = {"projectId": "mcp:at", "title": "AT-PR review #761", "message": "review PR", "clientRequestId": req,
+                    "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"}}
+            job = "runner:" + "a" * 64
+            with patch.dict(os.environ, {"AMP_BIN": amp_fail, "COORDQ_DIR": tmp}, clear=False):
+                with self.assertRaises(bridge.orb.LaunchRefused):
+                    bridge.start_runner_job(job, req, args, "openai/gpt-6.2-sol", tmp, None, args["modelSelection"])
+                self.assertTrue(reg_path.exists())
+                self.assertEqual(bridge.read_rows(reg_path.name, strict=True)[1][job]["state"], "retryable")
+            amp_ok = stub(tmp, f"echo {URL}", 0)
+            with patch.dict(os.environ, {"AMP_BIN": amp_ok, "COORDQ_DIR": tmp}, clear=False):
+                reply = bridge.start_runner_job(job, req, args, "openai/gpt-6.2-astra", tmp, None, {"instanceId": "codex", "model": "gpt-6.2-astra"})
+                self.assertEqual(reply["thread"]["threadId"], job)
+                self.assertEqual(bridge.provider_thread(job), URL.rsplit("/", 1)[1])
+        # Unknown stderr, URL-present failures, negative exit codes, and iOS M1 runner exits stay plain OrbError.
+        for body, code in (("echo 'connection reset' >&2", 1), (f"echo {URL}", 1)):
+            with self.assertRaises(od.OrbError) as err:
+                self.runwith(body, code, brief="do it")
+            self.assertNotIsInstance(err.exception, od.LaunchRefused)
+        with patch.object(od.subprocess, "run", return_value=Mock(returncode=-9, stdout="", stderr="unknown model")), \
+                patch.dict(os.environ, {"AMP_BIN": "/bin/echo"}):
+            with self.assertRaises(od.OrbError) as err:
+                od.launch("do it")
+            self.assertNotIsInstance(err.exception, od.LaunchRefused)
+        with patch.object(od.subprocess, "run", return_value=Mock(returncode=1, stdout="", stderr="unknown model")), \
+                patch.dict(os.environ, {"AMP_BIN": "/bin/echo"}):
+            with self.assertRaises(od.OrbError) as err:
+                od._run(["--executor", "runner:m1", "--runner-dir", "/tmp/ios", "--model", "openai/gpt-6.2-astra", "-x", "go"])
+            self.assertNotIsInstance(err.exception, od.LaunchRefused)
+
 if __name__ == "__main__":
     unittest.main()
