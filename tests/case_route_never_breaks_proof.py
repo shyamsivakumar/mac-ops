@@ -307,6 +307,15 @@ class LaunchRefusalProof(unittest.TestCase):
         self.assertEqual(queue["failed"][0]["timeout_retries"], coordq.MAX_TIMEOUT_RETRIES)
         self.assertNotIn("k-timeout", queue.get("actionKeys", {}))
 
+    def test_standard_build_survives_outage(self):
+        self.enqueue()
+        for tick in range(coordq.MAX_TIMEOUT_RETRIES):
+            self.drain(NOW + tick, lambda *args: (1, "dispatch step timed out"))
+        self.assertEqual([i["id"] for i in coordq.load()["items"]], [1])
+        calls = self.drain(NOW + coordq.MAX_TIMEOUT_RETRIES, lambda *args: (0, '{"threadId":"started"}'))
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(coordq.load().get("failed"))
+
 
 class LearnedRouteProof(unittest.TestCase):
     def setUp(self):
