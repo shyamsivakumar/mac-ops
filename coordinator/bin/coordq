@@ -322,7 +322,12 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
                     record["claimExpiry"] = expiry
                     changed = True
                 except claims.Refused as exc:
-                    log(f"claims: {exc}")
+                    if str(exc).startswith("no live claim with ID "):
+                        record.pop("claim", None)
+                        record.pop("claimExpiry", None)
+                        changed = True
+                    else:
+                        log(f"claims: {exc}")
             if record["fields"]["item"] in waiting:
                 continue
         if thread in active or thread in statuses or record.get("run") in statuses:

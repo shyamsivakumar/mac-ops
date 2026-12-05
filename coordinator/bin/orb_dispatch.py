@@ -66,9 +66,8 @@ def _run(args, cwd=None, timeout=300):
             tid = re.escape(args[2]) if len(args) > 2 else ""
             if tid and any(re.fullmatch(rf"(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?", line.strip(), re.I) for line in err.splitlines()):
                 raise ThreadNotFound("thread not found")
-        refused = (args[0] == "--executor" and RATE_LIMIT.search(done.stderr or "")
-                   and not THREAD_URL.search((done.stdout or "") + (done.stderr or "")))
-        error_type = RateLimited if refused else OrbError
+        no_thread = args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + (done.stderr or ""))
+        error_type = RateLimited if (no_thread and RATE_LIMIT.search(done.stderr or "")) else LaunchRefused if no_thread else OrbError
         raise error_type(f"amp {args[0]} exited {done.returncode}")
     return done.stdout
 
