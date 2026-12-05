@@ -318,8 +318,15 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             if record["claimExpiry"] <= now + RESERVATION_TIMEOUT / 2:
                 try:
                     expiry = now + RESERVATION_TIMEOUT
-                    claims._change("handover", record["claim"], expires_at=expiry)
+                    is_live = record["fields"]["item"] in waiting or thread in active
+                    renewed = claims.renew(record["claim"], expiry, reacquire=is_live)
+                    record["claim"] = renewed["data"]["claim_id"]
                     record["claimExpiry"] = expiry
+                    changed = True
+                except claims.NoLiveClaim as exc:
+                    log(f"claims: clearing stale claim {record['claim']} on {key}: {exc}")
+                    record.pop("claim", None)
+                    record.pop("claimExpiry", None)
                     changed = True
                 except claims.Refused as exc:
                     log(f"claims: {exc}")
@@ -359,10 +366,11 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
         if record.get("claim"):
             try:
                 claims.release(record["claim"], reason="thread_completed")
+            except claims.NoLiveClaim:
+                pass
             except claims.Refused as exc:
-                if not str(exc).startswith("no live claim with ID "):
-                    log(f"claims: {exc}")
-                    continue
+                log(f"claims: {exc}")
+                continue
         elif record.get("thread") and not key.lower().startswith("ticket:"):
             _release_thread_claims(record["thread"])
         del attempts[key]
