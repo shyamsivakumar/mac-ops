@@ -19,12 +19,16 @@ def _merge_fail_heads(repo, number, ledger):
     return heads
 
 
-def _failed_heads(repo, number, ledger):
-    heads = _merge_fail_heads(repo, number, ledger)
-    for tag in ("fix", "failed"):
+def _tagged_heads(repo, number, ledger, *tags):
+    heads = set()
+    for tag in tags:
         prefix = f"{tag}:{repo}#{number}:"
         heads.update(key[len(prefix):] for key in ledger if key.startswith(prefix) and key[len(prefix):])
     return heads
+
+
+def _failed_heads(repo, number, ledger):
+    return _tagged_heads(repo, number, ledger, "fix", "failed") | _merge_fail_heads(repo, number, ledger)
 
 
 def failed_reviews(repo, number, ledger):
@@ -49,14 +53,13 @@ def record_failed(repo, number, head, ledger) -> tuple[int | None, bool]:
     raw_count = state.get("count") if isinstance(state, dict) else None
     if type(raw_count) is not int or raw_count < 0:
         return None, False
+    recorded = _tagged_heads(repo, number, ledger, "fix", "failed")
     merge_fails = _merge_fail_heads(repo, number, ledger)
-    seen = _failed_heads(repo, number, ledger)
-    count = max(raw_count, len(seen))
-    fail_key = f"failed:{repo}#{number}:{head}"
-    if state.get("head") == head or f"fix:{repo}#{number}:{head}" in ledger or fail_key in ledger:
-        return count, False
-    count = max(raw_count, len(seen - {head})) + 1
+    seen = recorded | merge_fails
+    if state.get("head") == head or head in recorded:
+        return max(raw_count, len(seen)), False
+    recorded_count = max(raw_count, len(recorded)) + 1
     if head in merge_fails:
-        ledger[fail_key] = True
-    ledger[_round_key(repo, number)] = {"count": count, "head": head}
-    return count, True
+        ledger[f"failed:{repo}#{number}:{head}"] = True
+    ledger[_round_key(repo, number)] = {"count": recorded_count, "head": head}
+    return max(recorded_count, len(seen)), True

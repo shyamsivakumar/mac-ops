@@ -138,3 +138,12 @@ class GateStateProof(unittest.TestCase):
         with patch.object(lane, "journal_event") as emit:
             self.assertEqual(lane.record_failed_review(REPO, NUMBER, h3, seeded), 3)
             emit.assert_called_once_with("round_cap", REPO, NUMBER, h3, reviews=3)
+        # Two pre-existing distinct merge-pass failed heads stay at count 2 after both are recorded.
+        accum = {f"merge-pass:{REPO}#{NUMBER}:{h}:runner:job": "FAIL" for h in (h1, h2)}
+        with patch.object(lane, "journal_event") as emit:
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h1, accum), 2)
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h2, accum), 2)
+            self.assertEqual(lane.record_failed_review(REPO, NUMBER, h1, accum), 2)
+            emit.assert_not_called()
+        self.assertEqual(lane.failed_reviews(REPO, NUMBER, accum)[0], 2)
+        self.assertFalse(lane.gate_rounds_used(REPO, NUMBER, accum))
