@@ -90,6 +90,47 @@ class RecoveryWindow(unittest.TestCase):
         self.assertEqual(found, "T-old")
 
 
+class ListingHeader(unittest.TestCase):
+    def test_title_does_not_hide_page_two(self):
+        rows = [f"job-{i} https://ampcode.com/threads/T-{i}" for i in range(49)]
+        rows.append("Fix thread URL parsing https://ampcode.com/threads/T-extra")
+        first = "Title Thread URL\n" + "\n".join(rows)
+        second = "Title Thread URL\nreq:older https://ampcode.com/threads/T-old"
+        with patch.object(orb, "_run", side_effect=[first, second]):
+            self.assertEqual(orb.find_thread_by_title("req:older"), "T-old")
+
+    def test_listing_edge_cases_header_words_embedded_url_and_bad_lines(self):
+        rows = [f"job-{i} https://ampcode.com/threads/T-{i}" for i in range(49)]
+        rows.append("No threads left bug https://ampcode.com/threads/T-nothr")
+        first = "Title Thread URL\n" + "\n".join(rows)
+        second = "Title Thread URL\nreq:older see https://ampcode.com/threads/T-ref 1m ago Private 1 https://ampcode.com/threads/T-actual"
+        with patch.object(orb, "_run", side_effect=[first, second]):
+            self.assertEqual(orb.find_thread_by_title("req:older"), "T-actual")
+        for bad in (
+            "Title Thread URL\nFix thread URL parsing",
+            "Title Thread URL\njob-0 https://ampcode.com/threads/T-0\nTitle Thread URL",
+            "req:older https://ampcode.com/threads/T-noheader",
+            "No threads found.\nreq:older https://ampcode.com/threads/T-after-empty",
+            "---",
+        ):
+            with patch.object(orb, "_run", return_value=bad):
+                with self.assertRaises(orb.OrbError):
+                    orb.find_thread_by_title("req:older")
+
+
+class CooldownOwner(unittest.TestCase):
+    def test_workers_with_same_journal_agree(self):
+        import journal
+
+        with patch.object(journal, "journal_dir", return_value="fixture"),                 patch.object(journal, "recent_rows", return_value=[]),                 patch.object(bridge, "_overflow_provider", return_value="amp"):
+            with patch.object(bridge, "_QUOTA_COOLDOWNS", {("fixture", "amp"): 200}, create=True):
+                writer = bridge._orb_quota_cooled({}, now=100)
+            with patch.object(bridge, "_QUOTA_COOLDOWNS", {}, create=True):
+                peer = bridge._orb_quota_cooled({}, now=100)
+            self.assertEqual(writer, peer)
+        self.assertFalse(hasattr(bridge, "_QUOTA_COOLDOWNS"))
+
+
 class AmpLaunchFailureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -903,17 +944,25 @@ exit 0''',
             with patch.object(route, "signals", return_value=[unrelated]):
                 self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
 
-        # F5: Failed journal write retains in-memory cooldown; unreadable/corrupt journal fails safe to local.
+        # F5 / single owner: Failed journal write still places current job local and logs, without a process-local cache;
+        # unreadable/corrupt journal fails safe to local.
         bad_jdir = self.root / "ro-journal"
         bad_jdir.mkdir()
+        import io
+        stderr_buf = io.StringIO()
+        req_f5 = f"fix:{REPO}#763:{'8' * 40}"
+        job_f5 = "runner:" + sha256(req_f5.encode("utf-8")).hexdigest()
         with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(bad_jdir), "AMP_BIN": amp_mw}, clear=False), \
-             patch("journal.emit", return_value=None):
+             patch("journal.emit", return_value=None), \
+             patch.object(bridge.sys, "stderr", stderr_buf):
             self.assertIsNone(bridge.call("t3_thread_launch", {
                 "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 f5", "message": "go",
-                "clientRequestId": f"fix:{REPO}#763:{'8' * 40}",
+                "clientRequestId": req_f5,
                 "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
             }, self.project))
-            self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+            self.assertEqual(bridge.registry()[1][job_f5]["state"], "local")
+            self.assertIn("orb quota cooldown journal write failed", stderr_buf.getvalue())
+            self.assertEqual(bridge.place(self.project, 4, 100.0), "amp")
 
         corrupt_jdir = self.root / "corrupt-journal"
         corrupt_jdir.mkdir()

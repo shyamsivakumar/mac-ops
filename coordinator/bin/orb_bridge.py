@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
 from coord_logs import redact
 
-WRITE_LOCK = threading.Lock(); _IN_FLIGHT_LOCK = threading.Lock(); _IN_FLIGHT = set(); _QUOTA_COOLDOWNS = {}
+WRITE_LOCK = threading.Lock(); _IN_FLIGHT_LOCK = threading.Lock(); _IN_FLIGHT = set()
 LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
 
@@ -222,11 +222,9 @@ def _overflow_provider(settings=None):
 
 def _orb_quota_cooled(settings, now=None):
     import journal
-    now, provider = time.time() if now is None else now, _overflow_provider(settings)
-    jdir = journal.journal_dir() if callable(getattr(journal, "journal_dir", None)) else ""
-    if _QUOTA_COOLDOWNS.get((jdir, provider), 0) > now: return True
     reader = getattr(journal, "recent_rows", None)
     if not callable(reader): return False
+    now, provider = time.time() if now is None else now, _overflow_provider(settings)
     try:
         for row in reader(now):
             data = row.get("data") if isinstance(row, dict) and row.get("event") == "provider_exhausted" else None
@@ -247,9 +245,7 @@ def _record_orb_quota_cooldown(error, settings, request=None, repo=None):
     written = journal.emit("provider_exhausted", "orb_bridge", provider=provider, reset_at=reset_at,
                            reason=str(error), refusal_kind="quota_or_billing", **fields)
     if written is None:
-        key = (journal.journal_dir() if callable(getattr(journal, "journal_dir", None)) else "", provider)
-        _QUOTA_COOLDOWNS[key] = max(_QUOTA_COOLDOWNS.get(key, 0), reset_at)
-        print(f"orb quota cooldown journal write failed for {provider}; holding in memory", file=sys.stderr)
+        print(f"orb quota cooldown journal write failed for {provider}", file=sys.stderr)
     _log_placement("local", f"{provider} quota cooldown")
 
 
