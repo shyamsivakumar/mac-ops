@@ -98,12 +98,9 @@ def claim_actions(rows, claims, prs, *, now=None, inactive=None, limits=None):
         if not _is_ticket_claim(claim):
             data = claim["data"]
             pr_num = data.get("pr") if type(data.get("pr")) is int else claim_board._owner_pr(data["owner"], repo)
-            repo_prs = prs.get(repo)
-            closed_pr = (pr_num is not None and isinstance(repo_prs, list) and len(repo_prs) < 100
-                         and pr_num not in {p["number"] for p in repo_prs if type(p.get("number")) is int})
-            done = key in inactive if inactive is not None else ended_threads.get(data.get("thread"), -math.inf) > since
-            if (closed_pr or (pr_num is not None and merged.get((repo, pr_num), -math.inf) > since)
-                    or merged.get(key, -math.inf) > since or done):
+            cid, holder = data.get("claim_id"), data.get("thread")
+            done = (cid in inactive or (holder is not None and inactive.get(key) == holder)) if inactive is not None else ended_threads.get(holder, -math.inf) > since
+            if (pr_num is not None and merged.get((repo, pr_num), -math.inf) > since) or merged.get(key, -math.inf) > since or done:
                 actions.append({"action": "release", "key": data["owner"], "claim": claim})
             continue
         if ticket in _open_refs(repo, prs[repo]) or (
@@ -144,7 +141,7 @@ def _claim_pass(q, pulls, rows, queue, now, held):
                 continue
             thread = claim["data"].get("thread") or receipts.get(owner.partition(" (coordq #")[0])
             if thread and read_status(thread) in q.TERMINAL_STATUSES:
-                inactive[key] = thread
+                inactive[cid] = thread
             continue
         prefix = f"ticket:{canonical}#{number}:a"
         thread = q.recorded_builder(receipts, canonical, number) or q.builder_thread_for_issue(canonical, number)
@@ -165,6 +162,12 @@ def _claim_pass(q, pulls, rows, queue, now, held):
                 not isinstance(pr.get("title") or pr.get("body"), str) for pr in prs):
             raise ValueError("open PR list unreadable")
         pulls[repo] = pulls[repos[repo][0]] = prs
+        open_nums = {p["number"] for p in prs if type(p.get("number")) is int}
+        for c in held:
+            if c["repo"] == repo and not _is_ticket_claim(c) and c["data"]["claim_id"] not in inflight and c["data"]["claim_id"] not in inactive:
+                pr_num = c["data"].get("pr") if type(c["data"].get("pr")) is int else claim_board._owner_pr(c["data"]["owner"], repo)
+                if pr_num is not None and pr_num not in open_nums and isinstance(pr := next(iter(q.gh_json(f"repos/{repo}/pulls/{pr_num}", fresh=True) or ()), None), dict) and pr.get("merged_at"):
+                    observed.append({"repo": repo, "pr": pr_num, "ts": now, "event": "merged", "data": {}})
     planned = {r["claim"]["data"]["claim_id"]: r["action"] for r in claim_actions(
         observed, [c for c in held if c["data"]["claim_id"] not in inflight], pulls, now=now, inactive=inactive, limits=limits)}
     actions = []
@@ -175,7 +178,7 @@ def _claim_pass(q, pulls, rows, queue, now, held):
             if action == "release_relaunch":
                 if _recover(q, pulls, "relaunch", key, {**claim, "repo": repos[repo][0]}, queue) != "relaunch":
                     continue
-            elif action and (thread := inactive.get((repo, ticket))) and read_status(thread) not in q.TERMINAL_STATUSES:
+            elif action and (thread := inactive.get(data["claim_id"] if not _is_ticket_claim(claim) else (repo, ticket))) and read_status(thread) not in q.TERMINAL_STATUSES:
                 continue
             if not action:
                 if not _is_ticket_claim(claim):

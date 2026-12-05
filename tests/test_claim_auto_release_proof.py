@@ -238,6 +238,7 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
         self.status = {}
         self.receipts = {}
         self.prs = []
+        self.pr_details = {}
         self.logs = []
         self.q.read_receipts = lambda: dict(self.receipts)
         self.q.thread_status_or_none = lambda thread: self.status.get(thread)
@@ -247,6 +248,9 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
     def _github(self, url, **kwargs):
         if "/pulls?" in url:
             return list(self.prs)
+        if "/pulls/" in url:
+            num = int(url.rsplit("/", 1)[-1])
+            return [self.pr_details.get(num, {"number": num, "state": "closed", "merged_at": None})]
         return [{"state": "open", "labels": [{"name": "stage:started"}]}]
 
     def _append(self, clock, event, **fields):
@@ -275,7 +279,7 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
             f"{REPO}#102", ["src/done.py"], f"fix:{REPO}#102:{HEAD} (coordq #2)", 3600, None,
             pr=102, thread="th-102",
         )["data"]
-        # 3. PR no longer open (merged) even while thread still appears running -> released.
+        # 3. PR affirmatively merged (merged_at set) even while thread still appears running -> released.
         merged_pr = claims.claim(
             f"{REPO}#103", ["src/merged.py"], f"fix:{REPO}#103:{HEAD} (coordq #3)", 3600, None,
             pr=103, thread="th-103",
@@ -285,9 +289,14 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
             f"{REPO}#104", ["src/inflight.py"], f"fix:{REPO}#104:{HEAD} (coordq #4)", 3600, None,
             pr=104, thread="th-104",
         )["data"]
-        # 5. Ticket claim with open unmerged PR -> stays held.
+        # 5. Closed unmerged PR with running holder -> stays held (F1).
+        closed_unmerged_pr = claims.claim(
+            f"{REPO}#105", ["src/unmerged.py"], f"fix:{REPO}#105:{HEAD} (coordq #5)", 3600, None,
+            pr=105, thread="th-105",
+        )["data"]
+        # 6. Ticket claim with open unmerged PR -> stays held.
         open_ticket = claims.claim(f"{REPO}#201", ["src/t201.py"], f"ticket:{REPO}#201:a1", 3600, None)["data"]
-        # 6. Ticket claim whose PR merged (recorded in journal) -> released cleanly without deferred error.
+        # 7. Ticket claim whose PR merged (recorded in journal) -> released cleanly without deferred error.
         merged_ticket = claims.claim(f"{REPO}#202", ["src/t202.py"], f"ticket:{REPO}#202:a1", 3600, None)["data"]
 
         self.queue_path.write_text(json.dumps({
@@ -303,6 +312,7 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
             "th-102": "completed",
             "th-103": "running",
             "th-104": "completed",
+            "th-105": "running",
             "th-201": "completed",
             "th-202": "running",
         }
@@ -312,6 +322,10 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
             {"number": 104, "title": "Fix inflight PR", "body": None},
             {"number": 301, "title": "Refs #201", "body": None},
         ]
+        self.pr_details = {
+            103: {"number": 103, "state": "closed", "merged_at": "2026-12-05T06:01:00Z"},
+            105: {"number": 105, "state": "closed", "merged_at": None},
+        }
         self._append("10:01:00", "merged", repo=REPO, pr=302, ticket=202, head=HEAD)
 
         actions = self._run_pass("10:02:00")
@@ -326,7 +340,12 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
         self.assertEqual(self.logs, [])
         self.assertEqual(
             {r["data"]["claim_id"] for r in claims.live()},
-            {live_pr["claim_id"], inflight_pr["claim_id"], open_ticket["claim_id"]},
+            {
+                live_pr["claim_id"],
+                inflight_pr["claim_id"],
+                closed_unmerged_pr["claim_id"],
+                open_ticket["claim_id"],
+            },
         )
 
     def test_standalone_claim_actions_releases_on_thread_ended_and_keeps_open_running(self):
@@ -342,6 +361,35 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
         prs = {REPO: [{"number": 50, "title": "Open 50"}, {"number": 51, "title": "Open 51"}]}
         actions = self.sup.claim_actions(rows, [open_c, done_c], prs, now=120.0)
         self.assertEqual([(a["action"], a["key"]) for a in actions], [("release", done_c["data"]["owner"])])
+
+    def test_release_identity_closed_unmerged_and_completed_sibling(self):
+        def mk(holder, repo="ops", num=7):
+            return {
+                "repo": repo, "ticket": num, "ts": 1,
+                "data": {"claim_id": holder, "owner": f"fix:{repo}#{num}:{holder}", "pr": num, "thread": holder, "expires_at": 9999999999.0},
+            }
+        # F1: closed unmerged PR with running holder keeps its claim.
+        self.assertEqual(self.sup.claim_actions([], [mk("running")], {"ops": []}, inactive={}, limits={}), [])
+        # F2: completed sibling thread releases only its own claim, never the running sibling.
+        actions = self.sup.claim_actions(
+            [], [mk("done"), mk("running")], {"ops": [{"number": 7}]}, inactive={("ops", 7): "done"}, limits={},
+        )
+        self.assertEqual([a["claim"]["data"]["thread"] for a in actions], ["done"])
+        # Dropped ticket claim (inactive[key] = None) must not release a running non-ticket claim on same key.
+        self.assertEqual(
+            self.sup.claim_actions([], [mk("running")], {"ops": [{"number": 7}]}, inactive={("ops", 7): None}, limits={}),
+            [],
+        )
+        # F2 end-to-end through _claim_pass: two sibling claims sharing (repo, ticket) release only the completed holder.
+        self.prs = [{"number": 106, "title": "Sibling PR", "body": None}]
+        self.status = {"th-sib-done": "completed", "th-sib-run": "running"}
+        sib_done = mk("th-sib-done", repo=REPO.lower(), num=106)
+        sib_run = mk("th-sib-run", repo=REPO.lower(), num=106)
+        released_ids = []
+        with patch.object(self.sup.claim_board, "release", side_effect=lambda cid, **_kw: released_ids.append(cid)):
+            pass_actions = self.sup._claim_pass(self.q, {}, [], {"items": []}, at("10:02:00"), [sib_done, sib_run])
+        self.assertEqual(released_ids, ["th-sib-done"])
+        self.assertEqual([a["key"] for a in pass_actions], [sib_done["data"]["owner"]])
 
     def test_supervisor_edge_cases_partial_merge_same_ts_and_truncated_pr_list(self):
         # 1. release_for_thread never releases ticket: claims by thread match.
@@ -363,7 +411,7 @@ class SupervisorClaimAutoReleaseProof(unittest.TestCase):
         ]
         prs = {REPO: [{"number": 52, "title": "Open 52"}, {"number": 403, "title": "Refs #302"}]}
         self.assertEqual(self.sup.claim_actions(rows, [running_ticket, sibling_ticket, same_ts_pr], prs, now=120.0), [])
-        # Truncated 100-PR page must not falsely treat PR #500 as closed.
+        # Truncated 100-PR page must not falsely treat PR #500 as merged.
         hundred = {REPO: [{"number": n, "title": f"Open {n}"} for n in range(1, 101)]}
         self.assertEqual(self.sup.claim_actions([], [truncated_pr], hundred, now=120.0), [])
 

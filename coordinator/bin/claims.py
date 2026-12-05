@@ -13,21 +13,17 @@ MERGED_EVENTS = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 TERMINAL_STATUSES = frozenset(("completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"))
 _OWNER_PR = re.compile(r"^(?:check|fix|continue|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::|\s|$)")
 
-
 def _owner_pr(owner, repo):
     m = _OWNER_PR.match(owner) if isinstance(owner, str) else None
     return int(m[2]) if m and m[1].lower() == repo else None
-
 def _stale_reason(row, acq_seq, th_seq, merged_seq, ended_threads):
     repo, data = row["repo"], row["data"]
-    cid = data["claim_id"]
-    acq = acq_seq.get(cid, -1)
+    cid, acq = data["claim_id"], acq_seq.get(data["claim_id"], -1)
     pr = data.get("pr") if type(data.get("pr")) is int else _owner_pr(data["owner"], repo)
     if merged_seq.get((repo, row["ticket"]), -1) > acq or (pr is not None and merged_seq.get((repo, pr), -1) > acq):
         return "pr_merged"
     thread = data.get("thread")
-    if (isinstance(thread, str) and thread and not data["owner"].lower().startswith("ticket:")
-            and ended_threads.get(thread, -1) > th_seq.get(cid, acq)):
+    if isinstance(thread, str) and thread and not data["owner"].lower().startswith("ticket:") and ended_threads.get(thread, -1) > th_seq.get(cid, acq):
         return "thread_completed"
     return None
 
