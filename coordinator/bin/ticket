@@ -945,19 +945,21 @@ _SOLE_FIXTURE_RE = re.compile(
 _TRADING_WAIVER_RE = re.compile(r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|:[ \t]+|[ \t]+-[ \t]+)[ \t]*([^\n]*[A-Za-z0-9][^\n]*)$")
 _TRADING_WAIVER_TOPIC_RE = re.compile(
     r"(?i)\b(?:(?:recorded|production[-\s]+shaped|prod[-\s]+shaped)\s+(?:(?:trading|production[-\s]+shaped|prod[-\s]+shaped)\s+)?(?:posts?|messages?|alerts?|signals?|events?|replay|e2e|end[-\s]+to[-\s]+end)|"
-    r"(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|golden[-\s]+path)\b"
+    r"(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|(?:trading|order|recorded)[-\s]+golden[-\s]+path)\b"
 )
-_REPLAY_ACTION_RE = re.compile(r"(?i)\b(?:run|runs|running|replay|replays|replaying|feed|feeds|feeding|execute|executes|executing|process|processes|processing|drive|drives|driving|verify|verifies|test|tests)\b")
+_REPLAY_ACTION_RE = re.compile(r"(?i)\b(?:run|runs|running|replay|replays|replaying|feed|feeds|feeding|execute|executes|executing|process|processes|processing|drive|drives|driving)\b")
 _NEGATED_REPLAY_RE = re.compile(
     r"(?i)\b(?:skip|skips|skipping|omit|omits|omitting|defer|defers|waive|waives|without|no|not|never|do\s+not|don't|cannot|can't)\b.{0,40}\b(?:recorded|replay|run|running|execute|production[-\s]+shaped|prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e)\b"
 )
+_LIVE_DISCLAIMER_RE = re.compile(r"(?i)\b(?:without|no|not|never)\s+(?:live|real|broker|production)\s+(?:order\s+)?(?:submission|execution|fills?|placement|trading|keys?|orders?)\b")
 _NEGATED_OUTCOME_RE = re.compile(
     r"(?i)(?:\b(?:without|skip|skips|skipping|omit|omits|omitting|ignore|ignores|ignoring)\b.{0,30}\b(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?)\b"
     r"|\b(?:do\s+not|don't|not|never)\s+(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|produce|emit|expect)\b.{0,25}\b(?:orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?|assertions?)\b"
     r"|\bno\s+(?:orders?|refusals?|outcome)\s+(?:check|assertion|verification)\b)"
 )
+_CONDITIONAL_RE = re.compile(r"(?i)\b(?:if\s+(?:possible|available|needed|applicable|recorded\b|captured\b|real\b|time\s+permits)|when\s+available|optional(?:ly)?|best[-\s]+effort|nice\s+to\s+have)\b")
 _EMPIRICAL_CMD_RE = re.compile(r"(?:`[^`\n]+`|\b(?:python3?|pytest|node|npm|bash|sh|uv|cargo|go)\s+\S+)")
-_GOLDEN_RE = re.compile(r"(?i)\bgolden[-\s]+path\b")
+_GOLDEN_RE = re.compile(r"(?i)\b(?:trading|order|recorded)[-\s]+golden[-\s]+path\b|\bgolden[-\s]+path\b")
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
 
@@ -1002,7 +1004,8 @@ def _active_blocks(text):
             cur.append(line)
     for block in blocks + ([" ".join(cur)] if cur else []):
         norm = " ".join(block.split())
-        if norm and not _NEGATED_REPLAY_RE.search(norm) and not _NEGATED_OUTCOME_RE.search(norm):
+        check = _LIVE_DISCLAIMER_RE.sub(" ", norm)
+        if norm and not _CONDITIONAL_RE.search(check) and not _NEGATED_REPLAY_RE.search(check) and not _NEGATED_OUTCOME_RE.search(check):
             yield norm, [s.strip() for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm) if s.strip()]
 
 
@@ -1015,8 +1018,9 @@ def _has_recorded_e2e_clause(text):
     req = (_REPLAY_ACTION_RE, _RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE)
     return any(
         all(p.search(norm) for p in req)
+        and not any(_SOLE_FIXTURE_RE.search(s) and _E2E_RE.search(s) for s in sents)
         and any(_REPLAY_ACTION_RE.search(s) and _RECORDED_RE.search(s) and _PROD_SHAPED_RE.search(s)
-                and _POST_INPUT_RE.search(s) and not _SOLE_FIXTURE_RE.search(s) for s in sents)
+                and _POST_INPUT_RE.search(s) and _E2E_RE.search(s) and not _SOLE_FIXTURE_RE.search(s) for s in sents)
         for norm, sents in _active_blocks(text)
     )
 
@@ -1025,10 +1029,11 @@ def _has_empirical_replay_proof(text):
     if _valid_trading_waiver(text):
         return True
     return any(
-        (_ORDER_RE.search(norm) or _NAMED_REFUSAL_RE.search(norm) or re.search(r"(?i)\brefusals?\b", norm))
-        and any((_RECORDED_RE.search(s) or _GOLDEN_RE.search(s)) and not _SOLE_FIXTURE_RE.search(s)
-                and (_EMPIRICAL_CMD_RE.search(s) or _REPLAY_ACTION_RE.search(s)) for s in sents)
-        for norm, sents in _active_blocks(text)
+        any((_RECORDED_RE.search(s) or _GOLDEN_RE.search(s)) and not _SOLE_FIXTURE_RE.search(s)
+            and (_ORDER_RE.search(s) or _NAMED_REFUSAL_RE.search(s) or re.search(r"(?i)\brefusals?\b", s))
+            and (_EMPIRICAL_CMD_RE.search(s) or (_REPLAY_ACTION_RE.search(s) and _E2E_RE.search(s) and _POST_INPUT_RE.search(s)))
+            for s in sents)
+        for _, sents in _active_blocks(text)
     )
 
 

@@ -447,6 +447,26 @@ class TradingPathReadinessTest(unittest.TestCase):
                 f"{LINE} `pytest tests/test_order_fixture.py`",
                 "recorded replay command",
             ),
+            (
+                "- Verify recorded production posts are archived. Run fixtures only end to end to an order or named refusal.",
+                None,
+                "fixture-only",
+            ),
+            (
+                "- If recorded production posts become available, run them end to end to an order or named refusal.",
+                None,
+                "end to end",
+            ),
+            (
+                "- Run recorded production-shaped posts end to end to an order or named refusal.",
+                f"{LINE} Run recorded samples. Count order files. `echo ok`",
+                "recorded replay command",
+            ),
+            (
+                "- Run unit tests.\n- Waiver: dashboard golden path — browser is unavailable in CI.",
+                None,
+                "end to end",
+            ),
         ):
             with self.subTest(bad_acc=bad_acc, bad_emp=bad_emp):
                 b = ticket.fill_standing_instruction(
@@ -459,6 +479,7 @@ class TradingPathReadinessTest(unittest.TestCase):
         for good_acc in (
             "- Run recorded production posts end to end. Assert an order or named refusal.",
             "- Run recorded production-shaped posts end to end to an order or named refusal, using synthetic fixtures for a separate control.",
+            "- Run recorded production posts end to end to an order or named refusal without live order submission.",
         ):
             with self.subTest(good_acc=good_acc):
                 b = ticket.fill_standing_instruction(
