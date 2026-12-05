@@ -217,16 +217,14 @@ def _ios_project(project, settings):
     return None, None
 
 
-def _amp_provider(settings=None):
-    policy = (_placement_settings() if settings is None else settings).get("placement")
-    val = (policy.get("providers") or {}).get("amp") if isinstance(policy, dict) and isinstance(policy.get("providers"), dict) else None
-    return val.strip() if isinstance(val, str) and val.strip() else "amp"
+def _overflow_provider(settings=None):
+    return orb.overflow_provider(_placement_settings() if settings is None else settings)
 
-def _amp_quota_cooled(settings, now=None):
+def _orb_quota_cooled(settings, now=None):
     import journal
     reader = getattr(journal, "recent_rows", None)
     if not callable(reader): return False
-    now, provider = time.time() if now is None else now, _amp_provider(settings)
+    now, provider = time.time() if now is None else now, _overflow_provider(settings)
     for row in reader(now):
         data = row.get("data") if isinstance(row, dict) and row.get("event") == "provider_exhausted" else None
         reset = data.get("reset_at") if isinstance(data, dict) and data.get("provider") == provider else None
@@ -237,7 +235,7 @@ def _record_orb_quota_cooldown(error, settings, request=None, repo=None):
     import journal
     now, reset = time.time(), getattr(error, "reset_at", None)
     reset_at = reset if type(reset) in (int, float) and reset == reset and now < reset < float("inf") else now + 86400
-    provider = _amp_provider(settings)
+    provider = _overflow_provider(settings)
     fields = journal.parse_request_id(request) if isinstance(request, str) and request else {}
     if repo and not fields.get("repo"): fields["repo"] = repo
     journal.emit("provider_exhausted", "orb_bridge", provider=provider, reset_at=reset_at,
@@ -281,9 +279,9 @@ def place(project, live_local, load, *, settings=None):
         repo = project.get("repositoryIdentity")
         identities = [project.get(key) for key in ("id", "title", "workspaceRoot")]
         identities.append(repo.get("displayName") if isinstance(repo, dict) else None)
-        amp_prov = _amp_provider(settings) if orb.launch_recovery_on() else providers.get(overflow)
+        remote_prov = _overflow_provider(settings) if orb.launch_recovery_on() else providers.get(overflow)
         manifests = {"local": {"workspace": "local", "provider": providers.get("local")},
-                     overflow: {"workspace": "remote", "provider": amp_prov}}
+                     overflow: {"workspace": "remote", "provider": remote_prov}}
         try:
             slots = local_slots()
         except OverflowError:
@@ -304,7 +302,7 @@ def place(project, live_local, load, *, settings=None):
     limit = 0.75 * (os.cpu_count() or 1)
     if live_local < slots and load < limit:
         return _log_placement("local", f"{live_local}/{slots} slots, load {load:.1f}")
-    if orb.launch_recovery_on() and _amp_quota_cooled(settings):
+    if orb.launch_recovery_on() and _orb_quota_cooled(settings):
         return _log_placement("local", "learned provider pressure")
     if load >= limit:
         return _log_placement(overflow, f"load {load:.1f}")

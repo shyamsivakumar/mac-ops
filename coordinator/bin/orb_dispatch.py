@@ -66,6 +66,12 @@ def enabled(env=None):
 def launch_recovery_on(env=None):
     return ((env if env is not None else os.environ).get("ORB_LAUNCH_RECOVERY", "")).strip().lower() not in FALSY
 
+def overflow_provider(settings):
+    policy = settings.get("placement") if isinstance(settings, dict) else None
+    providers = policy.get("providers") if isinstance(policy, dict) else None
+    val = providers.get("amp") if isinstance(providers, dict) else None
+    return val.strip() if isinstance(val, str) and val.strip() else "amp"
+
 def job_tag(job):
     return f"req:{job[7:19]}" if is_runner_job(job) else None
 
