@@ -116,13 +116,20 @@ def send(thread_id, message, title, ledger, lkey, repo=None, priority=800, pr_nu
     thread_model = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
     preferred = model_list.find(thread_model, ("fix",)) if merge_conflict and thread else None
 
+    backend_allow = (
+        (lambda e: orb_bridge.supports_selection(model_list.selection_for(e, "fix"), list_name="fix"))
+        if orb_bridge.on() else None
+    )
+
     def eligible(entry):
+        if backend_allow is not None and not backend_allow(entry):
+            return False
         selection = entry["selection"]
         model = selection["model"]
         effective = orb_bridge.amp_model(selection, explicit=True, list_name="fix")[0] if excluded_models and orb_bridge.is_amp_thread(thread_id) else model
         return (effective and model.split("/")[-1] not in excluded_models and effective.split("/")[-1] not in excluded_models
                 and model_list.load_of(entry, active_counts) < entry.get("maxConcurrent", math.inf))
-    if preferred or excluded_models or active_counts is not None:
+    if preferred or excluded_models or active_counts is not None or backend_allow is not None:
         fixer = model_list.first_available("fix", preferred=preferred["id"] if preferred else None,
                                            active_counts=active_counts, allow=eligible)
     else:
@@ -251,7 +258,11 @@ def park(repo, number, issue, head, reply, ledger, why="failed its gate after tw
         return f"#{number}: parked, re-cut on the way"
     if DRY:
         return f"DRY park #{number}"
-    recutter = model_list.first_available("build")
+    allow = (
+        (lambda e: orb_bridge.supports_selection(model_list.selection_for(e, "design"), list_name="build"))
+        if orb_bridge.on() else None
+    )
+    recutter = model_list.first_available("build", allow=allow)
     if recutter is None:
         return f"#{number}: park waits, every builder is blocked"
     if issue:
@@ -308,7 +319,10 @@ def gate_round_item(repo, number, head):
 
 def cap_waived(pr):
     """True when the pull request carries the owner's keep-fixing label."""
-    return any(label["name"] == KEEP_FIXING_LABEL for label in pr.get("labels") or [])
+    labels = pr.get("labels") if isinstance(pr, dict) else None
+    return isinstance(labels, list) and any(
+        isinstance(label, dict) and label.get("name") == KEEP_FIXING_LABEL for label in labels
+    )
 
 
 def waive_round_cap(repo, number, head, pr, ledger):
