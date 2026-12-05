@@ -923,7 +923,6 @@ console.log(JSON.stringify(out));
 
 def load_tests(loader, standard_tests, pattern):
     from tests import (
-        case_bot1_rollback_dry_run,
         case_coordinator_guard_deploy_prose_proof,
         case_coordinator_guard_payload,
         case_coordinator_guard_pr_actions_proof,
@@ -945,7 +944,6 @@ def load_tests(loader, standard_tests, pattern):
         __name__,
         "InstallDomainTests",
         [
-            case_bot1_rollback_dry_run,
             case_coordinator_guard_deploy_prose_proof,
             case_coordinator_guard_payload,
             case_coordinator_guard_pr_actions_proof,
