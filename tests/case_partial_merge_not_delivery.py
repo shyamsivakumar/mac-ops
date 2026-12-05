@@ -181,6 +181,37 @@ class PartialCloseNeverClosesIssueTest(unittest.TestCase):
             self.assertFalse(any(c[:2] == ["issue", "comment"] for c in gh_calls))
             rows = [line for p in jdir.glob("*.jsonl") for line in p.read_text().splitlines() if "partial_merged" in line]
             self.assertEqual(len(rows), 1)
+            # Replaying after both marker and journal exist must NOT reopen an issue later closed by a full PR.
+            gh_calls.clear()
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(ticket, "gh_json", side_effect=fake_gh_json), \
+                 patch.object(ticket, "gh", side_effect=lambda args, **kw: gh_calls.append(args) or ""), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                ticket.keep_open_partial("shyamsivakumar/alpha-agent", 709, 710, head, merge, "- remaining")
+            self.assertEqual(gh_calls, [])
+
+    def test_prereview_edge_cases_quoted_refs_depth_and_merge_commit(self):
+        head = "a" * 40
+        for body in ("Partial: yes\n\n> Refs #709\n", "Partial: yes\n\nSee `Refs #709`.\n"):
+            pull = {"state": "MERGED", "headRefOid": head, "title": "AT-185 partial", "body": body,
+                    "mergeCommit": {"oid": "b" * 40}, "baseRefName": "main"}
+            with self.assertRaises(ticket.Refuse):
+                self._run_close(pull)
+        for bad_mc in ("not-a-dict", {"oid": "not-a-sha!"}, {"oid": ""}):
+            pull = {"state": "MERGED", "headRefOid": head, "title": "AT-185 partial", "body": "Refs #709\nPartial: yes\n",
+                    "mergeCommit": bad_mc, "baseRefName": "main"}
+            with self.assertRaises(ticket.Refuse):
+                self._run_close(pull)
+        self.assertIsNone(ticket.partial_close_left("Refs #709\n\n### Left for later\nNone.\n\n### Tests\n- ran\n", "AT-185"))
+        self.assertEqual(
+            ticket.partial_close_left("Refs #709\n\n## Left for later\nNone.\n\n## Left for later\n- wire live\n", "AT-185"),
+            "- wire live",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp)
+            (jdir / "2026-12-05.jsonl").write_text("null\n123\nnot-json\n")
+            with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(jdir)}, clear=False):
+                self.assertFalse(ticket._has_partial_journal("shyamsivakumar/alpha-agent", 709, 710, head))
 
 
 if __name__ == "__main__":

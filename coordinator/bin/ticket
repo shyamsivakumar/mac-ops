@@ -11,8 +11,8 @@ import models as model_list
 from answer_format import ANSWER_FORMAT
 from close_check import STANDING_INSTRUCTION, markdown_section
 from gate_bar import GATE_BAR, SEVERITY_BAR
-from gate_policy import (LEFT_HEADING, NEXT_HEADING, STRICT_SIZE_REPOS, complete_pass, deletion_only_summary,
-                         diff_files, edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
+from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
+                         edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
                          recorded_pass, size_numbers, size_text, thread_is_gone)
 import claims
 import gh_gateway
@@ -2788,11 +2788,13 @@ def decisions_path():
 
 
 _EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
+_LEFT_SECTION_HEAD = re.compile(r"(?im)^(#{1,6})\s+left for later\s*$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
 
 
 def _unquoted_body(body):
     text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
-    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(">"))
+    return "\n".join(re.sub(r"`[^`\n]*`", " ", line) for line in text.splitlines() if not line.lstrip().startswith(">"))
 
 
 def _validated_pr_text(pull, pr_number, *, fallback_title=None):
@@ -2811,18 +2813,21 @@ def _validated_pr_text(pull, pr_number, *, fallback_title=None):
 
 def partial_close_left(body, title=""):
     """Remaining work text when a PR is partial (body/title marker or non-empty Left for later), else None."""
+    if body is not None and not isinstance(body, str):
+        raise Refuse("PR metadata has non-string body")
+    if title is not None and not isinstance(title, str):
+        raise Refuse("PR metadata has invalid title")
     left = partial_claim(body, title or "")
     if left is not None:
         return left
     text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
-    heading = LEFT_HEADING.search(text)
-    if not heading:
-        return None
-    section = NEXT_HEADING.split(text[heading.end():], 1)[0].strip()
-    lines = [line.strip() for line in section.splitlines() if line.strip()]
-    if not lines or all(_EMPTY_LEFT.match(line) for line in lines):
-        return None
-    return section
+    for heading in _LEFT_SECTION_HEAD.finditer(text):
+        depth = len(heading.group(1))
+        section = re.split(rf"(?m)^#{{1,{depth}}}\s+", text[heading.end():], maxsplit=1)[0].strip()
+        lines = [line.strip() for line in section.splitlines() if line.strip()]
+        if lines and not all(_EMPTY_LEFT.match(line) for line in lines):
+            return section
+    return None
 
 
 def gate_partial_state(body, read_files, title=""):
@@ -2835,20 +2840,33 @@ def gate_partial_state(body, read_files, title=""):
 
 
 def _has_partial_journal(repo, number, pr, head):
+    import stat
     jdir = journal.journal_dir()
     if not os.path.isdir(jdir):
         return False
-    for name in sorted(os.listdir(jdir), reverse=True):
+    try:
+        names = sorted(os.listdir(jdir), reverse=True)
+    except OSError:
+        return False
+    for name in names:
         if not name.endswith(".jsonl"):
             continue
+        path = os.path.join(jdir, name)
         try:
-            with open(os.path.join(jdir, name)) as handle:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            continue
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                continue
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
                 for raw in handle:
                     try:
                         row = json.loads(raw)
                     except ValueError:
                         continue
-                    if (row.get("event") == "partial_merged" and row.get("repo") == repo
+                    if (isinstance(row, dict) and row.get("event") == "partial_merged" and row.get("repo") == repo
                             and row.get("ticket") == number and row.get("pr") == pr and row.get("head") == head):
                         return True
         except OSError:
@@ -2858,18 +2876,19 @@ def _has_partial_journal(repo, number, pr, head):
 
 def keep_open_partial(repo, number, pr, head, merge, left):
     issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
+    if not isinstance(issue, dict) or not isinstance(issue.get("comments"), list) or not isinstance(issue.get("labels"), list):
+        raise Refuse(f"{repo}#{number} issue metadata is unreadable")
     marker = f"<!-- partial-merged #{pr} -->"
-    has_marker = any(marker in (c.get("body") or "") for c in issue["comments"])
+    has_marker = any(isinstance(c, dict) and marker in (c.get("body") or "") for c in issue["comments"])
     has_journal = _has_partial_journal(repo, number, pr, head)
-    needs_reopen = issue["state"] == "CLOSED" and issue.get("stateReason") == "COMPLETED"
-    if has_marker and has_journal and not needs_reopen:
+    if has_marker and has_journal:
         print(f"{repo}#{number} already has the partial record for #{pr}; nothing to do")
         return
-    if needs_reopen:
+    if issue.get("state") == "CLOSED" and issue.get("stateReason") == "COMPLETED":
         gh(["issue", "reopen", str(number), "-R", repo])
-    elif issue["state"] == "CLOSED":
+    elif issue.get("state") == "CLOSED":
         print(f"{repo}#{number} was closed as {issue.get('stateReason')}, not by a merge keyword; left closed")
-    staged = [label["name"] for label in issue["labels"] if label["name"] in (STARTED_LABEL, "stage:todo")]
+    staged = [label["name"] for label in issue["labels"] if isinstance(label, dict) and label.get("name") in (STARTED_LABEL, "stage:todo")]
     if staged:
         swap_stage(repo, number, staged[0], "stage:backlog")
     item = {"id": f"partial-{repo.split('/')[1]}-{number}-{pr}", "group": "Coordinator", "kind": "action",
@@ -2895,15 +2914,17 @@ def cmd_close(a):
                     "state,headRefOid,title,body,mergeCommit,baseRefName"])
     body, title = _validated_pr_text(pull, a.pr)
     left = partial_close_left(body, title)
-    linked = (refs_issue(repo, body) == number
-              or (left is not None and references_issue(_unquoted_body(body), number, repo)))
+    clean_body = _unquoted_body(body)
+    linked = (refs_issue(repo, clean_body) == number
+              or (left is not None and references_issue(clean_body, number, repo)))
+    mc = pull.get("mergeCommit")
+    merge_oid = mc.get("oid") if isinstance(mc, dict) else None
     if (pull.get("state") != "MERGED" or pull.get("headRefOid") != a.head
-            or not linked
-            or not (pull.get("mergeCommit") or {}).get("oid")):
+            or not linked or not (isinstance(merge_oid, str) and _SHA_RE.match(merge_oid))):
         raise Refuse("completion requires the referenced merged PR on the exact reviewed head")
     _lock = with_ticket_lock(repo, number)
     if left is not None:
-        keep_open_partial(repo, number, a.pr, a.head, pull["mergeCommit"]["oid"], left)
+        keep_open_partial(repo, number, a.pr, a.head, merge_oid, left)
         return
     report = t3_call("t3_thread_read", {"threadId": a.gate_thread, "view": "messages",
                                       "limit": 80, "maxCharsPerItem": 12000})
