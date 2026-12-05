@@ -7,7 +7,7 @@
   "Gate": {"fr": "Verify scope, size and proof and judge the exact pull request head", "units": ["gate_state", "gate_policy", "gate_reply", "gate_score", "gate_vote", "gate_bar", "lane_verdict", "verify_fix", "ticket:cmd_gate", "ticket:gate_brief",
       "coordq:cmd_gatekeep", "coordq:cmd_gate", "coordq:scope_gate", "coordq:proof_gate", "coordq:prereview_gate", "coordq:gate_candidates", "coordq:gate_proof", "coordq:gate_args"]},
   "Inbox": {"fr": "Ingest events and deliver work and timers", "units": ["inbox", "inbox_worker", "inbox_outbox", "inbox_poll", "inbox_replay"]},
-  "Intake": {"fr": "Read, validate and admit tickets", "units": ["ticket", "ticket_spec", "tickets_config", "coordq:ticket_start", "coordq:ticket_keys"]},
+  "Intake": {"fr": "Read, validate and admit tickets", "units": ["incident_filer", "ticket", "ticket_spec", "tickets_config", "coordq:ticket_start", "coordq:ticket_keys"]},
   "Journal": {"fr": "Record and retrieve coordinator events", "units": ["journal", "request_id"]},
   "Model": {"fr": "Maintain model availability and provider quota", "units": ["models", "quota"], "state": ["providers-blocked.json"]},
   "Recover": {"fr": "Recover stale work and release dead runs", "units": ["lane_dead", "supervisor", "wait_graph", "turn_cap", "lane_driver:unstick", "coordq:reconcile_launch_attempts"]},

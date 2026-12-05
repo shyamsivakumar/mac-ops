@@ -1,0 +1,61 @@
+{
+  "count": 3,
+  "incidents": [
+    {
+      "id": "parsed_allowed_no_order:discord:1578436280394448942",
+      "kind": "parsed_allowed_no_order",
+      "source": "watchdog",
+      "firstSeenAt": "2026-12-04T15:30:12.000Z",
+      "lastSeenAt": "2026-12-04T15:30:12.000Z",
+      "count": 1,
+      "bundle": {
+        "posts": [
+          {
+            "key": "discord:1578436280394448942",
+            "nativeMessageId": "1578436280394448942",
+            "sourceRoute": "bot",
+            "text": "BUY SIRI @ 24.50 STOP 23.80"
+          }
+        ],
+        "expected": "enqueued BUY {\"symbol\":\"SIRI\"}",
+        "actual": "refused unconsumed_text",
+        "replayCommand": "node bot1/incidents/verify.cjs --incident parsed_allowed_no_order:discord:1578436280394448942"
+      }
+    },
+    {
+      "id": "parsed_allowed_no_order:discord:1578436280394448942",
+      "kind": "parsed_allowed_no_order",
+      "source": "watchdog",
+      "firstSeenAt": "2026-12-04T15:30:12.000Z",
+      "lastSeenAt": "2026-12-04T15:35:12.000Z",
+      "count": 2,
+      "bundle": {
+        "posts": [
+          {
+            "key": "discord:1578436280394448942",
+            "nativeMessageId": "1578436280394448942",
+            "sourceRoute": "bot",
+            "text": "BUY SIRI @ 24.50 STOP 23.80"
+          }
+        ],
+        "expected": "enqueued BUY {\"symbol\":\"SIRI\"}",
+        "actual": "refused unconsumed_text",
+        "replayCommand": "node bot1/incidents/verify.cjs --incident parsed_allowed_no_order:discord:1578436280394448942"
+      }
+    },
+    {
+      "id": "canary_failed:2026-12-04:alpaca-paper",
+      "kind": "canary_failed",
+      "source": "canary",
+      "firstSeenAt": "2026-12-04T16:00:00.000Z",
+      "lastSeenAt": "2026-12-04T16:00:00.000Z",
+      "count": 1,
+      "bundle": {
+        "posts": [],
+        "expected": "filled_and_closed",
+        "actual": "canary_order_unfilled",
+        "replayCommand": "node bot1/incidents/verify.cjs --incident canary_failed:2026-12-04:alpaca-paper"
+      }
+    }
+  ]
+}
