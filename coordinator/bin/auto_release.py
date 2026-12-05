@@ -131,18 +131,30 @@ def _deploy_is_idle(st):
     if isinstance(st, list): return bool(st) and all(isinstance(d, dict) and isinstance(d.get("status"), str) and d["status"].strip().lower() in TERMINAL_DEPLOY_STATES for d in st)
     return isinstance(st, dict) and not (("active" in st and st["active"] is not False) or ("status" in st and (not isinstance(st["status"], str) or st["status"].strip().lower() not in IDLE_DEPLOY_STATES))) and (_deploy_is_idle(st["deployments"]) if "deployments" in st else (("status" in st) or (st.get("active") is False)))
 def _unrecovered(jrows):
-    open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue = {}, set(), set(), set(), set(), set(), set()
+    open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue, pending_reports = {}, set(), set(), set(), set(), set(), set(), {}
     for r in jrows:
         ev, d, h = r.get("event"), (r.get("data") if isinstance(r.get("data"), dict) else r), r["head"]
-        if ev == "auto_release_started": open_heads[h] = d.get("previous_sha"); [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]; dm_done.clear(); issue_done.clear()
+        if ev == "auto_release_started": open_heads[h] = d.get("previous_sha"); [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]; pending_reports.pop(h, None); dm_done.clear(); issue_done.clear()
         elif ev == "auto_release_verified" and h in open_heads and h not in rb_failed: verified.add(h)
         elif ev == "auto_release_rollback_started" or (ev == "auto_release" and d.get("status") == "rollback_failed"): open_heads.setdefault(h, d.get("previous_sha")); verified.discard(h); rb_failed.add(h)
-        elif ev == "auto_release_reported": (d.get("dm_sent") and rep_dm.add(h)); (d.get("issue_sent") and rep_issue.add(h))
-        elif (ev == "auto_release" and d.get("status") in ("passed", "rolled_back")) or ev == "auto_release_reconciled": open_heads.pop(h, None); [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]
+        elif ev == "auto_release_reported":
+            (d.get("dm_sent") and rep_dm.add(h)); (d.get("issue_sent") and rep_issue.add(h))
+            if h in pending_reports:
+                if d.get("dm_sent"): pending_reports[h]["dm_sent"] = True
+                if d.get("issue_sent"): pending_reports[h]["issue_sent"] = True
+                if pending_reports[h]["dm_sent"] and pending_reports[h]["issue_sent"]: pending_reports.pop(h, None)
+        elif (ev == "auto_release" and d.get("status") in ("passed", "rolled_back")) or ev == "auto_release_reconciled":
+            open_heads.pop(h, None)
+            if ev == "auto_release_reconciled" and d.get("report_pending") and d.get("outcome") in ("passed", "rolled_back"):
+                dm_ok, issue_ok = bool(d.get("dm_sent") or h in rep_dm), bool(d.get("issue_sent") or h in rep_issue)
+                if not (dm_ok and issue_ok): pending_reports[h] = {"outcome": d["outcome"], "serving_sha": d.get("serving_sha") if isinstance(d.get("serving_sha"), str) else h, "failed_stage": d.get("failed_stage") if isinstance(d.get("failed_stage"), str) else None, "dm_sent": dm_ok, "issue_sent": issue_ok}
+                else: pending_reports.pop(h, None)
+            else: pending_reports.pop(h, None)
+            [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]
         elif ev == "auto_release_blocked":
             if d.get("dm_sent", not d.get("dm_error")): dm_done.add(h)
             if d.get("issue_sent", not d.get("issue_error")): issue_done.add(h)
-    return open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue
+    return open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue, pending_reports
 def _send_reports(res, runner, dm_sender, do_dm, do_issue):
     dm_ok, issue_ok = False, False
     if do_dm: ok, err = dm_sender(res["dm_line"]) if dm_sender else _send_dm(res["dm_line"]); dm_ok = bool(ok); (not ok and res.__setitem__("dm_error", err or "dm_failed"))
@@ -172,7 +184,7 @@ def run(batch, *, previous_sha=None, dry_run=False, repo_dir=None, health_url=No
     try:
         try: jrows = [] if dry_run else _journal_rows()
         except (OSError, UnicodeError): res["status"], res["failed_stage"] = "failed", "journal_unreadable"; return _finish(res, dry_run, runner, dm_sender, now_fn=now_fn, event="auto_release_preflight_failed")
-        open_heads, dm_done, issue_done, _, _, _, _ = _unrecovered(jrows)
+        open_heads, dm_done, issue_done, *_ = _unrecovered(jrows)
         if open_heads: res["status"], res["failed_stage"] = "failed", "blocked_unrecovered"; return _finish(res, dry_run, runner, dm_sender, report=False, report_dm=head not in dm_done, report_issue=head not in issue_done, now_fn=now_fn, event="auto_release_blocked")
         if not dry_run and (health_reader or h_url or runner is None):
             prev, err = _check_serving(health_reader, h_url, prev, head, res)
@@ -246,38 +258,55 @@ def reconcile(*, health_url=None, health_reader=None, deploy_status_reader=None,
         try: (not dry_run and os.makedirs(journal.journal_dir(), exist_ok=True)); lock_fh = open(lpath, "r" if dry_run else "a+"); fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: (lock_fh and lock_fh.close()); return {"status": "failed", "failed_stage": "reconcile_deploy_active", "resolved": []}
     try:
-        try: open_heads, _, _, verified, rb_failed, rep_dm, rep_issue = _unrecovered(_journal_rows())
+        try: open_heads, _, _, verified, rb_failed, rep_dm, rep_issue, pending_reports = _unrecovered(_journal_rows())
         except (OSError, UnicodeError): return {"status": "failed", "failed_stage": "journal_unreadable", "resolved": []}
-        if not open_heads: return {"status": "clean", "resolved": []}
-        def read_deploy():
-            try: return deploy_status_reader() if deploy_status_reader is not None else _read_deploy_status()
-            except (OSError, subprocess.SubprocessError, ValueError): return None
-        st1 = read_deploy()
-        if not _deploy_is_idle(st1): return {"status": "failed", "failed_stage": "reconcile_deploy_active", "resolved": []}
-        h, lv = (health_reader() if health_reader else (_read_health(h_url) if h_url else (None, None))); serving = h.get("sourceSha") if isinstance(h, dict) and isinstance(h.get("sourceSha"), str) else ""
-        if not isinstance(lv, dict) or lv.get("live") is not False or not SHA_RE.fullmatch(serving): return {"status": "failed", "failed_stage": "reconcile_health", "resolved": []}
-        def same_idle(): st2 = read_deploy(); return _deploy_is_idle(st2) and (not (isinstance(st1, list) and isinstance(st2, list)) or st1 == st2)
-        resolved = []
-        for head, prev in open_heads.items():
-            v_rb, extra, target_sha, rep_meta = False, {}, serving, {}
-            if serving == head:
-                if head in verified: outcome = "passed"
-                elif not verify or dry_run: return {"status": "failed", "failed_stage": "reconcile_unverified", "head": head, "serving": serving, "resolved": resolved}
-                elif not check_on(): return {"status": "failed", "failed_stage": "disabled", "head": head, "serving": serving, "resolved": resolved}
-                else:
-                    v_status, v_fail, v_rb = _verify_serving_head(head, prev, h_url, repo_dir=repo_dir, watch_seconds=watch_seconds, runner=runner, health_reader=health_reader, sleep=sleep, mono=mono, check_on=check_on, idle_check=same_idle)
-                    if v_status in ("failed", "rollback_failed"): return {"status": "failed", "failed_stage": (v_fail if v_status == "failed" else "reconcile_rollback_failed"), "head": head, "serving": serving, "resolved": resolved, **({"failed_check": v_fail, "rolled_back": False} if v_status == "rollback_failed" else {})}
-                    if v_status == "passed" and _emit_durable("auto_release_verified", repo=REPO, head=head, previous_sha=prev) is None: return {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head, "resolved": resolved}
-                    outcome, extra, target_sha = v_status, ({"failed_stage": v_fail} if v_rb else {}), (prev if v_rb else serving)
-            elif prev and serving == prev: outcome = "rolled_back" if (head in rb_failed or head in verified) else "aborted_before_deploy"
-            else: return {"status": "failed", "failed_stage": "reconcile_mismatch", "head": head, "serving": serving, "resolved": resolved}
-            if not dry_run and do_rep and outcome in ("passed", "rolled_back"):
-                rres = {"head": head, "status": outcome, "prs": [], "failed_stage": extra.get("failed_stage"), "rolled_back": outcome == "rolled_back", "miss_to_fix_s": None}; rres["dm_line"], rres["issue_table"] = format_dm(rres), format_issue_table(rres)
-                dm_ok, issue_ok = _send_reports(rres, runner, dm_sender, head not in rep_dm, head not in rep_issue); rep_meta = {"dm_sent": (dm_ok or head in rep_dm), "issue_sent": (issue_ok or head in rep_issue), "dm_error": rres.get("dm_error"), "issue_error": rres.get("issue_error")}
-                if not (rep_meta["dm_sent"] and rep_meta["issue_sent"]): _emit_durable("auto_release_reported", repo=REPO, head=head, **rep_meta); return {"status": "failed", "failed_stage": "reconcile_report_failed", "head": head, "outcome": outcome, "resolved": resolved, **rep_meta}
-            if not dry_run and _emit_durable("auto_release_reconciled", repo=REPO, head=head, previous_sha=prev, outcome=outcome, serving_sha=target_sha, **extra, **rep_meta) is None: return {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head, "resolved": resolved}
-            resolved.append({"head": head, "outcome": outcome, "serving_sha": target_sha, **extra})
-            if v_rb: return {"status": "rolled_back", "failed_stage": extra["failed_stage"], "head": head, "rolled_back": True, "resolved": resolved}
+        if not open_heads and not (do_rep and pending_reports): return {"status": "clean", "resolved": []}
+        resolved, resolved_heads, rb_ret = [], set(), None
+        if open_heads:
+            def read_deploy():
+                try: return deploy_status_reader() if deploy_status_reader is not None else _read_deploy_status()
+                except (OSError, subprocess.SubprocessError, ValueError): return None
+            st1 = read_deploy()
+            if not _deploy_is_idle(st1): return {"status": "failed", "failed_stage": "reconcile_deploy_active", "resolved": []}
+            h, lv = (health_reader() if health_reader else (_read_health(h_url) if h_url else (None, None))); serving = h.get("sourceSha") if isinstance(h, dict) and isinstance(h.get("sourceSha"), str) else ""
+            if not isinstance(lv, dict) or lv.get("live") is not False or not SHA_RE.fullmatch(serving): return {"status": "failed", "failed_stage": "reconcile_health", "resolved": []}
+            def same_idle(): st2 = read_deploy(); return _deploy_is_idle(st2) and (not (isinstance(st1, list) and isinstance(st2, list)) or st1 == st2)
+            for head, prev in open_heads.items():
+                v_rb, extra, target_sha = False, {}, serving
+                if serving == head:
+                    if head in verified: outcome = "passed"
+                    elif not verify or dry_run: return {"status": "failed", "failed_stage": "reconcile_unverified", "head": head, "serving": serving, "resolved": resolved}
+                    elif not check_on(): return {"status": "failed", "failed_stage": "disabled", "head": head, "serving": serving, "resolved": resolved}
+                    else:
+                        v_status, v_fail, v_rb = _verify_serving_head(head, prev, h_url, repo_dir=repo_dir, watch_seconds=watch_seconds, runner=runner, health_reader=health_reader, sleep=sleep, mono=mono, check_on=check_on, idle_check=same_idle)
+                        if v_status in ("failed", "rollback_failed"): return {"status": "failed", "failed_stage": (v_fail if v_status == "failed" else "reconcile_rollback_failed"), "head": head, "serving": serving, "resolved": resolved, **({"failed_check": v_fail, "rolled_back": False} if v_status == "rollback_failed" else {})}
+                        if v_status == "passed" and _emit_durable("auto_release_verified", repo=REPO, head=head, previous_sha=prev) is None: return {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head, "resolved": resolved}
+                        outcome, extra, target_sha = v_status, ({"failed_stage": v_fail} if v_rb else {}), (prev if v_rb else serving)
+                elif prev and serving == prev: outcome = "rolled_back" if (head in rb_failed or head in verified) else "aborted_before_deploy"
+                else: return {"status": "failed", "failed_stage": "reconcile_mismatch", "head": head, "serving": serving, "resolved": resolved}
+                need_rep = bool(do_rep and outcome in ("passed", "rolled_back") and not (head in rep_dm and head in rep_issue))
+                rec_meta = {"report_pending": need_rep, "dm_sent": head in rep_dm, "issue_sent": head in rep_issue} if (do_rep and outcome in ("passed", "rolled_back")) else {}
+                if not dry_run and _emit_durable("auto_release_reconciled", repo=REPO, head=head, previous_sha=prev, outcome=outcome, serving_sha=target_sha, **extra, **rec_meta) is None: return {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head, "resolved": resolved}
+                resolved.append({"head": head, "outcome": outcome, "serving_sha": target_sha, **extra}); resolved_heads.add(head)
+                if need_rep: pending_reports[head] = {"outcome": outcome, "serving_sha": target_sha, "failed_stage": extra.get("failed_stage"), "dm_sent": head in rep_dm, "issue_sent": head in rep_issue}
+                if v_rb: rb_ret = {"status": "rolled_back", "failed_stage": extra["failed_stage"], "head": head, "rolled_back": True}; break
+        rep_fail = None
+        if do_rep and pending_reports:
+            for head, info in pending_reports.items():
+                entry = {"head": head, "outcome": info["outcome"], "serving_sha": info["serving_sha"], **({"failed_stage": info["failed_stage"]} if info.get("failed_stage") else {})}
+                if dry_run:
+                    if head not in resolved_heads: resolved.append(entry); resolved_heads.add(head)
+                    continue
+                rres = {"head": head, "status": info["outcome"], "prs": [], "failed_stage": info.get("failed_stage"), "rolled_back": info["outcome"] == "rolled_back", "miss_to_fix_s": None}; rres["dm_line"], rres["issue_table"] = format_dm(rres), format_issue_table(rres)
+                dm_ok, issue_ok = _send_reports(rres, runner, dm_sender, not info["dm_sent"], not info["issue_sent"]); rep_meta = {"dm_sent": bool(info["dm_sent"] or dm_ok), "issue_sent": bool(info["issue_sent"] or issue_ok), "dm_error": rres.get("dm_error"), "issue_error": rres.get("issue_error")}
+                rep_emitted = _emit_durable("auto_release_reported", repo=REPO, head=head, **rep_meta)
+                if not (rep_meta["dm_sent"] and rep_meta["issue_sent"]):
+                    if rep_fail is None: rep_fail = {"status": "failed", "failed_stage": "reconcile_report_failed", "head": head, "outcome": info["outcome"], **rep_meta, **({"journal_error": "journal_emit_failed"} if rep_emitted is None else {})}
+                elif rep_emitted is None:
+                    if rep_fail is None: rep_fail = {"status": "failed", "failed_stage": "reconcile_journal_failed", "head": head}
+                elif head not in resolved_heads: resolved.append(entry); resolved_heads.add(head)
+        if rep_fail is not None: return {**rep_fail, "resolved": resolved}
+        if rb_ret is not None: return {**rb_ret, "resolved": resolved}
         return {"status": "reconciled", "dry_run": bool(dry_run), "resolved": resolved}
     finally: (lock_fh and lock_fh.close())
 def _journal_state(cur_now, fallback_ts=None):
