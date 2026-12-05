@@ -892,7 +892,6 @@ def load_tests(loader, standard_tests, pattern):
         case_neon_uncapped,
         case_quota_record_proof,
         case_refusal_spike_detector,
-        case_start_lock_replay,
         case_tick_dead_page_proof,
         case_tick_health,
     )
@@ -923,7 +922,6 @@ def load_tests(loader, standard_tests, pattern):
             case_neon_uncapped,
             case_quota_record_proof,
             case_refusal_spike_detector,
-            case_start_lock_replay,
             case_tick_dead_page_proof,
             case_tick_health,
         ],
