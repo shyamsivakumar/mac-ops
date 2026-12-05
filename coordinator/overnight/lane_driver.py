@@ -1712,7 +1712,11 @@ def unstick(repo, ledger, excl=frozenset()):
     if DRY:
         return f"DRY unstick {batch}"
     lst = ", ".join(f"#{n}" for n in batch)
-    unsticker = model_list.first_available("build")
+    allow = (
+        (lambda e: orb_bridge.supports_selection(model_list.selection_for(e, "chore"), list_name="build"))
+        if orb_bridge.on() else None
+    )
+    unsticker = model_list.first_available("build", allow=allow)
     if unsticker is None:
         return "unstick waits, every builder is blocked"
     msg = UNSTICK_BRIEF.replace("{repo}", repo).replace("{list}", lst)
