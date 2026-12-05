@@ -9,9 +9,30 @@ class Refused(RuntimeError):
     pass
 
 _NO_HINT = object()
+MERGED_EVENTS = frozenset(("merged", "merged_outside_lane", "partial_merged"))
+TERMINAL_STATUSES = frozenset(("completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"))
+_OWNER_PR = re.compile(r"^(?:check|fix|continue|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::|\s|$)")
+
+
+def _owner_pr(owner, repo):
+    m = _OWNER_PR.match(owner) if isinstance(owner, str) else None
+    return int(m[2]) if m and m[1].lower() == repo else None
+
+def _stale_reason(row, acq_seq, th_seq, merged_seq, ended_threads):
+    repo, data = row["repo"], row["data"]
+    cid = data["claim_id"]
+    acq = acq_seq.get(cid, -1)
+    pr = data.get("pr") if type(data.get("pr")) is int else _owner_pr(data["owner"], repo)
+    if merged_seq.get((repo, row["ticket"]), -1) > acq or (pr is not None and merged_seq.get((repo, pr), -1) > acq):
+        return "pr_merged"
+    thread = data.get("thread")
+    if (isinstance(thread, str) and thread and not data["owner"].lower().startswith("ticket:")
+            and ended_threads.get(thread, -1) > th_seq.get(cid, acq)):
+        return "thread_completed"
+    return None
 
 @contextmanager
-def _board(write=False, *, expire=False):
+def _board_rows(write=False, *, expire=False):
     try:
         root = Path(journal_dir())
         if write:
@@ -21,15 +42,35 @@ def _board(write=False, *, expire=False):
         except FileNotFoundError:
             if write:
                 raise
-            yield []
+            yield [], {}
             return
         try:
             fcntl.flock(fd, fcntl.LOCK_EX if write or expire else fcntl.LOCK_SH)
-            rows = []
+            rows, acq_seq, th_seq, th_val, merged_seq, ended_threads, seq = [], {}, {}, {}, {}, {}, 0
             for path in sorted(p for p in root.iterdir() if p.match("events-*.jsonl")):
                 with path.open(encoding="utf-8") as source:
                     fcntl.flock(source, fcntl.LOCK_SH)
-                    rows.extend(row for line in source if (row := json.loads(line)).get("event") == "claim")
+                    for line in source:
+                        row = json.loads(line)
+                        ev, data = row.get("event"), row.get("data")
+                        if ev == "claim":
+                            rows.append(row)
+                            if isinstance(data, dict) and isinstance(cid := data.get("claim_id"), str):
+                                if data.get("action") == "acquire":
+                                    acq_seq[cid] = th_seq[cid] = seq
+                                    th_val[cid] = data.get("thread")
+                                elif data.get("action") == "handover" and data.get("thread") != th_val.get(cid):
+                                    th_seq[cid], th_val[cid] = seq, data.get("thread")
+                        elif ev in MERGED_EVENTS and isinstance(row.get("repo"), str):
+                            repo_l = row["repo"].lower()
+                            for field in ("pr", "ticket"):
+                                if type(row.get(field)) is int:
+                                    merged_seq[(repo_l, row[field])] = seq
+                        elif ev in ("thread_ended", "attempt_ended") and isinstance(row.get("thread"), str):
+                            status = (data.get("status") or data.get("outcome")) if isinstance(data, dict) else None
+                            if status in TERMINAL_STATUSES:
+                                ended_threads[row["thread"]] = seq
+                        seq += 1
             if any(
                 not isinstance(r["repo"], str) or type(r["ticket"]) is not int
                 or not isinstance((d := r["data"])["claim_id"], str)
@@ -41,17 +82,23 @@ def _board(write=False, *, expire=False):
                 for r in rows
             ):
                 raise Refused("cannot read claims journal: invalid claim row")
+            stale = {r["data"]["claim_id"]: reason for r in _unreleased(rows)
+                     if (reason := _stale_reason(r, acq_seq, th_seq, merged_seq, ended_threads))}
             if expire:
                 now = time.time()
                 for row in _unreleased(rows):
-                    if row["data"]["expires_at"] <= now:
-                        data = {**row["data"], "action": "release", "reason": "lease_expired"}
-                        rows.append(_append(row["repo"], row["ticket"], **data))
-            yield rows
+                    if reason := stale.get(row["data"]["claim_id"]) or ("lease_expired" if row["data"]["expires_at"] <= now else None):
+                        rows.append(_append(row["repo"], row["ticket"], **{**row["data"], "action": "release", "reason": reason}))
+            yield rows, stale
         finally:
             os.close(fd)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Refused(f"cannot read claims journal: {exc}") from exc
+
+@contextmanager
+def _board(write=False, *, expire=False):
+    with _board_rows(write, expire=expire) as (rows, _):
+        yield rows
 
 def audit(ticket=None, *, include_expiry=False):
     """Return explicit board actions by default. Include lease releases for a full audit."""
@@ -113,22 +160,25 @@ def scope_paths(files):
     return _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
                        + (("::" + ",".join(sorted(_entry(path)[1]))) if _entry(path)[1] else "") for path in files})
 
-def claim(ticket, files, owner, lease_seconds, cost, *, preview=False):
+def claim(ticket, files, owner, lease_seconds, cost, *, preview=False, thread=None, pr=None):
     ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
     if ref["repo"] is None or type(lease_seconds) not in (int, float) or not 0 < lease_seconds <= 10**18:
         raise Refused("claim needs a ticket reference and a positive finite lease")
     paths = scope_paths(files)
     repo = ref["repo"]
-    with _board(not preview, expire=not preview) as rows:
+    with _board_rows(not preview, expire=not preview) as (rows, stale):
         history = [r for r in rows if r["repo"] == repo]
-        held_rows = live(history) if preview else _unreleased(history)
+        held_rows = [r for r in live(history) if r["data"]["claim_id"] not in stale] if preview else _unreleased(history)
         for row in (r for r in held_rows if r["ticket"] != ref["ticket"]):
             data = row["data"]
             for held in data["files"]:
                 if any(_overlap(path, held) for path in paths):
                     raise Refused(f"{held} held by {data['owner']} ({repo}#{row['ticket']})")
+        meta = {**({"thread": thread} if isinstance(thread, str) and thread else {}),
+                **({"pr": pr} if type(pr) is int and pr > 0 else {})}
         return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
-                                               files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds, cost=cost)
+                                               files=sorted(paths), owner=owner, expires_at=time.time() + lease_seconds,
+                                               cost=cost, **meta)
 
 def _change(action, claim_id=None, *, ticket=None, expected=None, **updates):
     with _board(True, expire=expected is None) as rows:
@@ -143,6 +193,14 @@ def _change(action, claim_id=None, *, ticket=None, expected=None, **updates):
         return [_append(r["repo"], r["ticket"], **{**r["data"], **updates, "action": action}) for r in found]
 
 release = functools.partial(_change, "release")
+
+def release_for_thread(thread=None, *, owner=None, reason="thread_completed"):
+    if not (isinstance(thread, str) and thread.strip()) and not (isinstance(owner, str) and owner.strip()):
+        return []
+    with _board(True, expire=True) as rows:
+        found = [r for r in _unreleased(rows) if (thread and r["data"].get("thread") == thread)
+                 or (owner and r["data"]["owner"] == owner)]
+        return [_append(r["repo"], r["ticket"], **{**r["data"], "action": "release", "reason": reason}) for r in found]
 
 def handover(claim_id, new_owner):
     return _change("handover", claim_id, owner=new_owner)
