@@ -958,7 +958,8 @@ _NEGATED_OUTCOME_RE = re.compile(
     r"|\bno\s+(?:orders?|refusals?|outcome)\s+(?:check|assertion|verification)\b)"
 )
 _CONDITIONAL_RE = re.compile(r"(?i)\b(?:if\s+(?:possible|available|needed|applicable|recorded\b|captured\b|real\b|time\s+permits)|when\s+available|optional(?:ly)?|best[-\s]+effort|nice\s+to\s+have)\b")
-_EMPIRICAL_CMD_RE = re.compile(r"(?:`[^`\n]+`|\b(?:python3?|pytest|node|npm|bash|sh|uv|cargo|go)\s+\S+)")
+_PLACEHOLDER_WAIVER_RE = re.compile(r"(?i)\b(?:tbd|todo|pending|to\s+follow|later|placeholder|n/a|none|unknown|wip)\b")
+_EMPIRICAL_CMD_RE = re.compile(r"(?:\b(?:python3?|pytest|node|npm|npx|pnpm|yarn|bash|sh|uv|cargo|go|make|ts-node|tsx|bun)\s+\S+|\./[A-Za-z0-9_./-]+)")
 _GOLDEN_RE = re.compile(r"(?i)\b(?:trading|order|recorded)[-\s]+golden[-\s]+path\b|\bgolden[-\s]+path\b")
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
@@ -978,11 +979,11 @@ def touches_trading_path(body, repo=None):
     files = _scope_in_paths(body)
     if not files and is_evidence_or_docs_only(body):
         return False
+    if (repo or "").rsplit("/", 1)[-1].lower() in TRADING_REPOS:
+        return any(TRADING_PATH_RE.search(f) for f in files) if (files and all(f.startswith("web/") for f in files)) else True
     proofs = proof_run.PROOF_LINE.findall(body) if not files else ()
     if proofs and all(p.strip().strip("`").strip().lower().startswith("none (prose)") for p in proofs):
         return False
-    if (repo or "").rsplit("/", 1)[-1].lower() in TRADING_REPOS:
-        return any(TRADING_PATH_RE.search(f) for f in files) if (files and all(f.startswith("web/") for f in files)) else True
     if repo in STRICT_SIZE_REPOS:
         return False
     return True if any(TRADING_PATH_RE.search(f) for f in files) else (None if not repo else False)
@@ -1005,19 +1006,22 @@ def _active_blocks(text):
     for block in blocks + ([" ".join(cur)] if cur else []):
         norm = " ".join(block.split())
         check = _LIVE_DISCLAIMER_RE.sub(" ", norm)
-        if norm and not _CONDITIONAL_RE.search(check) and not _NEGATED_REPLAY_RE.search(check) and not _NEGATED_OUTCOME_RE.search(check):
-            yield norm, [s.strip() for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm) if s.strip()]
+        if norm and not _NEGATED_REPLAY_RE.search(check) and not _NEGATED_OUTCOME_RE.search(check):
+            sents = [s.strip() for s in re.split(r"(?:[.!?;](?:\s+|$))+", norm) if s.strip() and not _CONDITIONAL_RE.search(_LIVE_DISCLAIMER_RE.sub(" ", s))]
+            if sents:
+                yield " ".join(sents), sents
 
 
 def _valid_trading_waiver(text):
     return any(_TRADING_WAIVER_TOPIC_RE.search(m.group(1)) and len(m.group(2).strip()) >= 15
+               and not _PLACEHOLDER_WAIVER_RE.search(m.group(2))
                and len(re.findall(r"[A-Za-z0-9]{2,}", m.group(2))) >= 3 for m in _TRADING_WAIVER_RE.finditer(text))
 
 
 def _has_recorded_e2e_clause(text):
-    req = (_REPLAY_ACTION_RE, _RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE, _ORDER_RE, _NAMED_REFUSAL_RE)
+    req = (_REPLAY_ACTION_RE, _RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE)
     return any(
-        all(p.search(norm) for p in req)
+        all(p.search(norm) for p in req) and (_ORDER_RE.search(norm) or _NAMED_REFUSAL_RE.search(norm))
         and not any(_SOLE_FIXTURE_RE.search(s) and _E2E_RE.search(s) for s in sents)
         and any(_REPLAY_ACTION_RE.search(s) and _RECORDED_RE.search(s) and _PROD_SHAPED_RE.search(s)
                 and _POST_INPUT_RE.search(s) and _E2E_RE.search(s) and not _SOLE_FIXTURE_RE.search(s) for s in sents)
@@ -1031,8 +1035,7 @@ def _has_empirical_replay_proof(text):
     return any(
         any((_RECORDED_RE.search(s) or _GOLDEN_RE.search(s)) and not _SOLE_FIXTURE_RE.search(s)
             and (_ORDER_RE.search(s) or _NAMED_REFUSAL_RE.search(s) or re.search(r"(?i)\brefusals?\b", s))
-            and (_EMPIRICAL_CMD_RE.search(s) or (_REPLAY_ACTION_RE.search(s) and _E2E_RE.search(s) and _POST_INPUT_RE.search(s)))
-            for s in sents)
+            and _EMPIRICAL_CMD_RE.search(s) for s in sents)
         for _, sents in _active_blocks(text)
     )
 

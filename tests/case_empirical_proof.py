@@ -306,17 +306,18 @@ class TradingPathReadinessTest(unittest.TestCase):
         self.assertIsNone(ticket.check_body(full_cfg, waived, [], repo="shyamsivakumar/alpha-agent"))
 
         item = "Run recorded production-shaped posts end to end to an order or named refusal."
+        emp_cmd = "`python3 scripts/replay.py data/recorded.jsonl` emits an order or named refusal."
         mixed = self._trading_body(
             "- `bot1/executor.js`",
             "- " + item,
-            item + " Run builder-written fixtures for boundary cases too.",
+            emp_cmd + " Run builder-written fixtures for boundary cases too.",
         )
         self.assertIsNone(ticket.trading_readiness_gap({}, mixed, repo="alpha-agent"))
 
         scoped = self._trading_body(
             "- `bot1/executor.js`",
             "- " + item,
-            item + " Use fixtures only for malformed inputs.",
+            emp_cmd + " Use fixtures only for malformed inputs.",
         )
         self.assertIsNone(ticket.trading_readiness_gap({}, scoped, repo="alpha-agent"))
 
@@ -467,6 +468,16 @@ class TradingPathReadinessTest(unittest.TestCase):
                 None,
                 "end to end",
             ),
+            (
+                "- Run unit tests.\n- Waiver: recorded posts — reason to follow after staging check.",
+                None,
+                "end to end",
+            ),
+            (
+                "- Replay recorded production posts end to end and assert an order.",
+                f"{LINE} Replay recorded posts end to end and assert an order (`note`).",
+                "recorded replay command",
+            ),
         ):
             with self.subTest(bad_acc=bad_acc, bad_emp=bad_emp):
                 b = ticket.fill_standing_instruction(
@@ -480,6 +491,9 @@ class TradingPathReadinessTest(unittest.TestCase):
             "- Run recorded production posts end to end. Assert an order or named refusal.",
             "- Run recorded production-shaped posts end to end to an order or named refusal, using synthetic fixtures for a separate control.",
             "- Run recorded production posts end to end to an order or named refusal without live order submission.",
+            "- Replay recorded production posts end to end and assert an order.",
+            "- Replay recorded production posts end to end and assert a named refusal.",
+            "- Replay recorded production posts end to end to an order or named refusal. Optionally archive logs.",
         ):
             with self.subTest(good_acc=good_acc):
                 b = ticket.fill_standing_instruction(
@@ -487,6 +501,9 @@ class TradingPathReadinessTest(unittest.TestCase):
                     self._trading_body("- `bot1/executor.js`: update", good_acc),
                 )
                 self.assertIsNone(ticket.check_body(full_cfg, b, [], repo="shyamsivakumar/alpha-agent"))
+        self.assertFalse(ticket._has_empirical_replay_proof("Replay recorded posts end to end and assert an order."))
+        prose_trading = self._trading_body("- update the executor stop logic", "- ok", proof_cmd="none (prose)")
+        self.assertTrue(ticket.touches_trading_path(prose_trading, repo="shyamsivakumar/alpha-agent"))
         ambiguous = self._trading_body("- `src/ingest.py`: parse alert", "- Unit tests.")
         self.assertIsNone(ticket.touches_trading_path(ambiguous, repo=None))
         self.assertIn("repository identity is required", ticket.trading_readiness_gap(full_cfg, ambiguous, repo=None))
