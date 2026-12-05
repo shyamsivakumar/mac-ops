@@ -59,7 +59,7 @@ def record_failed(repo, number, head, ledger) -> tuple[int | None, bool]:
     if state.get("head") == head or head in recorded:
         return max(raw_count, len(seen)), False
     recorded_count = max(raw_count, len(recorded)) + 1
-    if head in merge_fails:
+    if merge_fails:
         ledger[f"failed:{repo}#{number}:{head}"] = True
     ledger[_round_key(repo, number)] = {"count": recorded_count, "head": head}
-    return max(recorded_count, len(seen)), True
+    return max(recorded_count, len(seen | {head})), True
