@@ -22,6 +22,8 @@ import time
 from contextlib import closing
 
 TRUTHY = {"1", "true", "yes", "on"}
+FALSY = {"0", "false", "no", "off"}
+AMBIGUOUS_EXIT = re.compile(r"timed? out|connection (?:closed|reset)|broken pipe|unexpected eof", re.I)
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
 RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
@@ -50,6 +52,36 @@ class ThreadNotFound(OrbError): """Amp confirmed the thread does not exist."""
 def enabled(env=None):
     """Whether orb dispatch is on. Unset means off, so dispatch is unchanged."""
     return ((env if env is not None else os.environ).get("ORB_DISPATCH", "")).strip().lower() in TRUTHY
+
+def launch_recovery_on(env=None):
+    return ((env if env is not None else os.environ).get("ORB_LAUNCH_RECOVERY", "")).strip().lower() not in FALSY
+
+def extract_thread_id(result):
+    tid = result.get("threadId") if isinstance(result, dict) else None
+    if not isinstance(tid, str) or not re.fullmatch(r"T-[0-9A-Za-z-]+", tid):
+        raise OrbError("runner job has no registered thread")
+    return tid
+
+def format_launch_errors(failures):
+    if len(failures) <= 1: return failures[0][1] if failures else "amp --executor exited 1"
+    parsed = [(str(m).rsplit("/", 1)[-1], *msg.partition(": ")[::2]) for m, msg in failures]
+    head = parsed[0][1] if len({p for _, p, _ in parsed}) == 1 else "amp launch failed"
+    if len({d for _, _, d in parsed}) == 1:
+        names = ", ".join(m for m, _, _ in parsed)
+        return f"{head} ({names})" + (f": {parsed[0][2]}" if parsed[0][2] else "")
+    budget = max(16, max(32, 196 - len(head) - 2 - 3 * (len(parsed) - 1)) // len(parsed))
+    return f"{head}: " + " | ".join(f"{m}: {d or p}"[:budget].rstrip() for m, p, d in parsed)
+
+def _safe_stderr(err, args, limit=160):
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(err or "")).replace("\r", "\n").replace("\x00", "")
+    brief = str(args[args.index("-x") + 1]) if "-x" in args and args.index("-x") + 1 < len(args) else ""
+    for part in ({brief, brief.strip(), *(ln.strip() for ln in brief.splitlines() if len(ln.strip()) >= 6)} - {""}) if brief else ():
+        text = text.replace(part, "")
+    if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from coord_logs import redact
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in redact(text).splitlines() if ln.strip()]
+    if any(re.match(r"^(?:error|fatal):", ln, re.I) for ln in lines): lines = [ln for ln in lines if not re.match(r"^warning:", ln, re.I)]
+    return "; ".join(lines)[:limit].strip()
 
 def model_for(kind):
     """The model a job kind runs on. A gate never shares the builder's vendor."""
@@ -82,7 +114,10 @@ def _run(args, cwd=None, timeout=300):
             error_type = LaunchRefused
         else:
             error_type = OrbError
-        raise error_type(f"amp {args[0]} exited {done.returncode}")
+        detail = _safe_stderr(err, args) if args[0] == "--executor" and launch_recovery_on() else ""
+        exc = error_type(f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else ""))
+        exc.no_thread, exc.ambiguous = bool(no_thread and not is_ios_runner), bool(AMBIGUOUS_EXIT.search(err))
+        raise exc
     return done.stdout
 
 def final_text(export):
