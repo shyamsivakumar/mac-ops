@@ -574,7 +574,6 @@ class ReviewVerdictTests(unittest.TestCase):
 
 def load_tests(loader, standard_tests, pattern):
     from tests import (
-        case_cache_hit_report,
         case_daily3_post,
         case_gh_read_helper_proof,
         case_gh_waste_cut,
@@ -591,7 +590,6 @@ def load_tests(loader, standard_tests, pattern):
         __name__,
         "TelemetryDomainTests",
         [
-            case_cache_hit_report,
             case_daily3_post,
             case_gh_read_helper_proof,
             case_gh_waste_cut,

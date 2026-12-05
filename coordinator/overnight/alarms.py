@@ -257,7 +257,8 @@ def board_update(target, alarm_id, action, item=None, attempts=5, create=False):
 
 OWNER_IDS = re.compile(
     r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch|partial-mac-ops-\d+-\d+"
-    r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest")
+    r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest"
+    r"|learner-fast-speed|lane-fix-idle-.+|lane-repo-access-.+")
 
 
 OWNER_SESSION = "t1j"
@@ -313,7 +314,8 @@ def route_update(decisions, alarm_id, action, item=None):
     target = board_for(decisions, alarm_id)
     if target == Path(decisions):
         return board_update(decisions, alarm_id, action, item)
-    owned = {"owner": OWNER_SESSION, **item} if item else item
+    owned = ({**item, "owner": OWNER_SESSION} if item.get("owner") in (None, "", "shyam")
+             else {"owner": OWNER_SESSION, **item}) if item else item
     on_target = action != "raise" and _has_alarm(target, alarm_id)
     with _track(("raise",) if action == "raise" and _has_alarm(decisions, alarm_id) else ()):
         if board_update(target, alarm_id, action, owned, create=True) != "wrote":

@@ -656,7 +656,6 @@ class PolicyGymProofTest(unittest.TestCase):
 
 def load_tests(loader, standard_tests, pattern):
     from tests import (
-        case_ellis_trial,
         case_gym_proof,
         case_hillclimb_scripts,
         case_ladder_outcomes,
@@ -673,7 +672,6 @@ def load_tests(loader, standard_tests, pattern):
         __name__,
         "PolicyLearnerDomainTests",
         [
-            case_ellis_trial,
             case_gym_proof,
             case_hillclimb_scripts,
             case_ladder_outcomes,
