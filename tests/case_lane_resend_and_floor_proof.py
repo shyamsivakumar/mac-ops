@@ -26,13 +26,18 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.lane = lane = load_lane()
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.queue = Path(temp.name) / "queue.json"
+        self.temp_dir = Path(temp.name)
+        self.queue = self.temp_dir / "queue.json"
         self.queue.write_text('{"items": []}')
+        self.decisions = self.temp_dir / "decisions.json"
+        self.decisions.write_text('{"items": []}')
+        self.owner_board = self.temp_dir / "mac-ops-owner.json"
         self.prs, self.launches, self.receipts, self.threads = {}, [], {}, {}
         self.ledger = {}
         self.page = {"threads": [], "total": 0}
         self.snapshot = {"repos": {}, "tickets": []}
         self.replace(lane, "QUEUE", new=str(self.queue))
+        self.replace(lane, "DECISIONS_PATH", new=str(self.decisions))
         self.replace(lane, "CFG", new={REPO: {"key": "AT", "projectId": "alpha"},
                                       SRW: {"key": "SRW", "projectId": "srw"}})
         self.replace(lane, "LANE_REPOS", new=[REPO, SRW])
@@ -43,18 +48,21 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.replace(lane, "branch_on_origin", return_value=True)
         self.replace(lane, "gate_verdict", return_value=("FAIL", None, "Major: fix fixture\nVERDICT: FAIL"))
         self.replace(lane, "fail_size", return_value="ok")
+        self.real_prereview_findings = lane.prereview_findings
         self.replace(lane, "prereview_findings", return_value=None)
         self.replace(lane, "stall_receipts", side_effect=self.receipts.copy)
         self.replace(lane, "run", side_effect=self.queue_start)
         self.replace(lane, "t3", side_effect=self.thread_read)
         self.events = self.replace(lane.journal, "emit")
-        self.card = self.replace(lane, "publish_decision", return_value="wrote")
         self.replace(lane.model_list, "in_order", return_value=MODELS)
         self.blocked = self.replace(lane.model_list, "blocked_identities", return_value=set())
         for name in ("watchdog", "drift_ff", "settle_merged_prs", "settle_idle_completed", "busy",
                      "recover_dead_runs", "check_experiments", "check_verify_fixes", "stall_markers", "start_next", "unstick"):
             self.replace(lane, name, return_value={} if name == "stall_markers" else "")
         self.replace(lane, "board_snapshot", return_value=self.snapshot)
+
+    def board_items(self, path):
+        return json.loads(path.read_text())["items"] if path.exists() else []
 
     def pr(self, number, repo=REPO, age=1, **fields):
         row = {"number": number, "state": "OPEN", "isDraft": False, "headRefOid": HEAD,
@@ -103,14 +111,18 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.lane.act_on_pr(REPO, 20, self.ledger)
         self.launched(retry, "retry", "running")
         self.lane.act_on_pr(REPO, 20, self.ledger)
-        self.card.assert_not_called()
+        self.assertEqual(self.board_items(self.owner_board), [])
         self.threads["retry"]["status"] = "interrupted"
         for _ in range(2):
             self.lane.act_on_pr(REPO, 20, self.ledger)
         self.assertEqual(len(self.launches), 2)
-        self.card.assert_called_once()
-        self.assertIn(HEAD[:8], self.card.call_args.args[0]["title"])
-        self.assertEqual([e.args[0] for e in self.events.call_args_list], ["fix_sent", "fix_resent", "fix_idle"])
+        self.assertEqual(self.board_items(self.decisions), [])
+        card, = self.board_items(self.owner_board)
+        self.assertEqual(card["id"], "lane-fix-idle-AT-20")
+        self.assertEqual(card["owner"], self.lane.alarms.OWNER_SESSION)
+        self.assertIn(HEAD[:8], card["title"])
+        self.assertEqual([e.args[0] for e in self.events.call_args_list if e.args[1] == "lane"],
+                         ["fix_sent", "fix_resent", "fix_idle"])
 
     def test_retry_waits_for_a_different_model_and_a_queued_continuation(self):
         self.pr(20)
@@ -184,7 +196,10 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.queue.write_text('{"items": [], "failed": [{"id": 1}]}')
         for _ in range(2):
             self.lane.act_on_pr(REPO, 20, self.ledger)
-        self.card.assert_called_once()
+        self.assertEqual(self.board_items(self.decisions), [])
+        card, = self.board_items(self.owner_board)
+        self.assertEqual(card["id"], "lane-fix-idle-AT-20")
+        self.assertEqual(card["owner"], self.lane.alarms.OWNER_SESSION)
         self.assertEqual(len(self.launches), 1)
 
     def test_cleared_conflict_on_same_head_is_skipped(self):
@@ -225,6 +240,206 @@ class LaneResendAndFloorProof(unittest.TestCase):
         self.lane.t3.side_effect = list_after_push
         self.assertIn("PR head or draft status changed", self.run_pass())
         self.assertEqual(self.launches, [])
+
+    def test_repo_access_failure_skips_fixer_and_alerts_owner_once_per_head(self):
+        cases = (
+            f"Critical: gh pr diff 20 -R {REPO} failed with HTTP 403\nVERDICT: FAIL",
+            "Critical: gh pr diff 20\nHTTP 403\nVERDICT: FAIL",
+            "Critical: gh: Bad credentials (HTTP 401)\nVERDICT: FAIL",
+            f"Critical: gh api repos/{REPO}/pulls/20 returned 404\nVERDICT: FAIL",
+            "Critical: cannot read the repository diff\nVERDICT: FAIL",
+            "Critical: remote: Repository not found.\nVERDICT: FAIL",
+            "Critical: fatal: could not read Username for 'https://github.com'\nVERDICT: FAIL",
+            "Critical: Permission denied on the repo origin\nVERDICT: FAIL",
+            "gh: Could not resolve to a Repository with the name org/proj\nVERDICT: FAIL",
+            "GraphQL: Could not resolve to a Repository with the name 'org/proj'\nVERDICT: FAIL",
+        )
+        for report in cases:
+            with self.subTest(report=report.splitlines()[0]):
+                self.pr(20)
+                self.ledger.clear()
+                self.launches.clear()
+                self.events.reset_mock()
+                self.owner_board.unlink(missing_ok=True)
+                self.lane.gate_verdict.return_value = ("FAIL", None, report)
+                first = self.lane.act_on_pr(REPO, 20, self.ledger)
+                second = self.lane.act_on_pr(REPO, 20, self.ledger)
+                self.assertIn("blocked by GitHub repo-access failure", first)
+                self.assertIn("blocked by GitHub repo-access failure", second)
+                self.assertEqual(self.launches, [])
+                self.assertEqual(self.board_items(self.decisions), [])
+                card, = self.board_items(self.owner_board)
+                self.assertEqual(card["id"], "lane-repo-access-AT-20")
+                self.assertEqual(card["owner"], self.lane.alarms.OWNER_SESSION)
+                blocked = [e for e in self.events.call_args_list if e.args[0] == "repo_access_blocked"]
+                self.assertEqual(len(blocked), 1)
+
+    def test_code_finding_mentioning_http_403_or_404_still_spawns_fixer(self):
+        import lane_fix
+        self.assertIsNone(lane_fix._repo_access_failure("gh pr diff 403 succeeded"))
+        self.assertIsNone(lane_fix._repo_access_failure("Major: handler mishandles repository not found"))
+        cases = (
+            "Major: src/api/handler.py returns 404 instead of 403 when missing.\nVERDICT: FAIL",
+            "Major: GitHub webhook handler returns 404 on valid input\nVERDICT: FAIL",
+            "Critical: gh pr diff 20 timed out\nVERDICT: FAIL",
+            "Critical: could not fetch the PR because the connection timed out\nVERDICT: FAIL",
+            "Major: coordinator/bin/coordq:1148 drops the review when gh api returns HTTP 403 instead of retrying.\nVERDICT: FAIL",
+            "gh pr diff 403 succeeded\nVERDICT: FAIL",
+            "Major: handler mishandles repository not found\nVERDICT: FAIL",
+        )
+        for report in cases:
+            with self.subTest(report=report.splitlines()[0]):
+                self.pr(20)
+                self.ledger.clear()
+                self.launches.clear()
+                self.owner_board.unlink(missing_ok=True)
+                self.lane.gate_verdict.return_value = ("FAIL", None, report)
+                result = self.lane.act_on_pr(REPO, 20, self.ledger)
+                self.assertIn("queued #1", result)
+                self.assertEqual(len(self.launches), 1)
+                self.assertEqual(self.board_items(self.owner_board), [])
+
+    def test_repo_access_owner_alert_failure_is_distinct_and_retries(self):
+        self.pr(20)
+        self.lane.gate_verdict.return_value = ("FAIL", None, "Critical: gh: Bad credentials (HTTP 401)\nVERDICT: FAIL")
+        real_publish = self.lane.publish_decision
+        statuses = iter(["failed"])
+        with patch.object(self.lane, "publish_decision",
+                          side_effect=lambda item, **kw: next(statuses, None) or real_publish(item, **kw)):
+            first = self.lane.act_on_pr(REPO, 20, self.ledger)
+            self.assertIn("owner alert failed", first)
+            self.assertEqual(self.launches, [])
+            self.assertNotIn(f"repo-access:{REPO}#20", self.ledger)
+            failed_ev = [e for e in self.events.call_args_list if e.args[0] == "repo_access_alert_failed"]
+            self.assertEqual(len(failed_ev), 1)
+            self.assertEqual(self.board_items(self.owner_board), [])
+            second = self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertIn("blocked by GitHub repo-access failure", second)
+        self.assertNotIn("owner alert failed", second)
+        self.assertEqual(self.ledger[f"repo-access:{REPO}#20"], HEAD)
+        card, = self.board_items(self.owner_board)
+        self.assertEqual(card["id"], "lane-repo-access-AT-20")
+
+    def test_repo_access_recovery_clears_stale_owner_card_and_ledger(self):
+        import lane_fix
+        self.pr(20)
+        self.lane.gate_verdict.return_value = ("FAIL", None, "Critical: gh pr diff 20\nHTTP 403\nVERDICT: FAIL")
+        self.assertIn("blocked by GitHub repo-access failure", self.lane.act_on_pr(REPO, 20, self.ledger))
+        self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+        self.assertEqual(self.ledger[f"repo-access:{REPO}#20"], HEAD)
+        for empty_reply in ("", "   \n", None, 123, {}):
+            with self.subTest(empty_reply=repr(empty_reply)):
+                self.assertIsNone(lane_fix._block_repo_access(
+                    REPO, 20, HEAD, empty_reply, self.ledger, self.lane.publish_decision,
+                    self.lane.withdraw_decision, self.lane.CFG, False, self.lane.journal_event,
+                ))
+                self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+                self.assertEqual(self.ledger[f"repo-access:{REPO}#20"], HEAD)
+        self.lane.gate_verdict.return_value = ("FAIL", None, "Major: fix null check in parser.py\nVERDICT: FAIL")
+        result = self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertIn("queued #1", result)
+        self.assertEqual(len(self.launches), 1)
+        self.assertEqual(self.board_items(self.owner_board), [])
+        self.assertNotIn(f"repo-access:{REPO}#20", self.ledger)
+        self.ledger.clear()
+        self.lane.gate_verdict.return_value = ("FAIL", None, "Critical: gh pr diff 20\nHTTP 403\nVERDICT: FAIL")
+        self.lane.act_on_pr(REPO, 20, self.ledger)
+        self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+        self.ledger[f"roundcap:{REPO}#20"] = {"repo": REPO, "pr": 20, "head": HEAD}
+        for bad_snap in (None, {}, {"repos": None}, {"repos": {REPO: {}}}, {"repos": {REPO: {"prs": None}}}):
+            self.lane.prune_round_caps(bad_snap, self.ledger)
+            self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+            self.assertIn(f"roundcap:{REPO}#20", self.ledger)
+        for foreign_pass in (
+            f"journal-verdict:T-gate:{HEAD}:PASS",
+            f"merge-pass:{REPO}#99:{HEAD}:T-gate",
+            f"merge-pass:{SRW}#20:{HEAD}:T-gate",
+            f"merge-pass:{REPO}#20:{'b' * 40}:T-gate",
+        ):
+            self.ledger[foreign_pass] = True
+            self.lane.prune_round_caps(self.lane.SNAPSHOT, self.ledger)
+            self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+            self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+        self.ledger[f"merge-pass:{REPO}#20:{HEAD}:T-gate"] = "done"
+        self.lane.prune_round_caps(self.lane.SNAPSHOT, self.ledger)
+        self.assertEqual(self.board_items(self.owner_board), [])
+        self.assertNotIn(f"repo-access:{REPO}#20", self.ledger)
+
+    def test_prereview_findings_verdict_retryable_clear_and_malformed_receipts(self):
+        self.pr(20)
+        self.lane.gate_verdict.return_value = ("FAIL", None, "gh: Could not resolve to a Repository with the name org/proj\nVERDICT: FAIL")
+        self.assertIn("blocked by GitHub repo-access failure", self.lane.act_on_pr(REPO, 20, self.ledger))
+        self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+        receipts_path = self.temp_dir / "receipts.json"
+        sent = f"prereview-fix:{REPO}#20:{HEAD}"
+        pr_key = f"prereview:{REPO}#20:{HEAD}"
+        with patch.object(self.lane, "RECEIPTS", str(receipts_path)), \
+             patch.object(self.lane, "gate_in_flight", return_value=False):
+            receipts_path.write_text("{not valid json")
+            self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+            with patch.object(self.lane, "RECEIPTS", str(self.temp_dir)):
+                self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+            receipts_path.write_text(json.dumps({pr_key: "T-pre"}))
+            for mixed in (
+                "PREREVIEW: CLEAN\n1. bug\nPREREVIEW: FINDINGS",
+                "PREREVIEW: FINDINGS\nPREREVIEW: CLEAN",
+                "PREREVIEW: CLEAN\nstill broken",
+            ):
+                self.ledger.pop(sent, None)
+                with patch.object(self.lane, "last_reply", return_value=mixed):
+                    self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+                self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+                self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+            self.ledger.pop(sent, None)
+            real_withdraw = self.lane.withdraw_decision
+            outcomes = iter(["failed"])
+            with patch.object(self.lane, "last_reply", return_value="Looks good.\nPREREVIEW: CLEAN"), \
+                 patch.object(self.lane, "withdraw_decision",
+                              side_effect=lambda card_id: next(outcomes, None) or real_withdraw(card_id)):
+                self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+                self.assertNotIn(sent, self.ledger)
+                self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+                self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+                self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+            self.assertEqual(self.ledger[sent], "clean")
+            self.assertNotIn(f"repo-access:{REPO}#20", self.ledger)
+            self.assertEqual(self.board_items(self.owner_board), [])
+
+    def test_repo_access_and_prereview_edge_cases(self):
+        self.pr(20)
+        self.lane.gate_verdict.return_value = ("FAIL", None, f"Critical: gh api repos/{SRW}/pulls/20 returned 404\nVERDICT: FAIL")
+        self.assertIn("queued #1", self.lane.act_on_pr(REPO, 20, self.ledger))
+        self.assertEqual(self.board_items(self.owner_board), [])
+        self.ledger[f"repo-access:{REPO}#20"] = HEAD
+        self.ledger[f"roundcap:{REPO}#20"] = {"repo": REPO, "pr": 20, "head": HEAD}
+        for bad_prs in ([{}], [{"number": "20"}], [{"number": True}], [{"number": n} for n in range(200)]):
+            self.lane.prune_round_caps({"repos": {REPO: {"prs": bad_prs}}}, self.ledger)
+            self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+            self.assertIn(f"roundcap:{REPO}#20", self.ledger)
+        self.lane.retry_idle_fixer(REPO, 20, HEAD, "generic reminder", self.ledger, f"fix:{REPO}#20:{HEAD}", {})
+        self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+        receipts_path = self.temp_dir / "receipts.json"
+        pr_key = f"prereview:{REPO}#20:{HEAD}"
+        with patch.object(self.lane, "RECEIPTS", str(receipts_path)), \
+             patch.object(self.lane, "gate_in_flight", return_value=False):
+            for payload in ("[]", json.dumps({pr_key: 123})):
+                self.ledger.pop(f"prereview-fix:{REPO}#20:{HEAD}", None)
+                self.events.reset_mock()
+                receipts_path.write_text(payload)
+                self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+                self.assertTrue(any(e.args[0] == "prereview_skipped" for e in self.events.call_args_list))
+            receipts_path.write_text(json.dumps({pr_key: "T-pre"}))
+            self.ledger.pop(f"prereview-fix:{REPO}#20:{HEAD}", None)
+            self.events.reset_mock()
+            with patch.object(self.lane, "last_reply", return_value="PREREVIEW: FINDINGS"):
+                self.assertIsNone(self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger))
+            self.assertTrue(any(e.args[0] == "prereview_skipped" for e in self.events.call_args_list))
+            self.ledger.pop(f"prereview-fix:{REPO}#20:{HEAD}", None)
+            self.ledger.pop(f"repo-access:{REPO}#20", None)
+            long_reply = f"Critical: gh pr diff 20 -R {REPO} failed with HTTP 403\n" + ("x" * 7000) + "\nPREREVIEW: FINDINGS"
+            with patch.object(self.lane, "last_reply", return_value=long_reply):
+                blocked = self.real_prereview_findings(REPO, 20, HEAD, "", "builder", "proof", self.ledger)
+            self.assertIn("blocked by GitHub repo-access failure", blocked)
 
 
 if __name__ == "__main__":
