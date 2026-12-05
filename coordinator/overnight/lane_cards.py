@@ -7,13 +7,12 @@ from typing import TYPE_CHECKING
 
 _KEEP_DESIGN_NOTE = ContextVar("lane_keep_design_note", default=None)
 
-
 def _decisions_path(configured, default=None):
     live = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
-    if configured != live and configured != default:
+    if str(configured) != live:
         return configured
-    base = os.environ.get("COORDINATOR_DECISIONS") or (default if configured == live and default else configured)
-    if base == live and (iso := os.environ.get("COORDINATOR_TEST_ISOLATION_DIR")):
+    base = (default if default and str(default) != live else None) or os.environ.get("COORDINATOR_DECISIONS") or live
+    if str(base) == live and (iso := os.environ.get("COORDINATOR_TEST_ISOLATION_DIR")):
         path = Path(iso) / "decisions.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():

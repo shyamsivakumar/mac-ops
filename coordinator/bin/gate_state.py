@@ -9,27 +9,13 @@ def _round_key(repo, number):
 
 def _merge_fail_heads(repo, number, ledger):
     prefix = f"merge-pass:{repo}#{number}:"
-    heads = set()
-    for key, value in ledger.items():
-        if value != "FAIL" or not key.startswith(prefix):
-            continue
-        head = key[len(prefix):].split(":", 1)[0]
-        if head:
-            heads.add(head)
-    return heads
-
+    return {h for k, v in ledger.items() if v == "FAIL" and k.startswith(prefix) and (h := k[len(prefix):].split(":", 1)[0])}
 
 def _tagged_heads(repo, number, ledger, *tags):
-    heads = set()
-    for tag in tags:
-        prefix = f"{tag}:{repo}#{number}:"
-        heads.update(key[len(prefix):] for key in ledger if key.startswith(prefix) and key[len(prefix):])
-    return heads
-
+    return {k[len(p):] for t in tags for p in (f"{t}:{repo}#{number}:",) for k in ledger if k.startswith(p) and k[len(p):]}
 
 def _failed_heads(repo, number, ledger):
     return _tagged_heads(repo, number, ledger, "fix", "failed") | _merge_fail_heads(repo, number, ledger)
-
 
 def failed_reviews(repo, number, ledger):
     state = ledger.get(_round_key(repo, number), {"count": 0})
@@ -53,13 +39,14 @@ def record_failed(repo, number, head, ledger) -> tuple[int | None, bool]:
     raw_count = state.get("count") if isinstance(state, dict) else None
     if type(raw_count) is not int or raw_count < 0:
         return None, False
-    recorded = _tagged_heads(repo, number, ledger, "fix", "failed")
-    merge_fails = _merge_fail_heads(repo, number, ledger)
+    recorded, merge_fails = _tagged_heads(repo, number, ledger, "fix", "failed"), _merge_fail_heads(repo, number, ledger)
     seen = recorded | merge_fails
+    before = max(raw_count, len(seen))
     if state.get("head") == head or head in recorded:
-        return max(raw_count, len(seen)), False
+        return before, False
     recorded_count = max(raw_count, len(recorded)) + 1
     if merge_fails:
         ledger[f"failed:{repo}#{number}:{head}"] = True
     ledger[_round_key(repo, number)] = {"count": recorded_count, "head": head}
-    return max(recorded_count, len(seen | {head})), True
+    after = max(recorded_count, len(seen | {head}))
+    return after, after > before or (raw_count == 0 and after >= GATE_ROUND_CAP)

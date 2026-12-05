@@ -131,6 +131,16 @@ class DecisionsBoardTests(unittest.TestCase):
                                      ["design-note-shyamsivakumar-alpha-agent-717"])
                     self.assertTrue(lane.clear_gate_round_decision(repo, 717, {}))
                     self.assertEqual(json.loads(env_board.read_text())["items"], [])
+                patched = Path(scratch) / "patched-decisions.json"
+                patched.write_text('{"items": []}\n')
+                with patch.object(lane, "DECISIONS_PATH", str(patched)), \
+                        patch.object(lane.alarms, "DECISIONS_PATH", str(patched)), \
+                        patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(env_board),
+                                                "COORDINATOR_TEST_ISOLATION_DIR": str(iso)}, clear=False):
+                    lane.gate_round_decision(repo, 718, head, {f"rounds:{repo}#718": {"count": 3, "head": head}})
+                    self.assertEqual([i["id"] for i in json.loads(patched.read_text())["items"]],
+                                     ["design-note-shyamsivakumar-alpha-agent-718"])
+                    self.assertEqual(json.loads(env_board.read_text())["items"], [])
 
 
 class LedgerTests(unittest.TestCase):

@@ -4435,27 +4435,20 @@ def _gate_request_target(request_id):
     match = _GATE_REQ_RE.match(str(request_id or ""))
     return (match.group(1), int(match.group(2)), match.group(3)) if match else None
 
-
 def _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
     grant = rounds.get(f"round-cap-extension:{repo}#{number}") if isinstance(rounds, dict) else None
-    return bool(
-        count == gate_rounds.GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
-        and failed_head and failed_head != head and grant.get("base")
-        and grant.get("from") == failed_head and grant.get("head") == head
-        and grant.get("base") == base
-    )
-
+    return bool(count == gate_rounds.GATE_ROUND_CAP and isinstance(grant, dict) and isinstance(failed_head, str)
+                and failed_head and failed_head != head and grant.get("base")
+                and grant.get("from") == failed_head and grant.get("head") == head and grant.get("base") == base)
 
 def _explicit_round_cap_refusal(repo, number, head, pr=None, rounds=None):
     """Refusal reason when an explicit gate launch exceeds the 3-round convergence cap."""
     rounds = lane_ledger() if rounds is None else rounds
     count, failed_head = gate_rounds.failed_reviews(repo, number, rounds)
+    cap = gate_rounds.GATE_ROUND_CAP
     if count is None:
-        return (f"{repo}#{number} is at the {gate_rounds.GATE_ROUND_CAP}-round gate cap "
-                "(round count unreadable); bring a design note to the Coordinator")
-    if count < gate_rounds.GATE_ROUND_CAP:
-        return None
-    if pr is not None and cap_waived(pr):
+        return f"{repo}#{number} is at the {cap}-round gate cap (round count unreadable); bring a design note to the Coordinator"
+    if count < cap or (pr is not None and cap_waived(pr)):
         return None
     if pr is None:
         try:
@@ -4464,18 +4457,14 @@ def _explicit_round_cap_refusal(repo, number, head, pr=None, rounds=None):
         except (GhReadError, ValueError, OSError, subprocess.TimeoutExpired, gh_gateway.ApiBudgetExhausted):
             pr = None
         if not isinstance(pr, dict):
-            return (f"{repo}#{number} reached the {gate_rounds.GATE_ROUND_CAP}-round gate cap "
-                    f"({count} failed reviews; waiver check unavailable); stop and bring a design note "
-                    "to the Coordinator instead of a 4th findings review")
+            return f"{repo}#{number} reached the {cap}-round gate cap ({count} failed reviews; waiver check unavailable); stop and bring a design note to the Coordinator instead of a 4th findings review"
         if cap_waived(pr):
             return None
     base = pr["base"].get("ref") if isinstance(pr, dict) and isinstance(pr.get("base"), dict) else None
     pr_head = pr["head"].get("sha") if isinstance(pr, dict) and isinstance(pr.get("head"), dict) else None
     if (pr_head is None or pr_head == head) and _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
         return None
-    return (f"{repo}#{number} reached the {gate_rounds.GATE_ROUND_CAP}-round gate cap "
-            f"({count} failed reviews); stop and bring a design note to the Coordinator "
-            f"instead of a 4th findings review (add {KEEP_FIXING_LABEL} to waive)")
+    return f"{repo}#{number} reached the {cap}-round gate cap ({count} failed reviews); stop and bring a design note to the Coordinator instead of a 4th findings review (add {KEEP_FIXING_LABEL} to waive)"
 
 
 def escalation_decision_ids(comments, login):
