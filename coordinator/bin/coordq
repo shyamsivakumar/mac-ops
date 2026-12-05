@@ -211,6 +211,13 @@ def launch_events(requests):
             and isinstance(row.get("attempt"), str) and row["attempt"] in requests}
 
 
+def _release_thread_claims(thread):
+    try:
+        claims.release_for_thread(thread, reason="thread_completed")
+    except claims.Refused as exc:
+        log(f"claims: {exc}")
+
+
 def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
     path = Path(os.environ.get("T3_STATE_DB") or "~/.t3/userdata/statev2.sqlite").expanduser().absolute()
     cursor = queue.get("t3EndSequence")
@@ -259,6 +266,8 @@ def reconcile_thread_ends(queue, active, attempts, on_thread_ended):
                 t3_call, log, seen, active, (thread, run, model, projects[project], kind, request, seconds, worktree, before, after),
                 lambda: can_send and len(active) < cap() and not kill_switch_on() and not dispatch_stopped()):
             break
+        if thread not in active and kind != "ticket":
+            _release_thread_claims(thread)
         queue["t3EndSequence"] = seq
     return queue.get("t3EndSequence") != cursor
 
@@ -300,7 +309,7 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             continue
         thread = record.get("thread") or LAST_ACTIVE_REQUESTS.get(key)
         receipt = statuses.get((key, record["fields"].get("head"))) if record.get("runnerJob") else None
-        status = receipt or statuses.get(record.get("run") if record.get("send") else thread)
+        status = receipt or statuses.get(record.get("run") or thread)
         if record.get("transport") and record["fields"]["item"] in waiting:
             continue
         if record.get("claim") and (record["fields"]["item"] in waiting or status not in TERMINAL_STATUSES
@@ -322,7 +331,7 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
         outcome = status
         if outcome is None and record.get("rejected") and key not in queued and (record.get("send") or not thread):
             outcome = "failed"
-        if (not receipt and not record.get("send") and thread in active) or outcome not in TERMINAL_STATUSES:
+        if (not receipt and (not record.get("send") or not record.get("run")) and thread in active) or outcome not in TERMINAL_STATUSES:
             continue
         record.update(outcome=outcome, seconds=max(0, time.time() - record["fields"]["started"]))
         if receipt:
@@ -349,11 +358,13 @@ def reconcile_launch_attempts(queue, active, statuses, snapshot):
             continue
         if record.get("claim"):
             try:
-                claims.release(record["claim"])
+                claims.release(record["claim"], reason="thread_completed")
             except claims.Refused as exc:
                 if not str(exc).startswith("no live claim with ID "):
                     log(f"claims: {exc}")
                     continue
+        elif record.get("thread") and not key.lower().startswith("ticket:"):
+            _release_thread_claims(record["thread"])
         del attempts[key]
         changed = True
     return changed
@@ -1598,7 +1609,7 @@ def launch_statuses(queue, live_ids, known=()):
             continue
         thread = record.get("thread")
         run_id = record.get("run")
-        if not thread or record.get("outcome") or record.get("send") and not run_id:
+        if not thread or record.get("outcome"):
             continue
         if not run_id and (thread in live_ids or thread in known or thread in statuses):
             continue
@@ -1649,6 +1660,8 @@ def reconcile_reservations(queue, active, statuses=None, snapshot=None, attempt_
             log(f"released reservation #{key}: thread {thread} is {known[thread]}")
             journal.emit("thread_ended", "coordq", item=int(key.split(":")[0]), thread=thread,
                          status=known[thread])
+            if thread:
+                _release_thread_claims(thread)
         reserved.pop(key)
         threads.pop(key, None)
         queue.get("reservedClass", {}).pop(key, None)
@@ -1927,11 +1940,13 @@ def _drain_loop(q_lock):
                 held = next((r["data"] for r in claims.live() if (r["repo"], r["ticket"]) == (repo.lower(), number)), None)
                 if held and held["owner"] != owner:
                     raise claims.Refused(f"{ref} held by {held['owner']}")
+                holder = started_thread(queue, item, "") or None
                 if held:
                     expiry = time.time() + RESERVATION_TIMEOUT
-                    claim = claims._change("handover", held["claim_id"], expires_at=expiry)[0]["data"]
+                    updates = {"expires_at": expiry, "pr": number, **({"thread": holder} if holder else {})}
+                    claim = claims._change("handover", held["claim_id"], **updates)[0]["data"]
                 else:
-                    claim = claims.claim(ref, files, owner, RESERVATION_TIMEOUT, None)["data"]
+                    claim = claims.claim(ref, files, owner, RESERVATION_TIMEOUT, None, pr=number, thread=holder)["data"]
             except claims.Refused as exc:
                 item.update(attempts=MAX_ATTEMPTS, last_error=f"claims: {exc}")
                 save(queue)
@@ -2096,6 +2111,11 @@ def _drain_loop(q_lock):
                 log(f"reservation #{reservation} retained: {e}")
         if code == 0:
             started_id = started_thread(queue, item, reservation)
+            if claim and started_id and claim.get("thread") != started_id:
+                try:
+                    claims._change("handover", claim["claim_id"], thread=started_id)
+                except claims.Refused as exc:
+                    log(f"claims: {exc}")
             if item["tool"] == "t3_thread_launch":
                 ident = model_list.identity(steps[-1]["args"].get("modelSelection"))
                 if ident and started_id:
