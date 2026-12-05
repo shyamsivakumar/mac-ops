@@ -394,7 +394,7 @@ def _save_native(job, project, title, native):
     try: remember(job, project, title, native=native)
     except (OSError, orb.OrbError): remember(job, project, title, native=native, receipt=True)
 
-def start_runner_job(job, request, args, model, root, repo, selection, *, reclaim_unregistered=False, local_if_absent=False):
+def start_runner_job(job, request, args, model, root, repo, selection, *, reclaim_unregistered=False, local_if_absent=False, claim_local_on_quota=False):
     project, title = args.get("projectId"), args.get("title")
     fields = dict(instance=selection.get("instanceId"), selection_model=selection.get("model"))
     native = None
@@ -428,7 +428,7 @@ def start_runner_job(job, request, args, model, root, repo, selection, *, reclai
                 tok = orb._LAUNCH_TAG.set(orb.job_tag(job) if job and orb.launch_recovery_on() else None)
                 try: result = orb.launch(str(args.get("message", "")), model, root, **({"repo": repo} if repo else {}))
                 except orb.QuotaRefused:
-                    if job: remember(job, project, title, "local")
+                    if job: remember(job, project, title, "local" if claim_local_on_quota else "retryable")
                     raise
                 except orb.LaunchRefused:
                     if job: remember(job, project, title, "retryable")
@@ -762,7 +762,7 @@ def _launch_with_fallback(managed, request, args, model, sel, root, repo, list_n
     eff_list = list_name or ("review" if is_review else "fix" if args.get("taskType") == "fix" else "build")
     failures = []
     for idx, (cand_model, cand_sel) in enumerate(_fallback_candidates(model, sel, eff_list, args.get("taskType"), is_review)):
-        try: return start_runner_job(managed, request, args, cand_model, root, repo, cand_sel, reclaim_unregistered=reclaim and idx == 0)
+        try: return start_runner_job(managed, request, args, cand_model, root, repo, cand_sel, reclaim_unregistered=reclaim and idx == 0, claim_local_on_quota=True)
         except orb.QuotaRefused as error:
             _record_orb_quota_cooldown(error, settings, request=request, repo=repo)
             return None
