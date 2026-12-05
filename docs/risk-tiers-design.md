@@ -125,7 +125,6 @@ Gate code:
 
 - `coordinator/bin/gate_policy.py`
 - `coordinator/bin/gate_bar.py`
-- `coordinator/bin/gate_reviewers.py`
 - `coordinator/bin/proof_file.py`
 - `coordinator/bin/close_check.py`
 - `coordinator/bin/hourly_selftest.py`
