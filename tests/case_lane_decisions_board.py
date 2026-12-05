@@ -182,6 +182,18 @@ class LedgerTests(unittest.TestCase):
                 self.assertFalse(lane.alarms.write_board(board, {"items": []}))
             self.assertEqual(list(Path(scratch).iterdir()), [])
 
+    def test_publish_decision_routes_design_note_to_override_board(self):
+        live = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
+        override = "/fixture/decisions.json"
+        alarms = unittest.mock.Mock(DECISIONS_PATH=live)
+        journal = unittest.mock.Mock()
+        journal.latest_decision.return_value = None
+        item = {"id": "design-note-fixture-repo-667"}
+        with patch.dict(os.environ, {"COORDINATOR_DECISIONS": override}), \
+                patch.multiple(lane, DECISIONS_PATH=live, DRY=False, alarms=alarms, journal=journal, _check_cancelled=unittest.mock.Mock()):
+            lane.publish_decision(item)
+        alarms.route_update.assert_called_once_with(override, item["id"], "raise", item)
+
 
 if __name__ == "__main__":
     unittest.main()

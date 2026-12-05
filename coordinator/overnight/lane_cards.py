@@ -15,8 +15,7 @@ def _decisions_path(configured, default=None):
     if str(base) == live and (iso := os.environ.get("COORDINATOR_TEST_ISOLATION_DIR")):
         path = Path(iso) / "decisions.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text('{"items": []}\n')
+        path.exists() or path.write_text('{"items": []}\n')
         return str(path)
     return base
 
@@ -153,7 +152,6 @@ def design_note_id(repo, number):
 
 
 def design_note_item(repo, number, head, rounds=None, gate=None, cap=3):
-    """Coordinator design-note item raised once a PR hits the 3-round gate cap."""
     count, short = (rounds if type(rounds) is int and rounds >= cap else cap), str(head or "")[:8]
     gate_ref = f" (last gate thread {gate})" if isinstance(gate, str) and gate else ""
     return {"id": design_note_id(repo, number), "group": "Coordinator", "kind": "action",
@@ -185,8 +183,7 @@ def gate_round_decision(repo, number, head, ledger, gate=None):
             alarms.route_update(board, item["id"], "raise", item)
         return note
     lkey = f"rounds-decision:{repo}#{number}"
-    item = {**gate_round_item(repo, number, head),
-            "why": f"The lane stopped after {GATE_ROUND_CAP} failed gate rounds instead of running a 4th findings round. Bring a design note or re-cut the PR before requesting another gate."}
+    item = {**gate_round_item(repo, number, head), "why": f"The lane stopped after {GATE_ROUND_CAP} failed gate rounds instead of running a 4th findings round. Bring a design note or re-cut the PR before requesting another gate."}
     if lkey in ledger:
         if DRY:
             return f"DRY #{number}: no fix round, the decisions item is on the board"
@@ -244,7 +241,7 @@ def decision_route(item):
 
 
 def publish_decision(item, *, queue=None, legacy=False):
-    from lane_cards import decision_route
+    from lane_cards import _decisions_path, decision_route
 
     _check_cancelled()
     if DRY:
@@ -253,15 +250,16 @@ def publish_decision(item, *, queue=None, legacy=False):
     if not isinstance(subject, str) or not subject.strip() or "\x00" in subject:
         sys.stderr.write("lane: decision item needs a valid id\n")
         return "failed"
+    board = _decisions_path(DECISIONS_PATH, alarms.DECISIONS_PATH)
     if legacy:
-        return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
+        return alarms.route_update(board, subject, "raise", item)
     route = decision_route(item)
     if route is None:
         if subject.startswith("promoted-"):
             return "wrote"
         if subject.startswith(("lane-gate-rounds-", "design-note-", "herdr-build-", "lane-fix-idle-", "promote-click-")):
             if journal.latest_decision(subject) is None:
-                return alarms.route_update(DECISIONS_PATH, subject, "raise", item)
+                return alarms.route_update(board, subject, "raise", item)
             return "wrote"
         return "skipped"
 
@@ -275,12 +273,12 @@ def publish_decision(item, *, queue=None, legacy=False):
         {"subject": subject, "category": category, "default": default, "deadline": time.time() + 86400,
          "title": title, "group": item.get("group"),
          "options": [option["label"] for option in item.get("options") or []]},
-        once=True, fallback=lambda _: alarms.route_update(DECISIONS_PATH, subject, "raise", item),
+        once=True, fallback=lambda _: alarms.route_update(board, subject, "raise", item),
     )["status"]
     if status == "answered":
         return withdraw_decision(subject, queue=queue)
-    if status != "fallback" and (card_on_board(subject) or alarms._has_alarm(DECISIONS_PATH, subject)):
-        alarms.route_update(DECISIONS_PATH, subject, "remove")
+    if status != "fallback" and (card_on_board(subject) or alarms._has_alarm(board, subject)):
+        alarms.route_update(board, subject, "remove")
     return "wrote"
 
 
