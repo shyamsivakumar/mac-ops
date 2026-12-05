@@ -109,12 +109,20 @@ class ListingHeader(unittest.TestCase):
         for bad in (
             "Title Thread URL\nFix thread URL parsing",
             "Title Thread URL\njob-0 https://ampcode.com/threads/T-0\nTitle Thread URL",
+            "Title Thread URL\nTitle Thread URL",
+            "Title Thread URL\n───\n───",
+            "Title Thread URL\nNo threads found.",
+            "No threads found.\nTitle Thread URL",
+            "No threads could be retrieved",
+            "───",
+            "Title Thread URL\nreq:older see https://ampcode.com/threads/T-ref 1m ago Private 1 INVALID",
+            "Title Thread URL\nreq:older 1m ago Private 1 https://ampcode.com/threads/T-trunc…",
             "req:older https://ampcode.com/threads/T-noheader",
             "No threads found.\nreq:older https://ampcode.com/threads/T-after-empty",
             "---",
         ):
             with patch.object(orb, "_run", return_value=bad):
-                with self.assertRaises(orb.OrbError):
+                with self.assertRaises(orb.OrbError, msg=bad):
                     orb.find_thread_by_title("req:older")
 
 
@@ -361,7 +369,7 @@ exit 0''',
             self.root,
             f'''echo "$1 $2" >> "{adopt_calls}"
 if [ "$1" = "threads" ] && [ "$2" = "list" ]; then
-  printf '%s' "{EMPTY_LIST}{tag_adopt}  1m ago  Private  1  https://ampcode.com/threads/T-adopted-1\\n"
+  printf '%s\n' "{EMPTY_LIST}{tag_adopt}  1m ago  Private  1  https://ampcode.com/threads/T-adopted-1"
   exit 0
 fi
 echo "SHOULD NOT LAUNCH" >&2
@@ -969,9 +977,24 @@ exit 0''',
         import journal
         Path(journal.journal_path(bridge.time.time())).parent.mkdir(parents=True, exist_ok=True)
         with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(corrupt_jdir)}, clear=False):
-            Path(journal.journal_path(bridge.time.time())).write_bytes(b"\xff\xfe\x00bad-utf8\n")
+            jfile = Path(journal.journal_path(bridge.time.time()))
+            jfile.write_bytes(b"\xff\xfe\x00bad-utf8\n")
             self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
             self.assertEqual(bridge.place(self.project, 4, 100.0, settings={}), "local")
+            # Malformed UTF-8-valid JSON also fails safe to local, while ORB_LAUNCH_RECOVERY=0 still bypasses it.
+            jfile.write_text('{"event":"provider_exhausted"\n', encoding="utf-8")
+            self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+            self.assertEqual(bridge.place(self.project, 4, 100.0, settings={}), "local")
+            with patch.dict(os.environ, {"ORB_LAUNCH_RECOVERY": "0"}, clear=False):
+                self.assertEqual(bridge.place(self.project, 4, 100.0), "amp")
+            # Unreadable existing journal file also fails safe to local.
+            jfile.write_text("", encoding="utf-8")
+            jfile.chmod(0)
+            try:
+                self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+                self.assertEqual(bridge.place(self.project, 4, 100.0, settings={}), "local")
+            finally:
+                jfile.chmod(0o644)
 
         # Minor #1: Fractional-second ISO timestamps and explicit reset precedence over retry delay.
         now = 1796192280.0

@@ -220,13 +220,30 @@ def _ios_project(project, settings):
 def _overflow_provider(settings=None):
     return orb.overflow_provider(_placement_settings() if settings is None else settings)
 
+def _strict_journal_rows(journal, now):
+    reader = getattr(journal, "recent_rows", None)
+    if not callable(reader): return ()
+    if getattr(reader, "__module__", None) != getattr(journal, "__name__", None) or not callable(getattr(journal, "journal_path", None)):
+        return reader(now)
+    prev = now - time.gmtime(now).tm_mday * 86400
+    rows = []
+    for path in sorted({journal.journal_path(prev), journal.journal_path(now)}):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.strip(): continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict): raise ValueError("journal row is not an object")
+                    rows.append(row)
+        except FileNotFoundError:
+            continue
+    return rows
+
 def _orb_quota_cooled(settings, now=None):
     import journal
-    reader = getattr(journal, "recent_rows", None)
-    if not callable(reader): return False
     now, provider = time.time() if now is None else now, _overflow_provider(settings)
     try:
-        for row in reader(now):
+        for row in _strict_journal_rows(journal, now):
             data = row.get("data") if isinstance(row, dict) and row.get("event") == "provider_exhausted" else None
             reset = data.get("reset_at") if isinstance(data, dict) and data.get("provider") == provider else None
             if type(reset) in (int, float) and reset == reset and now < reset < float("inf"): return True
