@@ -14,7 +14,7 @@ from unittest.mock import Mock, call, patch
 from scripts.design_matrix import DIRS, ROOT, git
 from tests.test_gatekeep_backstop_reviewer import load_coordq
 
-ADAPTERS = ("t3_runner.py", "amp_runner.py", "cli_runner.py", "orb_dispatch.py")
+ADAPTERS = ("amp_runner.py", "cli_runner.py", "orb_dispatch.py")
 BACKEND = re.compile(
     r"(?<![A-Za-z0-9])(?:t3|amp)(?:_\w+)?\b|\b(?:t3|amp|cli)runner\b"
     r"|['\"]cli(?::[^'\"\s]*)?['\"]|\bCOORD_CLI_BUILD_HOME\b"
@@ -70,6 +70,12 @@ class CoreNamesTests(unittest.TestCase):
             core.with_name("README.MD").write_text("Run T3 through the CLI.\n")
             git(root, "add", ".")
             self.assertEqual(added_backend_names(root), [])
+
+            retired = core.with_name("t3_runner.py")
+            retired.write_text('read = "t3_thread_read"\n')
+            git(root, "add", str(retired))
+            self.assertEqual(added_backend_names(root), ["coordinator/bin/t3_runner.py:1: t3_thread_read"])
+            git(root, "rm", "-qf", str(retired))
 
             core.write_text('read = "t3_thread_send"\n')
             self.assertEqual(added_backend_names(root), ["coordinator/bin/coordq:1: t3_thread_send"])

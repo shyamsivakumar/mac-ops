@@ -125,7 +125,6 @@ Gate code:
 
 - `coordinator/bin/gate_policy.py`
 - `coordinator/bin/gate_bar.py`
-- `coordinator/bin/gate_reviewers.py`
 - `coordinator/bin/proof_file.py`
 - `coordinator/bin/close_check.py`
 - `coordinator/bin/hourly_selftest.py`
@@ -158,9 +157,7 @@ Deploy files:
 - `coordinator/launchd/` (every plist in it)
 - `scripts/worktree-cleaner/`
 - `scripts/session-traces/`
-- `scripts/install_if_behind.py`
 - `scripts/shared_npm_install.py`
-- `formal/install-if-behind/`
 
 Policy code, the file that holds the tiers themselves:
 
