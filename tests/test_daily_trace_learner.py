@@ -132,5 +132,162 @@ class DailyTraceLearnerTests(unittest.TestCase):
             run_mock.assert_called_once()
 
 
+    def test_even_sized_miss_to_fix_median(self):
+        rows_even = [
+            {"row_id": "a1", "ts": "2026-12-04T10:00:00Z", "event": "round_cap", "repo": "o/r", "pr": 1, "data": {"reviews": 4}},
+            {"row_id": "a2", "ts": "2026-12-04T10:10:00Z", "event": "merged", "repo": "o/r", "pr": 1, "data": {}},
+            {"row_id": "b1", "ts": "2026-12-04T11:00:00Z", "event": "round_cap", "repo": "o/r", "pr": 2, "data": {"reviews": 4}},
+            {"row_id": "b2", "ts": "2026-12-04T11:30:00Z", "event": "merged", "repo": "o/r", "pr": 2, "data": {}},
+        ]
+        self.assertIn("Miss-to-fix time: 20.0 min (n=2)", learner.morning_report(rows_even, "2026-12-04"))
+        rows_odd = rows_even + [
+            {"row_id": "c1", "ts": "2026-12-04T12:00:00Z", "event": "round_cap", "repo": "o/r", "pr": 3, "data": {"reviews": 4}},
+            {"row_id": "c2", "ts": "2026-12-04T12:40:00Z", "event": "merged", "repo": "o/r", "pr": 3, "data": {}},
+        ]
+        self.assertIn("Miss-to-fix time: 30.0 min (n=3)", learner.morning_report(rows_odd, "2026-12-04"))
+
+    def test_real_ticket_open_end_to_end_retry_dedup_and_failure_paths(self):
+        import re, stat, subprocess
+
+        fake_gh = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+sp = Path(os.environ["TEST_GH_STATE"])
+issues = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else []
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "api" and "rate_limit" in args[1]:
+    print(json.dumps({{"resources": {{"core": {{"remaining": 5000, "limit": 5000, "reset": 9999999999}}}}}}))
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "api" and "/issues" in args[1]:
+    print(json.dumps(issues if "page=1" in args[1] or "page=" not in args[1] else []))
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "issue" and args[1] == "create":
+    title = args[args.index("--title") + 1]
+    body = args[args.index("--body") + 1]
+    labels = args[args.index("--label") + 1] if "--label" in args else ""
+    flaky = Path(os.environ["TEST_GH_FLAKY"])
+    if flaky.exists() and "[gate-cache-deadlock]" in title:
+        flaky.unlink()
+        print("API rate limit exceeded", file=sys.stderr)
+        sys.exit(1)
+    num = len(issues) + 1
+    issues.append({{"number": num, "title": title, "body": body, "labels": labels}})
+    sp.write_text(json.dumps(issues), encoding="utf-8")
+    print(f"https://replay.local/shyamsivakumar/mac-ops/issues/{{num}}")
+    sys.exit(0)
+sys.exit(2)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bare, repo_dir = base / "origin.git", base / "repo"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(repo_dir)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "checkout", "-b", "main"], check=True, capture_output=True)
+            (repo_dir / "README.md").write_text("sandbox\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_dir), "add", "README.md"], check=True, capture_output=True)
+            git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@local",
+                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@local"}
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "-C", str(repo_dir), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            bin_dir = base / "bin"
+            bin_dir.mkdir()
+            gh_bin = bin_dir / "gh"
+            gh_bin.write_text(fake_gh, encoding="utf-8")
+            gh_bin.chmod(gh_bin.stat().st_mode | stat.S_IXUSR)
+
+            state_path, flaky_flag = base / "gh_issues.json", base / "fail_once"
+            flaky_flag.write_text("1", encoding="utf-8")
+            jdir = base / "src_journal"
+            jdir.mkdir()
+            extra_long = json.dumps({"ts": 1796390000.0, "event": "round_cap", "repo": "shyamsivakumar/alpha-agent", "pr": 731, "data": {"reviews": 5}})
+            (jdir / "events-2026-12.jsonl").write_text((EV / "traces-2026-12-04-v2.jsonl").read_text(encoding="utf-8") + extra_long + "\n", encoding="utf-8")
+            ledger, report_path = base / "filed.jsonl", base / "morning-report.md"
+
+            env_patch = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "TEST_GH_STATE": str(state_path),
+                "TEST_GH_FLAKY": str(flaky_flag),
+                "TICKET_CACHE": str(base / "ticket_cache"),
+                "COORD_JOURNAL_DIR": str(base / "coord_journal"),
+                "COORDQ_TICKETS_CONFIG": str(ROOT / "coordinator/config/tickets.json"),
+            }
+            with mock.patch.dict(os.environ, env_patch):
+                # Pass 1: real `coordinator/bin/ticket open` with one transient failure (partial failure)
+                rc1, rep1, lessons1, filed1 = daily3.run_daily_learner(
+                    "2026-12-04", sources={"journal": jdir}, report_path=report_path,
+                    ledger_path=ledger, opener=None, config={}, repo_dir=repo_dir,
+                )
+                enforceable = [x["id"] for x in lessons1 if x["enforceable"]]
+                self.assertEqual(rc1, 1)
+                self.assertEqual(len(filed1), len(enforceable) - 1)
+                self.assertIn("ticket-open(gate-cache-deadlock)", rep1)
+                self.assertIn("MO-1 (", rep1)
+
+                # Pass 2: retry files ONLY the failed lesson through real `ticket open`
+                rc2, rep2, _, filed2 = daily3.run_daily_learner(
+                    "2026-12-04", sources={"journal": jdir}, report_path=report_path,
+                    ledger_path=ledger, opener=None, config={}, repo_dir=repo_dir,
+                )
+                self.assertEqual(rc2, 0)
+                self.assertEqual(len(filed2), 1)
+                self.assertIn("(gate-cache-deadlock)", filed2[0])
+                self.assertIn(filed2[0], rep2)
+
+                # Pass 3: replay creates ZERO duplicate tickets
+                rc3, _, _, filed3 = daily3.run_daily_learner(
+                    "2026-12-04", sources={"journal": jdir}, report_path=report_path,
+                    ledger_path=ledger, opener=None, config={}, repo_dir=repo_dir,
+                )
+                self.assertEqual((rc3, filed3), (0, []))
+
+                created = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(created), len(enforceable))
+                proof_mods = set()
+                for issue in created:
+                    self.assertIn("Be empirical. Prove it empirically.", issue["body"])
+                    self.assertIn("## Standing instruction", issue["body"])
+                    m = re.search(r"tests\.(test_enforce_[a-z0-9_]+)", issue["body"])
+                    self.assertIsNotNone(m)
+                    proof_mods.add(m.group(1))
+                # Multi-value long lesson IDs (#715 and #731) get distinct proof test modules
+                self.assertEqual(len(proof_mods), len(enforceable))
+
+                # Mid-wait state change (external writer appends to ledger) + bad/untrusted inputs
+                daily3.append_jsonl(ledger, {"ts": daily3.now(), "day": "2026-12-04", "lesson_id": "pre-filed-mid-wait", "title": "t", "result": "ok"})
+                bad_lessons = [
+                    None,
+                    {},
+                    {"id": "   ", "enforceable": True},
+                    {"id": "pre-filed-mid-wait", "enforceable": True, "title": "skip", "summary": "skip", "day": "2026-12-04"},
+                    {"id": "bad\n## Fake", "enforceable": True, "title": "bad\n## Scope", "summary": "ok\n## CI", "day": "2026-12-04"},
+                ]
+                filed_bad, errs_bad = daily3.file_lessons(bad_lessons, ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual(errs_bad, [])
+                self.assertEqual(len(filed_bad), 1)
+                self.assertIn("(bad ## Fake)", filed_bad[0])
+
+                # Bytes stderr from TimeoutExpired is decoded cleanly
+                with mock.patch.object(daily3.subprocess, "run", side_effect=subprocess.TimeoutExpired(["ticket"], 120, stderr=b"timed out bytes")):
+                    filed_to, errs_to = daily3.file_lessons([{"id": "timeout-case", "enforceable": True, "title": "t", "summary": "s", "day": "2026-12-04"}], ledger_path=ledger, opener=None, repo_dir=repo_dir)
+                self.assertEqual(filed_to, [])
+                self.assertTrue(errs_to and "timed out bytes" in errs_to[0])
+
+    def test_committed_2026_12_04_v3_replay_receipt_witnesses_filing(self):
+        report = (EV / "morning-report-2026-12-04-v3.md").read_text(encoding="utf-8")
+        row = next(line for line in report.splitlines() if line.startswith("- Tickets filed:"))
+        filed_text = row.partition(":")[2].strip()
+        self.assertNotIn(filed_text.lower(), ("", "none"))
+        receipts = [json.loads(ln) for ln in (EV / "filing-receipt-2026-12-04.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        ids = [r["lesson_id"] for r in receipts]
+        self.assertEqual(len(ids), len(set(ids)))
+        for seed in ("enqueue-bug-pattas", "gate-cache-deadlock", "review-over-3:shyamsivakumar/alpha-agent#715", "partial-pr-closes-issue", "lane-merged-held-pr", "stale-busy-markers"):
+            self.assertIn(seed, ids)
+            self.assertIn(f"({seed})", filed_text)
+        for r in receipts:
+            payload = json.loads(r["result"])
+            self.assertEqual(payload["proof"], "red")
+            self.assertTrue(r["key"].startswith("MO-"))
+
 if __name__ == "__main__":
     unittest.main()
