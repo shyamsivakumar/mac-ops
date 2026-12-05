@@ -79,11 +79,8 @@ _LIST_PAGE_SIZE = 50
 _LIST_MAX_PAGES = 20
 
 def parse_quota_reset(text, now=None):
-    now = time.time() if now is None else float(now)
-    msg = str(text or "")
-    if m := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", msg, re.I):
-        return now + int(m.group(1))
-    if m := re.search(r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\s*(Z|[+-]\d{2}:\d{2}|UTC))?", msg, re.I):
+    now, msg = time.time() if now is None else float(now), str(text or "")
+    if m := re.search(r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:\d{2}|UTC))?", msg, re.I):
         raw, tz = m.group(1), m.group(2)
         if len(raw) == 10: raw, tz = raw + "T00:00:00", tz or "+00:00"
         if tz:
@@ -95,12 +92,13 @@ def parse_quota_reset(text, now=None):
     if m := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", msg, re.I):
         reset = now // 86400 * 86400 + int(m.group(1)) * 3600 + int(m.group(2)) * 60
         return reset + 86400 if reset <= now else reset
+    if m := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", msg, re.I):
+        return now + int(m.group(1))
     return None
 
 def find_thread_by_title(tag, timeout=15):
     if not isinstance(tag, str) or not tag: raise OrbError("thread lookup needs a job tag")
-    deadline = time.monotonic() + float(timeout)
-    seen, offset = set(), 0
+    deadline, seen, offset = time.monotonic() + float(timeout), set(), 0
     for _ in range(_LIST_MAX_PAGES):
         remaining = deadline - time.monotonic()
         if not (remaining > 0): raise OrbError("thread listing timed out")
@@ -111,14 +109,17 @@ def find_thread_by_title(tag, timeout=15):
         page_rows, new_ids = 0, 0
         for line in out.splitlines():
             s = line.strip()
+            if not s or re.search(r"thread url|^no threads\b", s, re.I) or re.fullmatch(r"[─\-\s]+", s): continue
             found = THREAD_URL.search(s)
-            if not found: continue
+            if not found: raise OrbError("thread listing unreadable")
             tid = found.group(1)
             page_rows += 1
             if tid not in seen: seen.add(tid); new_ids += 1
             if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()): return tid
-        if page_rows < _LIST_PAGE_SIZE: return None
-        if offset and not new_ids: raise OrbError("thread listing did not advance")
+        if offset:
+            if page_rows < _LIST_PAGE_SIZE or not new_ids: raise OrbError("thread listing inconclusive after first page")
+        elif page_rows < _LIST_PAGE_SIZE:
+            return None
         offset += _LIST_PAGE_SIZE
     raise OrbError("thread listing truncated")
 
@@ -141,7 +142,7 @@ def format_launch_errors(failures, max_len=196):
     parts = [f"{m[:tag_cap]}: {(d or p)[:max(8, budget - len(m[:tag_cap]) - 2)]}".rstrip() for m, p, d in parsed]
     return f"{head}: " + " | ".join(parts)
 
-def _safe_stderr(err, args, limit=160):
+def _safe_stderr(err, args, limit=160, sep="; "):
     text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(err or "")).replace("\r", "\n").replace("\x00", "")
     brief = str(args[args.index("-x") + 1]) if "-x" in args and args.index("-x") + 1 < len(args) else ""
     if brief:
@@ -154,7 +155,7 @@ def _safe_stderr(err, args, limit=160):
     text = _OPAQUE_TOKEN.sub("[redacted]", redact(text))
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
     if any(re.match(r"^(?:error|fatal):", ln, re.I) for ln in lines): lines = [ln for ln in lines if not re.match(r"^warning:", ln, re.I)]
-    return "; ".join(lines)[:limit].strip()
+    return sep.join(lines)[:limit].strip()
 
 def model_for(kind):
     """The model a job kind runs on. A gate never shares the builder's vendor."""
@@ -181,16 +182,19 @@ def _run(args, cwd=None, timeout=300):
                 raise ThreadNotFound("thread not found")
         is_ios_runner = len(args) > 1 and str(args[1]).startswith("runner:")
         no_thread = done.returncode > 0 and args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + err)
+        scrub_lines = _safe_stderr(err, args, limit=2000, sep="\n").splitlines() if args[0] == "--executor" else []
+        err_lines = [ln for ln in scrub_lines if re.match(r"^(?:error|fatal):", ln, re.I)]
+        diag = "\n".join(err_lines or scrub_lines)
         reset_at = None
-        if no_thread and RATE_LIMIT.search(err):
+        if no_thread and not is_ios_runner and launch_recovery_on() and QUOTA_REFUSAL.search(diag):
+            error_type, reset_at = QuotaRefused, parse_quota_reset(diag)
+        elif no_thread and RATE_LIMIT.search(diag):
             error_type = RateLimited
-        elif no_thread and not is_ios_runner and launch_recovery_on() and QUOTA_REFUSAL.search(err):
-            error_type, reset_at = QuotaRefused, parse_quota_reset(err)
-        elif no_thread and not is_ios_runner and DEFINITE_LAUNCH_REFUSAL.search(err):
+        elif no_thread and not is_ios_runner and DEFINITE_LAUNCH_REFUSAL.search(diag):
             error_type = LaunchRefused
         else:
             error_type = OrbError
-        detail = _safe_stderr(err, args) if args[0] == "--executor" and launch_recovery_on() else ""
+        detail = "; ".join(scrub_lines)[:160].strip() if args[0] == "--executor" and launch_recovery_on() else ""
         msg = f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else "")
         raise (QuotaRefused(msg, reset_at=reset_at) if error_type is QuotaRefused else error_type(msg))
     return done.stdout

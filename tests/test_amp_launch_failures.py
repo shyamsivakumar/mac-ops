@@ -591,13 +591,22 @@ exit 1''',
 
 
     def test_recovery_window_pagination_truncation_stall_and_reclaim_under_local_placement(self):
-        # 1. Exact multiple of 50 followed by empty page 2 confirms absence (returns None).
+        # 1. Crossing a full page without a match fails closed (deletion between pages can shift row 51);
+        #    a full page with a malformed row or short page 2 with only seen IDs also fails closed.
         page1 = "Title Thread URL\n" + "\n".join(f"new-{i} https://ampcode.com/threads/T-{i}" for i in range(50))
         with patch.object(orb, "_run", side_effect=[page1, "No threads found.\n"]) as run_mock:
-            self.assertIsNone(orb.find_thread_by_title("req:absent123456"))
+            with self.assertRaises(orb.OrbError):
+                orb.find_thread_by_title("req:absent123456")
         self.assertEqual(run_mock.call_count, 2)
         self.assertIn("--offset", run_mock.call_args_list[1].args[0])
         self.assertIn("50", run_mock.call_args_list[1].args[0])
+        malformed_full = "Title Thread URL\n" + "\n".join(f"new-{i} https://ampcode.com/threads/T-{i}" for i in range(49)) + "\nbroken-row-no-url"
+        with patch.object(orb, "_run", return_value=malformed_full):
+            with self.assertRaises(orb.OrbError):
+                orb.find_thread_by_title("req:malformed123")
+        with patch.object(orb, "_run", side_effect=[page1, "Title Thread URL\nnew-0 https://ampcode.com/threads/T-0"]):
+            with self.assertRaises(orb.OrbError):
+                orb.find_thread_by_title("req:seenonly1234")
 
         # 2. Truncated full pages fail closed (OrbError), mark unacknowledged, and never relaunch.
         page2 = "Title Thread URL\n" + "\n".join(f"old-{i} https://ampcode.com/threads/T-old-{i}" for i in range(50))
@@ -660,7 +669,7 @@ exit 1''',
                 "clientRequestId": req_abs, "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
             }, self.project)
         self.assertIsNone(re_placed)
-        self.assertEqual(bridge.registry()[1][job_abs]["state"], "retryable")
+        self.assertEqual(bridge.registry()[1][job_abs]["state"], "local")
 
     def test_megawatt_quota_circuit_breaker_places_local_and_launches_in_same_pass(self):
         amp_calls = self.root / "mw-amp.log"
@@ -822,6 +831,106 @@ exit 0''',
             }, self.project)
         self.assertEqual(res_off, (1, "amp --executor exited 1"))
         self.assertEqual(len(self._journal_rows("provider_exhausted")), before_rows)
+
+
+    def test_self_review_regressions_transport_claim_classification_breaker_and_storage(self):
+        # F2: Two callers seeing a reclaimable starting row with local_if_absent=True never reach orb.launch;
+        #     QuotaRefused also persists state="local" under guard so a competing caller cannot launch on Amp.
+        req_race = f"fix:{REPO}#763:{'6' * 40}"
+        job_race = "runner:" + sha256(req_race.encode("utf-8")).hexdigest()
+        (self.queue_dir / "orb-projects.json").write_text(json.dumps({
+            job_race: {"projectId": PROJECT_ID, "title": "AT#763 race", "state": "starting"},
+        }), encoding="utf-8")
+        race_args = {"projectId": PROJECT_ID, "title": "AT#763 race", "message": "real brief", "clientRequestId": req_race}
+        with patch.object(orb, "_run", return_value=EMPTY_LIST), \
+             patch.object(orb, "launch", side_effect=AssertionError("must never call orb.launch")):
+            self.assertIsNone(bridge.start_runner_job(job_race, req_race, race_args, None, None, REPO, {}, reclaim_unregistered=True, local_if_absent=True))
+            self.assertIsNone(bridge.start_runner_job(job_race, req_race, race_args, None, None, REPO, {}, reclaim_unregistered=True, local_if_absent=True))
+            self.assertIsNone(bridge.call("t3_thread_launch", {**race_args, "taskType": "fix", "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"}}, self.project))
+        self.assertEqual(bridge.registry()[1][job_race]["state"], "local")
+
+        # F3: Echoed brief containing "monthly limit" after connection reset is OrbError (not QuotaRefused),
+        #     while HTTP 429 + insufficient_quota IS QuotaRefused (takes precedence over RateLimited).
+        amp_echo_q = _make_amp_stub(
+            self.root,
+            'echo "Error: connection reset" >&2\necho "Brief: investigate monthly limit" >&2\nexit 1',
+            name="amp-echo-q",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_echo_q}, clear=False):
+            with self.assertRaises(orb.OrbError) as cm_conn:
+                orb._run(["--executor", "orb", "-x", "investigate monthly limit"])
+        self.assertNotIsInstance(cm_conn.exception, orb.QuotaRefused)
+        self.assertNotIsInstance(cm_conn.exception, orb.LaunchRefused)
+
+        amp_429_q = _make_amp_stub(
+            self.root,
+            'echo "Error: HTTP 429: insufficient_quota" >&2\nexit 1',
+            name="amp-429-q",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_429_q}, clear=False):
+            with self.assertRaises(orb.QuotaRefused):
+                orb._run(["--executor", "orb", "-x", "run check"])
+
+        # F4: Cooled overflow transport is excluded even when both local and amp providers are cooled or share a name;
+        #     ORB_LAUNCH_RECOVERY=0 ignores breaker-recorded rows while preserving unrelated route resets.
+        import route
+        self.tickets_path.write_text(json.dumps({
+            "RUNNER_PORT": True,
+            "placement": {"providers": {"local": "shared-prov", "amp": "shared-prov"}},
+            "repos": {REPO: {"projectId": PROJECT_ID, "key": "AT"}},
+        }), encoding="utf-8")
+        amp_mw = _make_amp_stub(
+            self.root,
+            'echo "Error: Your included Megawatt usage is at its monthly limit" >&2\nexit 1',
+            name="amp-f4",
+        )
+        with patch.dict(os.environ, {"AMP_BIN": amp_mw}, clear=False), \
+             patch.object(bridge, "eligible", return_value=True):
+            self.assertIsNone(bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 f4", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'7' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project))
+        self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+        self.tickets_path.write_text(json.dumps({
+            "RUNNER_PORT": True,
+            "placement": {"providers": {"amp": "shared-prov"}},
+            "repos": {REPO: {"projectId": PROJECT_ID, "key": "AT"}},
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"ORB_LAUNCH_RECOVERY": "0"}, clear=False):
+            self.assertEqual(bridge.place(self.project, 4, 100.0), "amp")
+            unrelated = {"kind": "reset", "at": bridge.time.time() + 3600, "provider": "shared-prov"}
+            with patch.object(route, "signals", return_value=[unrelated]):
+                self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+
+        # F5: Failed journal write retains in-memory cooldown; unreadable/corrupt journal fails safe to local.
+        bad_jdir = self.root / "ro-journal"
+        bad_jdir.mkdir()
+        with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(bad_jdir), "AMP_BIN": amp_mw}, clear=False), \
+             patch("journal.emit", return_value=None):
+            self.assertIsNone(bridge.call("t3_thread_launch", {
+                "projectId": PROJECT_ID, "taskType": "fix", "title": "AT#763 f5", "message": "go",
+                "clientRequestId": f"fix:{REPO}#763:{'8' * 40}",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }, self.project))
+            self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+
+        corrupt_jdir = self.root / "corrupt-journal"
+        corrupt_jdir.mkdir()
+        import journal
+        Path(journal.journal_path(bridge.time.time())).parent.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(corrupt_jdir)}, clear=False):
+            Path(journal.journal_path(bridge.time.time())).write_bytes(b"\xff\xfe\x00bad-utf8\n")
+            self.assertEqual(bridge.place(self.project, 4, 100.0), "local")
+            self.assertEqual(bridge.place(self.project, 4, 100.0, settings={}), "local")
+
+        # Minor #1: Fractional-second ISO timestamps and explicit reset precedence over retry delay.
+        now = 1796192280.0
+        self.assertEqual(orb.parse_quota_reset("monthly limit; resets at 2027-01-01T00:00:00.123Z", now), 1798761600.0)
+        self.assertEqual(
+            orb.parse_quota_reset("requested 60s retry delay; resets at 2027-01-01T00:00:00Z", now),
+            1798761600.0,
+        )
 
 
 if __name__ == "__main__":
