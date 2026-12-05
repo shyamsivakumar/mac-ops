@@ -360,6 +360,11 @@ class LaneResendAndFloorProof(unittest.TestCase):
             self.lane.prune_round_caps(self.lane.SNAPSHOT, self.ledger)
             self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
             self.assertIn(f"repo-access:{REPO}#20", self.ledger)
+        for non_pass in ("FAIL", "SPLIT", "skip #20: draft"):
+            self.ledger[f"merge-pass:{REPO}#20:{HEAD}:T-gate"] = non_pass
+            self.lane.prune_round_caps(self.lane.SNAPSHOT, self.ledger)
+            self.assertEqual([c["id"] for c in self.board_items(self.owner_board)], ["lane-repo-access-AT-20"])
+            self.assertIn(f"repo-access:{REPO}#20", self.ledger)
         self.ledger[f"merge-pass:{REPO}#20:{HEAD}:T-gate"] = "done"
         self.lane.prune_round_caps(self.lane.SNAPSHOT, self.ledger)
         self.assertEqual(self.board_items(self.owner_board), [])
@@ -407,9 +412,16 @@ class LaneResendAndFloorProof(unittest.TestCase):
 
     def test_repo_access_and_prereview_edge_cases(self):
         self.pr(20)
-        self.lane.gate_verdict.return_value = ("FAIL", None, f"Critical: gh api repos/{SRW}/pulls/20 returned 404\nVERDICT: FAIL")
-        self.assertIn("queued #1", self.lane.act_on_pr(REPO, 20, self.ledger))
-        self.assertEqual(self.board_items(self.owner_board), [])
+        for non_block in (
+            f"Critical: gh api repos/{SRW}/pulls/20 returned 404\nVERDICT: FAIL",
+            f"Critical: gh api repos/{REPO}/pulls/20 returned HTTP 403\nAPI rate limit exceeded\nVERDICT: FAIL",
+            f"Critical: gh pr diff 20 -R {REPO} returned HTTP 429 Too Many Requests\nVERDICT: FAIL",
+        ):
+            self.ledger.clear()
+            self.launches.clear()
+            self.lane.gate_verdict.return_value = ("FAIL", None, non_block)
+            self.assertIn("queued #1", self.lane.act_on_pr(REPO, 20, self.ledger))
+            self.assertEqual(self.board_items(self.owner_board), [])
         self.ledger[f"repo-access:{REPO}#20"] = HEAD
         self.ledger[f"roundcap:{REPO}#20"] = {"repo": REPO, "pr": 20, "head": HEAD}
         for bad_prs in ([{}], [{"number": "20"}], [{"number": True}], [{"number": n} for n in range(200)]):

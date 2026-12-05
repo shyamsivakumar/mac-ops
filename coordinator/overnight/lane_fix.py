@@ -25,7 +25,7 @@ _REPO_ACCESS_CONTEXT = re.compile(
 _REPO_ACCESS_ERROR = re.compile(
     r"(?:\b(?:http|status|code|error|returned)\s*[:=]?\s*40[134]\b|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b404\s+not\s+found\b|\brepository\s+not\s+found\b|\bcould\s+not\s+resolve\s+to\s+a\s+repository\b|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)", re.I)
 _FINDING_HEAD = re.compile(r"^(?:[-*]\s*)?(?:critical|major|minor|nit)\s*:", re.I)
-_TRANSIENT_NET = re.compile(r"\b(?:timed?\s+out|timeout|connection\s+(?:refused|reset|closed)|econnreset|etimedout|rate\s+limit|http\s*50[0234])\b", re.I)
+_TRANSIENT_NET = re.compile(r"\b(?:timed?\s+out|timeout|connection\s+(?:refused|reset|closed)|econnreset|etimedout|rate\s+limit|too\s+many\s+requests|abuse\s+detection|http\s*(?:429|50[0234]))\b", re.I)
 _CODE_LOC = re.compile(r"(?:^|[\s(`'\"])(?!https?://)[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+:\d+(?:[–-]\d+)?")
 _REPO_MENTION = re.compile(r"(?:github\.com[:/]|repos/|repository\s+['\"`]?|(?:-R|--repo)(?:=|\s+)['\"`]?)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?=[\s'\"`#:/,.)]|$)", re.I)
 
@@ -33,18 +33,20 @@ _REPO_MENTION = re.compile(r"(?:github\.com[:/]|repos/|repository\s+['\"`]?|(?:-
 def _skip_access_line(line):
     return bool(_TRANSIENT_NET.search(line) or _CODE_LOC.search(line))
 
-
 def _mentions_only_other_repo(window, repo):
     if not isinstance(repo, str) or "/" not in repo:
         return False
     mentioned = {m.group(1).lower() for m in _REPO_MENTION.finditer(window)}
     return bool(mentioned) and repo.strip().lower() not in mentioned
 
-
 def _repo_access_failure(text, repo=None):
     lines = [raw.strip() for raw in text.splitlines() if raw.strip()] if isinstance(text, str) and text else []
     for idx, line in enumerate(lines):
         if _skip_access_line(line):
+            continue
+        tail = lines[idx + 1:idx + 3]
+        tail = tail[:next((i for i, nxt in enumerate(tail) if _FINDING_HEAD.match(nxt)), len(tail))]
+        if any(_TRANSIENT_NET.search(nxt) for nxt in tail):
             continue
         has_ctx, err = bool(_REPO_ACCESS_CONTEXT.search(line)), _REPO_ACCESS_ERROR.search(line)
         if not _mentions_only_other_repo(line, repo):
@@ -54,8 +56,8 @@ def _repo_access_failure(text, repo=None):
                 return err.group(0)
         if not (has_ctx or err):
             continue
-        for nxt in lines[idx + 1:idx + 3]:
-            if _FINDING_HEAD.match(nxt) or _skip_access_line(nxt):
+        for nxt in tail:
+            if _CODE_LOC.search(nxt):
                 break
             if _mentions_only_other_repo(f"{line}\n{nxt}", repo):
                 continue
@@ -64,7 +66,6 @@ def _repo_access_failure(text, repo=None):
             if err and _REPO_ACCESS_CONTEXT.search(nxt):
                 return err.group(0)
     return None
-
 
 def _clear_repo_access(repo, number, ledger, withdraw_fn, cfg, dry):
     card_key = f"repo-access:{repo}#{number}"
@@ -83,9 +84,9 @@ def _block_repo_access(repo, number, head, message, ledger, publish_fn, withdraw
             _clear_repo_access(repo, number, ledger, withdraw_fn, cfg, dry)
         return None
     card_key = f"repo-access:{repo}#{number}"
-    if not dry and ledger.get(card_key) != head:
+    if not dry and repo in cfg and ledger.get(card_key) != head:
         item = {"id": f"lane-repo-access-{cfg[repo]['key']}-{number}", "group": "Coordinator", "kind": "action",
-                "title": f"{repo}#{number} gate hit GitHub repo-access failure on {head[:8]}",
+                "title": f"{repo}#{number} gate hit GitHub repo-access failure on {(head or '')[:8]}",
                 "why": f"Gate findings report a GitHub repo-access failure ({reason}); fixer skipped until access is fixed."}
         status = publish_fn(item, legacy=True)
         if status != "wrote":
@@ -486,7 +487,7 @@ def prune_round_caps(snapshot, ledger):
             if prs is not None:
                 pr = next((p for p in prs if p["number"] == int(num)), None)
                 pfx = f"merge-pass:{repo}#{num}:{pr['headRefOid']}" if pr and pr.get("headRefOid") else None
-                if pr is None or (pfx and any(k == pfx or k.startswith(pfx + ":") for k in ledger)):
+                if pr is None or (pfx and any((k == pfx or k.startswith(pfx + ":")) and v and v not in ("FAIL", "SPLIT") and not str(v).startswith("skip ") for k, v in ledger.items())):
                     _clear_repo_access(repo, int(num), ledger, withdraw_decision, CFG, DRY)
             continue
         if not key.startswith("roundcap:"):
