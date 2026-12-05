@@ -514,8 +514,8 @@ def imports(path):
             if module:
                 names.add(module)
                 names.update(f"{module}.{alias.name}" for alias in node.names)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith(".py"):
-            rel = node.value[2:] if node.value.startswith("./") else node.value
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str) and node.right.value.endswith(".py"):
+            rel = node.right.value[2:] if node.right.value.startswith("./") else node.right.value
             if rel and not Path(rel).is_absolute() and ".." not in Path(rel).parts and (ROOT / rel).is_file():
                 names.add(module_name(ROOT / rel))
     return names
