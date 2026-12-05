@@ -185,6 +185,15 @@ class KeepFixingReaderTests(unittest.TestCase):
         self.assertIn(f"#{NUMBER} fix: queued #99", waived_fail)
         self.sent.assert_called_once()
 
+        strict_ledger = {f"rounds:{REPO}#{NUMBER}": {"count": None}}
+        with patch.object(lane.gate_policy, "STRICT_SIZE_REPOS", frozenset({REPO})):
+            strict_waived = self._act(
+                HEAD_FAIL, strict_ledger,
+                verdict=("FAIL", {"threadId": "gate-1"}, "[major] x.py:1 bug\nVERDICT: FAIL"),
+                labels=(lane.KEEP_FIXING_LABEL,),
+            )
+        self.assertIn(f"#{NUMBER} fix: queued #99", strict_waived)
+
         waived_wait = self._act(HEAD_NEXT, bad_ledger, verdict=("absent", None, ""), labels=(lane.KEEP_FIXING_LABEL,))
         self.assertIn("waiting for gatekeep", waived_wait)
 
