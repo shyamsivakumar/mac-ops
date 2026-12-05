@@ -3,24 +3,24 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `5ea9fa7c1448030a9db218b569933208ab4be41a`
+Checked commit: `e5b31133651e0739a34c33df1d0f732fe7e9280d`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 57
+Wall seconds: 76
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 3835 -> 3900; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 232 tests ran (unittest exited 0, selftest exited 0) | 56.4 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 10533 -> 10683; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 290 tests ran (unittest exited 0, selftest exited 0) | 76.1 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 8.1 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 7.5 |
 | ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 66 findings, all in the baseline | 0.1 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.6 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py` | passed | 1 modules, no issues | 0.5 |
 | finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-2Ht0C2/mac-ops-test/heavy-queue-tlc-osaowxys -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-2Ht0C2/mac-ops-test/heavy-queue-tlc-osaowxys/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.7 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
-| python syntax: coordinator/bin/worktree_pool.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/bin/worktree_pool.py` | passed |  | 0.0 |
-| python syntax: evidence/MO-1913/worktree_pool_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' evidence/MO-1913/worktree_pool_proof.py` | passed |  | 0.0 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-GXaMV3/mac-ops-test/heavy-queue-tlc-r2qmhbog -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-GXaMV3/mac-ops-test/heavy-queue-tlc-r2qmhbog/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.8 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.2 |
+| python syntax: evidence/MO-1913/fast_core_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' evidence/MO-1913/fast_core_proof.py` | passed |  | 0.0 |
+| python syntax: scripts/mac_ops_fast_check.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' scripts/mac_ops_fast_check.py` | passed |  | 0.0 |
 | python syntax: tests/test_worktree_pool.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_worktree_pool.py` | passed |  | 0.0 |
 
 A result is `passed`, `failed` or `not run`. The checks run at once, so a
