@@ -70,3 +70,37 @@ class SelftestAttribution(unittest.TestCase):
         )
         self.assertIsNone(self.blame(head))
         self.assertFalse(marker.exists())
+
+
+class LearnerNotificationRouting(unittest.TestCase):
+    def test_routes_learner_fast_speed_to_owner_board_and_clears_stale_decisions_card(self):
+        import json
+        import os
+
+        with tempfile.TemporaryDirectory() as scratch:
+            decisions = Path(scratch, "decisions.json")
+            owner = Path(scratch, "mac-ops-owner.json")
+            decisions.write_text(json.dumps({"items": [
+                {"id": "learner-fast-speed", "owner": "shyam", "group": "Coordinator", "kind": "info", "title": "old"},
+                {"id": "keep-shyam", "title": "keep"},
+            ]}))
+            finding = {
+                "version": 1, "query": "top_lever", "evidence": ["r1"], "checked": None,
+                "lever": "Split runner.py", "frees": ["shyamsivakumar/mac-ops#1657"],
+                "predicted": {"metric": "idle_while_blocked", "change": -1},
+            }
+            with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(decisions), "COORD_JOURNAL_DIR": scratch}):
+                self.assertEqual(tick_health.learner_notification([finding]), "")
+                self.assertEqual([i["id"] for i in json.loads(decisions.read_text())["items"]], ["keep-shyam"])
+                card, = json.loads(owner.read_text())["items"]
+                self.assertEqual(card["id"], "learner-fast-speed")
+                self.assertEqual(card["owner"], tick_health.hourly_selftest.alarms.OWNER_SESSION)
+                self.assertEqual(card["group"], "Coordinator")
+                self.assertEqual(card["kind"], "info")
+                self.assertIn("shyamsivakumar/mac-ops#1657", card["title"])
+
+                self.assertEqual(tick_health.learner_notification([]), "")
+                self.assertEqual(json.loads(owner.read_text())["items"], [])
+
+                owner.write_text("malformed board")
+                self.assertIn("could not be written", tick_health.learner_notification([finding]))

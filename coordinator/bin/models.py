@@ -38,25 +38,34 @@ VENDOR_PREFIXES = (
     ("gpt", "openai"),
     ("o3", "openai"),
     ("o4", "openai"),
-    ("morph-kimi", "moonshot"),
     ("kimi", "moonshot"),
     ("gemini", "google"),
     ("grok", "xai"),
-    ("morph-ds", "deepseek"),
     ("deepseek", "deepseek"),
     ("glm", "zai"),
     ("qwen", "qwen"),
     ("minimax", "minimax"),
 )
-# A router entry names the T3 `router` instance and a route, `task/<chain>`.
-# The chain table says which models that route tries, in order, so the order
-# inside Morph is owned by the router and the order after Morph by this file.
+PI_PROVIDERS = {"antigravity": "antigravity-acp"}
 ROUTER_INSTANCE = "router"
 ROUTE_PREFIX = "task/"
 DEFAULT_CHAIN = "standard"
 COOLDOWN_BASE_SECONDS = 180
 COOLDOWN_MAX_SECONDS = 900
 MANUAL_BLOCK_SECONDS = 6 * 3600
+
+
+def is_retired_morph(value):
+    """True for retired Morph selections or blocked-store identities (never probed or cooled)."""
+    if isinstance(value, dict):
+        inst = str(value.get("instanceId") or "").lower()
+        model = str(value.get("model") or "").lower()
+        return inst == "morph" or model.startswith(("morph/", "morph-")) or "/morph-" in model
+    if isinstance(value, str):
+        inst, _, model = value.partition(":")
+        low_inst, low_model = inst.lower(), model.lower()
+        return low_inst == "morph" or low_model.startswith(("morph/", "morph-"))
+    return False
 
 
 class ModelsError(ValueError):
@@ -321,7 +330,7 @@ def read_blocked_file(file_path):
         return {"blocked": {}}
     if not isinstance(data, dict) or not isinstance(data.get("blocked"), dict):
         raise ModelsError(f"{BLOCKED_FILE} must hold a blocked object")
-    return data
+    return {**data, "blocked": {k: v for k, v in data["blocked"].items() if not is_retired_morph(k)}}
 
 
 FRACTION = re.compile(r"\.(\d+)")
@@ -383,9 +392,7 @@ def known_identities(table=None):
     """Every blocked-store identity a list can produce.
 
     An entry whose key is not one of these names a model no list carries any
-    more, so the reader drops it instead of keeping a stale block forever. A
-    router entry is known by its own route (`router:<chain>`) as well as by
-    each Morph model in its chains."""
+    more, so the reader drops it instead of keeping a stale block forever."""
     known = set()
     catalog = load() if table is None else table
     for name in LISTS:
@@ -395,7 +402,7 @@ def known_identities(table=None):
             if is_router(entry):
                 instance = entry["selection"]["instanceId"]
                 known |= {f"{instance}:{chain}" for chain in entry.get("chains") or {}}
-    return known
+    return {k for k in known if not is_retired_morph(k)}
 
 
 def ended_cooldown(entry, now):
@@ -470,6 +477,8 @@ def block_provider(selection, expires_at=None, now=None, cooldown=False, reason=
     expires_at = now + MANUAL_BLOCK_SECONDS if manual else _finite_number(expires_at)
     if not key or expires_at is None:
         raise ModelsError(f"block_provider needs a selection and a finite expires_at: {selection!r}, {expires_at!r}")
+    if is_retired_morph(selection) or is_retired_morph(key):
+        return
     file_path = blocked_path()
     with blocked_lock():
         try:
@@ -519,6 +528,8 @@ def cool_provider(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
     cap = _finite_number(max_seconds)
     if not key or base is None or cap is None or base <= 0 or cap < base:
         raise ModelsError(f"cool_provider needs a selection and positive bounds: {selection!r}")
+    if is_retired_morph(selection) or is_retired_morph(key):
+        return None
     now = time.time() if now is None else now
     file_path = blocked_path()
     with blocked_lock():
@@ -745,19 +756,24 @@ def distinct_vendor_reviewers(builder_models=(), blocked=None, key=None, exclude
     return picked
 
 
+def _pi_spec(entry):
+    sel = entry["selection"]
+    model = sel["model"]
+    if "/" in model:
+        return None if is_retired_morph(sel) else model
+    provider = PI_PROVIDERS.get(sel["instanceId"])
+    return f"{provider}/{model}" if provider else None
+
+
 def pi_routes(task_type=None):
     """The build list as pi route specs, `provider/model`, in the order the
-    task type uses.
-
-    A router entry contributes the models of the chain its route names, so the
-    installer rebuilds the router's own table from this file. Only an entry
-    whose model carries a pi provider prefix can run in pi."""
+    task type uses."""
     specs = []
     for entry in in_order("build", task_type=task_type):
         if is_router(entry):
-            specs += (entry.get("chains") or {}).get(chain_of(entry, task_type), [])
-        elif "/" in entry["selection"]["model"]:
-            specs.append(entry["selection"]["model"])
+            specs += [m for m in (entry.get("chains") or {}).get(chain_of(entry, task_type), []) if not is_retired_morph(m)]
+        elif (spec := _pi_spec(entry)):
+            specs.append(spec)
     return specs
 
 
@@ -767,9 +783,10 @@ def pi_identities():
     for entry in entries("build"):
         if is_router(entry):
             for model in chain_models(entry):
-                identities[model] = pi_identity(model)
-        elif "/" in entry["selection"]["model"]:
-            identities[entry["selection"]["model"]] = identity(entry["selection"])
+                if not is_retired_morph(model):
+                    identities[model] = pi_identity(model)
+        elif (spec := _pi_spec(entry)):
+            identities[spec] = identity(entry["selection"])
     return identities
 
 
