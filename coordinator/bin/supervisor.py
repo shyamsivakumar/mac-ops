@@ -62,17 +62,29 @@ def learned_claim_limit(rows):
     return limits
 def _open_refs(repo, prs):
     return {int(n) for pr in prs for n in pr_ticket_refs(pr.get("title"), pr.get("body"), repo)}
+def _is_ticket_claim(claim):
+    return claim["data"]["owner"].lower().startswith(f"ticket:{claim['repo']}#{claim['ticket']}:a")
 def claim_actions(rows, claims, prs, *, now=None, inactive=None, limits=None):
     now = time.time() if now is None else now
-    latest, closed, types, running = {}, {}, {}, {}
+    latest, closed, merged, ended_threads, types, running = {}, {}, {}, {}, {}, {}
     rows = sorted((r for r in rows if r["ts"] <= now), key=lambda r: r["ts"])
     limits = learned_claim_limit(rows) if limits is None else limits
     for row in rows:
         ids = journal.parse_request_id(row.get("attempt"))
-        key = ((row.get("repo") or ids["repo"] or "").lower(), row.get("ticket") or ids["ticket"])
+        repo_l = (row.get("repo") or ids["repo"] or "").lower()
+        key = (repo_l, row.get("ticket") or ids["ticket"])
         event = row["event"]
         if event in MERGED | CLOSED | {"ticket_abandoned"}:
             closed[key] = row["ts"]
+        if event in MERGED:
+            if event != "partial_merged":
+                merged[key] = row["ts"]
+            if type(row.get("pr")) is int:
+                closed[(repo_l, row["pr"])] = merged[(repo_l, row["pr"])] = row["ts"]
+        if event in ("thread_ended", "attempt_ended") and isinstance(row.get("thread"), str):
+            d = row.get("data") or {}
+            if (d.get("status") or d.get("outcome")) in claim_board.TERMINAL_STATUSES:
+                ended_threads[row["thread"]] = row["ts"]
         if event in PROGRESS | {"dropped"}:
             latest[key] = row["ts"]
         if event in START | {"attempt_ended", "dropped"}:
@@ -82,9 +94,18 @@ def claim_actions(rows, claims, prs, *, now=None, inactive=None, limits=None):
     actions = []
     for claim in claims:
         repo, ticket = key = claim["repo"], claim["ticket"]
-        if ticket in _open_refs(repo, prs[repo]) or (running.get(key) if inactive is None else key not in inactive):
-            continue
         since = claim["data"].get("held_since", claim["ts"])
+        if not _is_ticket_claim(claim):
+            data = claim["data"]
+            pr_num = data.get("pr") if type(data.get("pr")) is int else claim_board._owner_pr(data["owner"], repo)
+            cid, holder = data.get("claim_id"), data.get("thread")
+            done = (cid in inactive or (holder is not None and inactive.get(key) == holder)) if inactive is not None else ended_threads.get(holder, -math.inf) > since
+            if (pr_num is not None and merged.get((repo, pr_num), -math.inf) > since) or merged.get(key, -math.inf) > since or done:
+                actions.append({"action": "release", "key": data["owner"], "claim": claim})
+            continue
+        if ticket in _open_refs(repo, prs[repo]) or (
+                merged.get(key, -math.inf) <= since and (running.get(key) if inactive is None else key not in inactive)):
+            continue
         if closed.get(key, -math.inf) >= since:
             action = "release"
         elif now - max(since, latest.get(key, 0)) > limits.get(types.get(key), limits.get("", math.inf)):
@@ -106,12 +127,22 @@ def _claim_pass(q, pulls, rows, queue, now, held):
             q.merge_mode(r["repo"], {"ascend": repos[r["repo"]][1].get("ascend")}) != "ascend"]
     runner = live_runner(q.t3_call, status=q.thread_status_or_none)
     read_status = partial(runner.read, status_only=True) if runner else q.thread_status_or_none
-    inactive, observed = {}, list(rows)
+    inactive, inflight, observed = {}, set(), list(rows)
     drops = {_attempt(r): r["ts"] for r in rows if (r["event"], r.get("kind")) == ("dropped", "build")}
     for claim in held:
         repo, number = key = claim["repo"], claim["ticket"]
         canonical = repos[repo][0]
         owner = claim["data"]["owner"]
+        if not _is_ticket_claim(claim):
+            cid = claim["data"]["claim_id"]
+            if (any(isinstance(r, dict) and r.get("claim") == cid and not r.get("outcome") for r in (queue.get("launchAttempts") or {}).values())
+                    or any(isinstance(i, dict) and isinstance(i.get("claim"), list) and len(i["claim"]) >= 4 and i["claim"][3] == owner for i in queue.get("items") or [])):
+                inflight.add(cid)
+                continue
+            thread = claim["data"].get("thread") or receipts.get(owner.partition(" (coordq #")[0])
+            if thread and read_status(thread) in q.TERMINAL_STATUSES:
+                inactive[cid] = thread
+            continue
         prefix = f"ticket:{canonical}#{number}:a"
         thread = q.recorded_builder(receipts, canonical, number) or q.builder_thread_for_issue(canonical, number)
         if (any(rid.startswith(prefix) and not r.get("outcome") for rid, r in queue.get("launchAttempts", {}).items())
@@ -131,24 +162,37 @@ def _claim_pass(q, pulls, rows, queue, now, held):
                 not isinstance(pr.get("title") or pr.get("body"), str) for pr in prs):
             raise ValueError("open PR list unreadable")
         pulls[repo] = pulls[repos[repo][0]] = prs
-    planned = {r["key"]: r["action"] for r in claim_actions(observed, held, pulls, now=now, inactive=inactive, limits=limits)}
+        open_nums = {p["number"] for p in prs if type(p.get("number")) is int}
+        for c in held:
+            if c["repo"] == repo and not _is_ticket_claim(c) and c["data"]["claim_id"] not in inflight and c["data"]["claim_id"] not in inactive:
+                pr_num = c["data"].get("pr") if type(c["data"].get("pr")) is int else claim_board._owner_pr(c["data"]["owner"], repo)
+                if pr_num is not None and pr_num not in open_nums and isinstance(pr := next(iter(q.gh_json(f"repos/{repo}/pulls/{pr_num}", fresh=True) or ()), None), dict) and pr.get("merged_at"):
+                    observed.append({"repo": repo, "pr": pr_num, "ts": now, "event": "merged", "data": {}})
+    planned = {r["claim"]["data"]["claim_id"]: r["action"] for r in claim_actions(
+        observed, [c for c in held if c["data"]["claim_id"] not in inflight], pulls, now=now, inactive=inactive, limits=limits)}
     actions = []
     for claim in held:
         data, repo, ticket = claim["data"], claim["repo"], claim["ticket"]
-        key, action = data["owner"], planned.get(data["owner"])
+        key, action = data["owner"], planned.get(data["claim_id"])
         try:
             if action == "release_relaunch":
                 if _recover(q, pulls, "relaunch", key, {**claim, "repo": repos[repo][0]}, queue) != "relaunch":
                     continue
-            elif action and (thread := inactive[(repo, ticket)]) and read_status(thread) not in q.TERMINAL_STATUSES:
+            elif action and (thread := inactive.get(data["claim_id"] if not _is_ticket_claim(claim) else (repo, ticket))) and read_status(thread) not in q.TERMINAL_STATUSES:
                 continue
             if not action:
+                if not _is_ticket_claim(claim):
+                    continue
                 span = max(data["expires_at"] - claim["ts"], limits.get("", 0))
                 if data["expires_at"] - now <= span / 2:
                     claim_board._change("handover", data["claim_id"], expires_at=now + span,
                                         held_since=data.get("held_since", claim["ts"]))
                 continue
-            claim_board.release(data["claim_id"], reason=action)
+            try:
+                claim_board.release(data["claim_id"], reason=action)
+            except claim_board.Refused as exc:
+                if not str(exc).startswith("no live claim with ID "):
+                    raise
             actions.append({"action": action, "key": key})
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, SystemExit) as exc:
             q.log(f"supervisor {action or 'renew'} {key} deferred: {exc}")
@@ -397,9 +441,8 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
     if handle_claims and rows is not None:
         step("supervisor claims")
         try:
-            held = [r for r in claim_board.live([r for r in rows if r["event"] == "claim"])
-                    if r["data"]["owner"].lower().startswith(f"ticket:{r['repo']}#{r['ticket']}:a")]
-            managed = {subject(r).lower() for r in held}
+            held = claim_board.live([r for r in rows if r["event"] == "claim"])
+            managed = {subject(r).lower() for r in held if _is_ticket_claim(r)}
             actions = handle_claims(rows, queue, now, held)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
             log(f"supervisor skipped claim hold actions: {exc}")

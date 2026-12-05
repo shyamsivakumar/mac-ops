@@ -173,8 +173,12 @@ def dead_run_model(thread, limit_failure):
     if limit_failure:
         own = {"instanceId": thread.get("providerInstanceId"), "model": thread.get("model")}
         blocked = blocked | model_list.selection_identities(own)
-    chosen = model_list.first_available("build", None, blocked)
-    return chosen["selection"] if chosen else None
+    allow = (
+        (lambda e: orb_bridge.supports_selection(model_list.selection_for(e, "worker"), list_name="build"))
+        if orb_bridge.on() else None
+    )
+    chosen = model_list.first_available("build", None, blocked, allow=allow)
+    return model_list.selection_for(chosen, "worker") if chosen else None
 
 
 def dead_reference(repo, number):
