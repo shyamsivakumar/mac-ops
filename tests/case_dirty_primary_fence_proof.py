@@ -293,15 +293,15 @@ class MainRefreshResilienceTests(unittest.TestCase):
                 attempts = []
                 forwards = []
 
-                def fake_run(cmd, **kwargs):
+                def fake_run(cmd, *, _attempts=attempts, _exc_factory=exc_factory, **kwargs):
                     if cmd[3:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
                         return old_origin
                     if cmd[3:] == ["ls-remote", "origin", "refs/heads/main"]:
                         return f"{new_origin}\trefs/heads/main"
                     if cmd[3:] == ["fetch", "origin", "main"]:
-                        attempts.append(cmd)
-                        if len(attempts) == 1:
-                            raise exc_factory(cmd)
+                        _attempts.append(cmd)
+                        if len(_attempts) == 1:
+                            raise _exc_factory(cmd)
                         return ""
                     if cmd[3:] == ["rev-parse", "main", "origin/main"]:
                         return f"{local_main} {new_origin}"
@@ -315,7 +315,7 @@ class MainRefreshResilienceTests(unittest.TestCase):
                      patch.object(lane, "run", side_effect=fake_run), \
                      patch.object(lane.time, "sleep") as sleep_mock, \
                      patch.object(lane, "fast_forward_main",
-                                  side_effect=lambda r, *, incoming: forwards.append((r, incoming)) or True), \
+                                  side_effect=lambda r, *, incoming, _f=forwards: _f.append((r, incoming)) or True), \
                      contextlib.redirect_stdout(io.StringIO()) as out:
                     lane.drift_ff(ledger)
 
