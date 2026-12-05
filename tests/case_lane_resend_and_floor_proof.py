@@ -456,11 +456,18 @@ class LaneResendAndFloorProof(unittest.TestCase):
     def test_mixed_gate_report_keeps_fixer_eligible(self):
         import runpy
         from unittest.mock import Mock
-        block = runpy.run_path(str(Path(__file__).resolve().parents[1] / "coordinator/overnight/lane_fix.py"))["_block_repo_access"]
+        ns = runpy.run_path(str(Path(__file__).resolve().parents[1] / "coordinator/overnight/lane_fix.py"))
+        block, classify = ns["_block_repo_access"], ns["_repo_access_failure"]
+        md_access = "### Major — repository access\ngh: HTTP 403"
+        self.assertTrue(classify(md_access))
+        self.assertTrue(classify("Critical: https://api.github.com:443 returned HTTP 403"))
         mixed_reports = (
             "Major: coordinator/overnight/lane_fix.py:80 drops queued work.\nMinor: gh pr diff failed with HTTP 403\nVERDICT: FAIL",
             "Critical: gh pr diff 20\nHTTP 403\nMajor: drops queued work on retry.\nVERDICT: FAIL",
             "**F1 · Major** — drops queued work.\n**F2 · Minor** — gh pr diff failed with HTTP 403\nVERDICT: FAIL",
+            md_access + "\n### Major — heavy.py:42\nThe queue loses its pending job.\nPREREVIEW: FINDINGS",
+            md_access + "\n### Major — queue loss\nThe queue loses its pending job.\nPREREVIEW: FINDINGS",
+            "gh: HTTP 403\nheavy.py:42 drops the pending job.\nVERDICT: FAIL",
             '{"verdict":"FAIL","findings":[{"severity":"major","text":"drops queued work"},{"severity":"minor","text":"gh pr diff failed with HTTP 403"}]}\nVERDICT: FAIL',
         )
         for report in mixed_reports:

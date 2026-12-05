@@ -21,10 +21,10 @@ if TYPE_CHECKING:
 _REPO_ACCESS_DIRECT = re.compile(r"(?:could not resolve to a repository|(?:remote|fatal|gh|graphql|error):\s*(?:repository\b[^\n]*\bnot found|[^\n]*\brepository not found)|could not read username|resource not accessible by integration|permission denied\s*\(publickey\)|permission denied to\s+\S+|permission denied\b[^\n]{0,40}\b(?:repo(?:sitory)?|origin|github\.com|git\b|gh\b)|(?:cannot|could not|unable to)\s+(?:read|access)\s+(?:the\s+)?(?:repo(?:sitory)?|origin\b|github\b))", re.I)
 _REPO_ACCESS_CONTEXT = re.compile(r"(?:\bgh\s+(?:pr|api|issue|repo)\b|\bgh:|\bgraphql:|\bgit\s+(?:fetch|pull|clone|ls-remote|remote)\b|\b(?:remote|fatal):|api\.github\.com|https?://github\.com/|git@github\.com:|\bgithub\s+token\b|\borg(?:anization)?\s+access\b)", re.I)
 _REPO_ACCESS_ERROR = re.compile(r"(?:\b(?:http|status|code|error|returned)\s*[:=]?\s*40[134]\b|\b401\s+unauthorized\b|\b403\s+forbidden\b|\b404\s+not\s+found\b|\brepository\s+not\s+found\b|\bcould\s+not\s+resolve\s+to\s+a\s+repository\b|\b(?:permission denied|bad credentials|authentication failed|not accessible)\b)", re.I)
-_FINDING_HEAD = re.compile(r"^(?:[-*]|\d+[.)])?\s*(?:\*{1,2})?(?:(?:F\d+\s*[·:–-]\s*)?(?:critical|major|minor|nit)|F\d+)\b(?:\s*[·:–-]|\s*\*{1,2})", re.I)
+_FINDING_HEAD = re.compile(r"^(?:(?:#{1,6}\s+|(?:[-*]|\d+[.)])\s+))?(?:\*{1,2}|\[)?(?:(?:F\d+\s*[·:–—-]\s*)?(?:critical|major|minor|nit)|F\d+)\b(?:\s*[·:–—\]-]|\s*\*{1,2}|\s*$)", re.I)
 _REPORT_FOOTER = re.compile(r"^(?:(?:VERDICT|CHECK|PROVIDES|PREREVIEW|CHECK RECORD)\s*:|```)", re.I)
 _TRANSIENT_NET = re.compile(r"\b(?:timed?\s+out|timeout|connection\s+(?:refused|reset|closed)|econnreset|etimedout|rate\s+limit|too\s+many\s+requests|abuse\s+detection|http\s*(?:429|50[0234]))\b", re.I)
-_CODE_LOC = re.compile(r"(?:^|[\s(`'\"])(?!https?://)[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+:\d+(?:[–-]\d+)?")
+_CODE_LOC = re.compile(r"(?:^|[\s(`'\"])(?!https?://)(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|sh|bash|zsh|json|md|yml|yaml|toml|go|rs|swift|tla|cfg|ini|txt|c|cc|cpp|h|hpp|rb|java|kt|sql|html|css|plist)):\d+(?:[–—-]\d+)?")
 _REPO_MENTION = re.compile(r"(?:github\.com[:/]|repos/|repository\s+['\"`]?|(?:-R|--repo)(?:=|\s+)['\"`]?)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?=[\s'\"`#:/,.)]|$)", re.I)
 
 def _mentions_only_other_repo(window, repo):
