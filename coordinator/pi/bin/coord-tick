@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one coordinator tick as a fresh headless pi on DeepSeek.
+"""Run one coordinator tick as a fresh headless pi on Neon.
 
 launchd starts this every 30 minutes (dev.coordinator.tick). Each run is one
 short-lived pi process on the coordinator config, inside the coordinator
@@ -17,7 +17,7 @@ Environment knobs, all optional:
   COORD_TICK_LOG              log file (default ~/Library/Logs/coordinator/tick.log)
   COORD_TICK_LOCK             lock file (default ~/.local/state/mac-ops/coord-tick.lock)
   COORD_TICK_TIMEOUT          seconds before a run is killed (default 600)
-  COORD_TICK_MODEL            model id (default morph/morph-dsv41flash)
+  COORD_TICK_MODEL            model id (default antigravity-acp/gemini-4-neon)
   COORD_TICK_PRECHECK         "on" skips a tick with no wake-class event since the mark
   COORD_TICK_PRECHECK_CAP     seconds a precheck skip may save (default 7200)
   COORD_TICK_MARK             mark file (default ~/.local/state/mac-ops/coord-tick.mark)
@@ -54,8 +54,8 @@ LOG_PATH = Path(
     os.environ.get("COORD_TICK_LOG", HOME / "Library/Logs/coordinator/tick.log")
 )
 DEFAULT_MODELS = (
-    "morph/morph-dsv41flash", "morph/morph-dsv41flash-1017", "morph/morph-kimik31",
-    "claude-team/claude-sonnet-5-5", "cursor-acp/default",
+    "antigravity-acp/gemini-4-neon", "claude-team/claude-sonnet-5-5",
+    "cursor-acp/gemini-4-neon", "cursor-acp/default",
 )
 MODEL = os.environ.get("COORD_TICK_MODEL", DEFAULT_MODELS[0])
 PROVIDER_LIMIT_MARKERS = (
@@ -164,8 +164,8 @@ def tick_models() -> list[str]:
 
 def tick_model_selection(model: str) -> dict | None:
     """Map a coord-tick pi model spec to a models.py selection, if represented."""
-    if model.startswith("morph/"):
-        return {"instanceId": "pi", "model": model}
+    if model.startswith("antigravity-acp/"):
+        return {"instanceId": "antigravity", "model": model.split("/", 1)[1]}
     if model.startswith("cursor-acp/"):
         return {"instanceId": "cursor", "model": model.split("/", 1)[1]}
     if model.startswith(("claude-team/", "pi-claude-cli/")):

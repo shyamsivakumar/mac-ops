@@ -722,21 +722,44 @@ def model_shape_ok(selection):
                  or not selection["model"].startswith("task/")))
 
 
-def explicit_model_ok(selection, task_type=None): return model_shape_ok(selection) and selection["instanceId"] != model_list.ROUTER_INSTANCE
+VALID_ROUTER_ROUTES = frozenset(("quick", "chore", "standard", "ui", "research", "large", "worker", "fix", "rca", "risky", "design", "hard"))
+
+
+def _retired_selection(selection):
+    return isinstance(selection, dict) and (
+        model_list.is_retired_morph(selection)
+        or (selection.get("instanceId") in (model_list.ROUTER_INSTANCE, "pi")
+            and model_list.router_route(selection) in VALID_ROUTER_ROUTES)
+    )
+
+
+def _fallback_selection(task_type="fix", *, active_counts=None, allow=None, blocked=None):
+    entry = model_list.first_available(task_list(task_type), blocked=blocked, task_type=task_type,
+                                       active_counts=active_counts, allow=allow)
+    return model_list.selection_for(entry, task_type) if entry else None
+
+
+def explicit_model_ok(selection, task_type=None):
+    return model_shape_ok(selection) and selection["instanceId"] != model_list.ROUTER_INSTANCE and not model_list.is_retired_morph(selection)
 def blocked_refusal(ident, task_type, selection=None):
     reason = model_list.block_reason(selection or model_list.selection_of(ident)) or (selection and next((r for s in sorted(model_list.selection_identities(selection, task_list(task_type))) for r in (model_list.block_reason(model_list.selection_of(s)),) if r), None))
     return f"refused: {ident} is blocked{f' ({reason})' if reason else ''}, so taskType {task_type!r} cannot run on it"
 def selection_from_model(value, task_type="fix"):
-    if isinstance(value, dict): return value if model_shape_ok(value) else None
+    if isinstance(value, dict):
+        if not model_shape_ok(value): return None
+        return _fallback_selection(task_type) if _retired_selection(value) else value
     raw = value.strip() if isinstance(value, str) else ""
-    if not raw or (":" in raw and "/" not in raw.split(":", 1)[0]): return model_list.selection_of(raw) if raw else None
+    if not raw: return None
+    if model_list.is_retired_morph(raw) or raw.lower().startswith(("morph/", "morph-")) or (raw.startswith(model_list.ROUTE_PREFIX) and raw[len(model_list.ROUTE_PREFIX):] in VALID_ROUTER_ROUTES):
+        return _fallback_selection(task_type)
+    if ":" in raw and "/" not in raw.split(":", 1)[0]: return model_list.selection_of(raw)
     for ln in ("build", "fix", "panel", "review"):
         for e in model_list.entries(ln):
             if ln == "review" and e["selection"]["instanceId"] == "openai-api": continue
             if model_list.is_router(e) and any(m == raw or m.rsplit("/", 1)[-1] == raw.rsplit("/", 1)[-1] for m in model_list.chain_models(e)): return model_list.selection_for(e, task_type)
             if e["selection"]["model"] == raw or e["selection"]["model"].rsplit("/", 1)[-1] == raw.rsplit("/", 1)[-1]: return e["selection"]
 def _usable_builder_selection(sel, task_type, allow=None):
-    if not model_shape_ok(sel): return None
+    if not model_shape_ok(sel) or _retired_selection(sel): return None
     ln, blk, allowed = task_list(task_type), model_list.blocked_identities(table=None), model_list.find(sel, (task_list(task_type),))
     return None if (allowed is None and not explicit_model_ok(sel, task_type)) or (allow is not None and not orb_bridge.supports_selection(sel, list_name=ln)) or model_list.identity(sel) in blk or (allowed is not None and model_list.entry_blocked(allowed, blk)) else sel
 def pr_builder_selection(args, task_type, allow=None):
@@ -753,6 +776,9 @@ def with_model(args, active_counts=None, *, require_unblocked=False, project=Non
     resolved = dict(args)
     allow = amp_allow(resolved, task_type, project=project)
     defer = allow is not None and not require_unblocked and task_type in BUILD_TASK_TYPES + ("fix",)
+    if (resolved.get("modelSelection") is not None and task_type != "panel"
+            and model_shape_ok(resolved["modelSelection"]) and _retired_selection(resolved["modelSelection"])):
+        resolved.pop("modelSelection", None)
     if "modelSelection" not in resolved or resolved["modelSelection"] is None:
         if task_type == "panel":
             return None, "refused: a panel launch names its model from the panel list"
@@ -792,6 +818,8 @@ def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusa
     if task_type not in BUILD_TASK_TYPES and task_type != "fix":
         return args
     list_name, selection, project = task_list(task_type), args.get("modelSelection"), None
+    if _retired_selection(selection):
+        args, selection = {k: v for k, v in args.items() if k != "modelSelection"}, None
     if orb_bridge.on() and args.get("scratch") is not True and args.get("projectId") and args.get("projectId") != "mac-ops":
         project = project_for_orb(args.get("projectId"), allow_config_fallback=False)
         if not project: log(f"cannot resolve orb project {args.get('projectId')}, keeping launch queued"); return None
@@ -817,7 +845,11 @@ def rebalance_launch_args(args, active_counts, *, project_out=None, after_refusa
     return {**args, "modelSelection": model_list.selection_for(alt, task_type)}
 
 
-LEGACY_ROUTE_TASK_TYPES = {f"task/{name}": name for name in ("standard", "ui", "research", "rca", "chore")}
+LEGACY_ROUTE_TASK_TYPES = {
+    **{f"task/{name}": name for name in BUILD_TASK_TYPES + ("fix",)},
+    "task/quick": "standard",
+    "task/hard": "rca",
+}
 
 
 def queued_launch_args(tool, args):
@@ -831,6 +863,8 @@ def queued_launch_args(tool, args):
     if selection.get("instanceId") == "router" and selection.get("model") in LEGACY_ROUTE_TASK_TYPES:
         return {**{k: v for k, v in args.items() if k != "modelSelection"},
                 "taskType": LEGACY_ROUTE_TASK_TYPES[selection["model"]]}
+    if model_list.is_retired_morph(selection):
+        return {**{k: v for k, v in args.items() if k != "modelSelection"}, "taskType": "worker"}
     for list_name, task_type in (("review", "review"), ("build", "worker"), ("fix", "fix")):
         if (model_list.find(args["modelSelection"], (list_name,))
                 or model_list.router_covers(list_name, args["modelSelection"])):
@@ -1644,6 +1678,8 @@ def handle_build_launch_failure(item, failed_selection, failure, active_counts, 
     list_name = task_list(task_type)
     key = item["args"].get("clientRequestId") or f"item:{item['id']}"
     for ident in sorted(model_list.selection_identities(failed_selection, list_name)):
+        if model_list.is_retired_morph(ident):
+            continue
         selection = model_list.selection_of(ident)
         if reset is not None:
             model_list.block_provider(selection, reset, reason="reported reset")
@@ -4030,18 +4066,11 @@ def block_quota_provider(selection, failure, key):
                  seconds=PROVIDER_BLOCK_SECONDS, **journal.parse_request_id(key))
 
 
-def minute_limited(selection):
-    """True for Morph models and the router: their normal limits are per minute."""
-    instance = (selection or {}).get("instanceId")
-    model = str((selection or {}).get("model") or "")
-    return instance in ("morph", "router") or "morph-" in model
-
-
 def reported_reset(failure, now=None):
     """The reset time a refusal reports about itself, or None.
 
     Learned from the response, never a fixed number: 'Server requested 63718s retry delay'
-    or 'It resets at 00:00 UTC' (Morph's daily spend limit, 2026-12-02)."""
+    or 'It resets at 00:00 UTC'."""
     now = time.time() if now is None else now
     text = json.dumps(failure) if not isinstance(failure, str) else failure
     m = re.search(r"requested\s+(\d+)\s*s\s+retry delay", text)
@@ -4074,6 +4103,8 @@ def gate_limited(failure):
 
 
 def block_failed_provider(selection, failure, key):
+    if model_list.is_retired_morph(selection):
+        return
     payload, status, reset = gate_refusal(failure)
     try:
         reset = reset or reported_reset(payload)
@@ -4087,10 +4118,9 @@ def block_failed_provider(selection, failure, key):
         log(f"provider {provider} exhausted until {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(reset))} (reported by the refusal)")
         journal.emit("provider_exhausted", "coordq", provider=provider, reset_at=reset, **journal.parse_request_id(key))
         return
-    morph = minute_limited(selection)
-    if quota_failure(payload) and not morph:
+    if quota_failure(payload):
         return block_quota_provider(selection, payload, key)
-    word = rate_limit_failure(payload) or (morph and quota_failure(payload)) or ("HTTP 429" if status == 429 else None)
+    word = rate_limit_failure(payload) or ("HTTP 429" if status == 429 else None)
     if not word:
         return
     model_list.block_provider(selection, time.time() + RATE_LIMIT_COOLDOWN_SECONDS, cooldown=True, reason=word)
@@ -4133,7 +4163,8 @@ def probe_one_block():
     due = due_cooldown if is_cooldown else model_list.stale_blocks(PROBE_INTERVAL)
     if due:
         blocks = model_list.read_blocked_file(model_list.blocked_path())["blocked"]
-        due = [provider for provider in due if isinstance((entry := blocks.get(provider)), dict)
+        due = [provider for provider in due if not model_list.is_retired_morph(provider)
+               and isinstance((entry := blocks.get(provider)), dict)
                and entry.get("reason") != "reported reset"]
     if not due:
         return

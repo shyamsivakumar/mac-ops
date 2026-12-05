@@ -153,12 +153,12 @@ class OrbReadCacheProofTests(unittest.TestCase):
         self.assertEqual(record, {})
 
         # read_builder_model defers on ReadThrottled and accepts recorded model on ThreadNotFound.
-        bridge.remember("T-bm", "p1", "ticket:o/r#1", model="morph/morph-dsv41flash")
+        bridge.remember("T-bm", "p1", "ticket:o/r#1", model="google-vertex/gemini-4-neon")
         with patch.object(bridge.orb, "transcript", side_effect=od.ReadThrottled("amp threads export read-throttled")):
             with self.assertRaises(bridge.BuilderReadDeferred):
                 bridge.read_builder_model("T-bm")
         with patch.object(bridge.orb, "transcript", side_effect=od.ThreadNotFound("thread not found")):
-            self.assertEqual(bridge.read_builder_model("T-bm"), "morph/morph-dsv41flash")
+            self.assertEqual(bridge.read_builder_model("T-bm"), "google-vertex/gemini-4-neon")
 
         # Non-finite ORB_READ_TTL falls back to 25.0.
         with patch.dict(os.environ, {"ORB_READ_TTL": "inf"}):
