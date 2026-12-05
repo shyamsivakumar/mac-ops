@@ -2065,13 +2065,19 @@ def ff_drift():
     import lane_driver as lane
     repo = "fixture/repo"
     path = "/Users/shyamsivakumar/Code/fixture"
-    local, origin = "a" * 40, "b" * 40
+    local, origin, remote = "a" * 40, "b" * 40, "b" * 40
     forwards = []
+    fetches = []
     expected = [(repo, origin)]
     ancestor = True
 
     def run(cmd, **kwargs):
+        if cmd == ["git", "-C", path, "rev-parse", "--verify", "refs/remotes/origin/main"]:
+            return origin
+        if cmd == ["git", "-C", path, "ls-remote", "origin", "refs/heads/main"]:
+            return f"{remote}\trefs/heads/main"
         if cmd == ["git", "-C", path, "fetch", "origin", "main"]:
+            fetches.append(remote)
             return ""
         if cmd == ["git", "-C", path, "rev-parse", "main", "origin/main"]:
             return f"{local} {origin}"
@@ -2090,13 +2096,17 @@ def ff_drift():
          patch.object(lane, "run", side_effect=run):
         lane.drift_ff({})
         exact(forwards, expected)
+        exact(fetches, [])
         local = origin
         lane.drift_ff({})
         exact(forwards, expected)
+        exact(fetches, [])
         origin = "d" * 40
+        remote = "e" * 40
         ancestor = False
         lane.drift_ff({})
         exact(forwards, expected)
+        exact(fetches, [remote])
 
 
 def script_results():
