@@ -1544,6 +1544,69 @@ def fast_forward_main(repo, *, incoming=None):
     return True
 
 
+_COMMIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+MAIN_REFRESH_LS_REMOTE_TIMEOUT = 20
+MAIN_REFRESH_FETCH_TIMEOUT = 120
+MAIN_REFRESH_FETCH_RETRIES = 1
+MAIN_REFRESH_FETCH_BACKOFF = 2.0
+
+
+def _is_fetch_timeout(exc):
+    return isinstance(exc, subprocess.TimeoutExpired) or (
+        isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 124
+    )
+
+
+def _remote_main_oid(output):
+    for line in (output or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "refs/heads/main" and _COMMIT_OID.fullmatch(parts[0]):
+            return parts[0]
+    return None
+
+
+def _origin_main_matches(path):
+    try:
+        local = run(["git", "-C", path, "rev-parse", "--verify", "refs/remotes/origin/main"],
+                    timeout=MAIN_REFRESH_LS_REMOTE_TIMEOUT)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return False
+    if not _COMMIT_OID.fullmatch(local):
+        return False
+    try:
+        remote_out = run(["git", "-C", path, "ls-remote", "origin", "refs/heads/main"],
+                         timeout=MAIN_REFRESH_LS_REMOTE_TIMEOUT)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return False
+    return _remote_main_oid(remote_out) == local
+
+
+def _fetch_origin_main(repo, path):
+    if _origin_main_matches(path):
+        return True
+    cmd = ["git", "-C", path, "fetch", "origin", "main"]
+    attempts = 1 + max(0, int(MAIN_REFRESH_FETCH_RETRIES))
+    for attempt in range(attempts):
+        try:
+            run(cmd, timeout=MAIN_REFRESH_FETCH_TIMEOUT)
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if not _is_fetch_timeout(exc):
+                raise
+            if attempt + 1 < attempts:
+                _check_cancelled()
+                if MAIN_REFRESH_FETCH_BACKOFF > 0:
+                    time.sleep(MAIN_REFRESH_FETCH_BACKOFF)
+                continue
+            code = getattr(exc, "returncode", "timeout")
+            print(f"ITEM WARNING repo={repo} item=main-refresh command={shlex.join(cmd)!r} "
+                  f"exit={code} output='git fetch origin main timed out after {attempts} attempts; skipping'")
+            if not DRY:
+                journal.emit("main_refresh_fetch_timeout", "lane", repo=repo, item="main-refresh", attempts=attempts)
+            return False
+    return False
+
+
 def drift_ff(ledger):
     for repo in PATHS:
         with item_boundary(repo, "main-refresh", ledger):
@@ -1553,7 +1616,8 @@ def drift_ff(ledger):
             if not d or not os.path.isdir(d):
                 print(f"{CFG[repo]['key']:5} checkout absent: {d}; skipping")
                 continue
-            run(["git", "-C", d, "fetch", "origin", "main"], timeout=120)
+            if not _fetch_origin_main(repo, d):
+                continue
             out = run(["git", "-C", d, "rev-parse", "main", "origin/main"], timeout=60)
             ids = out.split()
             if len(ids) != 2 or ids[0] == ids[1]:

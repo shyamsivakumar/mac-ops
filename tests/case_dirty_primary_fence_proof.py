@@ -187,3 +187,235 @@ class DirtyPrimaryFenceProof(unittest.TestCase):
         self.assertEqual(self.git(self.primary, "rev-parse", "HEAD"), self.target)
         self.assertEqual((self.primary / "local.txt").read_text(), "local\n")
         self.assertEqual(self.cards(), [])
+
+
+class MainRefreshResilienceTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.journal = self.root / "journal"
+        self.repo_a = "fixture/repo-a"
+        self.repo_b = "fixture/repo-b"
+        self.path_a = "/Users/shyamsivakumar/Code/fixture-a"
+        self.path_b = "/Users/shyamsivakumar/Code/fixture-b"
+        stack.enter_context(patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(self.journal)}))
+        stack.enter_context(patch.object(lane, "PATHS", {self.repo_a: "fixture-a", self.repo_b: "fixture-b"}))
+        stack.enter_context(patch.object(lane, "LANE_REPOS", [self.repo_a, self.repo_b]))
+        stack.enter_context(patch.object(lane, "CFG", {
+            self.repo_a: {"key": "FA", "build": "here"},
+            self.repo_b: {"key": "FB", "build": "here"},
+        }))
+        stack.enter_context(patch.object(lane, "DRY", False))
+        stack.enter_context(patch.object(lane.os.path, "isdir", return_value=True))
+        stack.enter_context(patch.object(lane, "MAIN_REFRESH_FETCH_RETRIES", 1))
+        stack.enter_context(patch.object(lane, "MAIN_REFRESH_FETCH_BACKOFF", 0.5))
+
+    def _journal_events(self):
+        return [
+            json.loads(line)
+            for path in sorted(self.journal.glob("events-*.jsonl"))
+            for line in path.read_text().splitlines()
+            if line.strip()
+        ]
+
+    def test_matching_ls_remote_skips_git_fetch_and_still_fast_forwards_local_main(self):
+        local_main, origin_main = "1" * 40, "2" * 40
+        calls, forwards = [], []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[3:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+                return origin_main
+            if cmd[3:] == ["ls-remote", "origin", "refs/heads/main"]:
+                return f"{origin_main}\trefs/heads/main"
+            if cmd[3:] == ["fetch", "origin", "main"]:
+                raise AssertionError("fetch should be skipped when ls-remote matches origin/main")
+            if cmd[3:] == ["rev-parse", "main", "origin/main"]:
+                return f"{local_main} {origin_main}"
+            if cmd[3:] == ["merge-base", "--is-ancestor", local_main, origin_main]:
+                return ""
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        ledger = {}
+        with patch.object(lane, "LANE_REPOS", [self.repo_a]), \
+             patch.object(lane, "PATHS", {self.repo_a: "fixture-a"}), \
+             patch.object(lane, "run", side_effect=fake_run), \
+             patch.object(lane, "fast_forward_main",
+                          side_effect=lambda r, *, incoming: forwards.append((r, incoming)) or True), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            lane.drift_ff(ledger)
+
+        self.assertEqual(ledger.get("_item_failures", 0), 0)
+        self.assertEqual(forwards, [(self.repo_a, origin_main)])
+        self.assertFalse(any(c[3:4] == ["fetch"] for c in calls))
+        self.assertIn("main fast-forwarded", out.getvalue())
+
+    def test_differing_ls_remote_runs_git_fetch(self):
+        local_main, old_origin, new_origin = "1" * 40, "2" * 40, "3" * 40
+        fetched = []
+        forwards = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[3:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+                return old_origin
+            if cmd[3:] == ["ls-remote", "origin", "refs/heads/main"]:
+                return f"{new_origin}\trefs/heads/main"
+            if cmd[3:] == ["fetch", "origin", "main"]:
+                fetched.append(cmd)
+                return ""
+            if cmd[3:] == ["rev-parse", "main", "origin/main"]:
+                return f"{local_main} {new_origin}"
+            if cmd[3:] == ["merge-base", "--is-ancestor", local_main, new_origin]:
+                return ""
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        ledger = {}
+        with patch.object(lane, "LANE_REPOS", [self.repo_a]), \
+             patch.object(lane, "PATHS", {self.repo_a: "fixture-a"}), \
+             patch.object(lane, "run", side_effect=fake_run), \
+             patch.object(lane, "fast_forward_main",
+                          side_effect=lambda r, *, incoming: forwards.append((r, incoming)) or True), \
+             contextlib.redirect_stdout(io.StringIO()):
+            lane.drift_ff(ledger)
+
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(forwards, [(self.repo_a, new_origin)])
+        self.assertEqual(ledger.get("_item_failures", 0), 0)
+
+    def test_fetch_timeout_retries_once_and_succeeds(self):
+        local_main, old_origin, new_origin = "1" * 40, "2" * 40, "3" * 40
+        for exc_kind, exc_factory in (
+            ("TimeoutExpired", lambda cmd: subprocess.TimeoutExpired(cmd, 120)),
+            ("rc124", lambda cmd: subprocess.CalledProcessError(124, cmd)),
+        ):
+            with self.subTest(exc_kind=exc_kind):
+                attempts = []
+                forwards = []
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[3:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+                        return old_origin
+                    if cmd[3:] == ["ls-remote", "origin", "refs/heads/main"]:
+                        return f"{new_origin}\trefs/heads/main"
+                    if cmd[3:] == ["fetch", "origin", "main"]:
+                        attempts.append(cmd)
+                        if len(attempts) == 1:
+                            raise exc_factory(cmd)
+                        return ""
+                    if cmd[3:] == ["rev-parse", "main", "origin/main"]:
+                        return f"{local_main} {new_origin}"
+                    if cmd[3:] == ["merge-base", "--is-ancestor", local_main, new_origin]:
+                        return ""
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+
+                ledger = {}
+                with patch.object(lane, "LANE_REPOS", [self.repo_a]), \
+                     patch.object(lane, "PATHS", {self.repo_a: "fixture-a"}), \
+                     patch.object(lane, "run", side_effect=fake_run), \
+                     patch.object(lane.time, "sleep") as sleep_mock, \
+                     patch.object(lane, "fast_forward_main",
+                                  side_effect=lambda r, *, incoming: forwards.append((r, incoming)) or True), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    lane.drift_ff(ledger)
+
+                self.assertEqual(len(attempts), 2)
+                sleep_mock.assert_called_once_with(0.5)
+                self.assertEqual(forwards, [(self.repo_a, new_origin)])
+                self.assertEqual(ledger.get("_item_failures", 0), 0)
+                self.assertNotIn("ITEM WARNING", out.getvalue())
+
+    def test_persistent_fetch_timeout_is_isolated_and_does_not_fail_lane_pass(self):
+        old_origin, new_origin = "1" * 40, "2" * 40
+        fetch_counts = {self.path_a: 0, self.path_b: 0}
+        forwards = []
+
+        def fake_run(cmd, **kwargs):
+            path = cmd[2]
+            if cmd[3:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+                return old_origin
+            if cmd[3:] == ["ls-remote", "origin", "refs/heads/main"]:
+                return f"{new_origin}\trefs/heads/main"
+            if cmd[3:] == ["fetch", "origin", "main"]:
+                fetch_counts[path] += 1
+                if path == self.path_a:
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                return ""
+            if cmd[3:] == ["rev-parse", "main", "origin/main"]:
+                return f"{old_origin} {new_origin}"
+            if cmd[3:] == ["merge-base", "--is-ancestor", old_origin, new_origin]:
+                return ""
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        snapshot = {"tickets": [], "repos": {
+            self.repo_a: {"prs": [], "issues": []},
+            self.repo_b: {"prs": [], "issues": []},
+        }}
+        ledger = {}
+        with patch.object(lane, "MERGE_REPOS", []), \
+             patch.object(lane, "run", side_effect=fake_run), \
+             patch.object(lane.time, "sleep") as sleep_mock, \
+             patch.object(lane, "fast_forward_main",
+                          side_effect=lambda r, *, incoming: forwards.append((r, incoming)) or True), \
+             patch.object(lane, "watchdog"), \
+             patch.object(lane, "board_snapshot", return_value=snapshot), \
+             patch.object(lane, "busy", return_value=""), \
+             patch.object(lane, "settle_merged_prs"), \
+             patch.object(lane, "recover_dead_runs"), \
+             patch.object(lane, "settle_idle_completed"), \
+             patch.object(lane, "stall_receipts", return_value={}), \
+             patch.object(lane, "check_experiments"), \
+             patch.object(lane, "check_verify_fixes"), \
+             patch.object(lane, "top_up_fixes"), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            lane.run_pass(ledger)
+
+        output = out.getvalue()
+        self.assertEqual(fetch_counts, {self.path_a: 2, self.path_b: 1})
+        sleep_mock.assert_called_once_with(0.5)
+        self.assertEqual(forwards, [(self.repo_b, new_origin)])
+        self.assertEqual(ledger.get("_item_failures", 0), 0)
+        self.assertIn(f"ITEM WARNING repo={self.repo_a} item=main-refresh", output)
+        self.assertIn("ITEM SUMMARY failures=0", output)
+        self.assertNotIn("ITEM ERROR", output)
+        events = [row for row in self._journal_events() if row.get("event") == "main_refresh_fetch_timeout"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["repo"], self.repo_a)
+        self.assertEqual(events[0]["item"], "main-refresh")
+
+        with patch.object(lane, "DRY", True), \
+             patch.object(lane, "LANE_REPOS", [self.repo_a]), \
+             patch.object(lane, "PATHS", {self.repo_a: "fixture-a"}), \
+             patch.object(lane, "run", side_effect=fake_run), \
+             patch.object(lane.time, "sleep"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            lane.drift_ff({})
+        self.assertEqual(len([row for row in self._journal_events()
+                              if row.get("event") == "main_refresh_fetch_timeout"]), 1)
+
+    def test_non_timeout_git_fetch_error_still_surfaces_as_item_failure(self):
+        old_origin, new_origin = "1" * 40, "2" * 40
+        attempts = []
+
+        def fake_run(cmd, **kwargs):
+            if cmd[3:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+                return old_origin
+            if cmd[3:] == ["ls-remote", "origin", "refs/heads/main"]:
+                return f"{new_origin}\trefs/heads/main"
+            if cmd[3:] == ["fetch", "origin", "main"]:
+                attempts.append(cmd)
+                raise subprocess.CalledProcessError(128, cmd, stderr="fatal: corrupt repository")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        ledger = {}
+        with patch.object(lane, "LANE_REPOS", [self.repo_a]), \
+             patch.object(lane, "PATHS", {self.repo_a: "fixture-a"}), \
+             patch.object(lane, "run", side_effect=fake_run), \
+             patch.object(lane.time, "sleep") as sleep_mock, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            lane.drift_ff(ledger)
+
+        self.assertEqual(len(attempts), 1)
+        sleep_mock.assert_not_called()
+        self.assertEqual(ledger.get("_item_failures", 0), 1)
+        self.assertIn(f"ITEM ERROR repo={self.repo_a} item=main-refresh", out.getvalue())
