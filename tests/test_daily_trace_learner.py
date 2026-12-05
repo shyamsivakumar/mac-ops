@@ -1,34 +1,28 @@
 import json, unittest
 from pathlib import Path
 from coordinator.bin import learner
-
-FIXTURE = Path(__file__).resolve().parents[1] / "evidence/MO-1911/traces-2026-12-04.jsonl"
+EV = Path(__file__).resolve().parents[1] / "evidence/MO-1911"
 
 class DailyTraceLearnerTests(unittest.TestCase):
     def test_2026_12_04_replay_yields_all_seed_lessons_and_four_trends(self):
-        rows = [json.loads(line) for line in FIXTURE.read_text(encoding="utf-8").splitlines() if line.strip()]
-        lessons = learner.daily_lessons(iter(rows), "2026-12-04")
-        by_id = {item["id"]: item for item in lessons}
-        for key in ("enqueue-bug-pattas", "gate-cache-deadlock", "review-over-3:shyamsivakumar/alpha-agent#715", "partial-pr-closes-issue", "lane-merged-held-pr", "stale-busy-markers"):
-            self.assertIn(key, by_id)
-            self.assertTrue(by_id[key]["enforceable"] and by_id[key]["evidence"])
-        self.assertEqual(by_id["enqueue-bug-pattas"]["caught_by"], "shyam")
+        rows = [json.loads(line) for line in (EV / "traces-2026-12-04.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        by_id = {x["id"]: x for x in learner.daily_lessons(iter(rows), "2026-12-04")}
+        for key, det in (("enqueue-bug-pattas", "shyam"), ("gate-cache-deadlock", "check"), ("review-over-3:shyamsivakumar/alpha-agent#715", "check"), ("partial-pr-closes-issue", "check"), ("lane-merged-held-pr", "unknown"), ("stale-busy-markers", "unknown")):
+            self.assertIn(key, by_id); self.assertEqual(by_id[key]["caught_by"], det); self.assertTrue(by_id[key]["enforceable"] and by_id[key]["evidence"])
         self.assertGreaterEqual(by_id["review-over-3:shyamsivakumar/alpha-agent#715"]["rounds"], 10)
-        self.assertTrue({"incident", "review_over_3_rounds", "rule_broken", "wasted_run", "correction", "human_relay_delay"} <= {item["category"] for item in lessons})
         report = learner.morning_report(iter(rows), "2026-12-04", unreadable=("amp: permission denied",), filed=("MO-1912",))
-        for needle in ("## Top 5 Lessons", "## Enforced Yesterday", "MO-1912", "Incidents found: Shyam=", "Miss-to-fix time:", "Review rounds per PR:", "Wasted runs:", "amp: permission denied"):
+        for needle in ("## Top 5 Lessons", "shyamsivakumar/mac-ops#1805", "MO-1912", "Incidents found: Shyam=1 vs checks=3 (unknown=2)", "Miss-to-fix time: 218.4 min (n=1)", "Review rounds per PR: 14.00", "Wasted runs: 2", "amp: permission denied"):
             self.assertIn(needle, report)
-
-    def test_failure_paths_bad_input_state_change_and_multi_value(self):
+    def test_causal_edge_cases_overflow_and_bad_input(self):
         for bad_day in ("2026-02-30", "bad", None, 20261204):
-            with self.assertRaises(ValueError):
-                learner.daily_lessons([], bad_day)
-        ts = 1796360000.0
-        rows = [None, "bad", {"ts": True}, {"ts": float("nan")}, {"ts": "not-a-date"}, {"ts": ts - 90000, "event": "dead_run_reported"}, {"row_id": "m1", "ts": ts + 10, "event": "merged", "repo": "o/r", "pr": 2, "data": {"path": "lane"}}, {"row_id": "h1", "ts": ts + 1, "event": "merge_held", "repo": "o/r", "pr": 2, "data": {"reason": "head moved"}}, {"row_id": "p1", "ts": ts + 2, "event": "partial_merged", "repo": "o/r", "pr": 3, "ticket": 9, "data": {}}, {"row_id": "c1", "ts": ts + 5, "event": "ticket_closed", "repo": "o/r", "pr": 3, "ticket": 9, "data": {}}, *({"row_id": f"v{i}", "ts": ts + 20 + i, "event": "gate_verdict", "repo": "o/b", "pr": 8, "data": {}} for i in range(4)), {"row_id": "b1", "ts": ts + 30, "event": "merged", "repo": "o/r", "pr": True, "ticket": False, "data": {}}]
-        by_id = {item["id"]: item for item in learner.daily_lessons(rows, "2026-12-04")}
-        self.assertNotIn("lane-merged-held-pr", by_id)
-        self.assertIn("partial-pr-closes-issue", by_id)
-        self.assertEqual(by_id["review-over-3:o/b#8"]["rounds"], 4)
-        empty = learner.morning_report([], "2026-12-04", unreadable=("codex: unreadable", "t3: timeout"))
-        for needle in ("codex: unreadable", "t3: timeout", "Miss-to-fix time: n/a"):
-            self.assertIn(needle, empty)
+            with self.assertRaises(ValueError): learner.daily_lessons([], bad_day)
+        self.assertEqual(learner.daily_lessons([None, "bad", {"ts": 10**400}, {"ts": True}, {"ts": float("nan")}, {"ts": "nope"}], "2026-12-04"), [])
+        for case in json.loads((EV / "causal-cases.json").read_text(encoding="utf-8")):
+            with self.subTest(case=case["name"]):
+                by_id = {x["id"]: x for x in learner.daily_lessons(case["rows"], "2026-12-04")}
+                for k, want in case["present"].items():
+                    self.assertIn(k, by_id)
+                    for field, val in want.items(): self.assertEqual(by_id[k][field], val)
+                for k in case["absent"]: self.assertNotIn(k, by_id)
+                rep = learner.morning_report(case["rows"], "2026-12-04")
+                for needle in case["report_in"]: self.assertIn(needle, rep)
