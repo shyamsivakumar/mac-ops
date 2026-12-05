@@ -49,12 +49,14 @@ def record_failed(repo, number, head, ledger) -> tuple[int | None, bool]:
     raw_count = state.get("count") if isinstance(state, dict) else None
     if type(raw_count) is not int or raw_count < 0:
         return None, False
+    merge_fails = _merge_fail_heads(repo, number, ledger)
     seen = _failed_heads(repo, number, ledger)
     count = max(raw_count, len(seen))
     fail_key = f"failed:{repo}#{number}:{head}"
     if state.get("head") == head or f"fix:{repo}#{number}:{head}" in ledger or fail_key in ledger:
         return count, False
     count = max(raw_count, len(seen - {head})) + 1
-    ledger[fail_key] = True
+    if head in merge_fails:
+        ledger[fail_key] = True
     ledger[_round_key(repo, number)] = {"count": count, "head": head}
     return count, True
