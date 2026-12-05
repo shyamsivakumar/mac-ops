@@ -747,3 +747,143 @@ class AutoReleaseReconcileSafetyTests(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(ar.main(bad_argv), 1)
             self.assertNotIn("Traceback", err.getvalue())
+class AutoReleaseReconcileHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {
+            "COORD_JOURNAL_DIR": self.tmp.name,
+            "AUTO_RELEASE": "",
+            "AUTO_RELEASE_HEALTH_URL": "",
+            "DISCORD_BOT_TOKEN": "",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_delayed_rollback_restoration_is_terminal_and_never_redeployed(self):
+        # Exact official gate F1 reproducer + drain check.
+        head, prev = _H1, _H2
+        rows = [dict(event="auto_release_started", repo=ar.REPO, head=head, previous_sha=prev)]
+        def emit(event, **data):
+            rows.append(dict(event=event, **data))
+            return rows[-1]
+        serving = head
+        opts = dict(health_reader=lambda: ({"sourceSha": serving}, {"live": False}), deploy_status_reader=lambda: "idle", verify=True, watch_seconds=0)
+        with mock.patch.object(ar, "_journal_rows", return_value=rows), \
+                mock.patch.object(ar, "_emit_durable", side_effect=emit), \
+                mock.patch.object(ar, "_exec", side_effect=lambda stage, *args, **kw: (None, stage == "rollback")):
+            self.assertEqual(ar.reconcile(runner=object(), **opts)["failed_stage"], "reconcile_rollback_failed")
+            self.assertTrue(any(r.get("event") == "auto_release_rollback_started" for r in rows))
+            serving = prev
+            result = ar.reconcile(runner=object(), **opts)
+            self.assertEqual(result["resolved"][0]["outcome"], "rolled_back")
+
+        # Real journal + drain path: delayed rollback marks head seen so drain drops pending without redeploy.
+        ar._mutate_state(lambda s: s.update(pending=[{"repo": ar.REPO, "branch": "main", "head": _H3, "pr": 31, "merged_at": 100.0}]))
+        self.assertIsNotNone(ar._emit_durable("auto_release_started", repo=ar.REPO, head=_H3, previous_sha=_H1, phase="deploy"))
+        cur = [_H3]
+        r1 = ar.reconcile(health_reader=lambda: ({"sourceSha": cur[0]}, {"live": False}), deploy_status_reader=lambda: "idle",
+                          verify=True, watch_seconds=0, runner=lambda s, c: s == "rollback")
+        self.assertEqual(r1["failed_stage"], "reconcile_rollback_failed")
+        cur[0] = _H1
+        r2 = ar.reconcile(health_reader=lambda: ({"sourceSha": cur[0]}, {"live": False}), deploy_status_reader=lambda: "idle")
+        self.assertEqual((r2["status"], r2["resolved"][0]["outcome"]), ("reconciled", "rolled_back"))
+        deploys = []
+        self.assertEqual(ar.drain_due(wait=False, now_fn=lambda: 2000.0, runner=lambda s, c: (deploys.append(s) or True), dm_sender=lambda _: (True, None)), [])
+        self.assertEqual((deploys, ar._load_state().get("pending")), ([], []))
+
+    def test_railway_schema_validation_toctou_and_atomic_lock_and_watch_minimum(self):
+        # 1) Subprocess boundary rejects scalar false and contradictory objects.
+        rows = [dict(event="auto_release_started", repo=ar.REPO, head=_H1, previous_sha=_H2)]
+        for bad_stdout in ("false", _json.dumps({"status": "DEPLOYING", "deployments": [{"status": "SUCCESS"}]})):
+            cp = mock.Mock(returncode=0, stdout=bad_stdout, stderr="")
+            with mock.patch.object(ar, "_journal_rows", return_value=rows), \
+                    mock.patch.object(ar, "_read_health", return_value=({"sourceSha": _H2}, {"live": False})), \
+                    mock.patch.object(ar, "_emit_durable") as emit_bad, \
+                    mock.patch.object(ar.subprocess, "run", return_value=cp), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ar.main(["--reconcile", "--health-url", "https://example.invalid"]), 1)
+                emit_bad.assert_not_called()
+        self.assertFalse(ar._deploy_is_idle({"status": "DEPLOYING", "deployments": [{"status": "SUCCESS"}]}))
+
+        # 2) CLI enforces >= 600s watch minimum on real paths; full 600s watch runs cleanly with injected mono clock.
+        for bad_cli in (
+            ["--reconcile", "--verify", "--health-url", "https://example.invalid", "--watch-seconds", "0"],
+            ["--drain", "--watch-seconds", "59"],
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(ar.main(bad_cli), 1)
+            self.assertNotIn("Traceback", err.getvalue())
+        t = [0.0]
+        ticks = []
+        ok_w = ar._watch(_H1, ar.WATCH_SECONDS, None, health_reader=lambda: (ticks.append(t[0]) or ({"sourceSha": _H1}, {"live": False})),
+                         sleep=lambda dt: t.__setitem__(0, t[0] + dt), mono=lambda: t[0])
+        self.assertTrue(ok_w)
+        self.assertGreaterEqual(t[0], ar.WATCH_SECONDS)
+        self.assertGreaterEqual(len(ticks), 20)
+
+        # 3) External deploy starting during watch aborts verify before certifying pass or rolling back over it.
+        states = iter([[{"id": "d1", "status": "SUCCESS"}], [{"id": "d2", "status": "DEPLOYING"}]])
+        cmds = []
+        with mock.patch.object(ar, "_journal_rows", return_value=rows), mock.patch.object(ar, "_emit_durable") as emit_ext:
+            res_ext = ar.reconcile(health_reader=lambda: ({"sourceSha": _H1}, {"live": False}),
+                                   deploy_status_reader=lambda: next(states), verify=True, watch_seconds=0,
+                                   runner=lambda s, c: (cmds.append(s) or (s != "canary")))
+        self.assertEqual(res_ext["failed_stage"], "reconcile_deploy_active")
+        self.assertNotIn("rollback", cmds)
+        emit_ext.assert_not_called()
+
+        # 4) Mutating reconcile atomically creates .auto-release.lock when absent and blocks concurrent callers.
+        lock_path = Path(self.tmp.name) / ".auto-release.lock"
+        if lock_path.exists():
+            lock_path.unlink()
+        self.assertFalse(lock_path.exists())
+        nested = {}
+        def race_health():
+            nested["inner"] = ar.reconcile(health_reader=lambda: ({"sourceSha": _H2}, {"live": False}), deploy_status_reader=lambda: "idle")
+            return ({"sourceSha": _H2}, {"live": False})
+        with mock.patch.object(ar, "_journal_rows", return_value=rows), mock.patch.object(ar, "_emit_durable", return_value={"event": "ok"}):
+            outer = ar.reconcile(health_reader=race_health, deploy_status_reader=lambda: "idle")
+        self.assertEqual(outer["status"], "reconciled")
+        self.assertEqual(nested["inner"]["failed_stage"], "reconcile_deploy_active")
+        self.assertTrue(lock_path.exists())
+
+    def test_verify_kill_switch_verified_manual_rollback_and_per_destination_reporting(self):
+        # 1) Kill switch blocks verify start and mid-watch rollback deploy.
+        rows = [dict(event="auto_release_started", repo=ar.REPO, head=_H1, previous_sha=_H2)]
+        cmds = []
+        with mock.patch.object(ar, "_journal_rows", return_value=rows):
+            off_start = ar.reconcile(health_reader=lambda: ({"sourceSha": _H1}, {"live": False}), deploy_status_reader=lambda: "idle",
+                                     verify=True, watch_seconds=0, is_enabled=lambda: False, runner=lambda s, c: (cmds.append(s) or True))
+        self.assertEqual((off_start["failed_stage"], cmds), ("disabled", []))
+        toggle = iter([True, False])
+        with mock.patch.object(ar, "_journal_rows", return_value=rows), mock.patch.object(ar, "_emit_durable") as emit_off:
+            off_rb = ar.reconcile(health_reader=lambda: ({"sourceSha": _H1}, {"live": False}), deploy_status_reader=lambda: "idle",
+                                  verify=True, watch_seconds=0, is_enabled=lambda: next(toggle), runner=lambda s, c: (cmds.append(s) or False))
+        self.assertEqual(off_rb["failed_stage"], "disabled")
+        self.assertNotIn("rollback", cmds)
+        emit_off.assert_not_called()
+
+        # 2) Post-verified crash + manual restoration to prev reconciles as rolled_back instead of mismatch.
+        self.assertIsNotNone(ar._emit_durable("auto_release_started", repo=ar.REPO, head=_H1, previous_sha=_H0, phase="deploy"))
+        self.assertIsNotNone(ar._emit_durable("auto_release_verified", repo=ar.REPO, head=_H1, previous_sha=_H0))
+        dms, issues = [], []
+        issue_seq = iter([False, True])
+        rec_p1 = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": _H0}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: (issues.append(s) or next(issue_seq)),
+            dm_sender=lambda line: (dms.append(line) or True, None),
+        )
+        # 3) Partial report failure persists DM delivery so retry only retries #313 and converges without duplicate DM.
+        self.assertEqual((rec_p1["failed_stage"], rec_p1["dm_sent"], rec_p1["issue_sent"]), ("reconcile_report_failed", True, False))
+        rec_p2 = ar.reconcile(
+            health_reader=lambda: ({"sourceSha": _H0}, {"live": False}),
+            deploy_status_reader=lambda: "idle",
+            runner=lambda s, c: (issues.append(s) or next(issue_seq)),
+            dm_sender=lambda line: (dms.append(line) or True, None),
+        )
+        self.assertEqual((rec_p2["status"], rec_p2["resolved"][0]["outcome"]), ("reconciled", "rolled_back"))
+        self.assertEqual((len(dms), len(issues)), (1, 2))
+        self.assertEqual(ar._unrecovered(ar._journal_rows())[0], {})
