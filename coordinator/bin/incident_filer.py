@@ -6,19 +6,19 @@ from urllib import error as url_error, parse as url_parse, request as url_reques
 _BIN = str(Path(__file__).resolve().parent)
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
 import journal
-TARGET_REPO, DEFAULT_STATE = "shyamsivakumar/alpha-agent", "~/.local/state/mac-ops/incident-filer.json"
-POLL_INTERVAL, FETCH_TIMEOUT, CMD_TIMEOUT, MAX_BODY = 300, 10, 120, 2 << 20
-OPEN_LABELS, TICKET_BIN = "stage:todo,priority:1,type:standard,builder:neon", Path(__file__).with_name("ticket")
+TARGET_REPO, DEFAULT_STATE, OPEN_LABELS, TICKET_BIN, POLL_INTERVAL, FETCH_TIMEOUT, CMD_TIMEOUT, MAX_BODY, MAX_BUNDLE = "shyamsivakumar/alpha-agent", "~/.local/state/mac-ops/incident-filer.json", "stage:todo,priority:1,type:standard,builder:neon", Path(__file__).with_name("ticket"), 300, 10, 120, 2 << 20, 6000
 _ISSUE_URL_RE, _SECRET_RE = re.compile(r"/issues/([1-9][0-9]*)$"), re.compile(r"(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|x-internal-token\s*[:=]\s*\S+)", re.I)
+_ID_RE, _KIND_RE, _ISO_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$"), re.compile(r"^[a-z][a-z0-9_.-]{0,63}$"), re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
+class _NoRedirect(url_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl): raise url_error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
 def state_path(path=None): return Path(path or os.environ.get("COORD_INCIDENT_STATE") or DEFAULT_STATE).expanduser()
 def _scrub(text, token=""): return _SECRET_RE.sub("[redacted]", str(text or "").replace(token, "[redacted]") if token else str(text or "")).replace("```", "'''")
-def _line(val): return val.strip() if isinstance(val, str) and val.strip() and "\n" not in val and "\r" not in val else None
 def _emit(event, repo, **kw): return journal.emit(event, "incident_filer", repo=repo, **kw)
+def _exec(runner, cmd): return runner(cmd, timeout=CMD_TIMEOUT) if runner is not None else subprocess.run(cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT)
 def _read_state(path, *, repo=TARGET_REPO, incident_id=None):
     try:
         if not path.exists(): return {"last_poll": 0.0, "seen": {}}
-        data = json.loads(path.read_text(encoding="utf-8"))
-        lp = data.get("last_poll", 0.0) if isinstance(data, dict) else None
+        data = json.loads(path.read_text(encoding="utf-8")); lp = data.get("last_poll", 0.0) if isinstance(data, dict) else None
         if not isinstance(data, dict) or not isinstance(data.get("seen"), dict) or isinstance(lp, bool) or not isinstance(lp, (int, float)) or not math.isfinite(lp): raise ValueError("malformed state")
         return {"last_poll": float(lp), "seen": dict(data["seen"])}
     except (OSError, ValueError) as exc: _emit("incident_state_unreadable", repo, reason=type(exc).__name__, **({"incident_id": incident_id} if incident_id else {})); return None
@@ -39,54 +39,51 @@ def _lock(path):
         finally: fcntl.flock(fh, fcntl.LOCK_UN)
 def _valid_incident(row):
     if not isinstance(row, dict): return None
-    iid, kind, b = _line(row.get("id")), _line(row.get("kind")), row.get("bundle")
-    replay = _line(b.get("replayCommand")) if isinstance(b, dict) else None
-    return (iid, kind, replay) if iid and kind and replay and isinstance(b.get("posts"), list) and b.get("expected") is not None and b.get("actual") is not None else None
+    iid, kind, b, cnt, first, last = row.get("id"), row.get("kind"), row.get("bundle"), row.get("count", 1), row.get("firstSeenAt"), row.get("lastSeenAt")
+    if not (isinstance(iid, str) and _ID_RE.fullmatch(iid) and ".." not in iid and not _SECRET_RE.search(iid) and isinstance(kind, str) and _KIND_RE.fullmatch(kind) and type(cnt) is int and 1 <= cnt <= 10**9 and isinstance(first, str) and _ISO_RE.fullmatch(first) and isinstance(last, str) and _ISO_RE.fullmatch(last) and isinstance(b, dict) and isinstance(b.get("posts"), list) and b.get("expected") is not None and b.get("actual") is not None): return None
+    bundle_json = json.dumps({k: v for k, v in b.items() if k != "replayCommand"}, indent=2, sort_keys=True)
+    return None if _SECRET_RE.search(bundle_json) else (iid, kind, cnt, first, last, bundle_json)
 def poll(rows, *, state_file=None):
     items = rows.get("incidents") if isinstance(rows, dict) else rows
     if not isinstance(items, (list, tuple)) or (state := _read_state(state_path(state_file))) is None: return []
-    seen, fresh = set(state["seen"]), []
-    for row in items:
-        if (parsed := _valid_incident(row)) and parsed[0] not in seen: seen.add(parsed[0]); fresh.append(row)
-    return fresh
+    seen = set(state["seen"])
+    return [row for row in items if (parsed := _valid_incident(row)) and parsed[0] not in seen and not seen.add(parsed[0])]
 def issue_body(incident):
     if not (parsed := _valid_incident(incident)): raise ValueError("invalid incident payload")
-    iid, kind, replay = parsed; bundle, safe = _scrub(json.dumps(incident["bundle"], indent=2, sort_keys=True))[:6000], _scrub(replay)
-    return (f"## Goal and why\nAuto-filed incident `{_scrub(iid)}` (`{_scrub(kind)}`, count={incident.get('count', 1)}, firstSeenAt={incident.get('firstSeenAt')}, lastSeenAt={incident.get('lastSeenAt')}).\n\n"
-            f"## Context\nExpected: `{_scrub(incident['bundle']['expected'])}` | Actual: `{_scrub(incident['bundle']['actual'])}`\n\n```json\n{bundle}\n```\n\n"
-            "## Scope and non-goals\nIn:\n- `bot1/`\n- `replay/`\n\nOut:\n- live trading, secrets, paid services, force push\n\n## Design fit\nFix root cause without weakening checks.\n\n## Blocked by\nNone.\n\n"
-            f"## Acceptance and proof\n- Replay command fails on origin/main and exits 0 on head.\n\nProof command:\n```\n{safe}\n```\nExpected red signature: FAIL|Error|mismatch|exit|AssertionError\n\n"
-            f"## Empirical proof\nBe empirical. Prove it empirically.\n- Run `` {safe} `` red on origin/main and green on head; run `timeout 900 bash scripts/check.sh` on head.\n\n"
-            "## CI\n`timeout 900 bash scripts/check.sh`\n\n## Must not cause\nDuplicate orders, live trading mutations, or leaked secrets.\n\n## Data/secrets and stop conditions\nPaper only; no secrets read or printed.\n\n"
-            "## Failure behavior\nFail closed on malformed inputs; preserve existing refusal reasons.\n\n## Rollback\nRevert the PR.\n\n## Gate\nAstra.\n\n## Finish\nPR body: `Refs #ISSUE`, `Builder check: PASS <head>`, and replay proof output.\n")
+    iid, kind, cnt, first, last, bundle_json = parsed
+    if len(bundle_json) > MAX_BUNDLE: raise ValueError("incident bundle exceeds limit")
+    cmd = f"node bot1/incidents/verify.cjs --incident {iid}"
+    return (f"<!-- incident-id: {iid} -->\n## Goal and why\nAuto-filed incident `{iid}` (`{kind}`, count={cnt}, firstSeenAt={first}, lastSeenAt={last}).\n\n## Context\nExpected: `{_scrub(incident['bundle']['expected'])}` | Actual: `{_scrub(incident['bundle']['actual'])}`\n\n```json\n{_scrub(bundle_json)}\n```\n\n## Scope and non-goals\nIn:\n- `bot1/`\n- `replay/`\n\nOut:\n- live trading, secrets, paid services, force push\n\n## Design fit\nFix root cause without weakening checks.\n\n## Blocked by\nNone.\n\n"
+            f"## Acceptance and proof\n- Replay command fails on origin/main and exits 0 on head.\n\nProof command:\n```\n{cmd}\n```\nExpected red signature: FAIL|Error|mismatch|exit|AssertionError\n\n## Empirical proof\nBe empirical. Prove it empirically.\n- Run `{cmd}` red on origin/main and green on head; run `timeout 900 bash scripts/check.sh` on head.\n\n## CI\n`timeout 900 bash scripts/check.sh`\n\n## Must not cause\nDuplicate orders, live trading mutations, or leaked secrets.\n\n## Data/secrets and stop conditions\nPaper only; no secrets read or printed.\n\n## Failure behavior\nFail closed on malformed inputs; preserve existing refusal reasons.\n\n## Rollback\nRevert the PR.\n\n## Gate\nAstra.\n\n## Finish\nPR body: `Refs #ISSUE`, `Builder check: PASS <head>`, and replay proof output.\n")
+def _start_issue(state, path, iid, num, url, repo, runner):
+    try: res = _exec(runner, [sys.executable, str(TICKET_BIN), "start", f"{repo}#{num}"]); started, err = res.returncode == 0, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+    except (OSError, subprocess.SubprocessError) as exc: started, err = False, f"{type(exc).__name__}: {exc}"
+    if started: state["seen"][iid]["started"] = True; _write_state(path, state); _emit("incident_started", repo, ticket=num, incident_id=iid, builder="neon")
+    else: _emit("incident_start_failed", repo, ticket=num, incident_id=iid, reason=_scrub(err)[:200])
+    return {"id": iid, "issue": num, "url": url, "started": started}
 def file(incident, *, state_file=None, repo=TARGET_REPO, runner=None, now=None):
     if not (parsed := _valid_incident(incident)): _emit("incident_invalid", repo, reason="invalid incident payload"); return None
-    iid, kind, _ = parsed; path, ts = state_path(state_file), time.time() if now is None else float(now)
-    run = runner or (lambda cmd, timeout=CMD_TIMEOUT: subprocess.run(cmd, capture_output=True, text=True, timeout=timeout))
+    iid, kind, _, first, _, bundle_json = parsed
+    if len(bundle_json) > MAX_BUNDLE: _emit("incident_oversize", repo, incident_id=iid, reason=f"bundle {len(bundle_json)} > {MAX_BUNDLE}"); return None
+    path, ts = state_path(state_file), time.time() if now is None else float(now)
     with _lock(path):
-        if (state := _read_state(path, repo=repo, incident_id=iid)) is None or iid in state["seen"]: return None
+        if (state := _read_state(path, repo=repo, incident_id=iid)) is None: return None
+        if (prev := state["seen"].get(iid)) is not None: return _start_issue(state, path, iid, int(prev["issue"]), prev.get("url", ""), repo, runner) if isinstance(prev, dict) and prev.get("issue") and not prev.get("started") and not prev.get("pending") else None
+        state["seen"][iid] = {"pending": True, "kind": kind, "first_seen_at": first, "filed_at": ts, "started": False}; _write_state(path, state)
         try:
-            opened = run([sys.executable, str(TICKET_BIN), "open", "--repo", repo, "--title", _scrub(f"Incident {kind}: {iid}")[:140], "--body", issue_body(incident), "--label", OPEN_LABELS], timeout=CMD_TIMEOUT)
-            out = json.loads(opened.stdout) if opened.returncode == 0 else None
-            match = _ISSUE_URL_RE.search(str(out.get("url") or "")) if isinstance(out, dict) else None
-            err = "" if match else (opened.stderr or opened.stdout or f"exit {opened.returncode}").strip()
-        except (OSError, ValueError, subprocess.SubprocessError) as exc: match, err = None, f"{type(exc).__name__}: {exc}"
-        if not match: _emit("incident_open_failed", repo, incident_id=iid, kind=kind, reason=_scrub(err)[:200]); return None
-        num, url = int(match.group(1)), out["url"]
-        state["seen"][iid] = {"issue": num, "url": url, "kind": kind, "first_seen_at": incident.get("firstSeenAt"), "filed_at": ts, "started": False}; _write_state(path, state)
-        _emit("incident_filed", repo, ticket=num, incident_id=iid, kind=kind, first_seen_at=incident.get("firstSeenAt"), filed_at=ts)
-        try: res = run([sys.executable, str(TICKET_BIN), "start", f"{repo}#{num}"], timeout=CMD_TIMEOUT); started, err = res.returncode == 0, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-        except (OSError, subprocess.SubprocessError) as exc: started, err = False, f"{type(exc).__name__}: {exc}"
-        if started: state["seen"][iid]["started"] = True; _write_state(path, state); _emit("incident_started", repo, ticket=num, incident_id=iid, builder="neon")
-        else: _emit("incident_start_failed", repo, ticket=num, incident_id=iid, reason=_scrub(err)[:200])
-        return {"id": iid, "issue": num, "url": url, "started": started}
+            opened = _exec(runner, [sys.executable, str(TICKET_BIN), "open", "--repo", repo, "--title", f"Incident {kind}: {iid}"[:140], "--body", issue_body(incident), "--label", OPEN_LABELS])
+            out = json.loads(opened.stdout) if opened.returncode == 0 else None; hit, refused, err = (_ISSUE_URL_RE.search(str(out.get("url") or "")) if isinstance(out, dict) else None), opened.returncode == 2, (opened.stderr or opened.stdout or f"exit {opened.returncode}").strip()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc: hit, refused, err = None, False, f"{type(exc).__name__}: {exc}"
+        if not hit:
+            if refused: state["seen"].pop(iid, None); _write_state(path, state)
+            _emit("incident_open_failed", repo, incident_id=iid, kind=kind, pending=not refused, reason=_scrub(err)[:200]); return None
+        num, url = int(hit.group(1)), out["url"]; state["seen"][iid] = {"issue": num, "url": url, "kind": kind, "first_seen_at": first, "filed_at": ts, "started": False}; _write_state(path, state)
+        _emit("incident_filed", repo, ticket=num, incident_id=iid, kind=kind, first_seen_at=first, filed_at=ts); return _start_issue(state, path, iid, num, url, repo, runner)
 def fetch_incidents(url, *, token=None, timeout=FETCH_TIMEOUT, opener=None):
     parsed = url_parse.urlparse(str(url or ""))
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in str(url)): raise ValueError("invalid URL")
-    with (opener or url_request.urlopen)(url_request.Request(url, headers={"Accept": "application/json", **({"x-internal-token": token} if token else {})}, method="GET"), timeout=timeout) as resp: raw = resp.read(MAX_BODY + 1)
-    if len(raw) > MAX_BODY: raise ValueError("payload exceeds limit")
-    payload = json.loads(raw.decode("utf-8"))
-    if not isinstance(payload, dict) or not isinstance(payload.get("incidents"), list): raise ValueError("missing incidents list")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in str(url)) or (parsed.scheme == "http" and token and (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1")): raise ValueError("invalid URL")
+    with (opener or url_request.build_opener(_NoRedirect).open)(url_request.Request(url, headers={"Accept": "application/json", **({"x-internal-token": token} if token else {})}, method="GET"), timeout=timeout) as resp: raw = resp.read(MAX_BODY + 1)
+    if len(raw) > MAX_BODY or not isinstance(payload := json.loads(raw.decode("utf-8")), dict) or not isinstance(payload.get("incidents"), list): raise ValueError("invalid incidents payload")
     return payload["incidents"]
 def incident_pass(*, url=None, token=None, state_file=None, now=None, force=False, opener=None, runner=None):
     if os.environ.get("COORD_INCIDENT_FILER") == "off": return []
@@ -99,5 +96,9 @@ def incident_pass(*, url=None, token=None, state_file=None, now=None, force=Fals
     except (OSError, ValueError, url_error.URLError, TimeoutError) as exc: _emit("incident_poll_failed", TARGET_REPO, reason=_scrub(f"{type(exc).__name__}: {exc}", tok)[:200]); return []
     with _lock(path):
         if (state := _read_state(path)) is None: return []
-        state["last_poll"] = ts; _write_state(path, state)
-    return [r for inc in poll(rows, state_file=path) if (r := file(inc, state_file=path, runner=runner, now=ts))]
+        state["last_poll"] = ts; _write_state(path, state); retry_ids = [k for k, v in state["seen"].items() if isinstance(v, dict) and v.get("issue") and not v.get("started") and not v.get("pending")]
+    results = [r for inc in poll(rows, state_file=path) if (r := file(inc, state_file=path, runner=runner, now=ts))]
+    for iid in retry_ids:
+        with _lock(path):
+            if (st := _read_state(path)) and isinstance((e := st["seen"].get(iid)), dict) and e.get("issue") and not e.get("started"): results.append(_start_issue(st, path, iid, int(e["issue"]), e.get("url", ""), TARGET_REPO, runner))
+    return results
