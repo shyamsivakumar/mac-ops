@@ -2788,16 +2788,20 @@ def decisions_path():
 
 
 _EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
-_LEFT_SECTION_HEAD = re.compile(r"(?im)^(#{1,6})\s+left for later\s*$")
+_LEFT_SECTION_HEAD = re.compile(r"(?im)^(#{1,6})[ \t]+left for later[ \t]*:?[ \t]*$")
 _TILDE_BLOCK = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)")
 _UNCLOSED_TICK = re.compile(r"(?ms)^`{3,}.*\Z")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
 
 
-def _unquoted_body(body):
+def _strip_fences(body):
     text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
-    text = _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text))
-    return "\n".join(re.sub(r"`[^`\n]*`", " ", line) for line in text.splitlines() if not line.lstrip().startswith(">"))
+    return _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text))
+
+
+def _unquoted_body(body):
+    return "\n".join(re.sub(r"`[^`\n]*`", " ", line) for line in _strip_fences(body).splitlines()
+                     if not line.lstrip().startswith(">"))
 
 
 def _validated_pr_text(pull, pr_number, *, fallback_title=None):
@@ -2820,13 +2824,13 @@ def partial_close_left(body, title=""):
         raise Refuse("PR metadata has non-string body")
     if title is not None and not isinstance(title, str):
         raise Refuse("PR metadata has invalid title")
-    left = partial_claim(body, title or "")
+    text = _strip_fences(body)
+    left = partial_claim(text, title or "")
     if left is not None:
         return left
-    text = _TILDE_BLOCK.sub(" ", FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n")))
     for heading in _LEFT_SECTION_HEAD.finditer(text):
         depth = len(heading.group(1))
-        section = re.split(rf"(?m)^#{{1,{depth}}}\s+", text[heading.end():], maxsplit=1)[0].strip()
+        section = re.split(rf"(?m)^#{{1,{depth}}}[ \t]+", text[heading.end():], maxsplit=1)[0].strip()
         lines = [line.strip() for line in section.splitlines() if line.strip()]
         if lines and not all(_EMPTY_LEFT.match(line) for line in lines):
             return section

@@ -154,8 +154,9 @@ class PartialCloseNeverClosesIssueTest(unittest.TestCase):
 
     def test_prereview_edge_cases_quoted_refs_depth_and_merge_commit(self):
         head = "a" * 40
-        for body in ("Partial: yes\n\n> Refs #709\n", "Partial: yes\n\nSee `Refs #709`.\n",
-                     "Partial: yes\n\n~~~\nCloses #709\n~~~\n", "Partial: yes\n\n```\nCloses #709\n"):
+        for body in ("Partial: yes\n\n> Refs #709\n", "Partial: yes\n\n> > Closes #709\n",
+                     "Partial: yes\n\nSee `Refs #709`.\n", "Partial: yes\n\n~~~\nCloses #709\n~~~\n",
+                     "Partial: yes\n\n```\nCloses #709\n", None):
             pull = {"state": "MERGED", "headRefOid": head, "title": "AT-185 partial", "body": body,
                     "mergeCommit": {"oid": "b" * 40}, "baseRefName": "main"}
             with self.assertRaises(ticket.Refuse):
@@ -165,7 +166,18 @@ class PartialCloseNeverClosesIssueTest(unittest.TestCase):
                     "mergeCommit": bad_mc, "baseRefName": "main"}
             with self.assertRaises(ticket.Refuse):
                 self._run_close(pull)
-        self.assertIsNone(ticket.partial_close_left("Refs #709\n\n### Left for later\nNone.\n\n### Tests\n- ran\n", "AT-185"))
+        for non_partial in (
+            "Refs #709\n\n### Left for later\nNone.\n\n### Tests\n- ran\n",
+            "Refs #709\n\n```\n## Left for later\n- example\n",
+            "Refs #709\n\n~~~\nPartial: yes\n~~~\n",
+            "Refs #709\n\n```\nPartial: yes\n",
+            "Refs #709\n#\nLeft for later\n- not a heading\n",
+        ):
+            self.assertIsNone(ticket.partial_close_left(non_partial, "AT-185"))
+        self.assertEqual(
+            ticket.partial_close_left("Refs #709\n\n## Left for later:\n- wire live\n", "AT-185"),
+            "- wire live",
+        )
         self.assertEqual(
             ticket.partial_close_left("Refs #709\n\n## Left for later\nNone.\n\n## Left for later\n- wire live\n", "AT-185"),
             "- wire live",
