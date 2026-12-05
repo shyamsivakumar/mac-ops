@@ -924,42 +924,25 @@ def empirical_gap(cfg, body):
 
 
 TRADING_REPOS = frozenset({"alpha-agent", "strategy-replay-workbench", "alpha-trader"})
-TRADING_PATH_RE = re.compile(
-    r"(?i)(?:^|[/._-])(?:orders?|execut(?:e|ion|or)|exits?|stops?|fills?|sizing|copy|"
-    r"traders?|trades?|trading|bot1|live|shadow|brokers?|positions?|booking)(?:$|[/._-])"
-)
+TRADING_PATH_RE = re.compile(r"(?i)(?:^|[/._-])(?:orders?|execut(?:e|ion|or)|exits?|stops?|fills?|sizing|copy|traders?|trades?|trading|bot1|live|shadow|brokers?|positions?|booking)(?:$|[/._-])")
 _RECORDED_RE = re.compile(r"(?i)(?<!\bno )(?<!\bnot )(?<!\bwithout )\b(?:recorded|captured|real|historical)\b")
 _PROD_SHAPED_RE = re.compile(r"(?i)\b(?:production(?:[-\s]+shaped)?|prod(?:[-\s]+shaped)?)\b")
 _POST_INPUT_RE = re.compile(r"(?i)\b(?:posts?|messages?|alerts?|signals?|events?|payloads?|inputs?|trades?)\b")
 _E2E_RE = re.compile(r"(?i)\b(?:end[-\s]+to[-\s]+end|e2e)\b")
-_ORDER_RE = re.compile(r"(?i)\borders?\b")
-_NAMED_REFUSAL_RE = re.compile(r"(?i)\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b")
-_FIXTURE_ONLY_RE = re.compile(
-    r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )"
-    r"\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|synthetic\s+(?:only\s+)?fixtures?|hand[-\s]+crafted\s+fixtures?)\b"
-)
-_SOLE_FIXTURE_RE = re.compile(
-    r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )"
-    r"\b(?:fixture[-\s]+only|fixtures?\s+only|(?:only|solely(?:\s+(?:from|on|with|using))?)\s+(?:builder[-\s]+written\s+|synthetic\s+|hand[-\s]+crafted\s+)?fixtures?)\b"
-)
+_OUTCOME_RE = re.compile(r"(?i)(?:\b(?:to|into|assert(?:s|ing)?|verif(?:y|ies|ying)|expect(?:s|ing)?|check(?:s|ing)?|produc(?:e|es|ing)|emit(?:s|ting)?|yield(?:s|ing)?|print(?:s|ing)?|output(?:s|ting)?|show(?:s|ing)?|result(?:s|ing)?\s+in|reach(?:es|ing)?|confirm(?:s|ing)?)\b|->|=>)[^.!?;]{0,60}(?:\b(?:an?\s+|the\s+|\d+\s+|valid\s+|submitted\s+|paper\s+)?orders?\b(?!\s+(?:messages?|posts?|alerts?|signals?|events?|payloads?|inputs?|files?|replays?|failures?|paths?|schema|entry))|\b(?:(?:named|explicit|typed|coded|reasoned)\s+(?:refusals?|rejections?)|refusal\s+(?:reason|code|name))\b)")
+_FIXTURE_ONLY_RE = re.compile(r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\bnot a )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )(?<!\bnot using )\b(?:builder[-\s]+written|fixture[-\s]+only|fixtures?\s+only|only\s+(?:builder[-\s]+written\s+)?fixtures?|synthetic\s+(?:only\s+)?fixtures?|hand[-\s]+crafted\s+fixtures?)\b")
+_SOLE_FIXTURE_RE = re.compile(r"(?i)(?<!\bnot )(?<!\bno )(?<!\bnever )(?<!\binstead of )(?<!\bbeyond )(?<!\brather than )\b(?:fixture[-\s]+only|fixtures?\s+only|(?:only|solely(?:\s+(?:from|on|with|using))?)\s+(?:builder[-\s]+written\s+|synthetic\s+|hand[-\s]+crafted\s+)?fixtures?)\b")
 _TRADING_WAIVER_RE = re.compile(r"(?im)^[ \t]*(?:[-*][ \t]+)?\**Waiver:\**[ \t]*([^\n]+?)[ \t]*(?:—|--|–|:[ \t]+|[ \t]+-[ \t]+)[ \t]*([^\n]*[A-Za-z0-9][^\n]*)$")
-_TRADING_WAIVER_TOPIC_RE = re.compile(
-    r"(?i)\b(?:(?:recorded|production[-\s]+shaped|prod[-\s]+shaped)\s+(?:(?:trading|production[-\s]+shaped|prod[-\s]+shaped)\s+)?(?:posts?|messages?|alerts?|signals?|events?|replay|e2e|end[-\s]+to[-\s]+end)|"
-    r"(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|(?:trading|order|recorded)[-\s]+golden[-\s]+path)\b"
-)
+_TRADING_WAIVER_TOPIC_RE = re.compile(r"(?i)\b(?:(?:recorded|production[-\s]+shaped|prod[-\s]+shaped)\s+(?:(?:trading|production[-\s]+shaped|prod[-\s]+shaped)\s+)?(?:posts?|messages?|alerts?|signals?|events?|replay|e2e|end[-\s]+to[-\s]+end)|(?:trading|order)[-\s]+(?:path|replay|e2e|end[-\s]+to[-\s]+end)|(?:trading|order|recorded)[-\s]+golden[-\s]+path)\b")
 _REPLAY_ACTION_RE = re.compile(r"(?i)\b(?:run|runs|running|replay|replays|replaying|feed|feeds|feeding|execute|executes|executing|process|processes|processing|drive|drives|driving)\b")
-_NEGATED_REPLAY_RE = re.compile(
-    r"(?i)\b(?:skip|skips|skipping|omit|omits|omitting|defer|defers|waive|waives|without|no|not|never|do\s+not|don't|cannot|can't)\b.{0,40}\b(?:recorded|replay|run|running|execute|production[-\s]+shaped|prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e)\b"
-)
-_LIVE_DISCLAIMER_RE = re.compile(r"(?i)\b(?:without|no|not|never)\s+(?:live|real|broker|production)\s+(?:order\s+)?(?:submission|execution|fills?|placement|trading|keys?|orders?)\b")
-_NEGATED_OUTCOME_RE = re.compile(
-    r"(?i)(?:\b(?:without|skip|skips|skipping|omit|omits|omitting|ignore|ignores|ignoring)\b.{0,30}\b(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?)\b"
-    r"|\b(?:do\s+not|don't|not|never)\s+(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|produce|emit|expect)\b.{0,25}\b(?:orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?|assertions?)\b"
-    r"|\bno\s+(?:orders?|refusals?|outcome)\s+(?:check|assertion|verification)\b)"
-)
+_NEGATED_REPLAY_RE = re.compile(r"(?i)\b(?:skip|skips|skipping|omit|omits|omitting|defer|defers|waive|waives|without|no|not|never|do\s+not|don't|cannot|can't)\b.{0,40}\b(?:recorded|replay|run|running|execute|production[-\s]+shaped|prod[-\s]+shaped|end[-\s]+to[-\s]+end|e2e)\b")
+_LIVE_DISCLAIMER_RE = re.compile(r"(?i)\b(?:without|no|not|never)\s+(?:(?:check|plac|submitt|send|execut|touch|hitt|requir|trigger|us)ing\s+|(?:check|place|submit|send|execute|touch|hit|require|trigger|use)\s+)?(?:live|real|broker|production)\s+(?:order\s+)?(?:submission|execution|fills?|placement|trading|keys?|orders?)\b")
+_NEGATED_OUTCOME_RE = re.compile(r"(?i)(?:\b(?:without|skip|skips|skipping|omit|omits|omitting|ignore|ignores|ignoring)\b.{0,30}\b(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?)\b|\b(?:do\s+not|don't|not|never)\s+(?:check(?:ing)?|assert(?:ing)?|verif(?:y|ying)|validat(?:e|ing)|inspect(?:ing)?|produce|emit|expect)\b.{0,25}\b(?:orders?|(?:named\s+)?(?:refusals?|rejections?)|outcomes?|assertions?)\b|\bno\s+(?:orders?|refusals?|outcome)\s+(?:check|assertion|verification)\b)")
 _CONDITIONAL_RE = re.compile(r"(?i)\b(?:if\s+(?:possible|available|needed|applicable|recorded\b|captured\b|real\b|time\s+permits)|when\s+available|optional(?:ly)?|best[-\s]+effort|nice\s+to\s+have)\b")
 _PLACEHOLDER_WAIVER_RE = re.compile(r"(?i)\b(?:tbd|todo|pending|to\s+follow|later|placeholder|n/a|none|unknown|wip)\b")
-_EMPIRICAL_CMD_RE = re.compile(r"(?:\b(?:python3?|pytest|node|npm|npx|pnpm|yarn|bash|sh|uv|cargo|go|make|ts-node|tsx|bun)\s+\S+|\./[A-Za-z0-9_./-]+)")
+_WAIVER_REASON_RE = re.compile(r"(?i)\b(?:no|not|only|unchanged|pure|schema|docs?|comment|rename|refactor|format|lint|log(?:ging)?|metric|ui|css|config|read[-\s]?only|non[-\s]?trading|display|cosmetic|typo|dead|delet(?:e|ed|ion)|remov(?:e|ed)|helper)\b")
+_EMPIRICAL_CMD_RE = re.compile(r"(?:\b(?:python3?|pytest|node|npm|npx|pnpm|yarn|bash|sh|uv|cargo|go|make|ts-node|tsx|bun)\s+(?:-[mk]\s+\S+|(?:run|test|exec)\s+\S+|[A-Za-z0-9_./-]*[/\.][A-Za-z0-9_./-]+|(?:replay|golden|e2e)[A-Za-z0-9_./-]*)|\./[A-Za-z0-9_./-]+)")
+_TRIVIAL_CMD_RE = re.compile(r"(?i)(?:^|[\s`'\"])(?:--version|-V|--help|-h)(?=[\s`'\",.;:]|$)")
 _GOLDEN_RE = re.compile(r"(?i)\b(?:trading|order|recorded)[-\s]+golden[-\s]+path\b|\bgolden[-\s]+path\b")
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 
@@ -967,9 +950,9 @@ _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 def _scope_in_paths(body):
     files = list(scope_files(body, wide=True))
     for line in _scope_in_lines(body, include_inline=True):
-        cleaned = re.sub(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+", " ", line)
-        for token in _clean_path_tokens(re.findall(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+", cleaned), wide=True):
-            if not (token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md")) and token not in files:
+        head = re.split(r"\s+(?:—|–|-)\s+|:\s+", re.sub(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+", " ", line), maxsplit=1)[0]
+        for token in _clean_path_tokens(re.findall(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+", head), wide=True):
+            if ("." in token.rsplit("/", 1)[-1] or token.count("/") >= 2 or token.endswith("/")) and not (token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md")) and token not in files:
                 files.append(token)
     return files
 
@@ -979,14 +962,15 @@ def touches_trading_path(body, repo=None):
     files = _scope_in_paths(body)
     if not files and is_evidence_or_docs_only(body):
         return False
+    has_trading = any(TRADING_PATH_RE.search(re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", f)) for f in files)
     if (repo or "").rsplit("/", 1)[-1].lower() in TRADING_REPOS:
-        return any(TRADING_PATH_RE.search(f) for f in files) if (files and all(f.startswith("web/") for f in files)) else True
+        return has_trading if (files and all(f.startswith("web/") for f in files)) else True
     proofs = proof_run.PROOF_LINE.findall(body) if not files else ()
     if proofs and all(p.strip().strip("`").strip().lower().startswith("none (prose)") for p in proofs):
         return False
     if repo in STRICT_SIZE_REPOS:
         return False
-    return True if any(TRADING_PATH_RE.search(f) for f in files) else (None if not repo else False)
+    return True if has_trading else (None if not repo else False)
 
 
 def _active_blocks(text):
@@ -1013,15 +997,18 @@ def _active_blocks(text):
 
 
 def _valid_trading_waiver(text):
-    return any(_TRADING_WAIVER_TOPIC_RE.search(m.group(1)) and len(m.group(2).strip()) >= 15
-               and not _PLACEHOLDER_WAIVER_RE.search(m.group(2))
-               and len(re.findall(r"[A-Za-z0-9]{2,}", m.group(2))) >= 3 for m in _TRADING_WAIVER_RE.finditer(text))
+    for m in _TRADING_WAIVER_RE.finditer(text):
+        reason = re.sub(r"^[\W_]+|[\W_]+$", "", m.group(2))
+        words = re.findall(r"[A-Za-z]{2,}", reason)
+        if _TRADING_WAIVER_TOPIC_RE.search(m.group(1)) and len(reason) >= 20 and len(words) >= 4 and sum(len(w) >= 4 for w in words) >= 2 and _WAIVER_REASON_RE.search(reason) and not _PLACEHOLDER_WAIVER_RE.search(reason):
+            return True
+    return False
 
 
 def _has_recorded_e2e_clause(text):
     req = (_REPLAY_ACTION_RE, _RECORDED_RE, _PROD_SHAPED_RE, _POST_INPUT_RE, _E2E_RE)
     return any(
-        all(p.search(norm) for p in req) and (_ORDER_RE.search(norm) or _NAMED_REFUSAL_RE.search(norm))
+        all(p.search(norm) for p in req) and _OUTCOME_RE.search(norm)
         and not any(_SOLE_FIXTURE_RE.search(s) and _E2E_RE.search(s) for s in sents)
         and any(_REPLAY_ACTION_RE.search(s) and _RECORDED_RE.search(s) and _PROD_SHAPED_RE.search(s)
                 and _POST_INPUT_RE.search(s) and _E2E_RE.search(s) and not _SOLE_FIXTURE_RE.search(s) for s in sents)
@@ -1034,8 +1021,7 @@ def _has_empirical_replay_proof(text):
         return True
     return any(
         any((_RECORDED_RE.search(s) or _GOLDEN_RE.search(s)) and not _SOLE_FIXTURE_RE.search(s)
-            and (_ORDER_RE.search(s) or _NAMED_REFUSAL_RE.search(s) or re.search(r"(?i)\brefusals?\b", s))
-            and _EMPIRICAL_CMD_RE.search(s) for s in sents)
+            and _OUTCOME_RE.search(s) and _EMPIRICAL_CMD_RE.search(s) and not _TRIVIAL_CMD_RE.search(s) for s in sents)
         for _, sents in _active_blocks(text)
     )
 
