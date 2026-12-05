@@ -331,3 +331,125 @@ class AutoReleaseDrainAndHardeningTests(unittest.TestCase):
             self.assertEqual(len(out), 1)
         self.assertEqual(ar.drain_due(wait=False, now_fn=lambda: 2700.0, health_reader=lambda: (None, None),
                                       runner=lambda s, c: True, dm_sender=lambda _: (True, None)), [])
+
+
+class AutoReleaseDrainRetryDryAndSingleOwnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {
+            "COORD_JOURNAL_DIR": self.tmp.name,
+            "AUTO_RELEASE": "",
+            "AUTO_RELEASE_HEALTH_URL": "",
+            "DISCORD_BOT_TOKEN": "",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_f1_final_batch_retries_transient_preflight_and_caps_attempts(self):
+        entry = dict(repo=ar.REPO, branch="main", head=_H1, pr=1, merged_at=1)
+        slept = []
+        with mock.patch.object(ar, "enabled", return_value=True),              mock.patch.object(ar, "_journal_state", return_value=(set(), set(), [], None)),              mock.patch.object(ar, "run", side_effect=[dict(status="failed", failed_stage="preflight_live"), dict(status="passed")]) as run:
+            ar._mutate_state(lambda s: s.update(pending=[entry]))
+            res = ar.drain_due(now_fn=lambda: 2000, sleep=slept.append)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(len(slept), 1)
+        self.assertEqual([r["status"] for r in res], ["failed", "passed"])
+        self.assertEqual(ar._load_state().get("pending"), [])
+
+        # Permanent preflight failure stops at MAX_PREFLIGHT_RETRIES even if _journal_state is empty.
+        ar._mutate_state(lambda s: s.update(pending=[dict(repo=ar.REPO, branch="main", head=_H2, pr=2, merged_at=1)]))
+        with mock.patch.object(ar, "enabled", return_value=True),              mock.patch.object(ar, "_journal_state", return_value=(set(), set(), [], None)),              mock.patch.object(ar, "run", return_value=dict(status="failed", failed_stage="preflight_live")) as run_perm:
+            ar.drain_due(now_fn=lambda: 2000, sleep=lambda _: None)
+            self.assertEqual(run_perm.call_count, ar.MAX_PREFLIGHT_RETRIES)
+
+        # Mid-wait disable during retry backoff halts further drain attempts.
+        ar._mutate_state(lambda s: s.update(pending=[dict(repo=ar.REPO, branch="main", head=_H3, pr=3, merged_at=1)]))
+        toggles = iter([True, True, False])
+        with mock.patch.object(ar, "enabled", side_effect=lambda: next(toggles)),              mock.patch.object(ar, "_journal_state", return_value=(set(), set(), [], None)),              mock.patch.object(ar, "run", return_value=dict(status="failed", failed_stage="preflight_live")) as run_off:
+            ar.drain_due(now_fn=lambda: 2000, sleep=lambda _: None)
+            self.assertEqual(run_off.call_count, 1)
+
+        # CLI --drain exits 0 when a batch recovers after transient preflight retry.
+        with mock.patch.object(ar, "drain_due", return_value=[
+            dict(head=_H1, status="failed", failed_stage="preflight_live"),
+            dict(head=_H1, status="passed", failed_stage=None),
+        ]):
+            self.assertEqual(ar.main(["--drain"]), 0)
+
+    def test_f2_cli_drain_dry_run_is_side_effect_free_and_rejects_conflicting_flags(self):
+        with mock.patch.object(ar, "drain_due", return_value=[]) as drain:
+            try:
+                ar.main(["--drain", "--dry-run"])
+            except SystemExit:
+                pass
+            self.assertFalse(drain.called and not drain.call_args.kwargs.get("dry_run"))
+
+        # End-to-end --drain --dry-run previews due batches without modifying pending, journal, or locks.
+        entries = [
+            {"repo": ar.REPO, "branch": "main", "head": _H1, "pr": 761, "merged_at": 1000.0},
+            {"repo": ar.REPO, "branch": "main", "head": _H2, "pr": 763, "merged_at": 1240.0},
+            {"repo": ar.REPO, "branch": "main", "head": _H3, "pr": 765, "merged_at": 1950.0},
+        ]
+        ar._mutate_state(lambda s: s.update(pending=entries))
+        before_state = (Path(self.tmp.name) / "auto-release-state.json").read_text(encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(ar.time, "time", return_value=2000.0), contextlib.redirect_stdout(buf):
+            rc = ar.main(["--drain", "--dry-run", "--previous-sha", _H0])
+        self.assertEqual(rc, 0)
+        self.assertIn(f"head={_H2[:8]} prs=#761,#763", buf.getvalue())
+        self.assertNotIn(f"head={_H3[:8]}", buf.getvalue())
+        self.assertEqual((Path(self.tmp.name) / "auto-release-state.json").read_text(encoding="utf-8"), before_state)
+        self.assertFalse((Path(self.tmp.name) / ".auto-release-drain.lock").exists())
+        self.assertEqual(list(journal.recent_rows()), [])
+
+        # Conflicting --drain + --merges prints one stderr line without traceback and exits 1.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc_bad = ar.main(["--drain", "--merges", "unused.json"])
+        self.assertEqual(rc_bad, 1)
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_f3_journal_is_single_recovery_owner_across_rollover_and_pre_deploy_interruption(self):
+        # 1) No unrecovered key is ever written to auto-release-state.json during pass or rollback_failed.
+        rb_fail = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                         runner=lambda s, c: s not in ("canary", "rollback"), dm_sender=lambda _: (True, None))
+        self.assertEqual(rb_fail["status"], "rollback_failed")
+        self.assertNotIn("unrecovered", ar._load_state())
+
+        # 2) Pre-2-month rollover in events-2025-01.jsonl blocks without any state file, then unblocks via journal.
+        old_file = Path(self.tmp.name) / "events-2025-01.jsonl"
+        old_file.write_text(_json.dumps({"event": "auto_release_started", "repo": ar.REPO, "head": _H2, "ts": 100.0}) + "\n", encoding="utf-8")
+        for f in Path(self.tmp.name).glob("events-2026-*.jsonl"):
+            f.unlink()
+        with mock.patch.object(ar.journal, "recent_rows", return_value=[]):
+            blocked = ar.run(dict(head=_H3), previous_sha=_H0, is_enabled=lambda: True,
+                             runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((blocked["status"], blocked["failed_stage"]), ("failed", "blocked_unrecovered"))
+        journal.emit("auto_release", "auto_release", repo=ar.REPO, head=_H2, status="rolled_back")
+        recovered = ar.run(dict(head=_H3), previous_sha=_H0, is_enabled=lambda: True,
+                           runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual(recovered["status"], "passed")
+        self.assertNotIn("unrecovered", ar._load_state())
+
+        # 3) Failed start journal write before deploy leaves zero recovery block; retry succeeds deterministically.
+        real_emit = journal.emit
+        fail_once = iter([True, False])
+        def flaky_emit(ev, actor, **kw):
+            if ev == "auto_release_started" and next(fail_once, False):
+                return None
+            return real_emit(ev, actor, **kw)
+        with mock.patch.object(ar.journal, "emit", side_effect=flaky_emit):
+            first = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                           runner=lambda *a: True, dm_sender=lambda _: (True, None))
+            second = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                            runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((first["status"], first["failed_stage"]), ("failed", "start_journal_failed"))
+        self.assertEqual(second["status"], "passed")
+        self.assertNotIn("unrecovered", ar._load_state())
+
+        # 4) Unreadable journal file fails closed before deploy instead of bypassing recovery check.
+        with mock.patch.object(ar, "_journal_rows", side_effect=OSError("permission denied")):
+            unreadable = ar.run(dict(head=_H1), previous_sha=_H0, is_enabled=lambda: True,
+                                runner=lambda *a: True, dm_sender=lambda _: (True, None))
+        self.assertEqual((unreadable["status"], unreadable["failed_stage"], unreadable["stages"]), ("failed", "journal_unreadable", []))
