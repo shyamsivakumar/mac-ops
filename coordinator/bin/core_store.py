@@ -616,3 +616,115 @@ def wait_cycle_victim(group: Iterable[Any], claims: Iterable[tuple[Any, Any]], c
     members = set(group)
     candidates = {target for source, target in chain(claims, cells) if source in members and target in members}
     return max(candidates, key=lambda node: (acquired[held[node]["data"]["claim_id"]], node)) if candidates else None
+
+
+JOURNAL_VERSION: int = 1
+JOURNAL_COMMON: tuple[str, ...] = ("repo", "ticket", "pr", "head", "thread", "item", "attempt", "kind", "model", "arm")
+_EXPERIMENT_SIDES: Mapping[str, tuple[str, str]] = {"builder": ("arm", "experiment"), "gate": ("gate_arm", "gate_experiment")}
+
+def treatment_matches(experiments: Iterable[Mapping[str, Any]], arm: Any, side: Any, name: Any) -> bool:
+    return arm == "treatment" and any(
+        entry.get("side") == side and isinstance(names := entry.get("names"), list) and name in names for entry in experiments
+    )
+
+def stamp_experiment_arms(experiments: Iterable[Mapping[str, Any]], resolve: Callable[[Mapping[str, Any]], str]) -> dict[str, Any]:
+    stamp: dict[str, Any] = {}
+    for entry in experiments:
+        arm_key, name_key = _EXPERIMENT_SIDES[entry["side"]]
+        stamp[arm_key], stamp[name_key] = resolve(entry), entry["name"]
+    return stamp
+
+def parse_jsonl_rows(lines: Iterable[str | bytes]) -> Iterator[Any]:
+    for line in lines:
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+def find_assigned_arm(lines: Iterable[str], repo: Any, ticket: int, *, gate: bool = False) -> tuple[bool, Any]:
+    for row in parse_jsonl_rows(reversed(lines if isinstance(lines, (list, tuple)) else list(lines))):
+        if isinstance(row, dict) and row.get("event") == "assigned" and row.get("repo") == repo and row.get("ticket") == ticket:
+            data = row.get("data")
+            return True, (data.get("gate_arm") if isinstance(data, Mapping) else None) if gate else row.get("arm")
+    return False, None
+
+def build_journal_row(
+    event: str, actor: Any, now: float, fields: Mapping[str, Any], *,
+    runner_port: Callable[[], bool] | None = None, sha: Any = None,
+    manifest: Mapping[str, Any] | None = None, via_tick: bool = False, version: int = JOURNAL_VERSION,
+) -> tuple[dict[str, Any], str]:
+    rest = dict(fields)
+    row: dict[str, Any] = {"v": version, "ts": now, "event": event, "actor": actor, **{k: rest.pop(k, None) for k in JOURNAL_COMMON}}
+    data: dict[str, Any] = {**(rest.pop("data", None) or {}), **rest}
+    row["data"] = data
+    job_id = data.get("job_id")
+    if event == "job_ended" and isinstance(job_id, str) and JOB_KEY.fullmatch(job_id) and runner_port is not None and runner_port():
+        row["job"], row["thread"] = job_id, None
+    data["sha"] = sha
+    data["manifest"] = manifest.get(row["arm"] or "control") if isinstance(manifest, Mapping) else None
+    if via_tick:
+        data["via_tick"] = True
+    return row, json.dumps(row, default=str, separators=(",", ":")) + "\n"
+
+def has_merged_row(raw_lines: Iterable[str | bytes], repo: Any, pr: Any) -> bool:
+    return any(
+        isinstance(row, dict) and row.get("event") == "merged" and row.get("repo") == repo and row.get("pr") == pr
+        for row in parse_jsonl_rows(raw_lines)
+    )
+
+def nonempty_text(value: Any) -> str | None:
+    return text if isinstance(value, str) and (text := value.strip()) else None
+
+def valid_subject(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+def valid_ts(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= 10**18
+    return isinstance(value, float) and value == value and abs(value) != float("inf")
+
+def validate_decision(subject: Any, answer: Any, by: Any, source: Any) -> tuple[dict[str, str] | None, list[str]]:
+    values: dict[str, str | None] = {
+        "subject": subject if valid_subject(subject) else None, "answer": nonempty_text(answer),
+        "by": nonempty_text(by), "source": nonempty_text(source),
+    }
+    bad = [key for key, val in values.items() if val is None]
+    return (None, bad) if bad else (cast(dict[str, str], values), [])
+
+def parse_decision_row(row: Any, subject: str) -> dict[str, Any] | None:
+    if not isinstance(row, dict) or row.get("event") != "decision":
+        return None
+    ts, data = row.get("ts"), row.get("data")
+    if not valid_ts(ts) or not isinstance(data, dict) or data.get("subject") != subject:
+        return None
+    answer, by, source = nonempty_text(data.get("answer")), nonempty_text(data.get("by")), nonempty_text(data.get("source"))
+    if answer is None or by is None or source is None:
+        return None
+    return {"subject": subject, "answer": answer, "by": by, "source": source, "time": ts, "ts": ts}
+
+def latest_decision_in_lines(lines: Iterable[str], subject: str) -> dict[str, Any] | None:
+    if not valid_subject(subject):
+        return None
+    rev = reversed(lines if isinstance(lines, (list, tuple)) else list(lines))
+    for row in parse_jsonl_rows(line for line in rev if '"decision"' in line):
+        if (parsed := parse_decision_row(row, subject)) is not None:
+            return parsed
+    return None
+
+def fold_open_attempt(rows: Iterable[Any], repo: Any, ticket: Any) -> dict[str, Any] | None:
+    target, last = str(ticket), cast("dict[str, Any] | None", None)
+    for row in rows:
+        if not isinstance(row, dict) or row.get("repo") != repo or str(row.get("ticket")) != target:
+            continue
+        if (event := row.get("event")) == "ticket_started":
+            last = row
+        elif event == "attempt_ended":
+            last = None
+    return last
+
+def gap_fields(card: Any, missing: str, looked: Any, topic: str | None = None) -> dict[str, Any]:
+    card_text = str(card)
+    return {"ticket": int(card_text) if card_text.isdigit() else None, "card": card_text, "missing": missing,
+            "looked": looked, "topic": topic or " ".join(re.findall(r"[a-z0-9]+", missing.lower()))}
