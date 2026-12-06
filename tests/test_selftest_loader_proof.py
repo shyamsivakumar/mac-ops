@@ -276,5 +276,21 @@ class TestInstallCoordinatorVerifyArchive(unittest.TestCase):
                 self.assertIn(str(installed_selftest), drifted["differ"])
 
 
+class TestSelftestRelocated(unittest.TestCase):
+    def test_selftest_relocated_out_of_runtime(self):
+        import json
+
+        sys.path.insert(0, str(ROOT / "coordinator" / "bin"))
+        import proof_run
+
+        self.assertFalse((ROOT / "coordinator" / "overnight" / "selftest.py").exists())
+        self.assertTrue((ROOT / "tests" / "overnight_selftest_proof.py").is_file())
+        self.assertIn("tests/overnight_selftest_proof.py", proof_run.SELFTEST_PATHS)
+        tickets = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
+        hot_files = tickets["repos"]["shyamsivakumar/mac-ops"]["hotFiles"]
+        self.assertIn("tests/overnight_selftest_proof.py", hot_files)
+        self.assertNotIn("coordinator/overnight/selftest.py", hot_files)
+
+
 if __name__ == "__main__":
     unittest.main()
