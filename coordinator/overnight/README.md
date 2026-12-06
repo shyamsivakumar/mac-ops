@@ -1327,7 +1327,7 @@ authentication failure, unavailable service, timeout, or malformed response exit
 Keep both PASS lines as the pre-cutover receipt. The command does not fetch,
 install, launch threads, send, merge, close, comment, label, or persist receipts.
 
-Only the three exact command argument lists in `live_smoke.COMMANDS` are allowed.
+Only the three exact command argument lists in `tests/live_smoke_proof.py` (`COMMANDS`) are allowed.
 Each subprocess has a 15-second timeout; the six reads take at most 90 seconds
 apart from process cleanup. Service output and exception diagnostics are never
 printed; failures use fixed messages. Existing CLI authentication is used without

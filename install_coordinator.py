@@ -198,6 +198,7 @@ OVERNIGHT_README = ("overnight", "README.md")
 SELFTEST_PROOF_PATH = "tests/overnight_selftest_proof.py"
 SELFTEST_HELPER_PROOFS = (
     ("board_integrity.py", "tests/board_integrity_proof.py"),
+    ("live_smoke.py", "tests/live_smoke_proof.py"),
     ("script_results.py", "tests/script_results_proof.py"),
 )
 HILLCLIMB_SOURCE = "coordinator/evals/hillclimb"

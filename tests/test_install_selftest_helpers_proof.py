@@ -48,6 +48,7 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
             home = Path(td) / "home"
             _seed_minimal_checkout(checkout)
             (checkout / "tests/board_integrity_proof.py").write_text("def defects(s): return []\n")
+            (checkout / "tests/live_smoke_proof.py").write_text("def fixture(): return None\n")
             (checkout / "tests/script_results_proof.py").write_text("def reconcile(r, n): return []\n")
 
             planned = {dst: (src, mode) for src, dst, mode in install_coordinator.plan(checkout, home)}
@@ -87,6 +88,7 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
             repo = Path(td) / "repo"
             _seed_minimal_checkout(repo)
             (repo / "tests/board_integrity_proof.py").write_text("def defects(s): return []\n")
+            (repo / "tests/live_smoke_proof.py").write_text("def fixture(): return None\n")
             (repo / "tests/script_results_proof.py").write_text("def reconcile(r, n): return []\n")
             env = {
                 **os.environ,
