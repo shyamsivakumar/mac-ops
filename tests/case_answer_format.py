@@ -103,7 +103,7 @@ class TurnSummaryTests(unittest.TestCase):
     def run_cli(self, *args):
         import subprocess
         return subprocess.run(
-            [sys.executable, str(BIN / "turn_summary.py"), *args],
+            [sys.executable, str(ROOT / "tests" / "turn_summary_proof.py"), *args],
             capture_output=True, text=True, check=False,
         )
 

@@ -284,7 +284,7 @@ durable-launcher publication paths.
 ## Coordinator
 
 The `coordq` queue and dispatcher, the `ticket` CLI, `coordinator-refresh`,
-`coordstart`, launchd jobs, config and Herdr mods live under `coordinator/` and
+launchd jobs, config and Herdr mods live under `coordinator/` and
 install with `./install.sh coordinator`. Config installs to `~/.coordinator`.
 
 The installer derives the command and helper manifest from `coordinator/bin/`,
