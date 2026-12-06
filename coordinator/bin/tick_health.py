@@ -3,7 +3,6 @@ from datetime import datetime, timedelta
 import fcntl
 from itertools import chain
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -12,6 +11,17 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from typing import TYPE_CHECKING
+
+_BIN = str(Path(__file__).resolve().parent)
+if _BIN not in sys.path:
+    sys.path.insert(0, _BIN)
+if TYPE_CHECKING:
+    import core_status
+elif __package__:
+    from . import core_status
+else:
+    import core_status
 
 import hourly_selftest
 import incident_filer
@@ -41,16 +51,22 @@ reason = ("missing receipt" if row is None
 print("PASS journal-write" if durable else "FAIL journal-write: " + reason)
 raise SystemExit(0 if durable else 1)
 """
-HOLD_REASONS = ("loop code hold", "prompt hold")
-MERGED = ("merged", "merged_outside_lane")
-STOP_DAYS = 7 * 86400
-TICK_RUN_S = 600
+HOLD_REASONS = core_status.HOLD_REASONS
+MERGED = core_status.MERGED
+STOP_DAYS = core_status.STOP_DAYS
+TICK_RUN_S = core_status.TICK_RUN_S
 READ_LIMIT = 10
 READ_TIMEOUT = 10
 READ_DEADLINE = 30
-TICK_LINE = re.compile(
-    r"^(\d{4}-\d\d-\d\d \d\d:\d\d) ([A-Z]{2,5}) \| tick \| exit=0\b", re.MULTILINE
-)
+TICK_LINE = core_status.TICK_LINE
+
+job_exit_alarms = core_status.job_exit_alarms
+limit = core_status.limit
+rows_by_pr = core_status.rows_by_pr
+held_alarm = core_status.held_alarm
+idle_alarm = core_status.idle_alarm
+finished_ticks = core_status.finished_ticks
+merge_health_signals = core_status.merge_health_signals
 
 
 def tick_hold_reason():
@@ -89,27 +105,6 @@ def stale_log_alarm():
         pass
     elapsed = "unavailable (missing or unreadable)" if age is None else f"{age / 60:.1f} minutes"
     return f"ALARM: tick.log age {elapsed}; {loaded}"
-
-
-def job_exit_alarms(listing):
-    alarms = []
-    for line in listing.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 3:
-            continue
-        pid, status, label = fields
-        if not label.startswith(("dev.coordinator.", "com.shyam.")):
-            continue
-        if re.fullmatch(r"[1-9][0-9]*", pid.strip()):
-            continue
-        try:
-            code = int(status)
-        except ValueError:
-            continue
-        if code in (0, 78):
-            continue
-        alarms.append(f"ALARM: job {label} last exit {code}")
-    return "\n".join(alarms)
 
 
 def drift_alarm():
@@ -160,128 +155,6 @@ def drift_alarm():
         )
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return ""
-
-
-def limit(value, default, whole=False):
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(number) or number <= 0 or (whole and number != int(number)):
-        return default
-    return int(number) if whole else number
-
-
-def rows_by_pr(rows):
-    grouped = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        ts, repo, pr = row.get("ts"), row.get("repo"), row.get("pr")
-        if (
-            isinstance(ts, bool)
-            or not isinstance(ts, (int, float))
-            or not math.isfinite(ts)
-        ):
-            continue
-        if not isinstance(repo, str) or isinstance(pr, bool) or not isinstance(pr, int):
-            continue
-        grouped.setdefault((repo, pr), []).append((ts, row))
-    for seq in grouped.values():
-        seq.sort(key=lambda pair: pair[0])
-    return grouped
-
-
-def held_alarm(rows, *, now, hours, state=None):
-    hours = limit(hours, 6)
-    alarms = []
-    for (repo, pr), seq in rows_by_pr(rows).items():
-        head = next(
-            (
-                r["head"]
-                for _, r in reversed(seq)
-                if isinstance(r.get("head"), str) and r["head"]
-            ),
-            None,
-        )
-        holds = [
-            (ts, r["data"]["reason"])
-            for ts, r in seq
-            if r.get("event") == "merge_held"
-            and r.get("head") == head
-            and isinstance(r.get("data"), dict)
-            and r["data"].get("reason") in HOLD_REASONS
-        ]
-        if not holds:
-            continue
-        held, reason = holds[-1]
-        age = now - held
-        if age <= hours * 3600 or age > STOP_DAYS:
-            continue
-        if any(r.get("event") in MERGED and ts >= held for ts, r in seq):
-            continue
-        note = ""
-        if state is not None:
-            verdict = state(repo, pr, head)
-            if verdict == "stale":
-                continue
-            if verdict == "unknown":
-                note = " (state not read)"
-        alarms.append(
-            f"ALARM: {repo}#{pr} held {age / 3600:.1f} h ({reason}), no merge since{note}"
-        )
-    return "\n".join(sorted(alarms))
-
-
-def idle_alarm(rows, ticks, *, now, count, state=None):
-    count = limit(count, 8, whole=True)
-    rows = list(rows)
-    if len(ticks) < count:
-        return ""
-    start = sorted(ticks)[-count] - TICK_RUN_S
-    for row in rows:
-        data = row.get("data") if isinstance(row, dict) else None
-        ts = row.get("ts") if isinstance(data, dict) and data.get("via_tick") else None
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts >= start:
-            return ""
-    waiting = []
-    for (repo, pr), seq in rows_by_pr(rows).items():
-        ts, last = seq[-1]
-        data = last.get("data")
-        if (
-            last.get("event") == "gate_verdict"
-            and isinstance(data, dict)
-            and data.get("verdict") == "FAIL"
-            and ts < start
-            and now - ts <= STOP_DAYS
-        ):
-            note = ""
-            if state is not None:
-                verdict = state(repo, pr, last.get("head"))
-                if verdict == "stale":
-                    continue
-                if verdict == "unknown":
-                    note = " (state not read)"
-            waiting.append((f"{repo}#{pr}", note))
-    if not waiting:
-        return ""
-    names = ", ".join(name + note for name, note in sorted(waiting))
-    return f"ALARM: {count} finished ticks did nothing; gate FAIL waiting on {names}"
-
-
-def finished_ticks(text):
-    ticks = []
-    for stamp, zone in TICK_LINE.findall(text):
-        parsed = time.strptime(stamp, "%Y-%m-%d %H:%M")
-        dst = (
-            1
-            if time.daylight and zone == time.tzname[1]
-            else 0
-            if zone == time.tzname[0]
-            else -1
-        )
-        ticks.append(time.mktime(tuple(parsed)[:8] + (dst,)))
-    return ticks
 
 
 def pr_state_reader():
@@ -621,32 +494,7 @@ def tick_alarm():
 
 def merge_health_tick(rows, *, head, selftest, journal_write, pending, load, reported=()):
     """Build a tick receipt from one window of journal rows and measured health."""
-    rows = rows if isinstance(rows, (list, tuple)) else None
-    activity = {"gate_runs": False, "builder_starts": False}
-    for row in rows or ():
-        if not isinstance(row, dict):
-            continue
-        if row.get("event") == "gate_verdict":
-            activity["gate_runs"] = True
-        if (row.get("event") == "launched" and row.get("kind") == "build"
-                and isinstance(row.get("thread"), str) and row["thread"]):
-            activity["builder_starts"] = True
-    selftest_status = {"PASS": True, "FAIL": False, "not-due": "not-due"}
-    signals = {
-        "selftest": selftest_status.get(selftest) if isinstance(selftest, str) else None,
-        "journal_writes": journal_write if isinstance(journal_write, bool) else None,
-        "load": None,
-    }
-    if type(load) in (int, float) and 0 <= load < math.inf:
-        signals["load"] = load < 0.75 * (os.cpu_count() or 1)
-    for signal, active in activity.items():
-        demand = pending.get(signal) if isinstance(pending, dict) else None
-        if rows is None:
-            signals[signal] = None
-        elif active or demand is True:
-            signals[signal] = active
-        else:
-            signals[signal] = "idle" if demand is False else None
+    signals = merge_health_signals(rows, selftest=selftest, journal_write=journal_write, pending=pending, load=load, cpu_count=os.cpu_count() or 1)
     unreadable = [signal for signal, value in signals.items() if value is None and signal not in reported]
     if unreadable:
         row = journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable)

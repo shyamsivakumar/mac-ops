@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import datetime, glob, json, math, os, re, sys, time
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any
 
 MONTH_FILE: re.Pattern[str] = re.compile(r"^events-(\d{4}-\d{2})\.jsonl$")
@@ -137,3 +137,104 @@ def format_line(s: Mapping[str, Any]) -> str:
     if notice := learner_notice(s): line += f" learner={notice}"
     if overdue := s.get("learner_liveness"): line += f" liveness_violations={overdue.get('violations', 0)}"
     return line
+
+HOLD_REASONS: tuple[str, ...] = ("loop code hold", "prompt hold")
+MERGED: tuple[str, ...] = ("merged", "merged_outside_lane")
+STOP_DAYS: int = 7 * 86400
+TICK_RUN_S: int = 600
+TICK_LINE: re.Pattern[str] = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d) ([A-Z]{2,5}) \| tick \| exit=0\b", re.MULTILINE)
+
+def job_exit_alarms(listing: str) -> str:
+    alarms: list[str] = []
+    for line in listing.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3: continue
+        pid, status, label = fields
+        if not label.startswith(("dev.coordinator.", "com.shyam.")) or re.fullmatch(r"[1-9][0-9]*", pid.strip()): continue
+        try: code = int(status)
+        except ValueError: continue
+        if code not in (0, 78): alarms.append(f"ALARM: job {label} last exit {code}")
+    return "\n".join(alarms)
+
+def limit(value: Any, default: int | float, whole: bool = False) -> int | float:
+    try: number = float(value)
+    except (TypeError, ValueError): return default
+    if not math.isfinite(number) or number <= 0 or (whole and number != int(number)): return default
+    return int(number) if whole else number
+
+def rows_by_pr(rows: Iterable[Any]) -> dict[tuple[str, int], list[tuple[float, dict[str, Any]]]]:
+    grouped: dict[tuple[str, int], list[tuple[float, dict[str, Any]]]] = {}
+    for row in rows:
+        if not isinstance(row, dict): continue
+        ts, repo, pr = row.get("ts"), row.get("repo"), row.get("pr")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts): continue
+        if not isinstance(repo, str) or isinstance(pr, bool) or not isinstance(pr, int): continue
+        grouped.setdefault((repo, pr), []).append((ts, row))
+    for seq in grouped.values(): seq.sort(key=lambda pair: pair[0])
+    return grouped
+
+def held_alarm(rows: Iterable[Any], *, now: float, hours: Any, state: Callable[[str, int, str | None], str] | None = None) -> str:
+    hours_limit, alarms = limit(hours, 6), []
+    for (repo, pr), seq in rows_by_pr(rows).items():
+        head: str | None = next((r["head"] for _, r in reversed(seq) if isinstance(r.get("head"), str) and r["head"]), None)
+        holds = [(ts, r["data"]["reason"]) for ts, r in seq
+                 if r.get("event") == "merge_held" and r.get("head") == head and isinstance(r.get("data"), dict) and r["data"].get("reason") in HOLD_REASONS]
+        if not holds: continue
+        held, reason = holds[-1]
+        age = now - held
+        if age <= hours_limit * 3600 or age > STOP_DAYS or any(r.get("event") in MERGED and ts >= held for ts, r in seq): continue
+        note = ""
+        if state is not None:
+            verdict = state(repo, pr, head)
+            if verdict == "stale": continue
+            if verdict == "unknown": note = " (state not read)"
+        alarms.append(f"ALARM: {repo}#{pr} held {age / 3600:.1f} h ({reason}), no merge since{note}")
+    return "\n".join(sorted(alarms))
+
+def idle_alarm(rows: Iterable[Any], ticks: Collection[float], *, now: float, count: Any, state: Callable[[str, int, Any], str] | None = None) -> str:
+    tick_count, row_list = int(limit(count, 8, whole=True)), list(rows)
+    if len(ticks) < tick_count: return ""
+    start = sorted(ticks)[-tick_count] - TICK_RUN_S
+    for row in row_list:
+        data = row.get("data") if isinstance(row, dict) else None
+        ts = row.get("ts") if isinstance(data, dict) and data.get("via_tick") else None
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts >= start: return ""
+    waiting: list[tuple[str, str]] = []
+    for (repo, pr), seq in rows_by_pr(row_list).items():
+        ts, last = seq[-1]
+        data = last.get("data")
+        if last.get("event") == "gate_verdict" and isinstance(data, dict) and data.get("verdict") == "FAIL" and ts < start and now - ts <= STOP_DAYS:
+            note = ""
+            if state is not None:
+                verdict = state(repo, pr, last.get("head"))
+                if verdict == "stale": continue
+                if verdict == "unknown": note = " (state not read)"
+            waiting.append((f"{repo}#{pr}", note))
+    if not waiting: return ""
+    return f"ALARM: {tick_count} finished ticks did nothing; gate FAIL waiting on {', '.join(name + note for name, note in sorted(waiting))}"
+
+def finished_ticks(text: str) -> list[float]:
+    ticks: list[float] = []
+    for stamp, zone in TICK_LINE.findall(text):
+        p = time.strptime(stamp, "%Y-%m-%d %H:%M")
+        dst = 1 if time.daylight and zone == time.tzname[1] else (0 if zone == time.tzname[0] else -1)
+        ticks.append(time.mktime((p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], dst)))
+    return ticks
+
+def merge_health_signals(rows: Any, *, selftest: Any, journal_write: Any, pending: Any, load: Any, cpu_count: int = 1) -> dict[str, bool | str | None]:
+    valid_rows = rows if isinstance(rows, (list, tuple)) else None
+    activity: dict[str, bool] = {"gate_runs": False, "builder_starts": False}
+    for row in valid_rows or ():
+        if not isinstance(row, dict): continue
+        if row.get("event") == "gate_verdict": activity["gate_runs"] = True
+        if row.get("event") == "launched" and row.get("kind") == "build" and isinstance(row.get("thread"), str) and row["thread"]: activity["builder_starts"] = True
+    selftest_status: dict[str, bool | str] = {"PASS": True, "FAIL": False, "not-due": "not-due"}
+    signals: dict[str, bool | str | None] = {
+        "selftest": selftest_status.get(selftest) if isinstance(selftest, str) else None,
+        "journal_writes": journal_write if isinstance(journal_write, bool) else None,
+        "load": (load < 0.75 * (cpu_count if cpu_count > 0 else 1)) if type(load) in (int, float) and 0 <= load < math.inf else None,
+    }
+    for signal, active in activity.items():
+        demand = pending.get(signal) if isinstance(pending, dict) else None
+        signals[signal] = None if valid_rows is None else (active if (active or demand is True) else ("idle" if demand is False else None))
+    return signals
