@@ -1,7 +1,8 @@
 """Typed Tier-0 stall state-machine core primitives."""
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, MutableMapping
+import json, re
+from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -134,3 +135,94 @@ def alarm_cause(reason: str, state: object) -> str:
         if isinstance(entry, dict) and entry.get("stalled")
     )
     return reason + " | stalled: " + (", ".join(stalled) if stalled else "none")
+
+
+READ_LIMIT, READ_TIMEOUT, READ_DEADLINE = 10, 10, 30
+STALE_LOG_WINDOW_S, DRIFT_CACHE_TTL_S = 65 * 60, 600
+MERGE_HEALTH_WINDOW_S, MERGE_HEALTH_LOOKBACK_S, MERGE_HEALTH_SAMPLES = 1800, 5400, 2
+SELFTEST_REPLAY_BUDGET_S, SELFTEST_REPLAY_STEP_S = 240, 90
+_SHA40, _SELFTEST_FAILURE = re.compile(r"[0-9a-f]{40}"), re.compile(r"FAIL ([a-z][a-z0-9-]*): [^\r\n]+")
+def extract_hold_reason(holds: object, job: str) -> str | None:
+    tick = holds.get(job) if isinstance(holds, Mapping) else None
+    reason = tick.get("reason") if isinstance(tick, Mapping) else None
+    return " ".join(reason.splitlines()) if isinstance(reason, str) else None
+def build_drift_report(status: Mapping[str, Any], now: float) -> dict[str, Any]:
+    return {"checked": now, "in_sync": status["in_sync"], "differs": status["differs"], "config_key_drift": status["config_key_drift"], "unsourced_code": status["unsourced_code"]}
+def pr_read_timeout(read_count: int, elapsed: float, *, read_limit: int = READ_LIMIT, read_timeout: float = READ_TIMEOUT, read_deadline: float = READ_DEADLINE) -> float | None:
+    return None if read_count >= read_limit or elapsed >= read_deadline else max(1, min(read_timeout, read_deadline - elapsed))
+def learner_tick_recorded(rows: Iterable[Mapping[str, Any]], boundary: float) -> bool:
+    return any(r.get("event") == "learner_tick" and (r.get("data") or {}).get("boundary") == boundary for r in rows if isinstance(r.get("data"), Mapping))
+def top_unchecked_lever(findings: Iterable[Any]) -> dict[str, Any] | None:
+    return next((dict(f) for f in findings if isinstance(f, Mapping) and f.get("query") == "top_lever" and f.get("checked") is None), None)
+def should_notify_learner(findings: Iterable[Any], rows: Sequence[Mapping[str, Any]]) -> bool:
+    last: Any = next((r["data"].get("findings", []) for r in reversed(rows) if r.get("event") == "learner_tick" and isinstance(r.get("data"), Mapping)), [])
+    return top_unchecked_lever([*findings, *(last if isinstance(last, list) else [])]) is not None
+def learner_board_args(notice: str | None, *, card_id: str = "learner-fast-speed") -> tuple[str, ...]:
+    return ("raise", json.dumps({"id": card_id, "owner": "shyam", "group": "Coordinator", "kind": "info", "title": notice})) if notice else ("remove", card_id)
+def parse_selftest_failure(baseline: object, head: object, failure: object) -> str | None:
+    if not (isinstance(baseline, str) and isinstance(head, str) and baseline != head and _SHA40.fullmatch(baseline) and _SHA40.fullmatch(head) and isinstance(failure, str)):
+        return None
+    observed = _SELFTEST_FAILURE.fullmatch(failure)
+    return observed[1] if observed is not None else None
+def selftest_replay_sandbox(home_dir: str | Path, scratch: str | Path, source: str | Path, *, devnull: str = "/dev/null") -> tuple[dict[str, str], str]:
+    env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(scratch), "TMPDIR": str(scratch), "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": devnull, "GIT_TERMINAL_PROMPT": "0"}
+    profile = f'(version 1)(allow default)(deny network*)\n(deny file-read-data (subpath {json.dumps(str(home_dir))})\n  (subpath "/private/tmp") (subpath "/private/var/folders"))\n(allow file-read-data (subpath {json.dumps(str(scratch))}))\n(deny file-read-data (regex #"/[.]env([./]|$)"))\n(deny file-write*)(allow file-write* (subpath {json.dumps(str(scratch))}))\n(deny file-write* (subpath {json.dumps(str(source))}))'
+    return env, profile
+def classify_selftest_replay(output: str, returncode: int, check_name: str, failure: str) -> str:
+    expected_pass, expected_fail = f"PASS {check_name}", f"FAIL {check_name}:"
+    rows = [line for line in output.splitlines() if line == expected_pass or line.startswith(expected_fail)]
+    if len(rows) != 1 or returncode not in (0, 1): return "invalid"
+    if rows[0] == expected_pass: return "pass"
+    return "fail" if returncode == 1 and rows[0] == failure else "invalid"
+def heal_merges_enabled(config: Mapping[str, Any], repo: str) -> bool:
+    enabled = config.get("repos", {}).get(repo, {}).get("healMerges", True)
+    if enabled is False: return False
+    if enabled is not True: raise ValueError("healMerges must be a boolean")
+    return True
+def validate_install_receipt(receipt: object, now: float) -> tuple[str, str, float]:
+    if not isinstance(receipt, Mapping): raise ValueError("invalid installation receipt")
+    head, checkout, installed = receipt.get("source_sha"), receipt.get("checkout"), receipt.get("installed_at")
+    if not (isinstance(head, str) and _SHA40.fullmatch(head) and isinstance(checkout, str) and Path(checkout).is_absolute() and isinstance(installed, (int, float)) and type(installed) in (int, float) and 0 < installed <= now):
+        raise ValueError("invalid installation receipt")
+    return head, checkout, float(installed)
+def prepare_merge_health(state: object, head: str, installed: float, now: float) -> dict[str, Any] | None:
+    st: dict[str, Any] = dict(state) if isinstance(state, Mapping) else {}
+    last: Any = st.get("last")
+    if last and last["ts"] >= now: return None
+    same_head = bool(last and last["head"] == head)
+    samples: list[Any] = list(st.get("samples", [])) if same_head else []
+    need_selftest = len(samples) < MERGE_HEALTH_SAMPLES or last["data"]["selftest"] is None
+    return {"state": st, "same_head": same_head, "baseline": st.get("baseline") if same_head else last, "samples": samples, "reported": list(st.get("reported", [])) if same_head else [], "need_selftest": need_selftest, "cached_selftest": None if need_selftest else {True: "PASS", False: "FAIL"}.get(last["data"]["selftest"]), "cutoff": max(installed, last["ts"] if last else now - MERGE_HEALTH_WINDOW_S)}
+def advance_merge_health(ctx: Mapping[str, Any], sample: dict[str, Any], *, head: str, selftest: Any, failure: Any) -> dict[str, Any]:
+    st, same_head, baseline, samples = ctx["state"], bool(ctx["same_head"]), ctx["baseline"], ctx["samples"]
+    observing = len(samples) < MERGE_HEALTH_SAMPLES
+    if observing: samples.append(sample)
+    green = st.get("green")
+    window_green = st.get("window_green") if same_head else green
+    if selftest == "PASS": green = head
+    elif green == head and selftest == "FAIL": green = window_green
+    settled, repair = st.get("healed"), st.get("repair")
+    watch: tuple[dict[str, Any], dict[str, Any]] | None = None
+    if observing and baseline and settled != head:
+        before = {**baseline, "data": {**baseline["data"], "selftest": True}} if window_green and failure else baseline
+        watch = (before, {"sha": head, "parent": baseline["head"], "ts": samples[0]["ts"]})
+    updated = {"last": sample, "baseline": baseline, "samples": samples, "green": green, "window_green": window_green, "reported": ctx["reported"], "repair": repair, "alarm": st.get("alarm") if same_head else None, "healed": settled}
+    return {"updated": updated, "reconciling": repair is not None, "watch": watch}
+def merge_health_attribution_args(regression: Mapping[str, Any], *, baseline_head: Any, window_green: Any, failure: Any, probe: Any) -> tuple[Any, str, bool] | None:
+    signal = regression["signal"]
+    if signal == "selftest" and failure: return (window_green, str(failure), False)
+    if signal == "journal_writes": return (baseline_head, f"FAIL journal-write: {'missing receipt' if probe is None else 'spooled receipt'}", True)
+    return None
+def merge_health_card_id(head: str) -> str: return f"merge-health-{head[:12]}-MO-1741"
+def merge_health_review_card(head: str, regressions: Sequence[Mapping[str, Any]]) -> tuple[str, str, dict[str, str]]:
+    ident, signals = merge_health_card_id(head), ", ".join(str(r["signal"]) for r in regressions)
+    return ident, signals, {"id": ident, "group": "Coordinator", "kind": "action", "title": f"Merge health needs review for {head[:12]}", "why": signals}
+def apply_merge_health_repair(updated: dict[str, Any], repair: Mapping[str, Any], *, head: str, reconciling: bool, reverted: bool, regressions: list[dict[str, Any]]) -> tuple[str | None, list[dict[str, Any]]]:
+    observed, signal = str(repair["observed_head"]), str(repair.get("signal", "selftest"))
+    if reverted:
+        updated.update(repair=None, healed=observed)
+        return (merge_health_card_id(observed) if reconciling else None, regressions)
+    if reconciling:
+        updated["repair"] = None
+        if observed == head and not regressions: return (None, [{"signal": signal}])
+    return (None, regressions)
