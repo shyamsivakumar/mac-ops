@@ -4,7 +4,8 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-import hashlib, json, re
+import hashlib, json, re, time
+from typing import Any
 
 COLLECTION_ROUTES: tuple[str, ...] = (
     r"repos/[^/]+/[^/]+/(?:issues|pulls|commits|branches|tags|releases|labels|milestones|events|contributors|collaborators|forks|stargazers|subscribers|topics|environments|deployments|comments|statuses|check-runs|actions/runs|actions/workflows)",
@@ -336,3 +337,95 @@ def merge_scores(now: float, journal_rows: Iterable[object], log_lines: Iterable
 
 def priority(call: Sequence[object] | None, scores: Mapping[tuple[str, str], int], *, caller_name: str) -> int:
     return scores.get((caller_name, route(call)), 0)
+
+LIST_TTL: int = 120
+class GhError(RuntimeError):
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message); self.kind = kind
+def decode_json(output: str) -> Any:
+    try: return json.loads(output)
+    except json.JSONDecodeError as exc: raise GhError("error", f"gh returned invalid JSON: {exc}") from exc
+def parse_floor(raw: object, default: int = DEFAULT_FLOOR) -> int:
+    try: return default if isinstance(raw, bool) or not isinstance(raw, (int, str)) else int(raw)
+    except ValueError: return default
+def parse_etag_text(raw: str) -> tuple[dict[str, str] | None, bool]:
+    try: state: object = json.loads(raw)
+    except ValueError: return None, False
+    return ({"etag": state["etag"], "stdout": state["stdout"]}, False) if isinstance(state, dict) and isinstance(state.get("etag"), str) and isinstance(state.get("stdout"), str) else (None, True)
+def one_page_stdout(argv: Sequence[object] | None, body: str) -> str | None:
+    try: rows: object = json.loads(body)
+    except ValueError: return None
+    return "[" + body.strip() + "]" if isinstance(rows, list) and len(rows) < _per_page(argv) else None
+def conditional_command(argv: Sequence[object], etag: str | None = None) -> list[str]:
+    is_pag = paginated(argv)
+    return [*(str(w) for w in argv if not (is_pag and str(w).split("=", 1)[0] in ("--paginate", "--slurp"))), "--include", *(("-H", f"If-None-Match: {etag}") if etag else ())]
+def extract_etag(headers: str | None) -> str:
+    return m.group(1) if (m := re.search(r"(?im)^etag:\s*(\S+)\s*$", headers or "")) else ""
+def parse_hosts_account(text: str, host: str) -> str:
+    current, candidates = "", []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"): continue
+        if not line[0].isspace(): current = line.split(":", 1)[0].strip(); continue
+        if current != host: continue
+        key, _, value = line.strip().partition(":")
+        if key.strip() == "user" and value.strip(): candidates.append((len(line) - len(line.lstrip()), value.strip()))
+    if not candidates: return ""
+    shallowest = min(indent for indent, _ in candidates)
+    names = {value for indent, value in candidates if indent == shallowest}
+    return names.pop() if len(names) == 1 else ""
+def cache_key(context_parts: Sequence[str], argv: Sequence[object]) -> str:
+    return hashlib.sha256("\0".join((*context_parts, *(str(word) for word in argv))).encode()).hexdigest()
+def parse_cache_entry(raw: str, *, now: float, allow_stale: bool = False) -> str | None:
+    try: entry = json.loads(raw); out = entry["stdout"] if allow_stale or float(entry["expiry"]) >= now else None
+    except (ValueError, KeyError, TypeError): return None
+    return out if isinstance(out, str) else None
+def encode_cache_entry(argv: Sequence[object] | None, stdout: str, *, now: float, list_ttl: int = LIST_TTL, immutable_ttl: int = IMMUTABLE_TTL) -> str:
+    return json.dumps({"expiry": now + (immutable_ttl if immutable(argv) else list_ttl), "stdout": stdout})
+def usage_row(argv: Sequence[object] | None, *, ts: float, caller_name: str, call_id: str, via: str | None = None, free: str | None = None, env: Mapping[str, str] | None = None, pid: int | None = None, argv0: str = "", cwd: str | None = None, shim_caller: str | None = None) -> dict[str, Any]:
+    env_map = env or {}
+    if via == "shim":
+        raw_pid = env_map.get("COORDINATOR_GH_PARENT_PID", "")
+        parent_pid: int | None = int(raw_pid) if re.fullmatch(r"[1-9][0-9]{0,9}", raw_pid) else None
+        command = env_map.get("COORDINATOR_GH_PARENT_COMMAND") or shim_caller or "unknown"
+    else: parent_pid, command = pid, (argv0.rsplit("/", 1)[-1] if argv0 and not argv0.startswith("-") else "python")
+    row: dict[str, Any] = {"ts": round(ts, 3), "caller": caller_name, "resource": resource(argv), "verb": verb(argv), "route": route(argv), "call": call_id, "pid": parent_pid, "parent_command": command, "cwd": cwd}
+    if free: row["cost"], row["cache"] = 0, free
+    if via: row["via"] = via
+    if pages_unknown(argv): row["pages"] = "unknown"
+    return row
+def parse_rate_limit(stdout: str) -> dict[str, int]:
+    try: resources = json.loads(stdout)["resources"]; return {name: int(resources[name]["remaining"]) for name in ("core", "graphql")}
+    except (ValueError, KeyError, TypeError) as exc: raise ApiBudgetExhausted("quota response is invalid") from exc
+def below_floor_report(remaining: Mapping[str, int] | None, log_lines: Iterable[str], *, limit: int, now: float, unavailable: Sequence[str] = ()) -> str:
+    low = {res: quota for res, quota in (remaining or {}).items() if quota < limit}
+    if not low: return ""
+    counts: dict[str, dict[str, int]] = {res: defaultdict(int) for res in low}
+    for line in log_lines:
+        try: row = json.loads(line)
+        except ValueError: continue
+        if not isinstance(row, dict) or row.get("cost") == 0: continue
+        res, ts, name = (row.get(k) for k in ("resource", "ts", "caller"))
+        if isinstance(res, str) and res in counts and isinstance(ts, (int, float)) and type(ts) in (int, float) and now - 3600 <= ts <= now and isinstance(name, str) and name: counts[res][name] += 1
+    report: dict[str, Any] = {res: {"remaining": quota, "paid_calls": sorted(counts[res].items(), key=lambda p: (-p[1], p[0]))[:3]} for res, quota in low.items()}
+    if unavailable: report["unreadable_logs"] = list(unavailable)
+    return "GitHub callers below the API floor " + json.dumps(report)
+def usage_rows(sources: Iterable[Iterable[str]], hours: float, *, now: float, by: str = "caller", format_hour: Callable[[float], str] | None = None) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
+    since, fmt = now - hours * 3600, format_hour or (lambda ts: time.strftime("%Y-%m-%d %H:00", time.localtime(ts)))
+    table: dict[tuple[str, ...], dict[str, Any]] = {}
+    for number, lines in enumerate(sources):
+        for index, line in enumerate(lines):
+            row = json.loads(line)
+            if row["ts"] < since: continue
+            key: tuple[str, ...] = (fmt(row["ts"]), row["caller"]) if by == "caller" else (row.get("route") or "unknown",)
+            cell = table.setdefault(key, {"calls": {}, "pages": 0, "free": 0})
+            if row.get("cost") == 0: cell["free"] += 1; continue
+            cell["calls"][row.get("call") or f"{number}:{index}"] = (row["resource"] if row["resource"] in ("core", "graphql") else "other", row.get("via") == "shim")
+            cell["pages"] += 1
+    return sorted(table.items(), key=lambda item: -len(item[1]["calls"])) if by == "route" else sorted(table.items())
+def format_usage_report(rows: Iterable[tuple[tuple[str, ...], Mapping[str, Any]]], *, by: str = "caller") -> str:
+    if by == "route": return "\n".join([f"{'route':<56} {'paid':>6} {'free':>6}", *(f"{k[0]:<56} {len(c['calls']):>6} {c['free']:>6}" for k, c in rows)])
+    lines = [f"{'hour':<17} {'caller':<24} {'core':>6} {'graphql':>8} {'other':>6} {'pages':>6} {'free':>6} {'via shim (bypassed the gateway)':>32}"]
+    for key, cell in rows:
+        vals = list(cell["calls"].values()); kinds = [k for k, _ in vals]
+        lines.append(f"{key[0]:<17} {key[1]:<24} {kinds.count('core'):>6} {kinds.count('graphql'):>8} {kinds.count('other'):>6} {cell['pages']:>6} {cell['free']:>6} {sum(s for _, s in vals):>32}")
+    return "\n".join(lines)

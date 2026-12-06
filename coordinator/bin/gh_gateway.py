@@ -36,7 +36,6 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -50,8 +49,8 @@ if TYPE_CHECKING: import core_gh_cli, core_store
 elif __package__: from . import core_gh_cli, core_store
 else: import core_gh_cli, core_store
 import journal
-DEFAULT_FLOOR, LIST_TTL, TOKEN_VARS, ApiBudgetExhausted = (
-    core_gh_cli.DEFAULT_FLOOR, 120, core_gh_cli.TOKEN_VARS, core_gh_cli.ApiBudgetExhausted)
+DEFAULT_FLOOR, LIST_TTL, TOKEN_VARS, ApiBudgetExhausted, GhError, decode_json = (
+    core_gh_cli.DEFAULT_FLOOR, core_gh_cli.LIST_TTL, core_gh_cli.TOKEN_VARS, core_gh_cli.ApiBudgetExhausted, core_gh_cli.GhError, core_gh_cli.decode_json)
 COLLECTION_ROUTES, IMMUTABLE_TTL, SHA, IMMUTABLE_ROUTES, SINGLE_OBJECT_ROUTES = (
     core_gh_cli.COLLECTION_ROUTES, core_gh_cli.IMMUTABLE_TTL, core_gh_cli.SHA, core_gh_cli.IMMUTABLE_ROUTES, core_gh_cli.SINGLE_OBJECT_ROUTES)
 READ_COMMANDS, CREDENTIAL_FLAGS, CACHEABLE_COMMANDS, GROUPS = (
@@ -87,18 +86,8 @@ _REMAINING_TTL = 30.0
 _PRIORITY_READS = ContextVar("gh_priority_reads", default=False)
 
 
-class GhError(RuntimeError):
-    def __init__(self, kind, message):
-        super().__init__(message)
-        self.kind = kind
-
-
 def floor():
-    """Return the reserve this caller keeps, from the shared default."""
-    try:
-        return int(os.environ.get("COORDINATOR_GH_FLOOR", DEFAULT_FLOOR))
-    except ValueError:
-        return DEFAULT_FLOOR
+    return core_gh_cli.parse_floor(os.environ.get("COORDINATOR_GH_FLOOR"), DEFAULT_FLOOR)
 
 
 def caller():
@@ -166,18 +155,12 @@ def _etag_path(argv):
 
 def _read_etag(argv):
     path = _etag_path(argv)
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    if (isinstance(state, dict) and isinstance(state.get("etag"), str)
-            and isinstance(state.get("stdout"), str)):
-        return state
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    return None
+    try: state, invalid = core_gh_cli.parse_etag_text(path.read_text())
+    except OSError: return None
+    if invalid:
+        try: path.unlink()
+        except OSError: pass
+    return state
 
 
 def _atomic_write(path, text):
@@ -195,20 +178,11 @@ def _write_etag(argv, etag, stdout):
 
 
 def _one_page(argv, body, etag):
-    """Return the slurp-shaped body of a one-page read, or None for a full page.
-
-    A page holding as many rows as it asked for may have a next page, so
-    only the caller's full read can answer it."""
-    try:
-        rows = json.loads(body)
-    except ValueError:
-        rows = None
-    if not isinstance(rows, list) or len(rows) >= _per_page(argv):
+    stdout = core_gh_cli.one_page_stdout(argv, body)
+    if stdout is None:
         _etag_path(argv).unlink(missing_ok=True)
         return None
-    stdout = "[" + body.strip() + "]"
-    if etag:
-        _write_etag(argv, etag, stdout)
+    if etag: _write_etag(argv, etag, stdout)
     store(argv, stdout)
     return subprocess.CompletedProcess(argv, 0, stdout, "")
 
@@ -216,36 +190,18 @@ def _one_page(argv, body, etag):
 def _conditional_run(argv, timeout, caller_name=None):
     """Run one api GET with If-None-Match; only a 304 answers from the file."""
     state = _read_etag(argv)
-    extra = ["--include"]
-    if state:
-        extra += ["-H", f"If-None-Match: {state['etag']}"]
-    command = argv
-    if paginated(argv):
-        command = [word for word in argv
-                   if word.split("=", 1)[0] not in ("--paginate", "--slurp")]
-    result = _launch()(command + extra, capture_output=True, text=True, timeout=timeout)
+    result = _launch()(core_gh_cli.conditional_command(argv, state["etag"] if state else None), capture_output=True, text=True, timeout=timeout)
     headers, body = _split_headers(result.stdout or "")
     status = _status(headers)
     if status == 304 and state:
-        # The ETag says the body is still good, so the TTL cache is renewed
-        # too; without this every identical read of an unchanged list pays a
-        # core call once the entry expires.
         store(argv, state["stdout"])
         record(argv, 1, caller_name, free="304")
         return subprocess.CompletedProcess(argv, 0, state["stdout"], "")
     record(argv, 1, caller_name)
-    # A 2xx is not a success by itself: `gh` can fail locally after a good
-    # response, as a `--jq` evaluation error does. Only a command that
-    # exited zero may write either cache, or the next identical read would
-    # be answered with a cached error and exit zero.
     if result.returncode == 0 and status is not None and 200 <= status < 300:
-        header = re.search(r"(?im)^etag:\s*(\S+)\s*$", headers)
-        if paginated(argv):
-            return _one_page(argv, body, header.group(1) if header else "")
-        if header:
-            _write_etag(argv, header.group(1), body)
-        # Keep the body for the short TTL as well. A response with no ETag
-        # would otherwise make the next identical read a fresh core call.
+        etag = core_gh_cli.extract_etag(headers)
+        if paginated(argv): return _one_page(argv, body, etag)
+        if etag: _write_etag(argv, etag, body)
         store(argv, body)
     return subprocess.CompletedProcess(argv, result.returncode, body, result.stderr)
 
@@ -301,39 +257,10 @@ def _cached_login(login_file, read):
 
 
 def _hosts_account(host):
-    """Return the account `gh` is signed in as for one host, or "".
-
-    The answer is read from gh's own hosts file, so no GitHub call is made.
-    A name that cannot be read is an unknown context, and an unknown
-    context is never cached: two accounts must not share an entry."""
     config = os.environ.get("GH_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".config", "gh")
     try:
-        lines = open(os.path.join(config, "hosts.yml")).read().splitlines()
-    except OSError:
-        return ""
-    current = ""
-    # Only the host-level field counts: `hosts.yml` keeps a `users:` map
-    # beneath the host, and its entries are indented deeper. Reading the
-    # first `user:` anywhere would answer with an inactive account.
-    candidates = []
-    for line in lines:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if not line[0].isspace():
-            current = line.split(":", 1)[0].strip()
-            continue
-        if current != host:
-            continue
-        indent = len(line) - len(line.lstrip())
-        key, _, value = line.strip().partition(":")
-        if key.strip() == "user" and value.strip():
-            candidates.append((indent, value.strip()))
-    if not candidates:
-        return ""
-    shallowest = min(indent for indent, _value in candidates)
-    names = {value for indent, value in candidates if indent == shallowest}
-    # More than one host-level name is ambiguous, so no account is claimed.
-    return names.pop() if len(names) == 1 else ""
+        with open(os.path.join(config, "hosts.yml")) as handle: return core_gh_cli.parse_hosts_account(handle.read(), host)
+    except OSError: return ""
 
 
 def _token_id():
@@ -360,35 +287,18 @@ def context(argv=None):
 
 
 def _key(argv):
-    import hashlib
-    # The key follows the command's own host, so a `--hostname` read is
-    # keyed by that host's account and cannot answer another account's read.
-    host, account, checkout, repo_override, token_id = context(argv)
-    parts = [host, account, checkout, repo_override, token_id] + [str(word) for word in argv]
-    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+    return core_gh_cli.cache_key(context(argv), argv)
 
 
 def cached(argv, *, allow_stale=False):
-    """Return a fresh cached stdout for this read, or None when it must run."""
-    if not cacheable(argv):
-        return None
-    path = CACHE_DIR / _key(argv)
-    try:
-        entry = json.loads(path.read_text())
-        if not allow_stale and float(entry["expiry"]) < time.time():
-            return None
-        return entry["stdout"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+    if not cacheable(argv): return None
+    try: return core_gh_cli.parse_cache_entry((CACHE_DIR / _key(argv)).read_text(), now=time.time(), allow_stale=allow_stale)
+    except OSError: return None
 
 
 def store(argv, stdout):
-    """Keep one read's output for the rest of its TTL."""
-    if not cacheable(argv) or not isinstance(stdout, str):
-        return
-    _atomic_write(CACHE_DIR / _key(argv),
-                  json.dumps({"expiry": time.time() + (IMMUTABLE_TTL if immutable(argv) else LIST_TTL),
-                            "stdout": stdout}))
+    if cacheable(argv) and isinstance(stdout, str):
+        _atomic_write(CACHE_DIR / _key(argv), core_gh_cli.encode_cache_entry(argv, stdout, now=time.time(), list_ttl=LIST_TTL, immutable_ttl=IMMUTABLE_TTL))
 
 
 def prepare(argv):
@@ -397,38 +307,11 @@ def prepare(argv):
 
 
 def record(argv, count=1, caller_name=None, via=None, free=None):
-    """Write one usage-log line per GitHub core request the command made.
-
-    A 304 or a cache hit is passed with `free` and is logged as one row of
-    `cost` 0, so the report can tell paid calls from free ones. The quota
-    the request spends is on the row, so the report never counts a search
-    or a GraphQL read as a core call."""
-    if not _gh(argv) or count <= 0:
-        return
-    if via == "shim":
-        pid = os.environ.get("COORDINATOR_GH_PARENT_PID", "")
-        parent_pid = int(pid) if re.fullmatch(r"[1-9][0-9]{0,9}", pid) else None
-        command = os.environ.get("COORDINATOR_GH_PARENT_COMMAND") or caller_name or "unknown"
-    else:
-        parent_pid = os.getpid()
-        command = os.path.basename(sys.argv[0]) if sys.argv[0] and not sys.argv[0].startswith("-") else "python"
-    try:
-        cwd = os.getcwd()
-    except OSError:
-        cwd = None
-    row = {"ts": round(time.time(), 3), "caller": caller_name or caller(),
-           "resource": resource(argv), "verb": verb(argv),
-           "route": route(argv), "call": uuid.uuid4().hex[:12],
-           "pid": parent_pid, "parent_command": command, "cwd": cwd}
-    if free:
-        row["cost"] = 0
-        row["cache"] = free
-    if via:
-        row["via"] = via
-    if pages_unknown(argv):
-        row["pages"] = "unknown"
-    line = json.dumps(row)
-    lines = (line + "\n") * count
+    if not _gh(argv) or count <= 0: return
+    try: cwd = os.getcwd()
+    except OSError: cwd = None
+    row = core_gh_cli.usage_row(argv, ts=time.time(), caller_name=caller_name or caller(), call_id=uuid.uuid4().hex[:12], via=via, free=free, env=os.environ, pid=os.getpid(), argv0=sys.argv[0] if sys.argv else "", cwd=cwd, shim_caller=caller_name)
+    lines = (json.dumps(row) + "\n") * count
     # The size check, the rotation and the append are one critical section
     # under a lock. Without it two callers can both see a full log: the
     # first rotates it, and the second replaces `.1` with the new, nearly
@@ -471,11 +354,7 @@ def api_remaining(timeout=60, host=None):
         raise ApiBudgetExhausted("quota could not be read") from exc
     if result.returncode:
         raise ApiBudgetExhausted("quota could not be read")
-    try:
-        resources = json.loads(result.stdout)["resources"]
-        value = {name: int(resources[name]["remaining"]) for name in ("core", "graphql")}
-    except (ValueError, KeyError, TypeError) as exc:
-        raise ApiBudgetExhausted("quota response is invalid") from exc
+    value = core_gh_cli.parse_rate_limit(result.stdout)
     if key:
         _REMAINING[key] = {"at": now, "value": value}
     return dict(value)
@@ -591,13 +470,6 @@ def run_text(args, *, timeout, stdin=None, optional=False, fresh=False):
     if result.returncode != 0:
         raise GhError(classify(result.stderr), result.stderr.strip() or f"gh exited {result.returncode}")
     return result.stdout
-
-
-def decode_json(output):
-    try:
-        return json.loads(output)
-    except json.JSONDecodeError as exc:
-        raise GhError("error", f"gh returned invalid JSON: {exc}") from exc
 
 
 def read_json(args, *, timeout, optional=False, fresh=False):
@@ -759,81 +631,23 @@ def revert_merge(repo, sha, *, signal=None, before=None, after=None, observed_he
         return False
 
 def below_floor_report(remaining, *, now=None):
-    low = {resource: quota for resource, quota in (remaining or {}).items() if quota < floor()}
-    if not low:
-        return ""
-    now = time.time() if now is None else now
-    counts = {resource: defaultdict(int) for resource in low}
-    unavailable = []
+    limit = floor()
+    if not any(q < limit for q in (remaining or {}).values()): return ""
+    lines, unavailable = [], []
     for path in (USAGE_LOG.with_suffix(USAGE_LOG.suffix + ".1"), USAGE_LOG):
         try:
-            with path.open(encoding="utf-8", errors="replace") as stream:
-                for line in stream:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict) or row.get("cost") == 0:
-                        continue
-                    resource, ts, name = (row.get(k) for k in ("resource", "ts", "caller"))
-                    if (isinstance(resource, str) and resource in counts and type(ts) in (int, float)
-                            and now - 3600 <= ts <= now and isinstance(name, str) and name):
-                        counts[resource][name] += 1
-        except FileNotFoundError:
-            continue
-        except OSError:
-            unavailable.append(path.name)
-    report = {resource: {"remaining": quota,
-                         "paid_calls": sorted(counts[resource].items(), key=lambda pair: (-pair[1], pair[0]))[:3]}
-              for resource, quota in low.items()}
-    if unavailable:
-        report["unreadable_logs"] = unavailable
-    return "GitHub callers below the API floor " + json.dumps(report)
+            with path.open(encoding="utf-8", errors="replace") as stream: lines.extend(stream)
+        except FileNotFoundError: continue
+        except OSError: unavailable.append(path.name)
+    return core_gh_cli.below_floor_report(remaining, lines, limit=limit, now=time.time() if now is None else now, unavailable=unavailable)
 
 
 def usage_rows(hours, now=None, by="caller"):
-    """Count paid calls per hour and caller (or per route) over the last `hours` hours.
-
-    A call is one invocation: `record` writes one row per page, so rows
-    sharing a `call` id are one call. A row from before the id existed is
-    its own call. A row of cost 0 is a 304 or a cache hit: it is counted
-    apart as free and never as a call."""
-    since = (now or time.time()) - hours * 3600
-    table = {}
-    for number, path in enumerate((USAGE_LOG.with_suffix(USAGE_LOG.suffix + ".1"), USAGE_LOG)):
-        if not path.exists():
-            continue
-        for index, line in enumerate(path.read_text().splitlines()):
-            row = json.loads(line)
-            if row["ts"] < since:
-                continue
-            hour = time.strftime("%Y-%m-%d %H:00", time.localtime(row["ts"]))
-            key = (hour, row["caller"]) if by == "caller" else (row.get("route") or "unknown",)
-            cell = table.setdefault(key, {"calls": {}, "pages": 0, "free": 0})
-            if row.get("cost") == 0:
-                cell["free"] += 1
-                continue
-            call = row.get("call") or f"{number}:{index}"
-            cell["calls"][call] = (row["resource"] if row["resource"] in ("core", "graphql") else "other", row.get("via") == "shim")
-            cell["pages"] += 1
-    if by == "route":
-        return sorted(table.items(), key=lambda item: -len(item[1]["calls"]))
-    return sorted(table.items())
+    return core_gh_cli.usage_rows([p.read_text().splitlines() if p.exists() else () for p in (USAGE_LOG.with_suffix(USAGE_LOG.suffix + ".1"), USAGE_LOG)], hours, now=now or time.time(), by=by)
 
 
 def usage_report(hours, by="caller"):
-    if by == "route":
-        lines = [f"{'route':<56} {'paid':>6} {'free':>6}"]
-        for (name,), cell in usage_rows(hours, by=by):
-            lines.append(f"{name:<56} {len(cell['calls']):>6} {cell['free']:>6}")
-        return "\n".join(lines)
-    header = f"{'hour':<17} {'caller':<24} {'core':>6} {'graphql':>8} {'other':>6} {'pages':>6} {'free':>6} {'via shim (bypassed the gateway)':>32}"
-    lines = [header]
-    for (hour, name), cell in usage_rows(hours):
-        kinds = [kind for kind, _shim in cell["calls"].values()]
-        shim = sum(shim for _kind, shim in cell["calls"].values())
-        lines.append(f"{hour:<17} {name:<24} {kinds.count('core'):>6} {kinds.count('graphql'):>8} {kinds.count('other'):>6} {cell['pages']:>6} {cell['free']:>6} {shim:>32}")
-    return "\n".join(lines)
+    return core_gh_cli.format_usage_report(usage_rows(hours, by=by), by=by)
 
 
 if __name__ == "__main__":
