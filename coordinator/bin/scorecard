@@ -24,10 +24,10 @@ from datetime import date as Date, datetime, timedelta
 _BIN_DIR = os.path.dirname(os.path.realpath(__file__))
 if _BIN_DIR not in sys.path: sys.path.insert(0, _BIN_DIR)
 import core_status
-from core_status import (DEFAULT_TARGET, REVERT_DAYS, SETTLE_DAYS, TZ, alarms_open, clean_rows, coverage_state, data_of, day_bounds, escaped_merges, first_gate_pass, first_gate_verdicts, iso_time, iso_ts, local_hour, metric, minutes_over_cap, percentile, pick, ref, reverted_merges, slot_peak, span, spread, summary, unknown)
+from core_status import (DEFAULT_TARGET, REVERT_DAYS, SETTLE_DAYS, TZ, alarms_open, clean_rows, day_bounds, escaped_merges, first_gate_pass, first_gate_verdicts, iso_time, iso_ts, minutes_over_cap, ref, reverted_merges, slot_peak, span, summary, unknown)
 import gh_gateway
 import journal
-show, _num, _eligible_build_ids, _mean_or_none = core_status.show, core_status._num, core_status._eligible_build_ids, core_status._mean_or_none
+show, _num, _eligible_build_ids, _mean_or_none, coverage_state, data_of, local_hour, metric, percentile, pick, spread = core_status.show, core_status._num, core_status._eligible_build_ids, core_status._mean_or_none, core_status.coverage_state, core_status.data_of, core_status.local_hour, core_status.metric, core_status.percentile, core_status.pick, core_status.spread
 INTERIM_P, FINAL_P, SLOWER_LIMIT, BOOTSTRAP_DRAWS, NAME_FIELD = core_status.INTERIM_P, core_status.FINAL_P, core_status.SLOWER_LIMIT, core_status.BOOTSTRAP_DRAWS, core_status.NAME_FIELD
 CALLER = "scorecard"
 CALL_LIMIT = 60
@@ -186,22 +186,7 @@ def thread_usage(path):
 
 
 def ticket_costs(accepted, receipts, journal_rows, db_path):
-    prs = collections.defaultdict(set)
-    for row in journal_rows:
-        if row.get("ticket") is not None and row.get("pr") is not None:
-            prs[(row.get("repo"), row["ticket"])].add(row["pr"])
-    wanted = set(accepted)
-    threads = collections.defaultdict(set)
-    for key, thread in receipts.items():
-        if match := re.match(r"^ticket:([^#]+)#(\d+):a\d+$", key):
-            ticket = (match.group(1), int(match.group(2)))
-            if ticket in wanted:
-                threads[ticket].add(thread)
-        elif match := re.match(r"^(?:gate|fix):([^#]+)#(\d+):[0-9a-f]+$", key):
-            repo, pr = match.group(1), int(match.group(2))
-            for ticket in wanted:
-                if ticket[0] == repo and pr in prs.get(ticket, ()):
-                    threads[ticket].add(thread)
+    threads = core_status.ticket_receipt_threads(accepted, receipts, journal_rows)
     connection = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
     usage = {}
     for thread in {thread for found in threads.values() for thread in found}:
@@ -213,215 +198,18 @@ def ticket_costs(accepted, receipts, journal_rows, db_path):
         if found is not None:
             usage[thread] = found
     connection.close()
-    per_ticket = {"tokens": [], "billed": []}
-    unpriced = 0
-    no_usage = 0
-    for ticket in accepted:
-        found = threads.get(ticket, ())
-        have = [usage[thread] for thread in found if thread in usage]
-        unpriced += sum(1 for thread in found if thread not in usage or usage[thread]["billed"] <= 0)
-        tokens = sum(item["tokens"] for item in have)
-        if tokens > 0:
-            per_ticket["tokens"].append(tokens)
-        else:
-            no_usage += 1
-        billed = sum(item["billed"] for item in have)
-        if billed > 0:
-            per_ticket["billed"].append(billed)
-    return {"tickets": len(accepted), "no_usage_tickets": no_usage,
-            "tokens": spread(per_ticket["tokens"], 0),
-            "dollars": {**spread(per_ticket["billed"], 2), "tickets": len(per_ticket["billed"])},
-            "unpriced_threads": unpriced}
+    return core_status.summarize_ticket_costs(accepted, threads, usage)
 
 
 def build(day, live, backfill, bad_lines, github, window_closed, repos, cost_sources=None):
-    start, end = day_bounds(day)
-    live_day = [row for row in live if start <= row["ts"] < end]
-    backfill_day = [row for row in backfill if start <= row["ts"] < end]
-    hours = len({local_hour(row["ts"]) for row in live_day})
-    first = min((row["ts"] for row in live), default=None)
-    gh_ok = "error" not in github
-    gh_why = "" if gh_ok else github["error"]
-    merged = github["merged"] if gh_ok else {}
-    merged_refs = {ref(repo, pr["number"]) for repo, prs in merged.items() for pr in prs}
-    lane_merged = {ref(row["repo"], row["pr"]) for row in live if row["event"] == "merged"}
-    outside = {ref(row["repo"], row["pr"]) for row in live if row["event"] == "merged_outside_lane"}
-    matched_refs = (merged_refs & lane_merged) | (merged_refs & outside)
-    state = coverage_state(first, start, end, len(matched_refs) if gh_ok else None,
-                           len(merged_refs) if gh_ok else None)
-    covered = state == "full"
-    if state == "partial":
-        no_journal = f"journal started {datetime.fromtimestamp(first, TZ).strftime('%H:%M')} into the day"
-    elif first is None:
-        no_journal = "no journal"
-    else:
-        no_journal = f"no journal on {day} (it starts {datetime.fromtimestamp(first, TZ).date()})"
-    seen = f"journal ran the whole day ({hours} of 24 hours had events)"
-
-    def counted(name):
-        if not covered:
-            return unknown(no_journal)
-        return metric(sum(1 for row in live_day if row["event"] == name), seen)
-
-    def with_backfill(name):
-        rows, source = pick(covered, live_day, backfill_day, name)
-        if source == "backfill" and not backfill_day:
-            return unknown(no_journal + " and no backfill")
-        why = seen if source == "journal" else "from dispatch.log backfill"
-        return metric(len(rows), why)
-
-    closes = {}
-    for row in live_day:
-        if row["event"] == "ticket_closed":
-            closes[(row["repo"], row["ticket"])] = row["ts"]
-    restarted = {(row["repo"], row["ticket"]): row["ts"] for row in live if row["event"] == "ticket_started"}
-    accepted = sorted(key for key, ts in closes.items() if not restarted.get(key, 0) > ts)
-    first_start = {}
-    for row in live:
-        if row["event"] == "ticket_started":
-            first_start.setdefault((row["repo"], row["ticket"]), row["ts"])
-    lead = sorted((closes[key] - first_start[key]) / 60 for key in accepted if key in first_start)
-
-    if not covered:
-        headline = unknown(no_journal)
-        lead_metric = unknown(no_journal)
-    else:
-        headline = metric(len(accepted), seen + "; a ticket started again after its close is not counted",
-                          items=[ref(*key) for key in accepted])
-        if lead:
-            lead_metric = metric({"p50_minutes": round(percentile(lead, 0.5), 1),
-                                  "p90_minutes": round(percentile(lead, 0.9), 1), "tickets": len(lead)},
-                                 f"{len(accepted) - len(lead)} accepted tickets had no ticket_started event")
-        else:
-            lead_metric = unknown("no accepted ticket with a ticket_started event")
-
-    closed_refs = {ref(repo, issue["number"]) for repo, issues in (github["closed"] if gh_ok else {}).items()
-                   for issue in issues}
-
-    if not window_closed:
-        change_failure = unknown("window open")
-    elif not gh_ok:
-        change_failure = unknown(gh_why)
-    else:
-        reverted = reverted_merges(merged, github["reverts"] or {})
-        escaped = escaped_merges(merged, github["reverts"] or {}, github["fixes"] or {},
-                                 github["reopened"] or {}, github["tickets"] or {})
-        change_failure = metric({"reverted": reverted, "merges": len(merged_refs), "escaped": len(escaped),
-                                 "kinds": escaped},
-                                f"a merged PR with a revert, a fix PR or a reopened ticket within {REVERT_DAYS} days")
-
-    closed_in_journal = {ref(row["repo"], row["ticket"]) for row in live
-                         if row["event"] in ("ticket_closed", "ticket_abandoned")}
-    if not covered:
-        touches = unknown(no_journal)
-    elif not gh_ok:
-        touches = unknown(gh_why)
-    else:
-        merge_touches = sorted(merged_refs - lane_merged)
-        close_touches = sorted(closed_refs - closed_in_journal)
-        touches = metric(len(merge_touches) + len(close_touches),
-                         "outside the lane (hand or reviewer): every agent uses the same GitHub login",
-                         merges=merge_touches, closes=close_touches)
-
-    launches, launch_source = pick(covered, live_day, backfill_day, "launched")
-    gate_launches = [row for row in live_day if row["event"] == "launched" and row["kind"] == "gate"]
-    heads = collections.Counter((row["repo"], row["pr"], row["head"]) for row in gate_launches)
-    merges_in_day = {ref(row["repo"], row["pr"]) for row in live_day if row["event"] == "merged"}
-    if not covered:
-        per_accepted = per_merge = gate_heads = duplicates = fix_rounds = capped = verdicts = unknown(no_journal)
-    else:
-        per_accepted = (metric(round(len(launches) / len(accepted), 2), f"{len(launches)} launches, {len(accepted)} accepted tickets")
-                        if accepted else unknown("no accepted ticket"))
-        per_merge = (metric(round(len(gate_launches) / len(merges_in_day), 2),
-                            f"{len(gate_launches)} gate launches, {len(merges_in_day)} lane merges")
-                     if merges_in_day else unknown("no lane merge"))
-        gate_heads = metric(len(heads), seen)
-        duplicates = metric(sum(1 for count in heads.values() if count > 1),
-                            "gate heads with more than one gate launch; a new head after a fix is not one")
-        fix_rounds = metric(sum(1 for row in live_day if row["event"] == "fix_sent"), seen)
-        capped = metric(len({(row["repo"], row["pr"]) for row in live_day if row["event"] == "round_cap"}), seen)
-        mix = collections.Counter(data_of(row).get("verdict") for row in live_day if row["event"] == "gate_verdict")
-        verdicts = metric({name: mix.get(name, 0) for name in ("PASS", "FAIL", "SPLIT")},
-                          "one verdict per gate thread and head; none and absent are not journaled")
-
-    if covered:
-        history = [row for row in live if row["event"] == "slots" and row["ts"] < end]
-        carried = [row for row in history if row["ts"] < start][-1:]
-        slot_rows = carried + [row for row in history if row["ts"] >= start]
-        if not slot_rows:
-            peak = over = unknown("no slots event in the journal yet")
-        else:
-            top, lines = slot_peak(slot_rows)
-            peak = metric(top, "from slots events, seeded with the state carried into the day",
-                          lines=lines, cap=max(data_of(row)["cap"] for row in slot_rows))
-            over = metric(minutes_over_cap(slot_rows, start, min(end, today_ts())),
-                          "from the slots state held between changes, seeded with the state carried into the day")
-    else:
-        slot_rows = [row for row in backfill_day if row["event"] == "slots"]
-        if not slot_rows:
-            peak = over = unknown(no_journal + " and no backfill")
-        else:
-            top, lines = slot_peak(slot_rows)
-            peak = metric(top, "from drain `at cap n/m` lines and the `(was n/m)` on starts, not the refill's count",
-                          lines=lines, cap=max(data_of(row)["cap"] for row in slot_rows))
-            above = sum(1 for row in slot_rows if data_of(row)["occupied"] > data_of(row)["cap"])
-            over = unknown(f"backfill readings are samples, not changes ({above} readings above the cap)")
-
-    if not covered:
-        raised = withdrawn = still_open = unknown(no_journal)
-    else:
-        raised = metric(sum(1 for row in live_day if row["event"] == "alarm_raised"), seen)
-        withdrawn = metric(sum(1 for row in live_day if row["event"] == "alarm_withdrawn"), seen)
-        still_open = metric(alarms_open(live, end), "alarms whose last journal event is a raise")
-
-    matched = sorted(matched_refs)
-    journal_merged_day = {ref(row["repo"], row["pr"]) for row in live_day
-                          if row["event"] in ("merged", "merged_outside_lane")}
-    if not gh_ok:
-        reconcile = unknown(gh_why)
-    else:
-        reconcile = metric({"github_merges": len(merged_refs), "matched": len(matched),
-                            "ratio": round(len(matched) / len(merged_refs), 3) if merged_refs else None,
-                            "on_github_not_in_journal": sorted(merged_refs - lane_merged - outside),
-                            "in_journal_not_on_github": sorted(journal_merged_day - merged_refs)},
-                           "every PR merged that day on GitHub across the configured repos, by repo and number")
-
     if cost_sources is None:
         per_ticket = unknown("receipts file or T3 database unreadable")
     else:
-        per_ticket = metric(ticket_costs(accepted, cost_sources[0], live, cost_sources[1]),
-                            "tokens are input+output+cache; dollars are recorded cost, 0 on flat plans; unpriced_threads have zero or absent recorded cost or no pi session")
-
-    report = {
-        "date": str(day), "timezone": "America/Los_Angeles", "repos": len(repos),
-        "headline": {"accepted_tickets": headline},
-        "guardrails": {"change_failure": change_failure, "lead_time": lead_metric,
-                       "audit_disagreement": unknown("no audit yet")},
-        "cost": {"human_touches": touches, "per_ticket": per_ticket},
-        "flow": {"merges_github": metric(len(merged_refs), "PRs merged that day on GitHub") if gh_ok else unknown(gh_why),
-                 "merges_journal": counted("merged"),
-                 "launches": with_backfill("launched"),
-                 "launches_per_accepted": per_accepted, "gate_launches_per_merge": per_merge,
-                 "gate_heads": gate_heads, "duplicate_gate_heads": duplicates, "fix_rounds": fix_rounds,
-                 "prs_at_round_cap": capped, "launch_failures": with_backfill("launch_failed"),
-                 "dropped": with_backfill("dropped"), "verdict_mix": verdicts,
-                 "assigned": counted("assigned"),
-                 "first_gate_pass": (metric(round(first_gate_pass(live, start, end), 3), "tickets assigned that day whose first gate verdict is PASS, over all assigned tickets (blocked and abandoned included); a ticket counts once a closing row links its PR")
-                                     if covered and any(row["event"] == "assigned" for row in live_day)
-                                     else unknown(no_journal if not covered else "no assigned event"))},
-        "machine": {"peak_concurrent_threads": peak, "minutes_over_cap": over},
-        "board": {"alarms_raised": raised, "alarms_withdrawn": withdrawn, "alarms_open_at_end": still_open},
-        "reconcile": reconcile,
-        "coverage": {"state": state, "journal_first_event": datetime.fromtimestamp(first, TZ).isoformat() if first else None,
-                     "hours_with_journal_events": hours, "of": 24, "unreadable_lines": bad_lines},
-        "github_calls": github.get("calls", 0),
-    }
-    report["unknown_metrics"] = sorted(
-        f"{section}.{name}" for section in ("headline", "guardrails", "cost", "flow", "machine", "board")
-        for name, item in report[section].items() if item["status"] == "unknown")
-    if reconcile["status"] == "unknown":
-        report["unknown_metrics"].append("reconcile")
-    return report
+        per_ticket = None
+    return core_status.build_report(
+        day, live, backfill, bad_lines, github, window_closed, repos, per_ticket=per_ticket,
+        cost_fn=(None if cost_sources is None else lambda accepted: ticket_costs(accepted, cost_sources[0], live, cost_sources[1])),
+        now_fn=today_ts, reverted_merges_fn=reverted_merges, escaped_merges_fn=escaped_merges, slot_peak_fn=slot_peak, minutes_over_cap_fn=minutes_over_cap, alarms_open_fn=alarms_open, first_gate_pass_fn=first_gate_pass)
 
 
 def experiment_side(rows, name): return core_status.experiment_side(rows, name)
@@ -502,19 +290,15 @@ def today_ts():
 
 
 def baseline(out_dir, day, days):
-    values = collections.defaultdict(list)
+    reports = []
     for back in range(1, days + 1):
         path = os.path.join(out_dir, f"{day - timedelta(days=back)}.json")
         try:
             with open(path) as handle:
-                prior = json.load(handle)
+                reports.append(json.load(handle))
         except (OSError, ValueError):
             continue
-        for section in ("headline", "guardrails", "cost", "flow", "machine", "board"):
-            for name, item in prior.get(section, {}).items():
-                if item["status"] == "ok" and isinstance(item["value"], (int, float)):
-                    values[f"{section}.{name}"].append(item["value"])
-    return {key: {"median": statistics.median(found), "days": len(found)} for key, found in values.items()}
+    return core_status.baseline_medians(reports)
 
 
 def configured_repos():
