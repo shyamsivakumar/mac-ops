@@ -97,8 +97,10 @@ def job_exit_alarms(listing):
         fields = line.split("\t")
         if len(fields) != 3:
             continue
-        _, status, label = fields
+        pid, status, label = fields
         if not label.startswith(("dev.coordinator.", "com.shyam.")):
+            continue
+        if re.fullmatch(r"[1-9][0-9]*", pid.strip()):
             continue
         try:
             code = int(status)
