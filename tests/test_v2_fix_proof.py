@@ -156,7 +156,7 @@ class V2FixConstraintsTests(unittest.TestCase):
         lines = source.splitlines()
         self.assertLessEqual(len(lines), 360, f"fix.py has {len(lines)} lines")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections.abc", "json", "re", "typing", "gate"}
+        allowed = {"__future__", "collections.abc", "json", "re", "typing", "coordinator.v2"}
         imported: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -319,17 +319,18 @@ class V2FixPolicyTests(unittest.TestCase):
 
         # Round cap takes precedence over owned_by_live_builder
         owned_at_cap = [
-            _fail_verdict(REPO_B, 15, HEAD_1),
-            _fail_verdict(REPO_B, 15, HEAD_2),
+            _finding(REPO_B, 15, HEAD_1, "major", "bug 1"), _fail_verdict(REPO_B, 15, HEAD_1),
+            _finding(REPO_B, 15, HEAD_2, "major", "bug 2"), _fail_verdict(REPO_B, 15, HEAD_2),
             {"event": "fix_skipped_owned", "repo": REPO_B, "pr": 15, "head": HEAD_3, "data": {"owner": "Shyam"}},
-            _fail_verdict(REPO_B, 15, HEAD_3),
+            _finding(REPO_B, 15, HEAD_3, "major", "bug 3"), _fail_verdict(REPO_B, 15, HEAD_3),
         ]
         dec_cap = fix.decide(owned_at_cap, (REPO_B, 15, HEAD_3))
         self.assertEqual((dec_cap.action, dec_cap.reason), ("give-up", "round_cap"))
 
         # Recut, SPLIT, repo_access_blocked
         self.assertEqual(fix.decide(base + [{"event": "recut", "repo": REPO_B, "pr": 15, "head": HEAD_1, "data": {}}], (REPO_B, 15, HEAD_1)).reason, "recut")
-        split = [{"event": "gate_verdict", "repo": REPO, "pr": 16, "head": HEAD_1, "thread": "T1", "kind": "gate", "data": {"verdict": "SPLIT"}}]
+        split_reply = f"```json\n{json.dumps({'verdict': 'PASS', 'findings': []})}\n```\nCHECK: PASS {HEAD_1}\nVERDICT: FAIL"
+        split = [{"event": "gate_verdict", "repo": REPO, "pr": 16, "head": HEAD_1, "thread": "T1", "kind": "gate", "data": {"verdict": "SPLIT", "reply": split_reply}}]
         self.assertEqual((fix.decide(split, (REPO, 16, HEAD_1)).action, fix.decide(split, (REPO, 16, HEAD_1)).reason), ("give-up", "gate_split"))
 
         acc_ev = base + [{"event": "repo_access_blocked", "repo": REPO_B, "pr": 15, "head": HEAD_1, "data": {"reason": "403"}}]
@@ -382,9 +383,9 @@ class V2FixPolicyTests(unittest.TestCase):
             _fail_verdict(REPO, 20, HEAD_1),
             _finding(REPO, 21, HEAD_1, "minor", "nit B", "b.py", 2),
             _fail_verdict(REPO, 21, HEAD_1),
-            _fail_verdict(REPO_B, 20, HEAD_1),
-            _fail_verdict(REPO_B, 20, HEAD_2),
-            _fail_verdict(REPO_B, 20, HEAD_3),
+            _finding(REPO_B, 20, HEAD_1, "major", "bug 1"), _fail_verdict(REPO_B, 20, HEAD_1),
+            _finding(REPO_B, 20, HEAD_2, "major", "bug 2"), _fail_verdict(REPO_B, 20, HEAD_2),
+            _finding(REPO_B, 20, HEAD_3, "major", "bug 3"), _fail_verdict(REPO_B, 20, HEAD_3),
         ]
         d1 = fix.decide(stream, f"{REPO}#20@{HEAD_1}")
         d2 = fix.decide(stream, f"{REPO}#21@{HEAD_1}")

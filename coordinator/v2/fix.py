@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, NamedTuple
 
-from . import gate
+from coordinator.v2 import gate
 
 GATE_ROUND_CAP = 3
 KEEP_FIXING_LABEL = "gate:keep-fixing"
@@ -57,7 +57,7 @@ def _extract_events(state: Any) -> tuple[list[Any], Any, bool]:
         return [], state, False
     if not isinstance(state, (str, bytes)):
         raw = getattr(state, "events", None)
-        if _is_iter(raw):
+        if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
             return list(raw), state, True
         if isinstance(state, Iterable):
             return list(state), None, True
@@ -74,9 +74,11 @@ def _parse_pr(pr: Any) -> dict[str, Any] | None:
         if repo and "/" in repo and num is not None and (len(pr) == 2 or pr[2] is None or head is not None):
             return {"repo": repo, "pr": num, "head": head}
         return None
-    get = (lambda k, d=None: pr.get(k, d)) if isinstance(pr, Mapping) else (lambda k, d=None: getattr(pr, k, d))
+    is_map = isinstance(pr, Mapping)
+    def get(k: str, d: Any = None) -> Any:
+        return pr.get(k, d) if is_map else getattr(pr, k, d)
     repo = _s(get("repo"))
-    raw_num = get("pr") if (isinstance(pr, Mapping) and "pr" in pr) or hasattr(pr, "pr") else get("number")
+    raw_num = get("pr") if (is_map and "pr" in pr) or hasattr(pr, "pr") else get("number")
     num = _pos_int(raw_num)
     if not repo or "/" not in repo or num is None:
         return None
@@ -260,12 +262,15 @@ def decide(state: Any, pr: Any) -> Decision:
         elif ev == "round_cap":
             if (rc := _pos_int(d.get("reviews"))) is not None and rc > round_cap_floor: round_cap_floor = rc
         elif ev == "gate_finding" and r_head:
+            sev = d.get("severity")
             head_findings.setdefault(r_head, []).append({
-                "severity": d.get("severity"), "path": _s(d.get("path")),
+                "severity": sev, "path": _s(d.get("path")),
                 "paths": list(d["paths"]) if isinstance(d.get("paths"), list) else [],
                 "line": d.get("line") if isinstance(d.get("line"), int) and not isinstance(d.get("line"), bool) else None,
                 "text": str(d.get("text") or ""), "fixed_when": _s(d.get("fixed_when")), "mode": _s(d.get("mode")),
             })
+            if sev in ("critical", "major"):
+                failed_heads.add(r_head)
         elif ev in _VERDICT_EVS and kind != "prereview" and r_head:
             reply = next((d[f] for f in ("reply", "text", "lines") if f in d and isinstance(d[f], str)), None)
             decl, fail_cls = d.get("verdict"), _s(d.get("class"))
@@ -307,7 +312,6 @@ def decide(state: Any, pr: Any) -> Decision:
     if gate_dec.verdict == "PASS": return Decision("wait", "gate_passed", None, head, rounds, (), unk_tuple)
     if gate_dec.verdict == "running": return Decision("wait", "gate_running", None, head, rounds, (), unk_tuple)
     if gate_dec.verdict == "SPLIT": return Decision("give-up", "gate_split", None, head, rounds, (), unk_tuple)
-    if gate_dec.verdict != "FAIL": return Decision("wait", "no_verdict", None, head, rounds, (), unk_tuple)
 
     vmeta = head_verdict_meta.get(head, {})
     reply, fail_class = vmeta.get("reply"), vmeta.get("class")
@@ -318,6 +322,8 @@ def decide(state: Any, pr: Any) -> Decision:
         return Decision("wait", "minor_only", None, head, rounds, (), unk_tuple)
     if reply and _no_open_in_reply(reply, head, raw_findings, structured):
         return Decision("wait", "no_open_findings", None, head, rounds, (), unk_tuple)
+    if gate_dec.verdict != "FAIL":
+        return Decision("wait", "no_verdict", None, head, rounds, (), unk_tuple)
 
     blocking = tuple(f for f in raw_findings if f.get("severity") != "minor")
     if head in recut_heads: return Decision("give-up", "recut", None, head, rounds, blocking, unk_tuple)
