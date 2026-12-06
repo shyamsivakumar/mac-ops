@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import datetime as dt
@@ -429,3 +429,92 @@ def parse_request_id(cid: Any) -> dict[str, Any]:
         return {**out, **({"repo": ref["repo"], "ticket": int(ref["n"])} if ref else {}),
                 "attempt": int(m["attempt"]), "kind": "build", "data": {"request": text}}
     return {**out, "data": {"request": text}} if text else out
+
+
+MERGED_EVENTS: frozenset[str] = frozenset(("merged", "merged_outside_lane", "partial_merged"))
+TERMINAL_STATUSES: frozenset[str] = frozenset(("completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"))
+CLAIM_OWNER_PR: re.Pattern[str] = re.compile(r"^(?:check|fix|continue|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::|\s|$)")
+_CLAIM_ACTIONS: frozenset[str] = frozenset(("acquire", "handover", "stuck", "release"))
+_GLOB_TAIL: re.Pattern[str] = re.compile(r"[^/]*[*?].*", flags=re.DOTALL)
+
+def claim_owner_pr(owner: Any, repo: str) -> int | None:
+    m = CLAIM_OWNER_PR.match(owner) if isinstance(owner, str) else None
+    return int(m[2]) if m and m[1].lower() == repo else None
+
+def claim_stale_reason(
+    row: Mapping[str, Any], acq_seq: Mapping[str, int], th_seq: Mapping[str, int],
+    merged_seq: Mapping[tuple[str, int], int], ended_threads: Mapping[str, int],
+) -> str | None:
+    repo, data = row["repo"], row["data"]
+    cid, acq = data["claim_id"], acq_seq.get(data["claim_id"], -1)
+    pr = data.get("pr") if type(data.get("pr")) is int else claim_owner_pr(data["owner"], repo)
+    if merged_seq.get((repo, row["ticket"]), -1) > acq or (pr is not None and merged_seq.get((repo, pr), -1) > acq):
+        return "pr_merged"
+    thread = data.get("thread")
+    if isinstance(thread, str) and thread and not data["owner"].lower().startswith("ticket:") and ended_threads.get(thread, -1) > th_seq.get(cid, acq):
+        return "thread_completed"
+    return None
+
+def valid_claim_row(row: Any) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    repo, ticket, d = row.get("repo"), row.get("ticket"), row.get("data")
+    if not isinstance(repo, str) or type(ticket) is not int or not isinstance(d, Mapping):
+        return False
+    expires = d.get("expires_at")
+    return (isinstance(d.get("claim_id"), str) and d.get("action") in _CLAIM_ACTIONS
+            and isinstance(d.get("owner"), str) and isinstance(d.get("files"), list)
+            and all(isinstance(p, str) for p in d["files"])
+            and isinstance(expires, (int, float)) and not isinstance(expires, bool) and 0 < expires < float("inf")
+            and ("hint" not in d or (isinstance(d["hint"], str) and isinstance(d.get("reason"), str))))
+
+def unreleased_claims(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    items = list(rows)
+    latest_by_id = {r["data"]["claim_id"]: r for r in items}
+    current_ids = {(r["repo"], r["ticket"]): r["data"]["claim_id"] for r in items if r["data"]["action"] == "acquire"}
+    return [row for claim_id in current_ids.values()
+            if (row := latest_by_id[claim_id])["data"]["action"] != "release"
+            and not (row["data"]["action"] == "stuck" and "hint" in row["data"])]
+
+def claim_matches(path: str, scope: str) -> bool:
+    return scope == "." or path == scope or path.startswith(scope.rstrip("/") + "/")
+
+def claim_entry(entry: str) -> tuple[str, frozenset[str]]:
+    """`path` claims the whole file; `path::f1,f2` claims only those functions of it."""
+    path, _, names = entry.partition("::")
+    return path, frozenset(n.strip() for n in names.split(",") if n.strip())
+
+def claim_overlap(a: str, b: str) -> bool:
+    (pa, fa), (pb, fb) = claim_entry(a), claim_entry(b)
+    return (claim_matches(pa, pb) or claim_matches(pb, pa)) and (not fa or not fb or bool(fa & fb))
+
+def narrow_claim_entries(entries: Iterable[str]) -> set[str]:
+    """A file named both whole and by function (scope prose plus a `file::fn` line) is claimed by function."""
+    items = set(entries)
+    narrow = {claim_entry(e)[0] for e in items if claim_entry(e)[1]}
+    return {e for e in items if claim_entry(e)[1] or e not in narrow}
+
+def claim_scope_paths(files: Any) -> set[str]:
+    if not isinstance(files, (list, tuple, set)) or any(
+        not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
+        or os.path.normpath(p) == "." for p in files
+    ):
+        raise ValueError("files must be paths relative to the repository")
+    normalized: set[str] = set()
+    for path in files:
+        base, funcs = claim_entry(path)
+        clean = os.path.normpath(_GLOB_TAIL.sub("", base))
+        normalized.add(clean + (("::" + ",".join(sorted(funcs))) if funcs else ""))
+    return narrow_claim_entries(normalized)
+
+def find_claim_conflict(
+    held_rows: Iterable[dict[str, Any]], repo: str, ticket: int, paths: Iterable[str]
+) -> tuple[str, dict[str, Any]] | None:
+    wanted = tuple(paths)
+    for row in held_rows:
+        if row["repo"] != repo or row["ticket"] == ticket:
+            continue
+        for held in row["data"]["files"]:
+            if any(claim_overlap(path, held) for path in wanted):
+                return held, row
+    return None

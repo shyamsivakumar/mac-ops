@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
-import fcntl, functools, json, os, re, sys, time
+import fcntl, functools, json, os, sys, time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
-from journal import emit, journal_dir, parse_request_id
+
+_BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+if TYPE_CHECKING:
+    import core_store
+    from journal import emit, journal_dir, parse_request_id
+elif __package__:
+    from . import core_store
+    from .journal import emit, journal_dir, parse_request_id
+else:
+    if _BIN_DIR not in sys.path:
+        sys.path.insert(0, _BIN_DIR)
+    import core_store
+    from journal import emit, journal_dir, parse_request_id
 
 class Refused(RuntimeError):
     pass
@@ -12,23 +25,9 @@ class NoLiveClaim(Refused):
     pass
 
 _NO_HINT = object()
-MERGED_EVENTS = frozenset(("merged", "merged_outside_lane", "partial_merged"))
-TERMINAL_STATUSES = frozenset(("completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"))
-_OWNER_PR = re.compile(r"^(?:check|fix|continue|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::|\s|$)")
-
-def _owner_pr(owner, repo):
-    m = _OWNER_PR.match(owner) if isinstance(owner, str) else None
-    return int(m[2]) if m and m[1].lower() == repo else None
-def _stale_reason(row, acq_seq, th_seq, merged_seq, ended_threads):
-    repo, data = row["repo"], row["data"]
-    cid, acq = data["claim_id"], acq_seq.get(data["claim_id"], -1)
-    pr = data.get("pr") if type(data.get("pr")) is int else _owner_pr(data["owner"], repo)
-    if merged_seq.get((repo, row["ticket"]), -1) > acq or (pr is not None and merged_seq.get((repo, pr), -1) > acq):
-        return "pr_merged"
-    thread = data.get("thread")
-    if isinstance(thread, str) and thread and not data["owner"].lower().startswith("ticket:") and ended_threads.get(thread, -1) > th_seq.get(cid, acq):
-        return "thread_completed"
-    return None
+MERGED_EVENTS, TERMINAL_STATUSES, _OWNER_PR = core_store.MERGED_EVENTS, core_store.TERMINAL_STATUSES, core_store.CLAIM_OWNER_PR
+_owner_pr, _stale_reason, _unreleased = core_store.claim_owner_pr, core_store.claim_stale_reason, core_store.unreleased_claims
+matches, _entry, _overlap, _narrowed = core_store.claim_matches, core_store.claim_entry, core_store.claim_overlap, core_store.narrow_claim_entries
 
 @contextmanager
 def _board_rows(write=False, *, expire=False):
@@ -70,16 +69,7 @@ def _board_rows(write=False, *, expire=False):
                             if status in TERMINAL_STATUSES:
                                 ended_threads[row["thread"]] = seq
                         seq += 1
-            if any(
-                not isinstance(r["repo"], str) or type(r["ticket"]) is not int
-                or not isinstance((d := r["data"])["claim_id"], str)
-                or d["action"] not in ("acquire", "handover", "stuck", "release")
-                or not isinstance(d["owner"], str) or not isinstance(d["files"], list)
-                or any(not isinstance(p, str) for p in d["files"])
-                or not 0 < d["expires_at"] < float("inf")
-                or ("hint" in d and (not isinstance(d["hint"], str) or not isinstance(d["reason"], str)))
-                for r in rows
-            ):
+            if any(not core_store.valid_claim_row(r) for r in rows):
                 raise Refused("cannot read claims journal: invalid claim row")
             stale = {r["data"]["claim_id"]: reason for r in _unreleased(rows)
                      if (reason := _stale_reason(r, acq_seq, th_seq, merged_seq, ended_threads))}
@@ -106,42 +96,12 @@ def audit(ticket=None, *, include_expiry=False):
                 if (ticket is None or f"{r['repo']}#{r['ticket']}" == ticket.lower())
                 and (include_expiry or r["data"]["action"] != "release" or r["data"].get("reason") != "lease_expired")]
 
-def _unreleased(rows):
-    latest_by_id = {r["data"]["claim_id"]: r for r in rows}
-    current_ids = {(r["repo"], r["ticket"]): r["data"]["claim_id"]
-                   for r in rows if r["data"]["action"] == "acquire"}
-    held = []
-    for claim_id in current_ids.values():
-        row = latest_by_id[claim_id]
-        data = row["data"]
-        if data["action"] == "release" or (data["action"] == "stuck" and "hint" in data):
-            continue
-        held.append(row)
-    return held
-
 def live(rows=None):
     if rows is None:
         with _board(expire=True) as board:
             return _unreleased(board)
     now = time.time()
     return [r for r in _unreleased(rows) if r["data"]["expires_at"] > now]
-
-def matches(path, scope):
-    return scope == "." or path == scope or path.startswith(scope.rstrip("/") + "/")
-
-def _entry(entry):
-    """`path` claims the whole file; `path::f1,f2` claims only those functions of it."""
-    path, _, names = entry.partition("::")
-    return path, frozenset(n.strip() for n in names.split(",") if n.strip())
-
-def _overlap(a, b):
-    (pa, fa), (pb, fb) = _entry(a), _entry(b)
-    return (matches(pa, pb) or matches(pb, pa)) and (not fa or not fb or bool(fa & fb))
-
-def _narrowed(entries):
-    """A file named both whole and by function (scope prose plus a `file::fn` line) is claimed by function."""
-    narrow = {_entry(e)[0] for e in entries if _entry(e)[1]}
-    return {e for e in entries if _entry(e)[1] or e not in narrow}
 
 def _append(repo, ticket, **data):
     if not isinstance(data["owner"], str) or not data["owner"].strip():
@@ -152,12 +112,10 @@ def _append(repo, ticket, **data):
     return row
 
 def scope_paths(files):
-    if not isinstance(files, (list, tuple, set)) or any(
-        not isinstance(p, str) or p.startswith("/") or "\0" in p or ".." in p.split("/")
-        or os.path.normpath(p) == "." for p in files):
-        raise Refused("files must be paths relative to the repository")
-    return _narrowed({os.path.normpath(re.sub(r"[^/]*[*?].*", "", _entry(path)[0], flags=re.DOTALL))
-                       + (("::" + ",".join(sorted(_entry(path)[1]))) if _entry(path)[1] else "") for path in files})
+    try:
+        return core_store.claim_scope_paths(files)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
 
 def claim(ticket, files, owner, lease_seconds, cost, *, preview=False, thread=None, pr=None):
     ref = parse_request_id(f"ticket:{ticket.lower()}:a1")
@@ -168,11 +126,9 @@ def claim(ticket, files, owner, lease_seconds, cost, *, preview=False, thread=No
     with _board_rows(not preview, expire=not preview) as (rows, stale):
         history = [r for r in rows if r["repo"] == repo]
         held_rows = [r for r in live(history) if r["data"]["claim_id"] not in stale] if preview else _unreleased(history)
-        for row in (r for r in held_rows if r["ticket"] != ref["ticket"]):
-            data = row["data"]
-            for held in data["files"]:
-                if any(_overlap(path, held) for path in paths):
-                    raise Refused(f"{held} held by {data['owner']} ({repo}#{row['ticket']})")
+        if conflict := core_store.find_claim_conflict(held_rows, repo, ref["ticket"], paths):
+            held, row = conflict
+            raise Refused(f"{held} held by {row['data']['owner']} ({repo}#{row['ticket']})")
         meta = {**({"thread": thread} if isinstance(thread, str) and thread else {}),
                 **({"pr": pr} if type(pr) is int and pr > 0 else {})}
         return history if preview else _append(repo, ref["ticket"], action="acquire", claim_id=uuid4().hex,
@@ -218,10 +174,9 @@ def renew(claim_id, expires_at, *, reacquire=False):
                 repo, ticket, data = prior["repo"], prior["ticket"], prior["data"]
                 latest = next((r for r in reversed(rows) if (r["repo"], r["ticket"]) == (repo, ticket)), None)
                 if latest and latest["data"]["claim_id"] == claim_id:
-                    for row in (r for r in held if r["repo"] == repo and r["ticket"] != ticket):
-                        for other in row["data"]["files"]:
-                            if any(_overlap(path, other) for path in data["files"]):
-                                raise NoLiveClaim(f"claim {claim_id} expired; {other} held by {row['data']['owner']} ({repo}#{row['ticket']})")
+                    if conflict := core_store.find_claim_conflict(held, repo, ticket, data["files"]):
+                        other, row = conflict
+                        raise NoLiveClaim(f"claim {claim_id} expired; {other} held by {row['data']['owner']} ({repo}#{row['ticket']})")
                     kept = {k: data[k] for k in ("files", "owner", "cost", "thread", "pr") if k in data}
                     return _append(repo, ticket, action="acquire", claim_id=uuid4().hex, expires_at=expires_at, **kept)
         raise NoLiveClaim(f"no live claim with ID {claim_id}")
