@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
-import fcntl, json, os, time
+import fcntl, glob, json, os, sys, time
 from pathlib import Path
-from typing import Any, Literal, TypeVar, overload
+from typing import Any, IO, Literal, TypeVar, overload
 
 ROOT, _MAX_TS = Path(__file__).resolve().parents[2], 253402300799
 Row = dict[str, Any]
@@ -137,3 +137,85 @@ def state(provider: str, path: str | Path | None = None, now: float | None = Non
             except ValueError: pass
     remaining = None if not limit else max(0.0, (limit - spend) / limit)
     return {"provider": provider, "day": day, "spend": spend, "limit": limit, "remaining": remaining, "next_reset": (future[-1] if future else None), "models": dict(models), "malformed": malformed}
+
+def sample(
+    pi_root: str | Path | None = None,
+    path: str | Path | None = None,
+    now: float | None = None,
+    journal_dir: str | Path | None = None,
+) -> Row:
+    root = Path(pi_root or os.environ.get("COORD_PI_ROOT") or Path.home() / ".pi")
+    target, ts = quota_path(path), time.time() if now is None else float(now)
+    jdir = Path(journal_dir or os.environ.get("COORD_JOURNAL_DIR") or Path.home() / ".local/state/coordinator/journal")
+    runner_enabled = _runner_enabled()
+    def build(rows: list[Row], bad: int) -> tuple[list[Row], Row]:
+        completions: set[tuple[str, str]] = {
+            (json.dumps(row["completion"]), row["kind"]) for row in rows
+            if runner_enabled and isinstance(row.get("completion"), list) and isinstance(row.get("kind"), str)
+        }
+        files, jts = _cursor(rows)
+        buckets: defaultdict[tuple[str, str, str, float], list[Any]] = defaultdict(lambda: [0.0, 0, 0, 0])
+        skipped = malformed = 0
+        for session in sorted(glob.glob(str(root / "*" / "sessions" / "**" / "*.jsonl"), recursive=True)):
+            if os.path.islink(session) or not os.path.isfile(session): continue
+            start = int(files.get(session, 0))
+            try: fd = os.open(session, os.O_RDONLY | int(getattr(os, "O_NOFOLLOW", 0)))
+            except OSError: skipped += 1; continue
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(start); chunk, end = fh.read(), fh.tell()
+            except OSError: skipped += 1; continue
+            for line in chunk.splitlines():
+                if not line.strip(): continue
+                try: rec = json.loads(line)
+                except json.JSONDecodeError: malformed += 1; continue
+                turn = _turn(rec)
+                if turn == "bad": malformed += 1; continue
+                if turn is None: continue
+                turn_ts, p, m, spend, i, o, c = turn; b = buckets[(day_of(turn_ts), p, m, turn_ts)]
+                b[0] += spend; b[1] += i; b[2] += o; b[3] += c
+            files[session] = end
+        new: list[Row] = [{"kind": "usage", "day": d, "provider": p, "model": m, "spend": v[0], "input": v[1], "output": v[2], "cacheRead": v[3], "at": at, "ts": ts} for (d, p, m, at), v in sorted(buckets.items())]
+        merged = [row for row in rows if row.get("source") != "job_ended"] + new
+        newest = jts
+        if jdir.is_dir():
+            for jpath in sorted(jdir.glob("events-*.jsonl")):
+                try: text = jpath.read_text(encoding="utf-8", errors="replace")
+                except OSError: skipped += 1; continue
+                for line in text.splitlines():
+                    if not line.strip(): continue
+                    try: ev = json.loads(line)
+                    except json.JSONDecodeError: malformed += 1; continue
+                    if isinstance(ev, dict) and runner_enabled and ev.get("event") == "job_ended":
+                        for row in _runner_rows(ev, ts):
+                            key = (json.dumps(row["completion"]), row["kind"])
+                            if key not in completions:
+                                completions.add(key)
+                                new.append(row)
+                        continue
+                    if not isinstance(ev, dict) or not isinstance(ev.get("ts"), (int, float)) or ev["ts"] <= jts: continue
+                    newest = max(newest, float(ev["ts"]))
+                    raw_data = ev.get("data")
+                    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                    prov = data.get("provider") or ev.get("provider")
+                    if ev.get("event") == "provider_exhausted" and isinstance(prov, str) and prov:
+                        at = float(ev["ts"]); day = day_of(at)
+                        new += [{"kind": "limit", "provider": prov, "day": day, "spend": spend_through(merged, prov, day, at), "at": at, "source": "journal", "ts": ts}]
+                        reset_at = data.get("reset_at")
+                        if isinstance(reset_at, (int, float)):
+                            new += [{"kind": "reset", "provider": prov, "at": float(reset_at), "source": "journal", "ts": ts}]
+        new.append({"kind": "cursor", "files": files, "journal_ts": newest, "skipped": skipped, "malformed": malformed + bad, "sampled_at": ts})
+        return new, {"rows": sum(row["kind"] == "usage" for row in new), "skipped": skipped, "malformed": malformed + bad, "journal_ts": newest}
+    return _locked(target, build)
+
+def report(path: str | Path | None = None, now: float | None = None, file: IO[str] | None = None) -> None:
+    target, ts, out = quota_path(path), time.time() if now is None else float(now), file or sys.stdout
+    day, rows, malformed = day_of(ts), *read_rows(target)
+    print("quota day %s (UTC)" % day, file=out)
+    providers = sorted({p for r in rows if r.get("kind") == "usage" and r.get("day") == day for p in (r.get("provider"),) if isinstance(p, str)})
+    for provider in providers:
+        st = state(provider, path=target, now=ts)
+        for model, v in sorted(st["models"].items(), key=lambda kv: -kv[1]["spend"]):
+            print("%s %s spend=%.4f in=%d out=%d cache=%d" % (provider, model, v["spend"], v["input"], v["output"], v["cacheRead"]), file=out)
+        print("  state spend=%.4f limit=%s remaining=%s next_reset=%s" % (st["spend"], "none" if st["limit"] is None else "%.4f" % st["limit"], "n/a" if st["remaining"] is None else "%.2f%%" % (100 * st["remaining"]), "none" if st["next_reset"] is None else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(st["next_reset"]))), file=out)
+    print("malformed_lines=%d" % malformed, file=out)
