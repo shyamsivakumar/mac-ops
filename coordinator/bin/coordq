@@ -4631,10 +4631,10 @@ def size_class(files, whole=False, strict=True):
 
 
 def gate_sizes(repo, number):
-    from gate_policy import size_text
+    from gate_policy import size_text, STRICT_SIZE_REPOS
     return size_text(_gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100")),
-                     STRICT_CAP_LINES if repo in SIZE_STATUS_REPOS else OVER_CAP_LINES, OVER_CAP_FILES,
-                     guidance=(repo not in SIZE_STATUS_REPOS))
+                     STRICT_CAP_LINES if repo in STRICT_SIZE_REPOS else OVER_CAP_LINES, OVER_CAP_FILES,
+                     guidance=(repo not in STRICT_SIZE_REPOS))
 
 
 SIZE_STATUS_REPOS = {"shyamsivakumar/mac-ops"}
@@ -4696,10 +4696,11 @@ def size_class_counts(lines, files, whole=False, deletion_only=False, new_web_on
 
 
 def pr_size(repo, number, pr):
+    from gate_policy import STRICT_SIZE_REPOS
     files = _gh_files_checked(gh_json(f"repos/{repo}/pulls/{number}/files?per_page=100"))
     lines, count = code_size(files)
     whole = gate_whole(pr)
-    strict = repo in SIZE_STATUS_REPOS
+    strict = repo in STRICT_SIZE_REPOS
     del_only = is_deletion_only(files, OVER_CAP_LINES)
     web_only = (not strict) and is_new_web_only(files)
     return {"size": size_class_counts(lines, count, whole, del_only, web_only, strict=strict), "lines": lines, "files": count,
