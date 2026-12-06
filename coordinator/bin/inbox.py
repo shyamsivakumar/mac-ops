@@ -1,9 +1,12 @@
+from datetime import datetime
 import contextlib
 import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -591,3 +594,116 @@ def outbox_reissue_due(*, now, txn_fn=None, own_notice=None, reissue_after=None,
             n = json.loads(row["body"])
             raised += insert_notice(conn, row["run_id"], n["repo"], n["pr"], n["head"], n["action"], row["ts"], True)
     return raised
+
+
+POLL_LIMIT, POLL_FIELDS = 100, "number,headRefOid,isDraft,createdAt,labels,reviews"
+POLL_HUMAN_LABEL, POLL_CI_CONTEXTS = "merge:human-ok", "srw/agent-check"
+
+def poll_configured_repos():
+    return [repo.strip() for repo in (os.environ.get("COORD_INBOX_REPOS") or "").split(",") if repo.strip()]
+def poll_ci_contexts(*, default=None):
+    return frozenset(part.strip() for part in (os.environ.get("COORD_INBOX_CI_CONTEXTS") or (POLL_CI_CONTEXTS if default is None else default)).split(",") if part.strip())
+
+def _poll_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and abs(value) < 2 ** 63
+def _poll_valid(pr, *, int_fn=None):
+    return isinstance(pr, dict) and (int_fn or _poll_int)(pr.get("number")) and isinstance(pr.get("headRefOid"), str) and isinstance(pr.get("createdAt"), str)
+def _poll_mark(conn, key, ts):
+    conn.execute("INSERT OR IGNORE INTO seen(key, ts) VALUES (?,?)", (key, ts))
+def _poll_epoch(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+def _poll_gh_json(argv, label, run_fn, floor_fn):
+    result = run_fn(argv, timeout=120, limit=floor_fn(), caller_name="inbox_poll")
+    if result.returncode:
+        raise RuntimeError(f"{label} exit {result.returncode}")
+    return json.loads(result.stdout)
+
+def poll_fetch(repo, run_fn, floor_fn, *, limit=None, fields=None):
+    lim, flds = POLL_LIMIT if limit is None else limit, POLL_FIELDS if fields is None else fields
+    prs = _poll_gh_json(["gh", "pr", "list", "-R", repo, "--state", "open", "--limit", str(lim), "--json", flds], "gh pr list", run_fn, floor_fn)
+    if isinstance(prs, list) and len(prs) == lim:
+        print(f"{repo}: {lim} open pull requests returned; any beyond the newest {lim} are not polled this pass", file=sys.stderr)
+    return prs
+
+def poll_fetch_status(repo, run_fn, floor_fn):
+    data = _poll_gh_json(["gh", "api", f"repos/{repo}/commits/HEAD/status?per_page=100"], "gh api", run_fn, floor_fn)
+    return {key: data.get(key) for key in ("sha", "statuses", "total_count")} if isinstance(data, dict) else data
+
+def _poll_fetch_each(repos, fetch_fn, expected_type, label, budget_error):
+    catch_budget = budget_error or ()
+    for repo in repos:
+        try:
+            data = fetch_fn(repo)
+        except catch_budget:
+            raise
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(f"{repo}: fetch failed: {type(exc).__name__}", file=sys.stderr)
+            continue
+        if not isinstance(data, expected_type):
+            print(f"{repo}: fetch returned {type(data).__name__}, not a {label}", file=sys.stderr)
+            continue
+        yield repo, data
+
+def poll_prs(repos, fetch, *, now, budget_error=(), valid_fn=None, poll_pr_fn=None):
+    is_valid, handle_pr, total = valid_fn or _poll_valid, poll_pr_fn or _poll_pr, 0
+    for repo, prs in _poll_fetch_each(repos, fetch, list, "list", budget_error):
+        for pr in prs:
+            if not is_valid(pr):
+                print(f"{repo}: skipped a malformed pull request", file=sys.stderr)
+                continue
+            try:
+                total += handle_pr(repo, pr, now)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                print(f"{repo}#{pr['number']}: skipped: {type(exc).__name__}", file=sys.stderr)
+    return total
+
+def poll_ci(repos, fetch_status, *, now, budget_error=(), int_fn=None, contexts_fn=None, txn_fn=None, insert_fn=None):
+    is_int, get_contexts, tx, ins, total = int_fn or _poll_int, contexts_fn or poll_ci_contexts, txn_fn or txn, insert_fn or _insert, 0
+    for repo, data in _poll_fetch_each(repos, fetch_status, dict, "dict", budget_error):
+        sha, statuses, total_count = data.get("sha"), data.get("statuses"), data.get("total_count")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or not isinstance(statuses, list):
+            print(f"{repo}: skipped a malformed status reply", file=sys.stderr)
+            continue
+        if is_int(total_count) and total_count > len(statuses):
+            print(f"{repo}: {total_count} statuses, {len(statuses)} returned; the rest are not polled", file=sys.stderr)
+        contexts, found = get_contexts(), False
+        with tx() as conn:
+            for status in (s for s in statuses if isinstance(s, dict) and isinstance(s.get("context"), str) and s["context"] in contexts):
+                found, context, state = True, status["context"], status.get("state")
+                if state in ("failure", "error", "success"):
+                    total += ins(conn, "ci_main", f"ci_main:{repo}:{sha}:{context}:{state}", source="poll", ts=now, repo=repo, head=sha, payload={"context": context, "state": state}, tier="wake" if state in ("failure", "error") else "batch")
+        if not found:
+            print(f"{repo}: no Mac-published status", file=sys.stderr)
+    return total
+
+def _poll_pr(repo, pr, now, *, txn_fn=None, insert_fn=None, mark_fn=None, epoch_fn=None, human_label=None):
+    tx, ins, mark, epoch = txn_fn or txn, insert_fn or _insert, mark_fn or _poll_mark, epoch_fn or _poll_epoch
+    label_name, number, head, created, count = POLL_HUMAN_LABEL if human_label is None else human_label, pr["number"], pr["headRefOid"], epoch(pr["createdAt"]), 0
+    with tx() as conn:
+        stored = conn.execute("SELECT v FROM meta WHERE k=?", ("activated_at",)).fetchone()
+        activated = None if stored is None else float(stored["v"])
+        opened, new_head = f"pr_opened:{repo}#{number}:", f"pr_new_head:{repo}#{number}:{head}"
+        first = conn.execute("SELECT 1 FROM seen WHERE key=?", (opened,)).fetchone() is None
+        old = activated is not None and created < activated
+        def emit(skip, kind, key, ts, payload=None):
+            if skip:
+                mark(conn, key, ts)
+                return 0
+            return ins(conn, kind, key, source="poll", ts=ts, repo=repo, pr=number, head=head, payload=payload)
+        if first:
+            count += emit(old, "pr_opened", opened, created, {"draft": bool(pr.get("isDraft"))})
+            mark(conn, new_head, now)
+        else:
+            count += emit(False, "pr_new_head", new_head, now)
+        if label_name in {label["name"] for label in pr.get("labels") or []}:
+            count += emit(first and old, "human_signal", f"human_signal:{repo}#{number}:{label_name}", created if first and old else now, {"verified": False, "label": label_name})
+        for review in (r for r in pr.get("reviews") or [] if isinstance(r, dict)):
+            rid, state, submitted = review.get("id"), review.get("state"), review.get("submittedAt")
+            if not isinstance(rid, str) or not rid or state == "PENDING" or not isinstance(submitted, str):
+                continue
+            reviewed = epoch(submitted)
+            skip_rev = activated is not None and reviewed < activated
+            count += emit(skip_rev, "pr_review", f"pr_review:{repo}#{number}:{rid}", reviewed, {"review": rid, "state": state})
+            count += emit(skip_rev, "human_signal", f"human_signal:{repo}#{number}:{rid}", reviewed, {"verified": False, "review": rid})
+    return count
