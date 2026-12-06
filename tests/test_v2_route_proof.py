@@ -354,6 +354,42 @@ class V2RoutePolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             route.observe_event({}, demand=1, success=True)
 
+    def test_audit_fixes_identity_vendor_limit_kind_and_refusal_edge_cases(self) -> None:
+        from types import MappingProxyType
+
+        # 1. vendor_of handles provider:model identities (including cursor:grok-4.7 -> xai)
+        self.assertEqual(route.vendor_of("codex:gpt-6.2-sol"), "openai")
+        self.assertEqual(route.vendor_of("antigravity:gemini-4-neon"), "google")
+        self.assertEqual(route.vendor_of("openai-api:openai/gpt-6.2-astra"), "openai")
+        self.assertEqual(route.vendor_of("cursor:grok-4.7"), "xai")
+        self.assertEqual(route.vendor_of("cursor:default"), "cursor")
+        self.assertEqual(route.vendor_of("codex:gpt-9.9-future"), "openai")
+        self.assertEqual(route.vendor_of("qwen-32b:latest"), "qwen")
+        # Reviewer independence holds when caller passes builder RouteDecision.identity
+        dec_rev = route.pick(route.fold([]), {"task_type": "review", "builder_model": "codex:gpt-6.2-sol"})
+        self.assertNotEqual(dec_rev.vendor, "openai")
+        self.assertEqual(dec_rev.entry_id, "opus-api")
+
+        # 2. Shorter rate_limit during active finite exhaustion keeps exhausted kind and deadline
+        st_lim = route.fold([
+            {"ts": 1000.0, "event": "provider_exhausted", "data": {"provider": "codex:gpt-6.2-sol", "reset_at": 5000.0}},
+            {"ts": 1100.0, "event": "provider_rate_limited", "data": {"provider": "codex:gpt-6.2-sol", "seconds": 180}},
+        ])
+        lim = st_lim.limits["codex:gpt-6.2-sol"]
+        self.assertEqual(lim.until, 5000.0)
+        self.assertEqual(lim.kind, "exhausted")
+
+        # 3. learn_refusal accepts MappingProxyType / non-JSON values and out-of-range now without crashing
+        sel = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+        ev_mp = route.learn_refusal(sel, MappingProxyType({"error": "credit balance", "meta": {1, 2}}), now=1000.0)
+        assert ev_mp is not None and ev_mp["data"]["kind"] == "blocked"
+        self.assertIsNone(route.learn_refusal(sel, "Daily limit resets at 00:00 UTC.", now=1e20))
+
+        # 4. Malformed custom catalog entries with None only/leads do not crash pick()
+        custom = {"build": [{"id": "c1", "selection": {"instanceId": "codex", "model": "gpt-6.2-sol"}, "vendor": "openai", "only": None, "leads": None}]}
+        dec_c = route.pick({"events": [], "models": custom}, "standard")
+        self.assertEqual(dec_c.entry_id, "c1")
+
 
 class V2RouteFailurePathsTests(unittest.TestCase):
     def test_mid_wait_state_changes_attempt_authority_and_chunked_homomorphism(self) -> None:

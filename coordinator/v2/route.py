@@ -87,6 +87,7 @@ class RouteDecision(NamedTuple):
     why: Mapping[str, Any]; unknown: tuple[dict[str, Any], ...]
 
 def _s(v: Any) -> str | None: return v if isinstance(v, str) and v else None
+def _is_seq(v: Any) -> bool: return isinstance(v, Iterable) and not isinstance(v, (str, bytes))
 def _item_key(v: Any) -> int | str | None: return v if (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, str) and bool(v)) else None
 def _first_num(d: Mapping[str, Any], *keys: str) -> float | None: return next((v for k in keys if (v := _finite(d.get(k))) is not None), None)
 def _cooldown_delay(strikes: int, base: float = COOLDOWN_BASE_SECONDS, cap: float = COOLDOWN_MAX_SECONDS) -> float: return min(cap, base * (1 << min(max(0, strikes - 1), 6)))
@@ -123,17 +124,17 @@ def is_retired_morph(value: Any) -> bool:
     return False
 
 def vendor_of(model: Any, models: Mapping[str, Any] = DEFAULT_MODELS) -> str | None:
-    want_id, raw = (identity(model), model.get("model")) if isinstance(model, Mapping) else ("", model)
-    low = (_s(raw) or "").strip().lower()
-    if low.startswith(("cursor:", "cursor/")): return "cursor"
-    name = low.rsplit("/", 1)[-1].split(":")[0]
-    for group in models.values():
-        if isinstance(group, Iterable) and not isinstance(group, (str, bytes)):
-            for entry in group:
-                sel = entry.get("selection") if isinstance(entry, Mapping) else None
-                if isinstance(sel, Mapping) and ((want_id and identity(sel) == want_id) or (name and str(sel.get("model") or "").rsplit("/", 1)[-1].lower() == name)):
-                    return _s(entry.get("vendor"))
-    return next((v for prefix, v in _VENDORS if name.startswith(prefix)), None) if name else None
+    if isinstance(model, Mapping):
+        want_id, low = identity(model).lower(), (_s(model.get("model")) or "").strip().lower()
+        names: tuple[str, ...] = (low.rsplit("/", 1)[-1].split(":")[0],) if low else ()
+    else:
+        low = (_s(model) or "").strip().lower()
+        inst, sep, rest = low.partition(":")
+        leaf = rest.rsplit("/", 1)[-1]
+        want_id, names = (f"{inst}:{leaf}" if sep and inst and leaf else ""), ((leaf, inst.rsplit("/", 1)[-1]) if sep else ((low.rsplit("/", 1)[-1],) if low else ()))
+    entries = [e for g in models.values() if _is_seq(g) for e in g if isinstance(e, Mapping) and isinstance(e.get("selection"), Mapping)]
+    hit = (want_id and next((_s(e.get("vendor")) for e in entries if identity(e["selection"]).lower() == want_id), None)) or next((_s(e.get("vendor")) for n in names if n for e in entries if str(e["selection"].get("model") or "").rsplit("/", 1)[-1].lower() == n), None) or next((v for n in names if n for prefix, v in _VENDORS if n.startswith(prefix)), None)
+    return hit or ("cursor" if (want_id.startswith("cursor:") or low.startswith(("cursor:", "cursor/"))) else None)
 
 def _normalize_models(raw: Any) -> Mapping[str, tuple[Mapping[str, Any], ...]]:
     if not isinstance(raw, Mapping): return DEFAULT_MODELS
@@ -150,8 +151,7 @@ def _record_limit(limits: dict[str, ProviderLimit], prov: str, kind: str, until:
     prev = limits.get(prov)
     active = prev if (prev is not None and prev.until > since) else None
     if active is not None and active.until > until:
-        until = active.until
-        if active.until == math.inf and kind == "rate_limit": kind = active.kind
+        until, kind = active.until, active.kind
     strikes = (active.strikes + 1) if (active is not None and (escalate or kind == active.kind)) else 1
     limits[prov] = ProviderLimit(prov, kind, until, max(since, active.since) if active else since, strikes, reason or (active.reason if active else None))
 
@@ -344,14 +344,14 @@ def pick(state: Any, task: Any) -> RouteDecision:
         indep_pool = [e for e in pool if e["vendor"] not in builder_vendors]
         pool = strict_pool or indep_pool
         if not pool: excluded_by = "builder_vendor_independence"
-    eligible = ([e for e in pool if e["id"] == preferred or "only" not in e or task_type in e["only"]] or list(pool)) if pool else []
+    eligible = ([e for e in pool if e["id"] == preferred or not _is_seq(e.get("only")) or task_type in e["only"]] or list(pool)) if pool else []
     allow_fn: Callable[[Mapping[str, Any]], Any] | None = req["allow"]
     if eligible and allow_fn is not None:
         eligible = [e for e in eligible if allow_fn(e)]
         if not eligible: excluded_by = "allow_predicate"
     if not eligible:
         return RouteDecision("", MappingProxyType({}), "", "", list_name, task_type, True, "no_permitted_model", MappingProxyType({"queued": True, "excluded_by": excluded_by or "empty_catalog"}), st.unknown)
-    ranked = [e for _, e in sorted(enumerate(eligible), key=lambda it: (0 if it[1]["id"] == preferred else (1 if task_type in it[1].get("leads", ()) else 2), it[0]))]
+    ranked = [e for _, e in sorted(enumerate(eligible), key=lambda it: (0 if it[1]["id"] == preferred else (1 if _is_seq(it[1].get("leads")) and task_type in it[1]["leads"] else 2), it[0]))]
 
     unblocked: list[tuple[int, Mapping[str, Any]]] = []
     blocked_info: list[tuple[int, Mapping[str, Any], bool, float, float, str]] = []
@@ -366,7 +366,7 @@ def pick(state: Any, task: Any) -> RouteDecision:
         cnt, ver, comp, cost, sec = st.stats.get((task_type, prov, mod), st.stats.get((task_type, None, mod), (0, 0, 0, 0.0, 0.0)))
         cap, pload = st.capacity.get(prov), sum(c for k, c in counts.items() if k.partition(":")[0] == prov and c > 0)
         pressure, load = ((pload / cap) if (cap is not None and cap > 0) else 0.0), counts.get(ident, 0)
-        key = (pressure >= 1.0, 0 if task_type in entry.get("leads", ()) else 1, -(ver / cost) if cost > 0 else 0.0, ((cnt - comp) / cnt) if cnt > 0 else 0.0, -(ver / cnt) if cnt > 0 else 0.0, (sec / cnt) if (cnt > 0 and sec > 0) else math.inf, pressure, load, rank)
+        key = (pressure >= 1.0, 0 if _is_seq(entry.get("leads")) and task_type in entry["leads"] else 1, -(ver / cost) if cost > 0 else 0.0, ((cnt - comp) / cnt) if cnt > 0 else 0.0, -(ver / cnt) if cnt > 0 else 0.0, (sec / cnt) if (cnt > 0 and sec > 0) else math.inf, pressure, load, rank)
         return key, {"provider": prov, "capacity": cap, "provider_load": pload, "provider_pressure": pressure, "active_on_route": load, "observations": cnt, "verified": ver, "completed": comp, "cost_usd": cost, "seconds": sec, "blocked_skipped": len(blocked_info)}
 
     if unblocked:
@@ -423,7 +423,7 @@ def _parse_refusal(failure: Any, now: float) -> tuple[str, int | None, float | N
                         cand = offset + float(val)
                         if math.isfinite(cand) and now < cand <= _MAX_TS: reset = cand; break
                     except (TypeError, ValueError, OverflowError): continue
-        text = json.dumps(parsed)
+        text = json.dumps(parsed, default=lambda o: dict(o) if isinstance(o, Mapping) else str(o))
     else: text = raw_text or str(parsed or "")
     if reset is None:
         m = _RETRY_DELAY_RE.search(text)
@@ -431,10 +431,10 @@ def _parse_refusal(failure: Any, now: float) -> tuple[str, int | None, float | N
             reset = (now + int(m.group(1))) if now + int(m.group(1)) <= _MAX_TS else None
         elif (m2 := _RESETS_UTC_RE.search(text)):
             hour, minute = int(m2.group(1)), int(m2.group(2))
-            if 0 <= hour <= 23 and 0 <= minute <= 59:
+            if 0 <= hour <= 23 and 0 <= minute <= 59 and 0.0 <= now <= _MAX_TS:
                 g = datetime.fromtimestamp(now, timezone.utc).timetuple()
                 at = float(calendar.timegm((g.tm_year, g.tm_mon, g.tm_mday, hour, minute, 0)))
-                reset = at if at > now else at + 86400.0
+                reset = cand if (cand := (at if at > now else at + 86400.0)) <= _MAX_TS else None
     return text.lower(), status, reset
 
 def learn_refusal(selection: Mapping[str, Any], failure: Any, *, now: float, prev_strikes: int = 0, actor: str = "route") -> dict[str, Any] | None:
