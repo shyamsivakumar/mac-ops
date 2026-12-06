@@ -370,11 +370,12 @@ def _verify_pr_state(gh: GhFn, repo: str, pr: int) -> tuple[bool, Mapping[str, A
 def _confirm_merge(
     action: Action, *, gh: GhFn, jstate: journal.JournalState, repo: str, pr: int, head: str,
     ticket: int | None, base: str, now: float, append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
-    prior_events: tuple[dict[str, Any], ...] = (),
+    prior_events: tuple[dict[str, Any], ...] = (), view: Mapping[str, Any] | None = None,
 ) -> ActionResult:
-    v_ok, view, v_out = _verify_pr_state(gh, repo, pr)
-    if not v_ok or view is None:
-        return ActionResult(action, False, f"merge state unverified: {v_out}", prior_events)
+    if view is None:
+        v_ok, view, v_out = _verify_pr_state(gh, repo, pr)
+        if not v_ok or view is None:
+            return ActionResult(action, False, f"merge state unverified: {v_out}", prior_events)
     state_s = str(view.get("state") or "").upper()
     actual_head = _valid_head(view.get("headRefOid"))
     landed_base = str(view.get("baseRefName") or base)
@@ -505,12 +506,19 @@ def _execute_action(
         if not v_ok or view is None:
             return ActionResult(action, False, f"reconcile unreadable: {v_out}")
         state_s, actual_head = str(view.get("state") or "").upper(), _valid_head(view.get("headRefOid"))
+        raw_base = view.get("baseRefName")
+        actual_base = raw_base.strip() if isinstance(raw_base, str) and raw_base.strip() else None
         if state_s in ("MERGED", "CLOSED") or bool(view.get("mergedAt")):
-            return _confirm_merge(action, gh=gh, jstate=jstate, repo=repo, pr=pr, head=head, ticket=ticket, base=base, now=now, append_batch=append_batch)
+            return _confirm_merge(action, gh=gh, jstate=jstate, repo=repo, pr=pr, head=head, ticket=ticket, base=base, now=now, append_batch=append_batch, view=view)
         if actual_head and actual_head != head:
             ev = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket, "data": {"reason": "head_moved"}}, now=now)
             append_batch((ev,)); return ActionResult(action, True, f"head moved to {actual_head[:8]}", (ev,))
+        if actual_base and actual_base != base:
+            ev = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket, "data": {"reason": f"base_moved:{actual_base}"}}, now=now)
+            append_batch((ev,)); return ActionResult(action, True, f"base moved to {actual_base}", (ev,))
         if p.get("retry_eligible"):
+            if not actual_base or not actual_head:
+                return ActionResult(action, False, "reconcile missing baseRefName or headRefOid")
             rc, out = gh(["pr", "merge", str(pr), "-R", repo, "--squash", "--match-head-commit", head])
             if rc != 0:
                 held = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket,

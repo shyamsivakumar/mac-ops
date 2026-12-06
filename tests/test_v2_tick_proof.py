@@ -691,6 +691,96 @@ class V2TickFailurePathsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tick.run_tick([f_other, f1], now=now, decisions_path=dec_file, owner_board_path=own_file)
 
+    def test_reconcile_merge_holds_retargeted_open_pr_and_fails_closed_on_missing_base(self) -> None:
+        now = 1_796_500_000.0
+        # 1. Direct _execute_action: open PR on reviewed head but retargeted base -> hold, zero merge calls
+        calls: list[list[str]] = []
+        appended: list[dict] = []
+
+        def gh_retargeted(args):
+            calls.append(list(args[:2]))
+            if args[:2] == ["pr", "view"]:
+                return 0, json.dumps({"state": "OPEN", "mergedAt": None, "baseRefName": "release-other", "headRefOid": HEAD_2})
+            return 1, "unexpected merge"
+
+        action = tick.Action(
+            "gh_reconcile_merge", f"{REPO_AT}#61", "retry",
+            {"repo": REPO_AT, "pr": 61, "ticket": 602, "head": HEAD_2, "base": "main", "retry_eligible": True},
+        )
+        res = tick._execute_action(
+            action, now=now, jstate=journal.state(()), route_state=route.fold(()),
+            in_tick_prov=tick.Counter(), failed_keys=set(), gh=gh_retargeted, t3=lambda t, a: (0, "{}"),
+            sync_board=lambda b, c, w: False, append_batch=lambda rows: appended.extend(dict(r) for r in rows),
+        )
+        self.assertNotIn(["pr", "merge"], calls)
+        self.assertTrue(res.ok)
+        self.assertEqual(len(appended), 1)
+        self.assertEqual(appended[0]["event"], "merge_held")
+        self.assertEqual(appended[0]["data"]["reason"], "base_moved:release-other")
+
+        # 2. Non-retry-eligible reconcile observing retargeted base also holds with zero merge calls
+        calls.clear()
+        appended.clear()
+        action_no_retry = tick.Action(
+            "gh_reconcile_merge", f"{REPO_AT}#61", "reconcile",
+            {"repo": REPO_AT, "pr": 61, "ticket": 602, "head": HEAD_2, "base": "main", "retry_eligible": False},
+        )
+        res_nr = tick._execute_action(
+            action_no_retry, now=now, jstate=journal.state(()), route_state=route.fold(()),
+            in_tick_prov=tick.Counter(), failed_keys=set(), gh=gh_retargeted, t3=lambda t, a: (0, "{}"),
+            sync_board=lambda b, c, w: False, append_batch=lambda rows: appended.extend(dict(r) for r in rows),
+        )
+        self.assertNotIn(["pr", "merge"], calls)
+        self.assertTrue(res_nr.ok)
+        self.assertEqual([e["data"]["reason"] for e in appended], ["base_moved:release-other"])
+
+        # 3. Retry-eligible reconcile missing baseRefName fails closed with zero merge calls
+        calls.clear()
+        appended.clear()
+
+        def gh_missing_base(args):
+            calls.append(list(args[:2]))
+            if args[:2] == ["pr", "view"]:
+                return 0, json.dumps({"state": "OPEN", "mergedAt": None, "baseRefName": "", "headRefOid": HEAD_2})
+            return 1, "unexpected merge"
+
+        res_mb = tick._execute_action(
+            action, now=now, jstate=journal.state(()), route_state=route.fold(()),
+            in_tick_prov=tick.Counter(), failed_keys=set(), gh=gh_missing_base, t3=lambda t, a: (0, "{}"),
+            sync_board=lambda b, c, w: False, append_batch=lambda rows: appended.extend(dict(r) for r in rows),
+        )
+        self.assertNotIn(["pr", "merge"], calls)
+        self.assertFalse(res_mb.ok)
+        self.assertEqual(appended, [])
+
+        # 4. End-to-end two-tick run_tick: retargeted open PR with merge_intent is held, boarded, and settled
+        with tempfile.TemporaryDirectory() as td:
+            dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
+            j_rt = _write_jsonl(Path(td) / "retargeted.jsonl", [
+                {"v": 1, "ts": now - 200, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 61, "ticket": 602, "head": HEAD_2, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 150, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 61, "head": HEAD_2, "thread": "thr-g61", "model": "gpt-6.2-astra",
+                 "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_2)}},
+                {"v": 1, "ts": now - 100, "event": "merge_intent", "actor": "tick", "repo": REPO_AT, "pr": 61, "ticket": 602, "head": HEAD_2, "data": {"base": "main"}},
+            ])
+            e2e_calls: list[list[str]] = []
+
+            def gh_e2e(args):
+                e2e_calls.append(list(args[:2]))
+                if args[:2] == ["pr", "view"]:
+                    return 0, json.dumps({"state": "OPEN", "mergedAt": None, "baseRefName": "release-other", "headRefOid": HEAD_2})
+                return 1, "unexpected merge"
+
+            r1 = tick.run_tick(j_rt, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=gh_e2e, t3=lambda t, a: (0, "{}"))
+            self.assertNotIn(["pr", "merge"], e2e_calls)
+            self.assertTrue(any(e["event"] == "merge_held" and e["data"].get("reason") == "base_moved:release-other" for e in r1.appended))
+            self.assertFalse(any(e["event"] == "merged" for e in r1.appended))
+            self.assertTrue(any(it["id"] == f"merge-hold:{REPO_AT}#61" for it in json.loads(dec_file.read_text(encoding="utf-8"))["items"]))
+
+            e2e_calls.clear()
+            r2 = tick.run_tick(j_rt, now=now + 30.0, decisions_path=dec_file, owner_board_path=own_file, gh=gh_e2e, t3=lambda t, a: (0, "{}"))
+            self.assertEqual(e2e_calls, [])
+            self.assertEqual(r2.actions, ())
+
 
 class V2TickRealJournalReplayTests(unittest.TestCase):
     def test_live_journal_dry_run_under_10_seconds_and_zero_unknowns(self) -> None:
