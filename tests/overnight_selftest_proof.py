@@ -750,7 +750,7 @@ def merged_restart():
 
         def command(cmd, timeout=150, actions=actions, board=board, searches=searches):
             if cmd[:3] == ["gh", "pr", "list"]:
-                exact(cmd[cmd.index("--limit") + 1], "300")
+                exact(cmd[cmd.index("--limit") + 1], str(lane.SETTLE_PR_LIMIT))
                 searches.append(cmd[cmd.index("--search") + 1])
                 return json.dumps(merged)
             if cmd[:2] == ["ticket", "close"]:
@@ -791,7 +791,7 @@ def merged_restart():
             for _ in range(2):
                 lane.settle_merged_prs(repo, ledger)
                 exact(actions, expected)
-            exact(searches, [f"merged:>={days_ago(lane.SETTLE_LOOKBACK_DAYS)[:10]}"] * 2)
+            exact(searches, [f"merged:>={days_ago(lane.SETTLE_LOOKBACK_DAYS)[:10]} sort:updated-desc"] * 2)
             item_id = f"lane-merged-unreviewed-{key}-20"
             queue = Path(scratch, "decision-queue.json")
             entries = json.loads(queue.read_text())["items"] if queue.exists() else {}
