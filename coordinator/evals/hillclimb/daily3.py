@@ -42,7 +42,20 @@ GUESSES = DATA / "daily3_guesses.jsonl"
 LABELS = DATA / "labels.jsonl"
 SPLIT = DATA / "split.json"
 BURST = DATA / "burst_queue.jsonl"
-HARD, TRACE_FILED, BIN_DIR = DATA / "hard_set.jsonl", DATA / "daily_trace_filed.jsonl", HERE.parent.parent / "bin"
+def _bin_dirs():
+    repo_bin, local_bin = HERE.parent.parent / "bin", Path.home() / ".local/bin"
+    return (repo_bin,) if repo_bin == local_bin else (repo_bin, local_bin)
+
+
+def _resolve_bin_dir(marker="tickets_config.py"):
+    dirs = _bin_dirs()
+    for folder in dirs:
+        if marker and (folder / marker).is_file():
+            return folder
+    return dirs[0] if dirs[0].is_dir() else dirs[-1]
+
+
+HARD, TRACE_FILED, BIN_DIR = DATA / "hard_set.jsonl", DATA / "daily_trace_filed.jsonl", _resolve_bin_dir()
 SCORE_PY = Path(os.environ.get("SCORE_PY", os.path.expanduser("~/Code/mac-ops/evals/ladder/score.py")))
 
 
@@ -369,7 +382,23 @@ def cmd_record(args):
     return 0
 
 
-def _cmod(name): (str(BIN_DIR) in sys.path or sys.path.insert(0, str(BIN_DIR))); return __import__(name)
+def _cmod(name):
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError(f"daily3: invalid module name {name!r}")
+    tried = []
+    for folder in _bin_dirs():
+        tried.append(str(folder))
+        if (folder / f"{name}.py").is_file() or (folder / name / "__init__.py").is_file():
+            if str(folder) not in sys.path:
+                sys.path.insert(0, str(folder))
+            try:
+                return __import__(name)
+            except ModuleNotFoundError as exc:
+                raise ModuleNotFoundError(
+                    f"daily3: failed importing {name} from {folder}: {exc} (tried: {', '.join(tried)})",
+                    name=exc.name or name,
+                ) from exc
+    raise ModuleNotFoundError(f"daily3: module {name!r} not found; tried: {', '.join(tried)}", name=name)
 def _scrub(c): return B.PRIVATE.sub("[redacted]", " ".join(str(x.get("text") or x.get("command") or "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or ""))
 def collect_day_traces(day, *, sources=None):
     home, prev = Path.home(), (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -442,7 +471,7 @@ def file_lessons(lessons, *, ledger_path=None, opener=None, dry_run=False, repo_
             try:
                 if existing is not None:
                     append_jsonl(ledger, {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": existing, "result": "reconciled"}); seen.add(lid); continue
-                cmd = [sys.executable, str(BIN_DIR / "ticket"), "open", "--repo", repo, "--title", title, "--body", body, "--label", "stage:todo,type:standard,priority:2"] + (["--repo-dir", str(repo_dir)] if repo_dir is not None else [])
+                cmd = [sys.executable, str(_resolve_bin_dir("ticket") / "ticket"), "open", "--repo", repo, "--title", title, "--body", body, "--label", "stage:todo,type:standard,priority:2"] + (["--repo-dir", str(repo_dir)] if repo_dir is not None else [])
                 res = opener(repo, title, body, "stage:todo,type:standard,priority:2") if opener else subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True).stdout.strip()
                 info = None
                 if isinstance(res, str) and res.strip().startswith("{"):
@@ -503,7 +532,11 @@ def main(argv=None):
     r.set_defaults(func=cmd_record)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ModuleNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
