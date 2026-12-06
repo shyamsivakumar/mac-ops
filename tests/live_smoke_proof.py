@@ -4,7 +4,7 @@ import re
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {
     "main": ("git", "rev-parse", "origin/main"),
     "github": ("gh", "api", "repos/shyamsivakumar/mac-ops/commits/main", "--jq", ".sha"),
@@ -103,16 +103,16 @@ def fixture():
         for response in (SimpleNamespace(returncode=1, stdout="secret", stderr="secret"),
                          SimpleNamespace(returncode=0, stdout="secret", stderr="secret")):
             try:
-                smoke(lambda *args, **kwargs: response)
+                smoke(lambda *args, _response=response, **kwargs: _response)
             except SmokeFailure as exc:
                 assert "secret" not in str(exc)
             else:
                 raise AssertionError("invalid service response accepted")
         for output in ('{}', '{"threads":null}', '{"isError":true,"threads":[]}', 'private diagnostic'):
-            def bad_t3(command, **kwargs):
+            def bad_t3(command, _output=output, **kwargs):
                 result = runner(command, **kwargs)
                 if tuple(command) == COMMANDS["t3"]:
-                    result.stdout = output
+                    result.stdout = _output
                 return result
             try:
                 smoke(bad_t3)
@@ -121,8 +121,8 @@ def fixture():
             else:
                 raise AssertionError("invalid T3 payload accepted")
         for error in (OSError("private diagnostic"), subprocess.TimeoutExpired("private", 15)):
-            def unavailable(*args, **kwargs):
-                raise error
+            def unavailable(*args, _error=error, **kwargs):
+                raise _error
             try:
                 smoke(unavailable)
             except SmokeFailure as exc:

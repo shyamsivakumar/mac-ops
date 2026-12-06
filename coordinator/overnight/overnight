@@ -6718,10 +6718,28 @@ def main() -> int:
     park.set_defaults(func=cmd_park)
     selftest = sub.add_parser("selftest", help="run isolated registered fixture evals")
     selftest.add_argument("--live", action="store_true", help="run two bounded read-only GitHub/T3 smoke passes")
-    selftest.set_defaults(func=lambda args: (__import__("live_smoke").main() if args.live
+    selftest.set_defaults(func=lambda args: (_run_live_smoke() if args.live
                                              else _run_selftest()))
     args = parser.parse_args()
     return args.func(args)
+
+
+def _run_proof_module(module_name, *candidates):
+    for path in candidates:
+        if path.is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot load {module_name} from {path}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                sys.modules.pop(module_name, None)
+                raise
+            return mod.main()
+    raise FileNotFoundError(f"{module_name} not found at {', '.join(str(p) for p in candidates)}")
 
 
 def _run_selftest():
@@ -6729,21 +6747,15 @@ def _run_selftest():
     candidates = [here.parent / "selftest.py"]
     if len(here.parents) > 2:
         candidates.append(here.parents[2] / "tests" / "overnight_selftest_proof.py")
-    for path in candidates:
-        if path.is_file():
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("selftest", path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"cannot load selftest from {path}")
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules["selftest"] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                sys.modules.pop("selftest", None)
-                raise
-            return mod.main()
-    raise FileNotFoundError(f"selftest not found at {', '.join(str(p) for p in candidates)}")
+    return _run_proof_module("selftest", *candidates)
+
+
+def _run_live_smoke():
+    here = Path(__file__).resolve()
+    candidates = [here.parent / "live_smoke.py", here.parent / "live_smoke_proof.py"]
+    if len(here.parents) > 2:
+        candidates.append(here.parents[2] / "tests" / "live_smoke_proof.py")
+    return _run_proof_module("live_smoke", *candidates)
 
 
 if __name__ == "__main__":
