@@ -16,7 +16,6 @@ named, and leaves the ticket open. The checklist reads the merged pull
 request through `gh`, so it answers from the same head the gate reviewed.
 """
 import argparse
-import fnmatch
 import os
 import re
 import subprocess
@@ -28,6 +27,10 @@ _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
+if __package__:
+    from . import core_policy
+else:
+    import core_policy
 import gate_policy
 import gh_gateway
 import prompt_paths
@@ -35,12 +38,8 @@ import proof_file
 
 GH_TIMEOUT = 60
 PROOF_NAME = proof_file.PROOF_NAME
-MAC_OPS_REPO = "shyamsivakumar/mac-ops"
-MAC_OPS_MODULE_REGISTRIES = frozenset({
-    "coordinator/PARTS.md",
-    "policy/fr_dp.json",
-    "scripts/design_matrix.py",
-})
+MAC_OPS_REPO = core_policy.MAC_OPS_REPO
+MAC_OPS_MODULE_REGISTRIES = core_policy.MAC_OPS_MODULE_REGISTRIES
 SRW_REPO = "shyamsivakumar/strategy-replay-workbench"
 SRW_CHECK_CONTEXT = "srw/agent-check"
 MAC_OPS_CHECK_CONTEXT = "mo/agent-check"
@@ -53,31 +52,19 @@ COST_REPORT = "evidence/MO-1068/cost-report.md"
 COST_NOTE = re.compile(r"(?im)^[ \t>*-]*(cost|cost note|kosten)[ \t]*[:\-][ \t]*\S")
 TICKET_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
 ISSUE_REF = re.compile(r"(?:refs|fixes|closes|resolves)[ \t]+#(\d+)", re.IGNORECASE)
-# A token is a whole path, never the tail of a longer one: the part of
-# `~/Code/inbox/note.md` after the `~` or the `/` is not a path in this
-# repository, so the character before a token may not continue a path.
-_NOT_IN_PATH = r"(?<![A-Za-z0-9_.*~/\\-])"
+_NOT_IN_PATH = core_policy._NOT_IN_PATH
 # A path token keeps the slash a directory declaration ends with, so
 # "In: src/" stays "src/" and bounds every path under it.
 PATH_TOKEN = re.compile(_NOT_IN_PATH +
                         r"(?=[A-Za-z0-9_.*-]*/)[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*/?")
-# A bare file name is a token only when its extension is one this list
-# knows: the list is what keeps prose such as "3.9" or "e.g." out of the
-# tokens. It carries the document and source extensions a ticket can
-# declare by name, so a new language is one entry here and one test.
-# The name ends where it stops being that name: a dot that starts a longer
-# extension (`Foo.swift.template`), a slash (`Foo.swift/assets/`) or a
-# word character continues a different name, so neither is a boundary.
-# A dot that ends a sentence is (`In: Foo.swift.`), because no extension
-# starts after it.
-_FILE_END = r"(?!\.[A-Za-z0-9])(?![A-Za-z0-9_/\\])"
-FILE_TOKEN = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.(?:py|js|mjs|cjs|json|md|sh|ts|tsx|jsx|yml|yaml|cfg|toml|txt|html|css|swift)" + _FILE_END)
+_FILE_END = core_policy._FILE_END
+FILE_TOKEN = core_policy.FILE_TOKEN
 # A URL is not a repository path, and a name inside one is not a file the
 # ticket names: `https://example.org/?file=Foo.swift` names no file here.
 # The address is read out of the text before tokens are, so a pasted link
 # cannot hand out a permission it carries in its path or its query.
 URL_SPAN = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+")
-DOCKERFILE_TOKEN = re.compile(_NOT_IN_PATH + r"Dockerfile(?:\.[A-Za-z0-9_-]+)?\b")
+DOCKERFILE_TOKEN = core_policy.DOCKERFILE_TOKEN
 
 
 def token_text(text):
@@ -419,211 +406,17 @@ def exclusion_tokens(text):
     return tokens
 
 
-def token_matches_any(token, tokens):
-    """Does a token name another token?
-
-    Two qualified paths are compared in full, because a path that carries
-    its directory names one file: the exclusion `legacy/config.py` does
-    not reach `src/config.py`. A bare name carries no directory, so it
-    names any token that ends with it.
-    """
-    t_norm = re.sub(r"^(?:\./)+", "", token)
-    for other in tokens:
-        o_norm = re.sub(r"^(?:\./)+", "", other)
-        if t_norm == o_norm:
-            return True
-        if "/" in token and "/" in other:
-            continue
-        if t_norm.rsplit("/", 1)[-1] == o_norm.rsplit("/", 1)[-1]:
-            return True
-    return False
-
-
-def evidence_dir(proof_path):
-    """The ticket's own evidence directory, read from its proof file path.
-
-    The proof file of a ticket sits in `evidence/<KEY>-<issue>/`, so that
-    directory holds the evidence of this ticket and nothing else. A pull
-    request with no ticket has no such directory: its proof file sits at
-    the default path, so that one file is all the evidence it can add.
-    """
-    if not proof_path or proof_path == proof_file.DEFAULT_PROOF:
-        return ""
-    return os.path.dirname(proof_path.rstrip("/"))
-
-
-def in_evidence(path, evidence=""):
-    """Is this file evidence of this ticket?
-
-    Evidence travels with the change, but only the ticket's own evidence
-    directory travels. A pull request scoped to one file can neither add
-    nor overwrite another ticket's evidence and still pass the scope
-    item.
-    """
-    directory = (evidence or "").rstrip("/")
-    if not directory.startswith("evidence/"):
-        return False
-    return path.startswith(directory + "/")
-
-
-def in_scope(path, tokens, changed=(), evidence=""):
-    """Is one changed file inside the ticket's stated scope?
-
-    A file is in scope when the ticket names it, names a directory that
-    holds it, or names a glob that matches it. Evidence travels with the
-    change, so a file under the ticket's own evidence directory is in
-    scope. A test is in scope only when it tests a file the change
-    touches: a test of something else is not part of this change, not
-    even when the ticket says its existing tests may change.
-    """
-    base = os.path.basename(path)
-    if in_evidence(path, evidence):
-        return True, f"{path} is the ticket's evidence and travels with the change"
-    for token in tokens:
-        if token_matches(path, token):
-            return True, f"{path} is named by {token}"
-    if path.startswith("tests/"):
-        # The inferred allowance reaches the test of a changed file, and
-        # only a test file: a fixture or a helper that happens to carry
-        # the name of the source is not part of the change.
-        if not is_test_file(base):
-            return False, ""
-        stem = os.path.splitext(base)[0].removeprefix("test_")
-        for other in named_sources(changed, tokens):
-            other_stem = os.path.splitext(os.path.basename(other))[0]
-            if stem == other_stem:
-                return True, f"{path} tests {other}"
-    return False, ""
-
-
-def is_test_file(name):
-    """Is this file a test of a module?
-
-    A test file carries the test prefix and the test extension. A fixture
-    or a helper that shares the name of a source file is not a test of
-    it, so the inferred allowance does not reach it.
-    """
-    return name.startswith("test_") and name.endswith(".py")
-
-
-def named_sources(changed, tokens=None):
-    """The changed source files a test can tie to.
-
-    A test ties to a source file, never to evidence and never to another
-    test: a pull request can add an evidence file that carries the name
-    of its own test, and that must not authorize the test change. A
-    source file the ticket never names fails the scope item on its own,
-    so tying to it grants nothing.
-    """
-    return [path for path in changed
-            if not path.startswith("evidence/") and not path.startswith("tests/")]
-
-
-def token_matches(path, token, *, match_dir=False):
-    """Does a token name this file?
-
-    A token names a file when it is the file, a directory that holds it,
-    a glob that matches it, or the file's own name.
-    """
-    qualified = "/" in token
-    target = token
-    while target.startswith("./"):
-        target = target[2:]
-    base = os.path.basename(path)
-    if path == target or (not qualified and base == target):
-        return True
-    if (qualified or match_dir) and target and path.startswith(target.rstrip("/") + "/"):
-        return True
-    if "*" in target or "?" in target:
-        pattern = target.replace("[", "[[]")
-        return fnmatch.fnmatchcase(path, pattern) or (not qualified and fnmatch.fnmatchcase(base, pattern))
-    return False
-
-
-def names_a_scope(tokens):
-    """Does the ticket name something that bounds the scope?
-
-    A file name, a path, or a glob. A path is a directory of the
-    repository, and it bounds every changed file under it, so a ticket
-    that declares a directory says where its change is and each changed
-    path is checked against that boundary.
-    """
-    for token in tokens:
-        if any(char in token for char in "*?["):
-            return True
-        if "/" in token:
-            return True
-        if FILE_TOKEN.fullmatch(token.rsplit("/", 1)[-1]):
-            return True
-        if DOCKERFILE_TOKEN.fullmatch(token.rsplit("/", 1)[-1]):
-            return True
-    return False
-
-
-def _is_coordinator_bin_module(path):
-    if not isinstance(path, str) or not path.startswith("coordinator/bin/"):
-        return False
-    name = path[len("coordinator/bin/"):]
-    return bool(name) and "/" not in name and not name.startswith(".") and name.endswith(".py")
+token_matches_any, evidence_dir, in_evidence = core_policy.token_matches_any, core_policy.evidence_dir, core_policy.in_evidence
+in_scope, is_test_file, named_sources = core_policy.in_scope, core_policy.is_test_file, core_policy.named_sources
+token_matches, names_a_scope, _is_coordinator_bin_module = core_policy.token_matches, core_policy.names_a_scope, core_policy._is_coordinator_bin_module
 
 
 def item_scope(body, files, evidence="", error="", *, strict=True, added=(), repo=MAC_OPS_REPO):
-    """Item 1: the diff stays inside the ticket's stated scope.
-
-    The ticket is the only authority for the scope. A pull request cannot
-    widen the scope of the ticket that asked for the change, so nothing in
-    the pull request body is read here. In mac-ops (strict=True) every
-    changed file must be named by the ticket or sit in its own evidence
-    directory. Outside mac-ops (strict=False), explicit exclusions and
-    unreadable diffs still block the close, while non-excluded companion
-    files reviewed by the gate do not leave a merged ticket open.
-    """
+    """Item 1: the diff stays inside the ticket's stated scope."""
     if error:
-        return {"item": "scope", "status": FAIL, "required": True, "unknown": True,
-                "detail": ("the files of the pull request were not read to the end, so the scope "
-                           f"cannot be judged: {error}")}
-    permission, exclusion = scope_texts(body)
-    excluded = exclusion_tokens(exclusion)
-    blocked = [path for path in files if any(token_matches(path, token, match_dir=True) for token in excluded)]
-    if blocked:
-        return {"item": "scope", "status": FAIL, "required": True,
-                "detail": "the ticket excludes it: " + ", ".join(sorted(blocked))}
-    tokens = scope_tokens(body)
-    if not tokens or not names_a_scope(tokens):
-        if not strict:
-            return {"item": "scope", "status": PASS, "required": True,
-                    "detail": "no excluded files changed (product repo scope reviewed by gate)"}
-        return {"item": "scope", "status": FAIL, "required": True,
-                "detail": ("the ticket names no file in this repository, so the scope cannot be "
-                           "judged: the ticket has to name the files it changes")}
-    scope_set = set(files)
-    registry_allowed = (
-        strict
-        and (repo or "").lower() == MAC_OPS_REPO.lower()
-        and any(
-            path in scope_set and _is_coordinator_bin_module(path) and in_scope(path, tokens, files, evidence)[0]
-            for path in (added or ())
-        )
-    )
-    test_changed = (
-        [path for path in files if path not in MAC_OPS_MODULE_REGISTRIES
-         or any(token_matches(path, token) for token in tokens)]
-        if registry_allowed else files
-    )
-    outside = []
-    for path in files:
-        ok, _ = in_scope(path, tokens, test_changed, evidence)
-        if not ok and not (registry_allowed and path in MAC_OPS_MODULE_REGISTRIES):
-            outside.append(path)
-    if outside:
-        if not strict:
-            return {"item": "scope", "status": PASS, "required": True,
-                    "detail": ("no excluded files changed (product repo scope reviewed by gate; "
-                               "additional files: " + ", ".join(sorted(outside)) + ")")}
-        return {"item": "scope", "status": FAIL, "required": True,
-                "detail": "outside the ticket's stated scope: " + ", ".join(sorted(outside))}
-    return {"item": "scope", "status": PASS, "required": True,
-            "detail": "every changed file is inside the ticket's stated scope"}
+        return core_policy.evaluate_scope(files, (), (), evidence, error, strict=strict, added=added, repo=repo)
+    _, exclusion = scope_texts(body)
+    return core_policy.evaluate_scope(files, scope_tokens(body), exclusion_tokens(exclusion), evidence, error, strict=strict, added=added, repo=repo)
 
 
 def changed_proof(files, proof_path):
