@@ -36,6 +36,11 @@ import proof_file
 GH_TIMEOUT = 60
 PROOF_NAME = proof_file.PROOF_NAME
 MAC_OPS_REPO = "shyamsivakumar/mac-ops"
+MAC_OPS_MODULE_REGISTRIES = frozenset({
+    "coordinator/PARTS.md",
+    "policy/fr_dp.json",
+    "scripts/design_matrix.py",
+})
 SRW_REPO = "shyamsivakumar/strategy-replay-workbench"
 SRW_CHECK_CONTEXT = "srw/agent-check"
 MAC_OPS_CHECK_CONTEXT = "mo/agent-check"
@@ -555,7 +560,14 @@ def names_a_scope(tokens):
     return False
 
 
-def item_scope(body, files, evidence="", error="", *, strict=True):
+def _is_coordinator_bin_module(path):
+    if not isinstance(path, str) or not path.startswith("coordinator/bin/"):
+        return False
+    name = path[len("coordinator/bin/"):]
+    return bool(name) and "/" not in name and not name.startswith(".") and name.endswith(".py")
+
+
+def item_scope(body, files, evidence="", error="", *, strict=True, added=(), repo=MAC_OPS_REPO):
     """Item 1: the diff stays inside the ticket's stated scope.
 
     The ticket is the only authority for the scope. A pull request cannot
@@ -584,10 +596,24 @@ def item_scope(body, files, evidence="", error="", *, strict=True):
         return {"item": "scope", "status": FAIL, "required": True,
                 "detail": ("the ticket names no file in this repository, so the scope cannot be "
                            "judged: the ticket has to name the files it changes")}
+    scope_set = set(files)
+    registry_allowed = (
+        strict
+        and (repo or "").lower() == MAC_OPS_REPO.lower()
+        and any(
+            path in scope_set and _is_coordinator_bin_module(path) and in_scope(path, tokens, files, evidence)[0]
+            for path in (added or ())
+        )
+    )
+    test_changed = (
+        [path for path in files if path not in MAC_OPS_MODULE_REGISTRIES
+         or any(token_matches(path, token) for token in tokens)]
+        if registry_allowed else files
+    )
     outside = []
     for path in files:
-        ok, _ = in_scope(path, tokens, files, evidence)
-        if not ok:
+        ok, _ = in_scope(path, tokens, test_changed, evidence)
+        if not ok and not (registry_allowed and path in MAC_OPS_MODULE_REGISTRIES):
             outside.append(path)
     if outside:
         if not strict:
@@ -772,7 +798,7 @@ def item_cost(body, report_state, detail=""):
             "detail": "the cost report exists, but the pull request body carries no cost note"}
 
 
-def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None, pr_title=""):
+def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None, pr_title="", added_files=(), repo=MAC_OPS_REPO):
     """The four items, in the order the checklist reads them.
 
     Outside mac-ops, repo_items is the (proof, checks) pair that replaces
@@ -781,7 +807,8 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
     proof_item, checks_item = repo_items or (item_proof(proof_state, proof_path, proof_detail),
                                              item_checks(proof_state, proof_text))
     scope = scope_override or item_scope(body, files if scope_files is None else scope_files,
-                                        evidence_dir(proof_path), scope_error, strict=strict_scope)
+                                         evidence_dir(proof_path), scope_error, strict=strict_scope,
+                                         added=added_files, repo=repo)
     if scope_override is None and scope["status"] == PASS and pr_body is not None:
         instruction = markdown_section(body, STANDING_INSTRUCTION)
         if (instruction and f"'{OPEN_QUESTIONS}'" in instruction[1]
@@ -863,7 +890,7 @@ def report_state(repo, ref):
 FILE_PAGES = 30
 
 
-def fetch_files(repo, pr, expected=None):
+def fetch_files(repo, pr, expected=None, *, added=None):
     """The files a pull request changes, and the path a rename came from.
 
     A rename has two paths: the file it came from and the file it is now.
@@ -888,6 +915,8 @@ def fetch_files(repo, pr, expected=None):
             if path:
                 changed.append(path)
                 scope.append(path)
+                if added is not None and entry.get("status") == "added":
+                    added.add(path)
             previous = entry.get("previous_filename")
             if previous:
                 scope.append(previous)
@@ -1091,7 +1120,8 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
                     "state,baseRefOid,headRefOid,body,mergeCommit,title,changedFiles"])
     head = pull["headRefOid"]
     merge = (pull.get("mergeCommit") or {}).get("oid") or head
-    files, scope_files, files_error = fetch_files(repo, pr, pull.get("changedFiles"))
+    added_files = set()
+    files, scope_files, files_error = fetch_files(repo, pr, pull.get("changedFiles"), added=added_files)
     number = issue if issue is not None else issue_of(pull.get("body"))
     body = ""
     title = pull.get("title") or ""
@@ -1150,7 +1180,7 @@ def run_check(repo, pr, issue=None, reader=None, status_reader=None):
     items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
                       report_detail, proof_detail, scope_files, files_error, repo_items,
                       strict_scope=is_mac_ops, scope_override=scope_override,
-                      pr_title=pull.get("title") or "")
+                      pr_title=pull.get("title") or "", added_files=added_files, repo=repo)
     if is_mac_ops and not revert:
         _check_provided_files(items[0], body, repo, head)
     if proof_unknown:
