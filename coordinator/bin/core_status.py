@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import datetime, glob, json, math, os, re, sys, time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from pathlib import PurePath
 from typing import Any
 
 MONTH_FILE: re.Pattern[str] = re.compile(r"^events-(\d{4}-\d{2})\.jsonl$")
@@ -238,3 +239,113 @@ def merge_health_signals(rows: Any, *, selftest: Any, journal_write: Any, pendin
         demand = pending.get(signal) if isinstance(pending, dict) else None
         signals[signal] = None if valid_rows is None else (active if (active or demand is True) else ("idle" if demand is False else None))
     return signals
+
+SECRET: re.Pattern[str] = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}"
+    r"|(?i:bearer)\s+[A-Za-z0-9._~+/=-]{12,}|(?i:[\w-]*(?:token|secret|password|passwd|key)[\w-]*)[\"']?\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+))"
+)
+REFUSAL_WINDOW: int = 30 * 60
+REFUSAL_HISTORY: int = 24 * 3600
+DRIVE_HEADER: re.Pattern[str] = re.compile(r"=== ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)")
+DRIVE_START: re.Pattern[str] = re.compile(r"ticket #([1-9]\d*)[: ].*?\brefused: (.+)")
+DRIVE_LOAD: re.Pattern[str] = re.compile(r"load .*: starting up to (\d+) live builders; (\d+) live")
+DRIVE_PR: re.Pattern[str] = re.compile(r"#([1-9]\d*) [a-f0-9]{7,40}: (.*)")
+DISPATCH_REFUSAL: re.Pattern[str] = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) refill refused ([^/\s:#]+/[^/\s:#]+)#([1-9]\d*): (?:.*?\s)?refused: (.+)")
+REFUSAL_REF: re.Pattern[str] = re.compile(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", re.ASCII)
+REFUSAL_EVENTS: tuple[str, ...] = ("refused", "gate_skipped", "merge_held")
+def redact(text: str) -> str: return SECRET.sub("[redacted]", text)
+def drive_refusals(lines: Sequence[str], *, captured_at: float, cutoff: float) -> list[dict[str, Any]]:
+    following = datetime.datetime.fromtimestamp(captured_at)
+    rows: list[dict[str, Any]] = []; pending: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        stripped = line.strip()
+        if header := DRIVE_HEADER.fullmatch(stripped):
+            stamp = following.replace(hour=int(header[1]), minute=int(header[2]), second=int(header[3]), microsecond=0)
+            if stamp > following: stamp -= datetime.timedelta(days=1)
+            following = stamp
+            if stamp.timestamp() <= cutoff: break
+            rows.extend(dict(row, ts=stamp.timestamp(), row_id=f"drive.log:{int(stamp.timestamp())}:{index}") for index, row in enumerate(pending))
+            pending.clear(); continue
+        if match := DRIVE_LOAD.search(line):
+            pending.append({"event": "builder_capacity", "data": {"max": int(match[1]), "live": int(match[2])}}); continue
+        if match := DRIVE_START.fullmatch(stripped):
+            subject: dict[str, Any] = {"ticket": int(match[1])}; reason = match[2][:-1] if line.rstrip().endswith(")") and "(refused: " in line else match[2]
+        elif match := DRIVE_PR.fullmatch(stripped):
+            subject, outcome = {"pr": int(match[1])}, match[2]
+            if outcome.startswith("PASS -> merge 1 "): reason = outcome.removeprefix("PASS -> merge 1 ").split(" is not mergeable: ")[-1]
+            elif outcome == "no gate -> nothing queued": reason = "nothing queued"
+            else: continue
+        else: continue
+        pending.append({"event": "refused", "repo": "shyamsivakumar/mac-ops", **subject, "data": {"reason": redact(reason)}})
+    return rows[::-1]
+def dispatch_refusals(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        if match := DISPATCH_REFUSAL.fullmatch(line):
+            stamp, repo, number, reason = match[1], match[2], match[3], match[4]
+            try: ts = datetime.datetime.fromisoformat(stamp).timestamp()
+            except (ValueError, OverflowError, OSError): continue
+            yield {"event": "refused", "ts": ts, "repo": repo, "ticket": number, "row_id": f"dispatch.log:{stamp}:{repo}#{number}", "data": {"reason": redact(reason)}}
+def refusal_spikes(rows: Iterable[Any], *, now: float | None = None) -> list[dict[str, Any]]:
+    now_ts = time.time() if now is None else now
+    groups: dict[str, list[tuple[float, str]]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("event") not in REFUSAL_EVENTS: continue
+        ts, data = row.get("ts"), row.get("data")
+        if type(ts) not in (int, float) or not isinstance(ts, (int, float)) or not now_ts - REFUSAL_HISTORY < ts <= now_ts or not isinstance(data, dict): continue
+        reason, ref = data.get("reason"), f"{row.get('repo')}#{row.get('ticket') or row.get('pr')}"
+        if not isinstance(reason, str) or not REFUSAL_REF.fullmatch(ref): continue
+        reason = " ".join(redact(reason).split()).rstrip(".")
+        if re.fullmatch(r"needs exactly one stage label, found \d+", reason): reason = "needs exactly one stage label"
+        if reason and reason.isprintable(): groups.setdefault(reason, []).append((float(ts), ref))
+    alerts: list[dict[str, Any]] = []
+    for reason, hits in sorted(groups.items()):
+        end = now_ts; episode: list[str] = []; current: set[str] = set(); window_count = 0
+        for ts_val, ref in sorted(hits, reverse=True):
+            if end - ts_val >= REFUSAL_WINDOW: break
+            if now_ts - ts_val < REFUSAL_WINDOW: current.add(ref); window_count += 1
+            end = ts_val; episode.append(ref)
+        if len(episode) > 20 or len(current) > 3:
+            alerts.append({"reason": reason, "count": len(episode), "tickets": sorted(set(episode)), "window_count": window_count, "window_tickets": sorted(current)})
+    return alerts
+def format_refusal_alerts(alerts: Iterable[Mapping[str, Any]]) -> list[str]:
+    return [f"ALARM: refusal spike: {hit['reason']} ({hit['window_count']} in 30 min, {hit['count']} in episode): {', '.join(hit['window_tickets'])}" for hit in alerts]
+def format_stale_log_alarm(age: float | None, *, hold_reason: str | None = None, launchctl: tuple[int, str, str] | None = None, job: str = "dev.coordinator.tick") -> str:
+    if hold_reason is not None: return f"held: {job} ({hold_reason})"
+    if age is not None and age <= 65 * 60: return ""
+    loaded = "launchd state unavailable"
+    if launchctl is not None:
+        match = re.search(r"^\s*(path = .+)$", launchctl[1], re.MULTILINE)
+        if launchctl[0] == 0 and match: loaded = match.group(1).strip()
+        elif launchctl[0] != 0 and "Could not find service" in launchctl[2]: loaded = "launchd job is unloaded"
+    return f"ALARM: tick.log age {'unavailable (missing or unreadable)' if age is None else f'{age / 60:.1f} minutes'}; {loaded}"
+def format_drift_alarm(report: Mapping[str, Any], checkout: Any, first_seen: float, now: float) -> str:
+    if now - first_seen < 1800: return ""
+    names = ", ".join([PurePath(path).name for path in report["differs"][:5]] + list(report.get("config_key_drift", [])[:5]) + list(report.get("unsourced_code", [])[:5]))
+    return f"ALARM: installed coordinator differs from {checkout} for {int((now - first_seen) / 60)} minutes: {names}"
+def parse_pr_state_response(stdout: Any) -> tuple[str, str] | None:
+    if not isinstance(stdout, (str, bytes, bytearray)): return None
+    try: body = json.loads(stdout)
+    except ValueError: return None
+    if not isinstance(body, dict) or body.get("state") not in ("open", "closed"): return None
+    sha = body["head"].get("sha") if isinstance(body.get("head"), dict) else None
+    return (sha, str(body["state"])) if isinstance(sha, str) and sha else None
+def valid_pr_key(repo: Any, pr: Any) -> bool:
+    return isinstance(repo, str) and not isinstance(pr, bool) and isinstance(pr, int) and bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)) and not any(part in (".", "..") for part in repo.split("/"))
+def classify_pr_state(answer: tuple[str, str] | None, head: Any) -> str:
+    if answer is None: return "unknown"
+    return "stale" if answer[1] == "closed" or (isinstance(head, str) and head and answer[0].lower() != head.lower()) else "live"
+def parse_selftest_output(returncode: int, stdout: str, expected: Collection[str]) -> tuple[str | None, str | None]:
+    lines = stdout.splitlines()
+    if returncode == 0 and len(lines) == len(expected) and set(lines) == {f"PASS {name}" for name in expected}: return "PASS", None
+    failures = [line for line in lines if line.startswith("FAIL ")]
+    return ("FAIL", failures[0]) if returncode == 1 and failures else (None, None)
+def merge_health_pending(rows: Iterable[Mapping[str, Any]], *, unreadable: bool = False) -> dict[str, bool]:
+    if unreadable: return {}
+    gate_waiting: dict[tuple[str, ...], bool] = {}; builder_waiting: dict[str, bool] = {}
+    for row in rows:
+        event = row["event"]
+        if event in ("gate_queued", "gate_verdict", "merged", "merged_outside_lane") or (event == "dropped" and row.get("kind") == "gate"):
+            gate_waiting[tuple(str(row.get(field)) for field in ("repo", "pr", "head"))] = event == "gate_queued"
+        elif row.get("kind") == "build" and event in ("enqueued", "launched", "dropped"):
+            builder_waiting[str(row.get("item"))] = event == "enqueued"
+    return {"gate_runs": any(gate_waiting.values()), "builder_starts": any(builder_waiting.values())}

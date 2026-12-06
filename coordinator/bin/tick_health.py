@@ -1,5 +1,3 @@
-from collections import defaultdict
-from datetime import datetime, timedelta
 import fcntl
 from itertools import chain
 import json
@@ -28,7 +26,6 @@ import incident_filer
 import journal
 import learner
 import tickets_config
-from coord_logs import redact
 from status_line import learner_notice, read_journal
 
 TICK_JOB = "dev.coordinator.tick"
@@ -67,6 +64,7 @@ held_alarm = core_status.held_alarm
 idle_alarm = core_status.idle_alarm
 finished_ticks = core_status.finished_ticks
 merge_health_signals = core_status.merge_health_signals
+redact = core_status.redact
 
 
 def tick_hold_reason():
@@ -86,25 +84,18 @@ def stale_log_alarm():
     except OSError:
         age = None
     reason = tick_hold_reason()
-    if reason is not None:
-        return f"held: {TICK_JOB} ({reason})"
-    if age is not None and age <= 65 * 60:
-        return ""
-    loaded = "launchd state unavailable"
+    if reason is not None or (age is not None and age <= 65 * 60):
+        return core_status.format_stale_log_alarm(age, hold_reason=reason, job=TICK_JOB)
+    launchctl = None
     try:
         result = subprocess.run(
             ["launchctl", "print", f"gui/{os.getuid()}/{TICK_JOB}"],
             capture_output=True, text=True, errors="replace", timeout=5,
         )
-        match = re.search(r"^\s*(path = .+)$", result.stdout, re.MULTILINE)
-        if result.returncode == 0 and match:
-            loaded = match.group(1).strip()
-        elif result.returncode != 0 and "Could not find service" in result.stderr:
-            loaded = "launchd job is unloaded"
+        launchctl = (result.returncode, result.stdout, result.stderr)
     except (OSError, subprocess.TimeoutExpired):
         pass
-    elapsed = "unavailable (missing or unreadable)" if age is None else f"{age / 60:.1f} minutes"
-    return f"ALARM: tick.log age {elapsed}; {loaded}"
+    return core_status.format_stale_log_alarm(age, launchctl=launchctl, job=TICK_JOB)
 
 
 def drift_alarm():
@@ -140,19 +131,7 @@ def drift_alarm():
         if not marker.exists():
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(str(now))
-        first_seen = float(marker.read_text())
-        if now - first_seen < 1800:
-            return ""
-        names = ", ".join(
-            [Path(path).name for path in report["differs"][:5]]
-            + key_drift[:5]
-            + report.get("unsourced_code", [])[:5]
-        )
-        minutes = int((now - first_seen) / 60)
-        return (
-            f"ALARM: installed coordinator differs from {checkout} "
-            f"for {minutes} minutes: {names}"
-        )
+        return core_status.format_drift_alarm(report, checkout, float(marker.read_text()), now)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return ""
 
@@ -179,18 +158,7 @@ def pr_state_reader():
                 timeout=timeout,
                 limit=gh_gateway.floor(),
             )
-            if result.returncode != 0:
-                return None
-            body = json.loads(result.stdout)
-            if not isinstance(body, dict):
-                return None
-            block = body.get("head")
-            sha = block.get("sha") if isinstance(block, dict) else None
-            if body.get("state") not in ("open", "closed"):
-                return None
-            if not isinstance(sha, str) or not sha:
-                return None
-            return sha, body["state"]
+            return core_status.parse_pr_state_response(result.stdout) if result.returncode == 0 else None
         except (
             subprocess.TimeoutExpired,
             OSError,
@@ -203,11 +171,7 @@ def pr_state_reader():
             return None
 
     def asked(repo, pr, head):
-        if not isinstance(repo, str) or isinstance(pr, bool) or not isinstance(pr, int):
-            return "unknown"
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-            return "unknown"
-        if any(part in (".", "..") for part in repo.split("/")):
+        if not core_status.valid_pr_key(repo, pr):
             return "unknown"
         key = (repo, pr)
         if key not in answers:
@@ -215,15 +179,7 @@ def pr_state_reader():
             if answer is refused:
                 return "unknown"
             answers[key] = answer
-        answer = answers[key]
-        if answer is None:
-            return "unknown"
-        sha, status = answer
-        if status == "closed":
-            return "stale"
-        if isinstance(head, str) and head and sha.lower() != head.lower():
-            return "stale"
-        return "live"
+        return core_status.classify_pr_state(answers[key], head)
 
     return asked
 
@@ -273,107 +229,20 @@ def stop_rules_alarm():
     )
 
 
-REFUSAL_WINDOW = 30 * 60
-REFUSAL_HISTORY = 24 * 3600
+REFUSAL_WINDOW = core_status.REFUSAL_WINDOW
+REFUSAL_HISTORY = core_status.REFUSAL_HISTORY
 DRIVE_LOG = Path(".local/state/harness-loop/drive.log")
-DRIVE_HEADER = re.compile(r"=== ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)")
-DRIVE_START = re.compile(r"ticket #([1-9]\d*)[: ].*?\brefused: (.+)")
-DRIVE_LOAD = re.compile(r"load .*: starting up to (\d+) live builders; (\d+) live")
-DRIVE_PR = re.compile(r"#([1-9]\d*) [a-f0-9]{7,40}: (.*)")
-DISPATCH_REFUSAL = re.compile(
-    r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) refill refused "
-    r"([^/\s:#]+/[^/\s:#]+)#([1-9]\d*): (?:.*?\s)?refused: (.+)"
-)
-REFUSAL_REF = re.compile(r"[\w.-]+/[\w.-]+#[1-9][0-9]*", re.ASCII)
-REFUSAL_EVENTS = ("refused", "gate_skipped", "merge_held")
+DRIVE_HEADER = core_status.DRIVE_HEADER
+DRIVE_START = core_status.DRIVE_START
+DRIVE_LOAD = core_status.DRIVE_LOAD
+DRIVE_PR = core_status.DRIVE_PR
+DISPATCH_REFUSAL = core_status.DISPATCH_REFUSAL
+REFUSAL_REF = core_status.REFUSAL_REF
+REFUSAL_EVENTS = core_status.REFUSAL_EVENTS
 
-
-def drive_refusals(lines, *, captured_at, cutoff):
-    following = datetime.fromtimestamp(captured_at)
-    rows, pending = [], []
-    for line in reversed(lines):
-        header = DRIVE_HEADER.fullmatch(line.strip())
-        if header:
-            hour, minute, second = map(int, header.groups())
-            stamp = following.replace(hour=hour, minute=minute, second=second, microsecond=0)
-            if stamp > following:
-                stamp -= timedelta(days=1)
-            following = stamp
-            if stamp.timestamp() <= cutoff:
-                break
-            rows.extend(dict(row, ts=stamp.timestamp(), row_id=f"drive.log:{int(stamp.timestamp())}:{index}")
-                        for index, row in enumerate(pending))
-            pending.clear()
-            continue
-        if match := DRIVE_LOAD.search(line):
-            pending.append({"event": "builder_capacity", "data": {"max": int(match[1]), "live": int(match[2])}})
-            continue
-        if match := DRIVE_START.fullmatch(line.strip()):
-            number, reason = match.groups()
-            subject = {"ticket": int(number)}
-            if line.rstrip().endswith(")") and "(refused: " in line:
-                reason = reason[:-1]
-        elif match := DRIVE_PR.fullmatch(line.strip()):
-            number, outcome = match.groups()
-            subject = {"pr": int(number)}
-            if outcome.startswith("PASS -> merge 1 "):
-                reason = outcome.removeprefix("PASS -> merge 1 ").split(" is not mergeable: ")[-1]
-            elif outcome == "no gate -> nothing queued":
-                reason = "nothing queued"
-            else:
-                continue
-        else:
-            continue
-        pending.append({"event": "refused", "repo": "shyamsivakumar/mac-ops",
-                        **subject, "data": {"reason": redact(reason)}})
-    return rows[::-1]
-
-
-def dispatch_refusals(lines):
-    for line in lines:
-        if match := DISPATCH_REFUSAL.fullmatch(line):
-            stamp, repo, number, reason = match.groups()
-            try:
-                ts = datetime.fromisoformat(stamp).timestamp()
-            except (ValueError, OverflowError, OSError):
-                continue
-            yield {"event": "refused", "ts": ts, "repo": repo, "ticket": number,
-                   "row_id": f"dispatch.log:{stamp}:{repo}#{number}", "data": {"reason": redact(reason)}}
-
-
-def refusal_spikes(rows, *, now=None):
-    now = time.time() if now is None else now
-    groups = defaultdict(list)
-    for row in rows:
-        if not isinstance(row, dict) or row.get("event") not in REFUSAL_EVENTS:
-            continue
-        ts, data = row.get("ts"), row.get("data")
-        if type(ts) not in (int, float) or not now - REFUSAL_HISTORY < ts <= now or not isinstance(data, dict):
-            continue
-        reason = data.get("reason")
-        ref = f"{row.get('repo')}#{row.get('ticket') or row.get('pr')}"
-        if not isinstance(reason, str) or not REFUSAL_REF.fullmatch(ref):
-            continue
-        reason = " ".join(redact(reason).split()).rstrip(".")
-        if re.fullmatch(r"needs exactly one stage label, found \d+", reason):
-            reason = "needs exactly one stage label"
-        if reason and reason.isprintable():
-            groups[reason].append((ts, ref))
-    alerts = []
-    for reason, hits in sorted(groups.items()):
-        end, episode, current, window_count = now, [], set(), 0
-        for ts, ref in sorted(hits, reverse=True):
-            if end - ts >= REFUSAL_WINDOW:
-                break
-            if now - ts < REFUSAL_WINDOW:
-                current.add(ref)
-                window_count += 1
-            end = ts
-            episode.append(ref)
-        if len(episode) > 20 or len(current) > 3:
-            alerts.append({"reason": reason, "count": len(episode), "tickets": sorted(set(episode)),
-                           "window_count": window_count, "window_tickets": sorted(current)})
-    return alerts
+drive_refusals = core_status.drive_refusals
+dispatch_refusals = core_status.dispatch_refusals
+refusal_spikes = core_status.refusal_spikes
 
 
 def learner_record(rows, now, directory):
@@ -450,11 +319,7 @@ def refusal_alarm(now=None, *, scheduled=False):
                         warnings.append(notification)
         except OSError:
             warnings.append("ALARM: learner tick could not be recorded")
-    alerts = [
-        f"ALARM: refusal spike: {hit['reason']} ({hit['window_count']} in 30 min, "
-        f"{hit['count']} in episode): {', '.join(hit['window_tickets'])}"
-        for hit in (refusal_spikes(chain(log_rows, rows), now=now) if enabled else [])
-    ]
+    alerts = core_status.format_refusal_alerts(refusal_spikes(chain(log_rows, rows), now=now)) if enabled else []
     return "\n".join(warnings + alerts)
 
 
@@ -584,13 +449,7 @@ def _merge_selftest():
                                 capture_output=True, text=True, timeout=240)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None, None
-    lines = result.stdout.splitlines()
-    if result.returncode == 0 and len(lines) == len(hourly_selftest.EXPECTED) and set(lines) == {
-        f"PASS {name}" for name in hourly_selftest.EXPECTED
-    }:
-        return "PASS", None
-    failures = [line for line in lines if line.startswith("FAIL ")]
-    return ("FAIL", failures[0]) if result.returncode == 1 and failures else (None, None)
+    return core_status.parse_selftest_output(result.returncode, result.stdout, hourly_selftest.EXPECTED)
 
 
 def scheduled_merge_health(post_merge_watch, revert_merge, publish_card):
@@ -641,18 +500,7 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
         return
     cutoff = max(installed, last["ts"] if last else now - 1800)
     rows, unreadable = read_journal(journal.journal_dir(), min(cutoff, now - 5400), now)
-    gate_waiting, builder_waiting = {}, {}
-    for row in rows:
-        event = row["event"]
-        if event in ("gate_queued", "gate_verdict", "merged", "merged_outside_lane") or (
-            event == "dropped" and row.get("kind") == "gate"
-        ):
-            key = tuple(str(row.get(field)) for field in ("repo", "pr", "head"))
-            gate_waiting[key] = event == "gate_queued"
-        elif row.get("kind") == "build" and event in ("enqueued", "launched", "dropped"):
-            builder_waiting[str(row.get("item"))] = event == "enqueued"
-    pending = {} if unreadable else {"gate_runs": any(gate_waiting.values()),
-                                      "builder_starts": any(builder_waiting.values())}
+    pending = core_status.merge_health_pending(rows, unreadable=bool(unreadable))
     probe = journal.emit("merge_health_probe", "tick_health", repo=HEAL_REPO, head=head)
     try:
         load = os.getloadavg()[2]
