@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
-from datetime import datetime
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import fcntl, glob, json, os, re, sys, time
 from pathlib import Path
 from typing import Any, IO, Literal, NoReturn, TypeVar, overload
@@ -442,3 +443,122 @@ def measured_pick(list_name: str, stats: Mapping[str, Mapping[str, Any]] | None 
             pick = min(near, key=lambda i: near[i][key])
             return listed[pick], f"measured: {pick} has the lowest {key} ({near[pick][key]:.4g}) among {len(near)} within noise of the best pass rate {best:.2f}"
     return default, "unsure: the models within noise share no cost, token or turn figure, default stays"
+
+def refusal_response(failure: Any, now: float) -> tuple[dict[str, Any], int | None, float | None]:
+    try: reply = json.loads(failure) if isinstance(failure, str) else failure
+    except ValueError: return {"error": failure}, None, None
+    if isinstance(reply, str): return {"error": reply}, None, None
+    if not isinstance(reply, dict): return {}, None, None
+    payload = reply if "error" in reply or "thread" in reply else {"error": reply}
+    error = reply.get("error")
+    parts = (reply, error if isinstance(error, dict) else {})
+    status = next((int(c) for p in parts for k in ("statusCode", "status", "code") for c in (str(p.get(k)),) if re.fullmatch(r"[1-5][0-9]{2}", c)), None)
+    if status != 429: return payload, status, None
+    headers = reply.get("headers") or (error.get("headers") if isinstance(error, dict) else None)
+    if not isinstance(headers, dict): return payload, status, None
+    headers = {key.lower(): value for key, value in headers.items() if isinstance(key, str)}
+    retry: Any = headers.get("retry-after")
+    if isinstance(retry, str) and "," in retry:
+        try:
+            stamp = parsedate_to_datetime(retry)
+            retry = stamp.timestamp() - now if stamp.tzinfo is not None else None
+        except (ValueError, OverflowError, OSError): retry = None
+    for value, offset in ((retry, now), (headers.get("x-ratelimit-reset"), 0)):
+        if isinstance(value, bool) or value is None: continue
+        try:
+            reset = offset + float(value)
+            datetime.fromtimestamp(reset, timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError): continue
+        if reset > now: return payload, status, reset
+    return payload, status, None
+
+def provider_load(provider: Any, active_counts: Mapping[str, Any] | None) -> Any:
+    return sum(count for key, count in (active_counts or {}).items() if key.partition(":")[0] == provider)
+
+def number(value: Any) -> int | float:
+    return value if type(value) in (int, float) and isinstance(value, (int, float)) and 0 <= value < float("inf") else 0
+
+def _placement_signals(rows: Iterable[Any], now: float) -> tuple[dict[str, int | float], set[str]]:
+    capacity: dict[str, int | float] = {}
+    resets: set[str] = set()
+    for row in rows:
+        data = row.get("data") or {} if isinstance(row, dict) else None
+        if not isinstance(row, dict) or not isinstance(data, dict): continue
+        event, provider = row.get("event"), data.get("provider") or row.get("provider")
+        if isinstance(provider, str) and (row.get("kind") == "reset" and number(row.get("at")) > now or event == "provider_exhausted" and number(data.get("reset_at")) > now):
+            resets.add(provider)
+        if event == "route_observed" and isinstance(provider, str) and (demand := number(data.get("demand"))):
+            previous = capacity.get(provider, demand)
+            capacity[provider] = max(previous, demand) if data.get("success") else max(1, min(previous, demand - 1))
+    return capacity, resets
+
+def place(job: Mapping[str, Any], manifests: Mapping[str, Mapping[str, Any]], *, live_local: Any, slots: Any, load: Any,
+          cpus: int | float, local_repos: Iterable[str] = (), rows: Iterable[Any] | None = None,
+          active_counts: Mapping[str, Any] | None = None, now: float | None = None,
+          signals_fn: Callable[[], Iterable[Any]] | None = None,
+          evidence_fn: Callable[[str, Iterable[Any], float], tuple[Mapping[str, Any], AbstractSet[str], Any]] | None = None,
+          now_fn: Callable[[], float] = time.time) -> tuple[str | None, str]:
+    ios = job.get("platform") == "ios"
+    pins = {name.casefold().rstrip("/").rsplit("/", 1)[-1] for name in local_repos}
+    pinned = pins.intersection(name.casefold().rstrip("/").rsplit("/", 1)[-1] for name in job.get("identities", ()) if isinstance(name, str) and name)
+    required, preferred, local_only = set(job.get("enforces", ())), "local", True
+    if ios: preferred, local_only, reason = "remote", False, "iOS requires the M1 runner"
+    elif pinned: reason = "local repository"
+    elif type(slots) is not int or slots <= 0: reason = "slots unread"
+    elif type(load) not in (int, float) or not 0 <= load < float("inf"): reason = "load unread"
+    elif type(live_local) is not int or live_local < 0: reason = "live unread"
+    else:
+        local_only, limit = False, 0.75 * cpus
+        preferred = "remote" if live_local >= slots or load >= limit else "local"
+        reason = f"load {load:.1f}" if load >= limit else f"{live_local}/{slots} slots, load {load:.1f}"
+    candidates = [(name, m) for name, m in manifests.items()
+                  if m["workspace"] in (("local",) if local_only else ("local", "remote"))
+                  and (not ios or (m["workspace"] == "remote" and m.get("provider") == "m1"))
+                  and all(m.get(k) == v for k, v in job.get("requires", {}).items()) and required.issubset(m.get("enforces", ()))]
+    if not candidates: return None, "no compatible runner"
+    if ios: return candidates[0][0], reason
+    if rows is None:
+        try: rows = signals_fn() if signals_fn is not None and any(m.get("provider") for _, m in candidates) else ()
+        except (OSError, ValueError, RecursionError): rows = ()
+    cap_rows = (r for r in rows if isinstance(r, dict) and (r.get("kind") == "reset" or r.get("event") in ("provider_exhausted", "route_observed")))
+    ts = now_fn() if now is None else now
+    capacity: Mapping[str, Any]
+    resets: AbstractSet[str]
+    capacity, resets = evidence_fn("placement", cap_rows, ts)[:2] if evidence_fn is not None else _placement_signals(cap_rows, ts)
+    def score(item: tuple[str, Mapping[str, Any]]) -> tuple[bool, bool, bool, float]:
+        provider = item[1].get("provider")
+        pressure = float(provider_load(provider, active_counts) / capacity[provider]) if isinstance(provider, str) and provider in capacity else 0.0
+        return isinstance(provider, str) and provider in resets, pressure >= 1, item[1]["workspace"] != preferred, pressure
+    chosen, manifest = min(candidates, key=score)
+    if manifest["workspace"] != preferred and any(m["workspace"] == preferred for _, m in candidates): reason = "learned provider pressure"
+    return chosen, reason
+
+def gate_model(builder_models: Iterable[Any], *, table: Mapping[str, Sequence[Row]] | None, candidates: Sequence[Row] | None,
+               rows: Iterable[Any], blocked: AbstractSet[str], exclude_vendors: Iterable[str], now: float | None,
+               reviewer_fn: Callable[..., Any], vendor_prefixes: Sequence[tuple[str, str]] = (), list_names: Iterable[str] = LISTS) -> Any:
+    builder_vendors: set[str] = set()
+    named_vendors: dict[str, str] = {}
+    for group in list_names:
+        for entry in (table or {}).get(group, ()):
+            named_vendors.setdefault(entry["selection"]["model"].rsplit("/", 1)[-1], entry["vendor"])
+    for selection in builder_models:
+        model = selection.get("model") if isinstance(selection, dict) else selection
+        name = str(model or "").rsplit("/", 1)[-1].split(":")[0]
+        vendor = named_vendors.get(name) or next((v for p, v in vendor_prefixes if name.lower().startswith(p)), None)
+        if vendor: builder_vendors.add(vendor)
+    excluded = set(exclude_vendors)
+    return (reviewer_fn(builder_vendors | excluded, rows, candidates=candidates, blocked=blocked, now=now)
+            or (excluded and reviewer_fn(builder_vendors, rows, candidates=candidates, blocked=blocked, now=now)) or None)
+
+def rebalance_launch_args(args: Mapping[str, Any], *, entry: Mapping[str, Any] | None, blocked: AbstractSet[str],
+                          refused: Collection[str], unsupported: Any, after_refusal: Any,
+                          identity_fn: Callable[[Any], str] = identity,
+                          entry_blocked_fn: Callable[[Mapping[str, Any], Any], bool] = entry_blocked) -> Literal["blocked", "unsupported", "keep", "replace", "reuse"]:
+    selection = args.get("modelSelection")
+    if selection:
+        ident = identity_fn(selection)
+        sel_blocked = (ident in blocked or (entry is not None and entry_blocked_fn(entry, blocked))
+                       or ident in refused or (entry is not None and bool(refused) and entry_blocked_fn(entry, refused)))
+        if not (after_refusal and (sel_blocked or unsupported)):
+            return "blocked" if sel_blocked else ("unsupported" if unsupported else "keep")
+    return "replace" if after_refusal else "reuse"
