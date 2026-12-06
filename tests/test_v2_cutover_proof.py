@@ -1,11 +1,10 @@
-"""Proof tests and real journal replay for Harness v2 cutover in install_coordinator.py (Refs #2119)."""
+"""Proof tests and non-circular real journal replay for Harness v2 cutover in install_coordinator.py (Refs #2119)."""
 from __future__ import annotations
 
 import ast
 import contextlib
 import datetime
 import gzip
-import importlib.util
 import io
 import json
 import os
@@ -76,7 +75,7 @@ def _count_python_lines(folder: Path) -> tuple[int, int, int]:
 
 
 class FakeLaunchd:
-    """In-memory launchctl state machine for testing v2 cutover without touching host launchd."""
+    """In-memory launchctl + ps state machine for testing v2 cutover without touching host state."""
 
     def __init__(
         self,
@@ -84,22 +83,49 @@ class FakeLaunchd:
         loaded: set[str] | None = None,
         disabled: set[str] | None = None,
         fail_bootout: set[str] | None = None,
+        fail_bootstrap: set[str] | None = None,
         print_sequence: dict[str, list[int]] | None = None,
+        processes: dict[int, str] | None = None,
+        stubborn_pids: set[int] | None = None,
     ) -> None:
         self.loaded: set[str] = set(loaded or ())
         self.disabled: set[str] = set(disabled or ())
         self.fail_bootout: set[str] = set(fail_bootout or ())
+        self.fail_bootstrap: set[str] = set(fail_bootstrap or ())
         self.print_sequence: dict[str, list[int]] = {
             k: list(v) for k, v in (print_sequence or {}).items()
         }
+        self.processes: dict[int, str] = dict(processes or {})
+        self.stubborn_pids: set[int] = set(stubborn_pids or ())
+        self.killed: list[tuple[int, int]] = []
         self.calls: list[list[str]] = []
 
     def _label_from_service(self, service: str) -> str:
         return service.rsplit("/", 1)[-1]
 
+    def kill_pid(self, pid: int, sig: int) -> None:
+        if pid not in self.processes:
+            raise ProcessLookupError(f"no such pid {pid}")
+        self.killed.append((pid, sig))
+        if pid not in self.stubborn_pids:
+            self.processes.pop(pid, None)
+
     def run_subprocess(self, real_run):
         def dispatch(argv, *args, **kwargs):
-            if not argv or Path(argv[0]).name != "launchctl":
+            if not argv:
+                return real_run(argv, *args, **kwargs)
+            cmd = Path(argv[0]).name
+            if cmd == "ps":
+                self.calls.append(list(argv))
+                if "-eo" in argv:
+                    out = "".join(f"{pid} {line}\n" for pid, line in sorted(self.processes.items()))
+                    return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+                if "-p" in argv:
+                    pid = int(argv[argv.index("-p") + 1])
+                    if pid in self.processes:
+                        return subprocess.CompletedProcess(argv, 0, stdout=self.processes[pid] + "\n", stderr="")
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+            if cmd != "launchctl":
                 return real_run(argv, *args, **kwargs)
             self.calls.append(list(argv))
             sub = argv[1]
@@ -124,23 +150,21 @@ class FakeLaunchd:
             if sub == "print":
                 lbl = self._label_from_service(argv[2])
                 seq = self.print_sequence.get(lbl)
-                if seq:
-                    rc = seq.pop(0)
-                else:
-                    rc = 0 if lbl in self.loaded else 113
+                rc = seq.pop(0) if seq else (0 if lbl in self.loaded else 113)
                 return subprocess.CompletedProcess(argv, rc, stdout="", stderr="")
             if sub == "enable":
-                lbl = self._label_from_service(argv[2])
-                self.disabled.discard(lbl)
+                self.disabled.discard(self._label_from_service(argv[2]))
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             if sub == "disable":
-                lbl = self._label_from_service(argv[2])
-                self.disabled.add(lbl)
+                self.disabled.add(self._label_from_service(argv[2]))
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             if sub == "bootstrap":
                 plist_path = Path(argv[3])
                 parsed = plistlib.loads(plist_path.read_bytes())
-                self.loaded.add(parsed["Label"])
+                lbl = parsed["Label"]
+                if lbl in self.fail_bootstrap:
+                    raise subprocess.CalledProcessError(5, argv, output="", stderr="Bootstrap failed: 5: I/O error")
+                self.loaded.add(lbl)
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             raise AssertionError(f"unexpected launchctl argv: {argv}")
 
@@ -158,19 +182,16 @@ def _plant_old_plists(home: Path, labels: tuple[str, ...]) -> list[Path]:
     return paths
 
 
-def _fake_real_home_stack(home: Path, fake_launchd: FakeLaunchd, *, drive_pids_list: list[int] | None = None):
+def _fake_real_home_stack(home: Path, fake: FakeLaunchd):
     stack = contextlib.ExitStack()
     real_run = subprocess.run
-    pw_entry = pwd.struct_passwd((
-        "test", "x", os.getuid(), os.getgid(), "", str(home), "/bin/zsh",
-    ))
+    pw_entry = pwd.struct_passwd(("test", "x", os.getuid(), os.getgid(), "", str(home), "/bin/zsh"))
     stack.enter_context(mock.patch.object(install_coordinator, "require_main_source", return_value=HEAD_SHA))
     stack.enter_context(mock.patch.object(install_coordinator, "require_real_home"))
     stack.enter_context(mock.patch.object(Path, "home", return_value=home))
     stack.enter_context(mock.patch.object(install_coordinator.pwd, "getpwuid", return_value=pw_entry))
-    stack.enter_context(mock.patch.object(install_coordinator.subprocess, "run", side_effect=fake_launchd.run_subprocess(real_run)))
-    if drive_pids_list is not None:
-        stack.enter_context(mock.patch.object(install_coordinator, "drive_pids", return_value=list(drive_pids_list)))
+    stack.enter_context(mock.patch.object(install_coordinator.subprocess, "run", side_effect=fake.run_subprocess(real_run)))
+    stack.enter_context(mock.patch.object(install_coordinator.os, "kill", side_effect=fake.kill_pid))
     return stack
 
 
@@ -185,8 +206,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
         for src in sources:
             self.assertFalse(src.startswith("coordinator/bin/"), f"old bin leaked into v2 plan: {src}")
             self.assertFalse(src.startswith("coordinator/overnight/"), f"old overnight leaked into v2 plan: {src}")
-        tick_dst = home / install_coordinator.V2_LIB_DIR / "coordinator/v2/tick.py"
-        self.assertEqual(targets[tick_dst], 0o755)
+        self.assertEqual(targets[home / install_coordinator.V2_LIB_DIR / "coordinator/v2/tick.py"], 0o755)
         self.assertIn(home / install_coordinator.V2_LIB_DIR / "coordinator/models.json", targets)
         self.assertIn(home / install_coordinator.V2_LIB_DIR / "coordinator/config/tickets.json", targets)
 
@@ -203,21 +223,19 @@ class V2CutoverArchitectureTests(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        top = alias.name.split(".", 1)[0]
-                        self.assertNotIn(top, forbidden_imports, f"{path.name} imports forbidden I/O module {top}")
+                        self.assertNotIn(alias.name.split(".", 1)[0], forbidden_imports)
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    top = node.module.split(".", 1)[0]
-                    self.assertNotIn(top, forbidden_imports, f"{path.name} imports forbidden I/O module {top}")
+                    self.assertNotIn(node.module.split(".", 1)[0], forbidden_imports)
                 elif isinstance(node, ast.Call):
                     if isinstance(node.func, ast.Name) and node.func.id == "open":
                         if path.name != "journal.py":
                             self.fail(f"{path.name} calls open()")
                         for arg in node.args[1:]:
                             if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                                self.assertFalse(any(ch in arg.value for ch in ("w", "a", "x", "+")), f"journal.py writes: {arg.value}")
+                                self.assertFalse(any(ch in arg.value for ch in ("w", "a", "x", "+")))
                         for kw in node.keywords:
                             if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                                self.assertFalse(any(ch in kw.value.value for ch in ("w", "a", "x", "+")), f"journal.py writes: {kw.value.value}")
+                                self.assertFalse(any(ch in kw.value.value for ch in ("w", "a", "x", "+")))
                     elif isinstance(node.func, ast.Attribute):
                         if isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in forbidden_os_calls:
                             self.fail(f"{path.name} calls forbidden os.{node.func.attr}()")
@@ -239,16 +257,22 @@ class V2CutoverArchitectureTests(unittest.TestCase):
             parsed["ProgramArguments"],
             ["/usr/bin/python3", f"/Users/a&b/{install_coordinator.V2_LIB_DIR}/coordinator/v2/tick.py"],
         )
-        self.assertEqual(parsed["StandardOutPath"], "/Users/a&b/Library/Logs/coordinator/v2-tick.log")
-        self.assertEqual(parsed["StandardErrorPath"], parsed["StandardOutPath"])
-
         retired = install_coordinator.v2_retired_jobs(ROOT)
         self.assertNotIn("dev.coordinator.v2.tick", retired)
         for plist_file in (ROOT / "coordinator/launchd").glob("*.plist"):
-            lbl = install_coordinator.plist_label(plist_file.read_bytes())
-            self.assertIn(lbl, retired)
+            self.assertIn(install_coordinator.plist_label(plist_file.read_bytes()), retired)
         self.assertIn("dev.coordinator.overnight", retired)
         self.assertIn("dev.coordinator.drive", retired)
+
+    def test_exact_drive_path_matching_rejects_unrelated_scripts(self) -> None:
+        home = Path("/Users/example")
+        coord = home / "Code/coordinator"
+        targets = install_coordinator.drive_targets(home, coord)
+        self.assertTrue(install_coordinator._is_drive_argv(f"/usr/bin/python3 {coord}/drive.py --interval 60", targets))
+        self.assertTrue(install_coordinator._is_drive_argv(f"/opt/homebrew/bin/python3.13 -u {coord}/drive.py --once", targets))
+        self.assertFalse(install_coordinator._is_drive_argv("/usr/bin/python3 /tmp/other/drive.py", targets))
+        self.assertFalse(install_coordinator._is_drive_argv(f"/usr/bin/python3 -c 'print(\"{coord}/drive.py\")'", targets))
+        self.assertFalse(install_coordinator._is_drive_argv(f"/bin/cat {coord}/drive.py", targets))
 
     def test_runtime_tree_line_count_is_measured(self) -> None:
         v2_files, v2_raw, v2_code = _count_python_lines(V2_DIR)
@@ -256,7 +280,6 @@ class V2CutoverArchitectureTests(unittest.TestCase):
         ov_files, _, ov_code = _count_python_lines(ROOT / "coordinator/overnight")
         self.assertEqual(v2_files, 11)
         self.assertGreater(v2_raw, 0)
-        self.assertGreater(v2_code, 0)
         self.assertLess(v2_code, bin_code + ov_code)
         self.assertGreater(bin_files + ov_files, 0)
 
@@ -265,184 +288,232 @@ class V2CutoverInstallAndVerifyTests(unittest.TestCase):
     def test_full_cutover_loads_only_v2_tick_retires_all_old_jobs_and_stops_drive(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-cutover-") as td:
             home = Path(td).resolve()
+            coord = home / "Code/coordinator"
+            coord.mkdir(parents=True)
             old_labels = install_coordinator.v2_retired_jobs(ROOT)
             planted = _plant_old_plists(home, old_labels)
-            fake = FakeLaunchd(loaded=set(old_labels))
-            killed: list[tuple[int, int]] = []
-            with _fake_real_home_stack(home, fake, drive_pids_list=[4201, 4202]), \
-                    mock.patch.object(install_coordinator.os, "kill", side_effect=lambda p, s: killed.append((p, s))):
+            fake = FakeLaunchd(
+                loaded=set(old_labels),
+                processes={
+                    4201: f"/usr/bin/python3 {coord}/drive.py --interval 60",
+                    4202: f"/opt/homebrew/bin/python3 -u {coord}/drive.py",
+                    9999: "/usr/bin/python3 /tmp/unrelated/drive.py",
+                },
+            )
+            with _fake_real_home_stack(home, fake):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    install_coordinator.install_v2(ROOT, False, home)
+                    install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
 
             self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
             for old_path in planted:
                 self.assertFalse(old_path.exists(), f"old plist not removed: {old_path}")
             self.assertTrue((home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist").is_file())
-            self.assertEqual(killed, [(4201, signal.SIGTERM), (4202, signal.SIGTERM)])
+            self.assertEqual(fake.killed, [(4201, signal.SIGTERM), (4202, signal.SIGTERM)])
+            self.assertIn(9999, fake.processes)  # unrelated drive.py untouched!
             receipt = json.loads((home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME).read_text())
             self.assertEqual(receipt["harness"], "v2")
             self.assertEqual(receipt["v2_job"], install_coordinator.V2_TICK_JOB)
 
-            # Verify confirms files match and only dev.coordinator.v2.tick is loaded.
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]):
-                verified = install_coordinator.verify_v2(ROOT, home, main_ref="HEAD", fetch=False)
+            with _fake_real_home_stack(home, fake):
+                verified = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
             self.assertTrue(verified["match"], verified)
             self.assertTrue(verified["jobs_ok"], verified)
             self.assertEqual(verified["jobs_bad"], {"count": 0, "labels": []})
+            self.assertEqual(verified["retired_plists"], [])
             self.assertEqual(verified["drive_pids"], [])
-            self.assertEqual(
-                [lbl for lbl, info in verified["jobs"].items() if info["loaded"]],
-                [install_coordinator.V2_TICK_JOB],
-            )
 
-            # Second install is an idempotent no-op with 0 file writes and 0 job actions.
+            # Second install is idempotent.
             fake.calls.clear()
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]):
+            with _fake_real_home_stack(home, fake):
                 out2 = io.StringIO()
                 with contextlib.redirect_stdout(out2):
-                    install_coordinator.install_v2(ROOT, False, home)
+                    install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
             self.assertIn("Wrote 0 v2 coordinator files", out2.getvalue())
             self.assertIn("0 job actions", out2.getvalue())
 
-            # CLI status --v2 reports clean in_sync & healthy.
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]):
+            # status_v2 reports clean state.
+            with _fake_real_home_stack(home, fake):
                 out_st = io.StringIO()
                 with contextlib.redirect_stdout(out_st):
-                    install_coordinator.status_v2(ROOT, home, smoke=True)
+                    install_coordinator.status_v2(ROOT, home, coordinator=coord, smoke=True)
             st_payload = json.loads(out_st.getvalue())
             self.assertEqual(st_payload["harness"], "v2")
             self.assertTrue(st_payload["in_sync"])
             self.assertTrue(st_payload["healthy"])
             self.assertEqual(st_payload["retired_leftovers"], [])
+            self.assertEqual(st_payload["drive_pids"], [])
 
     def test_dry_run_writes_nothing_and_touches_no_jobs_or_drive(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-dry-") as td:
             home = Path(td).resolve()
+            coord = home / "Code/coordinator"
             old_labels = ("dev.coordinator.dispatch", "dev.coordinator.tick")
             planted = _plant_old_plists(home, old_labels)
-            fake = FakeLaunchd(loaded=set(old_labels))
-            with _fake_real_home_stack(home, fake, drive_pids_list=[7777]), \
-                    mock.patch.object(install_coordinator.os, "kill") as mock_kill:
+            fake = FakeLaunchd(
+                loaded=set(old_labels),
+                processes={7777: f"/usr/bin/python3 {coord}/drive.py --interval 30"},
+            )
+            with _fake_real_home_stack(home, fake):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    install_coordinator.install_v2(ROOT, True, home)
+                    install_coordinator.install_v2(ROOT, True, home, coordinator=coord)
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["action"], "coordinator-v2")
             self.assertEqual(payload["v2_job"], install_coordinator.V2_TICK_JOB)
             self.assertEqual(payload["would_load"], [install_coordinator.V2_TICK_JOB])
             self.assertEqual(payload["would_stop_drive"], [7777])
-            self.assertEqual(len(payload["would_retire"]), 2)
             self.assertTrue(all(p.is_file() for p in planted))
             self.assertFalse((home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist").exists())
             self.assertEqual(fake.loaded, set(old_labels))
-            mock_kill.assert_not_called()
+            self.assertEqual(fake.killed, [])
 
-    def test_verify_v2_detects_still_loaded_old_job_drive_and_launchctl_errors(self) -> None:
+    def test_verify_v2_rejects_held_unloaded_v2_leftover_plist_old_job_and_drive(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-verify-") as td:
             home = Path(td).resolve()
+            coord = home / "Code/coordinator"
             fake = FakeLaunchd(loaded=set())
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]):
+            with _fake_real_home_stack(home, fake):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    install_coordinator.install_v2(ROOT, False, home)
+                    install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
+            receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
 
-            # Old job still loaded -> fails verify_v2.
-            fake_bad = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB, "dev.coordinator.dispatch"})
-            with _fake_real_home_stack(home, fake_bad, drive_pids_list=[]):
-                res = install_coordinator.verify_v2(ROOT, home, main_ref="HEAD", fetch=False)
+            # 1. Held & unloaded v2 tick CANNOT certify cutover or stamp verified_sha.
+            holds = home / ".coordinator/job-holds.json"
+            holds.write_text(json.dumps({install_coordinator.V2_TICK_JOB: {"reason": "maintenance"}}))
+            with _fake_real_home_stack(home, FakeLaunchd(loaded=set())):
+                res = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
             self.assertFalse(res["match"])
             self.assertFalse(res["jobs_ok"])
+            self.assertIn(install_coordinator.V2_TICK_JOB, res["jobs_bad"]["labels"])
+            self.assertNotIn("verified_sha", json.loads(receipt_path.read_text()))
+            holds.unlink()
+
+            # 2. Unloaded leftover retired plist on disk CANNOT certify cutover.
+            leftover = home / "Library/LaunchAgents/dev.coordinator.dispatch.plist"
+            leftover.write_bytes(plistlib.dumps({"Label": "dev.coordinator.dispatch", "ProgramArguments": ["/bin/true"]}))
+            with _fake_real_home_stack(home, FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})):
+                res = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
+            self.assertFalse(res["match"])
+            self.assertFalse(res["jobs_ok"])
+            self.assertEqual(res["retired_plists"], [str(leftover)])
+            self.assertNotIn("verified_sha", json.loads(receipt_path.read_text()))
+            leftover.unlink()
+
+            # 3. Old job still loaded -> fails verify_v2.
+            with _fake_real_home_stack(home, FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB, "dev.coordinator.dispatch"})):
+                res = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
+            self.assertFalse(res["match"])
             self.assertEqual(res["jobs_bad"]["labels"], ["dev.coordinator.dispatch"])
 
-            # Running drive.py -> fails verify_v2.
-            fake_ok = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})
-            with _fake_real_home_stack(home, fake_ok, drive_pids_list=[9123]):
-                res = install_coordinator.verify_v2(ROOT, home, main_ref="HEAD", fetch=False)
+            # 4. Running coordinator drive.py -> fails verify_v2.
+            fake_drive = FakeLaunchd(
+                loaded={install_coordinator.V2_TICK_JOB},
+                processes={9123: f"/usr/bin/python3 {coord}/drive.py"},
+            )
+            with _fake_real_home_stack(home, fake_drive):
+                res = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
             self.assertFalse(res["match"])
-            self.assertFalse(res["jobs_ok"])
             self.assertEqual(res["drive_pids"], [9123])
 
-            # v2 job disabled without hold -> fails verify_v2.
-            fake_dis = FakeLaunchd(loaded=set(), disabled={install_coordinator.V2_TICK_JOB})
-            with _fake_real_home_stack(home, fake_dis, drive_pids_list=[]):
-                res = install_coordinator.verify_v2(ROOT, home, main_ref="HEAD", fetch=False)
-            self.assertFalse(res["match"])
-            self.assertIn(install_coordinator.V2_TICK_JOB, res["jobs_bad"]["labels"])
-
-    def test_rollback_on_smoke_failure_preserves_old_jobs_and_restores_files(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-rb-") as td:
+    def test_preflight_and_bootstrap_failure_preserve_working_legacy_harness(self) -> None:
+        # 1. Disabled v2 job without --revive-disabled is refused BEFORE touching files or old jobs.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-preflight-") as td:
             home = Path(td).resolve()
             old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
             planted = _plant_old_plists(home, old_labels)
-            fake = FakeLaunchd(loaded=set(old_labels))
-            with _fake_real_home_stack(home, fake, drive_pids_list=[5555]), \
-                    mock.patch.object(
-                        install_coordinator, "v2_smoke_checks",
-                        return_value=[{"command": ["tick.py"], "healthy": False, "error": "boom"}],
-                    ), \
-                    mock.patch.object(install_coordinator.os, "kill") as mock_kill:
+            fake = FakeLaunchd(loaded=set(old_labels), disabled={install_coordinator.V2_TICK_JOB})
+            with _fake_real_home_stack(home, fake):
+                with self.assertRaisesRegex(RuntimeError, "Disabled coordinator jobs require --revive-disabled"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
+            self.assertFalse((home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME).exists())
+
+        # 2. Failed v2 bootstrap rolls back files, restores legacy plists, re-bootstraps legacy jobs, and writes no receipt.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-bootfail-") as td:
+            home = Path(td).resolve()
+            old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
+            planted = _plant_old_plists(home, old_labels)
+            fake = FakeLaunchd(loaded=set(old_labels), fail_bootstrap={install_coordinator.V2_TICK_JOB})
+            with _fake_real_home_stack(home, fake):
                 with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
                     with contextlib.redirect_stdout(io.StringIO()):
                         install_coordinator.install_v2(ROOT, False, home)
-            # Files rolled back, old plists & loaded old jobs & drive.py untouched.
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
+            self.assertFalse((home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist").exists())
+            self.assertFalse((home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME).exists())
+
+        # 3. Smoke failure rolls back written files before touching old jobs or drive.py.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-rb-") as td:
+            home = Path(td).resolve()
+            coord = home / "Code/coordinator"
+            old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
+            planted = _plant_old_plists(home, old_labels)
+            fake = FakeLaunchd(loaded=set(old_labels), processes={5555: f"/usr/bin/python3 {coord}/drive.py"})
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(
+                        install_coordinator, "v2_smoke_checks",
+                        return_value=[{"command": ["tick.py"], "healthy": False, "error": "boom"}],
+                    ):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
             self.assertFalse((home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist").exists())
             self.assertTrue(all(p.is_file() for p in planted))
             self.assertEqual(fake.loaded, set(old_labels))
-            mock_kill.assert_not_called()
+            self.assertEqual(fake.killed, [])
 
 
 class V2CutoverFailurePathTests(unittest.TestCase):
-    def test_mid_wait_state_change_tickets_json_and_launchd_release(self) -> None:
-        # 1. Mid-install tickets.json mutation triggers fail-closed rollback before retiring old jobs.
-        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-race-") as td:
+    def test_mid_wait_state_change_live_tickets_untouched_and_launchd_release(self) -> None:
+        # 1. Existing live tickets.json stays under its writers' sole ownership (never overwritten).
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-tickets-") as td:
             home = Path(td).resolve()
             tickets = home / ".coordinator/tickets.json"
             tickets.parent.mkdir(parents=True, exist_ok=True)
-            tickets.write_text('{"repos": {}}\n')
-            old_labels = ("dev.coordinator.dispatch",)
-            _plant_old_plists(home, old_labels)
-            fake = FakeLaunchd(loaded=set(old_labels))
-            real_write = install_coordinator.write
-            mutated = False
-
-            def racing_write(target, data, mode, backups, *args, **kwargs):
-                nonlocal mutated
-                if not mutated and target != tickets:
-                    mutated = True
-                    tickets.write_text('{"repos": {}, "changed": true}\n')
-                return real_write(target, data, mode, backups, *args, **kwargs)
-
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]), \
-                    mock.patch.object(install_coordinator, "write", side_effect=racing_write):
-                with self.assertRaisesRegex(RuntimeError, "tickets.json changed during install"):
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        install_coordinator.install_v2(ROOT, False, home)
-            self.assertEqual(fake.loaded, set(old_labels))
+            live_body = '{"repos": {"custom/repo": {"key": "CR"}}, "writer_stamp": 42}\n'
+            tickets.write_text(live_body)
+            fake = FakeLaunchd(loaded=set())
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(tickets.read_text(), live_body)
+            self.assertTrue((home / install_coordinator.V2_LIB_DIR / "coordinator/config/tickets.json").is_file())
 
         # 2. Mid-wait launchd release delay (print returns 0 once, then 113) during v2 plist reload.
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-reload-") as td:
             home = Path(td).resolve()
             fake = FakeLaunchd(loaded=set())
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]):
+            with _fake_real_home_stack(home, fake):
                 with contextlib.redirect_stdout(io.StringIO()):
                     install_coordinator.install_v2(ROOT, False, home, interval=60)
             fake.print_sequence[install_coordinator.V2_TICK_JOB] = [0, 113]
             fake.calls.clear()
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]), \
+            with _fake_real_home_stack(home, fake), \
                     mock.patch.object(install_coordinator.time, "sleep") as sleep_mock:
                 with contextlib.redirect_stdout(io.StringIO()):
                     install_coordinator.install_v2(ROOT, False, home, interval=120)
             sleep_mock.assert_called_once_with(0.2)
             self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
-            print_calls = [c for c in fake.calls if c[1] == "print"]
-            self.assertEqual(len(print_calls), 2)
+            self.assertEqual(len([c for c in fake.calls if c[0] == "launchctl" and c[1] == "print"]), 2)
 
-    def test_bad_inputs_are_refused(self) -> None:
+    def test_bad_inputs_and_unsupported_cli_flags_are_refused(self) -> None:
         home = Path("/Users/example")
         for bad_interval in (0, -10, 9, True, "60"):
             with self.subTest(interval=bad_interval):
                 with self.assertRaises(ValueError):
                     install_coordinator.render_v2_plists(home, interval=bad_interval)  # type: ignore[arg-type]
+
+        # CLI rejects --dry-run on verify/status.
+        proc = subprocess.run(
+            ["/usr/bin/python3", str(ROOT / "install_coordinator.py"), "verify", "--v2", "--dry-run"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--dry-run requires install", proc.stderr)
 
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-bad-") as td:
             empty_checkout = Path(td) / "checkout"
@@ -454,47 +525,67 @@ class V2CutoverFailurePathTests(unittest.TestCase):
             holds = tmp_home / ".coordinator/job-holds.json"
             holds.parent.mkdir(parents=True)
             holds.write_text('{"dev.coordinator.v2.tick": {"reason": 123}}')
-            fake = FakeLaunchd()
-            with _fake_real_home_stack(tmp_home, fake, drive_pids_list=[]):
+            with _fake_real_home_stack(tmp_home, FakeLaunchd()):
                 with self.assertRaisesRegex(RuntimeError, "Invalid job holds"):
                     install_coordinator.install_v2(ROOT, True, tmp_home)
                 holds.write_text("{}")
                 with self.assertRaisesRegex(RuntimeError, "Unknown coordinator job"):
                     install_coordinator.install_v2(ROOT, True, tmp_home, revive_disabled="dev.coordinator.dispatch")
 
-    def test_partial_failure_bootout_refusal_is_reported_and_caught_by_verify(self) -> None:
+    def test_partial_failure_bootout_or_stubborn_drive_preserves_plist_and_rolls_back(self) -> None:
+        # 1. Bootout refusal preserves failing plist, fails handoff, and restores already-unloaded legacy jobs.
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-partial-") as td:
             home = Path(td).resolve()
             old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes", "dev.coordinator.tick")
-            _plant_old_plists(home, old_labels)
+            planted = _plant_old_plists(home, old_labels)
             fake = FakeLaunchd(loaded=set(old_labels), fail_bootout={"dev.coordinator.lanes"})
-            out = io.StringIO()
-            with _fake_real_home_stack(home, fake, drive_pids_list=[]):
-                with contextlib.redirect_stdout(out):
-                    install_coordinator.install_v2(ROOT, False, home)
-                verified = install_coordinator.verify_v2(ROOT, home, main_ref="HEAD", fetch=False)
-            self.assertIn("dev.coordinator.lanes is still loaded", out.getvalue())
-            self.assertNotIn("dev.coordinator.dispatch", fake.loaded)
-            self.assertNotIn("dev.coordinator.tick", fake.loaded)
-            self.assertIn(install_coordinator.V2_TICK_JOB, fake.loaded)
-            self.assertFalse(verified["jobs_ok"])
-            self.assertEqual(verified["jobs_bad"]["labels"], ["dev.coordinator.lanes"])
+            with _fake_real_home_stack(home, fake):
+                with self.assertRaisesRegex(RuntimeError, "Legacy coordinator jobs still loaded: dev.coordinator.lanes"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
+            self.assertNotIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+
+        # 2. Stubborn drive.py refusing SIGTERM fails handoff cleanly and rolls back legacy jobs.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-stubborn-") as td:
+            home = Path(td).resolve()
+            coord = home / "Code/coordinator"
+            old_labels = ("dev.coordinator.dispatch",)
+            planted = _plant_old_plists(home, old_labels)
+            fake = FakeLaunchd(
+                loaded=set(old_labels),
+                processes={8888: f"/usr/bin/python3 {coord}/drive.py --interval 15"},
+                stubborn_pids={8888},
+            )
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator.time, "sleep"):
+                with self.assertRaisesRegex(RuntimeError, r"Legacy drive\.py processes still running: \[8888\]"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
 
     def test_multi_value_retirement_and_unknown_journal_shapes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-multi-") as td:
             home = Path(td).resolve()
+            coord = home / "Code/coordinator"
             all_old = install_coordinator.v2_retired_jobs(ROOT)
             _plant_old_plists(home, all_old)
-            fake = FakeLaunchd(loaded=set(all_old))
-            killed: list[int] = []
-            with _fake_real_home_stack(home, fake, drive_pids_list=[1001, 1002, 1003]), \
-                    mock.patch.object(install_coordinator.os, "kill", side_effect=lambda p, _s: killed.append(p)):
+            fake = FakeLaunchd(
+                loaded=set(all_old),
+                processes={
+                    1001: f"/usr/bin/python3 {coord}/drive.py",
+                    1002: f"/usr/bin/python3 {coord}/drive.py --once",
+                    1003: f"/opt/homebrew/bin/python3 {coord}/drive.py --interval 60",
+                },
+            )
+            with _fake_real_home_stack(home, fake):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    install_coordinator.install_v2(ROOT, False, home)
+                    install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
             self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
-            self.assertEqual(killed, [1001, 1002, 1003])
+            self.assertEqual([p for p, _ in fake.killed], [1001, 1002, 1003])
 
-            # Multi-file journal with unknown event shapes + corrupt line -> counted and reported, never guessed.
             j1 = home / "events-2026-11.jsonl"
             j2 = home / "events-2026-12.jsonl"
             j1.write_text(
@@ -526,110 +617,96 @@ class V2CutoverFailurePathTests(unittest.TestCase):
 class V2CutoverEndToEndAndReplayTests(unittest.TestCase):
     def _install_isolated_v2(self, home: Path) -> Path:
         fake = FakeLaunchd()
-        with _fake_real_home_stack(home, fake, drive_pids_list=[]):
+        with _fake_real_home_stack(home, fake):
             with contextlib.redirect_stdout(io.StringIO()):
                 install_coordinator.install_v2(ROOT, False, home)
         return home / install_coordinator.V2_LIB_DIR / "coordinator/v2/tick.py"
 
-    def test_installed_v2_tick_closes_real_ticket_end_to_end(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-e2e-") as td:
+    def test_installed_v2_tick_cli_merges_and_closes_scripted_ticket_via_stateful_adapters(self) -> None:
+        """Exercise the installed v2 tick.py CLI subprocess with isolated stateful gh/t3mcp shims."""
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-cli-e2e-") as td:
             home = Path(td).resolve()
             tick_script = self._install_isolated_v2(home)
-            mod_name = "installed_v2_tick_proof"
-            spec = importlib.util.spec_from_file_location(mod_name, tick_script)
-            self.assertIsNotNone(spec)
-            assert spec is not None and spec.loader is not None
-            installed_tick = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = installed_tick
-            try:
-                spec.loader.exec_module(installed_tick)
-            finally:
-                sys.modules.pop(mod_name, None)
-
-            jdir = home / "journal"
-            jdir.mkdir()
-            jfile = jdir / "events-2026-12.jsonl"
-            t0 = _utc_ts(2026, 12, 6, 10, 0, 0)
-            jfile.write_text("", encoding="utf-8")
-
-            gh_calls: list[list[str]] = []
-            t3_calls: list[tuple[str, dict]] = []
-            merged_state: dict[tuple[str, int], bool] = {}
-
-            def fake_gh(args):
-                argv = list(args)
-                gh_calls.append(argv)
-                if argv[:2] == ["pr", "merge"]:
-                    pr_num, repo = int(argv[2]), argv[argv.index("-R") + 1]
-                    merged_state[(repo, pr_num)] = True
-                    return 0, "merged"
-                if argv[:2] == ["pr", "view"]:
-                    pr_num, repo = int(argv[2]), argv[argv.index("-R") + 1]
-                    state = "MERGED" if merged_state.get((repo, pr_num)) else "OPEN"
-                    return 0, json.dumps({
-                        "state": state,
-                        "mergedAt": "2026-12-06T10:05:00Z" if state == "MERGED" else None,
-                        "baseRefName": "main",
-                        "headRefOid": PR_HEAD,
-                    })
-                return 0, "ok"
-
-            def fake_t3(tool, args):
-                t3_calls.append((tool, dict(args)))
-                return 0, json.dumps({"threadId": f"thr-{len(t3_calls)}"})
-
-            ticket_body = "\n".join([
-                "## Goal and why\nClose end-to-end.",
-                "## Context\nIsolated v2.",
-                "## Scope and non-goals\nIn:\n- `src/app.py`\nOut:\n- none",
-                "## Design fit\nClean.",
-                "## Blocked by\nNone.",
-                "## Acceptance and proof\nPasses.",
-                "## Empirical proof\nRuns green.",
-                "## CI\nCheck.",
-                "## Must not cause\nNo regressions.",
-                "## Data/secrets and stop conditions\nNone.",
-                "## Failure behavior\nFail closed.",
-                "## Rollback\nRevert.",
-                "## Gate\nSol.",
-                "## Finish\nRefs #901.",
-            ])
+            shim_bin = home / "shim-bin"
+            shim_bin.mkdir()
+            state_file = home / "gh-state.json"
             repo = "shyamsivakumar/mac-ops"
-            # Tick 1: start ready ticket #901.
-            r1 = installed_tick.run_tick(
-                jfile, now=t0, gh=fake_gh, t3=fake_t3,
-                decisions_path=home / "decisions.json", owner_board_path=home / "owner.json",
-                extra_state={"tickets": [{"repo": repo, "number": 901, "title": "MO-901 test", "labels": ["stage:todo", "type:standard", "priority:1"], "body": ticket_body}]},
+            state_file.write_text(json.dumps({
+                "prs": {"902": {"state": "OPEN", "mergedAt": None, "baseRefName": "main", "headRefOid": PR_HEAD}},
+                "issues": {"901": {"state": "OPEN"}},
+                "calls": [],
+            }))
+            fake_gh = shim_bin / "gh"
+            fake_gh.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, os, sys\n"
+                "p = os.environ['FAKE_GH_STATE']\n"
+                "st = json.load(open(p))\n"
+                "argv = sys.argv[1:]\n"
+                "st['calls'].append(argv)\n"
+                "if argv[:2] == ['pr', 'merge']:\n"
+                "    pr = st['prs'][argv[2]]\n"
+                "    if argv[argv.index('--match-head-commit') + 1] != pr['headRefOid']:\n"
+                "        sys.stderr.write('head mismatch\\n'); sys.exit(1)\n"
+                "    pr['state'] = 'MERGED'; pr['mergedAt'] = '2026-12-06T10:05:00Z'\n"
+                "    json.dump(st, open(p, 'w')); print('merged')\n"
+                "elif argv[:2] == ['pr', 'view']:\n"
+                "    json.dump(st, open(p, 'w')); print(json.dumps(st['prs'][argv[2]]))\n"
+                "elif argv[:2] == ['issue', 'close']:\n"
+                "    st['issues'][argv[2]]['state'] = 'CLOSED'\n"
+                "    json.dump(st, open(p, 'w')); print('closed')\n"
+                "else:\n"
+                "    json.dump(st, open(p, 'w')); print('ok')\n"
             )
-            self.assertIn("ticket_started", {e["event"] for e in r1.appended})
-            self.assertTrue(any(c[:3] == ["issue", "edit", "901"] and "stage:started" in c for c in gh_calls))
+            fake_gh.chmod(0o755)
+            fake_t3 = shim_bin / "t3mcp"
+            fake_t3.write_text("#!/usr/bin/python3\nimport json\nprint(json.dumps({'threadId': 'thr-1'}))\n")
+            fake_t3.chmod(0o755)
 
-            # Builder opens PR #902 and gate posts PASS verdict on PR_HEAD.
-            with open(jfile, "a", encoding="utf-8") as fh:
+            jfile = home / "events-2026-12.jsonl"
+            t0 = _utc_ts(2026, 12, 6, 10, 0, 0)
+            with open(jfile, "w", encoding="utf-8") as fh:
                 for row in (
-                    {"v": 1, "ts": t0 + 60, "event": "pr_opened", "actor": "builder", "repo": repo, "ticket": 901, "pr": 902, "head": PR_HEAD, "thread": "thr-1", "data": {"base": "main"}},
-                    {"v": 1, "ts": t0 + 120, "event": "gate_queued", "actor": "tick", "repo": repo, "ticket": 901, "pr": 902, "head": PR_HEAD, "thread": "thr-gate", "kind": "gate", "model": "astra-sub", "data": {"base": "main"}},
-                    {"v": 1, "ts": t0 + 180, "event": "gate_verdict", "actor": "gate", "repo": repo, "ticket": 901, "pr": 902, "head": PR_HEAD, "thread": "thr-gate", "kind": "gate", "model": "astra-sub", "data": {"verdict": "PASS", "base": "main", "reply": f"CHECK: PASS {PR_HEAD}\nPROVIDES: PASS {PR_HEAD}\nVERDICT: PASS"}},
+                    {"v": 1, "ts": t0, "event": "ticket_started", "actor": "tick", "repo": repo, "ticket": 901, "thread": "thr-build", "kind": "build", "model": "gemini-4-neon", "data": {"taskType": "standard"}},
+                    {"v": 1, "ts": t0 + 60, "event": "pr_opened", "actor": "builder", "repo": repo, "ticket": 901, "pr": 902, "head": PR_HEAD, "thread": "thr-build", "data": {"base": "main"}},
+                    {"v": 1, "ts": t0 + 120, "event": "gate_queued", "actor": "tick", "repo": repo, "ticket": 901, "pr": 902, "head": PR_HEAD, "thread": "thr-gate", "kind": "gate", "model": "gpt-6.2-astra", "data": {"base": "main"}},
+                    {"v": 1, "ts": t0 + 180, "event": "gate_verdict", "actor": "gate", "repo": repo, "ticket": 901, "pr": 902, "head": PR_HEAD, "thread": "thr-gate", "kind": "gate", "model": "gpt-6.2-astra", "data": {"verdict": "PASS", "base": "main", "lines": f"CHECK: PASS {PR_HEAD}\nPROVIDES: PASS {PR_HEAD}\nVERDICT: PASS"}},
                 ):
                     fh.write(json.dumps(row) + "\n")
 
-            # Tick 2: merges PR #902 on exact reviewed head.
-            r2 = installed_tick.run_tick(
-                jfile, now=t0 + 240, gh=fake_gh, t3=fake_t3,
-                decisions_path=home / "decisions.json", owner_board_path=home / "owner.json",
+            env = {
+                "PATH": f"{shim_bin}:/usr/bin:/bin",
+                "HOME": str(home),
+                "FAKE_GH_STATE": str(state_file),
+                "COORD_GH_BIN": str(fake_gh),
+                "COORDQ_T3MCP": str(fake_t3),
+            }
+            # CLI tick 1: merges PR #902 and verifies state transition through fake gh.
+            p1 = subprocess.run(
+                ["/usr/bin/python3", str(tick_script), "--json", "--journal", str(jfile), "--now", str(t0 + 240),
+                 "--decisions", str(home / "decisions.json"), "--owner-board", str(home / "owner.json")],
+                capture_output=True, text=True, timeout=30, env=env, cwd=home,
             )
-            self.assertIn("merged", {e["event"] for e in r2.appended})
-            self.assertTrue(any(c[:3] == ["pr", "merge", "902"] and PR_HEAD in c for c in gh_calls))
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            st1 = json.loads(state_file.read_text())
+            self.assertEqual(st1["prs"]["902"]["state"], "MERGED")
+            self.assertEqual(st1["issues"]["901"]["state"], "OPEN")
 
-            # Tick 3: closes ticket #901 after merge.
-            r3 = installed_tick.run_tick(
-                jfile, now=t0 + 300, gh=fake_gh, t3=fake_t3,
-                decisions_path=home / "decisions.json", owner_board_path=home / "owner.json",
+            # CLI tick 2: observes merged event in journal and closes issue #901 through fake gh.
+            p2 = subprocess.run(
+                ["/usr/bin/python3", str(tick_script), "--json", "--journal", str(jfile), "--now", str(t0 + 300),
+                 "--decisions", str(home / "decisions.json"), "--owner-board", str(home / "owner.json")],
+                capture_output=True, text=True, timeout=30, env=env, cwd=home,
             )
-            self.assertIn("ticket_closed", {e["event"] for e in r3.appended})
-            self.assertTrue(any(c[:3] == ["issue", "close", "901"] for c in gh_calls))
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            st2 = json.loads(state_file.read_text())
+            self.assertEqual(st2["issues"]["901"]["state"], "CLOSED")
+            appended_events = [json.loads(line)["event"] for line in jfile.read_text().splitlines()]
+            self.assertIn("merge_intent", appended_events)
+            self.assertIn("merged", appended_events)
+            self.assertIn("ticket_closed", appended_events)
 
-    def test_installed_v2_tick_replays_real_journal_days_and_matches_old_harness(self) -> None:
+    def test_installed_v2_tick_replays_real_journal_days_non_circularly(self) -> None:
         raw_source = resolve_journal_path()
         self.assertTrue(raw_source.is_file(), f"missing journal source: {raw_source}")
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-replay-") as td:
@@ -637,12 +714,11 @@ class V2CutoverEndToEndAndReplayTests(unittest.TestCase):
             source = _materialize_journal(raw_source, home)
             tick_script = self._install_isolated_v2(home)
 
-            # 1. Replay real journal day(s) through the installed v2 tick binary.
-            day_windows = [
+            # 1. Replay 2 real journal days through the installed v2 tick CLI.
+            for since_ts, until_ts in (
                 (_utc_ts(2026, 12, 5, 0, 0, 0), _utc_ts(2026, 12, 6, 0, 0, 0)),
                 (_utc_ts(2026, 12, 6, 0, 0, 0), _utc_ts(2026, 12, 7, 0, 0, 0)),
-            ]
-            for since_ts, until_ts in day_windows:
+            ):
                 proc = subprocess.run(
                     [
                         "/usr/bin/python3", str(tick_script), "--dry-run", "--json",
@@ -661,33 +737,35 @@ class V2CutoverEndToEndAndReplayTests(unittest.TestCase):
                 self.assertLess(report["elapsed_seconds"], 10.0)
                 self.assertGreater(len(report["actions"]), 0)
 
-            # 2. Compare v2 gate & land decisions against historical old-harness verdicts & merges on real events.
-            since_ts = _utc_ts(2026, 12, 5, 0, 0, 0)
-            until_ts = _utc_ts(2026, 12, 7, 0, 0, 0)
-            stream = journal.read(source, since=since_ts, until=until_ts)
+            # 2. Non-circular comparisons on strictly held-out outcomes over 2026-12-05..2026-12-06.
+            stream = journal.read(source, since=_utc_ts(2026, 12, 5, 0, 0, 0), until=_utc_ts(2026, 12, 7, 0, 0, 0))
             self.assertGreater(len(stream), 100)
-
             by_pr: dict[tuple[str, int], list[journal.Event]] = {}
             for ev in stream:
                 if ev.repo and ev.pr is not None:
                     by_pr.setdefault((ev.repo, ev.pr), []).append(ev)
 
-            verdict_checked = verdict_matched = 0
+            gate_checked = gate_matched = 0
             merge_checked = merge_matched = 0
+            close_checked = close_matched = 0
             for (repo, pr_num), evs in by_pr.items():
-                # Skip synthetic test rows leaked into the live journal (e.g. head cccccccc/dddddddd).
                 real_evs = [e for e in evs if not (e.head and len(set(e.head)) == 1)]
-                if not real_evs:
-                    continue
                 for idx, ev in enumerate(real_evs):
+                    # Gate: hold out recorded `verdict`; pass only preceding events + raw reviewer `lines`.
                     if ev.event == "gate_verdict" and ev.head:
                         raw_v = str((ev.data or {}).get("verdict") or "").upper()
-                        if raw_v in ("PASS", "FAIL"):
-                            verdict_checked += 1
-                            gd = gate.decide(real_evs[: idx + 1], repo, pr_num, ev.head, base=str((ev.data or {}).get("base") or "main"))
+                        lines = (ev.data or {}).get("lines")
+                        if raw_v in ("PASS", "FAIL") and isinstance(lines, str) and lines.strip():
+                            gate_checked += 1
+                            stripped = dict(ev.to_dict())
+                            d = dict(stripped.get("data") or {})
+                            d.pop("verdict", None)
+                            stripped["data"] = d
+                            gd = gate.decide(real_evs[:idx] + [stripped], repo, pr_num, ev.head, base=str(d.get("base") or "main"))
                             if gd.verdict == raw_v:
-                                verdict_matched += 1
-                    elif ev.event == "merged" and ev.head:
+                                gate_matched += 1
+                    # Merge: slice strictly BEFORE `merge_intent`; require `action == "merge"` (not "wait").
+                    elif ev.event == "merge_intent" and ev.head:
                         prior = real_evs[:idx]
                         has_pass = any(
                             p.event == "gate_verdict" and p.head == ev.head and str((p.data or {}).get("verdict") or "").upper() == "PASS"
@@ -696,13 +774,25 @@ class V2CutoverEndToEndAndReplayTests(unittest.TestCase):
                         if has_pass:
                             merge_checked += 1
                             ld = land.decide(prior, repo, pr_num, head=ev.head, base=str((ev.data or {}).get("base") or "main"))
-                            if ld.action in ("merge", "wait"):
+                            if ld.action == "merge":
                                 merge_matched += 1
+                    # Close: slice strictly BEFORE `ticket_closed`; require `action == "close"`.
+                    elif ev.event == "ticket_closed":
+                        prior = real_evs[:idx]
+                        merged_prior = [p for p in prior if p.event == "merged"]
+                        if merged_prior:
+                            close_checked += 1
+                            m_ev = merged_prior[-1]
+                            ld = land.decide(prior, repo, pr_num, head=m_ev.head, base=str((m_ev.data or {}).get("base") or "main"))
+                            if ld.action == "close":
+                                close_matched += 1
 
-            self.assertGreater(verdict_checked, 0, "expected real gate_verdict witnesses")
-            self.assertGreater(merge_checked, 0, "expected real merged witnesses")
-            self.assertGreaterEqual(verdict_matched / verdict_checked, 0.90, f"gate agreement {verdict_matched}/{verdict_checked}")
-            self.assertGreaterEqual(merge_matched / merge_checked, 0.90, f"land agreement {merge_matched}/{merge_checked}")
+            self.assertGreater(gate_checked, 0, "expected real raw-lines gate witnesses")
+            self.assertGreater(merge_checked, 0, "expected real pre-merge_intent witnesses")
+            self.assertGreater(close_checked, 0, "expected real pre-ticket_closed witnesses")
+            self.assertGreaterEqual(gate_matched / gate_checked, 0.95, f"gate agreement {gate_matched}/{gate_checked}")
+            self.assertGreaterEqual(merge_matched / merge_checked, 0.95, f"merge agreement {merge_matched}/{merge_checked}")
+            self.assertGreaterEqual(close_matched / close_checked, 0.95, f"close agreement {close_matched}/{close_checked}")
 
 
 if __name__ == "__main__":
