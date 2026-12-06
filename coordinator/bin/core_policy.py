@@ -621,7 +621,8 @@ CLOSING_URL = re.compile(r"^[ \t]*:?[ \t]*https?://github\.com/([A-Za-z0-9_.-]+/
 _PR_REF_NUMBER, _PR_REF_OPEN = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)"), re.compile(r"^[ \t]*:?[ \t]*$")
 _PR_REF_SEPARATOR, _EMPTY_LEFT = re.compile(r"^[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]*)?|(?:and|&)[ \t]*)?$"), re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
 _TILDE_BLOCK, _UNCLOSED_TICK, _HTML_COMMENT = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)"), re.compile(r"(?ms)^`{3,}.*\Z"), re.compile(r"(?s)<!--.*?-->")
-SIZE_EXCLUDED_PREFIXES, STRICT_SIZE_REPOS = ("evidence/", "docs/", "evals/harbor/tasks/"), frozenset()  # Shyam 2026-12-06: the mac-ops size cap is lifted; size is guidance in every repo
+SIZE_EXCLUDED_PREFIXES: tuple[str, ...] = ("evidence/", "docs/", "evals/harbor/tasks/")
+STRICT_SIZE_REPOS: frozenset[str] = frozenset()  # Shyam 2026-12-06: the mac-ops size cap is lifted; size is guidance in every repo
 RECUT_LINES, PARTIAL_MIN_LINES, DELETION_ONLY_UNWIRE_MAX = 300, 200, 150
 def _heading_body(text: str, heading: re.Match[str]) -> str:
     return re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]").split(text[heading.end():], 1)[0].strip()
