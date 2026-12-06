@@ -5493,7 +5493,10 @@ def gate_candidates(config, rounds=None):
     if receipt_only and not only and "pulls" not in config:
         for repo, (prs, error) in pulls.items():
             if error:
-                raise error
+                # One repo's failed listing (a transient GitHub error) skips that repo for this pass, not every repo
+                # (tick alert 2026-12-06 15:50Z: an openscan listing failure stopped gatekeep for all repos).
+                print(stamped(f"defer {repo}: open pull requests unreadable ({error})"), file=sys.stderr)
+                continue
             for pr in prs:
                 try:
                     yield from gate_candidates({**config, "pulls": {repo: ([pr], None)}}, rounds)
