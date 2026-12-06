@@ -43,146 +43,31 @@ from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
+from typing import TYPE_CHECKING
+
+_BIN_DIR = str(Path(__file__).resolve().parent)
+if _BIN_DIR not in sys.path: sys.path.insert(0, _BIN_DIR)
+if TYPE_CHECKING: import core_gh_cli, core_store
+elif __package__: from . import core_gh_cli, core_store
+else: import core_gh_cli, core_store
 import journal
-
-# The core calls the callers should leave in reserve. Below this floor an
-# optional read is skipped: the board keeps moving on what it already read
-# instead of spending the last calls and stalling every caller at once.
-DEFAULT_FLOOR = 1500
-# A repeated list read is served from the cache for this long. It is short
-# on purpose: a new pull request or a moved label shows within two minutes,
-# and no read that decides a merge is cached at all.
-LIST_TTL = 120
-# A read that names its command may come from the cache, a read that names
-# one object may not. `view` and a `repos/.../pulls/<n>` path are the head
-# reads a merge decision uses.
-# The reads the cache may serve, named one by one. A verb alone is not
-# enough: `gh auth status --show-token` is a `status` read that prints a
-# token, so it must never reach the disk cache. A command that is not in
-# this set is not cached, whatever its verb.
-# The complete collection routes the cache may serve. A route is matched in
-# full, so a single object is never cached whatever its last segment is:
-# `repos/o/r/pulls/7` is a pull and `repos/o/r/git/ref/heads/releases` is a
-# ref to a branch named releases, and neither is a list.
-COLLECTION_ROUTES = (
-    r"repos/[^/]+/[^/]+/(?:issues|pulls|commits|branches|tags|releases|labels"
-    r"|milestones|events|contributors|collaborators|forks|stargazers"
-    r"|subscribers|topics|environments|deployments|comments|statuses"
-    r"|check-runs|actions/runs|actions/workflows)",
-    r"repos/[^/]+/[^/]+/(?:issues|pulls)/\d+/(?:comments|events|labels|timeline"
-    r"|files|reviews|commits|statuses|check-runs|requested_reviewers)",
-    r"repos/[^/]+/[^/]+/commits/[^/]+/(?:statuses|check-runs|comments)",
-    r"search/(?:issues|repositories|users|commits|code|topics)",
-    r"(?:orgs|users)/[^/]+/(?:repos|members|teams|events|followers)",
-)
-# A read that names only full commit SHAs returns the same bytes forever, so
-# it is kept for IMMUTABLE_TTL instead of LIST_TTL. A route that names a
-# branch or a tag is never here: `compare/main...<sha>` moves with `main`.
-IMMUTABLE_TTL = 30 * 24 * 3600
-SHA = r"[0-9a-f]{40}"
-IMMUTABLE_ROUTES = (
-    (rf"repos/[^/]+/[^/]+/git/trees/{SHA}", ("", "recursive=1")),
-    (rf"repos/[^/]+/[^/]+/compare/{SHA}\.\.\.{SHA}", ("",)),
-    (r"repos/[^/]+/[^/]+/contents/[^?]+", (f"ref={SHA}",)),
-)
-READ_COMMANDS = (
-    ("pr", "list"),
-    ("issue", "list"),
-    ("label", "list"),
-    ("repo", "list"),
-    ("release", "list"),
-    ("run", "list"),
-    ("workflow", "list"),
-    ("cache", "list"),
-    ("gist", "list"),
-    ("project", "list"),
-    ("org", "list"),
-    ("search", "search"),
-)
-# A command that prints a credential is never cached, whatever its verb.
-CREDENTIAL_FLAGS = ("--show-token",)
-CACHEABLE_COMMANDS = tuple(verb for _group, verb in READ_COMMANDS)
-# The commands that take a subcommand, such as `gh pr list`. The verb is the
-# word after the group, not the first word, so `gh pr list` and `gh issue
-# list` are list reads and are cacheable like `gh label list`.
-GROUPS = ("pr", "issue", "repo", "label", "release", "run", "workflow", "gist",
-          "cache", "auth", "secret", "variable", "ruleset", "project", "org",
-          "codespace", "extension", "api", "search")
-# GitHub counts a search against its own bucket (30 requests a minute), not
-# against the 5000 core calls an hour. A report that calls it a core call
-# overstates the core usage.
-SEARCH = "search"
-CORE = "core"
-GRAPHQL = "graphql"
-# A command that is not one of these is `other`: it is named as such and is
-# never counted as a core call.
-REST_GROUPS = ("run", "workflow", "cache", "release", "secret", "variable",
-               "ruleset", "gist", "codespace", "attestation",
-               "ssh-key", "gpg-key", "auth")
-# `gh repo` is a mixed command: its list and view are answered over GraphQL,
-# its write commands over REST. A command this code does not know is `other`,
-# never a guessed core call.
-REPO_GRAPHQL_VERBS = ("list", "view")
-REPO_REST_VERBS = ("clone", "create", "fork", "delete", "edit", "archive",
-                   "rename", "sync", "set-default")
-GRAPHQL_GROUPS = ("pr", "issue", "project", "label", "org")
-# The `gh api` flags that take a value, so the endpoint can be found and the
-# method can be read without mistaking a value for the endpoint.
-VALUE_FLAGS = ("-X", "--method", "-H", "--header", "-f", "-F", "--field",
-               "--raw-field", "--input", "-q", "--jq", "-t", "--template",
-               "--cache", "--hostname")
-BODY_FLAGS = ("-f", "-F", "--field", "--raw-field", "--input")
-# The flags this code understands. A cluster it does not know, such as
-# `-iXPOST`, may hide a method or a body, so such a command is never cached.
-KNOWN_FLAGS = ("-X", "--method", "-H", "--header", "-f", "-F", "--field",
-               "--raw-field", "--input", "-q", "--jq", "-t", "--template",
-               "--cache", "--hostname", "--paginate", "--slurp", "--include",
-               "-i", "--silent", "--verbose", "-v", "--raw", "--graphql",
-               "-p", "--preview")
-# The flags that format the output. With one of these, a page is not a JSON
-# value any more, so the page count has to come from the response headers.
-# `--silent` prints no body at all, so a paginated read with it cannot be
-# counted from its output either.
-OUTPUT_FILTER_FLAGS = ("-q", "--jq", "-t", "--template", "--silent", "--verbose")
-
-
-def tokens(argv):
-    """Return (flag, value) for the command's own words.
-
-    A value can look exactly like a flag: `--template '-XGET'` carries the
-    text `-XGET`, which is not a method. Pairing each value flag with its
-    value is what tells a flag from its value."""
-    words = [str(word) for word in (argv or [])[1:]]
-    paired, index = [], 0
-    while index < len(words):
-        word = words[index]
-        if word in VALUE_FLAGS and index + 1 < len(words):
-            paired.append((word, words[index + 1]))
-            index += 2
-            continue
-        paired.append((word, None))
-        index += 1
-    return paired
-
-
-def significant(argv):
-    """Return the command's own words, without the values of value flags."""
-    return [word for word, _value in tokens(argv)]
-
-
-def has_body(argv):
-    """True when the command carries a request body, so it is a write.
-
-    `gh` accepts the value attached (`--raw-field=name=value`, `-fname=value`)
-    or as the next word; both are the same POST, and neither may be cached."""
-    for word in significant(argv):
-        if word in BODY_FLAGS:
-            return True
-        if word.startswith("--field=") or word.startswith("--raw-field=") or word.startswith("--input="):
-            return True
-        if len(word) > 2 and word.startswith(("-f", "-F")):
-            return True
-    return False
+DEFAULT_FLOOR, LIST_TTL = 1500, 120
+COLLECTION_ROUTES, IMMUTABLE_TTL, SHA, IMMUTABLE_ROUTES, SINGLE_OBJECT_ROUTES = (
+    core_gh_cli.COLLECTION_ROUTES, core_gh_cli.IMMUTABLE_TTL, core_gh_cli.SHA, core_gh_cli.IMMUTABLE_ROUTES, core_gh_cli.SINGLE_OBJECT_ROUTES)
+READ_COMMANDS, CREDENTIAL_FLAGS, CACHEABLE_COMMANDS, GROUPS = (
+    core_gh_cli.READ_COMMANDS, core_gh_cli.CREDENTIAL_FLAGS, core_gh_cli.CACHEABLE_COMMANDS, core_gh_cli.GROUPS)
+SEARCH, CORE, GRAPHQL, REST_GROUPS, REPO_GRAPHQL_VERBS, REPO_REST_VERBS, GRAPHQL_GROUPS = (
+    core_gh_cli.SEARCH, core_gh_cli.CORE, core_gh_cli.GRAPHQL, core_gh_cli.REST_GROUPS, core_gh_cli.REPO_GRAPHQL_VERBS, core_gh_cli.REPO_REST_VERBS, core_gh_cli.GRAPHQL_GROUPS)
+VALUE_FLAGS, BODY_FLAGS, KNOWN_FLAGS, OUTPUT_FILTER_FLAGS, _HEADER_CANDIDATE, _GITHUB_HEADER = (
+    core_gh_cli.VALUE_FLAGS, core_gh_cli.BODY_FLAGS, core_gh_cli.KNOWN_FLAGS, core_gh_cli.OUTPUT_FILTER_FLAGS, core_gh_cli._HEADER_CANDIDATE, core_gh_cli._GITHUB_HEADER)
+tokens, significant, has_body, _gh, verb, endpoint, graphql_operation, route = (
+    core_gh_cli.tokens, core_gh_cli.significant, core_gh_cli.has_body, core_gh_cli._is_gh, core_gh_cli.verb, core_gh_cli.endpoint, core_gh_cli.graphql_operation, core_gh_cli.route)
+unknown_short_flag, method, resource, has_flag, paginated, include_requested, immutable, filtered = (
+    core_gh_cli.unknown_short_flag, core_gh_cli.method, core_gh_cli.resource, core_gh_cli.has_flag, core_gh_cli.paginated, core_gh_cli.include_requested, core_gh_cli.immutable, core_gh_cli.filtered)
+_split_headers, _status, _last_status, _per_page, _header_blocks, status_lines, strip_headers = (
+    core_gh_cli._split_headers, core_gh_cli._status, core_gh_cli._last_status, core_gh_cli._per_page, core_gh_cli._header_blocks, core_gh_cli.status_lines, core_gh_cli.strip_headers)
+requests, _failed_request, settle, pages_unknown, classify = (
+    core_gh_cli.requests, core_gh_cli._failed_request, core_gh_cli.settle, core_gh_cli.pages_unknown, core_gh_cli.classify)
 CACHE_ON = "COORDINATOR_GH_CACHE"
 CACHE_DIR = Path(os.environ.get("COORDINATOR_GH_CACHE_DIR",
                                 os.path.expanduser("~/.cache/coordinator/gh")))
@@ -266,186 +151,6 @@ def cache_enabled():
     return os.environ.get(CACHE_ON, "") in ("1", "on", "true", "yes")
 
 
-def _gh(argv):
-    return bool(argv) and os.path.basename(str(argv[0])) == "gh"
-
-
-def verb(argv):
-    """Return the command's verb, such as `list` in `gh issue list`."""
-    words = [str(word) for word in argv[1:]]
-    if not words:
-        return ""
-    if words[0] in (SEARCH, "api"):
-        return words[0]
-    if words[0] in GROUPS and len(words) > 1:
-        return words[1]
-    return words[0]
-
-
-def endpoint(argv):
-    """Return the `gh api` endpoint, or "" when the command names none."""
-    words = [str(word) for word in argv[1:]]
-    if not words or words[0] != "api":
-        return ""
-    skip = False
-    for word in words[1:]:
-        if skip:
-            skip = False
-            continue
-        if word in VALUE_FLAGS:
-            skip = True
-            continue
-        if word.startswith("-"):
-            continue
-        return word
-    return ""
-
-
-def graphql_operation(argv):
-    """Return the operation name in a `gh api graphql` query, or ""."""
-    words = [str(word) for word in argv[1:]]
-    for index, word in enumerate(words[:-1]):
-        if word in BODY_FLAGS and words[index + 1].startswith("query="):
-            match = re.search(r"\b(?:query|mutation)\s+(\w+)", words[index + 1])
-            return match.group(1) if match else ""
-    return ""
-
-
-def route(argv):
-    """Return the command's endpoint with owner, repo, numbers and SHAs as `*`."""
-    words = [str(word) for word in argv[1:]]
-    if not words:
-        return ""
-    if words[0] != "api":
-        return " ".join(words[:2]) if words[0] in GROUPS and len(words) > 1 else words[0]
-    path = endpoint(argv).lstrip("/").split("?", 1)[0]
-    segments = path.split("/")
-    for index in range(len(segments)):
-        redact = (segments[index].isdigit()
-                  or re.fullmatch(r"[0-9a-f]{7,40}", segments[index]) is not None
-                  or (index in (1, 2) and segments[0] == "repos")
-                  or (index == 1 and segments[0] in ("orgs", "users")))
-        if redact:
-            segments[index] = "*"
-    template = "/".join(segments)
-    operation = graphql_operation(argv) if template == GRAPHQL else ""
-    return f"{template} {operation}" if operation else template
-
-
-def unknown_short_flag(argv):
-    """True when a short flag cluster may hide a method or a body.
-
-    `-iXPOST` carries a method inside the cluster. A cluster this code does
-    not understand, and that holds an `X`, `f` or `F`, could be a write, so
-    it is never cached."""
-    for word in [str(token) for token in (argv or [])[1:]]:
-        if not word.startswith("-") or word.startswith("--"):
-            continue
-        if word in KNOWN_FLAGS:
-            continue
-        if any(letter in word[1:] for letter in ("X", "f", "F")):
-            return True
-    return False
-
-
-def method(argv):
-    """Return the HTTP method `gh api` will use, as GitHub counts it.
-
-    `gh api` reads unless a method is named or a field is given; a field
-    without a method is a POST, and `-X GET` overrides a field. The method
-    may be attached to another short flag, as in `-iXPOST`."""
-    # `gh` uses the last method flag, so a repeated flag is read the same
-    # way here. Reading only the first would call `-X GET -X POST` a read.
-    named = None
-    for word, value in tokens(argv):
-        if word.startswith("--method="):
-            named = word.split("=", 1)[1]
-        elif word in ("-X", "--method"):
-            named = value if value is not None else ""
-        elif word.startswith("-") and not word.startswith("--") and "X" in word[1:]:
-            # A combined short cluster such as `-iXPOST`: the method is the
-            # text after X.
-            named = word.split("X", 1)[1] or ""
-        elif word.startswith("-X") and len(word) > 2:
-            named = word[2:].lstrip("=")
-    if named is not None:
-        return named.strip().upper()
-    if has_body(argv):
-        return "POST"
-    return "GET"
-
-
-def resource(argv):
-    """Return the GitHub quota a command spends.
-
-    The quota is read from the endpoint or the command, not from the first
-    word: `gh api search/issues` spends the search bucket, `gh run list`
-    spends core calls on the Actions REST API, and `gh pr list` spends the
-    GraphQL bucket. A command that is named in neither list is `other`."""
-    words = [str(word) for word in argv[1:]]
-    if not words:
-        return CORE
-    if words[0] == SEARCH:
-        return SEARCH
-    if words[0] == "api":
-        path = endpoint(argv).lstrip("/")
-        # Only the leading endpoint decides: `repos/acme/search/issues` is a
-        # core read of a repository named search.
-        if path.split("/", 1)[0] == SEARCH:
-            return SEARCH
-        # Only the parsed endpoint decides. `--jq graphql` is a filter
-        # value on a REST read, not a GraphQL request.
-        if path == GRAPHQL:
-            return GRAPHQL
-        return CORE
-    if words[0] == "repo":
-        subcommand = verb(argv)
-        if subcommand in REPO_GRAPHQL_VERBS:
-            return GRAPHQL
-        return CORE if subcommand in REPO_REST_VERBS else "other"
-    if words[0] in REST_GROUPS:
-        return CORE
-    if words[0] in ("issue", "pr"):
-        # A mixed group: list and view are GraphQL, but a write such as
-        # `gh issue comment` can post through REST. Its quota is not known
-        # here, so it is reported as `other` rather than counted as a
-        # GraphQL call it may not have made.
-        return GRAPHQL if verb(argv) in ("list", "view", "status") else "other"
-    if words[0] in GRAPHQL_GROUPS:
-        return GRAPHQL
-    return "other"
-
-
-def has_flag(argv, name, short=None):
-    """True when a boolean flag is set, whatever spelling `gh` accepted.
-
-    `--paginate` and `--paginate=true` are the same flag, and a caller may
-    use either; `=false` is not set."""
-    def enabled(value):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-
-    for word in [str(token) for token in (argv or [])[1:]]:
-        if word == name:
-            return True
-        if word.startswith(name + "=") and enabled(word.split("=", 1)[1]):
-            return True
-        if short:
-            if word == short:
-                return True
-            # A short alias takes an explicit value too: `-i=true`, `-w=true`.
-            if word.startswith(short + "=") and enabled(word.split("=", 1)[1]):
-                return True
-    return False
-
-
-def paginated(argv):
-    return has_flag(argv, "--paginate")
-
-
-def include_requested(argv):
-    return has_flag(argv, "--include", "-i")
-
-
 def cacheable(argv):
     """True when a repeated read of this command may be served from cache."""
     if not _gh(argv) or not cache_enabled():
@@ -491,22 +196,6 @@ def cacheable(argv):
     # `repos/o/r/git/ref/heads/main?per_page=1` is never answered from the
     # cache after the branch or the pull moves.
     return any(re.fullmatch(route, clean) for route in COLLECTION_ROUTES)
-
-
-def immutable(argv):
-    """True when this api GET names only full commit SHAs, so it never changes."""
-    path = endpoint(argv)
-    if not path or method(argv) != "GET":
-        return False
-    route, _, query = path.lstrip("/").partition("?")
-    return any(re.fullmatch(pattern, route.rstrip("/")) and any(re.fullmatch(q, query) for q in queries)
-               for pattern, queries in IMMUTABLE_ROUTES)
-
-
-SINGLE_OBJECT_ROUTES = (
-    r"repos/[^/]+/[^/]+/(?:issues|pulls)/\d+",
-    r"repos/[^/]+/[^/]+/git/ref/.+",
-)
 
 
 def single_object(argv):
@@ -570,28 +259,10 @@ def _read_etag(argv):
 
 
 def _atomic_write(path, text):
-    """Write one file with a temporary name of this writer's own.
-
-    Two callers may refresh the same key at once. A shared `.tmp` path lets
-    one rename the file while the other is still writing it, so the entry
-    can hold a partial write. Every writer takes its own temporary file and
-    the rename stays atomic."""
+    """Write one file atomically, returning True on success and False on OSError."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = tempfile.NamedTemporaryFile("w", dir=str(path.parent),
-                                             prefix=path.name + ".", suffix=".tmp",
-                                             delete=False)
-        try:
-            with handle:
-                handle.write(text)
-            os.replace(handle.name, path)
-            return True
-        except OSError:
-            try:
-                os.unlink(handle.name)
-            except OSError:
-                pass
-            return False
+        core_store.atomic_write_text(path, text)
+        return True
     except OSError:
         return False
 
@@ -599,30 +270,6 @@ def _atomic_write(path, text):
 def _write_etag(argv, etag, stdout):
     _atomic_write(_etag_path(argv),
                   json.dumps({"etag": etag, "stdout": stdout}))
-
-
-def _split_headers(text):
-    """Return (headers, body) for the output of `gh api --include`."""
-    match = re.search(r"\r?\n\r?\n", text)
-    if not match:
-        return "", text
-    return text[:match.start()], text[match.end():]
-
-
-def _status(headers):
-    """Return the status code of the last response in an `--include` output.
-
-    Only the status line counts. The body of a 200 can hold the number 304,
-    and an error message can too, so a search for "304" anywhere in the
-    output would answer an old body to a fresh read."""
-    codes = re.findall(r"(?m)^HTTP/[\d.]+\s+(\d{3})", headers or "")
-    return int(codes[-1]) if codes else None
-
-
-def _per_page(argv):
-    """Return the page size the endpoint asks for, or GitHub's default."""
-    match = re.search(r"[?&]per_page=(\d+)", endpoint(argv))
-    return int(match.group(1)) if match else 30
 
 
 def _one_page(argv, body, etag):
@@ -856,206 +503,9 @@ def store(argv, stdout):
                             "stdout": stdout}))
 
 
-def filtered(argv):
-    """True when the command formats its output, so pages are not JSON."""
-    if has_flag(argv, "--silent") or has_flag(argv, "--verbose"):
-        return True
-    for word in significant(argv):
-        if word in OUTPUT_FILTER_FLAGS:
-            return True
-        if word.startswith(("--jq=", "--template=", "-q=")):
-            return True
-        # The short flags also take their value attached, as `-q.[].name`
-        # and `-t{{.name}}`.
-        if len(word) > 2 and word.startswith(("-q", "-t")):
-            return True
-    return False
-
-
-# A real response block is a status line followed by at least one header
-# line and a blank line. The header line is what tells a block apart from a
-# body that happens to start with text such as `HTTP/1.1 200 OK`, which is
-# user data and must be neither counted nor removed.
-_HEADER_CANDIDATE = re.compile(
-    r"(?m)^HTTP/[\d.]+\s+\d{3}[^\n]*\n(?:[^:\n]+:[^\n]*\n)*\n")
-# A real gh response block carries a GitHub or rate-limit header. That is
-# what tells it apart from a body that prints a header-shaped block itself,
-# which is user data and must be neither counted nor removed.
-_GITHUB_HEADER = re.compile(r"(?im)^(?:x-github-|x-ratelimit-)")
-
-
-def _header_blocks(text):
-    return [match for match in _HEADER_CANDIDATE.finditer(text or "")
-            if _GITHUB_HEADER.search(match.group(0))]
-
-
-def status_lines(text):
-    """Return how many response blocks an `--include` output holds.
-
-    One block is one request, whatever the output formatting did to the
-    body, so this is the page count before formatting. A header block only
-    counts when it carries a header line, so body text is not a page."""
-    return len(_header_blocks(text))
-
-
-def strip_headers(text):
-    """Remove every real `--include` header block, keeping the bodies.
-
-    Only a block with a header line is removed, so a body that begins with
-    `HTTP/1.1 200 OK` and a blank line survives in the caller's output."""
-    text = text or ""
-    kept, position = [], 0
-    for block in _header_blocks(text):
-        kept.append(text[position:block.start()])
-        position = block.end()
-    kept.append(text[position:])
-    return "".join(kept)
-
-
-def requests(argv, stdout, floor=True):
-    """Return the number of GitHub requests one command made.
-
-    A paginated read makes one request per page. With `--slurp` the pages
-    are the elements of one JSON array; without it they are the JSON values
-    written one after another. A read that is not paginated is one request.
-    """
-    if not _gh(argv):
-        return 0
-    words = significant(argv)
-    if not paginated(argv) or not words or words[0] != "api":
-        # Only an api read prints pages we can count. A search read counts
-        # its pages the same way, whatever quota it spends.
-        return 1 if floor else 0
-    if has_flag(argv, "--slurp"):
-        # gh writes the pages as one JSON array here, so the pages are its
-        # elements and not one value.
-        try:
-            pages = json.loads((stdout or "").strip() or "[]")
-        except ValueError:
-            pages = None
-        if isinstance(pages, list):
-            return max(1, len(pages)) if floor else len(pages)
-        # A short read can print fewer pages than `--slurp` expects, so the
-        # text is counted page by page below.
-    decoder = json.JSONDecoder()
-    text = (stdout or "").strip()
-    count, index = 0, 0
-    while index < len(text):
-        try:
-            _, end = decoder.raw_decode(text, index)
-        except ValueError:
-            break
-        count += 1
-        index = end
-        while index < len(text) and text[index].isspace():
-            index += 1
-    return max(1, count) if floor else count
-
-
 def prepare(argv):
-    """Return (command to run, headers_counted) for one read.
-
-    The gateway never adds `--include` itself. A formatted paginated read
-    prints text the caller controls, and no amount of header-shaped text in
-    it can be told apart from a real response header, so counting from that
-    output would either miscount or delete the caller's own words. Such a
-    read is counted as the one request it starts with; the caller's output
-    is returned exactly as gh wrote it. A caller that asks for `--include`
-    itself still gets its headers counted, because then the output is what
-    it asked for."""
+    """Return (command to run, headers_counted) for one read."""
     return list(argv), False
-
-
-def settle(argv, stdout, headers_counted, failed=False):
-    """Return (body, count) for one read that has already run.
-
-    A paginated read that failed part way still made the request that
-    failed, so that request is counted too: the pages it printed are the
-    ones that succeeded."""
-    stdout = stdout or ""
-    if headers_counted:
-        pages = status_lines(stdout)
-        return (strip_headers(stdout),
-                max(1, pages + _failed_request(argv, failed, pages, True, stdout)))
-    # Unreachable today: the gateway never adds the header flag. Kept so a
-    # caller that adds it itself is handled by the branch below.
-    if paginated(argv):
-        # The rule follows the output shape, not the quota bucket: a filtered
-        # search read prints the caller's text just as a core read does.
-        has_include = include_requested(argv)
-        if filtered(argv):
-            # A filtered body is the caller's text. It cannot be counted by
-            # parsing (the text may print anything) and it is not counted by
-            # a replay (that spends quota, can double-charge, and would send
-            # a write twice if the method were ever misread). So the read is
-            # one invocation with an unknown page count, and the report
-            # labels the totals it feeds as lower bounds.
-            return stdout, 1
-        if has_include:
-            # Unfiltered pages are JSON, so a header block is a real one.
-            pages = status_lines(stdout)
-            return stdout, max(1, pages + _failed_request(argv, failed, pages, True, stdout))
-
-    # Nothing here ever re-runs the command. A replay could send a write
-    # twice, and a second pagination would spend quota to learn a count.
-    # A formatted read is measured as the one invocation it is, and the row
-    # says its page count is unknown rather than guessing.
-    pages = requests(argv, stdout, floor=False)
-    if filtered(argv) and paginated(argv):
-        # The formatted output is not a page list: one page of ten issues
-        # with `--jq '.[].number'` prints ten numbers, and the JSON reader
-        # would call those ten pages. One invocation, one row.
-        return stdout, 1 + _failed_request(argv, failed, pages)
-    return stdout, max(1, pages + _failed_request(argv, failed, pages))
-
-
-def _last_status(text):
-    """Return the last HTTP status in a header-carrying output, or None."""
-    codes = re.findall(r"(?m)^HTTP/[\d.]+\s+(\d{3})", text or "")
-    return int(codes[-1]) if codes else None
-
-
-def _failed_request(argv, failed, pages, header_blocks=False, stdout=""):
-    """One extra request when a paginated core read stopped on an error.
-
-    `pages` is the number of pages already counted from the output. Only
-    when a page got through: a read whose first request failed made exactly
-    one attempt, and counting the failure as well would log two."""
-    if not (failed and paginated(argv) and resource(argv) == CORE):
-        return 0
-    if header_blocks:
-        # A failed response that printed its own header block is already in
-        # the block count. When no error block was printed, the attempt is
-        # still missing, so it is added here.
-        status = _last_status(stdout)
-        return 0 if status is not None and status >= 400 else 1
-    return 1 if pages else 0
-
-
-def pages_unknown(argv):
-    """True when a read's page count cannot be known.
-
-    A CLI command such as `gh run list --limit 200` fetches as many pages as
-    it needs without `--paginate`, so one invocation is not one request.
-    Only `gh api` is counted exactly from its own output.
-
-    A formatted paginated read prints the caller's text, so neither the
-    body nor a replay can tell how many pages it took. The row says so
-    instead of pretending to a number."""
-    if not _gh(argv):
-        return False
-    words = significant(argv)
-    if words and words[0] != "api":
-        return True
-    if paginated(argv) and filtered(argv):
-        return True
-    if (paginated(argv) and not has_flag(argv, "--slurp")
-            and not include_requested(argv)):
-        # Without slurp the pages arrive as several JSON values, but gh may
-        # also hand back one array for several pages. The boundaries are not
-        # visible, so the count is a lower bound.
-        return True
-    return False
 
 
 def record(argv, count=1, caller_name=None, via=None, free=None):
@@ -1305,17 +755,6 @@ def run(argv, timeout=60, stdin=None, limit=None, fresh=False, caller_name=None)
         store(argv, body)
     return subprocess.CompletedProcess(argv, result.returncode, body,
                                        getattr(result, "stderr", "") or "")
-
-
-def classify(stderr):
-    text = stderr.lower()
-    if "rate limit" in text or "secondary rate" in text or "abuse" in text or ("403" in text and "limit" in text):
-        return "rate_limit"
-    if "401" in text or "bad credentials" in text or "gh auth login" in text or "not logged in" in text or "authentication" in text or "requires authentication" in text:
-        return "auth"
-    if "error connecting" in text or "no such host" in text or "dial tcp" in text or "network" in text or "timeout" in text or "tls" in text or "connection" in text:
-        return "offline"
-    return "error"
 
 
 def run_text(args, *, timeout, stdin=None, optional=False, fresh=False):
