@@ -26,7 +26,7 @@ Ran 1 test in 0.000s
 FAILED (errors=1)
 ```
 
-## 2. Green run on branch `mo2115-v2-ask`
+## 2. Green run on branch `mo2115-v2-ask` (after self-review fixes)
 
 Command:
 ```
@@ -38,43 +38,38 @@ Output (exit 0):
 test_stdlib_only_and_zero_io (tests.test_v2_ask_proof.V2AskConstraintsTests) ... ok
 test_bad_inputs_unknown_shapes_and_partial_failure (tests.test_v2_ask_proof.V2AskPolicyTests) ... ok
 test_dedup_once_per_decision_and_board_routing (tests.test_v2_ask_proof.V2AskPolicyTests) ... ok
-test_mid_wait_state_changes_answered_expired_and_moot (tests.test_v2_ask_proof.V2AskPolicyTests) ... ok
-test_multi_value_repos_and_journal_state_interop (tests.test_v2_ask_proof.V2AskPolicyTests) ... ok
+test_mid_wait_state_changes_deadline_precedence_and_edge_lifecycle (tests.test_v2_ask_proof.V2AskPolicyTests) ... ok
+test_multi_value_repos_and_journal_state_contract (tests.test_v2_ask_proof.V2AskPolicyTests) ... ok
 test_replay_2026_12_02_and_2026_12_03_collapses_old_duplicates (tests.test_v2_ask_proof.V2AskReplayRealJournalTests) ... ok
-test_replay_2026_12_05_real_decisions_and_no_duplicates (tests.test_v2_ask_proof.V2AskReplayRealJournalTests) ... ok
+test_replay_2026_12_05_and_cumulative_reconciled_with_legacy (tests.test_v2_ask_proof.V2AskReplayRealJournalTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 7 tests in 0.834s
+Ran 7 tests in 1.812s
 
 OK
 ```
 
 ## 3. Real Journal Replay (`events-2026-12.jsonl`)
 
-Source: `~/.local/state/coordinator/journal/events-2026-12.jsonl` (`40,111` rows parsed with `0` unknown shapes).
+Source: `~/.local/state/coordinator/journal/events-2026-12.jsonl` (`40,111+` rows parsed with `0` unknown shapes).
 
-### 2026-12-05 Real Decisions vs Old Harness (excluding unisolated selftest window `05:18:45Z..05:19:10Z`)
+### Single-day `2026-12-05` (`[2026-12-05T00:00:00Z, 2026-12-06T00:00:00Z)`, excluding unisolated selftest leak `05:18:45Z..05:19:10Z`)
 
-- **Open Shyam (`decisions.json`) cards at EOD `2026-12-05` (`6` cards, `0` duplicates, `0` operational noise)**:
-  - `partial:shyamsivakumar/alpha-agent#726` (PR `#731`)
-  - `partial:shyamsivakumar/alpha-agent#740` (PR `#756`)
-  - `partial:shyamsivakumar/alpha-agent#749` (PR `#761`)
-  - `partial:shyamsivakumar/alpha-agent#762` (PR `#763`)
-  - `partial:shyamsivakumar/tunerise#166` (PR `#167`)
-  - `round-cap:shyamsivakumar/alpha-agent#759` (legacy `design-note-shyamsivakumar-alpha-agent-759`)
-- **Open Owner (`mac-ops-owner.json`) cards at EOD `2026-12-05` (`5` cards; collapsed `10` duplicate per-PR cards and withdrew `5` moot cards)**:
-  - `partial:shyamsivakumar/mac-ops#1911` (`prs=(1922, 1924)` -> 1 card instead of 2 duplicates)
-  - `partial:shyamsivakumar/mac-ops#1912` (`prs=(1930, 1934)` -> 1 card instead of 2 duplicates)
-  - `merged-unreviewed:shyamsivakumar/mac-ops#1911` (`prs=(1916, 1919, 1923)` -> 1 card instead of 3 duplicates)
-  - `merged-unreviewed:shyamsivakumar/mac-ops#1912` (`prs=(1917, 1928, 1929, 1931, 1932, 1933, 1935)` -> 1 card instead of 7 duplicates)
-  - `merged-unreviewed:shyamsivakumar/mac-ops#1914` (`prs=(1921,)`)
-- **Withdrawn before EOD `2026-12-05` (`13` decisions)**:
-  - `partial:shyamsivakumar/mac-ops#1910` (`moot_ticket_closed` at `21:49:33Z`; old harness leaked it)
-  - `merged-unreviewed:shyamsivakumar/mac-ops#1910` (`moot_ticket_closed` at `21:49:33Z`; old harness queued 3 separate cards)
-  - `merged-unreviewed:shyamsivakumar/mac-ops#1913` (`moot_ticket_closed` at `23:47:19Z`)
-  - `round-cap:shyamsivakumar/alpha-agent#731`, `#756` (waived & merged), `#751` (`moot_gate_pass`)
-  - `round-cap:shyamsivakumar/mac-ops#1887`, `#1895`, `#1896`, `#1898` (`healed`)
-- **Operational/non-decision alarms excluded**: `factory-overnight-stall` (7x), `factory-zero-merge` (3x), `factory-watchdog` (2x), `tick-dead` (4x), `harness-watchdog-stale`, `learner-fast-speed` (4x + 4 `board_cli` duplicates, `kind: info`), `herdr-build-MO-*` (3x), `proof-MO-*` (3x).
+- Reconstructed legacy board + queue union: **`28`** open items -> **100% (`28 / 28`, `0` unexplained)** reconciled against `ask.cards`:
+  - **`21`** matched directly into `ask.cards`'s **`11`** canonical open cards (`10` duplicate per-PR cards collapsed, `0` invented cards without legacy raises):
+    - `decisions` board (`6` cards): `partial:shyamsivakumar/alpha-agent#{726,740,749,762}`, `partial:shyamsivakumar/tunerise#166`, `round-cap:shyamsivakumar/alpha-agent#759`
+    - `owner` board (`5` cards): `partial:shyamsivakumar/mac-ops#1911` (`prs=(1922, 1924)`), `partial:shyamsivakumar/mac-ops#1912` (`prs=(1930, 1934)`), `merged-unreviewed:shyamsivakumar/mac-ops#1911` (`prs=(1916, 1919, 1923)`), `merged-unreviewed:shyamsivakumar/mac-ops#1912` (`prs=(1917, 1928, 1929, 1931, 1932, 1933, 1935)`), `merged-unreviewed:shyamsivakumar/mac-ops#1914` (`prs=(1921,)`)
+  - **`5`** withdrawn as `moot_ticket_closed` (`partial-mac-ops-1910-1925`, `lane-merged-unreviewed-MO-{1915,1918,1926}` when `#1910` closed at `21:49:33Z`; `lane-merged-unreviewed-MO-1920` when `#1913` closed at `23:47:19Z`)
+  - **`2`** operational/info alarms excluded (`harness-watchdog-stale`, `learner-fast-speed`)
+
+### Cumulative `2026-12-01`..`2026-12-05` (`ts < 2026-12-06T00:00:00Z`, `36,326` real rows)
+
+- Reconstructed legacy board + queue union: **`266`** open items -> **100% (`266 / 266`, `0` unexplained)** reconciled against `ask.cards`:
+  - **`56`** matched directly into `ask.cards` open cards
+  - **`13`** operational/info alarms excluded
+  - **`24`** (`12` `close-check-*` + `lane-close-failed-*` pairs) suppressed at raise as `already_moot_ticket_closed`
+  - **`173`** withdrawn (`63` `expired`, `58` `moot_merged`, `51` `moot_ticket_closed`, `1` `healed`)
+- Additional domain-derived cards (`123`: `109` historical `mac-ops` `path=harness` merges lacking legacy `ticket_closed` + `14` historical `round_cap` PRs closed unmerged without legacy `pr_closed`) reflect the documented legacy-harness missing-closure-event gap (`#2109` / PR `#2123`).
 
 ### Multi-day Comparison (`2026-12-01`..`2026-12-05`)
 

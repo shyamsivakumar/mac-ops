@@ -47,7 +47,8 @@ _CAT_ALIASES: Mapping[str, str] = MappingProxyType(
 _MERGED_EVS = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 _TICKET_CLOSED_EVS = frozenset(("ticket_closed", "issue_already_closed", "ticket_abandoned"))
 _VERDICT_EVS = frozenset(("gate_verdict", "gate", "review"))
-_HEAD_TRACK_EVS = frozenset(("pr_opened", "pr_updated", "gate_queued", "gate_verdict", "gate", "review", "merge_held", "merge_hold"))
+_HEAD_AUTHORITATIVE_EVS = frozenset(("pr_opened", "pr_updated"))
+_HEAD_TRACK_EVS = frozenset(("pr_opened", "pr_updated", "gate_queued", "gate_verdict", "gate", "review", "merge_held", "merge_hold", "round_cap"))
 _KNOWN_EVENTS: frozenset[str] = frozenset((
     "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
     "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed "
@@ -76,7 +77,8 @@ _KNOWN_EVENTS: frozenset[str] = frozenset((
 
 def _finite(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)): return None
-    f = float(val)
+    try: f = float(val)
+    except OverflowError: return None
     return f if math.isfinite(f) else None
 
 def _nonempty(val: Any) -> str | None:
@@ -87,8 +89,8 @@ def _nonempty(val: Any) -> str | None:
 def _pos_int(val: Any, *, allow_digits: bool = False) -> tuple[int | None, bool]:
     if val is None: return None, True
     if isinstance(val, bool): return None, False
-    if isinstance(val, int): return (val, True) if val > 0 else (None, False)
-    if allow_digits and isinstance(val, str) and val.isascii() and val.isdigit():
+    if isinstance(val, int): return (val, True) if 0 < val <= 10**18 else (None, False)
+    if allow_digits and isinstance(val, str) and len(val) <= 18 and val.isascii() and val.isdigit():
         num = int(val)
         return (num, True) if num > 0 else (None, False)
     return None, False
@@ -97,6 +99,10 @@ def _norm_cat(raw: Any) -> str | None:
     if (txt := _nonempty(raw)) is None: return None
     norm = re.sub(r"[\s-]+", "_", txt.lower())
     return _CAT_ALIASES.get(norm, norm)
+
+def _safe_cat(raw: Any, fallback: str = "action") -> str:
+    cat = _norm_cat(raw)
+    return cat if cat in _IRREVERSIBLE_CATS else fallback
 
 def _norm_options(raw: Any) -> tuple[tuple[str, ...] | None, bool]:
     if raw is None: return (), True
@@ -218,25 +224,36 @@ def _canonical_subject(raw_id: str, repos: _RepoIndex, pr_to_ticket: Mapping[tup
     return raw_id, {}
 
 
+def _is_eligible_subject(raw_id: str) -> bool:
+    return bool(raw_id) and _OP_ALARM_RE.fullmatch(raw_id) is None
+
+
+def _valid_deadline(val: Any) -> tuple[float | None, bool]:
+    if val is None: return None, True
+    f = _finite(val)
+    return (f, True) if f is not None and f > 0 else (None, False)
+
+
 def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], dict[str, Any], str | None]:
     if not isinstance(raw, Mapping): return None, {}, {}, "not_a_mapping"
     if (ev := _nonempty(raw.get("event"))) is None: return None, {}, {}, "missing_event"
     ts = 0.0 if raw.get("ts") is None else _finite(raw.get("ts"))
-    if ts is None: return ev, {}, {}, "bad_ts"
+    if ts is None or ts < 0: return ev, {}, {}, "bad_ts"
     raw_data = raw.get("data")
     if raw_data is not None and not isinstance(raw_data, Mapping): return ev, {}, {}, "bad_data"
     d: Mapping[str, Any] = raw_data or {}
     if ev not in _KNOWN_EVENTS: return ev, d, {}, "unknown_event"
     item = raw.get("item")
     if isinstance(item, bool) or (item is not None and not isinstance(item, (int, str))): return ev, d, {}, "bad_item"
-    repo, head = raw.get("repo"), raw.get("head")
+    repo, head, actor = raw.get("repo"), raw.get("head"), raw.get("actor")
     if repo is not None and not isinstance(repo, str): return ev, d, {}, "bad_repo"
     if head is not None and not isinstance(head, str): return ev, d, {}, "bad_head"
     pr, pr_ok = _pos_int(raw.get("pr"))
     tk, tk_ok = _pos_int(raw.get("ticket"), allow_digits=True)
     if not pr_ok or not tk_ok: return ev, d, {}, "bad_target_id"
     meta = {"ts": ts, "repo": repo or None, "pr": pr, "ticket": tk, "head": head or None,
-            "item": item, "kind": raw.get("kind") if isinstance(raw.get("kind"), str) else None}
+            "item": item, "actor": actor if isinstance(actor, str) else None,
+            "kind": raw.get("kind") if isinstance(raw.get("kind"), str) else None}
     if ev in ("merge_held", "merge_hold", "round_cap", "gate_cap_waived", "round_cap_extended") and (not meta["repo"] or pr is None):
         return ev, d, meta, "missing_required_fields"
     if ev in ("partial_merged", "close_failed") and (not meta["repo"] or tk is None): return ev, d, meta, "missing_required_fields"
@@ -245,15 +262,25 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], dict[str, Any
         if not isinstance(d.get("verb"), str) or d["verb"] not in ("raise", "remove", "patch") or _nonempty(d.get("id")) is None:
             return ev, d, meta, "bad_board_cli"
         if "card" in d and d["card"] is not None and not isinstance(d["card"], Mapping): return ev, d, meta, "bad_board_cli"
+        if isinstance(cd := d.get("card"), Mapping):
+            if ("deadline" in cd and not _valid_deadline(cd["deadline"])[1]) or ("options" in cd and not _norm_options(cd["options"])[1]):
+                return ev, d, meta, "bad_board_cli"
     if ev in ("approval_wait_started", "approval_wait_ended") and _nonempty(d.get("wait_id") or (item if isinstance(item, str) else None)) is None:
         return ev, d, meta, "missing_wait_id"
     if ev == "decision":
         if _nonempty(d.get("subject")) is None or _nonempty(d.get("answer")) is None: return ev, d, meta, "bad_decision_payload"
-    elif ev in ("decision_answered", "decision_cleared", "decision_expired", "decision_queue_cleared"):
+    elif ev == "decision_answered":
+        if _nonempty(d.get("subject") or (item if isinstance(item, str) else None)) is None: return ev, d, meta, "missing_subject"
+        raw_ans = d.get("answer")
+        if raw_ans is not None:
+            if _nonempty(raw_ans) is None: return ev, d, meta, "bad_decision_payload"
+        elif meta["actor"] != "coordq":
+            return ev, d, meta, "bad_decision_payload"
+    elif ev in ("decision_cleared", "decision_expired", "decision_queue_cleared"):
         if _nonempty(d.get("subject") or (item if isinstance(item, str) else None)) is None: return ev, d, meta, "missing_subject"
     elif ev in ("decision_queued", "decision_raised"):
         if _nonempty(d.get("subject") or (item if isinstance(item, str) else None)) is None: return ev, d, meta, "missing_subject"
-        if ("deadline" in d and d["deadline"] is not None and (_finite(d["deadline"]) is None or float(d["deadline"]) <= 0)) or (
+        if ("deadline" in d and not _valid_deadline(d["deadline"])[1]) or (
             "title" in d and d["title"] is not None and not isinstance(d["title"], str)
         ) or ("default" in d and d["default"] is not None and not isinstance(d["default"], str)) or (
             "options" in d and not _norm_options(d.get("options"))[1]
@@ -290,23 +317,44 @@ class _Tracker:
         self.repos = repos
         self.open_cards: dict[str, dict[str, Any]] = {}
         self.settled: dict[str, tuple[str, float]] = {}
+        self.recorded_raises: set[str] = set()
+        self.recorded_answers: set[str] = set()
         self.withdrawn: list[Withdrawal] = []
         self.deduped: list[dict[str, Any]] = []
         self.pr_to_ticket: dict[tuple[str, int], int] = {}
         self.closed_tickets: set[tuple[str, int]] = set()
         self.settled_prs: set[tuple[str, int]] = set()
         self.pr_head: dict[tuple[str, int], str] = {}
+        self.pr_heads_seen: dict[tuple[str, int], set[str]] = {}
         self.head_verdict: dict[tuple[str, int, str], str] = {}
         self.partial_prs: set[tuple[str, int]] = set()
+
+    def expire_due(self, at_ts: float) -> None:
+        """Expire any open card whose deadline <= at_ts in deadline order."""
+        due = [
+            (float(rec["deadline"]), cid)
+            for cid, rec in self.open_cards.items()
+            if rec.get("deadline") is not None and rec.get("default") and at_ts >= float(rec["deadline"])
+        ]
+        due.sort()
+        for dl, cid in due:
+            if (rec := self.open_cards.get(cid)) is not None:
+                self.withdraw(cid, "expired", dl, answer=rec["default"], by="default", remember_settled=True)
 
     def _merge_pr_fallback(self, prefix: str, repo: str, pr: int, tk: int) -> None:
         old_cid, new_cid = f"{prefix}:{repo}#pr-{pr}", f"{prefix}:{repo}#{tk}"
         if old_cid in self.settled and new_cid not in self.settled:
             self.settled[new_cid] = self.settled[old_cid]
+        if old_cid in self.recorded_raises:
+            self.recorded_raises.discard(old_cid); self.recorded_raises.add(new_cid)
+        if old_cid in self.recorded_answers:
+            self.recorded_answers.add(new_cid)
         if old_cid not in self.open_cards: return
         old = self.open_cards.pop(old_cid)
         if (repo, tk) in self.closed_tickets:
             self.withdrawn.append(Withdrawal(new_cid, "moot_ticket_closed", old["since_ts"])); return
+        if new_cid in self.settled and self.settled[new_cid][0] in ("answered", "cleared", "expired"):
+            self.deduped.append({"id": new_cid, "legacy_id": old_cid, "reason": f"already_{self.settled[new_cid][0]}"}); return
         if new_cid in self.open_cards: self._absorb(self.open_cards[new_cid], old, "duplicate_ticket_coalesce")
         else: old["id"], old["ticket"] = new_cid, tk; self.open_cards[new_cid] = old
 
@@ -317,6 +365,8 @@ class _Tracker:
         if src.get("head"): dst["head"] = src["head"]
         for lid in list(src.get("legacy_ids") or ()) + ([src["legacy_id"]] if src.get("legacy_id") else []):
             if lid and lid != dst["id"] and lid not in dst["legacy_ids"]: dst["legacy_ids"].append(lid)
+        if src.get("alarm_contributors"): dst["alarm_contributors"].update(src["alarm_contributors"])
+        if src.get("alarm_contributor"): dst["alarm_contributors"].add(src["alarm_contributor"])
         for fld in ("title", "why", "default", "deadline", "options", "reason"):
             if src.get(fld) and (not dst.get(fld) or (fld in ("deadline", "options", "title", "why") and src.get("_explicit_copy"))):
                 dst[fld] = src[fld]
@@ -325,35 +375,59 @@ class _Tracker:
                       pr: int | None = None, head: str | None = None, title: str | None = None, why: str | None = None,
                       group: str | None = None, default: str | None = None, deadline: float | None = None,
                       options: tuple[str, ...] = (), owner: str | None = None, legacy_id: str | None = None,
-                      reason: str | None = None, reopen: bool = False) -> None:
+                      reason: str | None = None, reopen: bool = False, alarm_contributor: str | None = None,
+                      recorded_raise: bool = False) -> None:
         is_tk = cat in ("partial_ticket", "close_failed") or cid.startswith("merged-unreviewed:")
         if is_tk and repo and tk is not None and (repo, tk) in self.closed_tickets:
             self.deduped.append({"id": cid, "legacy_id": legacy_id, "reason": "already_moot_ticket_closed"}); return
         if not is_tk and cat in ("merge_hold", "round_cap") and repo and pr is not None and (repo, pr) in self.settled_prs:
             self.deduped.append({"id": cid, "legacy_id": legacy_id, "reason": "already_moot_pr_settled"}); return
-        if cid in self.settled and not reopen and self.settled[cid][0] in ("answered", "cleared", "expired"):
-            self.deduped.append({"id": cid, "legacy_id": legacy_id, "reason": f"already_{self.settled[cid][0]}"}); return
+        if cid in self.settled:
+            s_rsn = self.settled[cid][0]
+            if reopen:
+                self.settled.pop(cid, None); self.recorded_raises.discard(cid); self.recorded_answers.discard(cid)
+            elif s_rsn in ("answered", "cleared", "expired"):
+                self.deduped.append({"id": cid, "legacy_id": legacy_id, "reason": f"already_{s_rsn}"}); return
+        if recorded_raise: self.recorded_raises.add(cid)
         if cid in self.open_cards:
             self._absorb(self.open_cards[cid], {
                 "pr": pr, "prs": [pr] if pr is not None else [], "head": head, "legacy_id": legacy_id, "title": title,
-                "why": why, "default": default, "deadline": deadline, "options": options, "reason": reason, "_explicit_copy": bool(title or why),
+                "why": why, "default": default, "deadline": deadline, "options": options, "reason": reason,
+                "alarm_contributor": alarm_contributor, "_explicit_copy": bool(title or why),
             }, "duplicate_open")
             return
         board, resolved_owner = _board_and_owner(cid, repo, owner, legacy_id)
         self.open_cards[cid] = {
-            "id": cid, "category": cat, "board": board, "owner": resolved_owner, "group": group or "Coordinator",
+            "id": cid, "category": _safe_cat(cat), "board": board, "owner": resolved_owner, "group": group or "Coordinator",
             "repo": repo, "ticket": tk, "pr": pr, "prs": [pr] if pr is not None else [], "head": head,
             "title": title, "why": why, "default": default, "deadline": deadline, "options": options,
-            "legacy_ids": [legacy_id] if legacy_id and legacy_id != cid else [], "reason": reason, "since_ts": ts,
+            "legacy_ids": [legacy_id] if legacy_id and legacy_id != cid else [],
+            "alarm_contributors": {alarm_contributor} if alarm_contributor else set(),
+            "reason": reason, "since_ts": ts,
         }
 
     def withdraw(self, cid: str, reason: str, ts: float, *, answer: str | None = None, by: str | None = None,
-                 remember_settled: bool = False, clear_settled: bool = False) -> None:
-        if clear_settled: self.settled.pop(cid, None)
-        if remember_settled: self.settled[cid] = (reason, ts)
+                 remember_settled: bool = False, clear_settled: bool = False, recorded_answer: bool = False) -> None:
+        if clear_settled:
+            self.settled.pop(cid, None); self.recorded_raises.discard(cid); self.recorded_answers.discard(cid)
+        already_expired = cid in self.settled and self.settled[cid][0] == "expired"
+        if remember_settled and not already_expired: self.settled[cid] = (reason, ts)
+        if recorded_answer and (not already_expired or by == "default"): self.recorded_answers.add(cid)
         if cid in self.open_cards:
-            self.open_cards.pop(cid)
+            self.open_cards.pop(cid); self.recorded_raises.discard(cid)
             self.withdrawn.append(Withdrawal(cid, reason, ts, answer=answer, by=by))
+
+    def withdraw_alarm(self, cid: str, aid: str, reason: str, ts: float, *, pr: int | None = None) -> None:
+        rec = self.open_cards.get(cid)
+        if rec is None: return
+        contribs: set[str] = rec["alarm_contributors"]
+        if aid in contribs:
+            contribs.discard(aid)
+            if aid in rec["legacy_ids"]: rec["legacy_ids"].remove(aid)
+            if pr is not None and pr in rec["prs"] and len(rec["prs"]) > 1:
+                rec["prs"] = [p for p in rec["prs"] if p != pr]
+            if contribs: return
+        self.withdraw(cid, reason, ts)
 
     def withdraw_pr(self, repo: str, pr: int, reason: str, ts: float) -> None:
         for prefix in ("merge-hold", "round-cap"): self.withdraw(f"{prefix}:{repo}#{pr}", reason, ts)
@@ -368,10 +442,7 @@ class _Tracker:
                 self.withdraw(cid, reason, ts)
 
     def finalize(self, now: float | None, board_filter: str | None, unk: list[dict[str, Any]]) -> AskState:
-        if now is not None:
-            for cid, rec in list(self.open_cards.items()):
-                if (dl := rec.get("deadline")) is not None and now >= dl and rec.get("default"):
-                    self.withdraw(cid, "expired", now, answer=rec["default"], by="default", remember_settled=True)
+        if now is not None: self.expire_due(now)
         built: list[Card] = []; ev_out: list[dict[str, Any]] = []
         for cid in sorted(self.open_cards, key=lambda k: (self.open_cards[k]["since_ts"], k)):
             r = self.open_cards[cid]
@@ -382,9 +453,10 @@ class _Tracker:
                         head=r["head"], default=r["default"], deadline=r["deadline"], options=tuple(r["options"] or ()),
                         legacy_ids=tuple(r["legacy_ids"]), since_ts=r["since_ts"])
             if board_filter is None or card.board == board_filter:
-                built.append(card); ev_out.append(raise_event(card, ts=r["since_ts"]))
+                built.append(card)
+                if cid not in self.recorded_raises: ev_out.append(raise_event(card, ts=r["since_ts"]))
         for w in self.withdrawn:
-            if w.reason in ("answered", "expired") and w.answer is not None:
+            if w.reason in ("answered", "expired") and w.answer is not None and w.id not in self.recorded_answers:
                 ev_out.append(answer_event(w.id, w.answer, by=w.by or ("default" if w.reason == "expired" else "shyam"), source="ask", ts=w.ts))
         by_b = MappingProxyType({"decisions": tuple(c for c in built if c.board == "decisions"), "owner": tuple(c for c in built if c.board == "owner")})
         return AskState(tuple(built), by_b, tuple(self.withdrawn), tuple(self.deduped), tuple(ev_out), tuple(unk))
@@ -398,22 +470,31 @@ def _apply_events(events: Iterable[Any], repos: _RepoIndex, now: float | None,
         if err is not None or ev is None:
             unk.append({"index": idx, "event": ev, "reason": err}); continue
         ts, repo, pr, tk, head, item, kind = m["ts"], m["repo"], m["pr"], m["ticket"], m["head"], m["item"], m["kind"]
+        if ts > 0: tr.expire_due(ts)
         if repo and pr is not None and tk is not None:
             tr.pr_to_ticket[(repo, pr)] = tk
             tr._merge_pr_fallback("close-failed", repo, pr, tk)
             tr._merge_pr_fallback("merged-unreviewed", repo, pr, tk)
         if repo and pr is not None and head and ev in _HEAD_TRACK_EVS:
-            if (prev_h := tr.pr_head.get((repo, pr))) and prev_h != head:
-                mh_cid = f"merge-hold:{repo}#{pr}"
-                if mh_cid in tr.open_cards and tr.open_cards[mh_cid].get("head") == prev_h:
-                    tr.withdraw(mh_cid, "moot_head_changed", ts, clear_settled=True)
-                else: tr.settled.pop(mh_cid, None)
-            tr.pr_head[(repo, pr)] = head
+            seen = tr.pr_heads_seen.setdefault((repo, pr), set())
+            prev_h = tr.pr_head.get((repo, pr))
+            if head not in seen or ev in _HEAD_AUTHORITATIVE_EVS:
+                if prev_h and prev_h != head:
+                    mh_cid = f"merge-hold:{repo}#{pr}"
+                    if mh_cid in tr.open_cards and tr.open_cards[mh_cid].get("head") == prev_h:
+                        tr.withdraw(mh_cid, "moot_head_changed", ts, clear_settled=True)
+                    else: tr.settled.pop(mh_cid, None)
+                tr.pr_head[(repo, pr)] = head; seen.add(head)
         if ev in _VERDICT_EVS and kind != "prereview" and repo and pr is not None:
             v = d["verdict"].upper() if isinstance(d.get("verdict"), str) else ""
             if head and v: tr.head_verdict[(repo, pr, head)] = v
-            if v == "PASS": tr.withdraw(f"round-cap:{repo}#{pr}", "moot_gate_pass", ts, clear_settled=True)
-            elif v == "SPLIT":
+            cur_h = tr.pr_head.get((repo, pr))
+            if v == "PASS":
+                rc_cid = f"round-cap:{repo}#{pr}"
+                rc_card = tr.open_cards.get(rc_cid)
+                if rc_card is not None and (not head or not rc_card.get("head") or rc_card["head"] == head or head == cur_h):
+                    tr.withdraw(rc_cid, "moot_gate_pass", ts, clear_settled=True)
+            elif v == "SPLIT" and (not head or not cur_h or head == cur_h):
                 tr.open_or_dedup(f"merge-hold:{repo}#{pr}", cat="merge_hold", ts=ts, repo=repo, tk=tk, pr=pr, head=head,
                                  default="hold", options=("merge", "hold", "close"), reason="split")
         elif ev in _MERGED_EVS and repo and pr is not None:
@@ -455,21 +536,25 @@ def _apply_events(events: Iterable[Any], repos: _RepoIndex, now: float | None,
             tr.withdraw(f"promote-click:{exp}", "moot_experiment_settled", ts)
         elif ev in ("decision_queued", "decision_raised"):
             subj = _nonempty(d.get("subject") or (item if isinstance(item, str) else None)); assert subj is not None
+            if not _is_eligible_subject(subj): continue
             cid, hint = _canonical_subject(subj, repos, tr.pr_to_ticket)
             opts, _ = _norm_options(d.get("options"))
-            cat = hint.get("category") or _norm_cat(d.get("category") or kind) or "action"
+            cat = hint.get("category") or _safe_cat(d.get("category") or kind)
             tr.open_or_dedup(cid, cat=cat, ts=ts, repo=repo or hint.get("repo"), tk=tk if tk is not None else hint.get("ticket"),
                              pr=pr if pr is not None else hint.get("pr"), head=head, title=_nonempty(d.get("title")), why=_nonempty(d.get("why")),
                              group=_nonempty(d.get("group")), default=_nonempty(d.get("default")) or hint.get("default"),
                              deadline=_finite(d.get("deadline")), options=opts or (), owner=_nonempty(d.get("owner")),
-                             legacy_id=subj, reason=hint.get("reason"), reopen=bool(d.get("reopen")))
+                             legacy_id=subj, reason=hint.get("reason"), reopen=bool(d.get("reopen")),
+                             recorded_raise=(ev == "decision_raised"))
         elif ev in ("decision", "decision_answered", "decision_cleared", "decision_expired", "decision_queue_cleared"):
             subj = _nonempty(d.get("subject") or (item if isinstance(item, str) else None)); assert subj is not None
             cid, _ = _canonical_subject(subj, repos, tr.pr_to_ticket)
             rsn = "answered" if ev in ("decision", "decision_answered") else ("expired" if ev == "decision_expired" else "cleared")
-            tr.withdraw(cid, rsn, ts, answer=_nonempty(d.get("answer")), by=_nonempty(d.get("by")), remember_settled=True)
+            tr.withdraw(cid, rsn, ts, answer=_nonempty(d.get("answer")), by=_nonempty(d.get("by")),
+                        remember_settled=True, recorded_answer=(ev in ("decision", "decision_answered")))
         elif ev == "approval_wait_started":
             wid = _nonempty(d.get("wait_id") or (item if isinstance(item, str) else None)); assert wid is not None
+            if not _is_eligible_subject(wid): continue
             cid, hint = _canonical_subject(wid, repos, tr.pr_to_ticket)
             tr.open_or_dedup(cid, cat=hint.get("category") or "approval", ts=ts, repo=hint.get("repo"), tk=hint.get("ticket"),
                              pr=hint.get("pr"), title=_nonempty(d.get("title")) or f"Approval needed: {wid}",
@@ -477,35 +562,42 @@ def _apply_events(events: Iterable[Any], repos: _RepoIndex, now: float | None,
                              options=("approve", "hold", "close"), owner=_nonempty(d.get("owner")) or "shyam", legacy_id=wid)
         elif ev == "approval_wait_ended":
             wid = _nonempty(d.get("wait_id") or (item if isinstance(item, str) else None)); assert wid is not None
-            tr.withdraw(_canonical_subject(wid, repos, tr.pr_to_ticket)[0], "answered", ts, remember_settled=True)
+            tr.withdraw(_canonical_subject(wid, repos, tr.pr_to_ticket)[0], "answered", ts, remember_settled=True, recorded_answer=True)
         elif ev in ("alarm_raised", "alarm_withdrawn"):
             aid = _nonempty(d.get("alarm")); assert aid is not None
-            if _OP_ALARM_RE.fullmatch(aid) is not None: continue
+            if not _is_eligible_subject(aid): continue
             cid, hint = _canonical_subject(aid, repos, tr.pr_to_ticket)
-            if ev == "alarm_withdrawn": tr.withdraw(cid, _nonempty(d.get("reason")) or "healed", ts)
+            if ev == "alarm_withdrawn": tr.withdraw_alarm(cid, aid, _nonempty(d.get("reason")) or "healed", ts, pr=hint.get("pr"))
             elif hint:
                 tr.open_or_dedup(cid, cat=hint["category"], ts=ts, repo=hint.get("repo"), tk=hint.get("ticket"), pr=hint.get("pr"),
-                                 group=_nonempty(d.get("group")), default=hint.get("default"), legacy_id=aid, reason=hint.get("reason"))
+                                 group=_nonempty(d.get("group")), default=hint.get("default"), legacy_id=aid, reason=hint.get("reason"),
+                                 alarm_contributor=aid)
         elif ev == "board_cli":
             verb, aid = d["verb"], _nonempty(d.get("id")); assert aid is not None
-            if _OP_ALARM_RE.fullmatch(aid) is not None: continue
+            if not _is_eligible_subject(aid): continue
             card_d: Mapping[str, Any] = d["card"] if isinstance(d.get("card"), Mapping) else {}
             cid, hint = _canonical_subject(aid, repos, tr.pr_to_ticket)
             if verb == "remove": tr.withdraw(cid, "cleared", ts, remember_settled=True)
             elif verb == "raise" and str(card_d.get("kind") or "").lower() != "info":
-                opts, opts_ok = _norm_options(card_d.get("options"))
-                if not opts_ok: unk.append({"index": idx, "event": ev, "reason": "bad_board_cli"}); continue
-                tr.open_or_dedup(cid, cat=hint.get("category") or "action", ts=ts, repo=hint.get("repo"), tk=hint.get("ticket"),
-                                 pr=hint.get("pr"), title=_nonempty(card_d.get("title")), why=_nonempty(card_d.get("why")),
+                opts, _ = _norm_options(card_d.get("options"))
+                dl, _ = _valid_deadline(card_d.get("deadline"))
+                reopen_cli = cid in tr.settled and tr.settled[cid][0] == "cleared"
+                tr.open_or_dedup(cid, cat=hint.get("category") or _safe_cat(card_d.get("category")), ts=ts,
+                                 repo=hint.get("repo"), tk=hint.get("ticket"), pr=hint.get("pr"),
+                                 title=_nonempty(card_d.get("title")), why=_nonempty(card_d.get("why")),
                                  group=_nonempty(card_d.get("group")), default=_nonempty(card_d.get("default")) or hint.get("default"),
-                                 options=opts or (), owner=_nonempty(card_d.get("owner")), legacy_id=aid)
+                                 deadline=dl, options=opts or (), owner=_nonempty(card_d.get("owner")),
+                                 legacy_id=aid, reopen=reopen_cli)
             elif verb == "patch" and cid in tr.open_cards:
-                if "options" in card_d:
-                    opts, opts_ok = _norm_options(card_d.get("options"))
-                    if not opts_ok: unk.append({"index": idx, "event": ev, "reason": "bad_board_cli"}); continue
-                    tr.open_cards[cid]["options"] = opts or ()
+                if str(card_d.get("kind") or "").lower() == "info":
+                    tr.withdraw(cid, "changed_to_info", ts); continue
+                rec = tr.open_cards[cid]
+                if "options" in card_d: rec["options"] = _norm_options(card_d.get("options"))[0] or ()
+                if "deadline" in card_d: rec["deadline"] = _valid_deadline(card_d.get("deadline"))[0]
+                if (new_owner := _nonempty(card_d.get("owner"))) is not None:
+                    rec["board"], rec["owner"] = _board_and_owner(cid, rec.get("repo"), new_owner, aid)
                 for fld in ("title", "why", "group", "default"):
-                    if (val := _nonempty(card_d.get(fld))) is not None: tr.open_cards[cid][fld] = val
+                    if (val := _nonempty(card_d.get(fld))) is not None: rec[fld] = val
     return tr.finalize(now, board_filter, unk)
 
 
@@ -534,12 +626,13 @@ def _apply_journal_state(st: Any, repos: _RepoIndex, now: float | None, board_fi
             tr.open_or_dedup(f"round-cap:{repo}#{pr}", cat="round_cap", ts=ts, repo=repo, tk=tk, pr=pr, head=head,
                              default="hold", options=("waive cap", "re-cut", "close"))
     for subj, dv in (getattr(st, "decisions", {}) or {}).items():
-        if not isinstance(subj, str) or not subj.strip() or _OP_ALARM_RE.fullmatch(subj) is not None: continue
+        if not isinstance(subj, str) or not _is_eligible_subject(subj.strip()): continue
         cid, hint = _canonical_subject(subj, repos, tr.pr_to_ticket)
         status = getattr(dv, "status", "pending")
         if status in ("answered", "cleared", "expired"):
             tr.withdraw(cid, status, float(getattr(dv, "resolved_ts", 0.0) or 0.0),
-                        answer=getattr(dv, "answer", None), by=getattr(dv, "by", None), remember_settled=True)
+                        answer=getattr(dv, "answer", None), by=getattr(dv, "by", None),
+                        remember_settled=True, recorded_answer=(status == "answered"))
         elif status == "pending":
             tr.open_or_dedup(cid, cat=hint.get("category") or "action", ts=float(getattr(dv, "since_ts", 0.0) or 0.0),
                              repo=hint.get("repo"), tk=hint.get("ticket"), pr=hint.get("pr"), title=getattr(dv, "title", None),
@@ -552,13 +645,14 @@ def raise_event(card: Card | Mapping[str, Any], *, actor: str = "ask", ts: float
     """Build a pure FR8 `decision_raised` event dict (no I/O)."""
     cid, ts_num = (_nonempty(card["id"]) if isinstance(card, Mapping) else None), _finite(ts)
     if cid is None or ts_num is None or ts_num < 0: raise ValueError("valid card id and non-negative finite ts required")
-    data: dict[str, Any] = {"subject": cid, "category": card.get("category") or "action", "board": card.get("board") or "decisions",
+    cat = _safe_cat(card.get("category"))
+    data: dict[str, Any] = {"subject": cid, "category": cat, "board": card.get("board") or "decisions",
                             "owner": card.get("owner") or "shyam", "title": card.get("title") or cid, "why": card.get("why") or ""}
     for fld in ("default", "deadline"):
         if card.get(fld) is not None: data[fld] = card[fld]
     if card.get("options"): data["options"] = list(card["options"])
     return {"v": 1, "ts": ts_num, "event": "decision_raised", "actor": actor, "repo": card.get("repo"), "ticket": card.get("ticket"),
-            "pr": card.get("pr"), "head": card.get("head"), "item": cid, "kind": data["category"], "data": data}
+            "pr": card.get("pr"), "head": card.get("head"), "item": cid, "kind": cat, "data": data}
 
 
 def answer_event(subject: str, answer: str, *, by: str = "shyam", source: str = "board", actor: str = "ask", ts: float = 0.0) -> dict[str, Any]:
