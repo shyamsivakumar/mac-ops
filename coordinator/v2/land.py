@@ -11,7 +11,7 @@ from coordinator.v2 import gate
 _FENCE, _JSON_BLOCK = re.compile(r"(?s)(?:```.*?```|~~~.*?~~~)"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 _PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
 _TITLE_TICKET = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
-_ZW_RE = re.compile(r"\b(?:zero[- ]witness(?:es)?|0\s+matched\s+cases?|0\s+replayed\s+records?|0\s+tests?\s+(?:executed|ran)|empty\s+sample)\b", re.I)
+_ZW_RE = re.compile(r"\b(?:zero[- ](?:\w+\s+)?witness(?:es)?|0\s+matched\s+cases?|0\s+replayed\s+records?|0\s+tests?\s+(?:executed|ran)|empty\s+sample)\b", re.I)
 _NON_FINDING_LINE = re.compile(r"(?i)^[ \t]*(?:#+[ \t]*|[-*][ \t]+)?\**[ \t]*(?:failure\s+paths?\s+(?:checked|tested)|acceptance\s+\d+\s*:\s*met\b|check\s+record:|prior\s+gate\s+findings:|deleted\s+test|(?:provides|check|verdict):)")
 _FINDING_HEAD, _FINDING_LINE = re.compile(r"(?i)^[ \t]*#+[ \t]*findings?\b"), re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?\**[ \t]*(?:f\d+\b|(?:\d+\.[ \t]+)?\**(?:critical|major|minor|findings?|zero[- ]witness\s+proof)\b|acceptance\s+\d+\s*:\s*unmet\b)")
 _CANT_START_RE = re.compile(r"(?i)template\s+sections|missing\s+type\s+label|needs\s+exactly\s+one|more\s+than\s+one|unknown\s+(?:type|stage|priority)|already\s+merged|cannot\s+start|keyProblems|not\s+templated")
