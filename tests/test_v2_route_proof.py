@@ -390,6 +390,79 @@ class V2RoutePolicyTests(unittest.TestCase):
         dec_c = route.pick({"events": [], "models": custom}, "standard")
         self.assertEqual(dec_c.entry_id, "c1")
 
+    def test_self_review_fixes_unhashable_kind_int_attempt_soft_exclude_and_immutable_catalog(self) -> None:
+        # 1. Unhashable kind in limit_learned records bad_limit_learned without raising TypeError
+        st_unh = route.fold([
+            {"ts": 100, "event": "limit_learned", "data": {"provider": "codex", "kind": []}},
+            {"ts": 101, "event": "limit_learned", "data": {"provider": "codex", "kind": {"a": 1}}},
+            {"ts": 102, "event": "provider_blocked", "data": {"provider": "cursor:default", "seconds": 300}},
+        ])
+        self.assertEqual([u["reason"] for u in st_unh.unknown], ["bad_limit_learned", "bad_limit_learned"])
+        self.assertIn("cursor:default", st_unh.limits)
+
+        # 2. Integer attempt IDs are authoritative on start and end (stale int attempt cannot close newer run)
+        st_int = route.fold([
+            {"ts": 100, "event": "attempt_started", "attempt": 7, "item": 10, "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
+            {"ts": 101, "event": "attempt_ended", "attempt": 7, "item": 10},
+            {"ts": 102, "event": "attempt_started", "attempt": 8, "item": 10, "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
+            {"ts": 103, "event": "attempt_ended", "attempt": 7, "item": 10},
+        ])
+        self.assertIn("8", st_int.open_runs)
+        self.assertNotIn("7", st_int.open_runs)
+        self.assertEqual(st_int.active_counts["antigravity:gemini-4-neon"], 1)
+
+        # 3. Soft exclude_vendors relaxes after availability check so healthy OpenAI beats blocked Anthropic
+        st_anth_blk = route.fold([
+            {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "anthropic-api:claude-opus-5-5", "error": "down"}},
+            {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "claudeAgent:claude-opus-5-5", "error": "down"}},
+        ])
+        dec_soft = route.pick(st_anth_blk, {"task_type": "review", "builder_vendor": "google", "exclude_vendors": ["openai"], "now": 200})
+        self.assertFalse(dec_soft.fallback)
+        self.assertEqual(dec_soft.vendor, "openai")
+        self.assertNotEqual(dec_soft.vendor, "google")
+
+        # 4. Folded catalog deeply snapshots and freezes caller-owned dicts and default entries (while keeping options)
+        caller_models = {
+            "build": [{
+                "id": "custom-sol",
+                "selection": {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", "value": "max"}]},
+                "vendor": "openai",
+                "leads": ["rca"],
+            }],
+        }
+        st_snap = route.fold([], models=caller_models)
+        caller_models["build"][0]["selection"]["model"] = "mutated-model"
+        caller_models["build"][0]["selection"]["options"][0]["value"] = "low"
+        caller_models["build"][0]["leads"].clear()
+        dec_snap = route.pick(st_snap, "rca")
+        self.assertEqual(dec_snap.selection["model"], "gpt-6.2-sol")
+        self.assertEqual(dec_snap.selection["options"], [{"id": "reasoningEffort", "value": "max"}])
+        with self.assertRaises(TypeError):
+            st_snap.models["build"][0]["selection"]["model"] = "nope"  # type: ignore[index]
+        st_def = route.fold([])
+        with self.assertRaises(TypeError):
+            st_def.models["build"][0]["selection"]["model"] = "nope"  # type: ignore[index]
+        # Default sol keeps options through freezing
+        st_no_neon = route.fold([{"ts": 100, "event": "provider_blocked", "data": {"provider": "antigravity:gemini-4-neon", "seconds": 3600}}])
+        dec_sol = route.pick(st_no_neon, {"task_type": "rca", "now": 110})
+        self.assertEqual(dec_sol.entry_id, "sol")
+        self.assertEqual(dec_sol.selection["options"], [{"id": "reasoningEffort", "value": "max"}])
+
+        # 5. Winning longer limit preserves its reason against a shorter rate_limit
+        st_reason = route.fold([
+            {"ts": 1000.0, "event": "provider_exhausted", "data": {"provider": "codex:gpt-6.2-sol", "reset_at": 5000.0, "reason": "reported_reset"}},
+            {"ts": 1100.0, "event": "provider_rate_limited", "data": {"provider": "codex:gpt-6.2-sol", "seconds": 180, "reason": "service_overloaded"}},
+        ])
+        lim_r = st_reason.limits["codex:gpt-6.2-sol"]
+        self.assertEqual((lim_r.kind, lim_r.until, lim_r.reason), ("exhausted", 5000.0, "reported_reset"))
+
+        # 6. Short positive reported retry delay (<= 180s) is honored instead of default 180s cooldown
+        sel = {"instanceId": "codex", "model": "gpt-6.2-astra"}
+        ev_30 = route.learn_refusal(sel, "Server requested 30s retry delay", now=1000.0)
+        assert ev_30 is not None and ev_30["data"]["kind"] == "rate_limit" and ev_30["data"]["seconds"] == 30.0
+        ev_0 = route.learn_refusal(sel, "Server requested 0s retry delay", now=1000.0)
+        assert ev_0 is not None and ev_0["data"]["kind"] == "rate_limit" and ev_0["data"]["seconds"] == 180.0
+
 
 class V2RouteFailurePathsTests(unittest.TestCase):
     def test_mid_wait_state_changes_attempt_authority_and_chunked_homomorphism(self) -> None:
