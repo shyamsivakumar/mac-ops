@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import datetime as dt
 import fcntl
+from graphlib import CycleError, TopologicalSorter
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -518,3 +521,98 @@ def find_claim_conflict(
             if any(claim_overlap(path, held) for path in wanted):
                 return held, row
     return None
+
+
+_Node = tuple[str, int]
+_Edge = tuple[_Node, _Node]
+_Nodes = Mapping[_Node, Mapping[str, Any]]
+
+def build_wait_graph(claims: Iterable[tuple[Any, Any]], cells: Iterable[tuple[Any, Any]], blocked_by: Iterable[tuple[Any, Any]], stacks: Iterable[tuple[Any, Any]]) -> dict[str, Any]:
+    """Build a v1 graph from four iterables of (waiting ticket, blocker) edges."""
+    return {"version": 1, "edges": set(chain(claims, cells, blocked_by, stacks))}
+
+def wait_graph_cycles(graph: Mapping[str, Any]) -> Iterator[tuple[Any, ...]]:
+    edges: dict[Any, set[Any]] = defaultdict(set)
+    reverse: dict[Any, set[Any]] = defaultdict(set)
+    for waiter, holder in sorted(graph["edges"]):
+        edges[waiter].add(holder)
+        reverse[holder].add(waiter)
+
+    def reachable(start: Any, links: Mapping[Any, set[Any]]) -> set[Any]:
+        seen: set[Any] = set()
+        pending: set[Any] = {start}
+        while pending:
+            node = pending.pop()
+            seen.add(node)
+            pending.update(links.get(node, set()) - seen)
+        return seen
+    while edges:
+        try:
+            TopologicalSorter(edges).prepare()
+            return
+        except CycleError as exc:
+            start = exc.args[1][0]
+        group = reachable(start, edges) & reachable(start, reverse)
+        yield tuple(sorted(group))
+        edges = {node: targets - group for node, targets in edges.items() if node not in group}
+
+def wait_blocked_edges(ticket: Mapping[str, Any], config: Mapping[str, Any], issues: _Nodes) -> Iterator[_Edge]:
+    keys: dict[tuple[str, str], _Node] = {(node[0], match[0]): node for node, issue in issues.items() if (match := ticket["TITLE_KEY"].match(issue["title"]))}
+    for (repo, number), issue in issues.items():
+        body, *_ = ticket["blocker_sections"](config, issue["body"] or "", (ticket["SECTION_NAME"],)) or [""]
+        if not body or body.splitlines()[0].strip().lower().rstrip(".:") in ("none", "n/a", "nil", "-"):
+            continue
+        qualified, bare = ticket["REPO_REF"], ticket["BARE_REF"]
+        local = qualified.sub(" ", body)
+        targets: list[_Node | None] = [(m[1].lower(), int(m[2])) for m in qualified.finditer(body)]
+        targets.extend((repo, int(m[1])) for m in bare.finditer(local))
+        if key := config["repos"][repo].get("key"):
+            targets.extend(keys.get((repo, word)) for word in re.findall(rf"\b{re.escape(key)}-\d+\b", local))
+        yield from (((repo, number), target) for target in targets if target is not None and target in issues)
+
+def wait_stack_edges(repo: str, pulls: Iterable[Mapping[str, Any]], held: _Nodes, rows: Iterable[Mapping[str, Any]]) -> Iterator[_Edge]:
+    refs: dict[int, tuple[_Node, str]] = {}
+    branches: dict[str, set[_Node]] = defaultdict(set)
+    for pr in pulls:
+        numbers = pr_ticket_refs(pr["title"], pr["body"], repo)
+        if len(numbers) == 1 and same_repo((pr["head"]["repo"] or {}).get("full_name"), repo):
+            node = repo, int(numbers[0])
+            refs[pr["number"]] = node, pr["base"]["ref"]
+            branches[pr["head"]["ref"]].add(node)
+    for node, base in refs.values():
+        if base != "main" and len(parents := branches[base]) == 1 and node not in parents:
+            yield node, next(iter(parents))
+    for row in rows:
+        if (isinstance(num := row.get("ticket"), int) and row["event"] == "stack_prepared"
+                and (node := (str(row.get("repo")).lower(), num)) in held and node[0] == repo
+                and all(child != node for child, _ in refs.values()) and held[node]["data"]["owner"].lower() == f"ticket:{repo}#{num}:a{row.get('attempt')}"):
+            parent, _ = refs.get(int(row["data"]["stackedOn"].split(":")[0]), (None, None))
+            if parent and parent != node:
+                yield node, parent
+
+def wait_claim_edges(ticket: Mapping[str, Any], waiting: _Nodes, held: _Nodes) -> Iterator[_Edge]:
+    for node, issue in waiting.items():
+        paths = claim_scope_paths(ticket["ticket_scope"](issue["body"] or ""))
+        for key, claim in held.items():
+            if node[0] == key[0] and any(claim_overlap(a, b) for a in paths for b in claim["data"]["files"]):
+                yield node, key
+
+def wait_cell_edges(ticket: Mapping[str, Any], waiting: _Nodes, held: _Nodes, acquired: Mapping[str, float], rows: Iterable[Mapping[str, Any]], now: float, window: float) -> Iterator[_Edge]:
+    deferrals: dict[_Node, Mapping[str, Any]] = {(str(r.get("repo")).lower(), r["ticket"]): r for r in rows if r["event"] in ("start_deferred", "ticket_started") and isinstance(r.get("ticket"), int)}
+    for node in waiting.keys() & deferrals.keys():
+        row = deferrals[node]
+        updated = ticket["iso_time"](waiting[node]["updated_at"])
+        if row["event"] == "start_deferred" and updated and updated.timestamp() + 1 <= row["ts"] and now - row["ts"] <= window:
+            for overlap in row["data"]["overlaps"]:
+                key: _Node = (node[0], overlap["ref"])
+                if overlap["path"].startswith("coupled cell ") and key in held and acquired[held[key]["data"]["claim_id"]] <= row["ts"]:
+                    yield node, key
+
+def wait_waiting_issues(issues: _Nodes, excluded: Iterable[_Node], hold_label: str) -> dict[_Node, Mapping[str, Any]]:
+    skip = set(excluded)
+    return {node: issue for node, issue in issues.items() if node not in skip and "stage:todo" in (names := {label["name"] for label in issue["labels"]}) and hold_label not in names}
+
+def wait_cycle_victim(group: Iterable[Any], claims: Iterable[tuple[Any, Any]], cells: Iterable[tuple[Any, Any]], held: Mapping[Any, Mapping[str, Any]], acquired: Mapping[str, float]) -> Any | None:
+    members = set(group)
+    candidates = {target for source, target in chain(claims, cells) if source in members and target in members}
+    return max(candidates, key=lambda node: (acquired[held[node]["data"]["claim_id"]], node)) if candidates else None
