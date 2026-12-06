@@ -115,11 +115,6 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
         cls.needed_after_relocation = _relocation_only_needed(
             cls.merge_base_jobs, cls.merge_base_edges, cls.pr_2081_edges
         )
-        cls.expected_needed = (
-            cls.needed_after_relocation
-            if cls.head_edges.keys() == cls.pr_2081_edges.keys()
-            else set(cls.head_above)
-        )
 
     def test_pr_2081_only_removed_relocated_edge_and_added_zero_edges(self) -> None:
         added_in_2081 = set(self.pr_2081_edges) - set(self.merge_base_edges)
@@ -135,18 +130,19 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
             self.merge_base_baseline,
             self.merge_base_edges,
             self.head_above,
-            self.expected_needed,
+            self.needed_after_relocation,
         )
         self.assertEqual(findings, [])
         self.assertLessEqual(len(self.head_baseline), len(self.merge_base_baseline))
 
     def test_each_kept_extra_allowance_is_required_by_live_code(self) -> None:
+        relocation_extras = sorted(self.needed_after_relocation - self.merge_base_baseline)
+        self.assertGreater(len(relocation_extras), 0)
         extras = sorted(self.head_baseline - self.merge_base_baseline)
-        if self.head_edges.keys() == self.pr_2081_edges.keys():
-            self.assertGreater(len(extras), 0)
         merge_base_names = edge_names(self.merge_base_edges)
         for cell in extras:
             self.assertIn(cell, merge_base_names)
+            self.assertIn(cell, self.needed_after_relocation)
             source, target = cell.split(" -> ", 1)
             self.assertIn((source, target), self.head_edges)
             path, _ = self.head_edges[(source, target)]
@@ -193,7 +189,7 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
                 self.head_baseline | {new_edge},
                 self.merge_base_baseline,
                 self.merge_base_edges,
-                self.expected_needed,
+                self.needed_after_relocation,
             ),
             [new_edge],
         )
@@ -201,7 +197,7 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
         below_diag_candidates = sorted(
             edge_names(self.merge_base_edges)
             - self.merge_base_baseline
-            - self.expected_needed
+            - self.needed_after_relocation
         )
         self.assertGreater(len(below_diag_candidates), 0)
         unneeded_existing = below_diag_candidates[0]
@@ -210,9 +206,36 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
                 self.head_baseline | {unneeded_existing},
                 self.merge_base_baseline,
                 self.merge_base_edges,
-                self.expected_needed,
+                self.needed_after_relocation,
             ),
             [unneeded_existing],
+        )
+
+    def test_rejects_unneeded_allowance_even_when_head_graph_drifts(self) -> None:
+        below_diag_candidates = sorted(
+            edge_names(self.merge_base_edges)
+            - self.merge_base_baseline
+            - self.needed_after_relocation
+        )
+        self.assertGreater(len(below_diag_candidates), 0)
+        reordered_edge = below_diag_candidates[0]
+        extras = sorted(self.head_baseline - self.merge_base_baseline)
+        dropped = extras[0] if extras else sorted(self.head_baseline)[0]
+        drifted_above = dict(self.head_above)
+        drifted_above.pop(dropped, None)
+        drifted_above[reordered_edge] = ("coordinator/bin/drifted.py", 1)
+        drifted_baseline = set(drifted_above)
+        self.assertLessEqual(len(drifted_baseline), len(self.merge_base_baseline))
+        findings = audit_baseline_against_merge_base(
+            drifted_baseline,
+            self.merge_base_baseline,
+            self.merge_base_edges,
+            drifted_above,
+            self.needed_after_relocation,
+        )
+        self.assertEqual(
+            findings,
+            [f"Unneeded allowance beyond #2081 merge base: {reordered_edge}"],
         )
 
     def test_bad_input_raises_value_error(self) -> None:
@@ -239,7 +262,7 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
             self.merge_base_baseline,
             self.merge_base_edges,
             self.head_above,
-            self.expected_needed,
+            self.needed_after_relocation,
         )
         self.assertIn(
             "Unneeded allowance beyond #2081 merge base: Model -> Schedule",
@@ -254,7 +277,7 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
                 self.head_baseline | multi_bad,
                 self.merge_base_baseline,
                 self.merge_base_edges,
-                self.expected_needed,
+                self.needed_after_relocation,
             ),
             sorted(multi_bad),
         )
@@ -268,7 +291,7 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
                 self.merge_base_baseline,
                 self.merge_base_edges,
                 self.head_above,
-                self.expected_needed,
+                self.needed_after_relocation,
             ),
             [],
         )
@@ -277,7 +300,7 @@ class FrdpBaselineShrunkProofTests(unittest.TestCase):
             self.merge_base_baseline,
             self.merge_base_edges,
             self.head_above,
-            self.expected_needed,
+            self.needed_after_relocation,
         )
         self.assertTrue(
             any("Gate -> Report" in line for line in mid_wait_findings),
