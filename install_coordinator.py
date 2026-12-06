@@ -1259,6 +1259,7 @@ def manifest_hashes(checkout: Path) -> dict[str, str]:
 def converge_jobs(
     home: Path, holds: dict, jobs: dict[str, Path], changed: set[Path],
     *, dry_run: bool = False, revive_disabled: str | None = None,
+    mutations: dict[str, set[str]] | None = None,
 ) -> dict[str, list[str]] | None:
     uid = os.getuid()
     if home.resolve() != Path(pwd.getpwuid(uid).pw_dir).resolve():
@@ -1307,16 +1308,25 @@ def converge_jobs(
             continue
         revive = label in disabled
         service = f"{domain}/{label}"
+        record = mutations.setdefault(label, set()) if mutations is not None else None
         if revive:
             launchctl(label, "enable", service)
+            if record is not None:
+                record.add("enabled")
         try:
             if label in loads:
+                if record is not None:
+                    record.add("loaded")
                 launchctl(label, "bootstrap", domain, str(plist))
                 note = f"Loaded the launchd job {label}."
             elif label in reloads:
+                if record is not None:
+                    record.add("reload_attempted")
                 note = reload_job(label, plist, uid)
                 if note.startswith("Refused to reload"):
                     raise RuntimeError(note)
+                if record is not None:
+                    record.add("reloaded")
             elif revive:
                 note = f"Enabled the loaded launchd job {label}."
             else:
@@ -1325,6 +1335,8 @@ def converge_jobs(
             if revive:
                 try:
                     launchctl(label, "disable", service)
+                    if record is not None:
+                        record.discard("enabled")
                 except RuntimeError as rollback:
                     raise RuntimeError(f"{exc}. Could not restore disabled state: {rollback}") from rollback
             raise
@@ -1966,6 +1978,10 @@ def retire_v2_legacy_jobs(
         was_loaded = live and job_loaded(label)
         if not has_plist and not was_loaded:
             continue
+        if was_loaded and not has_plist:
+            notes.append(f"Cannot retire loaded job {label}: missing plist {plist} for rollback.")
+            still_loaded.append(label)
+            continue
         plist_bytes: bytes | None = None
         if has_plist:
             try:
@@ -1974,11 +1990,20 @@ def retire_v2_legacy_jobs(
                 notes.append(f"Could not read {plist}: {exc}")
                 still_loaded.append(label)
                 continue
+        recorded = False
         if not live:
             notes.append(f"Removed {plist}. The running job was left alone: this is not the real home.")
         elif was_loaded:
             code = run_status(["launchctl", "bootout", f"gui/{uid}/{label}"])
-            released = job_released(label, uid, timeout) if code == 0 else not job_loaded(label)
+            if code == 0:
+                retired_records.append((label, plist, plist_bytes, True))
+                recorded = True
+                released = job_released(label, uid, timeout)
+            else:
+                released = not job_loaded(label)
+                if released:
+                    retired_records.append((label, plist, plist_bytes, True))
+                    recorded = True
             if not released or job_loaded(label):
                 notes.append(
                     f"The retired job {label} is still loaded: launchctl "
@@ -1989,20 +2014,16 @@ def retire_v2_legacy_jobs(
             notes.append(f"Unloaded the retired job {label}.")
         else:
             notes.append(f"The retired job {label} was not loaded.")
-        unlinked = False
         if has_plist:
             try:
                 plist.unlink()
             except OSError as exc:
                 notes.append(f"Could not remove {plist}: {exc}")
                 still_loaded.append(label)
-                if live and was_loaded:
-                    retired_records.append((label, plist, plist_bytes, True))
                 continue
-            unlinked = True
             notes.append(f"Removed the retired job's plist {plist}.")
-        if unlinked or (live and was_loaded):
-            retired_records.append((label, plist, plist_bytes, was_loaded))
+            if not recorded:
+                retired_records.append((label, plist, plist_bytes, was_loaded))
     return notes, still_loaded, retired_records
 
 
@@ -2011,18 +2032,21 @@ def _rollback_v2_handoff(
     backups: Path | None,
     retired_records: list[tuple[str, Path, bytes | None, bool]],
     *,
-    v2_was_loaded: bool = False,
-    v2_touched: bool = False,
+    v2_mutations: set[str] | None = None,
     v2_plist: Path | None = None,
-    v2_reloaded: bool = False,
+    timeout: float = 5.0,
 ) -> list[str]:
     errors: list[str] = []
     live = is_real_home(home)
     uid = os.getuid()
-    if live and v2_touched and not v2_was_loaded and job_loaded(V2_TICK_JOB):
+    muts = set(v2_mutations or ())
+    v2_still_loaded = False
+    if live and "loaded" in muts and job_loaded(V2_TICK_JOB):
         code = run_status(["launchctl", "bootout", f"gui/{uid}/{V2_TICK_JOB}"])
-        if code != 0 and job_loaded(V2_TICK_JOB):
+        released = job_released(V2_TICK_JOB, uid, timeout) if code == 0 else not job_loaded(V2_TICK_JOB)
+        if not released or job_loaded(V2_TICK_JOB):
             errors.append(f"could not unload {V2_TICK_JOB}")
+            v2_still_loaded = True
     for label, plist, plist_bytes, was_loaded in reversed(retired_records):
         if plist_bytes is not None:
             existing = None
@@ -2036,7 +2060,16 @@ def _rollback_v2_handoff(
                 except (OSError, ValueError) as exc:
                     errors.append(f"restore {plist}: {exc}")
                     continue
-        if live and was_loaded and plist.is_file():
+        if live and was_loaded:
+            if v2_still_loaded:
+                errors.append(f"skipped re-bootstrap {label}: {V2_TICK_JOB} still loaded")
+                continue
+            if not plist.is_file():
+                errors.append(f"re-bootstrap {label}: missing plist {plist}")
+                continue
+            if job_loaded(label) and not job_released(label, uid, timeout):
+                errors.append(f"re-bootstrap {label}: bootout release still pending")
+                continue
             code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist)])
             if code != 0 and not job_loaded(label):
                 errors.append(f"re-bootstrap {label}: {err}")
@@ -2045,17 +2078,22 @@ def _rollback_v2_handoff(
             restore_files(backups)
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(str(exc))
-    if live and v2_touched and v2_was_loaded:
+    if live and ("reload_attempted" in muts or "reloaded" in muts):
         plist_path = v2_plist or (home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")
-        if plist_path.is_file():
-            if not job_loaded(V2_TICK_JOB):
-                code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
-                if code != 0 and not job_loaded(V2_TICK_JOB):
-                    errors.append(f"re-bootstrap {V2_TICK_JOB}: {err}")
-            elif v2_reloaded:
-                note = reload_job(V2_TICK_JOB, plist_path, uid)
-                if note.startswith("Refused to reload"):
-                    errors.append(note)
+        if not plist_path.is_file():
+            errors.append(f"restore {V2_TICK_JOB}: missing plist {plist_path}")
+        elif not job_loaded(V2_TICK_JOB):
+            code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
+            if code != 0 and not job_loaded(V2_TICK_JOB):
+                errors.append(f"re-bootstrap {V2_TICK_JOB}: {err}")
+        elif "reloaded" in muts:
+            note = reload_job(V2_TICK_JOB, plist_path, uid)
+            if note.startswith("Refused to reload"):
+                errors.append(note)
+    if live and "enabled" in muts:
+        code, err = run_status_text(["launchctl", "disable", f"gui/{uid}/{V2_TICK_JOB}"])
+        if code != 0:
+            errors.append(f"re-disable {V2_TICK_JOB}: {err}")
     return errors
 
 
@@ -2168,10 +2206,10 @@ def install_v2(
     backups: Path | None = None
     retired_records: list[tuple[str, Path, bytes | None, bool]] = []
     written: list[str] = []
-    v2_was_loaded = is_real_home(home) and job_loaded(V2_TICK_JOB)
-    v2_job_touched = False
-    v2_reloaded = False
+    v2_mutations: dict[str, set[str]] = {}
     v2_plist = jobs[V2_TICK_JOB]
+    if is_real_home(home) and job_loaded(V2_TICK_JOB) and v2_plist in changed_plists and not v2_plist.is_file():
+        raise RuntimeError(f"Cannot replace loaded {V2_TICK_JOB}: missing plist {v2_plist} for rollback")
     try:
         if pending:
             transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
@@ -2197,9 +2235,10 @@ def install_v2(
             print(note)
         if still_drive:
             raise RuntimeError(f"Legacy drive.py processes still running: {still_drive}")
-        v2_job_touched = True
-        job_plan = converge_jobs(home, holds, jobs, changed_plists, revive_disabled=revive_disabled)
-        v2_reloaded = bool(job_plan and V2_TICK_JOB in job_plan.get("would_reload", ()))
+        job_plan = converge_jobs(
+            home, holds, jobs, changed_plists,
+            revive_disabled=revive_disabled, mutations=v2_mutations,
+        )
         for note in reload_jobs(home, [(label, target) for label, target in changed_jobs
                                        if job_plan is None or label not in jobs]):
             print(note)
@@ -2225,10 +2264,8 @@ def install_v2(
             home,
             backups,
             retired_records,
-            v2_was_loaded=v2_was_loaded,
-            v2_touched=v2_job_touched,
+            v2_mutations=v2_mutations.get(V2_TICK_JOB),
             v2_plist=v2_plist,
-            v2_reloaded=v2_reloaded,
         )
         if rb_errors:
             raise RuntimeError(f"{exc}; rollback incomplete: {'; '.join(rb_errors)}") from exc
