@@ -7,13 +7,26 @@ import datetime
 import json
 import os
 from pathlib import Path
+import pwd
 import unittest
 
 from coordinator.v2 import gate
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE_PATH = ROOT / "coordinator" / "v2" / "gate.py"
-DEFAULT_JOURNAL = Path.home() / ".local" / "state" / "coordinator" / "journal" / "events-2026-12.jsonl"
+JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-2026-12.jsonl"
+DEFAULT_JOURNAL = Path.home() / JOURNAL_REL
+
+
+def resolve_journal_path() -> Path:
+    override = os.environ.get("V2_GATE_JOURNAL")
+    if override:
+        return Path(override)
+    for home in (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir)):
+        candidate = home / JOURNAL_REL
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_JOURNAL
 REPO = "shyamsivakumar/mac-ops"
 HEAD_A = "1" * 40
 HEAD_B = "2" * 40
@@ -255,7 +268,7 @@ class V2GatePolicyTests(unittest.TestCase):
 
 class V2GateReplay20261205Tests(unittest.TestCase):
     def test_replay_2026_12_05_meets_99_percent_agreement(self) -> None:
-        journal_path = Path(os.environ.get("V2_GATE_JOURNAL") or DEFAULT_JOURNAL)
+        journal_path = resolve_journal_path()
         self.assertTrue(journal_path.is_file(), f"journal missing: {journal_path}")
         summary = replay_day(journal_path, "2026-12-05")
         self.assertGreater(summary["real_total"], 0, "zero-witness replay is invalid")
