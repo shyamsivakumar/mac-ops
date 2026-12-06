@@ -342,7 +342,7 @@ class V2LandPolicyTests(unittest.TestCase):
             {"event": "ticket_opened", "repo": MAC_OPS, "ticket": 700, "data": {"labels": ["stage:todo", "type:standard"]}},
             {"event": "launched", "repo": MAC_OPS, "pr": 30, "head": HEAD_A, "kind": "gate", "thread": "T-g1",
              "data": {"title": "MO-700 review #30 11111111"}},
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 30, "head": HEAD_A, "thread": "T-g1", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 30, "head": HEAD_A, "thread": "T-g1", "data": {"verdict": "FAIL"}},
         ]
         self.assertEqual(land.decide(fail_evs, MAC_OPS, 30)[:4], ("merge", "loose_merge_fail", HEAD_A, 700))
         after_merge = fail_evs + [{"event": "merged", "repo": MAC_OPS, "pr": 30, "head": HEAD_A, "ticket": 700, "data": {"verdict": "FAIL"}}]
@@ -355,36 +355,36 @@ class V2LandPolicyTests(unittest.TestCase):
 
         untemplated = [
             {"event": "ticket_opened", "repo": MAC_OPS, "ticket": 701, "data": {"labels": ["stage:todo"]}},
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 31, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 31, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL"}},
             {"event": "merged", "repo": MAC_OPS, "pr": 31, "head": HEAD_A, "ticket": 701, "data": {"verdict": "FAIL"}},
         ]
         self.assertEqual(land.decide(untemplated, MAC_OPS, 31)[:2], ("close", "loose_merge_cannot_start_redo"))
 
         # FAIL followed by corrected PASS on same head + explicit merged PASS does NOT count toward loose cap
         corrected_pass_plus_2_fails = [
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 39, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 39, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL"}},
             {"event": "gate", "repo": MAC_OPS, "pr": 39, "head": HEAD_A, "thread": "T-2", "data": {"reply": _pass_reply(HEAD_A)}},
             {"event": "merged", "repo": MAC_OPS, "pr": 39, "head": HEAD_A, "ticket": 702, "data": {"verdict": "PASS"}},
             {"event": "merged", "repo": MAC_OPS, "pr": 40, "head": HEAD_B, "ticket": 702, "data": {"verdict": "FAIL"}},
             {"event": "merged", "repo": MAC_OPS, "pr": 41, "head": HEAD_C, "ticket": 702, "data": {"verdict": "FAIL"}},
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 42, "head": HEAD_D, "thread": "T-g", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 42, "head": HEAD_D, "thread": "T-g", "data": {"verdict": "FAIL"}},
             {"event": "merged", "repo": MAC_OPS, "pr": 42, "head": HEAD_D, "ticket": 702, "data": {"verdict": "FAIL"}},
         ]
         # Only 3 FAIL merges (PR 40, 41, 42), NOT 4 -> still re-queues
         self.assertEqual(land.decide(corrected_pass_plus_2_fails, MAC_OPS, 42)[:2], ("wait", "loose_merge_requeue"))
         # Adding a 4th actual FAIL merge triggers cap redo
         fourth = corrected_pass_plus_2_fails + [
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 43, "head": "5" * 40, "thread": "T-g", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 43, "head": "5" * 40, "thread": "T-g", "data": {"verdict": "FAIL"}},
             {"event": "merged", "repo": MAC_OPS, "pr": 43, "head": "5" * 40, "ticket": 702, "data": {"verdict": "FAIL"}},
         ]
         self.assertEqual(land.decide(fourth, MAC_OPS, 43)[:2], ("close", "loose_merge_cap_redo"))
 
         # Unticketed mac-ops FAIL and non-loose repo FAIL do NOT loose-merge
-        unticketed = [{"event": "gate_verdict", "repo": MAC_OPS, "pr": 45, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}}]
+        unticketed = [{"event": "gate_verdict", "repo": MAC_OPS, "pr": 45, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL"}}]
         self.assertEqual(land.decide(unticketed, MAC_OPS, 45)[:2], ("wait", "gate_fail"))
         non_loose = [
             {"event": "gate_finding", "repo": ALPHA, "pr": 46, "head": HEAD_A, "ticket": 800, "data": {"severity": "major", "text": "bug"}},
-            {"event": "gate_verdict", "repo": ALPHA, "pr": 46, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 46, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL"}},
         ]
         self.assertEqual(land.decide(non_loose, ALPHA, 46)[:2], ("wait", "gate_fail"))
 
@@ -414,20 +414,20 @@ class V2LandPolicyTests(unittest.TestCase):
         self.assertEqual(land.decide(held, ALPHA, 51)[:3], ("merge", "gate_pass", HEAD_B))
 
         rc = [
-            {"event": "gate_verdict", "repo": ALPHA, "pr": 52, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 52, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL"}},
             {"event": "round_cap", "repo": ALPHA, "pr": 52, "head": HEAD_A, "data": {"reviews": 3}},
             {"event": "gate_cap_waived", "repo": ALPHA, "pr": 52, "head": HEAD_A, "data": {}},
         ]
         self.assertEqual(land.decide(rc[:2], ALPHA, 52)[:2], ("hold", "round_cap"))
         self.assertEqual(land.decide(rc, ALPHA, 52)[:2], ("wait", "gate_fail"))
-        split = [{"event": "gate_verdict", "repo": ALPHA, "pr": 53, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "SPLIT", "reply": '```json\n{"verdict":"FAIL","findings":[]}\n```\n' + _pass_reply(HEAD_A)}}]
+        split = [{"event": "gate_verdict", "repo": ALPHA, "pr": 53, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "SPLIT"}}]
         self.assertEqual(land.decide(split, ALPHA, 53)[:2], ("hold", "gate_split"))
 
     def test_unplaceable_events_cannot_poison_ticket_and_conflict_holds(self) -> None:
         # Unknown gate_mystery carrying ticket MUST NOT enable loose merge or redirect close
         poison_fail = [
             {"event": "gate_mystery", "repo": MAC_OPS, "pr": 61, "head": HEAD_A, "ticket": 99, "data": {}},
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 61, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 61, "head": HEAD_A, "thread": "T-g", "data": {"verdict": "FAIL"}},
         ]
         d_pf = land.decide(poison_fail, MAC_OPS, 61)
         self.assertEqual((d_pf.action, d_pf.reason, d_pf.ticket), ("wait", "gate_fail", None))
@@ -482,7 +482,7 @@ class V2LandPolicyTests(unittest.TestCase):
             {"event": "merged", "repo": ALPHA, "pr": 71, "head": HEAD_B, "ticket": 101, "data": {"verdict": "PASS", "partial": True}},
             {"event": "launched", "repo": MAC_OPS, "pr": 70, "head": HEAD_C, "kind": "gate", "thread": "T3",
              "data": {"title": "MO-200 review #70 33333333"}},
-            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 70, "head": HEAD_C, "thread": "T3", "data": {"verdict": "FAIL", "reply": "VERDICT: FAIL"}},
+            {"event": "gate_verdict", "repo": MAC_OPS, "pr": 70, "head": HEAD_C, "thread": "T3", "data": {"verdict": "FAIL"}},
             {"event": "merge_held", "repo": MAC_OPS, "pr": 71, "head": HEAD_D, "data": {"reason": "head moved"}},
         ]
         self.assertEqual(land.decide(iter(stream), ALPHA, 70)[:2], ("close", "merged_pass"))
