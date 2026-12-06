@@ -14,7 +14,7 @@ TIERS = (
     "journal learner merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs queue_file request_id gate_state",
     "route models executor coordq turn_cap orb_bridge orb_dispatch handoff_check",
     "gate gate_policy gate_reply lane_briefs gate_bar gate_score gate_vote gate_reviewers lane_gate ticket ticket_spec tickets_config proof_file proof_run verify_fix close_check auto_release",
-    "lane_driver lane_fix lane_merge lane_dead lane_cards lane_verdict lane_watch gym",
+    "lane_driver lane_fix lane_merge lane_dead lane_cards lane_verdict lane_watch gym incident_filer",
     "decision_queue board alarms stall curator",
     "wait_graph supervisor overnight coord-watch coordinator-refresh hourly_selftest inbox inbox_poll inbox_worker inbox_outbox inbox_replay script_results tick_health board_integrity live_smoke status_line turn_summary invariant_check",
     "policy_gym scorecard",

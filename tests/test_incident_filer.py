@@ -1,9 +1,9 @@
-import importlib.machinery, importlib.util, io, json, os, tempfile, unittest
+import importlib.machinery, importlib.util, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib import error as url_error, request as url_request
-from coordinator.bin import incident_filer
+from coordinator.bin import incident_filer, tick_health
 ROOT = Path(__file__).resolve().parents[1]; FIXTURE, TICKET_PATH, CFG_PATH = ROOT / "evidence/MO-1914/incidents-payload.json", ROOT / "coordinator/bin/ticket", ROOT / "coordinator/config/tickets.json"
 class IncidentFilerTests(unittest.TestCase):
     def setUp(self):
@@ -42,3 +42,77 @@ class IncidentFilerTests(unittest.TestCase):
         bad_state = self.root / "corrupt.json"; bad_state.write_text("{not-json"); self.assertNotIn("rm -rf", incident_filer.issue_body({**self.payload["incidents"][0], "bundle": {**self.payload["incidents"][0]["bundle"], "replayCommand": "rm -rf / && echo pwn"}}))
         self.assertEqual((incident_filer.file({**self.payload["incidents"][0], "id": "ghp_secret1234567890"}, state_file=s2, runner=ok_run), incident_filer.file({**self.payload["incidents"][0], "id": "oversize:1", "bundle": {**self.payload["incidents"][0]["bundle"], "actual": "x" * 7000}}, state_file=s2, runner=ok_run), incident_filer.poll(self.payload, state_file=bad_state), incident_filer.file(self.payload["incidents"][0], state_file=bad_state, runner=ok_run)), (None, None, [], None))
         rows_json = json.dumps(list(incident_filer.journal.recent_rows())); self.assertTrue(sentinel not in rows_json and "ghp_secret" not in rows_json)
+    def test_prelaunch_spawn_failure_clears_pending_while_postlaunch_stays_protected(self):
+        row = self.payload["incidents"][0]
+        for exc in (BlockingIOError("spawn unavailable"), FileNotFoundError("python missing")):
+            st = self.root / f"spawn-{type(exc).__name__}.json"
+            self.assertIsNone(incident_filer.file(row, state_file=st, runner=Mock(side_effect=exc), now=1000.0))
+            self.assertEqual(incident_filer.poll([row], state_file=st), [row])
+            calls, ok_run = self._runner()
+            res = incident_filer.file(row, state_file=st, runner=ok_run, now=1005.0)
+            self.assertEqual((res["issue"], res["started"], len([c for c in calls if "open" in c])), (801, True, 1))
+        st_refused = self.root / "refused.json"
+        _, refused_run = self._runner(fail_open_id="1578436280394448942", open_code=2)
+        self.assertIsNone(incident_filer.file(row, state_file=st_refused, runner=refused_run, now=1000.0))
+        self.assertEqual(incident_filer.poll([row], state_file=st_refused), [row])
+        for name, runner in (
+            ("timeout", Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120))),
+            ("child", Mock(side_effect=ChildProcessError("reaped"))),
+            ("badjson", lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout="{bad", stderr="")),
+        ):
+            st = self.root / f"uncertain-{name}.json"
+            self.assertIsNone(incident_filer.file(row, state_file=st, runner=runner, now=1000.0))
+            self.assertEqual(incident_filer.poll([row], state_file=st), [])
+            calls, ok_run = self._runner()
+            self.assertIsNone(incident_filer.file(row, state_file=st, runner=ok_run, now=1005.0))
+            self.assertEqual(calls, [])
+    def test_reconcile_pending_against_incident_marker_and_mid_wait_race(self):
+        row, iid = self.payload["incidents"][0], self.payload["incidents"][0]["id"]
+        marker, single = f"<!-- incident-id: {iid} -->", json.dumps({"incidents": [row]}).encode()
+        st_found = self.root / "reconcile-found.json"
+        self.assertIsNone(incident_filer.file(row, state_file=st_found, runner=Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120)), now=1000.0))
+        calls, base_run = self._runner()
+        def found_run(cmd, timeout=120):
+            if cmd[0] == "gh":
+                calls.append(cmd)
+                return SimpleNamespace(returncode=0, stdout=json.dumps([
+                    {"number": True, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/1", "body": marker, "createdAt": "2026-12-04T15:30:00Z"},
+                    {"number": 812, "url": "https://evil.example/shyamsivakumar/alpha-agent/issues/812", "body": marker, "createdAt": "2026-12-04T15:30:00Z"},
+                    {"number": 812, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/812", "body": f"{marker}\nbody", "createdAt": "2026-12-04T15:30:00Z"},
+                ]), stderr="")
+            return base_run(cmd, timeout=timeout)
+        res = incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=st_found, now=1050.0, force=True, opener=lambda r, timeout=10: io.BytesIO(single), runner=found_run)
+        self.assertEqual((res, len([c for c in calls if "open" in c]), len([c for c in calls if "start" in c])), ([{"id": iid, "issue": 812, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/812", "started": True}], 0, 1))
+        st_clear = self.root / "reconcile-clear.json"
+        self.assertIsNone(incident_filer.file(row, state_file=st_clear, runner=Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120)), now=1000.0))
+        empty_gh = lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout="[]", stderr="") if cmd[0] == "gh" else SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+        self.assertEqual(incident_filer.reconcile_pending(state_file=st_clear, runner=empty_gh, now=1100.0), [])
+        self.assertTrue(json.loads(st_clear.read_text())["seen"][iid]["pending"])
+        trunc_rows = [{"number": n, "url": f"https://github.com/shyamsivakumar/alpha-agent/issues/{n}", "body": "other", "createdAt": "2026-12-05T00:00:00Z"} for n in range(1, 101)]
+        trunc_gh = lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout=json.dumps(trunc_rows), stderr="") if cmd[0] == "gh" else SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+        self.assertEqual(incident_filer.reconcile_pending(state_file=st_clear, runner=trunc_gh, now=1400.0), [])
+        self.assertTrue(json.loads(st_clear.read_text())["seen"][iid]["pending"])
+        c_clear, r_clear = self._runner()
+        res_clear = incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=st_clear, now=1400.0, force=True, opener=lambda r, timeout=10: io.BytesIO(single), runner=lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout="[]", stderr="") if cmd[0] == "gh" else r_clear(cmd, timeout=timeout))
+        self.assertEqual((len(res_clear), res_clear[0]["issue"], res_clear[0]["started"], len([c for c in c_clear if "open" in c])), (1, 801, True, 1))
+        st_race = self.root / "reconcile-race.json"
+        self.assertIsNone(incident_filer.file(row, state_file=st_race, runner=Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120)), now=1000.0))
+        def race_gh(cmd, timeout=120):
+            st_race.write_text(json.dumps({"last_poll": 1000.0, "seen": {iid: {"issue": 900, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/900", "started": True}}}))
+            return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+        self.assertEqual(incident_filer.reconcile_pending(state_file=st_race, runner=race_gh, now=1400.0), [])
+        self.assertEqual(json.loads(st_race.read_text())["seen"][iid]["issue"], 900)
+    def test_tick_health_incident_pass_and_scheduled_alarm_wiring(self):
+        calls, run = self._runner()
+        opener = lambda req, timeout=10: io.BytesIO(FIXTURE.read_bytes())
+        self.assertEqual(tick_health.incident_pass(scheduled=False, url="http://127.0.0.1:8787/internal/incidents", state_file=self.state, now=100.0, opener=opener, runner=run), [])
+        self.assertEqual(calls, [])
+        filed = tick_health.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=self.state, now=100.0, opener=opener, runner=run)
+        self.assertEqual((len(filed), len([c for c in calls if "open" in c])), (2, 2))
+        with patch.object(tick_health, "stale_log_alarm", return_value=""), patch.object(tick_health, "job_exit_alarms", return_value=""), patch.object(tick_health, "drift_alarm", return_value=""), patch.object(tick_health, "stop_rules_alarm", return_value=""), patch.object(tick_health, "refusal_alarm", return_value=""), patch.object(tick_health.subprocess, "run", return_value=SimpleNamespace(stdout="")), patch.object(tick_health, "incident_pass", return_value=[]) as mock_pass:
+            with patch.object(sys, "argv", ["/tmp/coordq"]): tick_health.tick_alarm()
+            mock_pass.assert_not_called()
+            with patch.object(sys, "argv", ["/tmp/coord-tick"]): tick_health.tick_alarm()
+            mock_pass.assert_called_once_with(scheduled=True)
+        with patch.object(tick_health.incident_filer, "incident_pass", side_effect=OSError("disk full")):
+            self.assertEqual(tick_health.incident_pass(scheduled=True), [])
