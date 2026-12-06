@@ -49,24 +49,25 @@ import threading
 from pathlib import Path
 
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
-    if (_dir / "journal.py").is_file() and str(_dir) not in sys.path:
+    if ((_dir / "journal.py").is_file() or (_dir / "core_store.py").is_file()) and str(_dir) not in sys.path:
         sys.path.insert(0, str(_dir))
 
 import journal
+if __package__:
+    from ..bin import core_store
+else:
+    import core_store
 
-# How long a key stays quiet after it was answered or routed.
-MUTE_SECONDS = 4 * 60 * 60
+MUTE_SECONDS, VOLATILE, VOLATILE_TICKS = core_store.MUTE_SECONDS, core_store.VOLATILE, core_store.VOLATILE_TICKS
 DECISIONS_PATH = os.environ.get("COORDINATOR_DECISIONS", "/Users/shyamsivakumar/Code/coordinator/decisions.json")
-# The key of the mute state inside the state file.
 STATE_KEY = "alarms"
 _STATE = threading.local()
-# The minutes of a quiet log and the minutes of a stuck run change on
-# every tick, so they are not part of the cause. The idle tick count of a
-# stall is the same: a stall that is reported on the fourth tick is the
-# same stall as the one reported on the third.
-VOLATILE = re.compile(r"\d+ min \(limit \d+\)|running \d+ min")
-# The idle tick count of a stall changes with the tick it is reported on.
-VOLATILE_TICKS = re.compile(r"\d+ ticks")
+stamp, moment = core_store.alarm_stamp, core_store.alarm_moment
+cause_of, key_of, _alarm_causes = core_store.cause_of, core_store.key_of, core_store.alarm_causes
+acked_at, merge = core_store.acked_at, core_store.merge_mute_state
+entry, until, muted = core_store.mute_entry, core_store.mute_until, core_store.alarm_muted
+acknowledge, raised = core_store.acknowledge_alarm, core_store.mark_alarm_raised
+gone, decide, _is_paged = core_store.clear_alarm_raised, core_store.decide_alarm, core_store.alarm_is_paged
 
 
 def default_mute_path(root=None):
@@ -84,39 +85,6 @@ MUTE_PATH = os.environ.get("OVERNIGHT_MUTE_STATE") or str(default_mute_path())
 def configure(mute_path):
     global MUTE_PATH
     MUTE_PATH = str(mute_path)
-
-
-def stamp(now=None):
-    """Return the UTC stamp of a moment."""
-    moment = now or dt.datetime.now(dt.timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def moment(text):
-    """Return the epoch second of a stamp, or None when it is not one."""
-    if not isinstance(text, str) or not text:
-        return None
-    try:
-        parsed = dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=dt.timezone.utc).timestamp()
-
-
-def cause_of(text):
-    """Return the cause of one alarm, without the parts that change.
-
-    The minutes of a quiet log and the minutes of a stuck run change on
-    every tick, so they are not part of the cause: the same quiet log is
-    the same cause. The exit code and the signal are part of it: a job
-    that fails with a new code is a new cause and alarms at once."""
-    cause = VOLATILE.sub("<time>", str(text or "")).strip()
-    return VOLATILE_TICKS.sub("<ticks>", cause)
-
-
-def key_of(alarm_id, cause):
-    """Return the key of one alarm: its id and its cause."""
-    return f"{alarm_id}|{cause_of(cause)}"
 
 
 def state_path():
@@ -153,38 +121,6 @@ def load_state():
         raise ValueError(f"the mute state is not readable: {error}") from error
     state = data.get(STATE_KEY) if isinstance(data, dict) else None
     return state if isinstance(state, dict) else {}
-
-
-def acked_at(record):
-    """Return the epoch second of a record's acknowledgement, or 0."""
-    return moment(record.get("acked")) or 0
-
-
-def merge(current, state):
-    """Return the two states merged, and the newer acknowledgement wins.
-
-    A tick reads the state, the panel records an acknowledgement and
-    writes the file, and the tick writes its older snapshot. The
-    acknowledgement is newer, so it wins: the tick must not take it with
-    it. A record with no acknowledgement and no raised mark says nothing
-    and is dropped, so the state stays bounded."""
-    merged = {}
-    for key in set(current) | set(state):
-        mine = state.get(key) if isinstance(state.get(key), dict) else {}
-        theirs = current.get(key) if isinstance(current.get(key), dict) else {}
-        if not mine:
-            record = dict(theirs)
-        elif not theirs:
-            record = dict(mine)
-        else:
-            record = dict(mine)
-            if acked_at(theirs) > acked_at(mine):
-                record["acked"] = theirs.get("acked")
-                record["until"] = theirs.get("until")
-        if not record.get("acked") and not record.get("raised"):
-            continue
-        merged[key] = record
-    return merged
 
 
 def take_lock(path=None):
@@ -405,11 +341,6 @@ def alarm_shape(entry):
     return entry.get("group"), cause_of(entry.get("cause") or entry.get("title"))
 
 
-def _alarm_causes(entry):
-    text = cause_of(entry.get("cause") or entry.get("title")) if isinstance(entry, dict) else ""
-    return {part.strip() for part in text.split(";") if part.strip()}
-
-
 def alarm_event(board, alarm_id, action, item):
     suppressed = getattr(_STATE, "suppress_actions", None) or frozenset()
     held = next((e for e in board["items"]
@@ -603,96 +534,9 @@ def save_state(state):
         return False
 
 
-def entry(state, key):
-    """Return the record of one key, or an empty record."""
-    value = state.get(key) if isinstance(state, dict) else None
-    return value if isinstance(value, dict) else {}
-
-
-def until(state, key):
-    """Return the epoch second the key stays quiet until, or None."""
-    return moment(entry(state, key).get("until"))
-
-
-def muted(state, key, now=None):
-    """Return True when the key is quiet right now."""
-    stop = until(state, key)
-    if stop is None:
-        return False
-    current = now or dt.datetime.now(dt.timezone.utc)
-    return current.timestamp() < stop
-
-
-def acknowledge(state, key, now=None):
-    """Quiet one key for four hours and return the record it wrote.
-
-    The acknowledgement is the answer: the key stays quiet until the four
-    hours are over, and a different cause is a different key."""
-    current = now or dt.datetime.now(dt.timezone.utc)
-    record = dict(entry(state, key))
-    record["acked"] = stamp(current)
-    record["until"] = stamp(current + dt.timedelta(seconds=MUTE_SECONDS))
-    state[key] = record
-    return record
-
-
-def raised(state, alarm_id, cause, now=None):
-    """Record that the key is on the board and return the record it wrote.
-
-    A raised key has no acknowledgement: the alarm is on the board and
-    waits for an answer."""
-    current = now or dt.datetime.now(dt.timezone.utc)
-    key = key_of(alarm_id, cause)
-    paged = entry(state, key).get("paged")
-    state[key] = {"cause": cause_of(cause), "raised": stamp(current), **({"paged": paged} if paged else {})}
-    return state[key]
-
-
-def gone(state, alarm_id):
-    """Mark every key of one alarm as not true any more.
-
-    The key keeps its acknowledgement, so an alarm that was answered
-    stays quiet for the rest of the four hours, but the "raised" mark
-    goes, so the same cause can alarm again when it is true again."""
-    prefix = f"{alarm_id}|"
-    for key in list(state or {}):
-        if not key.startswith(prefix):
-            continue
-        record = state[key]
-        if not isinstance(record, dict):
-            continue
-        record.pop("raised", None)
-        record.pop("paged", None)
-
-
-def decide(state, alarm_id, cause, now=None):
-    """Return what the shift does with one alarm: "raise" or "quiet".
-
-    The rule: a key with an acknowledgement stays quiet for four hours,
-    and every other key is raised at once. Nothing else quiets an alarm.
-    A board item that went missing is not an acknowledgement, so an alarm
-    that nobody answered is never silenced."""
-    current = now or dt.datetime.now(dt.timezone.utc)
-    key = key_of(alarm_id, cause)
-    record = entry(state, key)
-    if record.get("acked"):
-        stop = moment(record.get("until"))
-        if stop is not None and current.timestamp() < stop:
-            return "quiet"
-        # The four hours are over, so the alarm is raised again.
-    return "raise"
-
-
 USAGE = """usage: alarms ack <alarm-id> <cause>   quiet that cause of that alarm for four hours
        alarms status                       show the alarm keys and until when they are quiet
 """
-
-
-def _is_paged(state, alarm_id, cause):
-    paged = [r for k, r in state.items() if k.startswith(f"{alarm_id}|") and isinstance(r, dict) and r.get("paged")]
-    if not paged or alarm_id != "factory-watchdog":
-        return bool(paged)
-    return not (_alarm_causes({"cause": cause}) - set().union(*(_alarm_causes(r) for r in paged)))
 
 
 def decide_and_publish(alarm_id, cause, publish):

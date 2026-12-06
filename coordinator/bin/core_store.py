@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+import datetime as dt
 import fcntl
 import json
 import os
@@ -238,3 +239,108 @@ def pr_ticket_refs(title: str | None, body: str | None, repo: str | None = None)
             if number not in refs:
                 refs.append(number)
     return refs
+
+
+MUTE_SECONDS: int = 4 * 60 * 60
+VOLATILE: re.Pattern[str] = re.compile(r"\d+ min \(limit \d+\)|running \d+ min")
+VOLATILE_TICKS: re.Pattern[str] = re.compile(r"\d+ ticks")
+
+def alarm_stamp(now: dt.datetime | None = None) -> str:
+    return (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def alarm_moment(text: Any) -> float | None:
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        parsed = dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=dt.timezone.utc).timestamp()
+
+def cause_of(text: Any) -> str:
+    return VOLATILE_TICKS.sub("<ticks>", VOLATILE.sub("<time>", str(text or "")).strip())
+
+def key_of(alarm_id: Any, cause: Any) -> str:
+    return f"{alarm_id}|{cause_of(cause)}"
+
+def alarm_causes(entry: Any) -> set[str]:
+    text = cause_of(entry.get("cause") or entry.get("title")) if isinstance(entry, dict) else ""
+    return {part.strip() for part in text.split(";") if part.strip()}
+
+def acked_at(record: Mapping[str, Any]) -> float:
+    return alarm_moment(record.get("acked")) or 0
+
+def merge_mute_state(current: Mapping[str, Any], state: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for key in set(current) | set(state):
+        raw_mine, raw_theirs = state.get(key), current.get(key)
+        mine: dict[str, Any] = raw_mine if isinstance(raw_mine, dict) else {}
+        theirs: dict[str, Any] = raw_theirs if isinstance(raw_theirs, dict) else {}
+        if not mine:
+            record = dict(theirs)
+        elif not theirs:
+            record = dict(mine)
+        else:
+            record = dict(mine)
+            if acked_at(theirs) > acked_at(mine):
+                record["acked"] = theirs.get("acked")
+                record["until"] = theirs.get("until")
+        if not record.get("acked") and not record.get("raised"):
+            continue
+        merged[key] = record
+    return merged
+
+def mute_entry(state: Any, key: str) -> dict[str, Any]:
+    value = state.get(key) if isinstance(state, dict) else None
+    return value if isinstance(value, dict) else {}
+
+def mute_until(state: Any, key: str) -> float | None:
+    return alarm_moment(mute_entry(state, key).get("until"))
+
+def alarm_muted(state: Any, key: str, now: dt.datetime | None = None) -> bool:
+    stop = mute_until(state, key)
+    return stop is not None and (now or dt.datetime.now(dt.timezone.utc)).timestamp() < stop
+
+def acknowledge_alarm(state: dict[str, Any], key: str, now: dt.datetime | None = None) -> dict[str, Any]:
+    current = now or dt.datetime.now(dt.timezone.utc)
+    record = dict(mute_entry(state, key))
+    record["acked"] = alarm_stamp(current)
+    record["until"] = alarm_stamp(current + dt.timedelta(seconds=MUTE_SECONDS))
+    state[key] = record
+    return record
+
+def mark_alarm_raised(
+    state: dict[str, Any], alarm_id: Any, cause: Any, now: dt.datetime | None = None
+) -> dict[str, Any]:
+    current = now or dt.datetime.now(dt.timezone.utc)
+    key = key_of(alarm_id, cause)
+    paged = mute_entry(state, key).get("paged")
+    record: dict[str, Any] = {"cause": cause_of(cause), "raised": alarm_stamp(current), **({"paged": paged} if paged else {})}
+    state[key] = record
+    return record
+
+def clear_alarm_raised(state: dict[str, Any] | None, alarm_id: Any) -> None:
+    prefix = f"{alarm_id}|"
+    for key in list(state or {}):
+        if not key.startswith(prefix):
+            continue
+        record = state[key] if state is not None else None
+        if not isinstance(record, dict):
+            continue
+        record.pop("raised", None)
+        record.pop("paged", None)
+
+def decide_alarm(state: Any, alarm_id: Any, cause: Any, now: dt.datetime | None = None) -> str:
+    current = now or dt.datetime.now(dt.timezone.utc)
+    record = mute_entry(state, key_of(alarm_id, cause))
+    if record.get("acked"):
+        stop = alarm_moment(record.get("until"))
+        if stop is not None and current.timestamp() < stop:
+            return "quiet"
+    return "raise"
+
+def alarm_is_paged(state: Mapping[str, Any], alarm_id: Any, cause: Any) -> bool:
+    paged = [r for k, r in state.items() if k.startswith(f"{alarm_id}|") and isinstance(r, dict) and r.get("paged")]
+    if not paged or alarm_id != "factory-watchdog":
+        return bool(paged)
+    return not (alarm_causes({"cause": cause}) - set().union(*(alarm_causes(r) for r in paged)))
