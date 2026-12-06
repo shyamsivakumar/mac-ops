@@ -1,7 +1,7 @@
 """Typed Tier-0 status-line core primitives."""
 from __future__ import annotations
 
-import collections, datetime, glob, json, math, os, random, re, statistics, sys, time
+import collections, datetime, glob, hashlib, itertools, json, math, os, random, re, statistics, sys, time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import PurePath
 from typing import Any
@@ -796,5 +796,129 @@ def build_report(
     }
     report["unknown_metrics"] = sorted(f"{s}.{n}" for s in REPORT_SECTIONS for n, item in report[s].items() if item["status"] == "unknown") + (["reconcile"] if reconcile["status"] == "unknown" else [])
     return report
-
-
+VERSION: int = 1; DAY: int = 86400; SLOW: int = 600; TICK: int = 30 * 60
+LEVER_NAMES: dict[str, str] = {"review_queue": "Fast-track review", "coupled_cell": "Review function-level locking for", "dependency": "Fast-track blocking ticket", "file_claim": "Split the whole-file claim on", "function_claim": "Review function claims on", "load": "Review overflow capacity for", "stacking": "Review stacking on", "hold": "Review Shyam's hold on", "review_slots": "Review available review slots for"}
+def _dated(rows: Iterable[Any]) -> list[dict[str, Any]]:
+    return sorted((row for row in rows if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)) and -math.inf < row["ts"] < math.inf and isinstance(row.get("row_id"), str)), key=lambda row: (row["ts"], row["row_id"]))
+def _signals(row: Mapping[str, Any], queued: dict[tuple[Any, Any, Any], Mapping[str, Any]]) -> Iterator[tuple[str, str, str, tuple[str, ...]]]:
+    event, data = row.get("event"), row.get("data")
+    if not isinstance(data, dict): return
+    if event == "gate_finding":
+        fingerprint, reason = data.get("fingerprint"), data.get("reason")
+        if isinstance(fingerprint, str) and fingerprint: yield "repeat_findings", hashlib.sha256(fingerprint.encode()).hexdigest(), "Fix the recurring finding", ()
+        if isinstance(reason, str) and reason in ("logic", "size", "scope", "check", "proof", "conflict"): yield "bug_classes", reason, f"Fix {reason} failures", ()
+    elif event == "attempt_ended":
+        status, started = data.get("status"), data.get("started")
+        if isinstance(status, str) and status in ("failed", "cut", "superseded"): yield "wasted_builds", status, "Prevent wasted builds", ()
+        if isinstance(started, (int, float)) and row["ts"] - started >= SLOW: yield "slow_steps", "build", "Shorten slow builds", ()
+    elif event == "start_deferred" and isinstance(data.get("overlaps"), list):
+        for overlap in data["overlaps"]:
+            if not isinstance(overlap, dict) or type(overlap.get("ref")) is not int: continue
+            blocker, path = str(overlap["ref"]), overlap.get("path")
+            yield "slow_steps", f"blocked:{blocker}", f"Land #{blocker} first", ()
+            if path == "coordinator/bin/runner.py": yield "slow_steps", "runner", "Split runner.py", ()
+            elif isinstance(path, str) and path.startswith("coupled cell "): yield "slow_steps", "function_locks", "Review function locks for coupled-cell deferrals", ()
+    elif event == "stack_base_unreadable": yield "slow_steps", "stacking", "Restore stacking on readable bases", ()
+    elif event == "merged" and isinstance(data.get("files"), list):
+        for left, right in itertools.combinations(sorted({p for p in data["files"] if isinstance(p, str) and p}), 2):
+            yield "co_change_coupling", hashlib.sha256(repr((left, right)).encode()).hexdigest(), f"Review the co-change of {left} and {right}", ()
+    elif event in ("gate_queued", "launched") and row.get("kind") == "gate" and row.get("head") and row.get("pr"):
+        key = (row.get("repo"), row["pr"], row["head"])
+        if event == "gate_queued": queued[key] = row
+        elif (start := queued.pop(key, None)) and row["ts"] - start["ts"] >= 300: yield "slow_steps", "review_slots", "Reduce the wait for review slots", (str(start["row_id"]),)
+def _groups(rows: Iterable[Mapping[str, Any]], *, signals_fn: Callable[[Mapping[str, Any], dict[tuple[Any, Any, Any], Mapping[str, Any]]], Iterator[tuple[str, str, str, tuple[str, ...]]]] | None = None) -> dict[tuple[Any, str, str], dict[str, tuple[Mapping[str, Any], str, tuple[str, ...]]]]:
+    sig = signals_fn or _signals; queued: dict[tuple[Any, Any, Any], Mapping[str, Any]] = {}
+    groups: dict[tuple[Any, str, str], dict[str, tuple[Mapping[str, Any], str, tuple[str, ...]]]] = collections.defaultdict(dict)
+    for row in rows:
+        for query, key, lever, evidence in sig(row, queued): groups[(row.get("repo"), query, key)][row["row_id"]] = (row, lever, evidence)
+    return groups
+def deep(rows: Iterable[Any], days: int | float = 7, *, end: float | None = None, dated_fn: Callable[[Iterable[Any]], list[dict[str, Any]]] | None = None, groups_fn: Callable[[Iterable[Mapping[str, Any]]], dict[tuple[Any, str, str], dict[str, tuple[Mapping[str, Any], str, tuple[str, ...]]]]] | None = None) -> list[dict[str, Any]]:
+    dated_rows = (dated_fn or _dated)(rows)
+    if not dated_rows: return []
+    end_ts = dated_rows[-1]["ts"] if end is None else end
+    groups = (groups_fn or _groups)(row for row in dated_rows if end_ts - days * DAY < row["ts"] <= end_ts)
+    findings: list[dict[str, Any]] = []
+    for key_metric, by_id in sorted(groups.items(), key=lambda item: (-len(item[1]), str(item[0]))):
+        repo, query, _ = key_metric
+        if query in ("repeat_findings", "co_change_coupling") and len(by_id) < 2: continue
+        evidence: set[str] = set(); tickets: set[str] = set(); baseline = 0; lever = next(iter(by_id.values()))[1]
+        for row, _, sources in by_id.values():
+            evidence.update((row["row_id"], *sources)); baseline += row["ts"] > end_ts - DAY
+            if repo and row.get("ticket"): tickets.add(f"{repo}#{row['ticket']}")
+        findings.append({"version": VERSION, "query": query, "evidence": sorted(evidence), "lever": lever, "frees": sorted(tickets), "predicted": {"metric": list(key_metric), "change": -1 if baseline else 0, "baseline": baseline, "end": end_ts}, "checked": None})
+    return findings
+def idle_while_blocked(findings: Sequence[Mapping[str, Any]]) -> int | None:
+    capacity: int | None = next((f["predicted"]["idle"] for f in findings if f["query"] == "idle_capacity"), None)
+    return None if capacity is None else (max(0, capacity) if any(f["query"] == "wait" for f in findings) else 0)
+def score(previous: dict[str, Any] | Iterable[Mapping[str, Any]], rows: Iterable[Any], *, idle_fn: Callable[[Sequence[Mapping[str, Any]]], int | None] | None = None, dated_fn: Callable[[Iterable[Any]], list[dict[str, Any]]] | None = None, groups_fn: Callable[[Iterable[Mapping[str, Any]]], dict[tuple[Any, str, str], dict[str, tuple[Mapping[str, Any], str, tuple[str, ...]]]]] | None = None) -> dict[str, Any] | list[dict[str, Any]]:
+    if isinstance(previous, dict):
+        predicted, checked, ticks = previous["predicted"], None, (rows if isinstance(rows, Sequence) else list(rows))
+        if ticks and ticks[-1][0] - predicted["boundary"] == TICK and (observed := (idle_fn or idle_while_blocked)(ticks[-1][1])) is not None:
+            change = observed - predicted["idle"]; checked = {"count": observed, "change": change, "met": change <= predicted["change"]}
+        return {**previous, "checked": checked}
+    dated_rows, grp_fn = (dated_fn or _dated)(rows), groups_fn or _groups
+    scored: list[dict[str, Any]] = []; grouped: dict[Any, dict[tuple[Any, str, str], dict[str, tuple[Mapping[str, Any], str, tuple[str, ...]]]]] = {}
+    for finding in previous:
+        predicted = finding["predicted"]; end_ts = predicted["end"]; checked = None
+        if dated_rows and dated_rows[-1]["ts"] >= end_ts + DAY:
+            if end_ts not in grouped: grouped[end_ts] = grp_fn(row for row in dated_rows if row["ts"] <= end_ts + DAY)
+            count = sum(row["ts"] > end_ts for row, _, _ in grouped[end_ts].get(tuple(predicted["metric"]), {}).values())
+            change = count - predicted["baseline"]; checked = {"count": count, "change": change, "met": change <= predicted["change"]}
+        scored.append({**finding, "checked": checked})
+    return scored
+def levers(ticks: Sequence[tuple[int, Sequence[Mapping[str, Any]]]], *, idle_fn: Callable[[Sequence[Mapping[str, Any]]], int | None] | None = None) -> dict[str, Any] | None:
+    if len(ticks) < 2: return None
+    (prior, before), (boundary, current) = ticks[-2:]; iwb = idle_fn or idle_while_blocked; idle = iwb(current)
+    if boundary - prior != TICK or idle is None or idle <= 0 or not iwb(before): return None
+    groups: dict[tuple[str, str, str, str, str], list[tuple[Mapping[str, Any], str]]] = collections.defaultdict(list)
+    holds = {f["frees"][0].lower() for f in current if f["query"] == "wait" and any(r.get("hold") for r in f["predicted"]["reasons"])}
+    for finding in current:
+        if finding["query"] != "wait" or finding["predicted"].get("closed_dependencies"): continue
+        tref = finding["frees"][0]; repo = tref.partition("#")[0].lower(); targets: dict[tuple[str, str, str, str, str], str] = {}
+        for reason in finding["predicted"]["reasons"]:
+            kind, is_hold = reason["reason"], bool(reason.get("hold"))
+            blockers = {tref.lower(): tref} if is_hold else {(repo + name if name.startswith("#") else name.lower()): name for name in reason["blockers"]}
+            if kind not in LEVER_NAMES or len(blockers) > 1: break
+            blocker, label = next(iter(blockers.items()), ("", ""))
+            if is_hold: kind = "hold"
+            elif kind == "dependency":
+                if not blocker or blocker in holds: break
+                label = blocker
+            elif kind == "review_queue" and not blocker: kind = "review_slots"
+            scope = reason.get("cell") or reason.get("file") or ""
+            if functions := reason.get("functions"): scope += "::" + ",".join(sorted(set(functions)))
+            fallback = tref if not (scope or blocker) else ""
+            targets[kind, "" if kind == "dependency" else repo, scope, blocker, fallback] = " ".join(filter(None, (scope, label))) or fallback
+        else:
+            if len(targets) == 1: key, label = next(iter(targets.items())); groups[key].append((finding, label))
+    if not groups: return None
+    (kind, *_), matches = min(groups.items(), key=lambda item: (-len(item[1]), item[0]))
+    waits, subject = [finding for finding, _ in matches], min(label for _, label in matches)
+    frees = sorted({t for row in waits for t in row["frees"]})
+    samples = [next(f for f in before if f["query"] == "wait"), *(f for f in [*before, *current] if f["query"] == "idle_capacity")]
+    return {"version": VERSION, "query": "top_lever", "evidence": sorted({rid for row in waits + samples for rid in row["evidence"]}), "lever": f"{LEVER_NAMES[kind]} {subject}", "frees": frees, "predicted": {"metric": "idle_while_blocked", "change": -min(idle, len(frees)), "idle": idle, "boundary": boundary, "kind": kind, "subject": subject}, "checked": None}
+def liveness(ticks: Sequence[tuple[int, Sequence[Mapping[str, Any]]]]) -> dict[str, Any]:
+    pending: dict[str, tuple[str, int]] = {}; late: list[dict[str, Any]] = []; current: Sequence[Mapping[str, Any]] = []; boundary = 0
+    for boundary, current in ticks:
+        for finding in current:
+            if finding["query"] == "ready": tref = finding["frees"][0]; pending.setdefault(tref.lower(), (tref, boundary))
+            elif finding["query"] in ("start", "queue_exit"): pending.pop(finding["frees"][0].lower(), None)
+    waits = {f["frees"][0].lower(): f["predicted"]["reasons"] for f in current if f["query"] == "wait"}
+    for key, (tref, since) in sorted(pending.items()):
+        if boundary - since >= 2 * TICK: late.append({"ticket": tref, "reasons": waits.get(key, [])})
+    return {"late": late, "violations": sum(not any(reason["reason"] != "unknown" for reason in entry["reasons"]) for entry in late)}
+def _assess(ticks: Sequence[tuple[int, Sequence[dict[str, Any]]]], *, levers_fn: Callable[[Sequence[tuple[int, Sequence[Mapping[str, Any]]]]], dict[str, Any] | None] | None = None, score_fn: Callable[[dict[str, Any], Sequence[tuple[int, Sequence[Mapping[str, Any]]]]], dict[str, Any] | list[dict[str, Any]]] | None = None, liveness_fn: Callable[[Sequence[tuple[int, Sequence[Mapping[str, Any]]]]], dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    _, current = ticks[-1]; ranked = (levers_fn or levers)(ticks); results: list[dict[str, Any]] = list(current) + ([ranked] if ranked else [])
+    previous = next((f for f in ticks[-2][1] if f["query"] == "top_lever" and f["checked"] is None and f["predicted"]["boundary"] == ticks[-2][0]), None) if len(ticks) > 1 else None
+    if previous is not None and isinstance(observed := (score_fn or score)(previous, ticks), dict) and observed["checked"] is not None: results.append(observed)
+    overdue = (liveness_fn or liveness)(ticks)
+    if overdue["late"]: results.append({"version": VERSION, "query": "liveness", "evidence": [], "lever": None, "frees": [item["ticket"] for item in overdue["late"]], "predicted": {"metric": "liveness_violations", "change": 0, **overdue}, "checked": None})
+    return results
+def format_morning_report(day: str, lessons: Sequence[Mapping[str, Any]], metrics: Mapping[str, Any], *, unreadable: Iterable[str] = (), filed: Iterable[Any] = ()) -> str:
+    inc = [x for x in lessons if x.get("category") in ("incident", "review_over_3_rounds")]
+    mins = sorted((x["fix_ts"] - x["first_ts"]) / 60.0 for x in inc if x.get("fix_ts") is not None and x["fix_ts"] >= x["first_ts"])
+    med = (mins[len(mins) // 2] if len(mins) % 2 else (mins[len(mins) // 2 - 1] + mins[len(mins) // 2]) / 2.0) if mins else None
+    shyam, checks = sum(1 for x in inc if x.get("caught_by") == "shyam"), sum(1 for x in inc if x.get("caught_by") == "check")
+    enf, pr_r = metrics["enforced"], metrics["pr_rounds"]
+    enf_s = (", ".join(enf[:10]) + (f" (+{len(enf) - 10} more)" if len(enf) > 10 else "")) if enf else "none"
+    return "\n".join([f"# Morning Harness Trace Report — {day}", "", "## Top 5 Lessons", *([f"{i}. [{x['category']}] {x['title']} (caught_by={x['caught_by']}, enforcement={x['enforcement'] or 'none'}, evidence={', '.join(x['evidence'][:3])})" for i, x in enumerate(lessons[:5], 1)] or ["- None"]), "", "## Enforced Yesterday", f"- Merged PRs: {enf_s}", f"- Tickets filed: {', '.join(str(x) for x in filed) or 'none'}", "", "## Trend", f"- Incidents found: Shyam={shyam} vs checks={checks} (unknown={len(inc) - shyam - checks})", f"- Miss-to-fix time: {f'{med:.1f} min (n={len(mins)})' if med is not None else 'n/a (n=0)'}", f"- Review rounds per PR: {f'{sum(pr_r.values()) / len(pr_r):.2f}' if pr_r else '0.00'}", f"- Wasted runs: {metrics['wasted']}", "", "## Unreadable Sources", *([f"- {s}" for s in unreadable] or ["- none"])]) + "\n"
