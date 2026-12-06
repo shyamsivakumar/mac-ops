@@ -196,6 +196,10 @@ RETIRED_FILES = (("loop", "turn_cap.py"), ("loop", "board.py"))
 OVERNIGHT_DIRS = ("run", "receipts", "inbox", "staging")
 OVERNIGHT_README = ("overnight", "README.md")
 SELFTEST_PROOF_PATH = "tests/overnight_selftest_proof.py"
+SELFTEST_HELPER_PROOFS = (
+    ("board_integrity.py", "tests/board_integrity_proof.py"),
+    ("script_results.py", "tests/script_results_proof.py"),
+)
 HILLCLIMB_SOURCE = "coordinator/evals/hillclimb"
 LOOP_SOURCE = "coordinator/loop"
 LOOP_FILES = ("stuck.py", "watch.py")
@@ -242,6 +246,10 @@ def plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
     selftest_proof = checkout / SELFTEST_PROOF_PATH
     if not (overnight / "selftest.py").is_file() and selftest_proof.is_file():
         items.append((selftest_proof, home / ".local/bin/selftest.py", 0o755))
+    for legacy_name, proof_rel in SELFTEST_HELPER_PROOFS:
+        proof_path = checkout / proof_rel
+        if not (overnight / legacy_name).is_file() and proof_path.is_file():
+            items.append((proof_path, home / ".local/bin" / proof_path.name, 0o755))
     items.append((checkout / WORKTREE_SCAN_DIR / "scan.sh", home / ".local/bin/worktree-scan", 0o755))
     pi_root = root / "pi"
     items += [
@@ -1393,8 +1401,9 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
             snapshot = Path(directory)
             archive = snapshot / "main.tar"
             archive_paths = ["coordinator", WORKTREE_SCAN_DIR]
-            if git("ls-tree", "-r", "--name-only", main_sha, "--", SELFTEST_PROOF_PATH):
-                archive_paths.append(SELFTEST_PROOF_PATH)
+            for proof_rel in (SELFTEST_PROOF_PATH, *(rel for _, rel in SELFTEST_HELPER_PROOFS)):
+                if git("ls-tree", "-r", "--name-only", main_sha, "--", proof_rel):
+                    archive_paths.append(proof_rel)
             git("archive", "--format=tar", "--output", str(archive), main_sha,
                 "--", *archive_paths)
             subprocess.run(
