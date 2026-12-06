@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from datetime import datetime
 import fcntl, glob, json, os, re, sys, time
 from pathlib import Path
@@ -326,3 +326,119 @@ def read_json(file_path: str | Path) -> Any:
     except FileNotFoundError: raise
     except OSError as e: raise ModelsError(f"{file_path} cannot be read: {e}") from e
     except ValueError as e: raise ModelsError(f"{file_path} is not valid JSON text: {e}") from e
+
+_StrSet = AbstractSet[str]
+_BlockedFn = Callable[[], _StrSet]
+_IdsFn = Callable[[Mapping[str, Any]], _StrSet]
+_EntriesFn = Callable[[str], Sequence[Row]]
+
+def _resolve_blocked(blocked: _StrSet | None, blocked_identities_fn: _BlockedFn | None) -> _StrSet:
+    return blocked if blocked is not None else (blocked_identities_fn() if blocked_identities_fn is not None else frozenset())
+
+def entry_blocked(entry: Mapping[str, Any], blocked: _StrSet | None = None, *,
+                  blocked_identities_fn: _BlockedFn | None = None, entry_identities_fn: _IdsFn | None = None) -> bool:
+    blk = _resolve_blocked(blocked, blocked_identities_fn)
+    ids = entry_identities_fn(entry) if entry_identities_fn is not None else {identity(entry["selection"])}
+    return identity(entry["selection"]) in blk or ids <= blk
+
+def router_entry(list_name: str, *, entries_fn: _EntriesFn) -> Row | None:
+    return next((e for e in entries_fn(list_name) if is_router(e)), None)
+
+def router_covers(list_name: str, selection: Any, *, router_entry_fn: Callable[[str], Row | None], entry_identities_fn: _IdsFn) -> Row | None:
+    entry = router_entry_fn(list_name)
+    return entry if entry is not None and isinstance(selection, dict) and identity(selection) in entry_identities_fn(entry) else None
+
+def selection_identities(selection: Any, list_name: str = "build", *,
+                         find_fn: Callable[[Any, tuple[str, ...]], Row | None], entry_identities_fn: _IdsFn) -> set[str]:
+    entry = find_fn(selection, (list_name,))
+    return set(entry_identities_fn(entry)) if entry is not None else {identity(selection)}
+
+def in_order(list_name: str, preferred: str | None = None, task_type: str | None = None, table: Mapping[str, Sequence[Row]] | None = None, *,
+             entries_fn: Callable[[str, Mapping[str, Sequence[Row]] | None], Sequence[Row]] | None = None) -> list[Row]:
+    source = entries_fn(list_name, table) if entries_fn is not None else (table or {})[list_name]
+    listed = [e for e in source if e["id"] == preferred or task_type is None or "only" not in e or task_type in e["only"]]
+    return sorted(listed, key=lambda e: 0 if e["id"] == preferred else (1 if task_type in e.get("leads", ()) else 2))
+
+def load_of(entry: Mapping[str, Any], active_counts: Mapping[str, Any] | None, *, entry_identities_fn: Callable[[Mapping[str, Any]], Iterable[str]] | None = None) -> int:
+    if not active_counts: return 0
+    keys = set(entry_identities_fn(entry) if entry_identities_fn is not None else ()) | {identity(entry["selection"])}
+    if is_router(entry):
+        instance = entry["selection"]["instanceId"]
+        keys |= {f"{instance}:{chain}" for chain in entry.get("chains") or {}}
+    return sum(c for k in keys for c in (active_counts.get(k, 0),) if isinstance(c, int) and not isinstance(c, bool) and c > 0)
+
+def first_available(list_name: str, preferred: str | None = None, blocked: _StrSet | None = None, task_type: str | None = None,
+                    active_counts: Mapping[str, Any] | None = None, allow: Callable[[Row], Any] | None = None, *,
+                    blocked_identities_fn: _BlockedFn | None = None, in_order_fn: Callable[[str, str | None, str | None], Sequence[Row]],
+                    entry_blocked_fn: Callable[[Row, _StrSet], bool] | None = None, load_of_fn: Callable[[Row, Mapping[str, Any] | None], int] | None = None) -> Row | None:
+    blk, is_blk = _resolve_blocked(blocked, blocked_identities_fn), entry_blocked_fn or (lambda e, b: identity(e["selection"]) in b)
+    unblocked = [e for e in in_order_fn(list_name, preferred, task_type) if not is_blk(e, blk) and (allow is None or allow(e))]
+    if not unblocked: return None
+    if not active_counts or (preferred is not None and unblocked[0]["id"] == preferred): return unblocked[0]
+    get_load = load_of_fn or load_of
+    def score(item: tuple[int, Row]) -> tuple[bool, float, int]:
+        rank, entry = item
+        load, cap = get_load(entry, active_counts), entry.get("maxConcurrent")
+        return (cap is not None and load >= cap, (load / cap) if cap else float(load), rank)
+    return min(enumerate(unblocked), key=score)[1]
+
+def find(selection: Any, list_names: Iterable[str] = LISTS, *, entries_fn: _EntriesFn) -> Row | None:
+    wanted, chain = identity(selection), router_route(selection) if isinstance(selection, dict) else None
+    for name in list_names:
+        for entry in entries_fn(name):
+            if identity(entry["selection"]) == wanted or (chain is not None and is_router(entry) and chain in (entry.get("chains") or {})):
+                return entry
+    return None
+
+def vendor_of(model: Any, *, find_fn: Callable[[Any], Row | None], entries_fn: _EntriesFn,
+              vendor_prefixes: Sequence[tuple[str, str]] = (), list_names: Iterable[str] = LISTS) -> str | None:
+    if isinstance(model, dict):
+        entry = find_fn(model)
+        return str(entry["vendor"]) if entry else None
+    name = str(model or "").split("/")[-1].split(":")[0]
+    for list_name in list_names:
+        for entry in entries_fn(list_name):
+            if entry["selection"]["model"].split("/")[-1] == name: return str(entry["vendor"])
+    lowered = name.lower()
+    return next((vendor for prefix, vendor in vendor_prefixes if lowered.startswith(prefix)), None)
+
+def reviewers(builder_models: Iterable[Any] = (), preferred: str | None = None, blocked: _StrSet | None = None,
+              key: Any = None, exclude_vendors: Iterable[str | None] = (), *, blocked_identities_fn: _BlockedFn | None = None,
+              vendor_of_fn: Callable[[Any], str | None], in_order_fn: Callable[[str, str | None], Sequence[Row]]) -> list[Row]:
+    del key
+    blk, vendors = _resolve_blocked(blocked, blocked_identities_fn), ({vendor_of_fn(m) for m in builder_models} | set(exclude_vendors)) - {None}
+    return [e for e in in_order_fn("review", preferred) if e["vendor"] not in vendors and identity(e["selection"]) not in blk]
+
+def distinct_vendor_reviewers(builder_models: Iterable[Any] = (), blocked: _StrSet | None = None, key: Any = None,
+                              exclude_vendors: Iterable[str | None] = (), *, reviewers_fn: Callable[..., Sequence[Row]]) -> list[Row]:
+    seen: set[str] = set()
+    picked: list[Row] = []
+    for entry in reviewers_fn(builder_models, blocked=blocked, key=key, exclude_vendors=exclude_vendors):
+        vendor = str(entry["vendor"])
+        if vendor not in seen: seen.add(vendor); picked.append(entry)
+    return picked
+
+def first_other(list_name: str, own_model: Any = None, *, entries_fn: _EntriesFn,
+                blocked_identities_fn: _BlockedFn | None = None, entry_blocked_fn: Callable[[Row, _StrSet], bool] | None = None) -> Row | None:
+    own, blk = str(own_model or "").split("/")[-1], _resolve_blocked(None, blocked_identities_fn)
+    is_blk = entry_blocked_fn or (lambda e, b: identity(e["selection"]) in b)
+    return next((e for e in entries_fn(list_name) if e["selection"]["model"].split("/")[-1] != own and not is_blk(e, blk)), None)
+
+def measured_pick(list_name: str, stats: Mapping[str, Mapping[str, Any]] | None = None, *, load_fn: Callable[[], Mapping[str, Any]],
+                  blocked_identities_fn: _BlockedFn | None = None, first_available_fn: Callable[..., Row | None],
+                  entries_fn: _EntriesFn, entry_blocked_fn: Callable[[Row, _StrSet], bool] | None = None) -> tuple[Row | None, str]:
+    rule = load_fn().get("measured") or {}
+    scores, blk = rule.get("stats", {}) if stats is None else stats, _resolve_blocked(None, blocked_identities_fn)
+    is_blk = entry_blocked_fn or (lambda e, b: identity(e["selection"]) in b)
+    default = first_available_fn(list_name, blocked=blk)
+    listed = {e["id"]: e for e in entries_fn(list_name) if not is_blk(e, blk)}
+    scored = {i: s for i, s in scores.items() if i in listed and s.get("pass_rate") is not None}
+    if not scored: return default, f"unsure: no measured model is in the {list_name} list, default stays"
+    best, floor = max(s["pass_rate"] for s in scored.values()), rule.get("floor", 0.5)
+    if best < floor: return default, f"unsure: best pass rate {best:.2f} is under the floor {floor}, default stays"
+    near = {i: s for i, s in scored.items() if best - s["pass_rate"] <= rule.get("noise", 0.1)}
+    for key in ("cost_per_solved", "tokens_per_solved", "turns_per_solved"):
+        if all(s.get(key) is not None for s in near.values()):
+            pick = min(near, key=lambda i: near[i][key])
+            return listed[pick], f"measured: {pick} has the lowest {key} ({near[pick][key]:.4g}) among {len(near)} within noise of the best pass rate {best:.2f}"
+    return default, "unsure: the models within noise share no cost, token or turn figure, default stays"

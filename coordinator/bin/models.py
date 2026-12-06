@@ -135,40 +135,19 @@ def entry_identities(entry):
 
 
 def entry_blocked(entry, blocked=None):
-    """Whether the entry is blocked: by its own identity, or for a router entry
-    by every Morph model in its chains."""
-    blocked = blocked_identities() if blocked is None else blocked
-    return identity(entry["selection"]) in blocked or entry_identities(entry) <= blocked
+    return core_scheduler.entry_blocked(entry, blocked, blocked_identities_fn=blocked_identities, entry_identities_fn=entry_identities)
 
 
 def router_entry(list_name):
-    """The router entry of a list, or None when the list has none."""
-    for entry in entries(list_name):
-        if is_router(entry):
-            return entry
-    return None
+    return core_scheduler.router_entry(list_name, entries_fn=entries)
 
 
 def router_covers(list_name, selection):
-    """The router entry of a list when it runs the model a selection names.
-
-    A caller that still sends a direct `pi` Morph model is mapped to the
-    router entry, so the launch goes through the router and its fallback. The
-    match is on the blocked-store identity, so a model of another instance
-    never counts."""
-    entry = router_entry(list_name)
-    if entry is None or not isinstance(selection, dict):
-        return None
-    return entry if identity(selection) in entry_identities(entry) else None
+    return core_scheduler.router_covers(list_name, selection, router_entry_fn=router_entry, entry_identities_fn=entry_identities)
 
 
 def selection_identities(selection, list_name="build"):
-    """The identities to block so the entry a selection names is skipped.
-
-    A router selection names one entry that covers every Morph model, so
-    skipping it means blocking each of them."""
-    entry = find(selection, (list_name,))
-    return entry_identities(entry) if entry is not None else {identity(selection)}
+    return core_scheduler.selection_identities(selection, list_name, find_fn=find, entry_identities_fn=entry_identities)
 
 
 def load():
@@ -498,126 +477,31 @@ def is_blocked(selection, blocked=None):
 
 
 def in_order(list_name, preferred=None, task_type=None, table=None):
-    """The entries of a list: the preferred id first, then the entries whose
-    `leads` names the task type, then the rest, each group in list order.
-
-    With a task type, an entry whose `only` omits it is left out unless it is
-    the preferred id."""
-    def rank(entry):
-        if entry["id"] == preferred:
-            return 0
-        return 1 if task_type in entry.get("leads", ()) else 2
-
-    listed = [
-        e for e in entries(list_name, table)
-        if e["id"] == preferred or task_type is None or "only" not in e or task_type in e["only"]
-    ]
-    return sorted(listed, key=rank)
+    return core_scheduler.in_order(list_name, preferred, task_type, table, entries_fn=entries)
 
 
 def load_of(entry, active_counts):
-    """Count active threads attributed to `entry` in an identity->count map."""
-    if not active_counts:
-        return 0
-    keys = set(entry_identities(entry)) | {identity(entry["selection"])}
-    if is_router(entry):
-        instance = entry["selection"]["instanceId"]
-        keys |= {f"{instance}:{chain}" for chain in entry.get("chains") or {}}
-    total = 0
-    for key in keys:
-        count = active_counts.get(key, 0)
-        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-            total += count
-    return total
+    return core_scheduler.load_of(entry, active_counts, entry_identities_fn=entry_identities)
 
 
 def first_available(list_name, preferred=None, blocked=None, task_type=None, active_counts=None, allow=None):
-    """The first entry that is not blocked, or None when every entry is.
-
-    When `active_counts` is given and no explicit `preferred` entry matches,
-    picks the least-utilized unblocked entry by `(at_cap, load / cap, rank)`
-    so concurrent launches spread dynamically across subscriptions.
-    """
-    blocked = blocked_identities() if blocked is None else blocked
-    unblocked = [e for e in in_order(list_name, preferred, task_type) if not entry_blocked(e, blocked) and (allow is None or allow(e))]
-    if not unblocked:
-        return None
-    if not active_counts or (preferred is not None and unblocked[0]["id"] == preferred):
-        return unblocked[0]
-
-    def score(item):
-        rank, entry = item
-        load = load_of(entry, active_counts)
-        cap = entry.get("maxConcurrent")
-        at_cap = cap is not None and load >= cap
-        ratio = (load / cap) if cap else float(load)
-        return (at_cap, ratio, rank)
-
-    return min(enumerate(unblocked), key=score)[1]
+    return core_scheduler.first_available(list_name, preferred, blocked, task_type, active_counts, allow, blocked_identities_fn=blocked_identities, in_order_fn=in_order, entry_blocked_fn=entry_blocked, load_of_fn=load_of)
 
 
 def find(selection, list_names=LISTS):
-    """The entry a selection names.
-
-    A router selection names the router entry of the list when it carries a
-    configured route, because one entry owns every route."""
-    wanted = identity(selection)
-    chain = router_route(selection) if isinstance(selection, dict) else None
-    for name in list_names:
-        for entry in entries(name):
-            if identity(entry["selection"]) == wanted:
-                return entry
-            if chain is not None and is_router(entry) and chain in (entry.get("chains") or {}):
-                return entry
-    return None
+    return core_scheduler.find(selection, list_names, entries_fn=entries)
 
 
 def vendor_of(model):
-    """The vendor of an executed model, given as a selection or a model name.
-
-    A router entry carries a thinking level after a colon, which is not part
-    of the model name."""
-    if isinstance(model, dict):
-        entry = find(model)
-        return entry["vendor"] if entry else None
-    name = str(model or "").split("/")[-1].split(":")[0]
-    for list_name in LISTS:
-        for entry in entries(list_name):
-            if entry["selection"]["model"].split("/")[-1] == name:
-                return entry["vendor"]
-    lowered = name.lower()
-    for prefix, vendor in VENDOR_PREFIXES:
-        if lowered.startswith(prefix):
-            return vendor
-    return None
+    return core_scheduler.vendor_of(model, find_fn=find, entries_fn=entries, vendor_prefixes=VENDOR_PREFIXES, list_names=LISTS)
 
 
 def reviewers(builder_models=(), preferred=None, blocked=None, key=None, exclude_vendors=()):
-    """The gate reviewers a build may use, in order.
-
-    A reviewer of the builder's vendor (or in `exclude_vendors`) is skipped,
-    and so is a blocked one. A builder model of unknown vendor excludes nothing.
-    The list order holds: Astra first, Opus only after it (2026-11-30). `key`
-    no longer rotates vendors; it stays in the signature for callers."""
-    blocked = blocked_identities() if blocked is None else blocked
-    vendors = ({vendor_of(m) for m in builder_models} | set(exclude_vendors)) - {None}
-    eligible = [
-        e
-        for e in in_order("review", preferred)
-        if e["vendor"] not in vendors and identity(e["selection"]) not in blocked
-    ]
-    return eligible
+    return core_scheduler.reviewers(builder_models, preferred, blocked, key, exclude_vendors, blocked_identities_fn=blocked_identities, vendor_of_fn=vendor_of, in_order_fn=in_order)
 
 
 def distinct_vendor_reviewers(builder_models=(), blocked=None, key=None, exclude_vendors=()):
-    """First unblocked non-builder reviewer per distinct vendor, in list order."""
-    seen = set()
-    picked = []
-    for entry in reviewers(builder_models, blocked=blocked, key=key, exclude_vendors=exclude_vendors):
-        if entry["vendor"] not in seen:
-            seen.add(entry["vendor"])
-            picked.append(entry)
-    return picked
+    return core_scheduler.distinct_vendor_reviewers(builder_models, blocked=blocked, key=key, exclude_vendors=exclude_vendors, reviewers_fn=reviewers)
 
 
 def _pi_spec(entry):
@@ -655,37 +539,11 @@ def pi_identities():
 
 
 def first_other(list_name, own_model=None):
-    """The first unblocked entry whose model is not `own_model` (a model name, any provider prefix)."""
-    own = str(own_model or "").split("/")[-1]
-    blocked = blocked_identities()
-    for entry in entries(list_name):
-        if entry["selection"]["model"].split("/")[-1] != own and not entry_blocked(entry, blocked):
-            return entry
-    return None
+    return core_scheduler.first_other(list_name, own_model, entries_fn=entries, blocked_identities_fn=blocked_identities, entry_blocked_fn=entry_blocked)
 
 
 def measured_pick(list_name, stats=None):
-    """The entry the measured rule picks and why: the cheapest model whose pass rate is within the
-    noise band of the best. No usable measurement, a best pass rate under the floor or no cost
-    figure shared by the near-best models gives the default entry and an `unsure` reason."""
-    rule = load().get("measured") or {}
-    stats = rule.get("stats", {}) if stats is None else stats
-    blocked = blocked_identities()
-    default = first_available(list_name, blocked=blocked)
-    listed = {e["id"]: e for e in entries(list_name) if not entry_blocked(e, blocked)}
-    scored = {i: s for i, s in stats.items() if i in listed and s.get("pass_rate") is not None}
-    if not scored:
-        return default, f"unsure: no measured model is in the {list_name} list, default stays"
-    best = max(s["pass_rate"] for s in scored.values())
-    floor = rule.get("floor", 0.5)
-    if best < floor:
-        return default, f"unsure: best pass rate {best:.2f} is under the floor {floor}, default stays"
-    near = {i: s for i, s in scored.items() if best - s["pass_rate"] <= rule.get("noise", 0.1)}
-    for key in ("cost_per_solved", "tokens_per_solved", "turns_per_solved"):
-        if all(s.get(key) is not None for s in near.values()):
-            pick = min(near, key=lambda i: near[i][key])
-            return listed[pick], f"measured: {pick} has the lowest {key} ({near[pick][key]:.4g}) among {len(near)} within noise of the best pass rate {best:.2f}"
-    return default, "unsure: the models within noise share no cost, token or turn figure, default stays"
+    return core_scheduler.measured_pick(list_name, stats, load_fn=load, blocked_identities_fn=blocked_identities, first_available_fn=first_available, entries_fn=entries, entry_blocked_fn=entry_blocked)
 
 
 def main(argv):
