@@ -11,7 +11,7 @@ from coordinator.v2 import gate
 _FENCE, _JSON_BLOCK = re.compile(r"(?s)(?:```.*?```|~~~.*?~~~)"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 _PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
 _TITLE_TICKET = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
-_ZW_RE = re.compile(r"\b(?:zero[- ](?:\w+\s+)?witness(?:es)?|0\s+matched\s+cases?|0\s+replayed\s+records?|0\s+tests?\s+(?:executed|ran)|empty\s+sample)\b", re.I)
+_ZW_RE = re.compile(r"\b(?:zero[- ](?:(?!(?:missing|unmatched|failed|failing|skipped|broken|invalid|unexpected|extra|duplicate|spurious|bad|false)\b)\w+[- ]){0,2}witness(?:es)?|0\s+matched\s+cases?|0\s+replayed\s+records?|0\s+tests?\s+(?:executed|ran)|empty\s+sample)\b", re.I)
 _NON_FINDING_LINE = re.compile(r"(?i)^[ \t]*(?:#+[ \t]*|[-*][ \t]+)?\**[ \t]*(?:failure\s+paths?\s+(?:checked|tested)|acceptance\s+\d+\s*:\s*met\b|check\s+record:|prior\s+gate\s+findings:|deleted\s+test|(?:provides|check|verdict):)")
 _FINDING_HEAD, _FINDING_LINE = re.compile(r"(?i)^[ \t]*#+[ \t]*findings?\b"), re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?\**[ \t]*(?:f\d+\b|(?:\d+\.[ \t]+)?\**(?:critical|major|minor|findings?|zero[- ]witness\s+proof)\b|acceptance\s+\d+\s*:\s*unmet\b)")
 _CANT_START_RE = re.compile(r"(?i)template\s+sections|missing\s+type\s+label|needs\s+exactly\s+one|more\s+than\s+one|unknown\s+(?:type|stage|priority)|already\s+merged|cannot\s+start|keyProblems|not\s+templated")
@@ -75,7 +75,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
     held, head_body = dict[str, str](), dict[str, str]()
     rcap, waived, intents, partial, zw, close_failed = set[str](), set[str](), set[str](), set[str](), set[str](), set[str]()
     merged, head_v, pr_tickets, loose_merges = dict[str, dict[str, Any]](), dict[tuple[int, str], str](), dict[int, int](), dict[int, set[tuple[int, str]]]()
-    closed_pr, fail_rounds, closed_tickets, cant_start, tickets_seen = False, 0, set[int](), set[int](), set[int]()
+    closed_pr, fail_rounds, closed_tickets, cant_start, tickets_seen = False, set[tuple[str, str]](), set[int](), set[int](), set[int]()
     for idx, raw in enumerate(rows):
         ev, d, err = _shape_error(raw)
         if err is not None or ev is None: unk.append({"index": idx, "event": ev, "reason": err}); unk_idx.add(idx); continue
@@ -117,7 +117,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
         elif ev == "close_failed": close_failed.add(r_head)
         elif ev == "gate_finding" and _s(d.get("text")) and _has_zero_witness(d["text"], is_finding=True): zw.add(r_head)
         elif is_rev:
-            if head_v.get((pr, r_head)) == "FAIL": fail_rounds += 1
+            if head_v.get((pr, r_head)) == "FAIL": fail_rounds.add((r_head, _s(raw.get("thread")) or ""))
             txt = _reply_text(d)
             if txt and _has_zero_witness(txt, is_finding=False): zw.add(r_head)
 
@@ -146,4 +146,4 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
     if target in intents: return Decision("wait", "merge_in_flight", target, ticket, ut)
     if v in ("PASS", "SPLIT", "running"): return Decision("merge" if v == "PASS" else ("hold" if v == "SPLIT" else "wait"), {"PASS": "gate_pass", "SPLIT": "gate_split", "running": "gate_running"}[v], target, ticket, ut)
     if v == "FAIL" and ((repo in _LOOSE_REPOS and ticket is not None) if loose is None else (bool(loose) and ticket is not None)): return Decision("merge", "loose_merge_fail", target, ticket, ut)
-    return Decision("hold", "round_cap", target, ticket, ut) if (target in rcap or (v == "FAIL" and fail_rounds >= _ROUND_CAP and target not in waived)) else Decision("wait", "gate_fail" if v == "FAIL" else "no_gate_verdict", target, ticket, ut)
+    return Decision("hold", "round_cap", target, ticket, ut) if (target in rcap or (v == "FAIL" and len(fail_rounds) >= _ROUND_CAP and target not in waived)) else Decision("wait", "gate_fail" if v == "FAIL" else "no_gate_verdict", target, ticket, ut)

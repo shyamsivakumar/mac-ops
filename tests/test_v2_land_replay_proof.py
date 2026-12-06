@@ -20,6 +20,7 @@ JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-202
 DEFAULT_JOURNAL = Path.home() / JOURNAL_REL
 STATEV2_REL = Path(".t3") / "userdata" / "statev2.sqlite"
 ORB_REL = Path("Code") / "coordinator" / "queue" / "orb-projects.json"
+ORB_CACHE_REL = Path("Code") / "coordinator" / "queue" / "orb-read-cache.json"
 MAC_OPS = "shyamsivakumar/mac-ops"
 ALPHA = "shyamsivakumar/alpha-agent"
 HEAD_A, HEAD_B, HEAD_C, HEAD_D = "1" * 40, "2" * 40, "3" * 40, "4" * 40
@@ -246,7 +247,37 @@ def resolve_orb_path() -> Path | None:
     return None
 
 
-def _load_recorded_transcripts(thread_ids: set[str], db_path: Path | None, orb_path: Path | None) -> dict[str, tuple[float | None, str]]:
+def resolve_orb_cache_path() -> Path | None:
+    override = os.environ.get("V2_LAND_ORB_CACHE")
+    if override:
+        p = Path(override)
+        return p if p.is_file() else None
+    for home in (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir)):
+        candidate = home / ORB_CACHE_REL
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_iso_ts(val: object) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    if isinstance(val, str) and val:
+        try:
+            return datetime.datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _load_recorded_transcripts(
+    thread_ids: set[str],
+    db_path: Path | None,
+    orb_path: Path | None,
+    *,
+    orb_cache_path: Path | None = None,
+    ended_ts: dict[str, float] | None = None,
+) -> dict[str, tuple[float | None, str]]:
     out: dict[str, tuple[float | None, str]] = {}
     mcp_ids = sorted(t for t in thread_ids if t.startswith("mcp:"))
     if db_path is not None and db_path.is_file() and mcp_ids:
@@ -267,17 +298,24 @@ def _load_recorded_transcripts(thread_ids: set[str], db_path: Path | None, orb_p
                     except ValueError:
                         continue
                     if "VERDICT:" in txt:
-                        ts = datetime.datetime.fromisoformat(upd.replace("Z", "+00:00")).timestamp() if isinstance(upd, str) else None
-                        out[tid] = (ts, txt)
+                        out[tid] = (_parse_iso_ts(upd), txt)
         finally:
             con.close()
+    orb_cache: dict = {}
+    if orb_cache_path is not None and orb_cache_path.is_file():
+        orb_cache = json.loads(orb_cache_path.read_text(encoding="utf-8"))
     if orb_path is not None and orb_path.is_file():
         orb = json.loads(orb_path.read_text(encoding="utf-8"))
         for tid in thread_ids:
             rec = orb.get(tid)
             if isinstance(rec, dict) and isinstance(rec.get("gateReport"), str) and "VERDICT:" in rec["gateReport"]:
-                upd = rec.get("updatedAt") or rec.get("finishedAt") or rec.get("completedAt")
-                ts = datetime.datetime.fromisoformat(upd.replace("Z", "+00:00")).timestamp() if isinstance(upd, str) else None
+                ts = _parse_iso_ts(rec.get("updatedAt") or rec.get("finishedAt") or rec.get("completedAt"))
+                if ts is None:
+                    cached = orb_cache.get(tid)
+                    if isinstance(cached, dict) and cached.get("status") == "completed" and "VERDICT:" in (cached.get("text") or ""):
+                        ts = _parse_iso_ts(cached.get("at"))
+                if ts is None and ended_ts and tid in ended_ts:
+                    ts = ended_ts[tid]
                 out[tid] = (ts, rec["gateReport"])
     return out
 
@@ -288,32 +326,58 @@ def replay_day_with_transcripts(
     *,
     db_path: Path | None = None,
     orb_path: Path | None = None,
+    orb_cache_path: Path | None = None,
 ) -> dict:
     """Full non-circular v2 replay: strips old gate_verdict rows and injects recorded gate transcripts."""
     all_rows = _load_rows(journal_path)
+    day_start_ts = datetime.datetime.fromisoformat(f"{day}T00:00:00+00:00").timestamp()
+    day_end_ts = datetime.datetime.fromisoformat(f"{day}T23:59:59.999999+00:00").timestamp()
     gate_launches: dict[str, dict] = {}
+    ambiguous_launches: list[str] = []
+    ended_ts: dict[str, float] = {}
     for r in all_rows:
-        if r.get("event") == "launched" and r.get("kind") == "gate" and r.get("thread"):
-            gate_launches[r["thread"]] = r
+        ts = r.get("ts")
+        if not isinstance(ts, (int, float)) or ts > day_end_ts:
+            continue
+        thr = r.get("thread")
+        if r.get("event") == "launched" and r.get("kind") == "gate" and isinstance(thr, str) and thr:
+            prev = gate_launches.get(thr)
+            if prev is None:
+                gate_launches[thr] = r
+            elif (prev.get("repo"), prev.get("pr"), prev.get("head")) != (r.get("repo"), r.get("pr"), r.get("head")):
+                ambiguous_launches.append(thr)
+        elif r.get("event") == "attempt_ended" and isinstance(thr, str) and thr and (r.get("data") or {}).get("outcome") == "completed":
+            ended_ts.setdefault(thr, float(ts))
 
     day_rows = [
         r for r in all_rows
         if isinstance(r.get("ts"), (int, float))
         and datetime.datetime.fromtimestamp(r["ts"], datetime.timezone.utc).strftime("%Y-%m-%d") == day
     ]
+    day_prs = {(r["repo"], r["pr"]) for r in day_rows if r.get("repo") and r.get("pr")}
+    # Discover gate threads strictly from launches for PRs active on day (never consulting gate_verdict)
     day_threads = {
-        r["thread"] for r in day_rows
-        if r.get("thread") and (r.get("event") == "gate_verdict" or (r.get("event") == "launched" and r.get("kind") == "gate"))
+        thr for thr, launch in gate_launches.items()
+        if (launch.get("repo"), launch.get("pr")) in day_prs
     }
-    transcripts = _load_recorded_transcripts(day_threads, db_path, orb_path)
+    transcripts = _load_recorded_transcripts(
+        day_threads, db_path, orb_path, orb_cache_path=orb_cache_path, ended_ts=ended_ts,
+    )
     gate_events: list[dict] = []
-    for tid, (ts, txt) in transcripts.items():
+    unresolved_transcripts: list[str] = []
+    for tid, (ts, txt) in sorted(transcripts.items()):
         launch = gate_launches.get(tid)
         if not launch:
             continue
-        eff_ts = ts if ts is not None else float(launch.get("ts") or 0.0) + 1.0
+        launched_on_day = day_start_ts <= float(launch.get("ts") or 0.0) <= day_end_ts
+        if ts is None:
+            if launched_on_day:
+                unresolved_transcripts.append(tid)
+            continue
+        if not launched_on_day and not (day_start_ts <= ts <= day_end_ts):
+            continue
         gate_events.append({
-            "ts": eff_ts,
+            "ts": ts,
             "event": "gate",
             "repo": launch["repo"],
             "pr": launch["pr"],
@@ -346,16 +410,25 @@ def replay_day_with_transcripts(
         hold_evs = [(i, e) for i, e in evs if e["event"] in ("merge_held", "merge_hold", "round_cap")]
         if merged:
             old_action = "merge"
-            cut = next(i for i, e in evs if e["event"] in ("merge_intent", "merged"))
+            cut_idx = next(i for i, e in evs if e["event"] in ("merge_intent", "merged"))
+            cut_candidates = [float(rows[cut_idx].get("ts") or 0.0)]
+            for _, me in merged:
+                if isinstance(me.get("ts"), (int, float)):
+                    cut_candidates.append(float(me["ts"]))
+                mat = _parse_iso_ts((me.get("data") or {}).get("merged_at"))
+                if mat is not None:
+                    cut_candidates.append(mat)
+            cut_ts = min(cut_candidates)
+            prefix = [r for i, r in enumerate(rows[:cut_idx]) if float(r.get("ts") or 0.0) < cut_ts]
         elif hold_evs:
             old_action = "hold"
-            cut = hold_evs[0][0]
+            prefix = rows[:hold_evs[0][0]]
             hold_total += 1
         else:
             old_action = "wait"
-            cut = len(rows)
+            prefix = rows
 
-        dec = land.decide(rows[:cut], repo, pr)
+        dec = land.decide(prefix, repo, pr)
         max_unknown = max(max_unknown, len(dec.unknown))
         all_total += 1
         if dec.action == old_action:
@@ -391,6 +464,7 @@ def replay_day_with_transcripts(
 
     return {
         "day": day, "transcripts_loaded": len(gate_events), "unknown_shapes": max_unknown,
+        "unresolved_transcripts": unresolved_transcripts, "ambiguous_launches": ambiguous_launches,
         "all_total": all_total, "all_agree": all_agree, "mismatches": mismatches,
         "hold_total": hold_total, "hold_agree": hold_agree,
         "close_total": close_total, "close_agree": close_agree, "close_mismatches": close_mismatches,
@@ -465,6 +539,16 @@ class V2LandZeroWitnessTests(unittest.TestCase):
             reply = f"```json\n{block}\n```\n{_pass_reply(HEAD_A)}"
             ev = {"event": "gate", "repo": ALPHA, "pr": 11, "head": HEAD_A, "thread": "T-r", "data": {"reply": reply}}
             self.assertEqual(land.decide([ev], ALPHA, 11)[:2], ("hold", "zero_witness_proof"), phrase)
+
+        # Two-word positive qualifier ("zero real ticket witnesses") MUST hold, while negated qualifier
+        # ("zero missing witnesses; all seven are present") MUST NOT false-positive on a valid PASS.
+        two_word_reply = _pass_reply(HEAD_A, prefix="**F1 · Major** — replay has zero real ticket witnesses.\n\n")
+        ev_2w = {"event": "gate", "repo": ALPHA, "pr": 14, "head": HEAD_A, "thread": "T-r", "data": {"reply": two_word_reply}}
+        self.assertEqual(land.decide([ev_2w], ALPHA, 14)[:2], ("hold", "zero_witness_proof"))
+
+        negated_reply = _pass_reply(HEAD_A, prefix="**F1 · Major** — zero missing witnesses; all seven are present.\n\n")
+        ev_neg = {"event": "gate", "repo": ALPHA, "pr": 16, "head": HEAD_A, "thread": "T-r", "data": {"reply": negated_reply}}
+        self.assertEqual(land.decide([ev_neg], ALPHA, 16)[:2], ("merge", "gate_pass"))
 
         # ACCEPTANCE unmet with zero witnesses holds even on PASS
         unmet_reply = _pass_reply(HEAD_A, prefix="ACCEPTANCE 1: unmet | proof ran 0 replayed records\n")
@@ -644,6 +728,20 @@ class V2LandPolicyTests(unittest.TestCase):
         ]
         self.assertEqual(land.decide(rc[:2], ALPHA, 52)[:2], ("hold", "round_cap"))
         self.assertEqual(land.decide(rc, ALPHA, 52)[:2], ("wait", "gate_fail"))
+        # Duplicate delivery of the exact same FAIL (head, thread) 3 times MUST NOT trigger round_cap
+        dup_fail = [
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 54, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL"}},
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 54, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL"}},
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 54, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL"}},
+        ]
+        self.assertEqual(land.decide(dup_fail, ALPHA, 54)[:2], ("wait", "gate_fail"))
+        distinct_fails = [
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 55, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "FAIL"}},
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 55, "head": HEAD_B, "thread": "T-2", "data": {"verdict": "FAIL"}},
+            {"event": "gate_verdict", "repo": ALPHA, "pr": 55, "head": HEAD_C, "thread": "T-3", "data": {"verdict": "FAIL"}},
+        ]
+        self.assertEqual(land.decide(distinct_fails, ALPHA, 55)[:2], ("hold", "round_cap"))
+
         split = [{"event": "gate_verdict", "repo": ALPHA, "pr": 53, "head": HEAD_A, "thread": "T-1", "data": {"verdict": "SPLIT"}}]
         self.assertEqual(land.decide(split, ALPHA, 53)[:2], ("hold", "gate_split"))
 
@@ -741,10 +839,23 @@ class V2LandReplay20261205Tests(unittest.TestCase):
         orb_path = resolve_orb_path()
         if not journal_path.is_file() or db_path is None:
             self.skipTest("local journal/statev2 unavailable")
-        res = replay_day_with_transcripts(journal_path, "2026-12-05", db_path=db_path, orb_path=orb_path)
+        orb_cache_path = resolve_orb_cache_path()
+        res = replay_day_with_transcripts(
+            journal_path, "2026-12-05", db_path=db_path, orb_path=orb_path, orb_cache_path=orb_cache_path,
+        )
         self.assertEqual(res["all_total"], 53)
         self.assertGreater(res["transcripts_loaded"], 80)
+        self.assertEqual(res["unresolved_transcripts"], [])
+        self.assertEqual(res["ambiguous_launches"], [])
         self.assertEqual(res["unknown_shapes"], 0)
+        # Verify #1894 has 3 distinct failing heads with independent completed FAIL transcripts
+        tr_1894 = _load_recorded_transcripts({
+            "mcp:launch:0ae46e96b01c16f07b05eac48979a6da97641fb960855e9c99acba24f498669f",
+            "mcp:launch:a4ab9a65b0cbf8286f9cf982ea695568326dbef11da4fef951edb98859023d39",
+            "mcp:launch:33f72299eb686b60238bcf50ea67cd0c77df7fe1ea4d32b8843a9c2978ba5134",
+        }, db_path, None)
+        self.assertEqual(len(tr_1894), 3)
+        self.assertTrue(all("VERDICT: FAIL" in txt for _, txt in tr_1894.values()))
         self.assertEqual(res["hold_agree"], res["hold_total"])
         self.assertEqual(res["close_agree"], res["close_total"], res["close_mismatches"])
         self.assertEqual(res["mid_wait_ok"], res["mid_wait_total"])

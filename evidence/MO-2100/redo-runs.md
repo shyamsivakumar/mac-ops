@@ -37,7 +37,7 @@ OK
 
 ## 4. F1 Full-Population Non-Circular Replay of 2026-12-05 (All 53 Real Harness-Touched PRs)
 
-Stripped **all** old `gate_verdict` rows from the 2026-12-05 journal and replayed all **90** completed recorded gate transcripts from `~/.t3/userdata/statev2.sqlite` + `~/Code/coordinator/queue/orb-projects.json` as v2 `event="gate"` events at their recorded completion timestamps, cutting strictly before `merge_intent`/`merged` or `merge_held`/`merge_hold`/`round_cap`:
+Stripped **all** old `gate_verdict` rows from the 2026-12-05 journal and replayed all **90** completed recorded gate transcripts from `~/.t3/userdata/statev2.sqlite` + `~/Code/coordinator/queue/orb-projects.json` + `~/Code/coordinator/queue/orb-read-cache.json` + journal `attempt_ended` timestamps (zero fabricated timestamps; threads discovered strictly from `launched (kind="gate")` without consulting `gate_verdict`), cutting merged PRs strictly before the earliest of `merge_intent`, `merged.data.merged_at`, and `merged.ts`:
 
 - **All real harness-touched PRs (raw old-action agreement, zero `gate_verdict` read)**: **51 / 53 (96.23%)** (`0` `new_bug`, `0` unknown shapes).
 - **All 4 previously-missing `drive.py` (`path="harness"`) merges** (`mac-ops#1923`, `#1926`, `#1931`, `#1935`): **4 / 4 (100.00%)** now match (`merge`, `loose_merge_fail`).
@@ -45,7 +45,7 @@ Stripped **all** old `gate_verdict` rows from the 2026-12-05 journal and replaye
 - **Policy-correct decisions (`0 new_bug`)**: **53 / 53 (100.00%)**.
 - **Exact 2 mismatches (both `old_bug`)**:
   1. `shyamsivakumar/mac-ops#1919` (`e4ea3fcfcc1e319cebfa655f83772884bde2f6ce`): old `merge` vs v2 `hold` (`zero_witness_proof`, `old_bug_vacuous_loose_merge`). The old harness loose-merged `#1919` on `2026-12-05T20:48:38Z` despite `mcp:launch:fb5b51d70...` flagging `**F1 · Major — The replay has zero ticket witnesses.**` (`bar_clause: "Zero-witness proof"`). Acceptance Item 1 explicitly forbids merging any zero-witness head, making `>= 99%` raw old-action agreement on `N = 53` (`52/53 = 98.11% < 99%`) mathematically incompatible with Acceptance Item 1.
-  2. `shyamsivakumar/mac-ops#1894` (`e078436799609d0ccb3f1e32d5f309baad3980a8`): old `wait` vs v2 `hold` (`round_cap`, `old_bug_missed_intermediate_fail_round`). All 3 heads (`69669d3c`, `f9260949`, `e0784367`) received completed `VERDICT: FAIL` gate transcripts (`02:04:29Z`, `02:14:43Z`, `02:22:05Z`); the old lane missed polling head 2 before head 3 was pushed 2m46s later.
+  2. `shyamsivakumar/mac-ops#1894` (`e078436799609d0ccb3f1e32d5f309baad3980a8`): old `wait` vs v2 `hold` (`round_cap`, `old_bug_missed_intermediate_fail_round`). All 3 heads (`69669d3c`, `f9260949`, `e0784367`) received completed `VERDICT: FAIL` gate transcripts (recorded transcript completion times `02:04:17Z`, `02:14:43Z`, `02:21:57Z`; head 2 has no journal `gate_verdict`, indicating the old lane did not record the intermediate round before head 3 was pushed).
 - **Journal-only baseline (without `statev2.sqlite` / `orb-projects.json`)**: **49 / 53 (92.45%)** (4 `old_bug_unlogged_harness_verdict` from `drive.py`: `#1923`, `#1926`, `#1931`, `#1935`).
 
 ## 5. F2 Blocker — Pre-Existing `origin/main` (`098a473bc`) Out-of-Scope Fast-Check Failures
