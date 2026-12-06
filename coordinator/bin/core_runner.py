@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
-import fcntl, hashlib, importlib, json, os, re, shutil, sqlite3, subprocess, sys, uuid
+from datetime import datetime
+import fcntl, hashlib, importlib, json, os, re, shutil, sqlite3, subprocess, sys, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -352,3 +353,105 @@ def resolve_builder_outcome(pushed: str | None, head: str | None, evidence: Mapp
 def build_pr_create_argv(repo: str, branch: str, title: str, number: int, head: str | None, proof: str, *, base: str = "main") -> list[str]:
     return ["pr", "create", "-R", repo, "--base", base, "--head", branch, "--title", f"{title} (Refs #{number})",
             "--body", f"Refs #{number}\n\nBuilder check: PASS {head}\n\n## Proof\n\n{proof}"]
+TRUTHY_VALUES, RUNNER_JOB_RE = frozenset({"1", "true", "yes", "on"}), re.compile(r"runner:[0-9a-f]{64}")
+VERDICT_LINE_RE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
+RATE_LIMIT_RE = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
+QUOTA_REFUSAL_RE = re.compile(r"monthly limit|need at least \$\d+ in credits|spend limit|usage limit|quota (?:exhausted|exceeded)|insufficient_quota|exceeded your current quota|no credits remaining|credit balance|insufficient balance", re.I)
+DEFINITE_LAUNCH_REFUSAL_RE = re.compile(QUOTA_REFUSAL_RE.pattern + r"|(?:unknown|unsupported|invalid) model|model [^\n]*not (?:found|available|supported)|(?:unknown|invalid) (?:option|flag|argument)|not logged in|authentication (?:failed|required)|invalid api key|\bunauthorized\b", re.I)
+def env_flag_enabled(name: str, env: Mapping[str, str] | None = None, *, default: bool = False) -> bool:
+    raw = (os.environ if env is None else env).get(name, "").strip().lower()
+    return raw not in OFF_VALUES if default else raw in TRUTHY_VALUES
+def placement_provider(settings: Any, key: str, default: str) -> str:
+    policy = settings.get("placement") if isinstance(settings, dict) else None
+    providers = policy.get("providers") if isinstance(policy, dict) else None
+    val = providers.get(key) if isinstance(providers, dict) else None
+    return val.strip() if isinstance(val, str) and val.strip() else default
+def is_runner_job(handle: Any) -> bool: return isinstance(handle, str) and RUNNER_JOB_RE.fullmatch(handle) is not None
+def job_tag(job: Any) -> str | None: return f"req:{job[7:19]}" if is_runner_job(job) else None
+def select_kind_model(kind: Any, *, build_model: str, gate_model: str, preread_model: str) -> str:
+    norm = (kind or "").strip().lower()
+    return gate_model if norm in ("review", "gate") else preread_model if norm.startswith(("preread", "pre-")) else build_model
+def build_executor_launch_args(brief: str, chosen_model: str, *, default_executor: str, platform: str | None = None, repo: str | None = None, runner: Any = None, runner_dir: Any = None, use_runner_settings: bool = False, provider: Any = None, provider_flags: tuple[str, str] = ("--execute", "--provider"), title_tag: Any = None) -> tuple[list[str], str | None, str]:
+    args, mode = ["--executor", default_executor, "--model", chosen_model], "default"
+    if platform == "ios" and use_runner_settings:
+        if runner != "m1" or not isinstance(runner_dir, str) or not runner_dir.isprintable() or not Path(runner_dir).is_absolute() or ".." in Path(runner_dir).parts or not isinstance(repo, str) or Path(runner_dir).name != repo.rsplit("/", 1)[-1]:
+            return [], "ios_runner_invalid", "runner"
+        args, mode = ["--executor", f"runner:{runner}", "--runner-dir", runner_dir, "--model", chosen_model], "runner"
+    elif platform == "ios":
+        if not isinstance(provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", provider) or provider.lower() == "builtin" or provider.lower().startswith("aop_"):
+            return [], "ios_provider_invalid", "provider"
+        args, mode = [*args, provider_flags[0], provider_flags[1], provider], "provider"
+    extra = ["--title", title_tag] if isinstance(title_tag, str) and title_tag and platform != "ios" else []
+    return [*args, *extra, "-x", brief], None, mode
+def parse_quota_reset(text: Any, now: float | None = None) -> float | None:
+    now, msg = time.time() if now is None else float(now), str(text or "")
+    if m := re.search(r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:\d{2}|UTC))?", msg, re.I):
+        raw, tz = m.group(1), m.group(2)
+        if len(raw) == 10: raw, tz = raw + "T00:00:00", tz or "+00:00"
+        if tz:
+            with suppress(ValueError, OverflowError, OSError):
+                ts = datetime.fromisoformat(raw + ("+00:00" if tz.upper() in ("Z", "UTC") else tz)).timestamp()
+                if ts > now: return ts
+    if m := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", msg, re.I):
+        reset = now // 86400 * 86400 + int(m.group(1)) * 3600 + int(m.group(2)) * 60
+        return reset + 86400 if reset <= now else reset
+    if m := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", msg, re.I): return now + int(m.group(1))
+    return None
+def format_launch_errors(failures: Sequence[tuple[Any, str]], max_len: int = 196, *, empty_message: str = "launch exited 1", mixed_head: str = "launch failed") -> str:
+    if not failures: return empty_message
+    if len(failures) == 1: return failures[0][1][:max_len].rstrip()
+    parsed = [(str(m).rsplit("/", 1)[-1], p, d) for m, msg in failures for p, _, d in (msg.partition(": "),)]
+    head = parsed[0][1] if len({p for _, p, _ in parsed}) == 1 else mixed_head
+    if len({d for _, _, d in parsed}) == 1:
+        names = ", ".join(m for m, _, _ in parsed)
+        return (f"{head} ({names})" + (f": {parsed[0][2]}" if parsed[0][2] else ""))[:max_len].rstrip()
+    budget = max(16, max(32, max_len - len(head) - 2 - 3 * (len(parsed) - 1)) // len(parsed))
+    tag_cap = min(12, max(4, budget // 3))
+    parts = [f"{m[:tag_cap]}: {(d or p)[:max(8, budget - len(m[:tag_cap]) - 2)]}".rstrip() for m, p, d in parsed]
+    return f"{head}: " + " | ".join(parts)
+def classify_export_stderr(err: str, target_id: str = "", *, url_prefix: str = "") -> str | None:
+    if re.search(r"too many full reads", err, re.I): return "read_throttled"
+    pat = rf"(?:error:\s*)?thread\s+{(f'(?:{re.escape(url_prefix)})?' if url_prefix else '')}{re.escape(target_id)}\s+(?:does not exist|not found)\.?"
+    return "not_found" if target_id and any(re.fullmatch(pat, line.strip(), re.I) for line in err.splitlines()) else None
+def classify_executor_exit(returncode: int, args: Sequence[Any], *, recovery_on: bool, has_thread_ref: bool, scrub_lines: Sequence[str], prefix: str = "executor", quota_re: re.Pattern[str] = QUOTA_REFUSAL_RE, rate_limit_re: re.Pattern[str] = RATE_LIMIT_RE, refusal_re: re.Pattern[str] = DEFINITE_LAUNCH_REFUSAL_RE, reset_parser: Callable[[Any], float | None] = parse_quota_reset) -> tuple[str, str, float | None]:
+    is_runner, no_thread = len(args) > 1 and str(args[1]).startswith("runner:"), returncode > 0 and bool(args) and args[0] == "--executor" and not has_thread_ref
+    diag, reset_at = "\n".join([ln for ln in scrub_lines if re.match(r"^(?:error|fatal):", ln, re.I)] or scrub_lines), None
+    if no_thread and not is_runner and recovery_on and quota_re.search(diag): kind, reset_at = "quota", reset_parser(diag)
+    elif no_thread and rate_limit_re.search(diag): kind = "rate_limit"
+    elif no_thread and not is_runner and refusal_re.search(diag): kind = "launch_refused"
+    else: kind = "error"
+    detail = "; ".join(scrub_lines)[:160].strip() if args and args[0] == "--executor" and recovery_on else ""
+    return kind, f"{prefix} {args[0]} exited {returncode}" + (f": {detail}" if detail else ""), reset_at
+def final_text(export: Any) -> str:
+    messages = (export or {}).get("messages") if isinstance(export, dict) else None
+    last = messages[-1] if isinstance(messages, list) and messages else {}
+    raw = last.get("content") if isinstance(last, dict) else None; blocks: list[Any] = raw if isinstance(raw, list) else []
+    if not isinstance(last, dict) or last.get("role") != "assistant" or any(isinstance(x, dict) and x.get("type") == "tool_use" for x in blocks): return ""
+    return "\n".join(str(x.get("text") or "") for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
+def classify_transcript_text(text: str, *, rate_limit_re: re.Pattern[str] = RATE_LIMIT_RE) -> tuple[str, dict[str, str] | None, str | None]:
+    if not text: return "ok", {"state": "running", "text": ""}, None
+    if limited := rate_limit_re.search(text): return "rate_limited", None, limited.group(0)
+    return "ok", {"state": "failed" if re.search(r"(?im)^\s*(?:error|fatal)[:\s]", text) else "done", "text": text}, None
+def parse_verdict_lines(text: Any, *, pattern: re.Pattern[str] = VERDICT_LINE_RE) -> dict[str, str]:
+    lines = pattern.findall(text or "")
+    return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}
+def build_launch_refusal(job: Mapping[str, Any], reply: str, now: float, parse_refusal: Callable[[str, float], tuple[Mapping[str, Any], Any, Any]], parse_request_id: Callable[[str], Mapping[str, Any]], *, quota_re: re.Pattern[str] = QUOTA_REFUSAL_RE, rate_limit_re: re.Pattern[str] = RATE_LIMIT_RE, reset_parser: Callable[[Any, float], float | None] = parse_quota_reset) -> dict[str, Any] | None:
+    request, selection = job.get("clientRequestId"), job.get("modelSelection")
+    provider, model = (selection.get("instanceId"), selection.get("model")) if isinstance(selection, dict) else (None, None)
+    if not (isinstance(request, str) and request and isinstance(provider, str) and provider and isinstance(model, str) and model): return None
+    payload, status, reset = parse_refusal(reply, now)
+    if status and 400 <= status < 500 and status not in (402, 403, 429): return None
+    failure = error if isinstance(error := payload.get("error"), dict) else {"message": error}
+    message, code = str(failure.get("message", "")), failure.get("code")
+    if code == "insufficient_quota" or quota_re.search(message): kind = "quota_or_billing"
+    elif status == 429 or code == "rate_limit_exceeded" or rate_limit_re.search(message): kind = "rate_limit"
+    else: return None
+    if reset is None: reset = reset_parser(message, now)
+    fields = parse_request_id(request)
+    key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request
+    route_key = hashlib.sha256(json.dumps([request, provider, model]).encode()).hexdigest()[:24]
+    base = ws.get("baseRef") if isinstance(ws := job.get("workspaceStrategy"), dict) else None
+    head = fields["head"] or (base if isinstance(base, str) and SHA_RE.fullmatch(base) else None)
+    return {"repo": fields["repo"], "ticket": fields["ticket"], "pr": fields["pr"], "head": head, "model": model, "data": {"job_id": f"{key}:refused-{route_key}", "request": request, "outcome": "refused", "kind": kind, "provider": f"{provider}:{model}", "reset": reset}}
+def matches_refusal_row(row: Any, head: Any, job_id: str) -> bool:
+    return isinstance(row, dict) and row.get("event") == "job_ended" and row.get("head") == head and isinstance(data := row.get("data"), dict) and data.get("job_id") == job_id and data.get("outcome") == "refused"

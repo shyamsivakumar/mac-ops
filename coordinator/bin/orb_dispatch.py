@@ -8,7 +8,6 @@ from collections import defaultdict
 from contextvars import ContextVar
 from datetime import datetime
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -21,25 +20,16 @@ import sys
 import time
 from contextlib import closing
 
-TRUTHY = {"1", "true", "yes", "on"}
-FALSY = {"0", "false", "no", "off"}
+if __package__: from . import core_runner
+else:
+    if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import core_runner
+
+TRUTHY, FALSY = set(core_runner.TRUTHY_VALUES), set(core_runner.OFF_VALUES)
 _OPAQUE_TOKEN = re.compile(r"(?<![A-Za-z0-9/._-])(?=[A-Za-z0-9_-]{24,})(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]+")
 _DIAG_WORDS = frozenset({"error", "fatal", "warning", "model", "limit", "credits", "usage", "quota", "rate", "invalid", "unknown", "unsupported", "failed", "failure", "denied", "unauthorized", "authentication", "timeout", "timed", "connection", "reset", "closed", "broken", "pipe", "unavailable", "overloaded", "orb", "runner", "executor", "thread", "amp", "status", "code", "http", "monthly", "balance", "spend", "need", "least", "start", "resume", "your", "with", "from", "that", "this", "have", "been", "not", "for", "and", "the", "are", "was", "use", "work", "without", "machine", "local", "own", "cli", "option", "flag", "argument", "write", "response", "logged", "api", "key", "too", "many", "requests", "bad", "gateway", "502", "503", "504", "429"})
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
-VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
-RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
-QUOTA_REFUSAL = re.compile(
-    r"monthly limit|need at least \$\d+ in credits|spend limit|usage limit|quota (?:exhausted|exceeded)|"
-    r"insufficient_quota|exceeded your current quota|no credits remaining|credit balance|insufficient balance",
-    re.I,
-)
-DEFINITE_LAUNCH_REFUSAL = re.compile(
-    QUOTA_REFUSAL.pattern + r"|"
-    r"(?:unknown|unsupported|invalid) model|model [^\n]*not (?:found|available|supported)|"
-    r"(?:unknown|invalid) (?:option|flag|argument)|not logged in|authentication (?:failed|required)|"
-    r"invalid api key|\bunauthorized\b",
-    re.I,
-)
+VERDICT_LINE, RATE_LIMIT, QUOTA_REFUSAL, DEFINITE_LAUNCH_REFUSAL = core_runner.VERDICT_LINE_RE, core_runner.RATE_LIMIT_RE, core_runner.QUOTA_REFUSAL_RE, core_runner.DEFINITE_LAUNCH_REFUSAL_RE
 BUILD_MODELS = ("google-vertex/gemini-4-neon",)
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "google-vertex/gemini-4-neon"
@@ -59,42 +49,12 @@ class QuotaRefused(LaunchRefused):
 class ReadThrottled(OrbError): """Amp throttled repeated exports of this thread."""
 class ThreadNotFound(OrbError): """Amp confirmed the thread does not exist."""
 
-def enabled(env=None):
-    """Whether orb dispatch is on. Unset means off, so dispatch is unchanged."""
-    return ((env if env is not None else os.environ).get("ORB_DISPATCH", "")).strip().lower() in TRUTHY
-
-def launch_recovery_on(env=None):
-    return ((env if env is not None else os.environ).get("ORB_LAUNCH_RECOVERY", "")).strip().lower() not in FALSY
-
-def overflow_provider(settings):
-    policy = settings.get("placement") if isinstance(settings, dict) else None
-    providers = policy.get("providers") if isinstance(policy, dict) else None
-    val = providers.get("amp") if isinstance(providers, dict) else None
-    return val.strip() if isinstance(val, str) and val.strip() else "amp"
-
-def job_tag(job):
-    return f"req:{job[7:19]}" if is_runner_job(job) else None
-
+def enabled(env=None): return core_runner.env_flag_enabled("ORB_DISPATCH", env, default=False)
+def launch_recovery_on(env=None): return core_runner.env_flag_enabled("ORB_LAUNCH_RECOVERY", env, default=True)
+def overflow_provider(settings): return core_runner.placement_provider(settings, "amp", "amp")
+job_tag, parse_quota_reset, final_text = core_runner.job_tag, core_runner.parse_quota_reset, core_runner.final_text
 _LIST_PAGE_SIZE = 50
 _LIST_MAX_PAGES = 20
-
-def parse_quota_reset(text, now=None):
-    now, msg = time.time() if now is None else float(now), str(text or "")
-    if m := re.search(r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:\d{2}|UTC))?", msg, re.I):
-        raw, tz = m.group(1), m.group(2)
-        if len(raw) == 10: raw, tz = raw + "T00:00:00", tz or "+00:00"
-        if tz:
-            try:
-                ts = datetime.fromisoformat(raw + ("+00:00" if tz.upper() in ("Z", "UTC") else tz)).timestamp()
-                if ts > now: return ts
-            except (ValueError, OverflowError, OSError):
-                pass
-    if m := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", msg, re.I):
-        reset = now // 86400 * 86400 + int(m.group(1)) * 3600 + int(m.group(2)) * 60
-        return reset + 86400 if reset <= now else reset
-    if m := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", msg, re.I):
-        return now + int(m.group(1))
-    return None
 
 def find_thread_by_title(tag, timeout=15):
     if not isinstance(tag, str) or not tag: raise OrbError("thread lookup needs a job tag")
@@ -139,18 +99,7 @@ def extract_thread_id(result):
         raise OrbError("runner job has no registered thread")
     return tid
 
-def format_launch_errors(failures, max_len=196):
-    if not failures: return "amp --executor exited 1"
-    if len(failures) == 1: return failures[0][1][:max_len].rstrip()
-    parsed = [(str(m).rsplit("/", 1)[-1], *msg.partition(": ")[::2]) for m, msg in failures]
-    head = parsed[0][1] if len({p for _, p, _ in parsed}) == 1 else "amp launch failed"
-    if len({d for _, _, d in parsed}) == 1:
-        names = ", ".join(m for m, _, _ in parsed)
-        return (f"{head} ({names})" + (f": {parsed[0][2]}" if parsed[0][2] else ""))[:max_len].rstrip()
-    budget = max(16, max(32, max_len - len(head) - 2 - 3 * (len(parsed) - 1)) // len(parsed))
-    tag_cap = min(12, max(4, budget // 3))
-    parts = [f"{m[:tag_cap]}: {(d or p)[:max(8, budget - len(m[:tag_cap]) - 2)]}".rstrip() for m, p, d in parsed]
-    return f"{head}: " + " | ".join(parts)
+def format_launch_errors(failures, max_len=196): return core_runner.format_launch_errors(failures, max_len, empty_message="amp --executor exited 1", mixed_head="amp launch failed")
 
 def _safe_stderr(err, args, limit=160, sep="; "):
     text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(err or "")).replace("\r", "\n").replace("\x00", "")
@@ -167,10 +116,7 @@ def _safe_stderr(err, args, limit=160, sep="; "):
     if any(re.match(r"^(?:error|fatal):", ln, re.I) for ln in lines): lines = [ln for ln in lines if not re.match(r"^warning:", ln, re.I)]
     return sep.join(lines)[:limit].strip()
 
-def model_for(kind):
-    """The model a job kind runs on. A gate never shares the builder's vendor."""
-    kind = (kind or "").strip().lower()
-    return GATE_MODEL if kind in ("review", "gate") else PREREAD_MODEL if kind.startswith(("preread", "pre-")) else BUILD_MODELS[0]
+def model_for(kind): return core_runner.select_kind_model(kind, build_model=BUILD_MODELS[0], gate_model=GATE_MODEL, preread_model=PREREAD_MODEL)
 
 def _run(args, cwd=None, timeout=300):
     binary = os.environ.get("AMP_BIN") or shutil.which("amp") or ""
@@ -185,39 +131,13 @@ def _run(args, cwd=None, timeout=300):
     if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
         err = done.stderr or ""
         if args[:2] == ["threads", "export"]:
-            if re.search(r"too many full reads", err, re.I):
-                raise ReadThrottled("amp threads export read-throttled")
-            tid = re.escape(args[2]) if len(args) > 2 else ""
-            if tid and any(re.fullmatch(rf"(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?", line.strip(), re.I) for line in err.splitlines()):
-                raise ThreadNotFound("thread not found")
-        is_ios_runner = len(args) > 1 and str(args[1]).startswith("runner:")
-        no_thread = done.returncode > 0 and args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + err)
+            exp = core_runner.classify_export_stderr(err, str(args[2]) if len(args) > 2 else "", url_prefix="https://ampcode.com/threads/")
+            if exp == "read_throttled": raise ReadThrottled("amp threads export read-throttled")
+            if exp == "not_found": raise ThreadNotFound("thread not found")
         scrub_lines = _safe_stderr(err, args, limit=2000, sep="\n").splitlines() if args[0] == "--executor" else []
-        err_lines = [ln for ln in scrub_lines if re.match(r"^(?:error|fatal):", ln, re.I)]
-        diag = "\n".join(err_lines or scrub_lines)
-        reset_at = None
-        if no_thread and not is_ios_runner and launch_recovery_on() and QUOTA_REFUSAL.search(diag):
-            error_type, reset_at = QuotaRefused, parse_quota_reset(diag)
-        elif no_thread and RATE_LIMIT.search(diag):
-            error_type = RateLimited
-        elif no_thread and not is_ios_runner and DEFINITE_LAUNCH_REFUSAL.search(diag):
-            error_type = LaunchRefused
-        else:
-            error_type = OrbError
-        detail = "; ".join(scrub_lines)[:160].strip() if args[0] == "--executor" and launch_recovery_on() else ""
-        msg = f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else "")
-        raise (QuotaRefused(msg, reset_at=reset_at) if error_type is QuotaRefused else error_type(msg))
+        kind, msg, reset_at = core_runner.classify_executor_exit(done.returncode, args, recovery_on=launch_recovery_on(), has_thread_ref=bool(THREAD_URL.search((done.stdout or "") + err)), scrub_lines=scrub_lines, prefix="amp", quota_re=QUOTA_REFUSAL, rate_limit_re=RATE_LIMIT, refusal_re=DEFINITE_LAUNCH_REFUSAL, reset_parser=parse_quota_reset)
+        raise QuotaRefused(msg, reset_at=reset_at) if kind == "quota" else {"rate_limit": RateLimited, "launch_refused": LaunchRefused, "error": OrbError}[kind](msg)
     return done.stdout
-
-def final_text(export):
-    """The last message's text if the assistant sent it with no tool call pending; else "".
-    Roles come from `amp threads export` JSON, so no quoted text can pose as a speaker."""
-    messages = (export or {}).get("messages") if isinstance(export, dict) else None
-    last = messages[-1] if isinstance(messages, list) and messages else {}
-    blocks = last.get("content") if isinstance(last, dict) and isinstance(last.get("content"), list) else []
-    if last.get("role") != "assistant" or any(isinstance(x, dict) and x.get("type") == "tool_use" for x in blocks):
-        return ""
-    return "\n".join(x.get("text") or "" for x in blocks if isinstance(x, dict) and x.get("type") == "text").strip()
 
 def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None, orb_provider=None):
     if not isinstance(brief, str) or not brief.strip():
@@ -233,29 +153,14 @@ def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None
             journal.emit("refused", "orb_dispatch", repo=repo, reason="launch_settings_unreadable")
             raise LaunchRefused("cannot read repository launch settings") from None
     chosen = model or model_for("build")
-    args = ["--executor", "orb", "--model", chosen]
-    failure_reason = "ios_orb_launch_failed"
-    if platform == "ios":
-        if settings is not None:
-            runner = settings.get("ampRunner")
-            directory = settings.get("ampRunnerDir")
-            if (runner != "m1" or not isinstance(directory, str) or not directory.isprintable()
-                    or not Path(directory).is_absolute() or ".." in Path(directory).parts
-                    or Path(directory).name != repo.rsplit("/", 1)[-1]):
-                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_runner_invalid")
-                raise OrbError("iOS dispatch needs the M1 runner and an absolute checkout path")
-            args = ["--executor", f"runner:{runner}", "--runner-dir", directory, "--model", chosen]
-            failure_reason = "ios_runner_launch_failed"
-        else:
-            if (not isinstance(orb_provider, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", orb_provider)
-                    or orb_provider.lower() == "builtin" or orb_provider.lower().startswith("aop_")):
-                journal.emit("refused", "orb_dispatch", repo=repo, reason="ios_orb_provider_invalid")
-                raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
-            args += ["--orb-execute", "--orb-provider", orb_provider]
+    argv, err_code, mode = core_runner.build_executor_launch_args(brief, chosen, default_executor="orb", platform=platform, repo=repo, runner=settings.get("ampRunner") if settings is not None else None, runner_dir=settings.get("ampRunnerDir") if settings is not None else None, use_runner_settings=settings is not None, provider=orb_provider, provider_flags=("--orb-execute", "--orb-provider"), title_tag=_LAUNCH_TAG.get())
+    if err_code:
+        reason, text = ("ios_runner_invalid", "iOS dispatch needs the M1 runner and an absolute checkout path") if err_code == "ios_runner_invalid" else ("ios_orb_provider_invalid", "iOS orb dispatch needs a configured self-hosted provider")
+        journal.emit("refused", "orb_dispatch", repo=repo, reason=reason)
+        raise OrbError(text)
+    failure_reason = "ios_runner_launch_failed" if mode == "runner" else "ios_orb_launch_failed"
     try:
-        tag = _LAUNCH_TAG.get()
-        extra = ["--title", tag] if isinstance(tag, str) and tag and platform != "ios" else []
-        out = _run([*args, *extra, "-x", brief], cwd, timeout)
+        out = _run(argv, cwd, timeout)
         found = THREAD_URL.search(out)
         if not found:
             raise OrbError("no thread URL in the launch output, so the job would be lost")
@@ -274,17 +179,11 @@ def transcript(thread_id, cwd=None, timeout=120):
         text = final_text(json.loads(_run(["threads", "export", thread_id.strip()], cwd, timeout)))
     except ValueError:
         raise OrbError(f"{thread_id}: the thread export was not JSON") from None
-    if not text:
-        return {"state": "running", "text": ""}
-    limited = RATE_LIMIT.search(text)
-    if limited:
-        raise RateLimited(f"{thread_id} was rate limited: {limited.group(0)}")
-    return {"state": "failed" if re.search(r"(?im)^\s*(?:error|fatal)[:\s]", text) else "done", "text": text}
+    status, result, matched = core_runner.classify_transcript_text(text, rate_limit_re=RATE_LIMIT)
+    if status == "rate_limited": raise RateLimited(f"{thread_id} was rate limited: {matched}")
+    return result
 
-def verdict(text):
-    """The verdict lines of `transcript()["text"]` (the gate's own final message), or nothing."""
-    lines = VERDICT_LINE.findall(text or "")
-    return {line.split(":", 1)[0].strip().lower(): line.strip() for line in lines[-3:]} if lines else {}
+def verdict(text): return core_runner.parse_verdict_lines(text, pattern=VERDICT_LINE)
 
 
 class Bucket:
@@ -325,54 +224,20 @@ def _record_launch_refusal(job, reply):
     import journal
     from route import refusal_response
 
-    request = job.get("clientRequestId")
-    selection = job.get("modelSelection")
-    if not isinstance(selection, dict):
-        return
-    provider, model = selection.get("instanceId"), selection.get("model")
-    if not all(isinstance(value, str) and value for value in (request, provider, model)):
-        return
-    now = time.time()
-    payload, status, reset = refusal_response(reply, now)
-    if status and 400 <= status < 500 and status not in (402, 403, 429):
-        return
-    error = payload.get("error")
-    failure = error if isinstance(error, dict) else {"message": error}
-    message, code = str(failure.get("message", "")), failure.get("code")
-    if code == "insufficient_quota" or QUOTA_REFUSAL.search(message):
-        kind = "quota_or_billing"
-    elif status == 429 or code == "rate_limit_exceeded" or RATE_LIMIT.search(message):
-        kind = "rate_limit"
-    else:
-        return
-    if reset is None:
-        reset = parse_quota_reset(message, now)
-    identity = f"{provider}:{model}"
-    fields = journal.parse_request_id(request)
-    key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request
-    route_key = hashlib.sha256(json.dumps([request, provider, model]).encode()).hexdigest()[:24]
-    job_id = f"{key}:refused-{route_key}"
-    workspace = job.get("workspaceStrategy")
-    base = workspace.get("baseRef") if isinstance(workspace, dict) else None
-    head = fields["head"] or (base if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base) else None)
+    record = core_runner.build_launch_refusal(job, reply, time.time(), refusal_response, journal.parse_request_id, quota_re=QUOTA_REFUSAL, rate_limit_re=RATE_LIMIT, reset_parser=parse_quota_reset)
+    if record is None: return
+    head, job_id = record["head"], record["data"]["job_id"]
     directory = Path(journal.journal_dir()).absolute()
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "runner-refusals.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         spool = directory.with_name(directory.name + ".spool")
-        def matches(row):
-            return (isinstance(row, dict) and row.get("event") == "job_ended" and row.get("head") == head
-                    and isinstance(data := row.get("data"), dict) and data.get("job_id") == job_id
-                    and data.get("outcome") == "refused")
         if spool.is_file():
             with closing(sqlite3.connect(spool.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-                if db.execute("SELECT 1 FROM sqlite_master WHERE name='pending'").fetchone() and any(
-                        matches(json.loads(line)) for line, in db.execute("SELECT line FROM pending")):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='pending'").fetchone() and any(core_runner.matches_refusal_row(json.loads(line), head, job_id) for line, in db.execute("SELECT line FROM pending")):
                     return
-        if not any(matches(row) for row in journal.recent_rows()):
-            journal.emit("job_ended", "orb_dispatch", repo=fields["repo"], ticket=fields["ticket"], pr=fields["pr"],
-                         head=head, model=model, data=dict(job_id=job_id, request=request, outcome="refused",
-                                                          kind=kind, provider=identity, reset=reset))
+        if not any(core_runner.matches_refusal_row(row, head, job_id) for row in journal.recent_rows()):
+            journal.emit("job_ended", "orb_dispatch", **record)
 
 
 def read_rows(filename, *, strict=False):
@@ -400,8 +265,7 @@ def amp_launch_reply(job, native, project):
     return {"thread": thread}
 
 
-def is_runner_job(handle):
-    return isinstance(handle, str) and re.fullmatch(r"runner:[0-9a-f]{64}", handle) is not None
+is_runner_job = core_runner.is_runner_job
 
 
 def legacy_amp_thread(handle):
