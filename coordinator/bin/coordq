@@ -4703,11 +4703,15 @@ def post_size_status(repo, head, event):
         return None
     # The class is recomputed from the counts, so a class that disagrees with
     # its own counts (for example "ok" with 183 lines) can never post success.
-    if size_class_counts(lines, files, whole, deletion_only) != size:
+    from gate_policy import STRICT_SIZE_REPOS
+    strict = repo in STRICT_SIZE_REPOS
+    web_only = (not strict) and event.get("newWebOnly") is True
+    if size_class_counts(lines, files, whole, deletion_only, web_only, strict=strict) != size:
         print(stamped(f"size status for {repo}#{number}@{head[:8]} not posted: size class disagrees with counts"), file=sys.stderr)
         return None
-    state = "success" if size == "ok" or whole else "failure"
-    note = f"PR #{number}: {lines} code lines in {files} code files (cap {STRICT_CAP_LINES}/{OVER_CAP_FILES})"
+    state = "success" if size == "ok" or whole or not strict else "failure"  # size is guidance outside STRICT_SIZE_REPOS
+    note = (f"PR #{number}: {lines} code lines in {files} code files "
+            + (f"(cap {STRICT_CAP_LINES}/{OVER_CAP_FILES})" if strict else f"(guidance {OVER_CAP_LINES}/{OVER_CAP_FILES})"))
     if deletion_only and (lines > OVER_CAP_LINES or files > OVER_CAP_FILES):
         note += "; deletion-only exception"
     elif whole and size != "ok":
