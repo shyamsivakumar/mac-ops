@@ -81,7 +81,7 @@ class WorktreePoolShimIdentityAndSeamProof(unittest.TestCase):
                 self.assertIs(getattr(worktree_pool, name), getattr(core_runner, name))
 
     def test_os_replace_seam_and_cross_module_pool_interop(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="wp-shim-") as tmp:
+        with patch.dict(os.environ, {"WORKTREE_POOL": "1"}), tempfile.TemporaryDirectory(prefix="wp-shim-") as tmp:
             base = Path(tmp)
             repo, sha = _make_repo(base)
             pool = base / "pool"
@@ -113,7 +113,7 @@ class WorktreePoolScriptModeAndTier0Proof(unittest.TestCase):
             "assert worktree_pool._expected_deps is core_runner._expected_deps; "
             "print(worktree_pool.FLAG_ENV, worktree_pool.is_enabled())"
         )
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "WORKTREE_POOL")}
         env["PYTHONPATH"] = str(BIN_DIR)
         res = subprocess.run(
             [sys.executable, "-B", "-c", script_probe],
