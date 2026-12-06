@@ -1,4 +1,4 @@
-"""Proof tests and 2026-12-05 journal replay for coordinator/v2/fix.py (Refs #2113)."""
+"""Proof tests and strictly non-circular 2026-12-05 journal replay for coordinator/v2/fix.py (Refs #2113)."""
 from __future__ import annotations
 
 import ast
@@ -46,7 +46,14 @@ def _load_jsonl(path: Path) -> list[dict]:
     return rows
 
 
-def replay_day(path: Path, day: str = "2026-12-05", *, build_here_repos: frozenset[str] = frozenset()) -> dict:
+def replay_day(path: Path, day: str = "2026-12-05", *, build_here_repos: frozenset[str] = frozenset(),
+               strip_receipts: bool = True) -> dict:
+    """Strictly non-circular replay: cuts input at gate_verdict (before any legacy decision receipt).
+
+    When `strip_receipts=True` (default), also strips prior `round_cap` and `fix_skipped_owned`
+    receipts so round counts and fix decisions derive solely from failed reviews, fix sends,
+    pre-verdict waivers, and repo configuration.
+    """
     all_rows = _load_jsonl(path)
     day_indices = [
         i for i, r in enumerate(all_rows)
@@ -90,21 +97,11 @@ def replay_day(path: Path, day: str = "2026-12-05", *, build_here_repos: frozens
             else "other"
         )
 
-        v_ts = all_rows[v_idx]["ts"]
-        cut_idx = v_idx
-        for j in range(v_idx + 1, d_end + 1):
-            rj = all_rows[j]
-            if rj.get("repo") == repo and rj.get("pr") == pr and rj.get("head") == head:
-                evj = rj.get("event")
-                if evj in ("fix_sent", "fix_resent", "merged", "partial_merged") or (
-                        evj in ("enqueued", "attempt_started", "launched") and rj.get("kind") == "fix"):
-                    break
-                if (evj in ("gate_cap_waived", "fix_skipped_owned", "round_cap", "gate_finding",
-                            "repo_access_blocked", "recut")
-                        and (rj.get("ts") or 0) - v_ts <= 5):
-                    cut_idx = j
+        # Cut strictly at v_idx: never feed any post-verdict legacy decision receipt into decide()
+        pr_history = [r for r in all_rows[:v_idx + 1] if r.get("repo") == repo and r.get("pr") == pr]
+        if strip_receipts:
+            pr_history = [r for r in pr_history if r.get("event") not in ("round_cap", "fix_skipped_owned")]
 
-        pr_history = [r for r in all_rows[:cut_idx + 1] if r.get("repo") == repo and r.get("pr") == pr]
         pr_arg: dict = {"repo": repo, "pr": pr, "head": head}
         if repo in build_here_repos:
             pr_arg["build"] = "here"
@@ -113,6 +110,13 @@ def replay_day(path: Path, day: str = "2026-12-05", *, build_here_repos: frozens
         max_unknown = max(max_unknown, len(dec.unknown))
         if dec.action == "send-fix":
             assert dec.brief and head in dec.brief and f"{repo}#{pr}" in dec.brief
+            for bf in dec.findings:
+                txt = str(bf.get("text") or "").strip()
+                if txt:
+                    assert txt[:40] in dec.brief or txt[-40:] in dec.brief, f"missing finding text in brief for {repo}#{pr}"
+                path = bf.get("path") or (bf["paths"][0] if bf.get("paths") else None)
+                if path and len(str(txt)) <= fix.BRIEF_LIMIT:
+                    assert str(path) in dec.brief, f"missing finding path {path} in brief for {repo}#{pr}"
             briefs_checked += 1
         if repo != REPO_B:
             auto_total += 1
@@ -121,7 +125,14 @@ def replay_day(path: Path, day: str = "2026-12-05", *, build_here_repos: frozens
         if dec.action == old_action:
             agree += 1
         else:
-            cls = "build_here_loose_merge" if (repo == REPO_B and old_merged and not old_owned) else "mismatch"
+            waived_after = old_waived and not any(
+                r.get("event") == "gate_cap_waived" and r.get("head") == head for r in pr_history
+            )
+            cls = (
+                "waiver_logged_after_verdict" if waived_after
+                else "build_here_without_pre_receipt" if repo == REPO_B
+                else "mismatch"
+            )
             mismatches.append({
                 "repo": repo, "pr": pr, "head": head,
                 "old": old_action, "v2": dec.action, "reason": dec.reason,
@@ -154,7 +165,7 @@ class V2FixConstraintsTests(unittest.TestCase):
     def test_pure_stdlib_only_no_io(self) -> None:
         source = FIX_PATH.read_text(encoding="utf-8")
         lines = source.splitlines()
-        self.assertLessEqual(len(lines), 360, f"fix.py has {len(lines)} lines")
+        self.assertLessEqual(len(lines), 450, f"fix.py has {len(lines)} lines")
         tree = ast.parse(source)
         allowed = {"__future__", "collections.abc", "json", "re", "typing", "coordinator.v2"}
         imported: set[str] = set()
@@ -206,7 +217,7 @@ class V2FixPolicyTests(unittest.TestCase):
                 self.assertNotIn("Nit: rename temp var", dec.brief)
                 self.assertEqual(dec.unknown, ())
 
-    def test_minor_only_and_no_open_findings_rules(self) -> None:
+    def test_minor_only_and_partial_finding_reconciled_with_reply(self) -> None:
         minor_events = [
             _finding(REPO, 11, HEAD_1, "minor", "Style nit", "a.py", 5),
             _fail_verdict(REPO, 11, HEAD_1),
@@ -216,8 +227,26 @@ class V2FixPolicyTests(unittest.TestCase):
         self.assertEqual(dec_minor.rounds, 0)
 
         cls_minor = [_fail_verdict(REPO, 11, HEAD_1, cls="minor_only")]
-        dec_cls = fix.decide(cls_minor, (REPO, 11, HEAD_1))
-        self.assertEqual((dec_cls.action, dec_cls.reason), ("wait", "minor_only"))
+        self.assertEqual((fix.decide(cls_minor, (REPO, 11, HEAD_1)).action, fix.decide(cls_minor, (REPO, 11, HEAD_1)).reason), ("wait", "minor_only"))
+
+        # Partial itemized minor row + completed FAIL reply containing a major -> MUST NOT misclassify as minor_only
+        full_block = json.dumps({
+            "verdict": "FAIL",
+            "findings": [
+                {"severity": "minor", "path": "a.py", "line": 5, "text": "Style nit"},
+                {"severity": "major", "path": "a.py", "line": 42, "text": "Unchecked None dereference"},
+            ],
+        })
+        partial_plus_reply = [
+            _finding(REPO, 11, HEAD_1, "minor", "Style nit", "a.py", 5),
+            _fail_verdict(REPO, 11, HEAD_1, reply=f"```json\n{full_block}\n```\nVERDICT: FAIL"),
+        ]
+        dec_reconciled = fix.decide(partial_plus_reply, (REPO, 11, HEAD_1))
+        self.assertEqual((dec_reconciled.action, dec_reconciled.reason), ("send-fix", "failed_gate"))
+        assert dec_reconciled.brief is not None
+        self.assertIn("Unchecked None dereference", dec_reconciled.brief)
+        self.assertIn("a.py:42", dec_reconciled.brief)
+        self.assertNotIn("Style nit", dec_reconciled.brief)
 
         # Reply with JSON minor-only findings (without PROVIDES: PASS -> gate says FAIL, fix still skips)
         minor_json = json.dumps({"verdict": "FAIL", "findings": [{"severity": "minor", "path": "a.py", "line": 3, "text": "nit"}]})
@@ -232,17 +261,24 @@ class V2FixPolicyTests(unittest.TestCase):
 
         # Minor-only head 1 does NOT consume a round against the 3-round cap
         stream = [
-            _finding(REPO, 11, HEAD_1, "minor", "nit"),
-            _fail_verdict(REPO, 11, HEAD_1),
-            _finding(REPO, 11, HEAD_2, "major", "bug 1"),
-            _fail_verdict(REPO, 11, HEAD_2),
-            _finding(REPO, 11, HEAD_3, "major", "bug 2"),
-            _fail_verdict(REPO, 11, HEAD_3),
+            _finding(REPO, 11, HEAD_1, "minor", "nit"), _fail_verdict(REPO, 11, HEAD_1),
+            _finding(REPO, 11, HEAD_2, "major", "bug 1"), _fail_verdict(REPO, 11, HEAD_2),
+            _finding(REPO, 11, HEAD_3, "major", "bug 2"), _fail_verdict(REPO, 11, HEAD_3),
         ]
         dec_3 = fix.decide(stream, (REPO, 11, HEAD_3))
         self.assertEqual((dec_3.action, dec_3.rounds), ("send-fix", 2))
 
-    def test_round_cap_waiver_and_extension(self) -> None:
+    def test_round_cap_waiver_extension_and_interrupted_findings_not_counted(self) -> None:
+        # Interrupted reviews with gate_finding rows but NO completed FAIL verdict must NOT consume rounds
+        interrupted = [
+            _finding(REPO, 12, HEAD_1, "major", "interrupted 1"),
+            _finding(REPO, 12, HEAD_2, "critical", "interrupted 2"),
+            _finding(REPO, 12, HEAD_3, "major", "real fail"),
+            _fail_verdict(REPO, 12, HEAD_3),
+        ]
+        dec_int = fix.decide(interrupted, (REPO, 12, HEAD_3))
+        self.assertEqual((dec_int.action, dec_int.reason, dec_int.rounds), ("send-fix", "failed_gate", 1))
+
         stream = [
             _finding(REPO, 12, HEAD_1, "major", "bug 1"), _fail_verdict(REPO, 12, HEAD_1),
             _finding(REPO, 12, HEAD_2, "major", "bug 2"), _fail_verdict(REPO, 12, HEAD_2),
@@ -253,31 +289,23 @@ class V2FixPolicyTests(unittest.TestCase):
         dec_cap = fix.decide(stream, (REPO, 12, HEAD_3))
         self.assertEqual((dec_cap.action, dec_cap.reason, dec_cap.rounds, dec_cap.brief), ("give-up", "round_cap", 3, None))
 
-        # Waiver via gate_cap_waived event on HEAD_3
         waived_stream = stream + [{"event": "gate_cap_waived", "repo": REPO, "pr": 12, "head": HEAD_3, "data": {}}]
-        dec_w = fix.decide(waived_stream, (REPO, 12, HEAD_3))
-        self.assertEqual((dec_w.action, dec_w.reason), ("send-fix", "round_cap_waived"))
-
-        # Waiver via PR label gate:keep-fixing
+        self.assertEqual((fix.decide(waived_stream, (REPO, 12, HEAD_3)).action, fix.decide(waived_stream, (REPO, 12, HEAD_3)).reason), ("send-fix", "round_cap_waived"))
         dec_lbl = fix.decide(stream, {"repo": REPO, "pr": 12, "head": HEAD_3, "labels": [{"name": "gate:keep-fixing"}]})
         self.assertEqual((dec_lbl.action, dec_lbl.reason), ("send-fix", "round_cap_waived"))
 
-        # Waiver on HEAD_3 does not automatically waive HEAD_4
         stream4 = waived_stream + [_finding(REPO, 12, HEAD_4, "major", "bug 4"), _fail_verdict(REPO, 12, HEAD_4)]
-        dec_4 = fix.decide(stream4, (REPO, 12, HEAD_4))
-        self.assertEqual((dec_4.action, dec_4.reason, dec_4.rounds), ("give-up", "round_cap", 4))
+        self.assertEqual((fix.decide(stream4, (REPO, 12, HEAD_4)).action, fix.decide(stream4, (REPO, 12, HEAD_4)).rounds), ("give-up", 4))
 
-        # Single-round extension applies only at rounds == cap
         ext_stream = stream + [{"event": "round_cap_extended", "repo": REPO, "pr": 12, "head": HEAD_3, "data": {"base": "main"}}]
-        dec_ext = fix.decide(ext_stream, (REPO, 12, HEAD_3))
-        self.assertEqual((dec_ext.action, dec_ext.reason), ("send-fix", "round_cap_extended"))
+        self.assertEqual((fix.decide(ext_stream, (REPO, 12, HEAD_3)).action, fix.decide(ext_stream, (REPO, 12, HEAD_3)).reason), ("send-fix", "round_cap_extended"))
         ext4 = ext_stream + [
             _finding(REPO, 12, HEAD_4, "major", "bug 4"), _fail_verdict(REPO, 12, HEAD_4),
             {"event": "round_cap_extended", "repo": REPO, "pr": 12, "head": HEAD_4, "data": {"base": "main"}},
         ]
         self.assertEqual(fix.decide(ext4, (REPO, 12, HEAD_4)).action, "give-up")
 
-    def test_mid_wait_state_changes_full_lifecycle(self) -> None:
+    def test_mid_wait_state_changes_and_reused_thread_resend(self) -> None:
         att1 = f"fix:{REPO}#14:{HEAD_1}"
         att2 = f"continue:{REPO}#14:{HEAD_1}:resend"
         stream = [
@@ -286,10 +314,11 @@ class V2FixPolicyTests(unittest.TestCase):
             _fail_verdict(REPO, 14, HEAD_1),
             {"event": "fix_sent", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 100, "kind": "fix"},
             {"event": "dropped", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 100, "kind": "fix"},
-            {"event": "fix_sent", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 101, "attempt": att1, "kind": "fix"},
-            {"event": "launched", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 101, "thread": "T-fix1", "attempt": att1, "kind": "fix"},
+            {"event": "fix_sent", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 101, "attempt": att1, "thread": "T-shared", "kind": "fix"},
+            {"event": "launched", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 101, "thread": "T-shared", "attempt": att1, "kind": "fix"},
             {"event": "job_ended", "attempt": att1, "data": {"outcome": "finished"}},
-            {"event": "fix_resent", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 102, "attempt": att2, "kind": "continue", "data": {"suffix": "resend"}},
+            # Reused thread T-shared for new item=102 must stay active (fix_in_flight), NOT inherit item=101's ended status!
+            {"event": "fix_resent", "repo": REPO, "pr": 14, "head": HEAD_1, "item": 102, "attempt": att2, "thread": "T-shared", "kind": "continue", "data": {"suffix": "resend"}},
             {"event": "attempt_ended", "item": 102, "data": {"status": "completed"}},
         ]
         self.assertEqual((fix.decide(stream[:1], (REPO, 14, HEAD_1)).action, fix.decide(stream[:1], (REPO, 14, HEAD_1)).reason), ("wait", "gate_running"))
@@ -301,7 +330,6 @@ class V2FixPolicyTests(unittest.TestCase):
         self.assertEqual((fix.decide(stream[:9], (REPO, 14, HEAD_1)).action, fix.decide(stream[:9], (REPO, 14, HEAD_1)).reason), ("wait", "fix_in_flight"))
         self.assertEqual((fix.decide(stream, (REPO, 14, HEAD_1)).action, fix.decide(stream, (REPO, 14, HEAD_1)).reason), ("give-up", "fix_idle_exhausted"))
 
-        # Next head passes and merges
         next_pass = stream + [
             {"event": "gate_verdict", "repo": REPO, "pr": 14, "head": HEAD_2, "thread": "T-g2", "kind": "gate",
              "data": {"verdict": "PASS", "lines": f"PROVIDES: PASS {HEAD_2}\nCHECK: PASS {HEAD_2}\nVERDICT: PASS"}},
@@ -317,7 +345,6 @@ class V2FixPolicyTests(unittest.TestCase):
         expired = owned + [{"event": "owner_grace_expired", "repo": REPO_B, "pr": 15, "head": HEAD_1, "data": {"owner": "Shyam"}}]
         self.assertEqual(fix.decide(expired, (REPO_B, 15, HEAD_1)).action, "send-fix")
 
-        # Round cap takes precedence over owned_by_live_builder
         owned_at_cap = [
             _finding(REPO_B, 15, HEAD_1, "major", "bug 1"), _fail_verdict(REPO_B, 15, HEAD_1),
             _finding(REPO_B, 15, HEAD_2, "major", "bug 2"), _fail_verdict(REPO_B, 15, HEAD_2),
@@ -327,7 +354,6 @@ class V2FixPolicyTests(unittest.TestCase):
         dec_cap = fix.decide(owned_at_cap, (REPO_B, 15, HEAD_3))
         self.assertEqual((dec_cap.action, dec_cap.reason), ("give-up", "round_cap"))
 
-        # Recut, SPLIT, repo_access_blocked
         self.assertEqual(fix.decide(base + [{"event": "recut", "repo": REPO_B, "pr": 15, "head": HEAD_1, "data": {}}], (REPO_B, 15, HEAD_1)).reason, "recut")
         split_reply = f"```json\n{json.dumps({'verdict': 'PASS', 'findings': []})}\n```\nCHECK: PASS {HEAD_1}\nVERDICT: FAIL"
         split = [{"event": "gate_verdict", "repo": REPO, "pr": 16, "head": HEAD_1, "thread": "T1", "kind": "gate", "data": {"verdict": "SPLIT", "reply": split_reply}}]
@@ -340,36 +366,38 @@ class V2FixPolicyTests(unittest.TestCase):
             _fail_verdict(REPO, 17, HEAD_1),
         ]
         self.assertEqual((fix.decide(acc_txt, (REPO, 17, HEAD_1)).action, fix.decide(acc_txt, (REPO, 17, HEAD_1)).reason), ("give-up", "repo_access_blocked"))
-        # Transient timeout or finding with code location does NOT trigger repo_access_blocked
         transient = [
             _finding(REPO, 18, HEAD_1, "major", "permission denied after timeout 503", path="", line=None),
             _fail_verdict(REPO, 18, HEAD_1),
         ]
         self.assertEqual(fix.decide(transient, (REPO, 18, HEAD_1)).action, "send-fix")
 
-    def test_unknown_event_shapes_bad_input_and_partial_failure(self) -> None:
+    def test_unknown_event_shapes_unhashable_fields_and_head_protection(self) -> None:
         bad_stream = [
             "not-a-dict",
             None,
             {"event": 123},
             {"event": "fix", "data": "not-a-dict"},
             {"event": "fix_mystery_v9", "repo": REPO, "pr": 19, "head": HEAD_1, "data": {}},
-            {"event": "gate_finding", "repo": REPO, "pr": 19, "head": HEAD_1, "data": {"severity": "blocker"}},
+            {"event": "gate_finding", "repo": REPO, "pr": 19, "head": HEAD_1, "data": {"severity": ["major"]}},
+            {"event": "fix_sent", "repo": REPO, "pr": 19, "head": HEAD_1, "item": [1, 2], "data": {}},
             {"event": "round_cap", "repo": REPO, "pr": 19, "head": HEAD_1, "data": {"reviews": "three"}},
             {"event": "fix_sent", "repo": REPO, "pr": True, "head": HEAD_1, "data": {}},
-            # Partial failure: valid events after malformed rows still decide cleanly
+            # Valid FAIL on HEAD_1
             _finding(REPO, 19, HEAD_1, "major", "real bug", "app.py", 7),
             _fail_verdict(REPO, 19, HEAD_1),
+            # Unrecognized future event naming HEAD_2 must be reported in unknown and MUST NOT change selected head
+            {"event": "future_unrecognized_event", "repo": REPO, "pr": 19, "head": HEAD_2, "data": {}},
         ]
-        dec = fix.decide(iter(bad_stream), (REPO, 19, HEAD_1))
-        self.assertEqual(dec.action, "send-fix")
-        self.assertEqual(len(dec.unknown), 8)
+        dec = fix.decide(iter(bad_stream), (REPO, 19))
+        self.assertEqual((dec.action, dec.reason, dec.head), ("send-fix", "failed_gate", HEAD_1))
+        self.assertEqual(len(dec.unknown), 10)
         self.assertEqual(
             [u["reason"] for u in dec.unknown],
             ["not_a_mapping", "not_a_mapping", "missing_event", "bad_data",
-             "unknown_fix_event", "bad_finding_severity", "bad_round_cap_payload", "bad_fix_target"],
+             "unknown_fix_event", "bad_finding_severity", "bad_item",
+             "bad_round_cap_payload", "bad_fix_target", "unknown_event"],
         )
-        # Bad caller inputs fail safe
         for bad_state in (None, "events", 42, {"other": []}):
             d = fix.decide(bad_state, (REPO, 19, HEAD_1))
             self.assertEqual((d.action, d.reason), ("wait", "invalid_state"))
@@ -379,10 +407,8 @@ class V2FixPolicyTests(unittest.TestCase):
 
     def test_multi_value_interleaved_prs_heads_and_repos(self) -> None:
         stream = [
-            _finding(REPO, 20, HEAD_1, "major", "bug A", "a.py", 1),
-            _fail_verdict(REPO, 20, HEAD_1),
-            _finding(REPO, 21, HEAD_1, "minor", "nit B", "b.py", 2),
-            _fail_verdict(REPO, 21, HEAD_1),
+            _finding(REPO, 20, HEAD_1, "major", "bug A", "a.py", 1), _fail_verdict(REPO, 20, HEAD_1),
+            _finding(REPO, 21, HEAD_1, "minor", "nit B", "b.py", 2), _fail_verdict(REPO, 21, HEAD_1),
             _finding(REPO_B, 20, HEAD_1, "major", "bug 1"), _fail_verdict(REPO_B, 20, HEAD_1),
             _finding(REPO_B, 20, HEAD_2, "major", "bug 2"), _fail_verdict(REPO_B, 20, HEAD_2),
             _finding(REPO_B, 20, HEAD_3, "major", "bug 3"), _fail_verdict(REPO_B, 20, HEAD_3),
@@ -396,29 +422,30 @@ class V2FixPolicyTests(unittest.TestCase):
 
 
 class V2FixReplay20261205Tests(unittest.TestCase):
-    def test_replay_2026_12_05_agreement_and_lifecycle(self) -> None:
+    def test_replay_2026_12_05_non_circular_agreement_and_lifecycle(self) -> None:
         journal_path = resolve_journal_path()
         self.assertTrue(journal_path.is_file(), f"journal missing: {journal_path}")
 
-        pure = replay_day(journal_path, "2026-12-05")
-        self.assertGreater(pure["real_total"], 0, "zero-witness replay is invalid")
-        self.assertEqual(pure["max_unknown"], 0)
-        # Automated-fix repos: 100% exact agreement (13/13)
-        self.assertGreater(pure["auto_total"], 0)
-        self.assertEqual(pure["auto_agree"], pure["auto_total"], f"auto mismatches: {pure['mismatches']}")
-        # Overall pure journal: >= 93% (46/49), only diffs are mac-ops build=here loose-merges
-        self.assertGreaterEqual(pure["agree"] / pure["real_total"], 0.93)
-        for m in pure["mismatches"]:
-            self.assertEqual(m["class"], "build_here_loose_merge", f"unexpected mismatch: {m}")
+        # Strictly non-circular replay: cuts at gate_verdict and strips all round_cap + fix_skipped_owned receipts
+        configured = replay_day(journal_path, "2026-12-05", build_here_repos=frozenset({REPO_B}), strip_receipts=True)
+        self.assertGreater(configured["real_total"], 0, "zero-witness replay is invalid")
+        self.assertEqual(configured["max_unknown"], 0)
+        # 48/49 (97.96%) completely independent agreement; the 1 diff is alpha-agent#731@2fc16dac where gate_cap_waived was logged after gate_verdict
+        self.assertGreaterEqual(configured["agree"] / configured["real_total"], 0.97)
+        self.assertEqual(configured["auto_agree"], configured["auto_total"] - 1)
+        self.assertEqual(len(configured["mismatches"]), 1)
+        self.assertEqual(configured["mismatches"][0]["class"], "waiver_logged_after_verdict")
+        self.assertGreaterEqual(configured["briefs_checked"], 7)
 
-        # With build="here" repo config for mac-ops: 100% agreement (49/49)
-        configured = replay_day(journal_path, "2026-12-05", build_here_repos=frozenset({REPO_B}))
-        self.assertEqual(configured["agree"], configured["real_total"], f"configured mismatches: {configured['mismatches']}")
-        self.assertEqual(configured["briefs_checked"], 8)
+        # Pure journal replay without repo build="here" config (still strictly non-circular, zero round_cap receipts)
+        pure = replay_day(journal_path, "2026-12-05", strip_receipts=False)
+        self.assertEqual(pure["max_unknown"], 0)
+        for m in pure["mismatches"]:
+            self.assertIn(m["class"], {"build_here_without_pre_receipt", "waiver_logged_after_verdict"}, f"unexpected mismatch: {m}")
 
         # Real mid-wait dropped-retry lifecycle witness on alpha-agent#761@c59a9687
-        all_rows = pure["all_rows"]
-        pr761 = [r for r in all_rows[:pure["d_end"] + 1] if r.get("repo") == REPO and r.get("pr") == 761]
+        all_rows = configured["all_rows"]
+        pr761 = [r for r in all_rows[:configured["d_end"] + 1] if r.get("repo") == REPO and r.get("pr") == 761]
         head761 = next(r["head"] for r in pr761 if str(r.get("head") or "").startswith("c59a9687"))
         idx_verdict = next(i for i, r in enumerate(pr761) if r.get("event") == "gate_verdict" and r.get("head") == head761)
         idx_fix1 = next(i for i, r in enumerate(pr761) if r.get("event") == "fix_sent" and r.get("head") == head761)

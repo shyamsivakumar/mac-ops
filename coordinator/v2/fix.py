@@ -24,7 +24,28 @@ _KNOWN_FIX = frozenset({"fix", "fix_sent", "fix_resent", "fix_idle", "fix_skippe
 _FIX_WORDS = ("fix", "round_cap", "repo_access", "recut", "owner_grace")
 _FIX_TARGET_EVS = frozenset({"fix", "fix_sent", "fix_resent", "fix_idle", "fix_skipped_owned", "owner_grace_expired", "round_cap", "round_cap_extended", "gate_cap_waived", "repo_access_blocked", "recut"})
 _VERDICT_EVS, _MERGED_EVS = frozenset({"gate", "gate_verdict", "review"}), frozenset({"merged", "merged_outside_lane", "partial_merged"})
-_SEVS = frozenset({"critical", "major", "minor", None})
+_HEAD_EVS = _KNOWN_FIX | _VERDICT_EVS | _MERGED_EVS | frozenset({"gate_queued", "gate_finding", "gate_skipped", "enqueued", "attempt_started", "launched", "prereview_findings", "prereview_queued", "prereview_skipped", "scope_checked", "scope_to_builder", "proof_run", "merge_intent", "merge_held", "merge_hold"})
+_KNOWN_JOURNAL_EVS = _HEAD_EVS | frozenset({
+    "after_launch_failed", "alarm_raised", "alarm_withdrawn", "approval_wait_ended", "approval_wait_started",
+    "assigned", "attempt_ended", "auto_release", "auto_release_blocked", "auto_release_config_error",
+    "auto_release_preflight_failed", "auto_release_reconciled", "auto_release_reported", "auto_release_rollback_started",
+    "auto_release_skipped", "auto_release_started", "auto_release_verified", "auto_revert", "backstop_catch",
+    "board_cli", "board_refused", "canary_verdict", "card_stopped", "cell_rule_shadow", "claim",
+    "claim_lease_learned", "claim_released", "close_failed", "dead_run_reported", "decision", "decision_answered",
+    "decision_cleared", "decision_expired", "decision_queue_cleared", "decision_queue_fallback",
+    "decision_queue_fallback_failed", "decision_queued", "decision_raised", "decision_shown", "dispatch_overrun",
+    "dropped", "experiment_needs_click", "experiment_promoted", "experiment_promotion_refused", "experiment_undone",
+    "floor_topup", "gate_score_dropped", "inbox_run_failed", "inbox_would_wake", "incident_poll_failed",
+    "install_verified", "issue_already_closed", "job_ended", "launch_failed", "learner_tick", "limit_learned",
+    "main_refresh_fetch_timeout", "merge_health_needs_review", "merge_health_probe", "merge_health_unreadable",
+    "older_heads", "placement", "proof_fetch_failed", "proof_rescoped", "provider_blocked", "provider_exhausted",
+    "provider_probe_failed", "provider_rate_limited", "provider_unblocked", "queue_fallback", "refused",
+    "reviewer_token_missing", "route_observed", "run_early_end", "run_reaped", "scope_read_failed", "slots",
+    "stack_base_unreadable", "stack_prepared", "start_deferred", "start_refused", "thread_archived", "thread_ended",
+    "ticket_abandoned", "ticket_closed", "ticket_opened", "ticket_started", "verdict_block_missing",
+    "verify_fix_result", "wait_cycle_broken", "wait_source_unreadable", "worker_timeout",
+})
+_SEVS = frozenset({"critical", "major", "minor"})
 
 
 class Decision(NamedTuple):
@@ -43,6 +64,16 @@ def _s(v: Any) -> str | None:
 
 def _pos_int(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def _item_key(v: Any) -> int | str | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and v.strip():
+        return v
+    return None
 
 
 def _is_iter(v: Any) -> bool:
@@ -111,6 +142,21 @@ def _parse_reply_findings(reply: str) -> tuple[list[dict[str, Any]], bool]:
     return [{"severity": s.lower(), "path": p, "line": int(ln), "text": t.strip()} for s, p, ln, t in _FINDING_LINE.findall(reply)], False
 
 
+def _merge_findings(itemized: list[dict[str, Any]], from_reply: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any, Any, str]] = set()
+    for f in (*itemized, *from_reply):
+        sev = f.get("severity")
+        path = _s(f.get("path")) or (str(f["paths"][0]) if isinstance(f.get("paths"), list) and f["paths"] else None)
+        line = f.get("line") if isinstance(f.get("line"), int) and not isinstance(f.get("line"), bool) else None
+        norm = " ".join(str(f.get("text") or "").strip().lower().split())
+        key = (sev, path, line, norm)
+        if key not in seen:
+            seen.add(key)
+            merged.append(f)
+    return merged
+
+
 def _no_open_in_reply(reply: str, head: str, findings: list[dict[str, Any]], structured: bool) -> bool:
     lines = [ln.rstrip() for ln in reply.splitlines() if ln.strip()]
     has_check = f"CHECK: PASS {head}" in lines and not any(ln.startswith("CHECK: FAIL") for ln in lines)
@@ -136,10 +182,15 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if data is not None and not isinstance(data, Mapping):
         return ev, {}, "bad_data"
     d: Mapping[str, Any] = data or {}
+    if raw.get("item") is not None and _item_key(raw.get("item")) is None:
+        return ev, d, "bad_item"
     if any(w in ev for w in _FIX_WORDS) and ev not in _KNOWN_FIX:
         return ev, d, "unknown_fix_event"
+    if ev not in _KNOWN_JOURNAL_EVS:
+        return ev, d, "unknown_event"
     if ev == "gate_finding":
-        if d.get("severity") not in _SEVS:
+        sev = d.get("severity")
+        if sev is not None and (not isinstance(sev, str) or sev not in _SEVS):
             return ev, d, "bad_finding_severity"
         if ("text" in d and d["text"] is not None and not isinstance(d["text"], str)) or ("paths" in d and d["paths"] is not None and not isinstance(d["paths"], list)):
             return ev, d, "bad_finding_payload"
@@ -174,7 +225,7 @@ def _format_brief(repo: str, pr_num: int, head: str, rounds: int, cap: int, reas
     parts: list[str] = []
     for idx, f in enumerate(blocking, 1):
         path = _s(f.get("path")) or (str(f["paths"][0]) if isinstance(f.get("paths"), list) and f["paths"] else None)
-        line = f.get("line")
+        line = f.get("line") if isinstance(f.get("line"), int) and not isinstance(f.get("line"), bool) else None
         loc = f" {path}:{line}" if path and line is not None else (f" {path}" if path else "")
         suffix = f" (fixed when: {fw})" if (fw := _s(f.get("fixed_when"))) else ""
         parts.append(f"{idx}. [{f.get('severity') or 'finding'}]{loc} {str(f.get('text') or '').strip()}{suffix}".strip())
@@ -193,6 +244,8 @@ def decide(state: Any, pr: Any) -> Decision:
     repo, pr_num = target["repo"], target["pr"]
     cap = target.get("round_cap") or _state_round_cap(meta) or GATE_ROUND_CAP
     unk: list[dict[str, Any]] = []
+    safe_events: list[Any] = []
+    safe_idx_map: list[int] = []
     latest_head: str | None = None
     pr_merged, round_cap_floor = False, 0
     merged_heads: set[str] = set()
@@ -206,42 +259,64 @@ def decide(state: Any, pr: Any) -> Decision:
     head_findings: dict[str, list[dict[str, Any]]] = {}
     head_verdict_meta: dict[str, dict[str, Any]] = {}
     attempts: dict[str, list[dict[str, Any]]] = {}
-    by_item: dict[Any, dict[str, Any]] = {}
+    by_item: dict[int | str, dict[str, Any]] = {}
     by_thread: dict[str, dict[str, Any]] = {}
     by_att: dict[str, dict[str, Any]] = {}
 
-    def register_attempt(h: str, item: Any, thr: str | None, att: str | None, is_resend: bool) -> None:
-        rec = (by_item.get(item) if item is not None else None) or (by_thread.get(thr) if thr else None) or (by_att.get(att) if att else None)
+    def register_attempt(h: str, item: int | str | None, thr: str | None, att: str | None, is_resend: bool) -> None:
+        rec: dict[str, Any] | None = None
+        if item is not None:
+            rec = by_item.get(item)
+            if rec is None and att is not None:
+                cand = by_att.get(att)
+                if cand is not None and cand.get("item") is None and cand["head"] == h:
+                    rec = cand
+        elif att is not None:
+            rec = by_att.get(att)
+        elif thr is not None:
+            cand = by_thread.get(thr)
+            if cand is not None and cand["status"] == "active" and cand["head"] == h:
+                rec = cand
         if rec is None:
-            rec = {"status": "active", "resend": is_resend, "head": h}
+            rec = {"status": "active", "resend": is_resend, "head": h, "item": item, "att": att}
             attempts.setdefault(h, []).append(rec)
         else:
             rec["resend"] = rec["resend"] or is_resend
+            if item is not None and rec.get("item") is None:
+                rec["item"] = item
+            if att is not None and rec.get("att") is None:
+                rec["att"] = att
         if item is not None: by_item[item] = rec
-        if thr: by_thread[thr] = rec
-        if att: by_att[att] = rec
+        if att is not None: by_att[att] = rec
+        if thr is not None: by_thread[thr] = rec
 
-    def mark_attempt(status: str, item: Any, thr: str | None, att: str | None, fb: str | None = None) -> None:
-        matched, seen = [], set()
-        for rec in (by_item.get(item) if item is not None else None, by_thread.get(thr) if thr else None, by_att.get(att) if att else None):
-            if rec is not None and id(rec) not in seen:
-                seen.add(id(rec)); matched.append(rec)
-        if not matched and fb and item is None and thr is None and att is None:
-            for rec in reversed(attempts.get(fb, ())):
-                if rec["status"] == "active":
-                    matched.append(rec); break
-        for rec in matched:
-            if status == "dropped" or rec["status"] == "active":
-                rec["status"] = status
+    def mark_attempt(status: str, item: int | str | None, thr: str | None, att: str | None, fb: str | None = None) -> None:
+        rec: dict[str, Any] | None = None
+        if item is not None:
+            rec = by_item.get(item)
+        elif att is not None:
+            rec = by_att.get(att)
+        elif thr is not None:
+            rec = by_thread.get(thr)
+        elif fb is not None:
+            for cand in reversed(attempts.get(fb, ())):
+                if cand["status"] == "active":
+                    rec = cand
+                    break
+        if rec is not None and (status == "dropped" or rec["status"] == "active"):
+            rec["status"] = status
 
     for idx, raw in enumerate(events):
         ev, d, err = _shape_error(raw)
         if err is not None or ev is None:
             unk.append({"index": idx, "event": ev, "reason": err}); continue
+        safe_events.append(raw)
+        safe_idx_map.append(idx)
         r_repo, r_pr, r_head = raw.get("repo"), _pos_int(raw.get("pr")), _s(raw.get("head"))
-        thr, item, att, kind = _s(raw.get("thread")), raw.get("item"), _s(raw.get("attempt")), raw.get("kind")
+        thr, item, att, kind = _s(raw.get("thread")), _item_key(raw.get("item")), _s(raw.get("attempt")), raw.get("kind")
         same_pr = r_repo == repo and r_pr == pr_num
-        if same_pr and r_head: latest_head = r_head
+        if same_pr and r_head and ev in _HEAD_EVS:
+            latest_head = r_head
 
         if ev == "dropped":
             mark_attempt("dropped", item, thr, att, r_head if same_pr and kind in ("fix", "continue") else None); continue
@@ -262,15 +337,12 @@ def decide(state: Any, pr: Any) -> Decision:
         elif ev == "round_cap":
             if (rc := _pos_int(d.get("reviews"))) is not None and rc > round_cap_floor: round_cap_floor = rc
         elif ev == "gate_finding" and r_head:
-            sev = d.get("severity")
             head_findings.setdefault(r_head, []).append({
-                "severity": sev, "path": _s(d.get("path")),
+                "severity": d.get("severity"), "path": _s(d.get("path")),
                 "paths": list(d["paths"]) if isinstance(d.get("paths"), list) else [],
                 "line": d.get("line") if isinstance(d.get("line"), int) and not isinstance(d.get("line"), bool) else None,
                 "text": str(d.get("text") or ""), "fixed_when": _s(d.get("fixed_when")), "mode": _s(d.get("mode")),
             })
-            if sev in ("critical", "major"):
-                failed_heads.add(r_head)
         elif ev in _VERDICT_EVS and kind != "prereview" and r_head:
             reply = next((d[f] for f in ("reply", "text", "lines") if f in d and isinstance(d[f], str)), None)
             decl, fail_cls = d.get("verdict"), _s(d.get("class"))
@@ -290,21 +362,31 @@ def decide(state: Any, pr: Any) -> Decision:
     if head is None:
         return Decision("wait", "no_head", None, None, max(len(failed_heads), round_cap_floor), (), tuple(unk))
 
-    gate_dec = gate.decide(events, repo, pr_num, head, base=target.get("base"),
+    gate_dec = gate.decide(safe_events, repo, pr_num, head, base=target.get("base"),
                            builder_thread=target.get("builder_thread"), builder_models=target.get("builder_models", ()))
     seen_idx = {u["index"] for u in unk}
-    unk.extend(u for u in gate_dec.unknown if u["index"] not in seen_idx)
-    unk.sort(key=lambda u: u["index"])
+    for u in gate_dec.unknown:
+        orig_idx = safe_idx_map[u["index"]] if isinstance(u.get("index"), int) and 0 <= u["index"] < len(safe_idx_map) else u.get("index")
+        if orig_idx not in seen_idx:
+            seen_idx.add(orig_idx)
+            unk.append({**u, "index": orig_idx})
+    unk.sort(key=lambda u: u["index"] if isinstance(u.get("index"), int) else -1)
     unk_tuple = tuple(unk)
+
+    if gate_dec.verdict == "FAIL":
+        failed_heads.add(head)
 
     non_blocking: set[str] = set()
     for h in failed_heads:
-        if fs := head_findings.get(h, []):
-            if all(f.get("severity") == "minor" for f in fs): non_blocking.add(h)
-        elif rep := head_verdict_meta.get(h, {}).get("reply"):
-            rfs, rstruct = _parse_reply_findings(rep)
-            if (rfs and all(f.get("severity") == "minor" for f in rfs)) or _no_open_in_reply(rep, h, rfs, rstruct):
+        itemized = head_findings.get(h, [])
+        rep = head_verdict_meta.get(h, {}).get("reply")
+        rfs, rstruct = _parse_reply_findings(rep) if rep else ([], False)
+        combined = _merge_findings(itemized, rfs)
+        if combined:
+            if all(f.get("severity") == "minor" for f in combined):
                 non_blocking.add(h)
+        elif rep and _no_open_in_reply(rep, h, rfs, rstruct):
+            non_blocking.add(h)
     rounds = max(len(failed_heads - non_blocking), round_cap_floor)
 
     if target.get("state") == "CLOSED": return Decision("wait", "pr_closed", None, head, rounds, (), unk_tuple)
@@ -315,12 +397,12 @@ def decide(state: Any, pr: Any) -> Decision:
 
     vmeta = head_verdict_meta.get(head, {})
     reply, fail_class = vmeta.get("reply"), vmeta.get("class")
-    raw_findings, structured = list(head_findings.get(head, ())), False
-    if not raw_findings and reply:
-        raw_findings, structured = _parse_reply_findings(reply)
+    itemized = list(head_findings.get(head, ()))
+    reply_findings, structured = _parse_reply_findings(reply) if reply else ([], False)
+    raw_findings = _merge_findings(itemized, reply_findings)
     if fail_class == "minor_only" or (raw_findings and all(f.get("severity") == "minor" for f in raw_findings)):
         return Decision("wait", "minor_only", None, head, rounds, (), unk_tuple)
-    if reply and _no_open_in_reply(reply, head, raw_findings, structured):
+    if reply and not raw_findings and _no_open_in_reply(reply, head, reply_findings, structured):
         return Decision("wait", "no_open_findings", None, head, rounds, (), unk_tuple)
     if gate_dec.verdict != "FAIL":
         return Decision("wait", "no_verdict", None, head, rounds, (), unk_tuple)
