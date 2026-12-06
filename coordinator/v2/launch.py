@@ -24,6 +24,7 @@ _KNOWN_LAUNCH_EVENTS = _STATE_EVENTS | frozenset({"after_launch_failed", "confli
                                                   "placement", "prereview_queued", "refused", "resend", "route_result", "slots", "thread_archived", "ticket_started"})
 _DOMAIN_TOKENS = ("launch", "attempt", "enqueue", "dispatch", "placement", "provider_", "slots")
 _SHA_RE, _REQ_TICKET = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^ticket:([^#:\s]+/[^#:\s]+)#(\d+):a(\d+)$")
+_BASE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _REQ_HEADED = re.compile(r"^(gate|fix|review|prereview|prereview-fix|vote|check):([^#:\s]+/[^#:\s]+)#(\d+):([0-9a-f]{7,40})(?::(.+))?$")
 _VALID_ROUTER_ROUTES = frozenset({"quick", "chore", "standard", "ui", "research", "large", "worker", "fix", "rca", "risky", "design", "hard"})
 _SOL_OPT, _LIGHT, _HARD = [{"id": "reasoningEffort", "value": "max"}], ("quick", "chore", "standard", "ui", "research"), ("rca", "risky", "design", "hard")
@@ -69,6 +70,7 @@ class Plan(NamedTuple):
     skipped: tuple[dict[str, Any], ...]; unknown: tuple[dict[str, Any], ...]
 
 def _s(v: Any) -> str | None: return v if isinstance(v, str) and v else None
+def _item_key(v: Any) -> int | str | None: return v if isinstance(v, (int, str)) and not isinstance(v, bool) else None
 def _pos_int(v: Any) -> int | None: return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
 def _nonneg_int(v: Any, d: int) -> int: return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else d
 def _finite(v: Any) -> float | None: return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
@@ -114,6 +116,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     ev, data = _s(raw.get("event")), raw.get("data")
     if ev is None: return None, {}, "missing_event"
     if data is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
+    if "item" in raw and raw["item"] is not None and _item_key(raw["item"]) is None: return ev, {}, "bad_item"
     d: Mapping[str, Any] = data or {}
     if ev not in _KNOWN_LAUNCH_EVENTS: return ev, d, ("unknown_launch_event" if any(tok in ev for tok in _DOMAIN_TOKENS) else None)
     if ev == "attempt_started" and _s(raw.get("attempt")) is None: return ev, d, "bad_attempt_started"
@@ -156,7 +159,7 @@ def _fold_state(state: Any) -> dict[str, Any]:
         if err is not None or ev is None: unk.append({"index": idx, "event": ev, "reason": err}); continue
         if (ts := _finite(raw.get("ts"))) is not None and ts > max_ts: max_ts = ts
         if ev not in _STATE_EVENTS: continue
-        att_s, item, thr, kind = _s(raw.get("attempt")), raw.get("item"), _s(raw.get("thread")), _s(raw.get("kind"))
+        att_s, item, thr, kind = _s(raw.get("attempt")), _item_key(raw.get("item")), _s(raw.get("thread")), _s(raw.get("kind"))
         repo, pr, head, model, req = _s(raw.get("repo")), _pos_int(raw.get("pr")), _s(raw.get("head")), _s(raw.get("model")), _s(d.get("request"))
 
         if ev == "attempt_started" and att_s:
@@ -189,6 +192,8 @@ def _fold_state(state: Any) -> dict[str, Any]:
                 if model:
                     bk, rp = (":".join(ea.split(":")[:3]) if ea.startswith(REVIEW_PREFIXES) else ea), (open_att.get(ea) or {}).get("provider")
                     failed_models.setdefault(bk, set()).add(f"{rp}:{model.split('/')[-1]}" if rp else model)
+                if ea in open_att and not open_att[ea].get("thread"):
+                    term_sig[ea] = {"outcome": "failed", "thread": None, "ts": ts}
         elif ev in _PROVIDER_EVENTS or ev == "limit_learned":
             prov = _s(d.get("provider")) or _s(raw.get("provider"))
             if not prov or is_retired(prov): continue
@@ -317,13 +322,18 @@ def _ws_strategy(w: Mapping[str, Any], kind: str, head: str | None, base: str, b
     if raw_ws is not None and ws is None: return None, "bad_workspace_strategy"
     if kind in REVIEW_KINDS:
         if _s(w.get("threadId")) or _s(w.get("thread_id")): return None, "gate_requires_new_thread"
-        ws = ws or {"type": "worktree", "baseRef": base_sha if base_sha and _SHA_RE.match(base_sha) else f"origin/{base}", "startFromOrigin": True}
-        if ws.get("type") != "worktree" or ws.get("startFromOrigin") is not True or not _s(ws.get("baseRef")): return None, "gate_requires_worktree"
-        return (None, "gate_workspace_on_head") if head and (ws["baseRef"] == head or base_sha == head) else (ws, None)
+        trusted_sha = base_sha if base_sha and _SHA_RE.match(base_sha) else None
+        if not _BASE_REF_RE.fullmatch(base) or base.startswith("refs/pull/") or (base_sha is not None and trusted_sha is None): return None, "gate_requires_worktree"
+        allowed_refs = {f"origin/{base}"} | ({trusted_sha} if trusted_sha else set())
+        if head and (head in allowed_refs or base_sha == head): return None, "gate_workspace_on_head"
+        ws = ws or {"type": "worktree", "baseRef": trusted_sha or f"origin/{base}", "startFromOrigin": True}
+        ref = _s(ws.get("baseRef"))
+        if ws.get("type") != "worktree" or ws.get("startFromOrigin") is not True or not ref or not set(ws) <= {"type", "baseRef", "startFromOrigin"}: return None, "gate_requires_worktree"
+        if (head and ref == head) or ref.startswith("refs/pull/"): return None, "gate_workspace_on_head"
+        return (ws, None) if ref in allowed_refs and (not trusted_sha or ref == trusted_sha) else (None, "gate_requires_worktree")
     if scratch: return None, None
     if ws is None: return {"type": "worktree", "baseRef": f"origin/{base}" if base else DEFAULT_BASE_REF, "startFromOrigin": True}, None
-    if ws.get("type") == "worktree" and not _s(ws.get("baseRef")):
-        ws = {**ws, "baseRef": DEFAULT_BASE_REF}; ws.setdefault("startFromOrigin", True)
+    if ws.get("type") == "worktree" and not _s(ws.get("baseRef")): ws = {**ws, "baseRef": DEFAULT_BASE_REF}; ws.setdefault("startFromOrigin", True)
     return ws, None
 
 def _attempt_id(w: Mapping[str, Any], kind: str, repo: str | None, ticket: int | None, pr: int | None, head: str | None, idx: int) -> str:
@@ -373,6 +383,7 @@ def plan(state: Any, want: Any) -> Plan:
         brief, title, rt_mode = (brief_raw if isinstance(brief_raw, str) else ""), _s(w.get("title")) or attempt, _s(w.get("runtimeMode")) or _s(w.get("runtime_mode")) or "full-access"
         if rt_mode not in RUNTIME_MODES: skip(oi, "bad_runtime_mode", attempt); continue
         if tool == "t3_thread_send":
+            if lclass == "review": skip(oi, "gate_requires_new_thread", attempt); continue
             if not (tid := _s(w.get("threadId")) or _s(w.get("thread_id"))): skip(oi, "missing_thread_id", attempt); continue
             task_type: str | None = None; sel: dict[str, Any] | None = None; workspace: str | None = "local"; ws_reason, ws_strat = "existing thread", None
             att_data: dict[str, Any] = {"provider": None, "taskType": None, "workspace": "local", "tool": tool}

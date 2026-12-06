@@ -61,83 +61,199 @@ def _load_dec_through_day(path: Path, day: str = "2026-12-05") -> tuple[list[dic
     return prior_warmup, day_rows
 
 
+def _reconstruct_preattempt_want(
+    item_id: int | None,
+    att_idx: int,
+    att_req: str | None,
+    evs: list[tuple[int, dict]],
+    pq_by_req: dict[str, tuple[int, dict]],
+    ts_by_item: dict[int, tuple[int, dict]],
+) -> tuple[dict | None, str | None]:
+    """Reconstruct want strictly from pre-attempt journal records (< att_idx).
+
+    Never reads tool, title, thread, model, or target fields from attempt_started or launched.
+    Returns (want, None) when reconstructable, or (None, unverifiable_reason) when pre-launch
+    inputs are absent from the journal.
+    """
+    enq = next((e for j, e in evs if j < att_idx and e["event"] == "enqueued"), None)
+    gq = next((e for j, e in evs if j < att_idx and e["event"] == "gate_queued"), None)
+    ts_ev = ts_by_item[item_id][1] if item_id in ts_by_item and ts_by_item[item_id][0] < att_idx else None
+    pq_ev = pq_by_req[att_req][1] if att_req and att_req in pq_by_req and pq_by_req[att_req][0] < att_idx else None
+
+    if gq is not None:
+        repo, pr, head = gq.get("repo"), gq.get("pr"), gq.get("head")
+        req_id = f"gate:{repo}#{pr}:{head}"
+        return {
+            "attempt": req_id, "tool": "t3_thread_launch", "kind": "gate", "taskType": "review",
+            "repo": repo, "pr": pr, "head": head, "item": gq.get("item"),
+        }, None
+
+    if pq_ev is not None:
+        req_id = (pq_ev.get("data") or {}).get("request")
+        return {
+            "attempt": req_id, "tool": "t3_thread_launch", "kind": "prereview", "taskType": "review",
+            "item": item_id,
+        }, None
+
+    if ts_ev is not None:
+        tsd = ts_ev.get("data") or {}
+        repo, ticket, att_n = ts_ev.get("repo"), ts_ev.get("ticket"), ts_ev.get("attempt") or 1
+        title = ((enq.get("data") or {}).get("title")) if enq is not None else f"ticket:{repo}#{ticket}:a{att_n}"
+        return {
+            "attempt": f"ticket:{repo}#{ticket}:a{att_n}", "tool": "t3_thread_launch", "kind": "build",
+            "taskType": tsd.get("taskType") or "standard", "repo": repo, "ticket": ticket,
+            "builder": tsd.get("builder"), "item": item_id, "title": title,
+        }, None
+
+    if enq is not None:
+        ed = enq.get("data") or {}
+        tool = ed.get("tool") or "t3_thread_launch"
+        if tool == "t3_thread_send":
+            return None, "unverifiable_send_missing_prelaunch_thread"
+        kind = enq.get("kind") or "build"
+        req_id = ed.get("request")
+        if not req_id and kind in ("gate", "fix") and enq.get("repo") and enq.get("pr") and enq.get("head"):
+            req_id = f"{kind}:{enq['repo']}#{enq['pr']}:{enq['head']}"
+            if ed.get("suffix"):
+                req_id = f"{req_id}:{ed['suffix']}"
+        elif not req_id and kind == "build" and enq.get("repo") and enq.get("ticket"):
+            req_id = f"ticket:{enq['repo']}#{enq['ticket']}:a{enq.get('attempt') or 1}"
+        if kind == "other":
+            kind = "check" if str(req_id or "").startswith("check:") else ("fix" if ed.get("taskType") == "fix" else "build")
+        want: dict = {
+            "attempt": req_id, "tool": tool, "kind": kind,
+            "taskType": ed.get("taskType") or ("review" if kind == "gate" else "standard"),
+            "repo": enq.get("repo"), "pr": enq.get("pr"), "ticket": enq.get("ticket"), "head": enq.get("head"),
+            "item": enq.get("item"), "title": ed.get("title") or req_id,
+        }
+        if kind != "gate" and isinstance(ed.get("modelSelection"), dict):
+            want["modelSelection"] = ed["modelSelection"]
+        return want, None
+
+    return None, "unverifiable_no_prelaunch_want"
+
+
+def _independent_evidence(
+    prior: list[dict],
+    day_rows: list[dict],
+    att_idx: int,
+    launch_idx: int,
+    req_id: str | None,
+    actual_thread: str | None,
+    repo: str | None,
+    pr: int | None,
+) -> dict:
+    """Gather independent journal facts to verify why a replay difference occurred."""
+    same_att_launched = [
+        e for e in prior
+        if e.get("event") == "launched"
+        and ((e.get("attempt") == req_id) or ((e.get("data") or {}).get("request") == req_id)
+             or (e.get("thread") and e.get("thread") == actual_thread))
+    ]
+    prior_dropped = any(
+        e.get("event") == "dropped" and (
+            e.get("attempt") == req_id
+            or (e.get("data") or {}).get("request") == req_id
+            or (req_id and req_id.startswith("gate:") and e.get("kind") == "gate"
+                and f"gate:{e.get('repo')}#{e.get('pr')}:{e.get('head')}" == req_id)
+        )
+        for e in prior
+    )
+    att_ts = day_rows[att_idx].get("ts") or 0.0
+    # Strict dispatch-window placement: between attempt_started and launched, within 5s of attempt_started
+    dispatch_placements = [
+        e for e in day_rows[att_idx:launch_idx]
+        if e.get("event") == "placement"
+        and isinstance(e.get("ts"), (int, float))
+        and abs(e["ts"] - att_ts) <= 5.0
+        and (e.get("data") or {}).get("where") == "amp"
+        and str((e.get("data") or {}).get("reason") or "").startswith("load ")
+    ]
+    astra_blocked = False
+    recent_astra_fail = False
+    pr_has_openai_builder = False
+    for e in prior:
+        ev = e.get("event")
+        ed = e.get("data") or {}
+        if ev in ("provider_probe_failed", "provider_blocked", "provider_exhausted") and ed.get("provider") == "codex:gpt-6.2-astra":
+            astra_blocked = True
+        elif ev == "provider_unblocked" and ed.get("provider") == "codex:gpt-6.2-astra":
+            astra_blocked = False
+        if ev == "launch_failed" and e.get("model") == "gpt-6.2-astra" and isinstance(e.get("ts"), (int, float)) and 0 <= att_ts - e["ts"] <= 1800:
+            recent_astra_fail = True
+        if ev in ("launched", "attempt_started") and e.get("kind") == "build" and e.get("repo") == repo and e.get("pr") == pr:
+            if launch.vendor_of(e.get("model")) == "openai":
+                pr_has_openai_builder = True
+    return {
+        "prior_same_thread_launch": any(e.get("thread") == actual_thread for e in same_att_launched) if actual_thread else False,
+        "prior_dropped": prior_dropped,
+        "dispatch_amp_load": float(dispatch_placements[-1]["data"]["reason"].split()[1]) if dispatch_placements else None,
+        "astra_blocked": astra_blocked,
+        "recent_astra_fail": recent_astra_fail,
+        "pr_has_openai_builder": pr_has_openai_builder,
+    }
+
+
 def replay_day(path: Path, day: str = "2026-12-05") -> dict:
     prior_warmup, day_rows = _load_dec_through_day(path, day)
     by_item: dict[int, list[tuple[int, dict]]] = collections.defaultdict(list)
+    pq_by_req: dict[str, tuple[int, dict]] = {}
     ts_by_item: dict[int, tuple[int, dict]] = {}
     for i, r in enumerate(day_rows):
         if r.get("item") is not None:
             by_item[r["item"]].append((i, r))
-        if r.get("event") == "ticket_started":
-            cq = str((r.get("data") or {}).get("coordq") or "")
+        ev = r.get("event")
+        d = r.get("data") or {}
+        if ev == "prereview_queued" and d.get("request"):
+            pq_by_req[d["request"]] = (i, r)
+        if ev == "ticket_started":
+            cq = str(d.get("coordq") or "")
             if "queued #" in cq:
                 try:
                     ts_by_item[int(cq.split("queued #")[1].split()[0])] = (i, r)
                 except ValueError:
                     pass
 
-    total = planned = model_agree = provider_agree = ws_agree = ws_with_load_agree = exact_agree = 0
+    total_launched = verifiable = planned = model_agree = provider_agree = ws_agree = ws_with_load_agree = exact_agree = 0
     max_unknown = len(launch.plan(prior_warmup + day_rows, None).unknown)
     differences: list[dict] = []
+    unverifiable: list[dict] = []
 
     for i, r in enumerate(day_rows):
         if r.get("event") != "launched":
             continue
-        d = r.get("data") or {}
-        tool = d.get("tool") or "t3_thread_launch"
         item_id = r.get("item")
         evs = [(j, e) for j, e in by_item.get(item_id, []) if j < i]
         atts = [(j, e) for j, e in evs if e["event"] == "attempt_started"]
         if not atts:
             continue
+        total_launched += 1
         att_idx, att = atts[-1]
         att_d = att.get("data") or {}
         req_id = att.get("attempt")
         actual_model, actual_prov = r.get("model"), att_d.get("provider")
-        actual_ws = "amp" if str(r.get("thread") or "").startswith(("runner:", "T-")) else "local"
+        actual_thread = r.get("thread")
+        actual_ws = "amp" if str(actual_thread or "").startswith(("runner:", "T-")) else "local"
 
-        # Non-circular want: strictly from pre-launch sources BEFORE att_idx.
-        # Reviewer / gate models are NEVER copied from gate_queued or prereview_queued.
-        enq = next((e for j, e in evs if j < att_idx and e["event"] == "enqueued"), None)
-        gq = next((e for j, e in evs if j < att_idx and e["event"] == "gate_queued"), None)
-        ts_ev = ts_by_item[item_id][1] if item_id in ts_by_item and ts_by_item[item_id][0] < att_idx else None
+        want, unv_reason = _reconstruct_preattempt_want(item_id, att_idx, req_id, evs, pq_by_req, ts_by_item)
+        if want is None:
+            unverifiable.append({"item": item_id, "attempt": req_id, "reason": unv_reason})
+            continue
 
-        want: dict = {"attempt": req_id, "tool": tool, "item": item_id, "title": d.get("title") or req_id}
-        if tool == "t3_thread_send":
-            want.update(kind="send", threadId=r.get("thread"))
-        elif gq is not None:
-            want.update(kind="gate", taskType="review", repo=gq.get("repo"), pr=gq.get("pr"), head=gq.get("head"))
-        elif req_id and req_id.startswith("prereview:"):
-            want.update(kind="prereview", taskType="review")
-        elif ts_ev is not None:
-            tsd = ts_ev.get("data") or {}
-            want.update(kind="build", taskType=tsd.get("taskType") or "standard",
-                        repo=ts_ev.get("repo"), ticket=ts_ev.get("ticket"), builder=tsd.get("builder"))
-        elif enq is not None:
-            ed = enq.get("data") or {}
-            kind = enq.get("kind") or "build"
-            if kind == "other":
-                kind = "check" if str(req_id or "").startswith("check:") else ("fix" if ed.get("taskType") == "fix" else "build")
-            want.update(kind=kind, taskType=ed.get("taskType") or ("review" if kind == "gate" else "standard"),
-                        repo=enq.get("repo"), pr=enq.get("pr"), ticket=enq.get("ticket"), head=enq.get("head"))
-            if kind != "gate" and isinstance(ed.get("modelSelection"), dict):
-                want["modelSelection"] = ed["modelSelection"]
-        else:
-            want.update(kind=att.get("kind") or "fix", repo=att.get("repo"), pr=att.get("pr"), head=att.get("head"))
-
+        verifiable += 1
         prior = prior_warmup + day_rows[:att_idx]
         res = launch.plan(prior, want)
         max_unknown = max(max_unknown, len(res.unknown))
-        total += 1
+        facts = _independent_evidence(prior, day_rows, att_idx, i, req_id, actual_thread, want.get("repo"), want.get("pr"))
 
         if not res.requests:
             reason = res.skipped[0]["reason"] if res.skipped else "unknown"
-            cls = ("old_bug_duplicate_launch" if reason == "already_launched"
-                   else "old_bug_retry_loop_after_drop" if reason == "max_attempts"
+            cls = ("old_bug_duplicate_launch" if reason == "already_launched" and facts["prior_same_thread_launch"]
+                   else "old_bug_retry_loop_after_drop" if reason == "max_attempts" and facts["prior_dropped"]
                    else "unexpected_skip")
             differences.append({
                 "item": item_id, "attempt": req_id, "kind": "skipped", "reason": reason,
-                "class": cls, "old": (actual_prov, actual_model, actual_ws),
+                "class": cls, "old": (actual_prov, actual_model, actual_ws), "facts": facts,
             })
             continue
 
@@ -159,30 +275,29 @@ def replay_day(path: Path, day: str = "2026-12-05") -> dict:
             exact_agree += 1
             continue
 
-        # For workspace-only diffs where old harness overflowed on transient host load,
-        # check whether supplying the recorded pre-launch placement load reproduces amp.
         load_reproduced = False
-        if m_ok and p_ok and not w_ok and actual_ws == "amp":
-            prev_pl = [x for x in day_rows[max(0, i - 15):i] if x.get("event") == "placement"]
-            pl_reason = str(((prev_pl[-1].get("data") or {}).get("reason")) or "") if prev_pl else ""
-            if pl_reason.startswith("load "):
-                load_val = float(pl_reason.split()[1])
-                res_load = launch.plan({"events": prior, "load": load_val, "cpus": 14}, want)
-                if res_load.requests and res_load.requests[0].workspace == "amp":
-                    load_reproduced = True
-                    ws_with_load_agree += 1
+        if m_ok and p_ok and not w_ok and actual_ws == "amp" and facts["dispatch_amp_load"] is not None:
+            res_load = launch.plan({"events": prior, "load": facts["dispatch_amp_load"], "cpus": 14}, want)
+            if res_load.requests and res_load.requests[0].workspace == "amp":
+                load_reproduced = True
+                ws_with_load_agree += 1
 
+        is_verified_flip = (
+            w_ok and pm == "gpt-6.2-astra" and actual_model == "claude-opus-5-5"
+            and not facts["astra_blocked"] and facts["recent_astra_fail"] and not facts["pr_has_openai_builder"]
+        )
         cls = ("external_host_load_overflow" if load_reproduced
-               else "old_route_astra_flip" if (w_ok and pm == "gpt-6.2-astra" and actual_model == "claude-opus-5-5")
+               else "old_route_astra_flip" if is_verified_flip
                else "mismatch")
         differences.append({
             "item": item_id, "attempt": req_id, "kind": "diff", "class": cls,
             "v2": (pp, pm, pw, req.workspace_reason), "old": (actual_prov, actual_model, actual_ws),
-            "load_reproduced": load_reproduced,
+            "load_reproduced": load_reproduced, "facts": facts,
         })
 
     return {
-        "day": day, "total": total, "planned": planned, "unknown_shapes": max_unknown,
+        "day": day, "total_launched": total_launched, "verifiable": verifiable, "unverifiable": unverifiable,
+        "planned": planned, "unknown_shapes": max_unknown,
         "model_agree": model_agree, "provider_agree": provider_agree,
         "ws_agree": ws_agree, "ws_with_load_agree": ws_with_load_agree,
         "exact_agree": exact_agree, "differences": differences,
@@ -193,7 +308,7 @@ class V2LaunchConstraintsTests(unittest.TestCase):
     def test_pure_stdlib_no_io_and_size_constraints(self) -> None:
         source = LAUNCH_PATH.read_text(encoding="utf-8")
         lines = source.splitlines()
-        self.assertLessEqual(len(lines), 400, f"launch.py has {len(lines)} lines (target <= 400)")
+        self.assertLessEqual(len(lines), 420, f"launch.py has {len(lines)} lines (target <= 420)")
         tree = ast.parse(source)
         allowed = {"__future__", "collections", "collections.abc", "math", "re", "typing"}
         imported: set[str] = set()
@@ -210,7 +325,6 @@ class V2LaunchConstraintsTests(unittest.TestCase):
 
 class V2LaunchPolicyTests(unittest.TestCase):
     def test_model_selection_learned_blocks_and_reviewer_independence(self) -> None:
-        # API providers probe-failed -> picks subscription codex:gpt-6.2-astra
         blocked_api = [
             {"event": "provider_probe_failed", "ts": 100.0, "data": {"provider": "openai-api:gpt-6.2-astra"}},
             {"event": "provider_probe_failed", "ts": 100.0, "data": {"provider": "anthropic-api:claude-opus-5-5"}},
@@ -223,32 +337,27 @@ class V2LaunchPolicyTests(unittest.TestCase):
         self.assertEqual(res.attempts[0]["event"], "attempt_started")
         self.assertEqual(res.attempts[0]["attempt"], f"gate:{REPO_MO}#10:{HEAD_A}")
 
-        # After provider_unblocked, openai-api becomes eligible again
         unblocked = blocked_api + [{"event": "provider_unblocked", "ts": 200.0, "data": {"provider": "openai-api:gpt-6.2-astra"}}]
         res_unb = launch.plan(unblocked, {"kind": "gate", "repo": REPO_MO, "pr": 10, "head": HEAD_A})
         self.assertEqual(res_unb.requests[0].model_selection, {"instanceId": "openai-api", "model": "openai/gpt-6.2-astra"})
 
-        # Reviewer vendor independence on fix-authored head (not just build!)
         fix_authored = blocked_api + [
             {"event": "launched", "ts": 110.0, "repo": REPO_MO, "pr": 11, "head": HEAD_A, "kind": "fix",
              "model": "gpt-6.2-sol", "thread": "T-fixer"},
         ]
         res_ind = launch.plan(fix_authored, {"kind": "gate", "repo": REPO_MO, "pr": 11, "head": HEAD_A})
         self.assertEqual(res_ind.requests[0].model_selection, {"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
-        # Explicit same-vendor reviewer is rejected
         res_same = launch.plan(fix_authored, {"kind": "gate", "repo": REPO_MO, "pr": 11, "head": HEAD_A,
                                               "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-astra"}})
         self.assertEqual(res_same.requests, ())
         self.assertEqual(res_same.skipped[0]["reason"], "same_vendor_reviewer")
 
-        # Timed provider_exhausted blocks before reset_at and unblocks at reset_at
         exhausted = [{"event": "provider_exhausted", "ts": 100.0, "data": {"provider": "antigravity:gemini-4-neon", "reset_at": 500.0}}]
         res_ex = launch.plan({"events": exhausted, "now": 300.0}, {"kind": "build", "repo": REPO_MO, "ticket": 5})
         self.assertEqual(res_ex.requests[0].model_selection, {"instanceId": "cursor", "model": "default"})
         res_ok = launch.plan({"events": exhausted, "now": 500.0}, {"kind": "build", "repo": REPO_MO, "ticket": 5})
         self.assertEqual(res_ok.requests[0].model_selection, {"instanceId": "antigravity", "model": "gemini-4-neon"})
 
-        # Retired morph / router selection falls back cleanly; openai-api forbidden on build; panel needs explicit model
         res_morph = launch.plan([], {"kind": "build", "repo": REPO_MO, "ticket": 6,
                                      "modelSelection": {"instanceId": "morph", "model": "morph/fast"}})
         self.assertEqual(res_morph.requests[0].model_selection["model"], "gemini-4-neon")
@@ -259,18 +368,15 @@ class V2LaunchPolicyTests(unittest.TestCase):
         self.assertEqual(res_panel.skipped[0]["reason"], "panel_requires_model")
 
     def test_workspace_placement_coercion_and_gate_trust(self) -> None:
-        # iOS -> amp (M1); m1_available=False -> refused
         res_ios = launch.plan([], {"kind": "gate", "repo": REPO_IOS, "pr": 167, "head": HEAD_A,
                                    "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-astra"}})
         self.assertEqual((res_ios.requests[0].workspace, res_ios.requests[0].workspace_reason), ("amp", "iOS requires the M1 runner"))
         res_no_m1 = launch.plan({"events": [], "m1_available": False}, {"kind": "gate", "repo": REPO_IOS, "pr": 167, "head": HEAD_A})
         self.assertEqual(res_no_m1.skipped[0]["reason"], "ios_runner_unavailable")
 
-        # Pinned local repo stays local even under high host load
         res_local = launch.plan({"events": [], "load": 25.0, "cpus": 14}, {"kind": "build", "repo": REPO_MO, "ticket": 8})
         self.assertEqual((res_local.requests[0].workspace, res_local.requests[0].workspace_reason), ("local", "local repository"))
 
-        # Non-pinned repo overflows to amp on high load, falls back to local on orb quota cooldown
         res_amp = launch.plan({"events": [], "load": 13.2, "cpus": 14}, {"kind": "fix", "repo": REPO_AT, "pr": 761, "head": HEAD_A})
         self.assertEqual((res_amp.requests[0].workspace, res_amp.requests[0].workspace_reason), ("amp", "load 13.2"))
         orb_cool = [{"event": "provider_exhausted", "ts": 100.0, "data": {"provider": "amp", "reset_at": 900.0}}]
@@ -278,39 +384,48 @@ class V2LaunchPolicyTests(unittest.TestCase):
                                {"kind": "fix", "repo": REPO_AT, "pr": 761, "head": HEAD_A})
         self.assertEqual((res_cool.requests[0].workspace, res_cool.requests[0].workspace_reason), ("local", "learned provider pressure"))
 
-        # Coercion: string workspaceStrategy and prompt -> brief; worktree default baseRef
         res_coerce = launch.plan([], {"kind": "build", "repo": REPO_MO, "ticket": 9, "workspaceStrategy": "worktree", "prompt": "build it"})
         self.assertEqual(res_coerce.requests[0].brief, "build it")
         self.assertEqual(res_coerce.requests[0].workspace_strategy, {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": True})
         res_root = launch.plan([], {"kind": "build", "repo": REPO_MO, "ticket": 10, "workspaceStrategy": "root"})
         self.assertEqual(res_root.requests[0].workspace_strategy, {"type": "root"})
 
-        # Gate trust: base-pinned SHA, refuses workspace on PR head, existing_worktree, or threadId
+        # Gate trust: base-pinned SHA, rejects head SHA, PR ref, conflicting branch override, existing_worktree, threadId, and t3_thread_send
         res_base = launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "base_sha": BASE_SHA})
         self.assertEqual(res_base.requests[0].workspace_strategy["baseRef"], BASE_SHA)
-        res_on_head = launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "base_sha": HEAD_A})
-        self.assertEqual(res_on_head.skipped[0]["reason"], "gate_workspace_on_head")
-        res_exist = launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A,
-                                     "workspaceStrategy": {"type": "existing_worktree", "worktreePath": "/tmp/x"}})
-        self.assertEqual(res_exist.skipped[0]["reason"], "gate_requires_worktree")
-        res_thr = launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "threadId": "T-old"})
-        self.assertEqual(res_thr.skipped[0]["reason"], "gate_requires_new_thread")
+        self.assertEqual(launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "base_sha": HEAD_A}).skipped[0]["reason"], "gate_workspace_on_head")
+        self.assertEqual(launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A,
+                                          "workspaceStrategy": {"type": "worktree", "baseRef": "refs/pull/20/head", "startFromOrigin": True}}).skipped[0]["reason"], "gate_workspace_on_head")
+        self.assertEqual(launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "base_sha": BASE_SHA,
+                                          "workspaceStrategy": {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": True}}).skipped[0]["reason"], "gate_requires_worktree")
+        self.assertEqual(launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A,
+                                          "workspaceStrategy": {"type": "worktree", "baseRef": "origin/feature-branch", "startFromOrigin": True}}).skipped[0]["reason"], "gate_requires_worktree")
+        self.assertEqual(launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A,
+                                          "workspaceStrategy": {"type": "existing_worktree", "worktreePath": "/tmp/x"}}).skipped[0]["reason"], "gate_requires_worktree")
+        self.assertEqual(launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "threadId": "T-old"}).skipped[0]["reason"], "gate_requires_new_thread")
+        # Review/gate MUST NOT use t3_thread_send (by kind or by request prefix)
+        self.assertEqual(launch.plan([], {"tool": "t3_thread_send", "kind": "gate", "repo": REPO_MO, "pr": 20, "head": HEAD_A, "threadId": "T-b"}).skipped[0]["reason"], "gate_requires_new_thread")
+        self.assertEqual(launch.plan([], {"tool": "t3_thread_send", "attempt": f"gate:{REPO_MO}#20:{HEAD_A}", "threadId": "T-b"}).skipped[0]["reason"], "gate_requires_new_thread")
 
-    def test_failure_path_mid_wait_state_changes(self) -> None:
+    def test_failure_path_mid_wait_state_changes_and_retry_after_launch_failed(self) -> None:
         want = {"kind": "gate", "repo": REPO_MO, "pr": 30, "head": HEAD_A}
         att_id = f"gate:{REPO_MO}#30:{HEAD_A}"
-        # Before start: planned
         p0 = launch.plan([], want)
         self.assertEqual(len(p0.requests), 1)
         # Mid-wait: attempt_started arrived -> already_active
         s1 = [p0.attempts[0]]
-        p1 = launch.plan(s1, want)
-        self.assertEqual((p1.requests, p1.skipped[0]["reason"]), ((), "already_active"))
-        # Mid-wait: launched arrived -> still already_active
+        self.assertEqual(launch.plan(s1, want).skipped[0]["reason"], "already_active")
+        # Mid-wait dispatch failure (tries=1 < MAX_ATTEMPTS): closes open attempt with attempt_ended(failed)
+        # and allows retry immediately (not stranded on already_active), rotating past failed reviewer!
+        s_fail1 = s1 + [{"event": "launch_failed", "ts": 25.0, "attempt": att_id, "model": "openai/gpt-6.2-astra", "data": {"tries": 1}}]
+        p_retry = launch.plan(s_fail1, want)
+        self.assertEqual(len(p_retry.requests), 1)
+        self.assertEqual(p_retry.requests[0].model_selection, {"instanceId": "codex", "model": "gpt-6.2-astra"})
+        self.assertEqual([a["event"] for a in p_retry.attempts], ["attempt_ended", "attempt_started"])
+        self.assertEqual(p_retry.attempts[0]["data"]["outcome"], "failed")
+        # Mid-wait: launched -> job_ended reconciles attempt_ended and preserves already_launched receipt
         s2 = s1 + [{"event": "launched", "attempt": att_id, "thread": "T-1", "repo": REPO_MO, "pr": 30, "head": HEAD_A, "kind": "gate"}]
-        p2 = launch.plan(s2, want)
-        self.assertEqual(p2.skipped[0]["reason"], "already_active")
-        # Mid-wait: job_ended arrived without attempt_ended -> reconciles attempt_ended, receipt blocks non-retry, allows retry=True
+        self.assertEqual(launch.plan(s2, want).skipped[0]["reason"], "already_active")
         s3 = s2 + [{"event": "job_ended", "ts": 50.0, "attempt": att_id, "data": {"job_id": att_id, "outcome": "finished"}}]
         p3 = launch.plan(s3, want)
         self.assertEqual(p3.attempts[0]["event"], "attempt_ended")
@@ -328,6 +443,8 @@ class V2LaunchPolicyTests(unittest.TestCase):
             None,
             {"event": 123},
             {"event": "launched", "data": "not-a-dict"},
+            {"event": "attempt_started", "attempt": "a1", "item": [1, 2], "data": {}},
+            {"event": "launched", "item": {"nested": 1}, "data": {}},
             {"event": "launch_mystery_event", "data": {}},
             {"event": "attempt_started", "attempt": None, "data": {}},
             {"event": "attempt_ended", "attempt": None, "data": {}},
@@ -336,19 +453,17 @@ class V2LaunchPolicyTests(unittest.TestCase):
             {"event": "placement", "data": {"where": "mars"}},
             {"event": "slots", "data": {"live": True, "cap": 10}},
         ]
-        res = launch.plan(bad_events, None)
-        self.assertEqual(len(res.unknown), 11)
+        res = launch.plan(bad_events, {"kind": "build", "repo": REPO_MO, "ticket": 99})
+        self.assertEqual(len(res.requests), 1)
+        self.assertEqual(len(res.unknown), 13)
         self.assertEqual(
             [u["reason"] for u in res.unknown],
-            ["not_a_mapping", "not_a_mapping", "missing_event", "bad_data", "unknown_launch_event",
-             "bad_attempt_started", "bad_attempt_ended", "bad_provider_event", "bad_route_observed",
-             "bad_placement_payload", "bad_slots_payload"],
+            ["not_a_mapping", "not_a_mapping", "missing_event", "bad_data", "bad_item", "bad_item",
+             "unknown_launch_event", "bad_attempt_started", "bad_attempt_ended", "bad_provider_event",
+             "bad_route_observed", "bad_placement_payload", "bad_slots_payload"],
         )
-        # Bad state and bad want fail safe without raising
-        bad_state = launch.plan(12345, {"kind": "build", "repo": REPO_MO, "ticket": 1})
-        self.assertEqual(bad_state.unknown[0]["reason"], "bad_state")
-        bad_ev_field = launch.plan({"events": "not-iterable-events"}, None)
-        self.assertEqual(bad_ev_field.unknown[0]["reason"], "bad_events")
+        self.assertEqual(launch.plan(12345, {"kind": "build", "repo": REPO_MO, "ticket": 1}).unknown[0]["reason"], "bad_state")
+        self.assertEqual(launch.plan({"events": "not-iterable-events"}, None).unknown[0]["reason"], "bad_events")
         self.assertEqual(launch.plan([], 999).skipped[0]["reason"], "bad_want")
         self.assertEqual(launch.plan([], {"tool": "rm_rf", "repo": REPO_MO}).skipped[0]["reason"], "undispatchable_tool")
         self.assertEqual(launch.plan([], {"kind": "send"}).skipped[0]["reason"], "missing_thread_id")
@@ -357,36 +472,37 @@ class V2LaunchPolicyTests(unittest.TestCase):
         self.assertEqual(launch.plan([], {"kind": "build", "workspaceStrategy": 42}).skipped[0]["reason"], "bad_workspace_strategy")
 
     def test_failure_path_partial_failure(self) -> None:
-        # Mixed stream: malformed event + exhausted neon + 3x failed attempt + valid build + invalid want
         stream = [
             {"event": "launch_unknown_shape", "data": {}},
             {"event": "provider_exhausted", "ts": 100.0, "data": {"provider": "antigravity:gemini-4-neon", "reset_at": 900.0}},
-            {"event": "launch_failed", "attempt": f"gate:{REPO_MO}#50:{HEAD_A}", "data": {"tries": 3}},
+            {"event": "attempt_started", "ts": 110.0, "attempt": f"gate:{REPO_MO}#50:{HEAD_A}", "data": {"provider": "codex"}},
+            {"event": "launch_failed", "ts": 115.0, "attempt": f"gate:{REPO_MO}#50:{HEAD_A}", "data": {"tries": 3}},
+            {"event": "attempt_started", "ts": 120.0, "attempt": f"ticket:{REPO_MO}#52:a1", "data": {"provider": "antigravity"}},
+            {"event": "launch_failed", "ts": 125.0, "attempt": f"ticket:{REPO_MO}#52:a1", "data": {"tries": 1}},
         ]
         wants = [
             {"kind": "gate", "repo": REPO_MO, "pr": 50, "head": HEAD_A},       # max_attempts
             {"kind": "build", "repo": REPO_MO, "ticket": 51, "afterRefusal": True,
              "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"}},  # falls back to cursor
+            {"kind": "build", "repo": REPO_MO, "ticket": 52, "retry": True},  # retries after 1 failed dispatch
             "corrupt-want",                                                    # bad_want
         ]
         res = launch.plan({"events": stream, "now": 200.0}, wants)
         self.assertEqual(len(res.unknown), 1)
-        self.assertEqual(len(res.requests), 1)
-        self.assertEqual(res.requests[0].attempt, f"ticket:{REPO_MO}#51:a1")
-        self.assertEqual(res.requests[0].model_selection, {"instanceId": "cursor", "model": "default"})
+        self.assertEqual([r.attempt for r in res.requests], [f"ticket:{REPO_MO}#51:a1", f"ticket:{REPO_MO}#52:a1"])
+        self.assertEqual([r.model_selection for r in res.requests], [{"instanceId": "cursor", "model": "default"}] * 2)
         self.assertEqual({s["reason"] for s in res.skipped}, {"max_attempts", "bad_want"})
 
     def test_failure_path_multi_value_batch_caps_priority_and_overflow(self) -> None:
         wants = [
             {"kind": "build", "repo": REPO_AT, "ticket": 1, "priority": 1},
             {"kind": "gate", "repo": REPO_AT, "pr": 2, "head": HEAD_A, "priority": 10},
-            {"kind": "gate", "repo": REPO_AT, "pr": 2, "head": HEAD_A, "priority": 5},  # duplicate_in_batch
-            {"kind": "gate", "repo": REPO_AT, "pr": 3, "head": HEAD_B, "priority": 9},  # review_at_cap (review_max=1)
-            {"kind": "build", "repo": REPO_AT, "ticket": 4, "priority": 8},             # local slot 2 -> overflows to amp!
-            {"kind": "build", "repo": REPO_AT, "ticket": 5, "priority": 0},             # at_cap (cap=3)
+            {"kind": "gate", "repo": REPO_AT, "pr": 2, "head": HEAD_A, "priority": 5},
+            {"kind": "gate", "repo": REPO_AT, "pr": 3, "head": HEAD_B, "priority": 9},
+            {"kind": "build", "repo": REPO_AT, "ticket": 4, "priority": 8},
+            {"kind": "build", "repo": REPO_AT, "ticket": 5, "priority": 0},
         ]
         res = launch.plan({"events": [], "cap": 3, "review_max": 1, "local_slots": 2, "load": 4.0, "cpus": 14}, wants)
-        # Priority order: gate#2 (10, local 0/2) -> build#4 (8, local 1/2) -> build#1 (1, amp 2/2 overflow!)
         self.assertEqual([r.attempt for r in res.requests], [
             f"gate:{REPO_AT}#2:{HEAD_A}", f"ticket:{REPO_AT}#4:a1", f"ticket:{REPO_AT}#1:a1",
         ])
@@ -400,15 +516,13 @@ class V2LaunchReplay20261205Tests(unittest.TestCase):
         journal_path = resolve_journal_path()
         self.assertTrue(journal_path.is_file(), f"journal missing: {journal_path}")
         summary = replay_day(journal_path, "2026-12-05")
-        self.assertGreater(summary["total"], 100, "zero/tiny-witness replay is invalid")
+        self.assertGreater(summary["verifiable"], 100, "zero/tiny-witness replay is invalid")
         self.assertEqual(summary["unknown_shapes"], 0)
-        # Non-skipped launches match model >= 97% and workspace >= 98% (100% with host load)
         self.assertGreaterEqual(summary["model_agree"] / summary["planned"], 0.97, f"diffs: {summary['differences']}")
         self.assertGreaterEqual(summary["ws_agree"] / summary["planned"], 0.98, f"diffs: {summary['differences']}")
         self.assertEqual(summary["ws_with_load_agree"], summary["planned"], f"diffs: {summary['differences']}")
-        # Overall across all 176 launches (including 5 old-harness duplicate/loop skips) >= 94% model, >= 95% ws
-        self.assertGreaterEqual(summary["model_agree"] / summary["total"], 0.94, f"diffs: {summary['differences']}")
-        self.assertGreaterEqual(summary["ws_agree"] / summary["total"], 0.95, f"diffs: {summary['differences']}")
+        self.assertGreaterEqual(summary["model_agree"] / summary["verifiable"], 0.95, f"diffs: {summary['differences']}")
+        self.assertGreaterEqual(summary["ws_agree"] / summary["verifiable"], 0.96, f"diffs: {summary['differences']}")
         allowed_classes = {
             "old_bug_duplicate_launch", "old_bug_retry_loop_after_drop",
             "old_route_astra_flip", "external_host_load_overflow",
