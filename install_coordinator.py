@@ -195,6 +195,7 @@ RETIRED_FILES = (("loop", "turn_cap.py"), ("loop", "board.py"))
 # queue here: the board is the list.
 OVERNIGHT_DIRS = ("run", "receipts", "inbox", "staging")
 OVERNIGHT_README = ("overnight", "README.md")
+SELFTEST_PROOF_PATH = "tests/overnight_selftest_proof.py"
 HILLCLIMB_SOURCE = "coordinator/evals/hillclimb"
 LOOP_SOURCE = "coordinator/loop"
 LOOP_FILES = ("stuck.py", "watch.py")
@@ -238,6 +239,9 @@ def plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
         for source in sorted(overnight.glob("*.py"))
         if source.is_file()
     ]
+    selftest_proof = checkout / SELFTEST_PROOF_PATH
+    if not (overnight / "selftest.py").is_file() and selftest_proof.is_file():
+        items.append((selftest_proof, home / ".local/bin/selftest.py", 0o755))
     items.append((checkout / WORKTREE_SCAN_DIR / "scan.sh", home / ".local/bin/worktree-scan", 0o755))
     pi_root = root / "pi"
     items += [
@@ -1388,8 +1392,11 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
         with tempfile.TemporaryDirectory(prefix="mac-ops-verify-") as directory:
             snapshot = Path(directory)
             archive = snapshot / "main.tar"
+            archive_paths = ["coordinator", WORKTREE_SCAN_DIR]
+            if git("ls-tree", "-r", "--name-only", main_sha, "--", SELFTEST_PROOF_PATH):
+                archive_paths.append(SELFTEST_PROOF_PATH)
             git("archive", "--format=tar", "--output", str(archive), main_sha,
-                "--", "coordinator", WORKTREE_SCAN_DIR)
+                "--", *archive_paths)
             subprocess.run(
                 ["tar", "-xf", str(archive), "-C", directory],
                 capture_output=True, check=True, timeout=60,

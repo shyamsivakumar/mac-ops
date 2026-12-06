@@ -1,4 +1,5 @@
 """Translate existing launch/read calls to Amp orb jobs (Refs #1240)."""
+from contextlib import contextmanager
 import fcntl, json, os, re, subprocess, sys, threading, time
 from pathlib import Path
 from hashlib import sha256
@@ -6,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 import orb_dispatch as orb
 from coord_logs import redact
 
-WRITE_LOCK = threading.Lock(); LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
+WRITE_LOCK = threading.Lock(); _IN_FLIGHT_LOCK = threading.Lock(); _IN_FLIGHT = set()
+LOCAL = {"CineJar", "catalouge", "openscan", "recoup", "tunerise", "mac-ops"}
 
 
 read_rows = orb.read_rows
@@ -56,7 +58,7 @@ def read_builder_model(thread):
 
 
 def remember(thread, project_id, title=None, state=None, model=None, gate_report=None, instance=None, wait=None,
-             selection_model=None, native=None, request=None, reserve=False, receipt=False):
+             selection_model=None, native=None, request=None, reserve=False, receipt=False, unacknowledged=False, unregistered_retries=None, reclaim_unregistered=False):
     end = None if wait is None else time.monotonic() + wait  # a read passes its remaining deadline
     if not WRITE_LOCK.acquire(timeout=-1 if end is None else max(0.0, wait)):
         raise orb.OrbError("the orb registry lock is busy")
@@ -78,8 +80,10 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
                 if prior.get("projectId") != project_id:
                     raise orb.OrbError("runner request belongs to another project")
                 if prior.get("state") != "retryable":
-                    return False
-            if prior.get("gateReport") or (gate_report is None and prior.get("state") in {"completed", "failed"}):
+                    if not (reclaim_unregistered and _can_reclaim(prior, thread)):
+                        return False
+                    unregistered_retries = 1
+            if prior.get("gateReport") or (gate_report is None and prior.get("state") in {"completed", "failed", "local"}):
                 return
             row = {"projectId": project_id, "title": title, "state": state or "running"}
             if gate_report is not None:
@@ -91,6 +95,11 @@ def remember(thread, project_id, title=None, state=None, model=None, gate_report
                     row[field] = kept.strip()
             row.update({key: value or prior[key] for key, value in (("nativeThread", native), ("clientRequestId", request))
                         if value or prior.get(key)})
+            if native is None and (unacknowledged or prior.get("unacknowledged")):
+                row["unacknowledged"] = True
+            retries = unregistered_retries if unregistered_retries is not None else prior.get("unregisteredRetries")
+            if type(retries) is int and retries > 0:
+                row["unregisteredRetries"] = retries
             rows[thread] = row
             temp = Path(f"{path}.{os.getpid()}.tmp")
             with temp.open("w") as handle:
@@ -208,6 +217,38 @@ def _ios_project(project, settings):
     return None, None
 
 
+def _overflow_provider(settings=None):
+    return orb.overflow_provider(_placement_settings() if settings is None else settings)
+
+def _orb_quota_cooled(settings, now=None):
+    import journal
+    reader = getattr(journal, "recent_rows", None)
+    if not callable(reader): return False
+    now, provider = time.time() if now is None else now, _overflow_provider(settings)
+    try:
+        for row in reader(now):
+            data = row.get("data") if isinstance(row, dict) and row.get("event") == "provider_exhausted" else None
+            reset = data.get("reset_at") if isinstance(data, dict) and data.get("provider") == provider else None
+            if type(reset) in (int, float) and reset == reset and now < reset < float("inf"): return True
+    except (OSError, ValueError) as exc:
+        print(f"orb quota cooldown unreadable ({type(exc).__name__}); placing locally", file=sys.stderr)
+        return True
+    return False
+
+def _record_orb_quota_cooldown(error, settings, request=None, repo=None):
+    import journal
+    now, reset = time.time(), getattr(error, "reset_at", None)
+    reset_at = reset if type(reset) in (int, float) and reset == reset and now < reset < float("inf") else now + 86400
+    provider = _overflow_provider(settings)
+    fields = journal.parse_request_id(request) if isinstance(request, str) and request else {}
+    if repo and not fields.get("repo"): fields["repo"] = repo
+    written = journal.emit("provider_exhausted", "orb_bridge", provider=provider, reset_at=reset_at,
+                           reason=str(error), refusal_kind="quota_or_billing", **fields)
+    if written is None:
+        print(f"orb quota cooldown journal write failed for {provider}", file=sys.stderr)
+    _log_placement("local", f"{provider} quota cooldown")
+
+
 def _log_placement(where, reason):
     global LAST_PLACEMENT
     LAST_PLACEMENT = f"placed {where}: {reason}"
@@ -244,14 +285,25 @@ def place(project, live_local, load, *, settings=None):
         repo = project.get("repositoryIdentity")
         identities = [project.get(key) for key in ("id", "title", "workspaceRoot")]
         identities.append(repo.get("displayName") if isinstance(repo, dict) else None)
-        manifests = {name: {"workspace": workspace, "provider": providers.get(name)}
-                     for name, workspace in (("local", "local"), (overflow, "remote"))}
+        cooled = orb.launch_recovery_on() and _orb_quota_cooled(settings)
+        manifests = {"local": {"workspace": "local", "provider": providers.get("local")}}
+        if not cooled: manifests[overflow] = {"workspace": "remote", "provider": providers.get(overflow)}
+        rows = None
+        if not orb.launch_recovery_on() and any(m.get("provider") for m in manifests.values()):
+            from route import signals as route_signals
+            try:
+                rows = [r for r in route_signals() if not (isinstance(r, dict) and r.get("actor") == "orb_bridge"
+                        and isinstance(r.get("data"), dict) and r["data"].get("refusal_kind") == "quota_or_billing")]
+            except (OSError, ValueError, RecursionError):
+                rows = ()
         try:
             slots = local_slots()
         except OverflowError:
             slots = None
         where, reason = route_place({"identities": identities}, manifests, live_local=live_local, slots=slots,
-                                    load=load, cpus=os.cpu_count() or 1, local_repos=LOCAL.union(pins))
+                                    load=load, cpus=os.cpu_count() or 1, local_repos=LOCAL.union(pins), rows=rows)
+        if cooled and where == "local" and reason not in ("local repository", "slots unread", "load unread", "live unread"):
+            reason = "learned provider pressure"
         return _log_placement(where, reason)
     name = _project_name(project) or project.get("id") or "?"
     if project.get("id") in LOCAL or _project_name(project) in LOCAL:
@@ -266,6 +318,8 @@ def place(project, live_local, load, *, settings=None):
     limit = 0.75 * (os.cpu_count() or 1)
     if live_local < slots and load < limit:
         return _log_placement("local", f"{live_local}/{slots} slots, load {load:.1f}")
+    if orb.launch_recovery_on() and _orb_quota_cooled(settings):
+        return _log_placement("local", "learned provider pressure")
     if load >= limit:
         return _log_placement(overflow, f"load {load:.1f}")
     return _log_placement(overflow, f"{live_local}/{slots} slots, load {load:.1f}")
@@ -293,26 +347,98 @@ def provider_thread(thread, info=None):
     return native
 
 
-def start_runner_job(job, request, args, model, root, repo, selection):
+def _can_reclaim(row, job):
+    retries = row.get("unregisteredRetries") if isinstance(row, dict) else None
+    if not (isinstance(row, dict) and row.get("state") == "starting" and row.get("nativeThread") is None
+            and row.get("unacknowledged") in (None, False) and (retries is None or (type(retries) is int and retries == 0))):
+        return False
+    return job not in read_rows(job, strict=True)[1]
+
+def _reserved_err():
+    err = orb.OrbError("runner job has no registered thread"); err.reserved_by_other = True; return err
+
+def _inflight_lock(job):
+    return registry()[0].parent / f".inflight-{job.replace(':', '_')}.lock"
+
+def _is_in_flight(job):
+    with _IN_FLIGHT_LOCK:
+        if not job or job in _IN_FLIGHT: return bool(job)
+    path = _inflight_lock(job)
+    if not path.exists(): return False
+    try:
+        with open(path, "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(lock, fcntl.LOCK_UN); return False
+    except OSError: return True
+
+@contextmanager
+def _inflight_guard(job):
+    if not job: yield; return
+    with _IN_FLIGHT_LOCK:
+        if job in _IN_FLIGHT: raise _reserved_err()
+        _IN_FLIGHT.add(job)
+    try:
+        path = _inflight_lock(job); path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as lock:
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: raise _reserved_err() from None
+            try: yield
+            finally: fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        with _IN_FLIGHT_LOCK: _IN_FLIGHT.discard(job)
+
+def _save_native(job, project, title, native):
+    try: remember(job, project, title, native=native)
+    except (OSError, orb.OrbError): remember(job, project, title, native=native, receipt=True)
+
+def start_runner_job(job, request, args, model, root, repo, selection, *, reclaim_unregistered=False, local_if_absent=False, claim_local_on_quota=False):
     project, title = args.get("projectId"), args.get("title")
     fields = dict(instance=selection.get("instanceId"), selection_model=selection.get("model"))
-    if job and not remember(job, project, title, "starting", model=model, request=request, reserve=True, **fields):
-        return orb.amp_launch_reply(job, provider_thread(job), project)
-    try:
-        result = orb.launch(str(args.get("message", "")), model, root, **({"repo": repo} if repo else {}))
-    except orb.LaunchRefused:
-        if job:
-            remember(job, project, title, "retryable")
-        raise
-    thread = result["threadId"]
-    if not job:
-        remember(thread, project, title, model=result.get("model") or model, **fields)
-        return {"thread": {"threadId": thread, "projectId": project, "status": "running"}}
-    native = provider_thread(job, {"nativeThread": thread})
-    try:
-        remember(job, project, title, native=native)
-    except (OSError, orb.OrbError):
-        remember(job, project, title, native=native, receipt=True)
+    native = None
+    with _inflight_guard(job):
+        if job and (reclaim_unregistered or local_if_absent):
+            prior = registry(strict=True)[1].get(job)
+            if isinstance(prior, dict) and prior.get("projectId") == project:
+                if prior.get("state") == "local": return None
+                if prior.get("nativeThread"): native = provider_thread(job, prior)
+                elif _can_reclaim(prior, job):
+                    try: found = orb.find_thread_by_title(orb.job_tag(job))
+                    except orb.OrbError:
+                        remember(job, project, title, "starting", unacknowledged=True)
+                        raise orb.OrbError("runner job has no registered thread") from None
+                    if found:
+                        native = provider_thread(job, {"nativeThread": found})
+                        _save_native(job, project, title, native)
+                    elif local_if_absent:
+                        remember(job, project, title, "local")
+                        return None
+                elif local_if_absent and prior.get("state") == "retryable":
+                    remember(job, project, title, "local")
+                    return None
+            if local_if_absent and native is None: raise _reserved_err()
+        if native is None:
+            if job and not remember(job, project, title, "starting", model=model, request=request, reserve=True, reclaim_unregistered=reclaim_unregistered, **fields):
+                if registry(strict=True)[1].get(job, {}).get("state") == "local": return None
+                try: native = provider_thread(job)
+                except orb.OrbError as err: err.reserved_by_other = True; raise
+            else:
+                tok = orb._LAUNCH_TAG.set(orb.job_tag(job) if job and orb.launch_recovery_on() else None)
+                try: result = orb.launch(str(args.get("message", "")), model, root, **({"repo": repo} if repo else {}))
+                except orb.QuotaRefused:
+                    if job: remember(job, project, title, "local" if claim_local_on_quota else "retryable")
+                    raise
+                except orb.LaunchRefused:
+                    if job: remember(job, project, title, "retryable")
+                    raise
+                except orb.OrbError:
+                    if job: remember(job, project, title, "starting", unacknowledged=True)
+                    raise
+                finally: orb._LAUNCH_TAG.reset(tok)
+                thread = orb.extract_thread_id(result)
+                if not job:
+                    remember(thread, project, title, model=result.get("model") or model, **fields)
+                    return orb.native_reply(thread, project)
+                native = provider_thread(job, {"nativeThread": thread})
+                _save_native(job, project, title, native)
     return orb.amp_launch_reply(job, native, project)
 
 
@@ -610,6 +736,41 @@ def amp_model(selection, gate=False, explicit=False, list_name="build", ignore_b
 def supports_selection(selection, gate=False, list_name="build", ignore_blocked=False):
     return amp_model(selection, gate=gate, explicit=True, list_name=list_name, ignore_blocked=ignore_blocked)[0] is not None
 
+def _fallback_candidates(initial_model, initial_sel, list_name, task_type=None, gate=False):
+    ordered, seen = [], set()
+    try:
+        import models as ml
+        blocked, entries = ml.blocked_identities(), ml.in_order("review" if gate else list_name, task_type=task_type)
+    except (ImportError, OSError, ValueError): return [(initial_model, initial_sel)]
+    for entry in entries:
+        if ml.entry_blocked(entry, blocked): continue
+        sel = ml.selection_for(entry, task_type)
+        specs = ([s for s in ((entry.get("chains") or {}).get(ml.chain_of(entry, task_type)) or ()) if ml.pi_identity(s) not in blocked]
+                 if ml.is_router(entry) else [str(sel.get("model") or "").strip()])
+        for spec in specs:
+            resolved = _orb_model_id(str(spec))
+            if resolved and resolved not in seen: seen.add(resolved); ordered.append((resolved, sel))
+    pos = next((i for i, (m, _) in enumerate(ordered) if m == initial_model), None)
+    return ordered[pos:] if pos is not None else [(initial_model, initial_sel), *ordered]
+
+def _launch_with_fallback(managed, request, args, model, sel, root, repo, list_name, gate, reclaim, settings=None):
+    is_review = gate or args.get("taskType") == "review" or str(request or "").startswith(("gate:", "prereview:", "review:", "vote:"))
+    eff_list = list_name or ("review" if is_review else "fix" if args.get("taskType") == "fix" else "build")
+    failures = []
+    for idx, (cand_model, cand_sel) in enumerate(_fallback_candidates(model, sel, eff_list, args.get("taskType"), is_review)):
+        try: return start_runner_job(managed, request, args, cand_model, root, repo, cand_sel, reclaim_unregistered=reclaim and idx == 0, claim_local_on_quota=True)
+        except orb.QuotaRefused as error:
+            _record_orb_quota_cooldown(error, settings, request=request, repo=repo)
+            return None
+        except orb.OrbError as error:
+            if managed and isinstance(error, orb.RateLimited):
+                return 1, f"rate limit exceeded | {orb.format_launch_errors(failures, 173)}" if failures else "rate limit exceeded"
+            if getattr(error, "reserved_by_other", False) or not isinstance(error, orb.LaunchRefused):
+                failures.append((cand_model, str(error)))
+                return 1, orb.format_launch_errors(failures)
+            failures.append((cand_model, str(error)))
+    return 1, orb.format_launch_errors(failures)
+
 
 def call(tool, args, project=None, cwd=None, list_name=None):
     if tool == "t3_thread_read" and is_amp_thread(str(args.get("threadId", ""))):
@@ -642,18 +803,23 @@ def call(tool, args, project=None, cwd=None, list_name=None):
     request = args.get("clientRequestId")
     job = "runner:" + sha256(request.encode("utf-8", "surrogatepass")).hexdigest() if isinstance(request, str) and request.strip() else None
     pending_receipt = (1, "dispatch step timed out awaiting the M1 launch receipt")
-    known = None
+    known, reclaim = None, False
     try:
         known = registry(strict=True)[1].get(job) if job else None
         if known is not None:
             if not isinstance(known, dict) or known.get("projectId") != args.get("projectId"):
                 return 1, "runner request belongs to another project"
+            if known.get("state") == "local":
+                return None
             if known.get("state") != "retryable":
                 return orb.amp_launch_reply(job, provider_thread(job, known), args.get("projectId"))
     except orb.OrbError as error:
         if ios_repo and known and known.get("state") == "starting":
             return pending_receipt
-        return 1, str(error)
+        try: ok = orb.launch_recovery_on() and not ios_repo and _can_reclaim(known, job) and not _is_in_flight(job) and str(error) == "runner job has no registered thread"
+        except orb.OrbError as reg_err: return 1, str(reg_err)
+        if not ok: return 1, str(error)
+        reclaim = True
     if ios_repo:
         repo = ios_repo
         if place(project, None, None, settings=settings) is None:
@@ -663,7 +829,10 @@ def call(tool, args, project=None, cwd=None, list_name=None):
             journal.emit("refused", "orb_bridge", repo=repo, reason=reason)
             return 1, "cannot read repository launch settings" if ios is None else "iOS job requires the M1 runner"
     elif not eligible(project):
-        return None
+        if not reclaim:
+            return None
+        try: return start_runner_job(job, request, args, None, None, repo, {}, reclaim_unregistered=True, local_if_absent=True)
+        except orb.OrbError as error: return 1, str(error)
     root = os.path.expanduser((project or {}).get("workspaceRoot") or cwd or "")
     if not root:
         return 1, "the orb project has no workspace root"
@@ -685,6 +854,8 @@ def call(tool, args, project=None, cwd=None, list_name=None):
             journal.emit("refused", "orb_bridge", reason="launch_settings_unreadable", projectId=project_id)
             return 1, "cannot read repository launch settings"
     managed = job if known is not None or (job and orb.live_runner(None) is not None) else None
+    if not ios_repo and orb.launch_recovery_on():
+        return _launch_with_fallback(managed, request, args, model, sel, root, repo, list_name, gate, reclaim, settings=settings)
     try:
         return start_runner_job(managed, request, args, model, root, repo, sel)
     except orb.OrbError as error:

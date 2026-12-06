@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -43,6 +44,9 @@ LOADED_SCRIPTS = (
 )
 
 DEFAULT_PROOF = "evidence/check-proof.md"
+FAST_CORE_FLAG = "MAC_OPS_FAST_CORE"
+FAST_CORE_OFF = frozenset({"0", "false", "no", "off"})
+FAST_CORE_BUDGET = 120.0
 
 # Every lint tool runs through uvx at the version pinned here, so the check
 # never installs an unpinned tool. This table is the only place a version lives.
@@ -65,16 +69,46 @@ def uvx_command(tool, *args):
     return ["uvx", f"{tool}@{TOOL_VERSIONS[tool]}", *args]
 
 
-def require_tool(tool):
+def _remaining(deadline, cap=300):
+    if deadline is None:
+        return cap
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired("fast-core", FAST_CORE_BUDGET)
+    return min(cap, max(0.01, left))
+
+
+def _run_bounded(command, *, cwd=ROOT, env=None, timeout=300):
+    proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _exec(command, *, cwd=ROOT, env=None, timeout=300, deadline=None):
+    if deadline is not None:
+        return _run_bounded(command, cwd=cwd, env=env, timeout=_remaining(deadline, timeout))
+    return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True,
+                          timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def require_tool(tool, deadline=None):
     """Raise NotRun unless uvx can run `tool` at its pinned version.
 
     A tool the machine cannot run is `not run` in the proof file, never a pass.
     """
     if shutil.which("uvx") is None:
         raise NotRun("uvx is not installed")
-    probe = subprocess.run(uvx_command(tool, "--version"), cwd=ROOT,
-                           capture_output=True, text=True, timeout=300,
-                           stdin=subprocess.DEVNULL)
+    probe = _exec(uvx_command(tool, "--version"), deadline=deadline)
     if probe.returncode != 0:
         raise NotRun(f"{tool} {TOOL_VERSIONS[tool]} is not available through uvx")
 
@@ -93,16 +127,15 @@ def ruff_command(*extra):
                        ".", *runners, *extra)
 
 
-def ruff_counts():
+def ruff_counts(deadline=None):
     """Run the pinned Ruff over the repository and count its findings.
 
     Raises NotRun when Ruff cannot be reached, so the proof file records
     `not run` instead of a pass the run did not earn.
     """
-    require_tool("ruff")
+    require_tool("ruff", deadline=deadline)
     command = ruff_command()
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300,
-                            stdin=subprocess.DEVNULL)
+    result = _exec(command, deadline=deadline)
     if result.returncode not in (0, 1):
         detail = (result.stderr or result.stdout).strip().splitlines()
         raise RuntimeError(f"ruff exited {result.returncode}: {detail[0] if detail else 'no output'}")
@@ -179,13 +212,13 @@ def new_findings(counts, baseline):
     return extra
 
 
-def check_ruff():
+def check_ruff(deadline=None):
     """Compare the Ruff run against the baseline.
 
     A finding the baseline does not have fails the check. A tool that is not
     there is recorded as `not run` instead.
     """
-    counts = ruff_counts()
+    counts = ruff_counts(deadline=deadline)
     baseline = read_baseline()
     extra = new_findings(counts, baseline)
     for (name, code, message), count in extra:
@@ -205,11 +238,10 @@ def mypy_command():
                        "--python-version", "3.9", *MYPY_TARGETS)
 
 
-def check_mypy():
+def check_mypy(deadline=None):
     """Run the pinned mypy over the target modules; any error fails the check."""
-    require_tool("mypy")
-    result = subprocess.run(mypy_command(), cwd=ROOT, capture_output=True, text=True,
-                            timeout=300, stdin=subprocess.DEVNULL)
+    require_tool("mypy", deadline=deadline)
+    result = _exec(mypy_command(), deadline=deadline)
     if result.returncode == 0:
         return f"{len(MYPY_TARGETS)} modules, no issues"
     lines = result.stdout.strip().splitlines()
@@ -466,7 +498,10 @@ def installed_selftest(root):
 
 
 def imports(path):
-    tree = ast.parse(path.read_bytes(), filename=str(path))
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except SyntaxError:
+        return set()
     names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -479,6 +514,10 @@ def imports(path):
             if module:
                 names.add(module)
                 names.update(f"{module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str) and node.right.value.endswith(".py"):
+            rel = node.right.value[2:] if node.right.value.startswith("./") else node.right.value
+            if rel and not Path(rel).is_absolute() and ".." not in Path(rel).parts and (ROOT / rel).is_file():
+                names.add(module_name(ROOT / rel))
     return names
 
 
@@ -711,7 +750,94 @@ def check_lane_selection():
     print("PASS lane-one-active", flush=True)
 
 
+def fast_core_enabled():
+    """Return True unless MAC_OPS_FAST_CORE explicitly disables --core mode."""
+    return os.environ.get(FAST_CORE_FLAG, "1").strip().lower() not in FAST_CORE_OFF
+
+
+def fast_core(base, changes, tests, changed_python, changed_shell, run, env, proof=None, *,
+              started=None, budget=FAST_CORE_BUDGET, isolation=None):
+    """Run only the push-time fast core checks in parallel (no proof file written).
+
+    Skips the full unittest/overnight-selftest isolation suite, installed selftest,
+    and TLC model check, which belong to the full pre-merge check.
+    """
+    started = time.monotonic() if started is None else started
+    deadline = started + budget
+    proof = proof if proof is not None else Proof(DEFAULT_PROOF)
+    ruff = ruff_command()
+    changed_files = sorted(name for name in changes if (ROOT / name).is_file())
+    lane = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"]
+    heavy = ["python3", "heavy.py", "--help"]
+    core_env = {**env, "MAC_OPS_FAST_CHECK_CORE": "1"}
+
+    def finding_rules():
+        _remaining(deadline, 60)
+        found = check_finding_rules(changed_files, base=base)
+        if found:
+            raise AssertionError("; ".join(found))
+
+    def run_test_shard(index, shard):
+        root_dir = isolation.make_dir(f"{isolation.CALLER}-core-s{index}-") if isolation is not None else None
+        if root_dir is not None:
+            base_env = {k: v for k, v in core_env.items() if k not in (isolation.ROOT_VAR, "COORD_JOURNAL_DIR", "COORDQ_DIR")}
+            s_env = {**isolation.environment({**base_env, isolation.ROOT_VAR: str(root_dir)}), "MAC_OPS_FAST_CHECK_CORE": "1"}
+        else:
+            s_env = dict(core_env)
+        try:
+            result = run(["python3", "-m", "unittest", *shard], timeout=_remaining(deadline, 110), check=False,
+                         capture=True, child_env=s_env)
+        finally:
+            if root_dir is not None:
+                shutil.rmtree(root_dir, ignore_errors=True)
+        output = result.stdout + result.stderr
+        counts = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)]
+        if result.returncode != 0:
+            failing = [line for line in output.splitlines() if line.startswith(("FAIL:", "ERROR:"))]
+            tail = output.strip().splitlines()[-1] if output.strip() else f"exit {result.returncode}"
+            raise AssertionError(f"unittest exited {result.returncode}: {' | '.join(failing[:3]) or tail}")
+        if not counts or sum(counts) < 1:
+            raise AssertionError("unittest ran 0 tests")
+        return f"{sum(counts)} tests passed"
+
+    checks = [
+        (f"ruff {RUFF_RULES}", shlex.join(ruff), lambda: check_ruff(deadline=deadline)),
+        ("mypy", shlex.join(mypy_command()), lambda: check_mypy(deadline=deadline)),
+        ("finding rules", "check_finding_rules(changed files)", finding_rules),
+        ("lane selection", shlex.join(lane), lambda: run(lane, timeout=_remaining(deadline, 60), capture=True, child_env=core_env)),
+        ("heavy help", shlex.join(heavy), lambda: run(heavy, timeout=_remaining(deadline, 60), capture=True, child_env=core_env)),
+    ]
+    checks += [(f"python syntax: {name}", name, lambda name=name: (_remaining(deadline, 60), ast.parse((ROOT / name).read_bytes(), name))[1])
+               for name in changed_python]
+    checks += [(f"shell syntax: {name}", shlex.join(["/bin/sh", "-n", name]),
+                lambda name=name: run(["/bin/sh", "-n", name], timeout=_remaining(deadline, 60), capture=True, child_env=core_env))
+               for name in changed_shell]
+    test_modules = [name[:-3].replace("/", ".") for name in tests if name.endswith(".py")]
+    if test_modules:
+        try:
+            shards = [shard for shard in shard_modules(test_modules) if shard]
+        except ValueError as exc:
+            proof.record(("test sharding", "shard_modules", "failed", str(exc), 0.0))
+            shards = []
+        for index, shard in enumerate(shards, 1):
+            cmd = ["python3", "-m", "unittest", *shard]
+            checks.append((f"tests shard {index}/{len(shards)}", shlex.join(cmd),
+                           lambda index=index, shard=shard: run_test_shard(index, shard)))
+    if time.monotonic() >= deadline:
+        proof.record(("wall budget", f"<= {budget:.0f}s", "failed", f"exceeded {budget:.0f}s wall budget before checks started", time.monotonic() - started))
+    proof.parallel(checks, workers=min(8, max(4, len(checks))))
+    elapsed = time.monotonic() - started
+    if elapsed > budget:
+        proof.record(("wall budget", f"<= {budget:.0f}s", "failed", f"exceeded {budget:.0f}s wall budget ({elapsed:.1f}s)", elapsed))
+    for name, _, status, detail, seconds in proof.rows:
+        print(f"fast-check core: {status:7} {seconds:6.1f}s {name} {detail[:120]}", flush=True)
+    ok = not (proof.failed or proof.incomplete)
+    print(f"fast-check core: {'passed' if ok else 'failed'} in {elapsed:.1f}s; not a full proof run", flush=True)
+    return ok, proof
+
+
 def main():
+    started = time.monotonic()
     resolved = shutil.which(PINNED_PYTHON)
     if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
         print(f"fast-check: incomplete; pinned Python is unavailable: {PINNED_PYTHON}", file=sys.stderr)
@@ -720,12 +846,19 @@ def main():
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--quick", action="store_true",
                         help="iteration check: syntax, Ruff and the tests of touched files; writes no proof")
+    parser.add_argument("--core", action="store_true",
+                        help="push-time fast core check (<2m): lint, types, finding rules, syntax, smoke and sharded affected tests; writes no proof")
     parser.add_argument("--lane-selection", action="store_true")
-    parser.add_argument("--proof", default=DEFAULT_PROOF,
-                        help="the proof file this run writes")
+    parser.add_argument("--proof", default=None,
+                        help=f"the proof file this run writes (default: {DEFAULT_PROOF})")
     parser.add_argument("--write-ruff-baseline", action="store_true",
                         help="write the Ruff baseline file and stop")
     args = parser.parse_args()
+    if args.core:
+        for flag, active in (("--quick", args.quick), ("--proof", args.proof is not None),
+                             ("--lane-selection", args.lane_selection), ("--write-ruff-baseline", args.write_ruff_baseline)):
+            if active:
+                parser.error(f"--core cannot be combined with {flag}")
     if args.write_ruff_baseline:
         write_baseline(ruff_counts())
         print(f"fast-check: wrote {RUFF_BASELINE}", flush=True)
@@ -775,10 +908,11 @@ def main():
     entry_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
                  "COORD_JOURNAL_DIR": env["COORD_JOURNAL_DIR"],
                  "COORDQ_DIR": env["COORDQ_DIR"]}
-    proof = Proof(args.proof)
+    proof_target = args.proof or DEFAULT_PROOF
+    proof = Proof(proof_target)
     head = git("rev-parse", "HEAD").decode().strip()
     dirty = [line for line in git("status", "--porcelain", "--untracked-files=all").decode().splitlines()
-             if line[3:].strip() != args.proof]
+             if line[3:].strip() != proof_target]
 
     def run(command, cwd=ROOT, timeout=300, check=True, capture=False, child_env=None):
         actual = [PINNED_PYTHON if part == "python3" else part for part in command]
@@ -801,6 +935,22 @@ def main():
         ok = not (proof.failed or proof.incomplete)
         print(f"fast-check quick: {'passed' if ok else 'failed'} in {time.monotonic() - proof.started:.0f}s; not a proof run", flush=True)
         sys.exit(0 if ok else 1)
+
+    def core_run(command, cwd=ROOT, timeout=300, check=True, capture=False, child_env=None):
+        actual = [PINNED_PYTHON if part == "python3" else part for part in command]
+        res = _run_bounded(actual, cwd=cwd, env=child_env or env, timeout=timeout)
+        if check and res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, actual, res.stdout, res.stderr)
+        return res
+
+    if args.core:
+        if fast_core_enabled():
+            ok, _ = fast_core(base, changes, tests, changed_python, changed_shell, core_run, env, proof,
+                              started=started, isolation=isolation)
+            sys.exit(0 if ok else 1)
+        env["MAC_OPS_FAST_CHECK_CORE"] = "1"
+        entry_env["MAC_OPS_FAST_CHECK_CORE"] = "1"
+        print(f"fast-check core: disabled via {FAST_CORE_FLAG}; running full check", flush=True)
 
     def installed():
         ok, detail = installed_selftest(ROOT)
@@ -856,12 +1006,13 @@ def main():
         command = ["/bin/sh", "-n", name]
         proof.check(f"shell syntax: {name}", shlex.join(command),
                     lambda command=command: run(command, timeout=120))
-    proof.write(head, bool(dirty))
+    if not args.core:
+        proof.write(head, bool(dirty))
     if proof.failed:
-        print(f"fast-check: failed; the proof file is {args.proof}", flush=True)
+        print(f"fast-check: failed; the proof file is {proof_target}" if not args.core else "fast-check: failed (core fallback)", flush=True)
         sys.exit(1)
     if proof.incomplete:
-        print(f"fast-check: incomplete; a check did not run and the proof file is {args.proof}",
+        print(f"fast-check: incomplete; a check did not run and the proof file is {proof_target}" if not args.core else "fast-check: incomplete (core fallback)",
               flush=True)
         sys.exit(1)
     print("fast-check: passed; selected checks are not the full suite", flush=True)

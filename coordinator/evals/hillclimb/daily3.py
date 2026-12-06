@@ -27,7 +27,8 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+import fcntl, gzip, hashlib, re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,7 +42,7 @@ GUESSES = DATA / "daily3_guesses.jsonl"
 LABELS = DATA / "labels.jsonl"
 SPLIT = DATA / "split.json"
 BURST = DATA / "burst_queue.jsonl"
-HARD = DATA / "hard_set.jsonl"
+HARD, TRACE_FILED, BIN_DIR = DATA / "hard_set.jsonl", DATA / "daily_trace_filed.jsonl", HERE.parent.parent / "bin"
 SCORE_PY = Path(os.environ.get("SCORE_PY", os.path.expanduser("~/Code/mac-ops/evals/ladder/score.py")))
 
 
@@ -224,7 +225,7 @@ def cmd_post(args):
         chosen, _ = choose(args.n, today)
     if not chosen:
         print("daily3: nothing to ask; the inbox and the backlog hold no question with two options")
-        return 0
+        return run_daily_learner()[0] if getattr(args, "learn", False) else 0
     failed = 0
     for item in chosen:
         card = {
@@ -243,7 +244,7 @@ def cmd_post(args):
     if not failed:
         append_jsonl(GUESSES, {"ts": now(), "posted": today})
     print(f"daily3: posted {len(chosen) - failed} of {len(chosen)} cards to {DECISIONS}")
-    return 1 if failed else 0
+    return 1 if (failed or (run_daily_learner()[0] if getattr(args, "learn", False) else 0)) else 0
 
 
 # ------------------------------------------------------------------- record
@@ -368,6 +369,115 @@ def cmd_record(args):
     return 0
 
 
+def _cmod(name): (str(BIN_DIR) in sys.path or sys.path.insert(0, str(BIN_DIR))); return __import__(name)
+def _scrub(c): return B.PRIVATE.sub("[redacted]", " ".join(str(x.get("text") or x.get("command") or "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or ""))
+def collect_day_traces(day, *, sources=None):
+    home, prev = Path.home(), (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    srcs = sources if sources is not None else {"journal": Path(os.environ.get("COORD_JOURNAL_DIR") or home / ".local/state/coordinator/journal"), "seshi": Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "seshi/store", "pi": home / ".pi/agent-coordinator/sessions/--Users-shyamsivakumar-Code-coordinator--", "codex": home / ".codex/sessions" / day.replace("-", "/"), "claude": home / ".claude/projects", "amp": home / ".local/share/amp/threads", "harness": home / "Code/coordinator/loop/decisions.md"}
+    rows, unreadable, seen = [], [], set()
+    for name, target in srcs.items():
+        try:
+            p = Path(target).expanduser()
+            if not p.exists(): unreadable.append(f"{name}: missing ({p})")
+            elif name == "seshi":
+                for mp in sorted(p.glob("owners/*/sessions/*/metadata.json")):
+                    meta = json.loads(mp.read_bytes())
+                    if str(meta.get("updated_at") or meta.get("created_at") or "")[:10] not in (day, prev): continue
+                    seen.update(x for x in (meta.get("session_id"), meta.get("native_session_id")) if x)
+                    for gz in sorted(mp.parent.glob("trace.*.json.gz")):
+                        with gzip.open(gz, "rt", encoding="utf-8", errors="replace") as fh:
+                            for idx, ev in enumerate(json.load(fh).get("events") or ()):
+                                if isinstance(ev, dict) and (txt := _scrub(ev.get("text") or ev.get("content") or "")).strip():
+                                    rows.append({"row_id": f"seshi:{meta.get('session_id')}:{idx}", "ts": ev.get("timestamp") or ev.get("ts") or meta.get("updated_at"), "thread": f"seshi:{meta.get('session_id')}", "event": "trace_message", "data": {"role": ev.get("role"), "text": txt[:600], "source": meta.get("source") or "seshi"}})
+            elif name == "harness": rows.extend({"row_id": f"harness:{p.name}:{i}", "ts": f"{day}T12:00:00Z", "thread": f"harness:{p.name}", "event": "trace_message", "data": {"role": "assistant", "text": _scrub(ln), "source": "harness"}} for i, ln in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1) if day in ln)
+            else:
+                files = [p] if p.is_file() else ([p / f"events-{m}.jsonl" for m in sorted({prev[:7], day[:7]}) if (p / f"events-{m}.jsonl").is_file()] if name == "journal" else sorted(p.rglob("*.jsonl")))
+                if name == "journal" and not files: unreadable.append(f"{name}: missing events-{day[:7]}.jsonl in {p}")
+                for fp in files:
+                    if fp.stem in seen: continue
+                    with fp.open(encoding="utf-8", errors="replace") as fh:
+                        for idx, line in enumerate(fh, 1):
+                            if name != "journal" and day not in line and prev not in line: continue
+                            try: obj = json.loads(line)
+                            except ValueError: continue
+                            if not isinstance(obj, dict): continue
+                            if name == "journal": obj.setdefault("row_id", f"{fp.name}:{idx}"); rows.append(obj)
+                            elif (msg := obj.get("message") if isinstance(obj.get("message"), dict) else obj) and (txt := _scrub(msg.get("content", msg.get("text", "")))).strip() and (ts := obj.get("timestamp") or obj.get("ts")): rows.append({"row_id": f"{name}:{fp.name}:{idx}", "ts": ts, "thread": f"{name}:{fp.name}", "event": "trace_message", "data": {"role": msg.get("role") or obj.get("role"), "text": txt[:600], "source": name}})
+        except (OSError, ValueError) as exc: unreadable.append(f"{name}: {exc}")
+    return rows, unreadable
+_LESSON_TAG_RE, _DUP_ERR_RE = re.compile(r"\[([^\[\]\n]+)\]\s*$"), re.compile(r"(?m)^refused:\s+issue #\d+ already has this title\b")
+def _remote_lesson_titles(repo):
+    found = {}
+    for page in range(1, 201):
+        res = subprocess.run(["gh", "api", f"repos/{repo}/issues?state=all&per_page=100&page={page}"], capture_output=True, text=True, timeout=40)
+        if res.returncode != 0: raise RuntimeError((res.stderr or res.stdout or f"gh api exited {res.returncode}").strip())
+        batch = json.loads(res.stdout or "[]")
+        if not isinstance(batch, list): raise RuntimeError("gh api returned non-list issue page")
+        for issue in batch:
+            if isinstance(issue, dict) and "pull_request" not in issue and (t := str(issue.get("title") or "").strip()) and (m := _LESSON_TAG_RE.search(t)):
+                found.setdefault(m.group(1), t)
+        if len(batch) < 100: return found
+    raise RuntimeError(f"issue list for {repo} exceeded 200 pages")
+def file_lessons(lessons, *, ledger_path=None, opener=None, dry_run=False, repo_dir=None):
+    ledger, repo = Path(ledger_path) if ledger_path is not None else TRACE_FILED, "shyamsivakumar/mac-ops"
+    filed, errors, seen = [], [], {r.get("lesson_id") for r in read_jsonl(ledger) if r.get("lesson_id")}
+    if not dry_run: ledger.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(str(ledger) + ".lock", "w") if not dry_run else None
+    try:
+        if lock_fh: fcntl.flock(lock_fh, fcntl.LOCK_EX); seen |= {r.get("lesson_id") for r in read_jsonl(ledger) if r.get("lesson_id")}
+        for item in lessons:
+            lid = " ".join(item["id"].split()) if isinstance(item, dict) and isinstance(item.get("id"), str) else ""
+            if not lid or not item.get("enforceable") or lid in seen: continue
+            raw_slug = re.sub(r"[^a-z0-9]+", "_", lid.lower()).strip("_") or "lesson"
+            slug = raw_slug if len(raw_slug) <= 40 else f"{raw_slug[:31].rstrip('_')}_{hashlib.sha256(lid.encode()).hexdigest()[:8]}"
+            title = f"{' '.join(_scrub(item.get('title') or lid).split())[:110]} [{lid}]"
+            ev_s = ", ".join(" ".join(str(x).split()) for x in (item.get("evidence") or ())[:5]) or "none"
+            enf, cat = " ".join(str(item.get("enforcement") or "test").split()), " ".join(str(item.get("category") or "incident").split())
+            body = f"## Goal and why\nDaily trace lesson ({item.get('day') or ''}): {' '.join(_scrub(item.get('summary') or lid).split())}\n\n## Context\n`{lid}` ({cat}, {enf}); evidence: {ev_s}\n\n## Scope and non-goals\nIn: `coordinator/bin/`, `tests/test_enforce_{slug}.py`. Out: AGENT-RULES.md, secrets.\n\n## Design fit\nDeterministic {enf} check.\n\n## Blocked by\nNone.\n\n## Acceptance and proof\n- Regression check catches `{lid}`.\n\n## Empirical proof\nBe empirical. Prove it empirically.\n- `python3 -m unittest tests.test_enforce_{slug}` is red on origin/main and green on head.\n\nProof command:\n```\npython3 -m unittest tests.test_enforce_{slug}\n```\nExpected red signature: (No module named|ModuleNotFoundError|AssertionError)\n\n## CI\n`python3 scripts/mac_ops_fast_check.py --quick`\n\n## Must not cause\n- Duplicate tickets\n\n## Data/secrets and stop conditions\nNo secrets.\n\n## Failure behavior\nFail closed.\n\n## Rollback\nRevert PR.\n\n## Gate\nSol.\n\n## Finish\nRefs #ISSUE, Builder check: PASS <head>.\n"
+            if dry_run: filed.append(f"dry-run:{lid}"); seen.add(lid); continue
+            existing = None
+            if opener is None:
+                try: existing = _remote_lesson_titles(repo).get(lid)
+                except Exception as exc: raw = getattr(exc, "stderr", "") or ""; errors.append(f"ticket-reconcile({repo}): {(raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw).strip() or exc}"); break
+            try:
+                if existing is not None:
+                    append_jsonl(ledger, {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": existing, "result": "reconciled"}); seen.add(lid); continue
+                cmd = [sys.executable, str(BIN_DIR / "ticket"), "open", "--repo", repo, "--title", title, "--body", body, "--label", "stage:todo,type:standard,priority:2"] + (["--repo-dir", str(repo_dir)] if repo_dir is not None else [])
+                res = opener(repo, title, body, "stage:todo,type:standard,priority:2") if opener else subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True).stdout.strip()
+                info = None
+                if isinstance(res, str) and res.strip().startswith("{"):
+                    try: info = json.loads(res)
+                    except ValueError: info = None
+                key = info.get("key") if isinstance(info, dict) and isinstance(info.get("key"), str) else None
+                url = info.get("url") if isinstance(info, dict) and isinstance(info.get("url"), str) else None
+                row = {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": title, "result": str(res)}
+                if key: row["key"] = key
+                if url: row["url"] = url
+                append_jsonl(ledger, row); seen.add(lid); filed.append(f"{key} ({lid})" if key else lid)
+            except Exception as exc:
+                raw_err = getattr(exc, "stderr", "") or ""
+                if isinstance(raw_err, bytes): raw_err = raw_err.decode("utf-8", "replace")
+                is_dup = bool(_DUP_ERR_RE.search(raw_err)) if isinstance(exc, subprocess.SubprocessError) else ("already has this title" in str(exc))
+                if is_dup: append_jsonl(ledger, {"ts": now(), "day": item.get("day"), "lesson_id": lid, "title": title, "result": "duplicate"}); seen.add(lid)
+                else: errors.append(f"ticket-open({lid}): {(raw_err.strip() if raw_err.strip() else str(exc).strip())}")
+    finally:
+        if lock_fh: lock_fh.close()
+    return filed, errors
+def run_daily_learner(day=None, *, sources=None, report_path=None, ledger_path=None, opener=None, config=None, dry_run=False, repo_dir=None):
+    cfg = config if config is not None else (_cmod("tickets_config").load() if os.environ.get("DAILY_TRACE_LEARNER") != "off" else {})
+    if os.environ.get("DAILY_TRACE_LEARNER") == "off" or cfg.get("dailyTraceLearner") == "off": print("daily3: dailyTraceLearner is off; skipped"); return 0, "", [], []
+    day = day or (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    rows, unreadable = collect_day_traces(day, sources=sources); learner = _cmod("learner"); lessons = learner.daily_lessons(rows, day)
+    filed, errors = file_lessons(lessons, ledger_path=ledger_path, opener=opener, dry_run=dry_run, repo_dir=repo_dir); report = learner.morning_report(rows, day, lessons=lessons, unreadable=unreadable + errors, filed=filed)
+    if not dry_run:
+        out = Path(report_path) if report_path is not None else DATA / f"morning-report-{day}.md"
+        out.parent.mkdir(parents=True, exist_ok=True); tmp = out.with_suffix(out.suffix + ".tmp"); tmp.write_text(report, encoding="utf-8"); tmp.replace(out)
+    return (1 if errors else 0), report, lessons, filed
+def cmd_learn(args):
+    rc, report, _, _ = run_daily_learner(day=args.day, report_path=args.report, dry_run=args.dry_run)
+    report and print(report, end=""); return rc
+
+
 # ---------------------------------------------------------------------- cli
 
 
@@ -381,7 +491,8 @@ def main(argv=None):
 
     q = sub.add_parser("post", help="raise today's questions as decision cards, once a day")
     q.add_argument("-n", type=int, default=3)
-    q.set_defaults(func=cmd_post)
+    q.set_defaults(func=cmd_post, learn=True)
+    t = sub.add_parser("learn", help="daily trace lessons, tickets and morning report"); t.add_argument("--day"); t.add_argument("--dry-run", action="store_true"); t.add_argument("--report"); t.set_defaults(func=cmd_learn)
 
     r = sub.add_parser("record", help="record Shyam's answer as a label")
     r.add_argument("--id", required=True)

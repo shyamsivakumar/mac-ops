@@ -22,9 +22,24 @@ import time
 from contextlib import closing
 
 TRUTHY = {"1", "true", "yes", "on"}
+FALSY = {"0", "false", "no", "off"}
+_OPAQUE_TOKEN = re.compile(r"(?<![A-Za-z0-9/._-])(?=[A-Za-z0-9_-]{24,})(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]+")
+_DIAG_WORDS = frozenset({"error", "fatal", "warning", "model", "limit", "credits", "usage", "quota", "rate", "invalid", "unknown", "unsupported", "failed", "failure", "denied", "unauthorized", "authentication", "timeout", "timed", "connection", "reset", "closed", "broken", "pipe", "unavailable", "overloaded", "orb", "runner", "executor", "thread", "amp", "status", "code", "http", "monthly", "balance", "spend", "need", "least", "start", "resume", "your", "with", "from", "that", "this", "have", "been", "not", "for", "and", "the", "are", "was", "use", "work", "without", "machine", "local", "own", "cli", "option", "flag", "argument", "write", "response", "logged", "api", "key", "too", "many", "requests", "bad", "gateway", "502", "503", "504", "429"})
 THREAD_URL = re.compile(r"https://ampcode\.com/threads/(T-[0-9A-Za-z-]+)")
 VERDICT_LINE = re.compile(r"(?m)^\s*(?:PROVIDES|CHECK|VERDICT):\s*(?:PASS|FAIL)\b.*$")
 RATE_LIMIT = re.compile(r'(?im)^\s*(?:error:\s*)?(?:\{"detail":\s*")?(?:429\s+(?:rate limit|too many requests)|rate limit exceeded|http\s+429\b|status(?:\s+code)?\s*:?\s*429\b)')
+QUOTA_REFUSAL = re.compile(
+    r"monthly limit|need at least \$\d+ in credits|spend limit|usage limit|quota (?:exhausted|exceeded)|"
+    r"insufficient_quota|exceeded your current quota|no credits remaining|credit balance|insufficient balance",
+    re.I,
+)
+DEFINITE_LAUNCH_REFUSAL = re.compile(
+    QUOTA_REFUSAL.pattern + r"|"
+    r"(?:unknown|unsupported|invalid) model|model [^\n]*not (?:found|available|supported)|"
+    r"(?:unknown|invalid) (?:option|flag|argument)|not logged in|authentication (?:failed|required)|"
+    r"invalid api key|\bunauthorized\b",
+    re.I,
+)
 BUILD_MODELS = ("google-vertex/gemini-4-neon",)
 GATE_MODEL = "openai/gpt-6.2-astra"
 PREREAD_MODEL = "google-vertex/gemini-4-neon"
@@ -32,16 +47,125 @@ KIMI_TOKENS_PER_MINUTE = 24290
 DEFAULT_STATE = Path(os.path.expanduser("~")) / "Code" / "coordinator" / "queue" / "orb-bucket.json"
 
 _AMP_PORT_REPLY = ContextVar("amp_port_reply", default=None)
+_LAUNCH_TAG = ContextVar("orb_launch_tag", default=None)
 
 class OrbError(RuntimeError): """A launch or a read that could not be trusted."""
 class LaunchRefused(OrbError): pass
 class RateLimited(LaunchRefused): """The provider refused for rate: the caller moves on instead of waiting."""
+class QuotaRefused(LaunchRefused):
+    def __init__(self, message, reset_at=None):
+        super().__init__(message)
+        self.reset_at = reset_at
 class ReadThrottled(OrbError): """Amp throttled repeated exports of this thread."""
 class ThreadNotFound(OrbError): """Amp confirmed the thread does not exist."""
 
 def enabled(env=None):
     """Whether orb dispatch is on. Unset means off, so dispatch is unchanged."""
     return ((env if env is not None else os.environ).get("ORB_DISPATCH", "")).strip().lower() in TRUTHY
+
+def launch_recovery_on(env=None):
+    return ((env if env is not None else os.environ).get("ORB_LAUNCH_RECOVERY", "")).strip().lower() not in FALSY
+
+def overflow_provider(settings):
+    policy = settings.get("placement") if isinstance(settings, dict) else None
+    providers = policy.get("providers") if isinstance(policy, dict) else None
+    val = providers.get("amp") if isinstance(providers, dict) else None
+    return val.strip() if isinstance(val, str) and val.strip() else "amp"
+
+def job_tag(job):
+    return f"req:{job[7:19]}" if is_runner_job(job) else None
+
+_LIST_PAGE_SIZE = 50
+_LIST_MAX_PAGES = 20
+
+def parse_quota_reset(text, now=None):
+    now, msg = time.time() if now is None else float(now), str(text or "")
+    if m := re.search(r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:\d{2}|UTC))?", msg, re.I):
+        raw, tz = m.group(1), m.group(2)
+        if len(raw) == 10: raw, tz = raw + "T00:00:00", tz or "+00:00"
+        if tz:
+            try:
+                ts = datetime.fromisoformat(raw + ("+00:00" if tz.upper() in ("Z", "UTC") else tz)).timestamp()
+                if ts > now: return ts
+            except (ValueError, OverflowError, OSError):
+                pass
+    if m := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", msg, re.I):
+        reset = now // 86400 * 86400 + int(m.group(1)) * 3600 + int(m.group(2)) * 60
+        return reset + 86400 if reset <= now else reset
+    if m := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", msg, re.I):
+        return now + int(m.group(1))
+    return None
+
+def find_thread_by_title(tag, timeout=15):
+    if not isinstance(tag, str) or not tag: raise OrbError("thread lookup needs a job tag")
+    deadline, seen, offset = time.monotonic() + float(timeout), set(), 0
+    for _ in range(_LIST_MAX_PAGES):
+        remaining = deadline - time.monotonic()
+        if not (remaining > 0): raise OrbError("thread listing timed out")
+        args = ["threads", "list", "--include-archived", "--limit", str(_LIST_PAGE_SIZE)]
+        if offset: args += ["--offset", str(offset)]
+        out = _run(args, timeout=remaining)
+        header_seen, empty_seen, page_rows, new_ids = False, False, 0, 0
+        for line in out.splitlines():
+            s = line.strip()
+            if not s: continue
+            matches = THREAD_URL.findall(s)
+            if matches:
+                if not header_seen or empty_seen: raise OrbError("thread listing unreadable")
+                tid = matches[-1]
+                page_rows += 1
+                if tid not in seen: seen.add(tid); new_ids += 1
+                if s.startswith(tag) and (len(s) == len(tag) or s[len(tag)].isspace()): return tid
+                continue
+            if not page_rows and not empty_seen and re.fullmatch(r"title\b.*\bthread url", s, re.I):
+                header_seen = True; continue
+            if not page_rows and not empty_seen and re.fullmatch(r"[─\-\s]+", s):
+                if "───" in s: header_seen = True
+                continue
+            if not page_rows and re.match(r"^no threads\b", s, re.I):
+                empty_seen = True; continue
+            raise OrbError("thread listing unreadable")
+        if not (header_seen or empty_seen): raise OrbError("thread listing unreadable")
+        if offset:
+            if page_rows < _LIST_PAGE_SIZE or not new_ids: raise OrbError("thread listing inconclusive after first page")
+        elif page_rows < _LIST_PAGE_SIZE:
+            return None
+        offset += _LIST_PAGE_SIZE
+    raise OrbError("thread listing truncated")
+
+def extract_thread_id(result):
+    tid = result.get("threadId") if isinstance(result, dict) else None
+    if not isinstance(tid, str) or not re.fullmatch(r"T-[0-9A-Za-z-]+", tid):
+        raise OrbError("runner job has no registered thread")
+    return tid
+
+def format_launch_errors(failures, max_len=196):
+    if not failures: return "amp --executor exited 1"
+    if len(failures) == 1: return failures[0][1][:max_len].rstrip()
+    parsed = [(str(m).rsplit("/", 1)[-1], *msg.partition(": ")[::2]) for m, msg in failures]
+    head = parsed[0][1] if len({p for _, p, _ in parsed}) == 1 else "amp launch failed"
+    if len({d for _, _, d in parsed}) == 1:
+        names = ", ".join(m for m, _, _ in parsed)
+        return (f"{head} ({names})" + (f": {parsed[0][2]}" if parsed[0][2] else ""))[:max_len].rstrip()
+    budget = max(16, max(32, max_len - len(head) - 2 - 3 * (len(parsed) - 1)) // len(parsed))
+    tag_cap = min(12, max(4, budget // 3))
+    parts = [f"{m[:tag_cap]}: {(d or p)[:max(8, budget - len(m[:tag_cap]) - 2)]}".rstrip() for m, p, d in parsed]
+    return f"{head}: " + " | ".join(parts)
+
+def _safe_stderr(err, args, limit=160, sep="; "):
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(err or "")).replace("\r", "\n").replace("\x00", "")
+    brief = str(args[args.index("-x") + 1]) if "-x" in args and args.index("-x") + 1 < len(args) else ""
+    if brief:
+        for part in sorted({brief, brief.strip(), *(ln.strip() for ln in brief.splitlines() if ln.strip())}, key=len, reverse=True):
+            if part: text = text.replace(part, "")
+        for tok in sorted({t for t in re.findall(r"[A-Za-z0-9_./:-]{3,}", brief) if t.lower() not in _DIAG_WORDS}, key=len, reverse=True):
+            text = re.sub(r"(?i)(?<![A-Za-z0-9_./:-])" + re.escape(tok) + r"(?![A-Za-z0-9_./:-])", "", text)
+    if str(Path(__file__).resolve().parent) not in sys.path: sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from coord_logs import redact
+    text = _OPAQUE_TOKEN.sub("[redacted]", redact(text))
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+    if any(re.match(r"^(?:error|fatal):", ln, re.I) for ln in lines): lines = [ln for ln in lines if not re.match(r"^warning:", ln, re.I)]
+    return sep.join(lines)[:limit].strip()
 
 def model_for(kind):
     """The model a job kind runs on. A gate never shares the builder's vendor."""
@@ -59,17 +183,30 @@ def _run(args, cwd=None, timeout=300):
     except OSError as exc:
         raise LaunchRefused(f"amp {args[0]} could not run: {type(exc).__name__}") from None
     if done.returncode != 0:  # the exit code only: CLI output may echo the brief or a credential
+        err = done.stderr or ""
         if args[:2] == ["threads", "export"]:
-            err = done.stderr or ""
             if re.search(r"too many full reads", err, re.I):
                 raise ReadThrottled("amp threads export read-throttled")
             tid = re.escape(args[2]) if len(args) > 2 else ""
             if tid and any(re.fullmatch(rf"(?:error:\s*)?thread\s+(?:https://ampcode\.com/threads/)?{tid}\s+(?:does not exist|not found)\.?", line.strip(), re.I) for line in err.splitlines()):
                 raise ThreadNotFound("thread not found")
-        refused = (args[0] == "--executor" and RATE_LIMIT.search(done.stderr or "")
-                   and not THREAD_URL.search((done.stdout or "") + (done.stderr or "")))
-        error_type = RateLimited if refused else OrbError
-        raise error_type(f"amp {args[0]} exited {done.returncode}")
+        is_ios_runner = len(args) > 1 and str(args[1]).startswith("runner:")
+        no_thread = done.returncode > 0 and args[0] == "--executor" and not THREAD_URL.search((done.stdout or "") + err)
+        scrub_lines = _safe_stderr(err, args, limit=2000, sep="\n").splitlines() if args[0] == "--executor" else []
+        err_lines = [ln for ln in scrub_lines if re.match(r"^(?:error|fatal):", ln, re.I)]
+        diag = "\n".join(err_lines or scrub_lines)
+        reset_at = None
+        if no_thread and not is_ios_runner and launch_recovery_on() and QUOTA_REFUSAL.search(diag):
+            error_type, reset_at = QuotaRefused, parse_quota_reset(diag)
+        elif no_thread and RATE_LIMIT.search(diag):
+            error_type = RateLimited
+        elif no_thread and not is_ios_runner and DEFINITE_LAUNCH_REFUSAL.search(diag):
+            error_type = LaunchRefused
+        else:
+            error_type = OrbError
+        detail = "; ".join(scrub_lines)[:160].strip() if args[0] == "--executor" and launch_recovery_on() else ""
+        msg = f"amp {args[0]} exited {done.returncode}" + (f": {detail}" if detail else "")
+        raise (QuotaRefused(msg, reset_at=reset_at) if error_type is QuotaRefused else error_type(msg))
     return done.stdout
 
 def final_text(export):
@@ -116,7 +253,9 @@ def launch(brief, model=None, cwd=None, timeout=300, *, repo=None, platform=None
                 raise OrbError("iOS orb dispatch needs a configured self-hosted provider")
             args += ["--orb-execute", "--orb-provider", orb_provider]
     try:
-        out = _run([*args, "-x", brief], cwd, timeout)
+        tag = _LAUNCH_TAG.get()
+        extra = ["--title", tag] if isinstance(tag, str) and tag and platform != "ios" else []
+        out = _run([*args, *extra, "-x", brief], cwd, timeout)
         found = THREAD_URL.search(out)
         if not found:
             raise OrbError("no thread URL in the launch output, so the job would be lost")
@@ -182,12 +321,6 @@ class Bucket:
         return True
 
 
-QUOTA_REFUSAL = re.compile(
-    r"spend limit|usage limit|quota (?:exhausted|exceeded)|insufficient_quota|exceeded your current quota|"
-    r"no credits remaining|credit balance|insufficient balance", re.I,
-)
-
-
 def _record_launch_refusal(job, reply):
     import journal
     from route import refusal_response
@@ -212,12 +345,8 @@ def _record_launch_refusal(job, reply):
         kind = "rate_limit"
     else:
         return
-    if reset is None and (delay := re.search(r"requested\s+([1-9]\d{0,8})\s*s\s+retry delay", message, re.I)):
-        reset = now + int(delay[1])
-    if reset is None and (clock := re.search(r"resets at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC", message, re.I)):
-        reset = now // 86400 * 86400 + int(clock[1]) * 3600 + int(clock[2]) * 60
-        if reset <= now:
-            reset += 86400
+    if reset is None:
+        reset = parse_quota_reset(message, now)
     identity = f"{provider}:{model}"
     fields = journal.parse_request_id(request)
     key = ":".join(request.split(":", 3)[:3]) if fields["kind"] == "gate" else request
@@ -260,6 +389,8 @@ def read_rows(filename, *, strict=False):
             raise OrbError("runner registry unreadable") from None
         return path, {}
 
+
+def native_reply(thread, project): return {"thread": {"threadId": thread, "projectId": project, "status": "running"}}
 
 def amp_launch_reply(job, native, project):
     thread = dict(threadId=job, projectId=project, status="running")

@@ -458,6 +458,111 @@ class TestCoordqRoundCapEscalation(unittest.TestCase):
         text = AGENT_RULES_PATH.read_text(encoding="utf-8")
         self.assertIn("Coordinator escalation decision", text)
 
+    def test_escalation_comments_are_bounded_and_cannot_run_ten_rounds(self):
+        pr = self._pr(715, head="e" * 40)
+        # 6 owner-authored escalation comments still cap at GATE_ROUND_CAP + MAX_ESCALATION_GRANTS (5).
+        many_comments = [
+            {"id": 200 + i, "user": {"login": "shyamsivakumar"},
+             "body": "Coordinator escalation decision: one more gate."}
+            for i in range(6)
+        ]
+
+        def run_many(argv, **kwargs):
+            if argv[:3] == ["gh", "api", "user"]:
+                return _Run("shyamsivakumar\n")
+            ep = argv[-1]
+            if ep == f"repos/{self.repo}/pulls/715":
+                return _Run(json.dumps(pr))
+            if ep == f"repos/{self.repo}/issues/715/comments?per_page=100":
+                return _Run(json.dumps([many_comments]))
+            if ep.endswith("/files?per_page=100") or ep.endswith("/statuses?per_page=100"):
+                return _Run("[[]]")
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        # At count = 5 (3 + 2), even 6 escalation comments cannot unlock round 6+.
+        found, _ = self._run_candidates(
+            pr, {f"rounds:{self.repo}#715": {"count": 5, "head": "d" * 40}},
+            run_many, only=(self.repo, 715),
+        )
+        self.assertEqual([e["kind"] for e in found], ["skip"])
+        self.assertEqual(found[0]["reason"], "at the gate round cap")
+
+        # Generic "Coordinator decision, round 4, keep fixing" comments unlock zero rounds.
+        generic = [{"id": 301, "user": {"login": "shyamsivakumar"},
+                    "body": "Coordinator decision, round 4, keep fixing."}]
+        self.assertEqual(self.coordq.escalation_decision_ids(generic, "shyamsivakumar"), [])
+
+    def test_cmd_start_and_cmd_gate_refuse_past_round_cap_without_waiver(self):
+        head = "f" * 40
+        prev_head = "e" * 40
+        pr_unwaived = self._pr(715, head=head)
+        pr_waived = self._pr(715, head=head, labels=("gate:keep-fixing",))
+
+        def start_ns(req_id):
+            payload = {
+                "title": f"AT-714 review #715 {head[:8]}",
+                "message": "Review this PR",
+                "taskType": "review",
+                "clientRequestId": req_id,
+                "modelSelection": {"instanceId": "fixture", "model": "m"},
+            }
+            return argparse.Namespace(
+                tool="t3_thread_launch", args=json.dumps(payload), title=payload["title"],
+                priority=0, action_key=None, claim=None, sync_drain=False, runner_job=False,
+            )
+
+        with tempfile.TemporaryDirectory() as scratch:
+            ledger_path = pathlib.Path(scratch, "lanes-ledger.json")
+            cfg_path = pathlib.Path(scratch, "cfg.json")
+            cfg_path.write_text(json.dumps(self.config))
+            ledger_path.write_text(json.dumps({f"rounds:{self.repo}#715": {"count": 3, "head": prev_head}}))
+
+            with patch.object(self.coordq, "DIR", scratch), \
+                 patch.object(self.coordq, "LANE_LEDGER", str(ledger_path)), \
+                 patch.object(self.coordq, "with_model", side_effect=lambda a: (a, None)), \
+                 patch.object(self.coordq, "harness_only_refusal", return_value=None), \
+                 patch.object(self.coordq, "wants_rules", return_value=False), \
+                 patch.object(self.coordq, "schema_refusal", return_value=None), \
+                 patch.object(self.coordq, "drain"), \
+                 patch.object(self.coordq, "_kick_dispatch"), \
+                 patch.object(self.coordq.journal, "emit"):
+                # 1) coordq start refuses gate:/regate:/vote: at >= 3 failed rounds (ticket gate path).
+                for prefix in ("gate", "regate", "vote"):
+                    with patch.object(self.coordq.gh_gateway, "run", return_value=_Run(json.dumps(pr_unwaived))), \
+                         contextlib.redirect_stderr(io.StringIO()) as err:
+                        with self.assertRaises(SystemExit) as stop:
+                            self.coordq.cmd_start(start_ns(f"{prefix}:{self.repo}#715:{head}"))
+                    self.assertNotEqual(stop.exception.code, 0)
+                    self.assertIn("design note", err.getvalue().lower())
+
+                # 2) Unreadable PR during waiver check fails closed.
+                with patch.object(self.coordq.gh_gateway, "run", return_value=_Run("", "err", 1)), \
+                     contextlib.redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit):
+                        self.coordq.cmd_start(start_ns(f"gate:{self.repo}#715:{head}"))
+                self.assertIn("waiver check unavailable", err.getvalue())
+
+                # 3) Explicit human gate:keep-fixing label allows coordq start through.
+                with patch.object(self.coordq.gh_gateway, "run", return_value=_Run(json.dumps(pr_waived))), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.coordq.cmd_start(start_ns(f"gate:{self.repo}#715:{head}"))
+                self.assertIn("queued #", out.getvalue())
+
+                # 4) coordq gate refuses at >= 3 failed rounds without gate:keep-fixing.
+                with patch.object(self.coordq.gh_gateway, "run", return_value=_Run(json.dumps(pr_unwaived))), \
+                     contextlib.redirect_stderr(io.StringIO()) as err:
+                    with self.assertRaises(SystemExit) as stop:
+                        self.coordq.cmd_gate(argparse.Namespace(config=str(cfg_path), ref=f"{self.repo}#715"))
+                self.assertNotEqual(stop.exception.code, 0)
+                self.assertIn("design note", err.getvalue().lower())
+
+                # 5) Below GATE_ROUND_CAP (count=2), coordq start succeeds with zero GitHub reads.
+                ledger_path.write_text(json.dumps({f"rounds:{self.repo}#716": {"count": 2, "head": prev_head}}))
+                with patch.object(self.coordq.gh_gateway, "run", side_effect=AssertionError("unexpected gh read")), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.coordq.cmd_start(start_ns(f"gate:{self.repo}#716:{head}"))
+                self.assertIn("queued #", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
