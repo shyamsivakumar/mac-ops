@@ -21,6 +21,7 @@ from gate_policy import (JSON_VERDICT_ASK, acceptance_items, RECUT_LINES, SHYAM_
                          partial_state, read_verdict, verdict)
 import claims
 import close_check
+import core_policy
 import lane_briefs
 from pr_refs import pr_ticket_refs
 import prompt_paths
@@ -587,8 +588,49 @@ def retry_receipt_names(repo, number, head, settings):
 
 
 def gate_report(data):
-    return next((i.get("text") or "" for i in reversed(data.get("items") or [])
-                 if i.get("type") == "assistant_message"), "").rstrip()
+    items = data.get("items") if isinstance(data, dict) else None
+    item = next((i for i in reversed(items or [])
+                 if isinstance(i, dict) and i.get("type") == "assistant_message"), None)
+    if not item or item.get("textTruncated"):
+        return ""
+    text = item.get("text")
+    return text.rstrip() if isinstance(text, str) else ""
+
+
+def _paged_runner_text(runner, handle, item, *, timeout=None, view=None):
+    opts = {"maxCharsPerItem": 20000, "limit": 1}
+    if view is not None:
+        opts["view"] = view
+    if timeout is not None:
+        opts["timeout"] = timeout
+
+    def read_page(item_id, offset):
+        try:
+            code, raw = runner.read(handle, itemId=item_id, textOffset=offset, **opts)
+            if code:
+                return None
+            data = json.loads(raw)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return None
+        return data.get("items") if isinstance(data, dict) else None
+
+    return core_policy.page_reply_text(item, read_page, env=os.environ)
+
+
+def _complete_gate_report(runner, handle, report):
+    items = report.get("items") if isinstance(report, dict) else None
+    if not isinstance(items, list):
+        return report
+    idx = next((i for i in range(len(items) - 1, -1, -1)
+                if isinstance(items[i], dict) and items[i].get("type") == "assistant_message"), None)
+    if idx is None or not items[idx].get("textTruncated"):
+        return report
+    full = _paged_runner_text(runner, handle, items[idx])
+    if full is None:
+        return report
+    updated = list(items)
+    updated[idx] = {**items[idx], "text": full, "textTruncated": False, "nextTextOffset": None}
+    return {**report, "items": updated}
 
 
 def gate_retry_decided(report, repo, number, head, base, settings, receipts):
@@ -704,14 +746,15 @@ def read_dead_gate(queue, key, *, persist=False):
 def read_gate_thread(thread_id, key, *, persist=False):
     if orb_bridge.is_amp_thread(thread_id):
         return thread_id, orb_bridge.read_thread(thread_id, orb_bridge.gate_head(key) or "", timeout=T3MCP_TIMEOUT, persist=persist)
-    code, out = LiveRunner(_read_transport, None).read(thread_id, maxCharsPerItem=20000)
+    runner = LiveRunner(_read_transport, None)
+    code, out = runner.read(thread_id, maxCharsPerItem=20000)
     if code:
         return (GATE_THREAD_MISSING, thread_id) if gate_thread_missing(out) else None
     try:
         report = json.loads(out)
     except ValueError:
         return None
-    return (thread_id, report) if isinstance(report, dict) else None
+    return (thread_id, _complete_gate_report(runner, thread_id, report)) if isinstance(report, dict) else None
 
 
 def gate_label(state):
@@ -1212,7 +1255,7 @@ def call(tool, args, rules=None, project=None, *, runner=None):
     args = {key: value for key, value in args.items() if key != "taskType"}
     if is_send and args.get("threadId"):
         unsettle_before_send(args["threadId"])
-    options = {"list_name": list_name, "project": project}
+    options = {"list_name": list_name, "project": project} if is_launch else {}
     if (is_launch and task_type in BUILD_TASK_TYPES + ("fix",)
             and args["modelSelection"]["model"] == "default"):
         options["shadow_task_type"] = task_type
@@ -3663,8 +3706,9 @@ def read_runner_canary(args):
             or not re.fullmatch(r"[0-9a-f]{40}", head)):
         die("refused: invalid canary completion identity")
     try:
-        code, out = LiveRunner(_read_transport, None).read(handle, view="messages", runLimit=1, beforePosition=2**53 - 1,
-                                                           limit=20, maxCharsPerItem=20000, timeout=10)
+        runner = LiveRunner(_read_transport, None)
+        code, out = runner.read(handle, view="messages", runLimit=1, beforePosition=2**53 - 1,
+                                limit=20, maxCharsPerItem=20000, timeout=10)
         reply = json.loads(out) if code == 0 else {}
         current, items = reply["thread"], reply["items"]
         if (current.get("threadId") != handle or current.get("latestRunId") != run
@@ -3676,8 +3720,8 @@ def read_runner_canary(args):
         last = max((item for item in items if isinstance(item, dict) and item.get("type") == "assistant_message"
                     and item.get("runId") == run and type(item.get("position")) is int),
                    key=lambda item: item["position"], default={})
-        text = last.get("text")
-        final = verdict(text) if isinstance(text, str) and not last.get("textTruncated") else None
+        text = _paged_runner_text(runner, handle, last, timeout=10, view="messages")
+        final = verdict(text) if isinstance(text, str) else None
         record = {"outcome": "completed", "fields": {"repo": None, "ticket": None, "head": head}}
         with Lock(True, "runner-canary.lock"):
             if not record_runner_completion(key, record, retry=True, final=final):
@@ -5648,8 +5692,9 @@ def launcher_merge(repo, pr, head, settings=None, *, dry_run=False, runner_port=
             or receipts.get(f"voters:{thread}", 1) != 1 or gate_vote.vote_threads(receipts, key)):
         return None
     try:
-        code, raw = t3_call("t3_thread_read", {"threadId": thread, "view": "messages", "runLimit": 1,
-                                             "beforePosition": 2**53 - 1, "limit": 20, "maxCharsPerItem": 20000})
+        runner = LiveRunner(_read_transport, None)
+        code, raw = runner.read(thread, view="messages", runLimit=1,
+                                beforePosition=2**53 - 1, limit=20, maxCharsPerItem=20000)
         if code:
             return "refused: could not read reviewer thread"
         review = json.loads(raw)
@@ -5659,9 +5704,9 @@ def launcher_merge(repo, pr, head, settings=None, *, dry_run=False, runner_port=
                 or state.get("activeRunId") or state.get("pendingRequestCount")):
             return None
         last = next((item for item in reversed(review["items"])
-                     if item.get("type") == "assistant_message" and item.get("runId") == run), {})
-        report = last.get("text")
-        if (not isinstance(report, str) or last.get("textTruncated") or verdict(report) != "PASS"
+                     if isinstance(item, dict) and item.get("type") == "assistant_message" and item.get("runId") == run), {})
+        report = _paged_runner_text(runner, thread, last, view="messages")
+        if (not isinstance(report, str) or verdict(report) != "PASS"
                 or not complete_pass(report, head)
                 or re.search(r"(?m)^\s*(CHECK|PROVIDES):\s*FAIL\b", re.sub(r"[*`_]", "", report))):
             return None
@@ -6126,16 +6171,15 @@ def cmd_fix(a):
     gate_thread = receipts.get(f"gate:{repo}#{number}:{head}")
     if not gate_thread:
         die(f"refused: no gate has looked at {repo}#{number} at {head}")
-    code, out = LiveRunner(_read_transport, None).read(gate_thread, maxCharsPerItem=20000)
+    runner = LiveRunner(_read_transport, None)
+    code, out = runner.read(gate_thread, maxCharsPerItem=20000)
     if code:
         die("refused: the gate thread could not be read")
     try:
         data = json.loads(out)
     except ValueError:
         die("refused: the gate thread could not be read")
-    texts = [i.get("text") or "" for i in (data.get("items") or [])
-             if i.get("type") == "assistant_message"]
-    report = texts[-1] if texts else ""
+    report = gate_report(_complete_gate_report(runner, gate_thread, data))
     if verdict(report) != "FAIL" or minor_only_pass(report, head, provides=False):
         die(f"refused: the gate of {repo}#{number} has no critical or major findings to fix")
     issue = 0
