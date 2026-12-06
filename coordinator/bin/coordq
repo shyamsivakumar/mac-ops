@@ -4589,7 +4589,17 @@ def _explicit_round_cap_refusal(repo, number, head, pr=None, rounds=None):
     pr_head = pr["head"].get("sha") if isinstance(pr, dict) and isinstance(pr.get("head"), dict) else None
     if (pr_head is None or pr_head == head) and _auto_round_cap_allowed(repo, number, head, base, rounds, count, failed_head):
         return None
-    return f"{repo}#{number} reached the {cap}-round gate cap ({count} failed reviews); stop and bring a design note to the Coordinator instead of a 4th findings review (add {KEEP_FIXING_LABEL} to waive)"
+    # A Coordinator escalation comment ("Coordinator escalation decision: keep fixing") by the signed-in account
+    # allows one more round per comment, on the explicit gate path too, as gatekeep already does (MO-1457/MO-1458;
+    # regressed 2026-12-06: ticket gate refused alpha-agent #770 and #773 after the Coordinator's keep-fixing note).
+    try:
+        login = read_live_login()
+        ids = escalation_decision_ids(read_pr_comments(repo, number), login)[:MAX_ESCALATION_GRANTS] if login else []
+    except (GhReadError, ValueError, subprocess.TimeoutExpired, OSError, gh_gateway.ApiBudgetExhausted):
+        ids = []
+    if ids and count < cap + len(ids):
+        return None
+    return f"{repo}#{number} reached the {cap}-round gate cap ({count} failed reviews); stop and bring a design note to the Coordinator instead of a 4th findings review (add {KEEP_FIXING_LABEL}, or post \"Coordinator escalation decision: keep fixing\", to waive)"
 
 
 def escalation_decision_ids(comments, login):
