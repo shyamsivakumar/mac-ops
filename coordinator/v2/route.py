@@ -91,7 +91,7 @@ def _is_seq(v: Any) -> bool: return isinstance(v, Iterable) and not isinstance(v
 def _item_key(v: Any) -> int | str | None: return v if (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, str) and bool(v)) else None
 def _first_num(d: Mapping[str, Any], *keys: str) -> float | None: return next((v for k in keys if (v := _finite(d.get(k))) is not None), None)
 def _cooldown_delay(strikes: int, base: float = COOLDOWN_BASE_SECONDS, cap: float = COOLDOWN_MAX_SECONDS) -> float: return min(cap, base * (1 << min(max(0, strikes - 1), 6)))
-def _copy_sel(sel: Mapping[str, Any]) -> dict[str, Any]: return {"instanceId": sel["instanceId"], "model": sel["model"], **({"options": [dict(o) if isinstance(o, Mapping) else o for o in sel["options"]]} if isinstance(sel.get("options"), list) else {})}
+def _copy_sel(sel: Mapping[str, Any]) -> dict[str, Any]: return {"instanceId": sel["instanceId"], "model": sel["model"], **({"options": [dict(o) if isinstance(o, Mapping) else o for o in sel["options"]]} if _is_seq(sel.get("options")) else {})}
 
 def _finite(v: Any) -> float | None:
     if not isinstance(v, (int, float)) or isinstance(v, bool): return None
@@ -136,22 +136,21 @@ def vendor_of(model: Any, models: Mapping[str, Any] = DEFAULT_MODELS) -> str | N
     hit = (want_id and next((_s(e.get("vendor")) for e in entries if identity(e["selection"]).lower() == want_id), None)) or next((_s(e.get("vendor")) for n in names if n for e in entries if str(e["selection"].get("model") or "").rsplit("/", 1)[-1].lower() == n), None) or next((v for n in names if n for prefix, v in _VENDORS if n.startswith(prefix)), None)
     return hit or ("cursor" if (want_id.startswith("cursor:") or low.startswith(("cursor:", "cursor/"))) else None)
 
+def _freeze_entry(e: Mapping[str, Any]) -> Mapping[str, Any]:
+    s = e["selection"]
+    sel = MappingProxyType({"instanceId": str(s["instanceId"]), "model": str(s["model"]), **({"options": tuple(MappingProxyType(dict(o)) if isinstance(o, Mapping) else o for o in s["options"])} if _is_seq(s.get("options")) else {})})
+    return MappingProxyType({"id": str(e["id"]), "selection": sel, "vendor": str(e["vendor"]), **{k: tuple(str(x) for x in e[k] if _s(x)) for k in ("leads", "only") if _is_seq(e.get(k))}})
+_FROZEN_DEFAULTS: Mapping[str, tuple[Mapping[str, Any], ...]] = MappingProxyType({ln: tuple(_freeze_entry(e) for e in DEFAULT_MODELS[ln]) for ln in LISTS})
 def _normalize_models(raw: Any) -> Mapping[str, tuple[Mapping[str, Any], ...]]:
-    if not isinstance(raw, Mapping): return DEFAULT_MODELS
-    out: dict[str, tuple[Mapping[str, Any], ...]] = {}
-    for ln in LISTS:
-        src = raw.get(ln)
-        valid = tuple(e for e in src if isinstance(e, Mapping) and _s(e.get("id")) and _s(e.get("vendor")) and isinstance(e.get("selection"), Mapping) and bool(identity(e["selection"]))) if isinstance(src, Iterable) and not isinstance(src, (str, bytes)) else ()
-        out[ln] = valid or DEFAULT_MODELS[ln]
-    return MappingProxyType(out)
+    if not isinstance(raw, Mapping): return _FROZEN_DEFAULTS
+    return MappingProxyType({ln: (tuple(_freeze_entry(e) for e in raw[ln] if isinstance(e, Mapping) and _s(e.get("id")) and _s(e.get("vendor")) and isinstance(e.get("selection"), Mapping) and bool(identity(e["selection"]))) if _is_seq(raw.get(ln)) else ()) or _FROZEN_DEFAULTS[ln] for ln in LISTS})
 
 def _record_limit(limits: dict[str, ProviderLimit], prov: str, kind: str, until: float, since: float,
                   reason: str | None = None, *, escalate: bool = False) -> None:
     if not prov or is_retired_morph(prov): return
     prev = limits.get(prov)
     active = prev if (prev is not None and prev.until > since) else None
-    if active is not None and active.until > until:
-        until, kind = active.until, active.kind
+    if active is not None and active.until > until: until, kind, reason = active.until, active.kind, active.reason or reason
     strikes = (active.strikes + 1) if (active is not None and (escalate or kind == active.kind)) else 1
     limits[prov] = ProviderLimit(prov, kind, until, max(since, active.since) if active else since, strikes, reason or (active.reason if active else None))
 
@@ -196,7 +195,7 @@ def _check_shape(raw: Any) -> tuple[str | None, Mapping[str, Any], float | None,
     elif ev == "route_observed" and (_s(d.get("provider")) is None or not isinstance(d.get("success"), bool) or _bad_nums(d, pos=("demand",))): return ev, d, ts, "bad_route_observed"
     elif ev == "limit_learned":
         lkind = d.get("kind")
-        if ((_s(d.get("provider")) is None and _s(raw.get("provider")) is None) or (lkind is not None and lkind not in _LEARNED_KINDS) or _bad_nums(d, nonneg=("seconds",), pos=("capacity", "demand"), any_f=("reset_at", "expires_at")) or not (_first_num(d, "capacity", "demand", "reset_at", "expires_at", "seconds") is not None or lkind in _REFUSAL_KINDS)): return ev, d, ts, "bad_limit_learned"
+        if ((_s(d.get("provider")) is None and _s(raw.get("provider")) is None) or (lkind is not None and (not isinstance(lkind, str) or lkind not in _LEARNED_KINDS)) or _bad_nums(d, nonneg=("seconds",), pos=("capacity", "demand"), any_f=("reset_at", "expires_at")) or not (_first_num(d, "capacity", "demand", "reset_at", "expires_at", "seconds") is not None or (isinstance(lkind, str) and lkind in _REFUSAL_KINDS))): return ev, d, ts, "bad_limit_learned"
     elif ev == "route_result" and (("verified" in d and not isinstance(d["verified"], bool)) or _bad_nums(d, nonneg=("cost_usd", "seconds"))): return ev, d, ts, "bad_route_result"
     elif ev == "job_ended" and d.get("outcome") == "refused" and d.get("kind") in ("quota_or_billing", "rate_limit") and _bad_nums(d, any_f=("reset",)): return ev, d, ts, "bad_limit_value"
     return ev, d, ts, None
@@ -221,7 +220,7 @@ def fold(events: Iterable[Any], *, models: Mapping[str, Any] | None = None, now:
         if run.thread and thread_to_run.get(run.thread) == run.attempt: thread_to_run.pop(run.thread, None)
 
     def _find_run(att: Any, item: Any, thr: Any) -> OpenRun | None:
-        if _s(att) is not None: return open_runs.get(str(att))
+        if (ak := _item_key(att)) is not None: return open_runs.get(str(ak))
         rkey = (item_to_run.get(item) if item is not None else None) or (thread_to_run.get(str(thr)) if _s(thr) else None)
         return open_runs.get(rkey) if rkey else None
 
@@ -266,7 +265,7 @@ def fold(events: Iterable[Any], *, models: Mapping[str, Any] | None = None, now:
                 agg[0] += 1; agg[1] += int(passed); agg[2] += int(passed or d.get("outcome") == "completed")
                 agg[3] += _finite(d.get("cost_usd")) or 0.0; agg[4] += _finite(d.get("seconds")) or 0.0
         elif ev == "attempt_started":
-            att, mod = _s(raw.get("attempt")), _s(raw.get("model"))
+            att, mod = (str(ak) if (ak := _item_key(raw.get("attempt"))) is not None else None), _s(raw.get("model"))
             if att and mod and prov_d:
                 if att in open_runs: _unlink(open_runs[att])
                 thr, item = _s(raw.get("thread")), _item_key(raw.get("item"))
@@ -303,7 +302,7 @@ def _as_state(state: Any) -> RouteState:
         return st._replace(unknown=({"index": -1, "event": None, "reason": "bad_events"},) + st.unknown) if bad_ev else st
     if hasattr(state, "events") and isinstance(state.events, Iterable) and not isinstance(state.events, (str, bytes)): return fold(state.events)
     if isinstance(state, Iterable) and not isinstance(state, (str, bytes)): return fold(state)
-    return RouteState(DEFAULT_MODELS, MappingProxyType({}), MappingProxyType({}), MappingProxyType({}), 0.0, ({"index": -1, "event": None, "reason": "bad_state"},))
+    return RouteState(_FROZEN_DEFAULTS, MappingProxyType({}), MappingProxyType({}), MappingProxyType({}), 0.0, ({"index": -1, "event": None, "reason": "bad_state"},))
 
 def _active_limit(entry: Mapping[str, Any], limits: Mapping[str, ProviderLimit], now: float) -> ProviderLimit | None:
     best: ProviderLimit | None = None
@@ -336,13 +335,12 @@ def pick(state: Any, task: Any) -> RouteDecision:
     list_name, task_type, preferred = req["list_name"], req["task_type"], req["preferred"]
     now = req["now"] if req["now"] is not None else st.now
     counts: Mapping[str, int] = ({str(k): int(v) for k, v in req["active_counts"].items() if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0} if req["active_counts"] is not None else st.active_counts)
-    pool = [e for e in st.models.get(list_name, DEFAULT_MODELS[list_name]) if not is_retired_morph(e["selection"]) and not (list_name in ("build", "fix") and e["selection"]["instanceId"] == "openai-api")] or list(DEFAULT_MODELS[list_name])
+    pool = [e for e in st.models.get(list_name, _FROZEN_DEFAULTS[list_name]) if not is_retired_morph(e["selection"]) and not (list_name in ("build", "fix") and e["selection"]["instanceId"] == "openai-api")] or list(_FROZEN_DEFAULTS[list_name])
     builder_vendors = set(req["builder_vendors"]) | {v for bm in req["builder_models"] if (v := vendor_of(bm, st.models))}
     excluded_by: str | None = None
-    if list_name == "review" and (builder_vendors or req["exclude_vendors"]):
-        strict_pool = [e for e in pool if e["vendor"] not in (builder_vendors | req["exclude_vendors"])]
-        indep_pool = [e for e in pool if e["vendor"] not in builder_vendors]
-        pool = strict_pool or indep_pool
+    soft_ex = req["exclude_vendors"] if list_name == "review" else set()
+    if list_name == "review" and builder_vendors:
+        pool = [e for e in pool if e["vendor"] not in builder_vendors]
         if not pool: excluded_by = "builder_vendor_independence"
     eligible = ([e for e in pool if e["id"] == preferred or not _is_seq(e.get("only")) or task_type in e["only"]] or list(pool)) if pool else []
     allow_fn: Callable[[Mapping[str, Any]], Any] | None = req["allow"]
@@ -370,6 +368,7 @@ def pick(state: Any, task: Any) -> RouteDecision:
         return key, {"provider": prov, "capacity": cap, "provider_load": pload, "provider_pressure": pressure, "active_on_route": load, "observations": cnt, "verified": ver, "completed": comp, "cost_usd": cost, "seconds": sec, "blocked_skipped": len(blocked_info)}
 
     if unblocked:
+        if soft_ex: unblocked = [x for x in unblocked if x[1]["vendor"] not in soft_ex] or unblocked
         if preferred is not None and unblocked[0][1]["id"] == preferred:
             chosen_rank, chosen, reason = unblocked[0][0], unblocked[0][1], "preferred"
             _, why = _score(chosen_rank, chosen)
@@ -445,5 +444,7 @@ def learn_refusal(selection: Mapping[str, Any], failure: Any, *, now: float, pre
     if status in (400, 422): return None
     if reset is not None: return {"v": 1, "ts": now, "event": "limit_learned", "actor": actor, "data": {"provider": ident, "kind": "exhausted", "reset_at": reset, "reason": "reported_reset"}}
     if (qword := next((w for w in _QUOTA_WORDS if w in low), None)) is not None: return {"v": 1, "ts": now, "event": "limit_learned", "actor": actor, "data": {"provider": ident, "kind": "blocked", "seconds": QUOTA_BLOCK_SECONDS, "reason": qword}}
-    if (rword := next((w for w in _RATE_LIMIT_WORDS if w in low), None) or ("http_429" if status == 429 else None)) is not None: return {"v": 1, "ts": now, "event": "limit_learned", "actor": actor, "data": {"provider": ident, "kind": "rate_limit", "seconds": _cooldown_delay(prev_strikes + 1), "reason": rword}}
+    if (rword := next((w for w in _RATE_LIMIT_WORDS if w in low), None) or ("http_429" if status == 429 else None)) is not None:
+        secs = float(int(m.group(1))) if ((m := _RETRY_DELAY_RE.search(low)) and int(m.group(1)) > 0) else _cooldown_delay(prev_strikes + 1)
+        return {"v": 1, "ts": now, "event": "limit_learned", "actor": actor, "data": {"provider": ident, "kind": "rate_limit", "seconds": secs, "reason": rword}}
     return None
