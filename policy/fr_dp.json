@@ -14,6 +14,6 @@
   "Report": {"fr": "Summarize progress, incidents and experiment outcomes", "units": ["scorecard", "coord_logs", "journal_coverage", "history_store", "learner", "status_line", "turn_summary",
       "invariant_check", "overnight:cmd_report", "overnight:write_morning_report", "lane_watch:daily_scorecard", "lane_watch:scorecard_running"]},
   "Route": {"fr": "Choose a model and placement for an eligible task", "units": ["route", "orb_bridge:place", "orb_bridge:eligible", "ticket:gate_reviewer"]},
-  "Schedule": {"fr": "Wake the coordinator and run scheduled passes", "units": ["overnight", "coord-watch", "coordinator-refresh"]},
+  "Schedule": {"fr": "Wake the coordinator and run scheduled passes", "units": ["overnight", "coord-watch"]},
   "Stall": {"fr": "Detect missing progress and raise stall signals", "units": ["stall", "lane_watch", "tick_health", "overnight:stall_alert", "overnight:stall_records", "lane_driver:stall_markers", "lane_driver:stall_receipts"]}
 }
