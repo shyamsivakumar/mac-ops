@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIRS = ("coordinator/bin", "coordinator/overnight")
 BASELINE = "policy/design_matrix_baseline.json"
 TIERS = (
-    "core_store core_gh core_policy core_runner journal learner merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs queue_file request_id gate_state worktree_pool core_scheduler",
+    "core_store core_gh core_gh_cli core_policy core_runner journal learner merge_watch attempts claims quota coord_logs gh_gateway gh_isolation prompt_paths answer_format pr_refs queue_file request_id gate_state worktree_pool core_scheduler",
     "route models executor coordq turn_cap orb_bridge orb_dispatch handoff_check",
     "gate gate_policy gate_reply lane_briefs gate_bar gate_score gate_vote gate_reviewers lane_gate ticket ticket_spec tickets_config proof_file proof_run verify_fix close_check auto_release",
     "lane_driver lane_fix lane_merge lane_dead lane_cards lane_verdict lane_watch gym incident_filer",
