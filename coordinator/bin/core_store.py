@@ -10,6 +10,7 @@ from graphlib import CycleError, TopologicalSorter
 import hashlib
 from itertools import chain
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -50,12 +51,12 @@ class Queue:
 
 
 @contextmanager
-def file_lock(path: str | Path, *, exclusive: bool = True, blocking: bool = True) -> Iterator[None]:
+def file_lock(path: str | Path, *, exclusive: bool = True, blocking: bool = True, mode: int = 0o644) -> Iterator[None]:
     lock_path = Path(path)
     if exclusive:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
     flags = (os.O_CREAT | os.O_RDWR) if exclusive else (os.O_RDONLY if lock_path.is_dir() else os.O_CREAT | os.O_RDONLY)
-    fd, locked = os.open(lock_path, flags, 0o644), False
+    fd, locked = os.open(lock_path, flags, mode), False
     try:
         fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if blocking else fcntl.LOCK_NB))
         locked = True
@@ -92,8 +93,8 @@ def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None) -
             tmp.unlink()
         raise
 
-def atomic_write_json(path: str | Path, payload: Any, *, indent: int | None = 1, mode: int | None = None) -> None:
-    atomic_write_text(path, json.dumps(payload, indent=indent), mode=mode)
+def atomic_write_json(path: str | Path, payload: Any, *, indent: int | None = 1, sort_keys: bool = False, mode: int | None = None) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=indent, sort_keys=sort_keys), mode=mode)
 
 def load_queue(directory: str | Path) -> Queue | Unreadable:
     root = Path(directory)
@@ -839,3 +840,101 @@ def format_alarm_status(state: Mapping[str, Any]) -> list[str]:
     if not state:
         return ["alarms: no alarm key is recorded"]
     return [f"{k}\n  cause: {r.get('cause', '')}\n  quiet until: {r.get('until') or 'not acknowledged'}" for k in sorted(state) for r in (mute_entry(state, k),)]
+
+
+DEFAULT_DECISION_QUEUE_PATH: str = "~/.local/state/coordinator/decision-queue.json"
+DECISION_IRREVERSIBLE: frozenset[str] = frozenset(("merge_hold", "spend", "permissions", "delete_data", "merge_authority", "deny_rules", "force_push", "ascend"))
+DECISION_CATEGORY_ALIASES: Mapping[str, str] = {"merge_holds": "merge_hold", "deleting_data": "delete_data", "permission": "permissions", "deny_rule": "deny_rules"}
+
+def decision_queue_path(path: str | Path | None = None) -> str:
+    return str(path) if path is not None else (os.environ.get("COORD_DECISION_QUEUE") or os.path.expanduser(DEFAULT_DECISION_QUEUE_PATH))
+def clean_decision_text(text: Any) -> str:
+    return " ".join(str(text).split())
+def is_positive_finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+def format_decision_utc(ts: Any) -> str:
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if is_positive_finite(ts) else "unknown"
+def decision_is_fresh(rec: Mapping[str, Any] | None, entry: Any) -> bool:
+    return rec is not None and isinstance(entry, dict) and (entry.get("prior_ts") is None or bool(rec["ts"] > entry["prior_ts"]))
+def parse_decision_ts(val: Any) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"invalid timestamp: {val!r}")
+    try:
+        ts = float(val)
+    except (TypeError, ValueError, OverflowError):
+        if not (raw := nonempty_text(val)):
+            raise ValueError(f"invalid timestamp: {val!r}") from None
+        parsed = dt.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        ts = (parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)).timestamp()
+    if not math.isfinite(ts) or ts <= 0:
+        raise ValueError(f"invalid timestamp: {val!r}")
+    return ts
+def validate_decision_item(item: Any, now_ts: float) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError("decision item must be a dict")
+    subj = item["subject"] if "subject" in item else item.get("id")
+    if not isinstance(subj, str) or not subj.strip() or "\x00" in subj:
+        raise ValueError("decision subject must be a non-empty string")
+    raw_cat = None if ("irreversible" in item and item["irreversible"] is not True) else nonempty_text(item["category"] if "category" in item else item.get("kind"))
+    norm = re.sub(r"[\s-]+", "_", raw_cat.lower()) if raw_cat else ""
+    cat, dval = DECISION_CATEGORY_ALIASES.get(norm, norm), nonempty_text(item.get("default"))
+    if cat not in DECISION_IRREVERSIBLE or dval is None:
+        raise ValueError(f"refused decision {subj!r}: irreversible category and default required")
+    deadline, raw_title, raw_opts = parse_decision_ts(item.get("deadline")), item.get("title"), item.get("options")
+    if (raw_title is not None and not isinstance(raw_title, str)) or (raw_opts is not None and (not isinstance(raw_opts, (list, tuple)) or any(nonempty_text(o) is None for o in raw_opts))):
+        raise ValueError("invalid decision title or options")
+    return {"subject": subj, "category": cat, "title": nonempty_text(raw_title) or subj, "default": dval, "deadline": deadline,
+            "enqueued_at": now_ts, "prior_ts": None, "group": nonempty_text(item.get("group")) or cat, "options": [o.strip() for o in (raw_opts or [])]}
+def parse_decision_queue(text: str) -> dict[str, Any]:
+    def _bad(tok: str) -> Any:
+        raise ValueError(tok)
+    data = json.loads(text, parse_constant=_bad)
+    if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+        raise ValueError("corrupt decision queue")
+    return data
+def decision_sort_key(pair: tuple[str, Any]) -> tuple[float, float, str]:
+    subj, entry = pair
+    dl, enq = (entry.get("deadline"), entry.get("enqueued_at")) if isinstance(entry, dict) else (None, None)
+    return (float(dl) if dl is not None and is_positive_finite(dl) else math.inf, float(enq) if enq is not None and is_positive_finite(enq) else 0.0, subj)
+def build_decision_fallback_card(rec: Mapping[str, Any]) -> dict[str, Any]:
+    return {"id": rec["subject"], "group": rec.get("group") or rec["category"], "kind": "action", "title": clean_decision_text(rec["title"]),
+            "why": f"decision_queue write failed; default={rec['default']} deadline={format_decision_utc(rec['deadline'])}",
+            **({"options": [{"label": o} for o in rec["options"]]} if rec.get("options") else {})}
+def archived_decision_subjects(lines: Iterable[str]) -> set[str]:
+    subjects: set[str] = set()
+    for row in parse_jsonl_rows(ln for ln in lines if '"decision"' in ln or '"decision_answered"' in ln):
+        if not isinstance(row, dict):
+            continue
+        if row.get("event") == "decision_answered" and row.get("actor") == "coordq":
+            subject = row.get("item")
+        elif row.get("event") == "decision" and isinstance(data := row.get("data"), dict) and all(nonempty_text(data.get(f)) for f in ("answer", "by", "source")):
+            subject = data.get("subject")
+        else:
+            continue
+        if nonempty_text(subject):
+            subjects.add(cast(str, subject))
+    return subjects
+def dedup_decision_entry(items: Mapping[str, Any], rec: Mapping[str, Any], *, once: bool = False) -> tuple[dict[str, Any], bool] | None:
+    if (subj := rec["subject"]) not in items:
+        return None
+    if not isinstance(existing := items[subj], dict):
+        raise ValueError(f"corrupt entry for {subj}")
+    updated = bool(once and existing.get("title") != rec["title"])
+    if updated:
+        existing["title"] = rec["title"]
+    return dict(existing), updated
+def decision_choice_allowed(entry: Mapping[str, Any], choice: Any, now_ts: float) -> bool:
+    options, dl = entry.get("options"), entry.get("deadline")
+    return bool(nonempty_text(choice) and (not options or choice in options) and dl is not None and is_positive_finite(dl) and now_ts < dl)
+def decision_due_default(entry: Mapping[str, Any], now_ts: float) -> str | None:
+    dl, dval = entry.get("deadline"), nonempty_text(entry.get("default"))
+    return dval if dl is not None and is_positive_finite(dl) and now_ts >= dl else None
+def pending_decision_rows(items: Mapping[str, Any], latest_decision: Callable[[str], Mapping[str, Any] | None]) -> list[dict[str, Any]]:
+    return [e for s, e in sorted(items.items(), key=decision_sort_key) if isinstance(e, dict) and not decision_is_fresh(latest_decision(s), e)]
+def format_decision_batch(rows: Iterable[Mapping[str, Any]]) -> str:
+    entries = list(rows)
+    return "" if not entries else "\n".join([f"Pending irreversible decisions ({len(entries)}):"] + [
+        f"{i}. [{clean_decision_text(e.get('category', ''))}] {clean_decision_text(e.get('subject', ''))} — {clean_decision_text(e.get('title') or e.get('subject', ''))} "
+        f"(default: {clean_decision_text(e.get('default', ''))}, deadline: {format_decision_utc(e.get('deadline'))}"
+        + (f", options: {' / '.join(clean_decision_text(o) for o in (e.get('options') or []))})" if e.get("options") else ")")
+        for i, e in enumerate(entries, 1)])
