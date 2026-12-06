@@ -1158,6 +1158,83 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
             self.assertIn(install_coordinator.V2_TICK_JOB, fake.disabled)
             self.assertTrue(all(p.is_file() for p in planted))
 
+    def test_f1_external_v2_tick_excludes_legacy_dispatcher_on_rollback(self) -> None:
+        # 1. Direct rollback guard: externally loaded v2 tick with empty mutations keeps legacy unloaded and reports error.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-ext-guard-") as td:
+            home = Path(td).resolve()
+            old = "dev.coordinator.dispatch"
+            plist, = _plant_old_plists(home, (old,))
+            fake = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})
+            with _fake_real_home_stack(home, fake):
+                errors = install_coordinator._rollback_v2_handoff(
+                    home, None, [(old, plist, plist.read_bytes(), True)], v2_mutations=set(),
+                )
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertTrue(any(f"skipped re-bootstrap {old}: {install_coordinator.V2_TICK_JOB} still loaded" in e for e in errors), errors)
+
+        # 2. End-to-end external v2 load during retirement + receipt failure preserves v2, keeps legacy down, reports incomplete.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-ext-e2e-") as td:
+            home = Path(td).resolve()
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home)
+            receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+            receipt_path.unlink()
+            fake.loaded.discard(install_coordinator.V2_TICK_JOB)
+            old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
+            planted = _plant_old_plists(home, old_labels)
+            fake.loaded.update(old_labels)
+            real_retire = install_coordinator.retire_v2_legacy_jobs
+            real_atomic = install_coordinator.atomic_write
+
+            def retire_with_external_load(*args, **kwargs):
+                res = real_retire(*args, **kwargs)
+                fake.loaded.add(install_coordinator.V2_TICK_JOB)
+                return res
+
+            def fail_receipt_atomic(target, *args, **kwargs):
+                if target == receipt_path:
+                    raise OSError("disk full on receipt")
+                return real_atomic(target, *args, **kwargs)
+
+            with _fake_real_home_stack(home, fake),                     mock.patch.object(install_coordinator, "retire_v2_legacy_jobs", side_effect=retire_with_external_load),                     mock.patch.object(install_coordinator, "atomic_write", side_effect=fail_receipt_atomic):
+                with self.assertRaisesRegex(RuntimeError, r"rollback incomplete:.*skipped re-bootstrap dev\.coordinator\.dispatch"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertTrue(all(p.is_file() for p in planted))
+
+        # 3. Failed reload rollback restores v2 tick before considering retired legacy jobs so dual coordinators never start.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-reload-legacy-") as td:
+            home = Path(td).resolve()
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home, interval=60)
+            old = "dev.coordinator.dispatch"
+            planted = _plant_old_plists(home, (old,))
+            fake.loaded.add(old)
+            v2_plist = home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist"
+            real_run_status_text = install_coordinator.run_status_text
+            boot_attempts = 0
+
+            def fail_first_v2_bootstrap(cmd):
+                nonlocal boot_attempts
+                if cmd[:2] == ["launchctl", "bootstrap"] and str(v2_plist) in cmd:
+                    boot_attempts += 1
+                    if boot_attempts == 1:
+                        return 5, "Bootstrap failed: 5: injected"
+                return real_run_status_text(cmd)
+
+            with _fake_real_home_stack(home, fake),                     mock.patch.object(install_coordinator, "run_status_text", side_effect=fail_first_v2_bootstrap):
+                with self.assertRaisesRegex(RuntimeError, r"rollback incomplete:.*skipped re-bootstrap dev\.coordinator\.dispatch"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home, interval=120)
+            self.assertEqual(boot_attempts, 2)
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertTrue(planted[0].is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
