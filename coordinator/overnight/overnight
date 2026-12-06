@@ -1509,9 +1509,6 @@ def shift_cycle(args: argparse.Namespace) -> int:
     write_shift_line(
         root, f"health | {len(health_findings)} finding(s) from 4 checks"
     )
-    # The checks spent part of the cycle, so the board work gets what is
-    # left of it.
-    left = max(1, int(args.deadline - (time.monotonic() - started)))
     import lane_driver
 
     selected = []
@@ -1525,14 +1522,7 @@ def shift_cycle(args: argparse.Namespace) -> int:
     lane_driver.restrict_merge_repos(allowed)
     if args.dry_run:
         emit(f"overnight: {stamp} shift cycle (dry run, read only)")
-        return cmd_order(
-            argparse.Namespace(
-                dry_run=True,
-                root=args.root,
-                deadline=left,
-                allowed=allowed,
-            )
-        )
+        return 0
     from lane_cards import reconcile_queued_decisions
 
     decision_queue = wire_lane_decisions(lane_driver)
@@ -3495,27 +3485,6 @@ def order_key(item: dict) -> tuple:
             item.get("number") or 0)
 
 
-def summarize(counts: dict[str, dict]) -> str:
-    """Return the one-line summary of the order, per repository and state.
-
-    Every state the order knows is counted, so the line says how many
-    items are failing, gate-pass, split, unsplit, in flight and not
-    ready. A count that could not be checked is written as UNVERIFIED by
-    the caller, never as a zero."""
-    parts = []
-    for repo in sorted(counts):
-        row = counts[repo]
-        if not (row["total"] or row["in_flight"] or row["backlog"]):
-            continue
-        parts.append(
-            f"{repo} {row['total']} (failing {row['failing']}, "
-            f"gate-pass {row['gate']}, split {row['split']}, "
-            f"unsplit {row['unsplit']}, in-flight {row['in_flight']}, "
-            f"not-ready {row['backlog']})"
-        )
-    return "; ".join(parts) if parts else "no items"
-
-
 def write_shift_line(root: Path, line: str) -> Path:
     """Append one line to the shift log and return the file.
 
@@ -4147,121 +4116,6 @@ def policy_repos(cfg: dict, override: object) -> list[tuple[str, str]]:
         return config_repos
     keys_of = {repo: key for repo, key in config_repos}
     return [(repo, keys_of.get(repo, "")) for repo in override]
-
-
-def cmd_order(args: argparse.Namespace) -> int:
-    """Order the whole board and write one summary line to the shift log.
-
-    The order is the spec's: the pull requests that are already open and
-    failing a check, then the pull requests with a gate PASS, then the
-    ready tickets that are already split into 5-minute parts, then the
-    ready tickets that are not split yet. There is no cap and no list
-    file: the board is the list, and the only file this command writes
-    is one line of the shift log."""
-    deadline = time.monotonic() + args.deadline
-    cfg = load_config()
-    budget = budget_of(policy_snapshot(report_root(getattr(args, "root", None))))
-    repos = policy_repos(cfg, getattr(args, "allowed", None))
-    allowed = {repo for repo, _ in repos}
-    flagged = ascend_flags(cfg)
-    if not repos:
-        die("the board config names no repositories")
-    issues, stale = read_board(deadline)
-    emit("Overnight order - dry run (read only)")
-    if stale:
-        emit("REFUSED: the board list is stale, so the order cannot be trusted.")
-        emit("The ticket CLI could not reach GitHub and fell back to its cache.")
-        return 1
-    bodies, unread, open_numbers = read_bodies(issues, deadline)
-    path, lines = read_decisions()
-    problems: list[str] = []
-    if unread:
-        problems.append(
-            "the ticket text of these repositories could not be read: "
-            + ", ".join(unread)
-        )
-    if not lines:
-        problems.append(f"the decisions log {path} could not be read")
-    kept, drops = filter_issues(issues, allowed, flagged, bodies, lines)
-    if problems:
-        for problem in problems:
-            emit(f"REFUSED: {problem}")
-        emit("REFUSED: the order cannot return a list it could not fully check.")
-        return 1
-
-    receipts, receipt_error = read_receipts()
-    result = collect_items(
-        deadline, repos, issues, bodies, open_numbers, drops, receipts, budget, cfg=cfg.get("repos") or {},
-    )
-    if result.get("pr_error"):
-        emit(f"REFUSED: {result['pr_error']}")
-        emit("REFUSED: the order cannot return a list it could not fully check.")
-        return 1
-    failing = result["failing"]
-    gate_pass = result["gate_pass"]
-    split_items = result["split"]
-    unsplit_items = result["unsplit"]
-    in_flight = result["in_flight"]
-    backlog = result["backlog"]
-    counts = result["counts"]
-    unverified_prs = result["unverified"]
-    gate_error = receipt_error
-
-    def show(title: str, items: list[dict], start: int) -> int:
-        emit()
-        emit(f"{title} ({len(items)})")
-        for offset, item in enumerate(items):
-            blockers = ""
-            if item.get("blockers"):
-                blockers = " [blocked: " + "; ".join(item["blockers"]) + "]"
-            emit(
-                f"  {start + offset}. {item['repo']}#{item['number']} "
-                f"{item.get('key') or '-'} {item['title']} - {item.get('reason', '')}"
-                f"{blockers}"
-            )
-        return start + len(items)
-
-    planned = len(failing) + len(gate_pass) + len(split_items) + len(unsplit_items)
-    emit(f"Board: {len(issues)} tickets")
-    emit(f"Allowed repositories: {len(repos)}")
-    emit(f"Decisions log: {path}")
-    emit(f"Dropped by the filter: {len(drops)}")
-    emit(f"Planned items: {planned}")
-    if gate_error:
-        emit(
-            "The gate dispatches could not be read, so no pull request is "
-            f"called gate PASS: {gate_error}"
-        )
-    if unverified_prs:
-        for note in unverified_prs:
-            emit(f"UNVERIFIED: {note}")
-    if result.get("closed_unread"):
-        emit(
-            "UNVERIFIED: the closed issues of these repositories could not be "
-            "read, so a blocker in them is not known to be met: "
-            + ", ".join(result["closed_unread"])
-        )
-    index = 1
-    index = show("Failing pull requests", failing, index)
-    index = show("Pull requests with a gate PASS", gate_pass, index)
-    index = show("Ready tickets already split into 5-minute parts", split_items, index)
-    index = show("Ready tickets not yet split", unsplit_items, index)
-    index = show("Not work items: a pull request is open", in_flight, index)
-    show("Not ready: the board stage is not todo", backlog, index)
-    line = f"planned {planned} items | {summarize(counts)}"
-    if gate_error:
-        line += " | gate-pass UNVERIFIED"
-    if unverified_prs:
-        line += f" | checks UNVERIFIED {len(unverified_prs)}"
-    log = write_shift_line(report_root(args.root), line)
-    emit()
-    emit(f"Summary line written to {log}")
-    emit(f"  {line}")
-    emit(
-        "No list file is written: the board is the list, and this run wrote "
-        "one line of the shift log and nothing else."
-    )
-    return 0
 
 
 def slot_cap() -> int | None:
@@ -6776,27 +6630,6 @@ def main() -> int:
         prog="overnight", description="The overnight shift's command line."
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    order = sub.add_parser(
-        "order",
-        help="order the whole board and write one summary line to the shift log",
-    )
-    order.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="read only; the one shift-log line is the record of the night",
-    )
-    order.add_argument(
-        "--root",
-        default=None,
-        help="the folder that holds the shift's records (default the runtime folder)",
-    )
-    order.add_argument(
-        "--deadline",
-        type=int,
-        default=DEFAULT_DEADLINE,
-        help=f"seconds the whole order may take (default {DEFAULT_DEADLINE})",
-    )
-    order.set_defaults(func=cmd_order)
     board = sub.add_parser(
         "board",
         help="return the whole board, ordered, with the action each item needs",
@@ -6917,24 +6750,6 @@ def main() -> int:
         help=f"seconds the whole run may take (default {DEFAULT_DEADLINE})",
     )
     park.set_defaults(func=cmd_park)
-    turncap = sub.add_parser("turncap", help="run one canonical turn cap pass")
-    turncap.add_argument("--dry-run", action="store_true")
-    turncap.set_defaults(func=lambda args: __import__("turn_cap").one_pass(args.dry_run))
-    integrity = sub.add_parser("board-integrity", help="audit a complete JSON board snapshot from stdin")
-    integrity.set_defaults(func=lambda args: __import__("board_integrity").main())
-    results = sub.add_parser("script-results", help="reconcile script records from stdin; emit recut actions")
-    results.add_argument("--now", type=float, required=True)
-    results.set_defaults(func=lambda args: __import__("script_results").audit_main(args.now))
-    wrapper = sub.add_parser("script-run", help="run a bounded script and post its RESULT")
-    wrapper.add_argument("--repo", required=True)
-    wrapper.add_argument("--issue", type=int, required=True)
-    wrapper.add_argument("--sha", required=True)
-    wrapper.add_argument("--timeout", type=float, required=True)
-    wrapper.add_argument("--artifact", required=True)
-    wrapper.add_argument("command", nargs=argparse.REMAINDER)
-    wrapper.set_defaults(func=lambda args: __import__("script_results").run_script(
-        args.repo, args.issue, args.sha, args.timeout,
-        args.command[1:] if args.command[:1] == ["--"] else args.command, args.artifact))
     selftest = sub.add_parser("selftest", help="run isolated registered fixture evals")
     selftest.add_argument("--live", action="store_true", help="run two bounded read-only GitHub/T3 smoke passes")
     selftest.set_defaults(func=lambda args: (__import__("live_smoke").main() if args.live
