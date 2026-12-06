@@ -40,18 +40,12 @@ GH_TIMEOUT = 60
 PROOF_NAME = proof_file.PROOF_NAME
 MAC_OPS_REPO = core_policy.MAC_OPS_REPO
 MAC_OPS_MODULE_REGISTRIES = core_policy.MAC_OPS_MODULE_REGISTRIES
-SRW_REPO = "shyamsivakumar/strategy-replay-workbench"
-SRW_CHECK_CONTEXT = "srw/agent-check"
+SRW_REPO, SRW_CHECK_CONTEXT = core_policy.SRW_REPO, core_policy.SRW_CHECK_CONTEXT
 MAC_OPS_CHECK_CONTEXT = "mo/agent-check"
 REVERT_TITLE = re.compile(r"^Revert #([1-9][0-9]*)(?:$|[: ])")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
-CHECKED_COMMIT = re.compile(r"(?m)^Checked commit: `([0-9a-f]{40})`$")
-COST_REPORT = "evidence/MO-1068/cost-report.md"
-# A cost note carries a value: "Cost:" on its own is a label without a
-# note, so it waives nothing.
-COST_NOTE = re.compile(r"(?im)^[ \t>*-]*(cost|cost note|kosten)[ \t]*[:\-][ \t]*\S")
-TICKET_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
-ISSUE_REF = re.compile(r"(?:refs|fixes|closes|resolves)[ \t]+#(\d+)", re.IGNORECASE)
+CHECKED_COMMIT, COST_REPORT, COST_NOTE = core_policy.CHECKED_COMMIT, core_policy.COST_REPORT, core_policy.COST_NOTE
+TICKET_KEY, ISSUE_REF = core_policy.TICKET_KEY, core_policy.ISSUE_REF
 _NOT_IN_PATH = core_policy._NOT_IN_PATH
 # A path token keeps the slash a directory declaration ends with, so
 # "In: src/" stays "src/" and bounds every path under it.
@@ -74,9 +68,7 @@ def token_text(text):
 STANDING_INSTRUCTION = "Standing instruction"
 OPEN_QUESTIONS = "Open questions and assumptions"
 
-PASS = "pass"
-FAIL = "fail"
-SKIPPED = "skipped"
+PASS, FAIL, SKIPPED = core_policy.PASS, core_policy.FAIL, core_policy.SKIPPED
 
 # The ticket template says whether its own tests may change. The clause is
 # the ticket's statement, so it is the ticket that allows the change. The
@@ -419,176 +411,14 @@ def item_scope(body, files, evidence="", error="", *, strict=True, added=(), rep
     return core_policy.evaluate_scope(files, scope_tokens(body), exclusion_tokens(exclusion), evidence, error, strict=strict, added=added, repo=repo)
 
 
-def changed_proof(files, proof_path):
-    """Is the proof file part of this change?
-
-    A proof file that is already on the base branch is an earlier run's
-    proof. The checklist reads the proof of the change in front of it, so
-    the path has to be among the files the pull request changes.
-    """
-    return proof_path in files
-
-
-def item_proof(state, path, detail=""):
-    """Item 2: the pull request carries a proof file."""
-    if state == proof_file.FOUND:
-        return {"item": "proof file", "status": PASS, "required": True, "detail": f"{path} is present"}
-    if state == proof_file.MISSING:
-        return {"item": "proof file", "status": FAIL, "required": True,
-                "detail": detail or f"the pull request carries no proof file at {path}"}
-    return {"item": "proof file", "status": FAIL, "required": True, "unknown": True,
-            "detail": f"the proof file at {path} could not be read, so the checks are unproven"}
-
-
-def latest_status(statuses, context):
-    """The newest status of one context: GitHub lists the newest first."""
-    for status in statuses:
-        if status.get("context") == context:
-            return status
-    return None
-
-
-def item_agent_check(repo, head, pr_body, statuses):
-    if (repo or "").lower() == SRW_REPO.lower():
-        status = latest_status(statuses, SRW_CHECK_CONTEXT)
-        state = status.get("state") if status else "missing"
-        return {"item": "proof file", "status": PASS if state == "success" else FAIL, "required": True,
-                "detail": f"{SRW_CHECK_CONTEXT} is {state} on {head}"}
-    line = f"Builder check: PASS {head}"
-    found = any(row.strip() == line for row in (pr_body or "").splitlines())
-    return {"item": "proof file", "status": PASS if found else FAIL, "required": True,
-            "detail": (f"the pull request body has the line `{line}`" if found else
-                       f"the pull request body has no line `{line}`")}
-
-
-def item_checks_skipped(repo):
-    return {"item": "checks", "status": SKIPPED, "required": False,
-            "detail": f"the proof table is read for {MAC_OPS_REPO} only; {repo} has no proof table"}
-
-
-# A Markdown cell holds a pipe that is written as \|, so a row is split on
-# the pipes that are not escaped, and the escape is read back as a pipe.
-PIPE_SPLIT = re.compile(r"(?<!\\)\|")
-# The header of the proof table, cell for cell. A row that only starts
-# like the header is a check, so the row that carries a failure can never
-# be dropped as a header. The short header is the one an older proof file
-# writes; the full header adds the detail the canonical template has.
-PROOF_HEADERS = (("check", "command", "result"),
-                 ("check", "command", "result", "detail"),
-                 ("check", "command", "result", "detail", "seconds"))
-# A check recorded outside the table: a name, a colon, and a result.
-RESULT_LINE = re.compile(r"(?i)^(?:[-*+]\s+)?(?P<name>[^:]+?)\s*:\s*(?P<result>passed|failed|not run)\s*$")
-
-
-def split_cells(line):
-    r"""The cells of one table row.
-
-    A command can hold a pipe, and a Markdown table writes that pipe as
-    \|, so a row is split on the pipes that are not escaped and the
-    escape is read back as the pipe it stands for.
-    """
-    inner = line.strip()
-    if inner.startswith("|"):
-        inner = inner[1:]
-    if inner.endswith("|"):
-        inner = inner[:-1]
-    return [cell.strip().replace("\\|", "|") for cell in PIPE_SPLIT.split(inner)]
-
-# #1782 folded the timed header into PROOF_HEADERS; lane_driver still names the revert set (main crash 2026-12-04).
-REVERT_PROOF_HEADERS = PROOF_HEADERS
-
-
-def proof_rows(text, *, headers=PROOF_HEADERS):
-    """Every check the proof file lists, with the result it recorded.
-
-    A row that stops short of its result cell is still a check the file
-    lists, and it carries no result: the empty result is what makes it
-    fail the item, so the row is never dropped. Only the table's own
-    separator and header are not checks, and the header is recognized
-    once as the whole header row: every cell of it, including the result
-    and detail cells, has to read as the header. A row that only starts
-    like the header is a check like any other, so a recorded failure
-    cannot hide behind a name that reads like the header. The separator is recognized
-    as the whole row too: a row that only its first cell marks as a
-    separator is a check with a malformed name, and a malformed row is a
-    row that blocks the close.
-    """
-    rows = []
-    header_seen = False
-    in_table = False
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line:
-            in_table = False
-            continue
-        if "|" not in line:
-            if in_table:
-                # A line inside the table that is not a row is a malformed
-                # row: dropping it would hide whatever it recorded.
-                rows.append((line, ""))
-                continue
-            # A result written outside the table is a check too: "lane
-            # selection: failed" records a failure, and dropping it would
-            # report that every check passed.
-            plain = RESULT_LINE.match(line)
-            if plain:
-                rows.append((plain.group("name").strip(), plain.group("result").lower()))
-            continue
-        cells = split_cells(line)
-        if cells and all(cell and set(cell) <= set("-: ") for cell in cells):
-            continue
-        name = cells[0] if cells else ""
-        if not header_seen and tuple(cell.lower() for cell in cells) in headers:
-            header_seen = True
-            in_table = True
-            continue
-        in_table = True
-        result = cells[2].lower() if len(cells) > 2 else ""
-        rows.append((name or "(unnamed row)", result))
-    return rows
-
-
-def item_checks(state, text, *, headers=PROOF_HEADERS):
-    """Item 3: every check the proof file lists passed."""
-    if state != proof_file.FOUND:
-        item = {"item": "checks", "status": SKIPPED, "required": True,
-                "detail": "there is no proof file to read"}
-        if state != proof_file.MISSING:
-            item["unknown"] = True
-        return item
-    rows = proof_rows(text, headers=headers)
-    if not rows:
-        return {"item": "checks", "status": FAIL, "required": True,
-                "detail": "the proof file lists no check"}
-    failed = [f"{name} ({result or 'no result recorded'})"
-              for name, result in rows if result != "passed"]
-    if failed:
-        return {"item": "checks", "status": FAIL, "required": True,
-                "detail": "the proof file lists a check that is not passed: " + ", ".join(failed)}
-    return {"item": "checks", "status": PASS, "required": True,
-            "detail": f"every one of the {len(rows)} checks the proof file lists passed"}
-
-
-def item_cost(body, report_state, detail=""):
-    """Item 4: a cost note, once the MO-1068 cost report exists.
-
-    The lookup of the report has three answers, not two: the report
-    exists, the report does not exist, or the lookup did not answer. A
-    lookup that did not answer is not a confirmed absence, so the cost
-    note cannot be waived and the item fails.
-    """
-    if report_state == "absent":
-        return {"item": "cost note", "status": SKIPPED, "required": False,
-                "detail": f"the MO-1068 cost report ({COST_REPORT}) does not exist yet"}
-    if report_state == "unknown":
-        return {"item": "cost note", "status": FAIL, "required": True, "unknown": True,
-                "detail": (f"the lookup of the cost report did not answer, so the cost note "
-                           f"cannot be confirmed: {detail}")}
-    if COST_NOTE.search(body or ""):
-        return {"item": "cost note", "status": PASS, "required": True,
-                "detail": "the pull request body carries a cost note"}
-    return {"item": "cost note", "status": FAIL, "required": True,
-            "detail": "the cost report exists, but the pull request body carries no cost note"}
+PIPE_SPLIT, PROOF_HEADERS, REVERT_PROOF_HEADERS, RESULT_LINE = (
+    core_policy.PIPE_SPLIT, core_policy.PROOF_HEADERS, core_policy.REVERT_PROOF_HEADERS, core_policy.RESULT_LINE)
+changed_proof, item_proof, latest_status = core_policy.changed_proof, core_policy.item_proof, core_policy.latest_status
+item_agent_check, item_checks_skipped = core_policy.item_agent_check, core_policy.item_checks_skipped
+split_cells, proof_rows, item_checks, item_cost = (
+    core_policy.split_cells, core_policy.proof_rows, core_policy.item_checks, core_policy.item_cost)
+failures, blocking, report = core_policy.failures, core_policy.blocking, core_policy.report
+ticket_key, issue_of, _revert_receipt = core_policy.ticket_key, core_policy.issue_of, core_policy._revert_receipt
 
 
 def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None, pr_title="", added_files=(), repo=MAC_OPS_REPO):
@@ -622,31 +452,6 @@ def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_
         checks_item,
         item_cost(pr_body, report_state, report_detail),
     ]
-
-
-def failures(items):
-    """The items that fail."""
-    return [item for item in items if item["status"] == FAIL]
-
-
-def blocking(items):
-    """The items that stop the close.
-
-    A failure stops the close, and so does a check that could not be
-    judged: an unknown scope or an unanswered lookup authorizes nothing.
-    Only a requirement that does not exist yet, the cost note before the
-    MO-1068 report lands, is skipped without blocking.
-    """
-    return [item for item in items
-            if item["status"] == FAIL or (item["status"] == SKIPPED and item.get("required", True))]
-
-
-def report(items, target=""):
-    """The checklist as text, one line per item."""
-    lines = [f"{item['item']}: {item['status']} - {item['detail']}" for item in items]
-    stopped = blocking(items)
-    lines.append(f"RESULT: {'FAIL' if stopped else 'PASS'}{(' ' + target) if target else ''}")
-    return "\n".join(lines)
 
 
 def gh_json(args, timeout=GH_TIMEOUT, *, optional=False, fresh=True):
@@ -722,18 +527,6 @@ def fetch_files(repo, pr, expected=None, *, added=None):
     return changed, scope, error
 
 
-def ticket_key(title):
-    """The ticket key from its title, `MO-1077 · name` gives `MO`."""
-    match = TICKET_KEY.match(title or "")
-    return match.group(1) if match else None
-
-
-def issue_of(body):
-    """The issue number a pull request body refers to."""
-    match = ISSUE_REF.search(body or "")
-    return int(match.group(1)) if match else None
-
-
 def fetch_statuses(repo, head):
     return gh_json(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100"])
 
@@ -803,23 +596,6 @@ def pure_revert_of(pr, repo=MAC_OPS_REPO):
     """Return the merged PR number if this PR's pinned diff is its exact inverse."""
     inverse = _inverse_revert(pr, repo)
     return inverse[0] if inverse else None
-
-
-def _revert_receipt(text):
-    receipt_lines = {
-        "Command: `python3 scripts/mac_ops_fast_check.py`",
-        "Working tree clean when the checks ran: yes",
-        "Run result: passed",
-    }
-    checked = CHECKED_COMMIT.search(text or "")
-    if not checked:
-        return None, None
-    table = text.partition("\n| Check | Command | Result | Detail | Seconds |\n")[2].partition("\n\n")[0]
-    if receipt_lines <= set(text.splitlines()) and proof_rows(table):
-        checks = item_checks(proof_file.FOUND, text)
-        if checks["status"] == PASS:
-            return checked[1], checks
-    return checked[1], None
 
 
 def _revert_proof(repo, head, path, state, change, status_reader):

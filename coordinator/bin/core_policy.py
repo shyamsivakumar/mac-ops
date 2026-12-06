@@ -433,3 +433,119 @@ def evaluate_scope(files: Iterable[str], tokens: Collection[str], excluded: Coll
                 "detail": (("outside the ticket's stated scope: " if strict else "no excluded files changed (product repo scope reviewed by gate; additional files: ")
                            + ", ".join(sorted(outside)) + ("" if strict else ")"))}
     return {"item": "scope", "status": "pass", "required": True, "detail": "every changed file is inside the ticket's stated scope"}
+
+SRW_REPO, SRW_CHECK_CONTEXT = "shyamsivakumar/strategy-replay-workbench", "srw/agent-check"
+PASS, FAIL, SKIPPED = "pass", "fail", "skipped"
+CHECKED_COMMIT = re.compile(r"(?m)^Checked commit: `([0-9a-f]{40})`$")
+COST_REPORT = "evidence/MO-1068/cost-report.md"
+COST_NOTE = re.compile(r"(?im)^[ \t>*-]*(cost|cost note|kosten)[ \t]*[:\-][ \t]*\S")
+TICKET_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
+ISSUE_REF = re.compile(r"(?:refs|fixes|closes|resolves)[ \t]+#(\d+)", re.IGNORECASE)
+PIPE_SPLIT = re.compile(r"(?<!\\)\|")
+PROOF_HEADERS: tuple[tuple[str, ...], ...] = (
+    ("check", "command", "result"), ("check", "command", "result", "detail"), ("check", "command", "result", "detail", "seconds"))
+REVERT_PROOF_HEADERS = PROOF_HEADERS
+RESULT_LINE = re.compile(r"(?i)^(?:[-*+]\s+)?(?P<name>[^:]+?)\s*:\s*(?P<result>passed|failed|not run)\s*$")
+_REVERT_RECEIPT_LINES: frozenset[str] = frozenset({
+    "Command: `python3 scripts/mac_ops_fast_check.py`", "Working tree clean when the checks ran: yes", "Run result: passed"})
+def changed_proof(files: Iterable[str], proof_path: str) -> bool:
+    return proof_path in files
+def item_proof(state: str, path: str, detail: str = "") -> dict[str, Any]:
+    if state == "found":
+        return {"item": "proof file", "status": PASS, "required": True, "detail": f"{path} is present"}
+    if state == "missing":
+        return {"item": "proof file", "status": FAIL, "required": True,
+                "detail": detail or f"the pull request carries no proof file at {path}"}
+    return {"item": "proof file", "status": FAIL, "required": True, "unknown": True,
+            "detail": f"the proof file at {path} could not be read, so the checks are unproven"}
+def latest_status(statuses: Iterable[Mapping[str, Any]], context: str) -> Mapping[str, Any] | None:
+    return next((status for status in statuses if status.get("context") == context), None)
+def item_agent_check(repo: str | None, head: str, pr_body: str | None,
+                     statuses: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    if (repo or "").lower() == SRW_REPO.lower():
+        status = latest_status(statuses, SRW_CHECK_CONTEXT)
+        state = status.get("state") if status else "missing"
+        return {"item": "proof file", "status": PASS if state == "success" else FAIL, "required": True,
+                "detail": f"{SRW_CHECK_CONTEXT} is {state} on {head}"}
+    line = f"Builder check: PASS {head}"
+    found = any(row.strip() == line for row in (pr_body or "").splitlines())
+    return {"item": "proof file", "status": PASS if found else FAIL, "required": True,
+            "detail": f"the pull request body has {'the' if found else 'no'} line `{line}`"}
+def item_checks_skipped(repo: str) -> dict[str, Any]:
+    return {"item": "checks", "status": SKIPPED, "required": False,
+            "detail": f"the proof table is read for {MAC_OPS_REPO} only; {repo} has no proof table"}
+def split_cells(line: str) -> list[str]:
+    inner = line.strip().removeprefix("|").removesuffix("|")
+    return [cell.strip().replace("\\|", "|") for cell in PIPE_SPLIT.split(inner)]
+def proof_rows(text: str | None, *, headers: Collection[tuple[str, ...]] = PROOF_HEADERS) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    header_seen = in_table = False
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            in_table = False
+            continue
+        if "|" not in line:
+            if in_table:
+                rows.append((line, ""))
+            elif plain := RESULT_LINE.match(line):
+                rows.append((plain.group("name").strip(), plain.group("result").lower()))
+            continue
+        cells = split_cells(line)
+        if cells and all(cell and set(cell) <= set("-: ") for cell in cells):
+            continue
+        name = cells[0] if cells else ""
+        if not header_seen and tuple(cell.lower() for cell in cells) in headers:
+            header_seen = in_table = True
+            continue
+        in_table = True
+        rows.append((name or "(unnamed row)", cells[2].lower() if len(cells) > 2 else ""))
+    return rows
+def item_checks(state: str, text: str | None, *, headers: Collection[tuple[str, ...]] = PROOF_HEADERS) -> dict[str, Any]:
+    if state != "found":
+        item: dict[str, Any] = {"item": "checks", "status": SKIPPED, "required": True, "detail": "there is no proof file to read"}
+        if state != "missing":
+            item["unknown"] = True
+        return item
+    rows = proof_rows(text, headers=headers)
+    if not rows:
+        return {"item": "checks", "status": FAIL, "required": True, "detail": "the proof file lists no check"}
+    if failed := [f"{name} ({result or 'no result recorded'})" for name, result in rows if result != "passed"]:
+        return {"item": "checks", "status": FAIL, "required": True,
+                "detail": "the proof file lists a check that is not passed: " + ", ".join(failed)}
+    return {"item": "checks", "status": PASS, "required": True,
+            "detail": f"every one of the {len(rows)} checks the proof file lists passed"}
+def item_cost(body: str | None, report_state: str, detail: str = "") -> dict[str, Any]:
+    if report_state == "absent":
+        return {"item": "cost note", "status": SKIPPED, "required": False,
+                "detail": f"the MO-1068 cost report ({COST_REPORT}) does not exist yet"}
+    if report_state == "unknown":
+        return {"item": "cost note", "status": FAIL, "required": True, "unknown": True,
+                "detail": f"the lookup of the cost report did not answer, so the cost note cannot be confirmed: {detail}"}
+    if COST_NOTE.search(body or ""):
+        return {"item": "cost note", "status": PASS, "required": True, "detail": "the pull request body carries a cost note"}
+    return {"item": "cost note", "status": FAIL, "required": True,
+            "detail": "the cost report exists, but the pull request body carries no cost note"}
+def failures(items: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [item for item in items if item["status"] == FAIL]
+def blocking(items: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [item for item in items if item["status"] == FAIL or (item["status"] == SKIPPED and item.get("required", True))]
+def report(items: Iterable[Mapping[str, Any]], target: str = "") -> str:
+    item_list = list(items)
+    lines = [f"{item['item']}: {item['status']} - {item['detail']}" for item in item_list]
+    lines.append(f"RESULT: {'FAIL' if blocking(item_list) else 'PASS'}{(' ' + target) if target else ''}")
+    return "\n".join(lines)
+def ticket_key(title: str | None) -> str | None:
+    return match.group(1) if (match := TICKET_KEY.match(title or "")) else None
+def issue_of(body: str | None) -> int | None:
+    return int(match.group(1)) if (match := ISSUE_REF.search(body or "")) else None
+def _revert_receipt(text: str | None) -> tuple[str | None, dict[str, Any] | None]:
+    body = text or ""
+    if not (checked := CHECKED_COMMIT.search(body)):
+        return None, None
+    table = body.partition("\n| Check | Command | Result | Detail | Seconds |\n")[2].partition("\n\n")[0]
+    if _REVERT_RECEIPT_LINES <= set(body.splitlines()) and proof_rows(table):
+        checks = item_checks("found", body)
+        if checks["status"] == PASS:
+            return checked[1], checks
+    return checked[1], None
