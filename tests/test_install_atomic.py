@@ -61,3 +61,74 @@ class TestAtomicInstall(unittest.TestCase):
         self.assertFalse((self.home / ".local/bin/mod_a.py").is_symlink()); self.assertTrue(self._status()["in_sync"])
         (self.home / ".local/bin/mod_a.py").unlink(); (self.home / ".local/bin/mod_a.py").symlink_to("/etc/hosts")
         with self.assertRaises(ValueError): ic.read_regular(self.home / ".local/bin/mod_a.py", self.home)
+    def test_migration_reader_consistent_and_completes_on_second_install(self):
+        self._set_rev(1)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "0"}): self._install()
+        d_old = (self.home / ".local/bin/entry.py").resolve().parent
+        self.assertEqual(d_old, (self.home / ".local/bin").resolve())
+        first = _imp(d_old, "mod_a").REV
+        self._set_rev(2, extra=True)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}):
+            out = self._install()
+        self.assertIn("Migrated ~/.local/bin", out)
+        self.assertEqual(first, _imp(d_old, "mod_b").REV)
+        self.assertTrue((self.home / ".local/bin/entry.py").is_symlink())
+        self.assertFalse((self.home / ".local/bin/mod_c.py").exists())
+        self.assertFalse(self._status()["in_sync"])
+        d_mid = (self.home / ".local/bin/entry.py").resolve().parent
+        self.assertNotEqual(d_mid, d_old)
+        mid_first = _imp(d_mid, "mod_a").REV
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}): self._install()
+        self.assertEqual(mid_first, _imp(d_mid, "mod_b").REV)
+        self.assertTrue(self._status()["in_sync"])
+        self.assertEqual(subprocess.check_output([sys.executable, str(self.home / ".local/bin/entry.py")], text=True).strip(), "2 2")
+        self.assertIn("Wrote 0 coordinator files.", self._install())
+    def test_rollback_keeps_live_release_and_cleans_unexposed_release(self):
+        self._set_rev(1); self._install()
+        cur_link, rel_dir = self.home / ic.BIN_RELEASES / "current", self.home / ic.BIN_RELEASES / "releases"
+        rev1_link = os.readlink(cur_link)
+        self._set_rev(2)
+        pinned = []
+        def smoke(home):
+            pinned.append((home / ".local/bin/entry.py").resolve().parent)
+            raise RuntimeError("smoke failed")
+        with self.assertRaises(RuntimeError): self._install(healthy=smoke)
+        self.assertEqual(len(pinned), 1)
+        self.assertTrue((pinned[0] / "mod_b.py").is_file())
+        self.assertEqual(_imp(pinned[0], "mod_b").REV, 2)
+        self.assertEqual(os.readlink(cur_link), rev1_link)
+        before_pre_fail = sorted(p.name for p in rel_dir.iterdir())
+        self._set_rev(3, extra=True)
+        real_link = ic.atomic_symlink
+        def fail_new_link(target, dest, **kw):
+            if target.name == "mod_c.py": raise OSError("link failed")
+            return real_link(target, dest, **kw)
+        with mock.patch.object(ic, "atomic_symlink", side_effect=fail_new_link), self.assertRaises(RuntimeError):
+            self._install()
+        self.assertEqual(os.readlink(cur_link), rev1_link)
+        self.assertEqual(sorted(p.name for p in rel_dir.iterdir()), before_pre_fail)
+    def test_migration_rollback_and_flag_roundtrip(self):
+        self._set_rev(1)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "0"}): self._install()
+        self._set_rev(2)
+        pinned = []
+        def smoke(home):
+            pinned.append((home / ".local/bin/entry.py").resolve().parent)
+            raise RuntimeError("smoke failed")
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}), self.assertRaises(RuntimeError):
+            self._install(healthy=smoke)
+        self.assertEqual(len(pinned), 1)
+        self.assertTrue((pinned[0] / "mod_b.py").is_file())
+        self.assertFalse((self.home / ".local/bin/mod_a.py").is_symlink())
+        self.assertFalse((self.home / ic.BIN_RELEASES / "current").exists())
+        self._set_rev(1); self._install(); self._install()
+        self._set_rev(2)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "0"}): self._install()
+        d_reg = (self.home / ".local/bin").resolve()
+        first = _imp(d_reg, "mod_a").REV
+        self._set_rev(3)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}): self._install()
+        self.assertEqual(first, _imp(d_reg, "mod_b").REV)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}): self._install()
+        self.assertTrue(self._status()["in_sync"])
+        self.assertEqual(subprocess.check_output([sys.executable, str(self.home / ".local/bin/entry.py")], text=True).strip(), "3 3")
