@@ -47,9 +47,9 @@ Ran 13 tests in 7.507s
 OK
 ```
 
-## Replay summary (`~/.local/state/coordinator/journal/events-2026-12.jsonl`)
+## Replay summary (committed deterministic snapshot `evidence/MO-2117/journal-2026-12-05-06.jsonl.gz`)
 
-- Full December journal rows scanned: `40,406` (`unknown_shapes: 0`)
+- Recorded verbatim journal snapshot (`2026-12-05T00:00:00Z` through `2026-12-06T14:10:00Z` from `events-2026-12.jsonl`): `7,644` rows (`unknown_shapes: 0`, zero live journal or GitHub reads)
 - `2026-12-05` full-candidate-pool pre-start replay (pool up to `6` tickets): `14/16` raw (`14/14` = `100.0%` valid starts; `0` false missing-type starts; exact refusal reasons asserted for `#1912 a5` -> `"already merged via #1932; close the issue"` and `#1912 a6` -> `"already merged via #1933; close the issue"`, classified `old_bug_loose_requeue_loop` past `MAX_LOOSE_REQUEUES = 3`).
 - `2026-12-06` full-candidate-pool pre-start replay (pool up to `87` competing tickets): `20/21` raw (`20/20` = `100.0%` journal-complete starts; `0` false missing-type starts; exact refusal reason asserted for `#2094 a3` -> `"already merged via #2102; close the issue"`, classified `old_harness_unlogged_restart_comment`).
 - `2026-12-06` chronological pass-by-pass liveness replay over `94` real journal pass boundaries (`03:00Z..14:00Z`, all `31` Stage-2 loose-merged missing-type tickets `#1992..#2087` plus `#1964` = `32` total):

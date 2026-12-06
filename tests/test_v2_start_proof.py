@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import ast
 import datetime
+import gzip
 import json
-import os
 from pathlib import Path
-import pwd
 from types import SimpleNamespace
 import unittest
 from typing import Any
@@ -15,8 +14,7 @@ from coordinator.v2 import start
 
 ROOT = Path(__file__).resolve().parents[1]
 START_PATH = ROOT / "coordinator" / "v2" / "start.py"
-JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-2026-12.jsonl"
-DEFAULT_JOURNAL = Path.home() / JOURNAL_REL
+SNAPSHOT_JOURNAL = ROOT / "evidence" / "MO-2117" / "journal-2026-12-05-06.jsonl.gz"
 REPO = "shyamsivakumar/mac-ops"
 REPO_AT = "shyamsivakumar/alpha-agent"
 REPO_IOS = "shyamsivakumar/scripture-scroll"
@@ -30,14 +28,7 @@ STAGE2_LOOSE_MERGED_31: tuple[int, ...] = (
 
 
 def resolve_journal_path() -> Path:
-    override = os.environ.get("V2_START_JOURNAL")
-    if override:
-        return Path(override)
-    for home in (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir)):
-        candidate = home / JOURNAL_REL
-        if candidate.is_file():
-            return candidate
-    return DEFAULT_JOURNAL
+    return SNAPSHOT_JOURNAL
 
 
 def _full_body(*, blocked_by: str = "None.", scope_in: str = "- `coordinator/v2/start.py`", extra: str = "") -> str:
@@ -77,7 +68,8 @@ def _cand(num: int, *, repo: str = REPO, title: str | None = None, labels: list[
 
 
 def replay_days(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as fh:
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as fh:
         rows = [json.loads(line) for line in fh if line.strip()]
     full_res = start.ready(rows)
 
@@ -560,7 +552,7 @@ class V2StartReplayTests(unittest.TestCase):
         self.assertTrue(jpath.is_file(), f"journal missing: {jpath}")
         summary = replay_days(jpath)
 
-        self.assertGreater(summary["total_rows"], 35000, "zero/tiny-witness replay is invalid")
+        self.assertEqual(summary["total_rows"], 7644, "snapshot row count changed")
         self.assertEqual(summary["unknown_shapes"], 0)
 
         # 2026-12-05 full-candidate-pool replay: 14/16 agreed; exact refusal reasons asserted on #1912 a5/a6
@@ -576,12 +568,12 @@ class V2StartReplayTests(unittest.TestCase):
             ],
         )
 
-        # 2026-12-06 full-candidate-pool replay (up to 87 competing tickets): 20/21+ agreed; exact refusal on #2094 a3
+        # 2026-12-06 full-candidate-pool replay (up to 87 competing tickets): 20/21 agreed; exact refusal on #2094 a3
         dec6 = summary["days"]["2026-12-06"]
-        self.assertGreaterEqual(dec6["total"], 21)
+        self.assertEqual(dec6["total"], 21)
+        self.assertEqual(dec6["agreed"], 20)
         self.assertGreaterEqual(dec6["max_pool"], 50)
         self.assertEqual(dec6["false_missing_type_starts"], [])
-        self.assertEqual(dec6["agreed"], dec6["total"] - len(dec6["diffs"]))
         self.assertEqual(
             [(d["ticket"], d["attempt"], d["reason"], d["class"]) for d in dec6["diffs"]],
             [(2094, 3, "already merged via #2102; close the issue", "old_harness_unlogged_restart_comment")],
