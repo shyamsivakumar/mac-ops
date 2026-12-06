@@ -22,7 +22,7 @@ ADDITIONAL_FILES = {
     "Recover": ("coordinator/bin/unstick-brief.md",),
     "Report": ("coordinator/bin/core_status.py", "coordinator/bin/fail_ledger.py", "coordinator/bin/gym.py",
                "coordinator/bin/judge_canary.py"),
-    "Schedule": ("coordinator/bin/coordstart", "coordinator/bin/core_gh.py", "coordinator/bin/gh_gateway.py",
+    "Schedule": ("coordinator/bin/coordstart", "coordinator/bin/core_gh.py", "coordinator/bin/core_gh_cli.py", "coordinator/bin/gh_gateway.py",
                  "coordinator/bin/gh_isolation.py", "coordinator/bin/hourly_selftest.py",
                  "coordinator/overnight/README.md"),
 }
