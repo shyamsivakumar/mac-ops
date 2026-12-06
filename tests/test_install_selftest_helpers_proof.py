@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -15,10 +16,17 @@ if str(ROOT) not in sys.path:
 
 import install_coordinator  # noqa: E402
 
+REQUIRED_SELFTEST_HELPER_PROOFS = (
+    ("board_integrity.py", "tests/board_integrity_proof.py", "board_integrity_proof.py"),
+    ("live_smoke.py", "tests/live_smoke_proof.py", "live_smoke_proof.py"),
+    ("script_results.py", "tests/script_results_proof.py", "script_results_proof.py"),
+)
+
 
 def _seed_minimal_checkout(root: Path) -> None:
     (root / "coordinator/bin").mkdir(parents=True)
     (root / "coordinator/config").mkdir(parents=True)
+    (root / "coordinator/launchd").mkdir(parents=True)
     (root / "coordinator/models.json").write_text("{}\n")
     for name in install_coordinator.CONFIG_FILES:
         cfg_path = root / "coordinator/config" / name
@@ -31,6 +39,10 @@ def _seed_minimal_checkout(root: Path) -> None:
     scan = root / install_coordinator.WORKTREE_SCAN_DIR / "scan.sh"
     scan.parent.mkdir(parents=True)
     scan.write_text("#!/bin/sh\nexit 0\n")
+    (scan.parent / "com.shyam.worktree-scan.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict/></plist>\n'
+    )
     pi_bin = root / "coordinator/pi/bin"
     pi_bin.mkdir(parents=True)
     for name in install_coordinator.PI_BIN_FILES:
@@ -52,9 +64,9 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
             (checkout / "tests/script_results_proof.py").write_text("def reconcile(r, n): return []\n")
 
             planned = {dst: (src, mode) for src, dst, mode in install_coordinator.plan(checkout, home)}
-            for _, rel in install_coordinator.SELFTEST_HELPER_PROOFS:
+            for _, rel, installed_name in REQUIRED_SELFTEST_HELPER_PROOFS:
                 expected_src = checkout / rel
-                expected_dst = home / ".local/bin" / expected_src.name
+                expected_dst = home / ".local/bin" / installed_name
                 self.assertIn(expected_dst, planned)
                 self.assertEqual(planned[expected_dst], (expected_src, 0o755))
 
@@ -63,14 +75,14 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
             checkout = Path(td) / "checkout"
             home = Path(td) / "home"
             _seed_minimal_checkout(checkout)
-            for legacy_name, rel in install_coordinator.SELFTEST_HELPER_PROOFS:
+            for legacy_name, rel, _ in REQUIRED_SELFTEST_HELPER_PROOFS:
                 (checkout / "coordinator/overnight" / legacy_name).write_text("# legacy\n")
                 (checkout / rel).write_text("# relocated\n")
 
             planned_dsts = {dst for _, dst, _ in install_coordinator.plan(checkout, home)}
-            for legacy_name, rel in install_coordinator.SELFTEST_HELPER_PROOFS:
+            for legacy_name, _, installed_name in REQUIRED_SELFTEST_HELPER_PROOFS:
                 self.assertIn(home / ".local/bin" / legacy_name, planned_dsts)
-                self.assertNotIn(home / ".local/bin" / Path(rel).name, planned_dsts)
+                self.assertNotIn(home / ".local/bin" / installed_name, planned_dsts)
 
     def test_plan_omits_helper_proof_when_neither_legacy_nor_relocated_exists(self):
         with tempfile.TemporaryDirectory() as td:
@@ -79,13 +91,18 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
             _seed_minimal_checkout(checkout)
 
             planned_dsts = {dst for _, dst, _ in install_coordinator.plan(checkout, home)}
-            for legacy_name, rel in install_coordinator.SELFTEST_HELPER_PROOFS:
+            for legacy_name, _, installed_name in REQUIRED_SELFTEST_HELPER_PROOFS:
                 self.assertNotIn(home / ".local/bin" / legacy_name, planned_dsts)
-                self.assertNotIn(home / ".local/bin" / Path(rel).name, planned_dsts)
+                self.assertNotIn(home / ".local/bin" / installed_name, planned_dsts)
 
     def test_verify_install_archives_relocated_helper_proofs_when_present(self):
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "repo"
+            base = Path(td).resolve()
+            repo = base / "repo"
+            home = base / "home"
+            home.mkdir()
+            journal_dir = base / "journal"
+            journal_dir.mkdir()
             _seed_minimal_checkout(repo)
             (repo / "tests/board_integrity_proof.py").write_text("def defects(s): return []\n")
             (repo / "tests/live_smoke_proof.py").write_text("def fixture(): return None\n")
@@ -101,17 +118,40 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "seed"], cwd=repo, env=env, check=True, capture_output=True)
 
-            # Check that verify_install extracts the helper proofs by checking archive listing logic.
-            source = (ROOT / "install_coordinator.py").read_text()
-            self.assertIn("SELFTEST_HELPER_PROOFS", source)
-            for legacy_name, rel in install_coordinator.SELFTEST_HELPER_PROOFS:
-                out = subprocess.check_output(
-                    ["git", "ls-tree", "-r", "--name-only", "HEAD", "--", rel],
-                    cwd=repo,
-                    text=True,
-                ).strip()
-                self.assertEqual(out, rel)
-                self.assertTrue(legacy_name.endswith(".py"))
+            observed_snapshots: list[dict[str, bytes | None]] = []
+            real_changes = install_coordinator.changes
+
+            def observe_changes(snapshot: Path, target_home: Path, coordinator: Path | None = None):
+                observed_snapshots.append({
+                    rel: (snapshot / rel).read_bytes() if (snapshot / rel).is_file() else None
+                    for _, rel, _ in REQUIRED_SELFTEST_HELPER_PROOFS
+                })
+                return real_changes(snapshot, target_home, coordinator)
+
+            with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(journal_dir)}), patch.object(
+                sys, "path", list(sys.path)
+            ), patch.object(
+                install_coordinator, "changes", side_effect=observe_changes
+            ):
+                result = install_coordinator.verify(
+                    repo,
+                    home=home,
+                    coordinator=base / "missing-coordinator",
+                    main_ref="HEAD",
+                    fetch=False,
+                    session=lambda _home: None,
+                )
+
+            self.assertEqual(len(observed_snapshots), 1)
+            snapshot_files = observed_snapshots[0]
+            differ = set(result["differ"])
+            for _, rel, installed_name in REQUIRED_SELFTEST_HELPER_PROOFS:
+                self.assertEqual(
+                    snapshot_files[rel],
+                    (repo / rel).read_bytes(),
+                    f"verify snapshot missing {rel}",
+                )
+                self.assertIn(str(home / ".local/bin" / installed_name), differ)
 
 
 if __name__ == "__main__":
