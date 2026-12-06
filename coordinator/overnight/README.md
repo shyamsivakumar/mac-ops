@@ -1209,7 +1209,7 @@ started nothing. Installation and the live shift remain unverified.
 
 #### Repeatable offline dry-pass proof
 
-Run `python3 coordinator/overnight/proofs/item_failure.py`. The proof executes
+Run `python3 tests/item_failure_proof.py`. The proof executes
 the complete driver main in a child process with DRY enabled. It relocates
 hardcoded filesystem paths into a temporary directory and supplies executable
 gh, ticket and t3mcp fixtures through PATH. No driver function is mocked or

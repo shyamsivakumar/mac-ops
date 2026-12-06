@@ -20,6 +20,30 @@ _HERE = Path(__file__).resolve().parent
 ROOT = _HERE if (_HERE / "overnight").is_file() else _HERE.parent / "coordinator" / "overnight"
 
 
+def _load_relocated_proof(name):
+    """Load a relocated overnight proof module from tests/ and cache in sys.modules."""
+    if name in sys.modules:
+        return sys.modules[name]
+    candidates = [_HERE / f"{name}.py"]
+    if len(ROOT.parents) > 1:
+        candidates.append(ROOT.parents[1] / "tests" / f"{name}.py")
+    candidates.append(Path.home() / "Code/mac-ops/tests" / f"{name}.py")
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot load {name} from {path}")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+            return module
+    raise ModuleNotFoundError(f"{name} not found in {', '.join(str(p) for p in candidates)}")
+
+
 def _coordq_path():
     return ROOT / "coordq" if (ROOT / "coordq").is_file() else ROOT.parent / "bin" / "coordq"
 
@@ -1949,7 +1973,7 @@ def zero_merge_fixture(scratch):
 
 
 def board_integrity():
-    import board_integrity as audit
+    audit = _load_relocated_proof("board_integrity_proof")
     def issue(n, title, stages):
         return dict(number=n, title=title, state="OPEN", labels=[{"name": "stage:" + stage} for stage in stages])
     rows = [issue(1, "MO-1 missing", []), issue(2, "MO-2 duplicate", ["todo", "started"]),
@@ -2115,7 +2139,7 @@ def ff_drift():
 
 
 def script_results():
-    import script_results as results
+    results = _load_relocated_proof("script_results_proof")
     records = [{"repo": "fixture/repo", "issue": n, "deadline": deadline,
                 "state": "WAITING", **extra}
                for n, deadline, extra in [(1, 99, {}), (2, 100, {}),
@@ -7531,7 +7555,7 @@ def main():
                             else:
                                 raise AssertionError("negative control accepted missing re-cut dispatch")
                     if name == "script-results":
-                        import script_results as results
+                        results = _load_relocated_proof("script_results_proof")
                         with patch.object(results, "reconcile", return_value=[]):
                             try:
                                 evaluate()
@@ -7558,7 +7582,7 @@ def main():
                             else:
                                 raise AssertionError("negative control accepted excessive board reads")
                     if name == "board-integrity":
-                        import board_integrity as audit
+                        audit = _load_relocated_proof("board_integrity_proof")
                         with patch.object(audit, "defects", return_value=[]):
                             try:
                                 evaluate()
