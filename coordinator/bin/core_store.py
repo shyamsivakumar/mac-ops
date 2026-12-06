@@ -728,3 +728,114 @@ def gap_fields(card: Any, missing: str, looked: Any, topic: str | None = None) -
     card_text = str(card)
     return {"ticket": int(card_text) if card_text.isdigit() else None, "card": card_text, "missing": missing,
             "looked": looked, "topic": topic or " ".join(re.findall(r"[a-z0-9]+", missing.lower()))}
+
+
+ALARM_STATE_KEY, ALARM_OWNER_SESSION = "alarms", "t1j"
+ALARM_OWNER_IDS: re.Pattern[str] = re.compile(
+    r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch|partial-mac-ops-\d+-\d+"
+    r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest"
+    r"|learner-fast-speed|lane-fix-idle-.+|lane-repo-access-.+")
+ALARM_PRODUCER_OWNED: re.Pattern[str] = re.compile(
+    r"lane-gate-rounds-.+|prompt-merge-.+|lane-close-failed-.+|lane-merged-unreviewed-.+"
+    r"|merge-pass-stuck-.+|factory-watchdog|factory-zero-merge"
+    r"|factory-overnight-stall|recut-.+|proof-.+|overnight-selftest")
+ALARM_USAGE: str = (
+    "usage: alarms ack <alarm-id> <cause>   quiet that cause of that alarm for four hours\n"
+    "       alarms status                       show the alarm keys and until when they are quiet\n")
+
+def default_mute_path(root: str | Path | None = None) -> Path:
+    base: str | Path | None = os.environ.get("OVERNIGHT_ROOT") if root is None else root
+    if not base:
+        coord = os.environ.get("MAC_OPS_COORDINATOR_DIR")
+        base = (Path(coord) if coord else Path.home() / "Code" / "coordinator") / ".overnight"
+    return Path(base).expanduser() / "run" / "mute-state.json"
+def alarm_producer_owned(alarm_id: Any) -> bool:
+    return ALARM_PRODUCER_OWNED.fullmatch(str(alarm_id)) is not None
+def alarm_board_for(decisions: str | Path, alarm_id: Any) -> Path:
+    if not ALARM_OWNER_IDS.fullmatch(str(alarm_id)):
+        return Path(decisions)
+    return Path(os.environ.get("COORDINATOR_OWNER_BOARD") or Path(decisions).with_name("mac-ops-owner.json"))
+def alarm_with_owner(item: dict[str, Any] | None, owner: str = ALARM_OWNER_SESSION) -> dict[str, Any] | None:
+    if not item:
+        return item
+    return {**item, "owner": owner} if item.get("owner") in (None, "", "shyam") else {"owner": owner, **item}
+def parse_mute_state(text: str, state_key: str = ALARM_STATE_KEY) -> dict[str, Any]:
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        raise ValueError(f"the mute state is not readable: {error}") from error
+    state = data.get(state_key) if isinstance(data, dict) else None
+    return state if isinstance(state, dict) else {}
+def parse_alarm_board(raw: bytes | str) -> dict[str, Any] | None:
+    try:
+        board = json.loads(raw)
+    except ValueError:
+        return None
+    return board if isinstance(board, dict) and isinstance(board.get("items"), list) else None
+def board_has_alarm(board: Mapping[str, Any] | None, alarm_id: Any) -> bool:
+    return board is not None and any(isinstance(e, dict) and e.get("id") == alarm_id for e in board["items"])
+def change_alarm_board(
+    board: dict[str, Any], alarm_id: Any, action: str, item: dict[str, Any] | None, now: dt.datetime | None = None,
+) -> tuple[dict[str, Any], bool]:
+    kept = [e for e in board["items"] if not (isinstance(e, dict) and e.get("id") == alarm_id)]
+    if action == "raise" and item is not None:
+        kept.append(item)
+    changed, board["items"], board["updated"] = kept != board["items"], kept, alarm_stamp(now)
+    return board, changed
+def alarm_shape(entry: Mapping[str, Any] | None) -> tuple[Any, str] | None:
+    return None if entry is None else (entry.get("group"), cause_of(entry.get("cause") or entry.get("title")))
+def alarm_board_event(
+    board: Mapping[str, Any], alarm_id: Any, action: str, item: Mapping[str, Any] | None, suppressed: Iterable[str] = (),
+) -> tuple[Any, ...] | None:
+    quiet = frozenset(suppressed)
+    held = next((e for e in board["items"] if isinstance(e, dict) and e.get("id") == alarm_id), None)
+    if action == "raise" and item is not None:
+        if "raise" not in quiet and (held is None or (alarm_id == "factory-watchdog" and alarm_causes(item) - alarm_causes(held))):
+            return ("alarm_raised", item.get("group"))
+        return None
+    return None if action == "migrate" or held is None or "remove" in quiet else ("alarm_withdrawn", held.get("group"), "healed")
+def alarm_journal_fields(path: str | Path, alarm_id: Any, event: tuple[Any, ...]) -> dict[str, Any]:
+    fields: dict[str, Any] = {"alarm": alarm_id, "board": str(path), "group": event[1]}
+    if event[0] == "alarm_withdrawn":
+        reason = event[2] if len(event) > 2 else "healed"
+        fields.update(healed=(reason == "healed"), reason=reason)
+    return fields
+def split_reconcile_active(active: Any, managed: Any = None) -> tuple[dict[Any, dict[str, Any]], set[Any]] | str:
+    if not isinstance(active, dict) or isinstance(managed, (str, bytes)):
+        return "alarms: invalid reconcile input"
+    to_raise = {aid: {**item, "id": aid} for aid, item in active.items() if isinstance(item, dict)}
+    to_heal = {aid for aid, item in active.items() if item is None}
+    return (to_raise, to_heal) if len(to_raise) + len(to_heal) == len(active) else "alarms: invalid active alarm item"
+def plan_reconcile_ops(
+    to_raise: Mapping[Any, dict[str, Any]], to_heal: Iterable[Any], managed: Any = None, boards: Iterable[Mapping[str, Any]] = (),
+) -> list[tuple[Any, str, dict[str, Any] | None]]:
+    heal = set(to_heal)
+    if callable(managed):
+        for board in boards:
+            heal.update(e.get("id") for e in board["items"] if isinstance(e, dict) and e.get("id") and managed(e["id"]) and e["id"] not in to_raise)
+    elif managed is not None:
+        heal.update(aid for aid in managed if aid not in to_raise)
+    return [(a, "remove", None) for a in sorted(heal)] + [(a, "raise", i) for a, i in to_raise.items()]
+def alarm_suppress_actions(action: str, already_paged: bool) -> tuple[str, ...]:
+    return ("remove",) if action == "quiet" else (("raise",) if action == "raise" and already_paged else ())
+def update_published_alarm_state(
+    state: Any, alarm_id: Any, key: str, action: str, result: Any, already_paged: bool,
+    raised_ids: Iterable[Any], healed_ids: Iterable[Any], now: dt.datetime | None = None,
+) -> bool:
+    healed, raised_set = set(healed_ids), set(raised_ids)
+    if not (isinstance(state, dict) and result != "failed" and (
+        alarm_id in healed or (key in state and (alarm_id in raised_set or (alarm_id == "factory-watchdog" and already_paged and action == "raise")))
+    )):
+        return False
+    if alarm_id in healed:
+        clear_alarm_raised(state, alarm_id)
+    else:
+        for k, r in state.items():
+            if alarm_id == "factory-watchdog" and k != key and k.startswith("factory-watchdog|") and isinstance(r, dict):
+                r.pop("paged", None)
+        state[key]["paged"] = state[key].get("paged") or alarm_stamp(now)
+    return True
+def format_alarm_status(state: Mapping[str, Any]) -> list[str]:
+    if not state:
+        return ["alarms: no alarm key is recorded"]
+    return [f"{k}\n  cause: {r.get('cause', '')}\n  quiet until: {r.get('until') or 'not acknowledged'}" for k in sorted(state) for r in (mute_entry(state, k),)]

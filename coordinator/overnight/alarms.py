@@ -39,11 +39,9 @@ concurrent acknowledgement and take that acknowledgement with it.
 """
 
 import contextlib
-import datetime as dt
 import fcntl
 import json
 import os
-import re
 import sys
 import threading
 from pathlib import Path
@@ -60,7 +58,8 @@ else:
 
 MUTE_SECONDS, VOLATILE, VOLATILE_TICKS = core_store.MUTE_SECONDS, core_store.VOLATILE, core_store.VOLATILE_TICKS
 DECISIONS_PATH = os.environ.get("COORDINATOR_DECISIONS", "/Users/shyamsivakumar/Code/coordinator/decisions.json")
-STATE_KEY = "alarms"
+STATE_KEY, OWNER_SESSION, USAGE = core_store.ALARM_STATE_KEY, core_store.ALARM_OWNER_SESSION, core_store.ALARM_USAGE
+OWNER_IDS, PRODUCER_OWNED = core_store.ALARM_OWNER_IDS, core_store.ALARM_PRODUCER_OWNED
 _STATE = threading.local()
 stamp, moment = core_store.alarm_stamp, core_store.alarm_moment
 cause_of, key_of, _alarm_causes = core_store.cause_of, core_store.key_of, core_store.alarm_causes
@@ -68,15 +67,8 @@ acked_at, merge = core_store.acked_at, core_store.merge_mute_state
 entry, until, muted = core_store.mute_entry, core_store.mute_until, core_store.alarm_muted
 acknowledge, raised = core_store.acknowledge_alarm, core_store.mark_alarm_raised
 gone, decide, _is_paged = core_store.clear_alarm_raised, core_store.decide_alarm, core_store.alarm_is_paged
-
-
-def default_mute_path(root=None):
-    if root is None:
-        root = os.environ.get("OVERNIGHT_ROOT")
-    if not root:
-        coordinator = os.environ.get("MAC_OPS_COORDINATOR_DIR")
-        root = (Path(coordinator) if coordinator else Path.home() / "Code" / "coordinator") / ".overnight"
-    return Path(root).expanduser() / "run" / "mute-state.json"
+default_mute_path, producer_owned = core_store.default_mute_path, core_store.alarm_producer_owned
+board_for, change_board, alarm_shape = core_store.alarm_board_for, core_store.change_alarm_board, core_store.alarm_shape
 
 
 MUTE_PATH = os.environ.get("OVERNIGHT_MUTE_STATE") or str(default_mute_path())
@@ -111,16 +103,7 @@ def load_state():
         text = state_path().read_text()
     except FileNotFoundError:
         return {}
-    try:
-        data = json.loads(text)
-    except ValueError as error:
-        # A damaged file is not an empty state: reading it as empty would
-        # let the next alarm overwrite it with its own key, and the
-        # acknowledgements the file still holds would be lost. The file
-        # is kept as it is, and the alarm is published as unchecked.
-        raise ValueError(f"the mute state is not readable: {error}") from error
-    state = data.get(STATE_KEY) if isinstance(data, dict) else None
-    return state if isinstance(state, dict) else {}
+    return core_store.parse_mute_state(text, STATE_KEY)
 
 
 def take_lock(path=None):
@@ -191,40 +174,9 @@ def board_update(target, alarm_id, action, item=None, attempts=5, create=False):
     return "failed"
 
 
-OWNER_IDS = re.compile(
-    r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch|partial-mac-ops-\d+-\d+"
-    r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest"
-    r"|learner-fast-speed|lane-fix-idle-.+|lane-repo-access-.+")
-
-
-OWNER_SESSION = "t1j"
-
-
-PRODUCER_OWNED = re.compile(
-    r"lane-gate-rounds-.+|prompt-merge-.+|lane-close-failed-.+|lane-merged-unreviewed-.+"
-    r"|merge-pass-stuck-.+|factory-watchdog|factory-zero-merge"
-    r"|factory-overnight-stall|recut-.+|proof-.+|overnight-selftest")
-
-
-def producer_owned(alarm_id):
-    return PRODUCER_OWNED.fullmatch(str(alarm_id)) is not None
-
-
-def board_for(decisions, alarm_id):
-    """The board file an item id belongs to.
-
-    The mac-ops tooling alarms go to the mac-ops owner's board, which sits
-    beside the decisions board unless COORDINATOR_OWNER_BOARD moves it.
-    Every other id stays on the decisions board."""
-    if not OWNER_IDS.fullmatch(str(alarm_id)):
-        return Path(decisions)
-    return Path(os.environ.get("COORDINATOR_OWNER_BOARD")
-                or Path(decisions).with_name("mac-ops-owner.json"))
-
-
 def _has_alarm(path, alarm_id):
     _, board = read_board(Path(path))
-    return board is not None and any(isinstance(e, dict) and e.get("id") == alarm_id for e in board["items"])
+    return core_store.board_has_alarm(board, alarm_id)
 
 
 @contextlib.contextmanager
@@ -250,8 +202,7 @@ def route_update(decisions, alarm_id, action, item=None):
     target = board_for(decisions, alarm_id)
     if target == Path(decisions):
         return board_update(decisions, alarm_id, action, item)
-    owned = ({**item, "owner": OWNER_SESSION} if item.get("owner") in (None, "", "shyam")
-             else {"owner": OWNER_SESSION, **item}) if item else item
+    owned = core_store.alarm_with_owner(item, OWNER_SESSION)
     on_target = action != "raise" and _has_alarm(target, alarm_id)
     with _track(("raise",) if action == "raise" and _has_alarm(decisions, alarm_id) else ()):
         if board_update(target, alarm_id, action, owned, create=True) != "wrote":
@@ -275,8 +226,7 @@ def clear_stale(decisions, alarm_id, attempts=5, action="remove"):
             _, board = read_board(path)
             if board is None:
                 return "wrote" if not path.exists() else (_log_unreadable(path) or "failed")
-            if not any(
-                    isinstance(e, dict) and e.get("id") == alarm_id for e in board["items"]):
+            if not core_store.board_has_alarm(board, alarm_id):
                 return "wrote"
             result = swap_alarm(path, alarm_id, action, None)
             if result != "retry":
@@ -311,62 +261,22 @@ def read_board(path):
         before = path.read_bytes()
     except OSError:
         return b"", None
-    try:
-        board = json.loads(before)
-    except ValueError:
-        return before, None
-    if not isinstance(board, dict) or not isinstance(board.get("items"), list):
-        return before, None
-    return before, board
-
-
-def change_board(board, alarm_id, action, item):
-    """Return the board with the one alarm set, and True when it changed."""
-    kept = [
-        entry
-        for entry in board["items"]
-        if not (isinstance(entry, dict) and entry.get("id") == alarm_id)
-    ]
-    if action == "raise" and item is not None:
-        kept.append(item)
-    changed = kept != board["items"]
-    board["items"] = kept
-    board["updated"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return board, changed
-
-
-def alarm_shape(entry):
-    if entry is None:
-        return None
-    return entry.get("group"), cause_of(entry.get("cause") or entry.get("title"))
+    return before, core_store.parse_alarm_board(before)
 
 
 def alarm_event(board, alarm_id, action, item):
     suppressed = getattr(_STATE, "suppress_actions", None) or frozenset()
-    held = next((e for e in board["items"]
-                 if isinstance(e, dict) and e.get("id") == alarm_id), None)
-    if action == "raise" and item is not None:
-        if "raise" in suppressed:
-            return None
-        if held is None or (alarm_id == "factory-watchdog" and _alarm_causes(item) - _alarm_causes(held)):
-            return ("alarm_raised", item.get("group"))
-        return None
-    if action == "migrate" or held is None or "remove" in suppressed:
-        return None
-    return ("alarm_withdrawn", held.get("group"), "healed")
+    return core_store.alarm_board_event(board, alarm_id, action, item, suppressed)
 
 
 def journal_alarm(path, alarm_id, event):
     if event is None:
         return
-    fields = {"alarm": alarm_id, "board": str(path), "group": event[1]}
+    fields = core_store.alarm_journal_fields(path, alarm_id, event)
     if event[0] == "alarm_raised" and getattr(_STATE, "raised_ids", None) is not None:
         _STATE.raised_ids.add(alarm_id)
-    if event[0] == "alarm_withdrawn":
-        reason = event[2] if len(event) > 2 else "healed"
-        fields.update(healed=(reason == "healed"), reason=reason)
-        if getattr(_STATE, "healed_ids", None) is not None:
-            _STATE.healed_ids.add(alarm_id)
+    if event[0] == "alarm_withdrawn" and getattr(_STATE, "healed_ids", None) is not None:
+        _STATE.healed_ids.add(alarm_id)
     journal.emit(event[0], "alarms", **fields)
 
 
@@ -411,11 +321,7 @@ def swap_alarm(path, alarm_id, action, item):
         _, after = read_board(path)
         if after is None:
             return "failed"
-        present = [
-            entry for entry in after["items"]
-            if isinstance(entry, dict) and entry.get("id") == alarm_id
-        ]
-        if action == "raise" and not present:
+        if action == "raise" and not core_store.board_has_alarm(after, alarm_id):
             return "retry"
         journal_alarm(path, alarm_id, event)
         return "wrote"
@@ -425,15 +331,12 @@ def swap_alarm(path, alarm_id, action, item):
 
 def reconcile(decisions, active, managed=None):
     """Sync one pass of active alarms: raise once while open, heal on clear."""
-    if not isinstance(active, dict) or isinstance(managed, (str, bytes)):
-        sys.stderr.write("alarms: invalid reconcile input\n")
+    split = core_store.split_reconcile_active(active, managed)
+    if isinstance(split, str):
+        sys.stderr.write(f"{split}\n")
         return "failed"
-    to_raise = {aid: {**item, "id": aid} for aid, item in active.items() if isinstance(item, dict)}
-    to_heal = {aid for aid, item in active.items() if item is None}
-    if len(to_raise) + len(to_heal) != len(active):
-        sys.stderr.write("alarms: invalid active alarm item\n")
-        return "failed"
-    ok = True
+    to_raise, to_heal = split
+    ok, boards = True, []
     if callable(managed):
         for path in dict.fromkeys((Path(decisions), board_for(decisions, "x-MO-0"))):
             _, board = read_board(path)
@@ -442,11 +345,8 @@ def reconcile(decisions, active, managed=None):
                     _log_unreadable(path)
                     ok = False
                 continue
-            to_heal.update(e.get("id") for e in board["items"]
-                           if isinstance(e, dict) and e.get("id") and managed(e["id"]) and e["id"] not in to_raise)
-    elif managed is not None:
-        to_heal.update(aid for aid in managed if aid not in to_raise)
-    for aid, act, item in [(a, "remove", None) for a in sorted(to_heal)] + [(a, "raise", i) for a, i in to_raise.items()]:
+            boards.append(board)
+    for aid, act, item in core_store.plan_reconcile_ops(to_raise, to_heal, managed, boards):
         ok = (route_update(decisions, aid, act, item) == "wrote") and ok
     return "wrote" if ok else "failed"
 
@@ -534,11 +434,6 @@ def save_state(state):
         return False
 
 
-USAGE = """usage: alarms ack <alarm-id> <cause>   quiet that cause of that alarm for four hours
-       alarms status                       show the alarm keys and until when they are quiet
-"""
-
-
 def decide_and_publish(alarm_id, cause, publish):
     """Decide what to do with one alarm and publish it, under the lock.
 
@@ -579,21 +474,14 @@ def decide_and_publish(alarm_id, cause, publish):
             # one.
         except (OSError, ValueError):
             action = "unchecked"
-        suppress = ("remove",) if action == "quiet" else (("raise",) if action == "raise" and already_paged else ())
+        suppress = core_store.alarm_suppress_actions(action, already_paged)
         raised_ids, healed_ids = set(), set()
         with _track(suppress, raised_ids=raised_ids, healed_ids=healed_ids):
             try:
                 result = publish(action) or action
             except OSError:
                 return "failed"
-        if isinstance(state, dict) and result != "failed" and (alarm_id in healed_ids or (key in state and (alarm_id in raised_ids or (alarm_id == "factory-watchdog" and already_paged and action == "raise")))):
-            if alarm_id in healed_ids:
-                gone(state, alarm_id)
-            else:
-                for k, r in state.items():
-                    if alarm_id == "factory-watchdog" and k != key and k.startswith("factory-watchdog|") and isinstance(r, dict):
-                        r.pop("paged", None)
-                state[key]["paged"] = state[key].get("paged") or stamp()
+        if core_store.update_published_alarm_state(state, alarm_id, key, action, result, already_paged, raised_ids, healed_ids):
             write_state(merge(load_state(), state))
         return result
     finally:
@@ -659,13 +547,8 @@ def main(argv):
             # The caller has to know that.
             sys.stderr.write(f"alarms: the mute state could not be read: {error}\n")
             return 3
-        if not state:
-            print("alarms: no alarm key is recorded")
-            return 0
-        for key in sorted(state):
-            record = entry(state, key)
-            until = record.get("until") or "not acknowledged"
-            print(f"{key}\n  cause: {record.get('cause', '')}\n  quiet until: {until}")
+        for line in core_store.format_alarm_status(state):
+            print(line)
         return 0
     if len(argv) != 3 or argv[0] != "ack":
         sys.stderr.write(USAGE)
