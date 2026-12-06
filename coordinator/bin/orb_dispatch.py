@@ -176,12 +176,36 @@ def transcript(thread_id, cwd=None, timeout=120):
     if not isinstance(thread_id, str) or not thread_id.strip():
         raise OrbError("a transcript needs a thread id")
     try:
-        text = final_text(json.loads(_run(["threads", "export", thread_id.strip()], cwd, timeout)))
+        export = json.loads(_run(["threads", "export", thread_id.strip()], cwd, timeout))
+        text = final_text(export)
     except ValueError:
         raise OrbError(f"{thread_id}: the thread export was not JSON") from None
+    if not text and (stale := stale_export(export)):
+        # A thread with no final reply that has not moved for STALE_THREAD_SECONDS is over: it never started or it
+        # stopped without a final message. Reporting `running` forever held builder slots for days (2026-12-06:
+        # JAR#85, TNR#169, AT#714 never started; AT#761 stopped on 12-05) and nothing reaped them.
+        return {"state": "failed", "text": f"error: runner thread {stale}; no final reply"}
     status, result, matched = core_runner.classify_transcript_text(text, rate_limit_re=RATE_LIMIT)
     if status == "rate_limited": raise RateLimited(f"{thread_id} was rate limited: {matched}")
     return result
+
+STALE_THREAD_SECONDS = 1800
+
+
+def stale_export(export, now=None):
+    """Why an exported thread with no final reply is over, or None while it may still be working."""
+    if not isinstance(export, dict) or not isinstance(export.get("messages"), list):
+        return None
+    try:
+        updated = datetime.fromisoformat(str(export.get("updatedAt")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    idle = (time.time() if now is None else now) - updated
+    if idle < STALE_THREAD_SECONDS:
+        return None
+    replies = sum(1 for m in export["messages"] if isinstance(m, dict) and m.get("role") == "assistant")
+    return f"{'never started' if not replies else 'stopped'} (no activity for {int(idle // 60)} min)"
+
 
 def verdict(text): return core_runner.parse_verdict_lines(text, pattern=VERDICT_LINE)
 
