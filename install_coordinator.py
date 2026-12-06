@@ -13,6 +13,7 @@ import os
 import plistlib
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -232,7 +233,6 @@ V2_RETIRED_JOBS: tuple[str, ...] = (
     "dev.coordinator.overnight", "dev.coordinator.spend", "dev.coordinator.tick",
     "dev.coordinator.turncap",
 )
-DRIVE_PATTERN = r"[Pp]ython[0-9.]* .*/drive\.py( --[A-Za-z0-9_=-]+)*$"
 
 
 def plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
@@ -659,7 +659,7 @@ def job_loaded(label: str) -> bool:
     return run_status(["launchctl", "list", label]) == 0
 
 
-def retire_jobs(home: Path, labels: tuple[str, ...] = RETIRED_JOBS, *, include_loaded: bool = False) -> list[str]:
+def retire_jobs(home: Path) -> list[str]:
     """Unload the retired jobs and remove the installed copy of their plists.
 
     The running job is only unloaded for the real home: a temporary home (a
@@ -671,10 +671,9 @@ def retire_jobs(home: Path, labels: tuple[str, ...] = RETIRED_JOBS, *, include_l
     cannot be unloaded must be said out loud, not hidden."""
     notes: list[str] = []
     live = home == Path.home()
-    for label in labels:
+    for label in RETIRED_JOBS:
         plist = retired_plist(label, home)
-        has_plist = plist.is_file()
-        if not has_plist and not (include_loaded and live and job_loaded(label)):
+        if not plist.is_file():
             continue
         if not live:
             notes.append(
@@ -693,13 +692,12 @@ def retire_jobs(home: Path, labels: tuple[str, ...] = RETIRED_JOBS, *, include_l
                 )
             else:
                 notes.append(f"The retired job {label} was not loaded.")
-        if has_plist:
-            try:
-                plist.unlink()
-            except OSError as exc:
-                notes.append(f"Could not remove {plist}: {exc}")
-                continue
-            notes.append(f"Removed the retired job's plist {plist}.")
+        try:
+            plist.unlink()
+        except OSError as exc:
+            notes.append(f"Could not remove {plist}: {exc}")
+            continue
+        notes.append(f"Removed the retired job's plist {plist}.")
     return notes
 
 
@@ -1805,13 +1803,6 @@ def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL) -> list[tu
 def v2_changes(checkout: Path, home: Path, *, interval: int = V2_TICK_INTERVAL) -> list[tuple[Path, bytes, int]]:
     wanted = [(target, src.read_bytes(), mode) for src, target, mode in v2_plan(checkout, home)]
     wanted += [(target, data, 0o644) for data, target in render_v2_plists(home, interval=interval)]
-    tickets = home / ".coordinator/tickets.json"
-    live_tickets = read_regular(tickets)
-    default_tickets = checkout / "coordinator/config/tickets.json"
-    if live_tickets is not None and default_tickets.is_file():
-        rendered = render_live_tickets(live_tickets[0], default_tickets.read_bytes())
-        if rendered is not None:
-            wanted.append((tickets, rendered, stat.S_IMODE(live_tickets[1].st_mode)))
     pending = []
     for target, data, mode in wanted:
         current = read_regular(target, home)
@@ -1820,32 +1811,209 @@ def v2_changes(checkout: Path, home: Path, *, interval: int = V2_TICK_INTERVAL) 
     return pending
 
 
-def drive_pids() -> list[int]:
-    """Return PIDs of running legacy drive.py loops."""
-    output = run_quiet(["pgrep", "-fl", DRIVE_PATTERN])
+def _seed_if_missing(target: Path, data: bytes, mode: int, backups: Path) -> bool:
+    """Atomically create target only when absent so concurrent writers are never overwritten."""
+    with safe_parent(target, create=True) as parent:
+        name = f".mac-ops-seed-{uuid.uuid4().hex}"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fchmod(stream.fileno(), mode)
+                os.fsync(stream.fileno())
+            try:
+                os.link(name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+            except FileExistsError:
+                return False
+            manifest_path = backups / "manifest.json"
+            saved = read_regular(manifest_path)
+            manifest = json.loads(saved[0]) if saved is not None else {"version": 1, "files": []}
+            if not any(entry["path"] == str(target) for entry in manifest["files"]):
+                manifest["files"].append({"path": str(target), "backup": None})
+                atomic_write(manifest_path, json.dumps(manifest, indent=2).encode(), 0o600)
+            return True
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent)
+
+
+def drive_targets(home: Path, coordinator: Path | None = None) -> set[str]:
+    """Return the exact script paths belonging to this coordinator's legacy drive.py."""
+    coord = coordinator or coordinator_dir(home)
+    script = coord / "drive.py"
+    return {str(script), str(script.resolve())}
+
+
+def _is_drive_argv(args: str, target_paths: set[str]) -> bool:
+    try:
+        argv = shlex.split(args)
+    except ValueError:
+        argv = args.split()
+    if len(argv) < 2 or not Path(argv[0]).name.lower().startswith("python"):
+        return False
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in ("-c", "-m", "-"):
+            return False
+        if tok == "--":
+            idx += 1
+            break
+        if tok in ("-W", "-X"):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(argv):
+        return False
+    script = argv[idx]
+    if script in target_paths:
+        return True
+    try:
+        return str(Path(script).resolve()) in target_paths
+    except OSError:
+        return False
+
+
+def _pid_matches_drive(pid: int, target_paths: set[str]) -> bool:
+    output = run_quiet(["ps", "-p", str(pid), "-o", "args="])
+    if not output:
+        return False
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return bool(lines) and _is_drive_argv(lines[0], target_paths)
+
+
+def drive_pids(home: Path | None = None, coordinator: Path | None = None) -> list[int]:
+    """Return PIDs of running legacy drive.py processes matching the exact coordinator path."""
+    home = home or Path.home()
+    targets = drive_targets(home, coordinator)
+    output = run_quiet(["ps", "-eo", "pid=,args="])
     if output is None:
         return []
     me = os.getpid()
-    return [pid for pid in monitor_pids(output) if pid != me]
+    pids: list[int] = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid != me and _is_drive_argv(parts[1], targets):
+            pids.append(pid)
+    return pids
 
 
-def stop_drive_processes(home: Path) -> list[str]:
-    """Stop running legacy drive.py processes on the real home during v2 cutover."""
-    pids = drive_pids()
+def stop_drive_processes(
+    home: Path, coordinator: Path | None = None, *, timeout: float = 5.0
+) -> tuple[list[str], list[int]]:
+    """Revalidate and stop legacy drive.py processes on real home with bounded exit verification."""
+    pids = drive_pids(home, coordinator)
     if not pids:
-        return []
+        return [], []
     if not is_real_home(home):
-        return [f"Left drive.py pid {pid} alone: this is not the real home." for pid in pids]
+        return [f"Left drive.py pid {pid} alone: this is not the real home." for pid in pids], []
+    targets = drive_targets(home, coordinator)
     notes: list[str] = []
+    signaled: list[int] = []
     for pid in pids:
+        if not _pid_matches_drive(pid, targets):
+            notes.append(f"Skipped pid {pid}: process no longer matches legacy drive.py.")
+            continue
         try:
             os.kill(pid, signal.SIGTERM)
-            notes.append(f"Stopped legacy drive.py pid {pid}.")
+            signaled.append(pid)
+            notes.append(f"Signaled legacy drive.py pid {pid}.")
         except ProcessLookupError:
             notes.append(f"Legacy drive.py pid {pid} already exited.")
         except OSError as exc:
             notes.append(f"Could not stop legacy drive.py pid {pid}: {exc}")
-    return notes
+            signaled.append(pid)
+    deadline = time.monotonic() + timeout
+    remaining = list(signaled)
+    while remaining:
+        remaining = [pid for pid in remaining if _pid_matches_drive(pid, targets)]
+        if not remaining or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    for pid in remaining:
+        notes.append(f"Legacy drive.py pid {pid} is still running after SIGTERM.")
+    return notes, remaining
+
+
+def retire_v2_legacy_jobs(
+    home: Path, labels: tuple[str, ...], *, timeout: float = 5.0
+) -> tuple[list[str], list[str], list[tuple[str, Path, bytes | None, bool]]]:
+    """Unload legacy coordinator jobs for v2 cutover; keep plist if bootout fails."""
+    notes: list[str] = []
+    still_loaded: list[str] = []
+    retired_records: list[tuple[str, Path, bytes | None, bool]] = []
+    live = is_real_home(home)
+    uid = os.getuid()
+    for label in labels:
+        plist = retired_plist(label, home)
+        has_plist = plist.is_file()
+        was_loaded = live and job_loaded(label)
+        if not has_plist and not was_loaded:
+            continue
+        plist_bytes = plist.read_bytes() if has_plist else None
+        if not live:
+            notes.append(f"Removed {plist}. The running job was left alone: this is not the real home.")
+        elif was_loaded:
+            code = run_status(["launchctl", "bootout", f"gui/{uid}/{label}"])
+            released = job_released(label, uid, timeout) if code == 0 else not job_loaded(label)
+            if not released or job_loaded(label):
+                notes.append(
+                    f"The retired job {label} is still loaded: launchctl "
+                    f"bootout gui/{uid}/{label} did not unload it; preserved {plist}."
+                )
+                still_loaded.append(label)
+                continue
+            notes.append(f"Unloaded the retired job {label}.")
+        else:
+            notes.append(f"The retired job {label} was not loaded.")
+        if has_plist:
+            try:
+                plist.unlink()
+            except OSError as exc:
+                notes.append(f"Could not remove {plist}: {exc}")
+                still_loaded.append(label)
+                continue
+            notes.append(f"Removed the retired job's plist {plist}.")
+        retired_records.append((label, plist, plist_bytes, was_loaded))
+    return notes, still_loaded, retired_records
+
+
+def _rollback_v2_handoff(
+    home: Path,
+    backups: Path | None,
+    retired_records: list[tuple[str, Path, bytes | None, bool]],
+) -> list[str]:
+    errors: list[str] = []
+    live = is_real_home(home)
+    uid = os.getuid()
+    if live and job_loaded(V2_TICK_JOB):
+        code = run_status(["launchctl", "bootout", f"gui/{uid}/{V2_TICK_JOB}"])
+        if code != 0 and job_loaded(V2_TICK_JOB):
+            errors.append(f"could not unload {V2_TICK_JOB}")
+    for label, plist, plist_bytes, was_loaded in reversed(retired_records):
+        if plist_bytes is not None:
+            try:
+                atomic_write(plist, plist_bytes, 0o644)
+            except (OSError, ValueError) as exc:
+                errors.append(f"restore {plist}: {exc}")
+                continue
+        if live and was_loaded and plist.is_file():
+            code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist)])
+            if code != 0 and not job_loaded(label):
+                errors.append(f"re-bootstrap {label}: {err}")
+    if backups is not None:
+        try:
+            restore_files(backups)
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append(str(exc))
+    return errors
 
 
 def v2_smoke_checks(home: Path) -> list[dict]:
@@ -1907,6 +2075,7 @@ def install_v2(
     dry_run: bool,
     home: Path | None = None,
     *,
+    coordinator: Path | None = None,
     revive_disabled: str | None = None,
     interval: int = V2_TICK_INTERVAL,
 ) -> None:
@@ -1914,8 +2083,8 @@ def install_v2(
     source_sha = require_main_source(checkout, dry_run=dry_run)
     require_real_home()
     home = home or Path.home()
+    coordinator = coordinator or coordinator_dir(home)
     tickets = home / ".coordinator/tickets.json"
-    initial_tickets = read_regular(tickets)
     pending = v2_changes(checkout, home, interval=interval)
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
@@ -1928,17 +2097,9 @@ def install_v2(
     holds = _load_job_holds(home)
     changed_jobs = changed_launchd_jobs(pending)
     changed_plists = {target for _, target in changed_jobs}
-
-    def finish_jobs() -> None:
-        job_plan = converge_jobs(home, holds, jobs, changed_plists, revive_disabled=revive_disabled)
-        for note in reload_jobs(home, [(label, target) for label, target in changed_jobs
-                                       if job_plan is None or label not in jobs]):
-            print(note)
-        if job_plan and job_plan["would_flag"]:
-            raise RuntimeError("Disabled coordinator jobs require --revive-disabled")
+    preflight = converge_jobs(home, holds, jobs, changed_plists, dry_run=True, revive_disabled=revive_disabled)
 
     if dry_run:
-        job_plan = converge_jobs(home, holds, jobs, changed_plists, dry_run=True, revive_disabled=revive_disabled)
         would_retire = [str(p) for label in retired if (p := retired_plist(label, home)).is_file()]
         print(json.dumps({
             "action": "coordinator-v2",
@@ -1946,31 +2107,56 @@ def install_v2(
             "would_write": [str(t) for t, _, _ in pending],
             "would_retire": would_retire,
             "retired_jobs": list(retired),
-            "would_stop_drive": drive_pids() if is_real_home(home) else [],
-            "would_reload": (job_plan or {}).get("would_reload", []),
-            "would_load": (job_plan or {}).get("would_load", []),
-            "would_flag": (job_plan or {}).get("would_flag", []),
+            "would_stop_drive": drive_pids(home, coordinator) if is_real_home(home) else [],
+            "would_reload": (preflight or {}).get("would_reload", []),
+            "would_load": (preflight or {}).get("would_load", []),
+            "would_flag": (preflight or {}).get("would_flag", []),
         }, indent=2))
         return
+
+    if V2_TICK_JOB in holds:
+        raise RuntimeError(f"Cannot cut over to {V2_TICK_JOB}: job is held ({holds[V2_TICK_JOB]['reason']})")
+    if preflight and preflight["would_flag"]:
+        raise RuntimeError("Disabled coordinator jobs require --revive-disabled")
 
     created, _refused = ensure_log_dirs(log_dirs(rendered), home)
     for directory in created:
         print(f"Created log directory: {directory}")
-    if pending:
-        transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
-        backups = state / "coordinator-backups" / transaction
-        with safe_parent(backups / "manifest.json", create=True):
-            pass
-        print(f"Backup transaction: {backups}", flush=True)
-        try:
+    backups: Path | None = None
+    retired_records: list[tuple[str, Path, bytes | None, bool]] = []
+    written: list[str] = []
+    try:
+        if pending:
+            transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
+            backups = state / "coordinator-backups" / transaction
+            with safe_parent(backups / "manifest.json", create=True):
+                pass
+            print(f"Backup transaction: {backups}", flush=True)
             for target, data, mode in pending:
                 if target == tickets:
-                    current_tickets = read_regular(tickets)
-                    initial_data = initial_tickets[0] if initial_tickets is not None else None
-                    current_data = current_tickets[0] if current_tickets is not None else None
-                    if current_data != initial_data:
-                        raise RuntimeError("tickets.json changed during install. Run install again.")
-                write(target, data, mode, backups)
+                    if _seed_if_missing(target, data, mode, backups):
+                        written.append(str(target))
+                else:
+                    write(target, data, mode, backups)
+                    written.append(str(target))
+        require_v2_healthy(home)
+        retire_notes, still_loaded, retired_records = retire_v2_legacy_jobs(home, retired)
+        for note in retire_notes:
+            print(note)
+        if still_loaded:
+            raise RuntimeError("Legacy coordinator jobs still loaded: " + ", ".join(still_loaded))
+        drive_notes, still_drive = stop_drive_processes(home, coordinator)
+        for note in drive_notes:
+            print(note)
+        if still_drive:
+            raise RuntimeError(f"Legacy drive.py processes still running: {still_drive}")
+        job_plan = converge_jobs(home, holds, jobs, changed_plists, revive_disabled=revive_disabled)
+        for note in reload_jobs(home, [(label, target) for label, target in changed_jobs
+                                       if job_plan is None or label not in jobs]):
+            print(note)
+        if job_plan and job_plan["would_flag"]:
+            raise RuntimeError("Disabled coordinator jobs require --revive-disabled")
+        if backups is not None or read_regular(receipt_target) is None:
             receipt = {
                 "harness": "v2",
                 "v2_job": V2_TICK_JOB,
@@ -1978,38 +2164,36 @@ def install_v2(
                 "checkout": str(checkout),
                 "source_sha": source_sha,
                 "installed_at": time.time(),
-                "written": [str(t) for t, _, _ in pending],
-                "backups": str(backups),
+                "written": written,
+                "backups": str(backups) if backups is not None else None,
             }
-            write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
-            require_v2_healthy(home)
-        except (OSError, ValueError, RuntimeError) as exc:
-            try:
-                restore_files(backups)
-            except (OSError, ValueError, RuntimeError) as rb_exc:
-                raise RuntimeError(f"{exc}; rollback incomplete: {rb_exc}") from exc
-            raise RuntimeError(f"{exc}; replaced files rolled back") from exc
-        print(f"Wrote {len(pending)} v2 coordinator files. Backups: {backups}")
+            if backups is not None:
+                write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
+            else:
+                atomic_write(receipt_target, json.dumps(receipt).encode(), 0o600)
+    except (OSError, ValueError, RuntimeError) as exc:
+        rb_errors = _rollback_v2_handoff(home, backups, retired_records)
+        if rb_errors:
+            raise RuntimeError(f"{exc}; rollback incomplete: {'; '.join(rb_errors)}") from exc
+        raise RuntimeError(f"{exc}; replaced files rolled back") from exc
+    if backups is not None:
+        print(f"Wrote {len(written)} v2 coordinator files. Backups: {backups}")
     else:
-        require_v2_healthy(home)
         print("Wrote 0 v2 coordinator files. Already in sync and healthy.")
-    for note in retire_jobs(home, labels=retired, include_loaded=True):
-        print(note)
-    for note in stop_drive_processes(home):
-        print(note)
-    finish_jobs()
 
 
 def verify_v2(
     checkout: Path,
     home: Path | None = None,
     *,
+    coordinator: Path | None = None,
     main_ref: str = "refs/remotes/origin/main",
     fetch: bool = True,
     interval: int = V2_TICK_INTERVAL,
 ) -> dict:
     """Verify Harness v2 files against origin/main and confirm only dev.coordinator.v2.tick runs."""
     home = home or Path.home()
+    coordinator = coordinator or coordinator_dir(home)
 
     def git(*args: str) -> str:
         return subprocess.check_output(
@@ -2070,13 +2254,14 @@ def verify_v2(
         }
         for label in labels
     }
+    leftover_plists = sorted(str(p) for label in retired if (p := retired_plist(label, home)).is_file())
     bad_labels = [
         label for label, job in jobs.items()
         if jobs_error is not None
-        or (job["loaded"] if job["retired"] else not job["held"] and (not job["loaded"] or job["disabled"]))
+        or (job["loaded"] if job["retired"] else (not job["loaded"] or job["disabled"] or job["held"]))
     ]
-    running_drive = drive_pids() if is_real_home(home) else []
-    jobs_ok = jobs_error is None and not bad_labels and not running_drive
+    running_drive = drive_pids(home, coordinator) if is_real_home(home) else []
+    jobs_ok = jobs_error is None and not bad_labels and not leftover_plists and not running_drive
     files_match = not differ
     matched = files_match and checkout_sha == main_sha and jobs_ok
     target = home / ".local/state/mac-ops" / RECEIPT_NAME
@@ -2096,13 +2281,22 @@ def verify_v2(
         "jobs_ok": jobs_ok,
         "jobs_bad": {"count": len(bad_labels), "labels": bad_labels},
         "jobs_error": jobs_error,
+        "retired_plists": leftover_plists,
         "drive_pids": running_drive,
         "differ": differ,
     }
 
 
-def status_v2(checkout: Path, home: Path | None = None, *, smoke: bool = True, interval: int = V2_TICK_INTERVAL) -> None:
+def status_v2(
+    checkout: Path,
+    home: Path | None = None,
+    *,
+    coordinator: Path | None = None,
+    smoke: bool = True,
+    interval: int = V2_TICK_INTERVAL,
+) -> None:
     home = home or Path.home()
+    coordinator = coordinator or coordinator_dir(home)
     pending = v2_changes(checkout, home, interval=interval)
     retired = v2_retired_jobs(checkout, home)
     leftovers = [str(p) for label in retired if (p := retired_plist(label, home)).is_file()]
@@ -2116,7 +2310,7 @@ def status_v2(checkout: Path, home: Path | None = None, *, smoke: bool = True, i
         "differs": [str(t) for t, _, _ in pending],
         "retired_jobs": list(retired),
         "retired_leftovers": leftovers,
-        "drive_pids": drive_pids(),
+        "drive_pids": drive_pids(home, coordinator),
     }, indent=2))
 
 
@@ -2145,22 +2339,24 @@ def main() -> None:
     args = parser.parse_args()
     if args.revive_disabled is not None and args.action != "install":
         parser.error("--revive-disabled requires install")
+    if args.dry_run and args.action != "install":
+        parser.error("--dry-run requires install")
     checkout = Path(__file__).resolve().parent
     coordinator = coordinator_dir(Path.home(), args.coordinator_dir)
     if args.action == "status":
         if args.v2:
-            status_v2(checkout, smoke=not args.no_smoke)
+            status_v2(checkout, coordinator=coordinator, smoke=not args.no_smoke)
         else:
             status(checkout, coordinator, not args.no_smoke)
         return
     if args.action == "verify":
-        result = verify_v2(checkout) if args.v2 else verify(checkout, coordinator=coordinator)
+        result = verify_v2(checkout, coordinator=coordinator) if args.v2 else verify(checkout, coordinator=coordinator)
         print(json.dumps(result, indent=2))
         sys.exit(0 if result["match"] else 1)
     if not args.dry_run and sys.platform != "darwin":
         raise RuntimeError("Coordinator install requires macOS")
     if args.v2:
-        install_v2(checkout, args.dry_run, revive_disabled=args.revive_disabled)
+        install_v2(checkout, args.dry_run, coordinator=coordinator, revive_disabled=args.revive_disabled)
         return
     install(
         checkout, args.dry_run, coordinator=coordinator,
