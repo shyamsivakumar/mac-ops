@@ -18,12 +18,10 @@ end. The reader drops an entry whose model is no longer listed in `models.json`.
 """
 
 import contextlib
-import datetime
 import fcntl
 import json
 import math
 import os
-import re
 import sys
 import tempfile
 import time
@@ -59,9 +57,7 @@ ROUTER_INSTANCE = core_scheduler.ROUTER_INSTANCE
 ROUTE_PREFIX = core_scheduler.ROUTE_PREFIX
 DEFAULT_CHAIN = core_scheduler.DEFAULT_CHAIN
 ROUTER_SOURCE = "~/.pi/agent/extensions/task-router.ts"
-COOLDOWN_BASE_SECONDS = 180
-COOLDOWN_MAX_SECONDS = 900
-MANUAL_BLOCK_SECONDS = 6 * 3600
+COOLDOWN_BASE_SECONDS, COOLDOWN_MAX_SECONDS, MANUAL_BLOCK_SECONDS = core_scheduler.COOLDOWN_BASE_SECONDS, core_scheduler.COOLDOWN_MAX_SECONDS, core_scheduler.MANUAL_BLOCK_SECONDS
 
 
 def is_retired_morph(value):
@@ -106,17 +102,7 @@ def router_chain(route):
     return core_scheduler.read_router_chain(route, os.path.expanduser(ROUTER_SOURCE))
 
 
-def builder_evidence(thread, runs, *, read_chain=None) -> list[str]:
-    executed = _executed_models(runs[0]) if runs else []
-    if executed:
-        return executed
-    instance, stored = thread.get("providerInstanceId"), thread.get("model")
-    if instance == ROUTER_INSTANCE or (isinstance(stored, str) and stored.startswith(ROUTE_PREFIX)):
-        entries = (read_chain or router_chain)(stored) or []
-        return [] if any("claude" in m.lower() or "anthropic" in m.lower() for m in entries) else entries
-    if not nonempty_string(stored) or not instance:
-        return []
-    return ["claude" if instance == "claudeAgent" else stored]
+def builder_evidence(thread, runs, *, read_chain=None) -> list[str]: return core_scheduler.builder_evidence(thread, runs, read_chain=read_chain or router_chain, excluded_tokens=("claude", "anthropic"), instance_aliases={"claudeAgent": "claude"})
 
 
 def pi_identity(model):
@@ -124,14 +110,7 @@ def pi_identity(model):
     return identity({"instanceId": "pi", "model": model})
 
 
-def entry_identities(entry):
-    """The blocked-store identities an entry covers.
-
-    A router entry covers one identity per Morph model in its chains, so it is
-    blocked only when every one of them is blocked."""
-    if is_router(entry):
-        return {pi_identity(model) for model in chain_models(entry)}
-    return {identity(entry["selection"])}
+def entry_identities(entry): return core_scheduler.entry_identities(entry, chain_identity_fn=pi_identity)
 
 
 def entry_blocked(entry, blocked=None):
@@ -176,81 +155,12 @@ def read_blocked_file(file_path):
     return {**data, "blocked": {k: v for k, v in data["blocked"].items() if not is_retired_morph(k)}}
 
 
-FRACTION = re.compile(r"\.(\d+)")
-
-
-def moment(value):
-    """The epoch second an ISO 8601 timestamp names, or None when it names none.
-
-    Python 3.9 reads a fractional second only at three or six digits, so the
-    fraction is padded or cut to six before parsing."""
-    if not isinstance(value, str) or not value:
-        return None
-    text = value[:-1] + "+00:00" if value.endswith("Z") else value
-    text = FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
-    try:
-        stamp = datetime.datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-    return stamp.timestamp()
-
-
-def _raw_expiry(entry):
-    """The epoch second the entry stops blocking, or infinity for a manual entry.
-
-    `expires_at` is the epoch second `block_provider` writes. An entry written
-    before that rule carries only an ISO 8601 `until`, so `until` is read when
-    `expires_at` is absent. Anything that is not a finite number counts as
-    manual, including an integer too large for a float, which JavaScript's
-    JSON.parse reads as an infinity.
-    """
-    if not isinstance(entry, dict):
-        return math.inf
-    if "expires_at" in entry:
-        value = entry["expires_at"]
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return math.inf
-        try:
-            seconds = float(value)
-        except OverflowError:
-            return math.inf
-        return seconds if math.isfinite(seconds) else math.inf
-    until = moment(entry.get("until"))
-    return math.inf if until is None else until
-
-def _norm_blocked(blocked, now, a):
-    [print(f"models: dropped expired block {k}", file=sys.stderr) for k, v in sorted(blocked.items()) if expiry(v, a) <= now]
-    return {k: ({**(v if isinstance(v, dict) else {}), "expires_at": expiry(v, a)} if _raw_expiry(v) == math.inf else v) for k, v in blocked.items() if expiry(v, a) > now}
-def _file_anchor(path, now):
-    try: return min(os.path.getmtime(path), now)
-    except OSError: return now
-def expiry(entry, now=None):
-    exp, s = _raw_expiry(entry), _finite_number(entry.get("blocked_at")) if isinstance(entry, dict) else None
-    return exp if exp != math.inf else (s if s and s > 0 else (time.time() if now is None else now)) + MANUAL_BLOCK_SECONDS
-
-
-def known_identities(table=None):
-    """Every blocked-store identity a list can produce.
-
-    An entry whose key is not one of these names a model no list carries any
-    more, so the reader drops it instead of keeping a stale block forever."""
-    known = set()
-    catalog = load() if table is None else table
-    for name in LISTS:
-        for entry in catalog[name]:
-            known |= entry_identities(entry)
-            known.add(identity(entry["selection"]))
-            if is_router(entry):
-                instance = entry["selection"]["instanceId"]
-                known |= {f"{instance}:{chain}" for chain in entry.get("chains") or {}}
-    return {k for k in known if not is_retired_morph(k)}
-
-
-def ended_cooldown(entry, now):
-    """A rate-limit cooldown stops blocking at its expiry; a quota block waits for a probe."""
-    return isinstance(entry, dict) and bool(entry.get("cooldown")) and expiry(entry) <= now
+FRACTION, moment, _raw_expiry, _file_anchor = core_scheduler.FRACTION, core_scheduler.moment, core_scheduler._raw_expiry, core_scheduler._file_anchor
+blocked_at, _finite_number, _cooldown_delay = core_scheduler.blocked_at, core_scheduler._finite_number, core_scheduler._cooldown_delay
+def _norm_blocked(blocked, now, a): return core_scheduler._norm_blocked(blocked, now, a, expiry_fn=expiry, on_drop=lambda k: print(f"models: dropped expired block {k}", file=sys.stderr))
+def expiry(entry, now=None): return core_scheduler.expiry(entry, now, manual_seconds=MANUAL_BLOCK_SECONDS, now_fn=time.time)
+def known_identities(table=None): return core_scheduler.known_identities(table, load_fn=load, entry_identities_fn=entry_identities, exclude_key_fn=is_retired_morph, list_names=LISTS)
+def ended_cooldown(entry, now): return core_scheduler.ended_cooldown(entry, now, expiry_fn=expiry)
 
 
 def blocked_identities(table=False):
@@ -271,32 +181,10 @@ def active_blocks(table=False, now=None):
 def block_reason(selection, table=None): e = active_blocks(table=table).get(identity(selection)); return e["reason"] if isinstance(e, dict) and nonempty_string(e.get("reason")) else None
 
 
-def blocked_at(entry):
-    value = entry.get("blocked_at") if isinstance(entry, dict) else None
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
-
-
 def stale_blocks(max_age_seconds, now=None):
-    """The temporary blocked identities not set or probed in the last `max_age_seconds`. A manual block is never listed."""
-    now = time.time() if now is None else now
-    blocked = read_blocked_file(blocked_path())["blocked"]
-    return [key for key in sorted(set(blocked) & known_identities())
-            if _raw_expiry(blocked[key]) != math.inf and (not isinstance(blocked[key], dict) or blocked[key].get("by") != "manual")
-            and expiry(blocked[key], _file_anchor(blocked_path(), now)) > now and now - blocked_at(blocked[key]) > max_age_seconds]
-
-
-def selection_of(key):
-    """The selection a blocked identity names, from the lists or from its own text."""
-    for name in LISTS:
-        for entry in entries(name):
-            if identity(entry["selection"]) == key:
-                return entry["selection"]
-            if is_router(entry):
-                for model in chain_models(entry):
-                    if pi_identity(model) == key:
-                        return {"instanceId": "pi", "model": model}
-    instance, _, model = key.partition(":")
-    return {"instanceId": instance, "model": model}
+    now, fp = time.time() if now is None else now, blocked_path()
+    return core_scheduler.stale_blocks(read_blocked_file(fp)["blocked"], known_identities(), max_age_seconds, now, _file_anchor(fp, now), expiry_fn=expiry)
+def selection_of(key): return core_scheduler.selection_of(key, entries_fn=entries, chain_identity_fn=pi_identity, chain_instance="pi", list_names=LISTS)
 
 
 @contextlib.contextmanager
@@ -331,30 +219,10 @@ def block_provider(selection, expires_at=None, now=None, cooldown=False, reason=
             raise
         a = _file_anchor(file_path, now)
         blocked = _norm_blocked(data["blocked"], now, a)
-        if expires_at <= now or (key in blocked and expiry(blocked[key], a) >= expires_at): return
-        entry = {**(blocked[key] if isinstance(blocked.get(key), dict) else {}), "expires_at": expires_at, "blocked_at": now}
-        entry.pop("cooldown", None)
-        if cooldown:
-            entry["cooldown"] = True
-        if manual: entry["by"] = "manual"
-        if reason: entry["reason"] = str(reason)
+        entry = core_scheduler.plan_block_entry(blocked, key, expires_at, now, a, cooldown=cooldown, manual=manual, reason=reason, expiry_fn=expiry)
+        if entry is None: return
         data["blocked"] = {**blocked, key: entry}
         write_blocked(file_path, data)
-
-
-def _finite_number(value):
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _cooldown_delay(strikes, base_seconds, max_seconds):
-    step = max(0, int(strikes) - 1)
-    return min(max_seconds, base_seconds * (2 ** min(step, 6)))
 
 
 def cool_provider(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
@@ -383,29 +251,8 @@ def cool_provider(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
             raise
         a = _file_anchor(file_path, now)
         blocked = _norm_blocked(data["blocked"], now, a)
-        existing = blocked.get(key)
-        if key in blocked:
-            if not (isinstance(existing, dict) and existing.get("cooldown")):
-                return None
-            prev_probe = _finite_number(existing.get("probe_after"))
-            prev_strikes = existing.get("strikes")
-            have_strikes = isinstance(prev_strikes, int) and not isinstance(prev_strikes, bool) and prev_strikes >= 1
-            if prev_probe is not None and prev_probe > now and not force_escalate:
-                return max(0.0, prev_probe - now)
-            strikes = (prev_strikes if have_strikes else 1) + 1 if prev_probe is not None else 1
-        else:
-            strikes = 1
-        delay = _cooldown_delay(strikes, base, cap)
-        expires_at = now + max(delay * 2, cap)
-        if isinstance(existing, dict) and expiry(existing, a) > max(now, expires_at):
-            expires_at = expiry(existing, a)
-        entry = {**(existing if isinstance(existing, dict) else {}),
-                 "cooldown": True, "strikes": strikes, "blocked_at": now,
-                 "probe_after": now + delay, "expires_at": expires_at}
-        if reason:
-            entry["reason"] = str(reason)
-        data["blocked"] = {**blocked, key: entry}
-        write_blocked(file_path, data)
+        entry, delay = core_scheduler.plan_cooldown_entry(blocked, key, now, a, base, cap, reason=reason, force_escalate=force_escalate, expiry_fn=expiry)
+        if entry is not None: data["blocked"] = {**blocked, key: entry}; write_blocked(file_path, data)
         return delay
 
 
@@ -417,20 +264,8 @@ def extend_cooldown(selection, now=None, base_seconds=COOLDOWN_BASE_SECONDS,
 
 
 def due_cooldown_probes(now=None):
-    """Probeable cooldown identities whose `probe_after` timestamp has passed."""
-    now = time.time() if now is None else now
-    blocked = read_blocked_file(blocked_path())["blocked"]
-    due = []
-    for key in sorted(set(blocked) & known_identities()):
-        entry = blocked[key]
-        if not isinstance(entry, dict) or not entry.get("cooldown"):
-            continue
-        if expiry(entry, _file_anchor(blocked_path(), now)) <= now:
-            continue
-        probe_after = _finite_number(entry.get("probe_after"))
-        if probe_after is not None and probe_after <= now:
-            due.append(key)
-    return due
+    now, fp = time.time() if now is None else now, blocked_path()
+    return core_scheduler.due_cooldown_probes(read_blocked_file(fp)["blocked"], known_identities(), now, _file_anchor(fp, now), expiry_fn=expiry)
 
 
 def write_blocked(file_path, data, now=None):
@@ -471,9 +306,7 @@ def probe_started(selection, now=None):
             write_blocked(blocked_path(), data)
 
 
-def is_blocked(selection, blocked=None):
-    blocked = blocked_identities() if blocked is None else blocked
-    return identity(selection) in blocked
+def is_blocked(selection, blocked=None): return core_scheduler.is_blocked(selection, blocked, blocked_identities_fn=blocked_identities)
 
 
 def in_order(list_name, preferred=None, task_type=None, table=None):
@@ -504,38 +337,9 @@ def distinct_vendor_reviewers(builder_models=(), blocked=None, key=None, exclude
     return core_scheduler.distinct_vendor_reviewers(builder_models, blocked=blocked, key=key, exclude_vendors=exclude_vendors, reviewers_fn=reviewers)
 
 
-def _pi_spec(entry):
-    sel = entry["selection"]
-    model = sel["model"]
-    if "/" in model:
-        return None if is_retired_morph(sel) else model
-    provider = PI_PROVIDERS.get(sel["instanceId"])
-    return f"{provider}/{model}" if provider else None
-
-
-def pi_routes(task_type=None):
-    """The build list as pi route specs, `provider/model`, in the order the
-    task type uses."""
-    specs = []
-    for entry in in_order("build", task_type=task_type):
-        if is_router(entry):
-            specs += [m for m in (entry.get("chains") or {}).get(chain_of(entry, task_type), []) if not is_retired_morph(m)]
-        elif (spec := _pi_spec(entry)):
-            specs.append(spec)
-    return specs
-
-
-def pi_identities():
-    """The blocked-store identity of each pi route spec, so pi can skip a blocked provider."""
-    identities = {}
-    for entry in entries("build"):
-        if is_router(entry):
-            for model in chain_models(entry):
-                if not is_retired_morph(model):
-                    identities[model] = pi_identity(model)
-        elif (spec := _pi_spec(entry)):
-            identities[spec] = identity(entry["selection"])
-    return identities
+def _pi_spec(entry): return core_scheduler.provider_spec(entry, PI_PROVIDERS, exclude_fn=is_retired_morph)
+def pi_routes(task_type=None): return core_scheduler.route_specs("build", task_type, in_order_fn=in_order, spec_fn=_pi_spec, exclude_fn=is_retired_morph)
+def pi_identities(): return core_scheduler.route_identities("build", entries_fn=entries, spec_fn=_pi_spec, chain_identity_fn=pi_identity, exclude_fn=is_retired_morph)
 
 
 def first_other(list_name, own_model=None):

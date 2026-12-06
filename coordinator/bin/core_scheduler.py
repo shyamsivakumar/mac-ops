@@ -4,7 +4,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import fcntl, glob, json, os, re, sys, time
+import fcntl, glob, json, math, os, re, sys, time
 from pathlib import Path
 from typing import Any, IO, Literal, NoReturn, Optional, TypeVar, Union, overload
 
@@ -674,3 +674,118 @@ def rebalance_launch_args(args: Mapping[str, Any], *, entry: Mapping[str, Any] |
         if not (after_refusal and (sel_blocked or unsupported)):
             return "blocked" if sel_blocked else ("unsupported" if unsupported else "keep")
     return "replace" if after_refusal else "reuse"
+
+COOLDOWN_BASE_SECONDS, COOLDOWN_MAX_SECONDS, MANUAL_BLOCK_SECONDS = 180, 900, 6 * 3600
+FRACTION = re.compile(r"\.(\d+)")
+_ExpFn = Callable[[Any, float], float]
+def _finite_number(value: Any) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool): return None
+    try: num = float(value)
+    except OverflowError: return None
+    return num if math.isfinite(num) else None
+def _cooldown_delay(strikes: int, base_seconds: float, max_seconds: float) -> float: return min(max_seconds, base_seconds * (1 << min(max(0, int(strikes) - 1), 6)))
+def moment(value: Any) -> float | None:
+    if not isinstance(value, str) or not value: return None
+    text = FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], value[:-1] + "+00:00" if value.endswith("Z") else value, count=1)
+    try: stamp = datetime.fromisoformat(text)
+    except ValueError: return None
+    return (stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp).timestamp()
+def _raw_expiry(entry: Any) -> float:
+    if not isinstance(entry, dict): return math.inf
+    val = _finite_number(entry["expires_at"]) if "expires_at" in entry else moment(entry.get("until"))
+    return math.inf if val is None else val
+def _file_anchor(path: str | Path, now: float) -> float:
+    try: return min(os.path.getmtime(path), now)
+    except OSError: return now
+def blocked_at(entry: Any) -> int | float: return value if isinstance(entry, dict) and isinstance(value := entry.get("blocked_at"), (int, float)) and not isinstance(value, bool) else 0
+def expiry(entry: Any, now: float | None = None, *, manual_seconds: int | float = MANUAL_BLOCK_SECONDS, now_fn: Callable[[], float] | None = None) -> float:
+    exp, started = _raw_expiry(entry), _finite_number(entry.get("blocked_at")) if isinstance(entry, dict) else None
+    base = started if started and started > 0 else ((now_fn() if now_fn is not None else time.time()) if now is None else now)
+    return exp if exp != math.inf else base + manual_seconds
+def _norm_blocked(blocked: Mapping[str, Any], now: float, anchor: float, *, expiry_fn: _ExpFn = expiry, on_drop: Callable[[str], Any] | None = None) -> dict[str, Any]:
+    if on_drop is not None: [on_drop(k) for k, v in sorted(blocked.items()) if expiry_fn(v, anchor) <= now]
+    return {k: ({**(v if isinstance(v, dict) else {}), "expires_at": expiry_fn(v, anchor)} if _raw_expiry(v) == math.inf else v) for k, v in blocked.items() if expiry_fn(v, anchor) > now}
+def ended_cooldown(entry: Any, now: float, *, expiry_fn: Callable[[Any], float] = expiry) -> bool: return isinstance(entry, dict) and bool(entry.get("cooldown")) and expiry_fn(entry) <= now
+def builder_evidence(thread: Mapping[str, Any], runs: Sequence[Any], *, read_chain: Callable[[Any], Sequence[str] | None] | None = None,
+                     excluded_tokens: Iterable[str] = (), instance_aliases: Mapping[str, str] | None = None) -> list[str]:
+    if runs and (executed := _executed_models(runs[0])): return executed
+    instance, stored = thread.get("providerInstanceId"), thread.get("model")
+    if instance == ROUTER_INSTANCE or (isinstance(stored, str) and stored.startswith(ROUTE_PREFIX)):
+        chain, tokens = (list(read_chain(stored) or ()) if read_chain is not None else []), tuple(t.lower() for t in excluded_tokens)
+        return [] if any(t in m.lower() for m in chain for t in tokens) else chain
+    if not nonempty_string(stored) or not instance: return []
+    return [(instance_aliases or {}).get(instance) or str(stored)]
+def entry_identities(entry: Mapping[str, Any], *, chain_identity_fn: Callable[[str], str] | None = None) -> set[str]: return {chain_identity_fn(m) for m in chain_models(entry)} if is_router(entry) and chain_identity_fn is not None else {identity(entry["selection"])}
+def known_identities(table: Mapping[str, Sequence[Row]] | None = None, *, load_fn: Callable[[], Mapping[str, Sequence[Row]]] | None = None,
+                     entry_identities_fn: _IdsFn | None = None, exclude_key_fn: Callable[[str], Any] | None = None, list_names: Iterable[str] = LISTS) -> set[str]:
+    known: set[str] = set()
+    catalog, ids_fn = (load_fn() if load_fn is not None else {}) if table is None else table, entry_identities_fn or entry_identities
+    for name in list_names:
+        for entry in catalog[name]:
+            known |= set(ids_fn(entry)) | {identity(entry["selection"])}
+            if is_router(entry): known |= {f"{entry['selection']['instanceId']}:{c}" for c in entry.get("chains") or {}}
+    return {k for k in known if exclude_key_fn is None or not exclude_key_fn(k)}
+def selection_of(key: str, *, entries_fn: _EntriesFn, chain_identity_fn: Callable[[str], str] | None = None,
+                 chain_instance: str | None = None, list_names: Iterable[str] = LISTS) -> dict[str, Any]:
+    for name in list_names:
+        for entry in entries_fn(name):
+            if identity(entry["selection"]) == key: return dict(entry["selection"]) if not isinstance(entry["selection"], dict) else entry["selection"]
+            if is_router(entry) and chain_identity_fn is not None and chain_instance is not None:
+                for model in chain_models(entry):
+                    if chain_identity_fn(model) == key: return {"instanceId": chain_instance, "model": model}
+    instance, _, model = key.partition(":")
+    return {"instanceId": instance, "model": model}
+def stale_blocks(blocked: Mapping[str, Any], known: _StrSet, max_age_seconds: float, now: float, anchor: float, *, expiry_fn: _ExpFn = expiry) -> list[str]:
+    return [key for key in sorted(set(blocked) & set(known))
+            if _raw_expiry(blocked[key]) != math.inf and (not isinstance(blocked[key], dict) or blocked[key].get("by") != "manual")
+            and expiry_fn(blocked[key], anchor) > now and now - blocked_at(blocked[key]) > max_age_seconds]
+def due_cooldown_probes(blocked: Mapping[str, Any], known: _StrSet, now: float, anchor: float, *, expiry_fn: _ExpFn = expiry) -> list[str]:
+    return [key for key in sorted(set(blocked) & set(known))
+            if isinstance(blocked[key], dict) and blocked[key].get("cooldown") and expiry_fn(blocked[key], anchor) > now
+            and (probe := _finite_number(blocked[key].get("probe_after"))) is not None and probe <= now]
+def is_blocked(selection: Any, blocked: _StrSet | None = None, *, blocked_identities_fn: _BlockedFn | None = None) -> bool: return identity(selection) in _resolve_blocked(blocked, blocked_identities_fn)
+def plan_block_entry(blocked: Mapping[str, Any], key: str, expires_at: float, now: float, anchor: float, *,
+                     cooldown: bool = False, manual: bool = False, reason: Any = None, expiry_fn: _ExpFn = expiry) -> Row | None:
+    if expires_at <= now or (key in blocked and expiry_fn(blocked[key], anchor) >= expires_at): return None
+    existing = blocked.get(key)
+    entry: Row = {**(existing if isinstance(existing, dict) else {}), "expires_at": expires_at, "blocked_at": now}
+    entry.pop("cooldown", None)
+    if cooldown: entry["cooldown"] = True
+    if manual: entry["by"] = "manual"
+    if reason: entry["reason"] = str(reason)
+    return entry
+def plan_cooldown_entry(blocked: Mapping[str, Any], key: str, now: float, anchor: float, base: float, cap: float, *,
+                        reason: Any = None, force_escalate: bool = False, expiry_fn: _ExpFn = expiry) -> tuple[Row | None, float | None]:
+    existing = blocked.get(key)
+    if key in blocked:
+        if not (isinstance(existing, dict) and existing.get("cooldown")): return None, None
+        prev_probe, prev_strikes = _finite_number(existing.get("probe_after")), existing.get("strikes")
+        if prev_probe is not None and prev_probe > now and not force_escalate: return None, max(0.0, prev_probe - now)
+        base_strikes = prev_strikes if isinstance(prev_strikes, int) and not isinstance(prev_strikes, bool) and prev_strikes >= 1 else 1
+        strikes = base_strikes + 1 if prev_probe is not None else 1
+    else: strikes = 1
+    delay = _cooldown_delay(strikes, base, cap); expires_at = now + max(delay * 2, cap)
+    if isinstance(existing, dict) and expiry_fn(existing, anchor) > max(now, expires_at): expires_at = expiry_fn(existing, anchor)
+    entry: Row = {**(existing if isinstance(existing, dict) else {}), "cooldown": True, "strikes": strikes, "blocked_at": now, "probe_after": now + delay, "expires_at": expires_at}
+    if reason: entry["reason"] = str(reason)
+    return entry, delay
+def provider_spec(entry: Mapping[str, Any], providers: Mapping[str, str], *, exclude_fn: Callable[[Any], Any] | None = None) -> str | None:
+    sel, model = entry["selection"], str(entry["selection"]["model"])
+    if "/" in model: return None if exclude_fn is not None and exclude_fn(sel) else model
+    return f"{p}/{model}" if (p := providers.get(sel["instanceId"])) else None
+def route_specs(list_name: str, task_type: str | None = None, *, in_order_fn: Callable[..., Sequence[Row]],
+                spec_fn: Callable[[Row], str | None], exclude_fn: Callable[[Any], Any] | None = None) -> list[str]:
+    specs: list[str] = []
+    for entry in in_order_fn(list_name, task_type=task_type):
+        if is_router(entry): specs += [m for m in (entry.get("chains") or {}).get(chain_of(entry, task_type), []) if exclude_fn is None or not exclude_fn(m)]
+        elif (spec := spec_fn(entry)): specs.append(spec)
+    return specs
+def route_identities(list_name: str, *, entries_fn: _EntriesFn, spec_fn: Callable[[Row], str | None],
+                     chain_identity_fn: Callable[[str], str], exclude_fn: Callable[[Any], Any] | None = None) -> dict[str, str]:
+    identities: dict[str, str] = {}
+    for entry in entries_fn(list_name):
+        if is_router(entry):
+            for model in chain_models(entry):
+                if exclude_fn is None or not exclude_fn(model): identities[model] = chain_identity_fn(model)
+        elif (spec := spec_fn(entry)): identities[spec] = identity(entry["selection"])
+    return identities
