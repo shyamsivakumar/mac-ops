@@ -36,7 +36,6 @@ import sys
 import tempfile
 import time
 import uuid
-from bisect import bisect_left
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -51,7 +50,8 @@ if TYPE_CHECKING: import core_gh_cli, core_store
 elif __package__: from . import core_gh_cli, core_store
 else: import core_gh_cli, core_store
 import journal
-DEFAULT_FLOOR, LIST_TTL = 1500, 120
+DEFAULT_FLOOR, LIST_TTL, TOKEN_VARS, ApiBudgetExhausted = (
+    core_gh_cli.DEFAULT_FLOOR, 120, core_gh_cli.TOKEN_VARS, core_gh_cli.ApiBudgetExhausted)
 COLLECTION_ROUTES, IMMUTABLE_TTL, SHA, IMMUTABLE_ROUTES, SINGLE_OBJECT_ROUTES = (
     core_gh_cli.COLLECTION_ROUTES, core_gh_cli.IMMUTABLE_TTL, core_gh_cli.SHA, core_gh_cli.IMMUTABLE_ROUTES, core_gh_cli.SINGLE_OBJECT_ROUTES)
 READ_COMMANDS, CREDENTIAL_FLAGS, CACHEABLE_COMMANDS, GROUPS = (
@@ -85,10 +85,6 @@ _ETAG_DIR = None
 _REMAINING = {}
 _REMAINING_TTL = 30.0
 _PRIORITY_READS = ContextVar("gh_priority_reads", default=False)
-
-
-class ApiBudgetExhausted(RuntimeError):
-    pass
 
 
 class GhError(RuntimeError):
@@ -152,89 +148,15 @@ def cache_enabled():
 
 
 def cacheable(argv):
-    """True when a repeated read of this command may be served from cache."""
-    if not _gh(argv) or not cache_enabled():
-        return False
-    words = [str(word) for word in argv[1:]]
-    if not words:
-        return False
-    if has_flag(argv, "--web", "-w"):
-        # `--web` opens a browser; a cached answer would silently skip it.
-        # `--web=true` is the same flag.
-        return False
-    if unknown_short_flag(argv):
-        # A flag cluster may hide a method or a body: never cache it.
-        return False
-    if any(word in CREDENTIAL_FLAGS for word in argv[1:]):
-        # `gh auth status --show-token` prints a token: never written down.
-        return False
-    if has_body(argv):
-        # A body means a write, and a write is never served from a cache.
-        return False
-    host, account, checkout, repo_override, token_id = context(argv)
-    if not account:
-        # The account is unknown, so one entry could answer another
-        # account's read. Skip the cache rather than guess.
-        return False
-    if (words[0], verb(argv)) in READ_COMMANDS:
-        return True
-    if words[0] != "api":
-        return False
-    # An api read is cached only when it is a verified GET of a list
-    # endpoint. A write that carries a query string, such as
-    # `gh api -X POST repos/o/r/dispatches?ref=main`, must never be served
-    # from the cache: the cached success would answer a request that was
-    # never sent.
-    if immutable(argv):
-        return True
-    path = endpoint(argv)
-    if method(argv) != "GET" or "?" not in path:
-        return False
-    clean = path.split("?", 1)[0].rstrip("/").lstrip("/")
-    # The whole route has to be a collection. A query string alone does not
-    # make a read a list, so a single pull or a ref such as
-    # `repos/o/r/git/ref/heads/main?per_page=1` is never answered from the
-    # cache after the branch or the pull moves.
-    return any(re.fullmatch(route, clean) for route in COLLECTION_ROUTES)
+    return core_gh_cli.cacheable(argv, enabled=cache_enabled, account=lambda: context(argv)[1])
 
 
 def single_object(argv):
-    """True for a plain GET of one issue, pull or ref.
-
-    These are never kept for a TTL, because the object moves. They can still
-    be revalidated: a 304 is the live object, so it is always fresh."""
-    if not _gh(argv) or not cache_enabled() or has_body(argv) or unknown_short_flag(argv):
-        return False
-    if not context(argv)[1]:
-        return False
-    path = endpoint(argv)
-    if not path or "?" in path or method(argv) != "GET":
-        return False
-    return any(re.fullmatch(route, path.lstrip("/")) for route in SINGLE_OBJECT_ROUTES)
+    return core_gh_cli.single_object(argv, enabled=cache_enabled, account=lambda: context(argv)[1])
 
 
 def conditional(argv):
-    """True when a read can be made conditional, so a 304 costs no core call.
-
-    A `gh api` GET of a list or of one object qualifies, and so does a
-    paginated slurp read: it is probed one page at a time, and a page that
-    fills up falls back to the caller's full read. A write is never
-    conditional."""
-    if not (cacheable(argv) or single_object(argv)):
-        return False
-    words = [str(word) for word in argv[1:]]
-    if not words or words[0] != "api":
-        return False
-    # A caller that asked for the headers gets them: the conditional path
-    # splits the response and would hand back only the body. `-i` is the
-    # short form of `--include`.
-    if include_requested(argv):
-        return False
-    # Only the slurp form is probed: one page is then one JSON array, and a
-    # short array is the whole list.
-    if paginated(argv) != has_flag(argv, "--slurp"):
-        return False
-    return not any(word in ("-X", "--method") for word in words)
+    return core_gh_cli.conditional(argv, eligible=cacheable(argv) or single_object(argv))
 
 
 def _etag_path(argv):
@@ -414,46 +336,12 @@ def _hosts_account(host):
     return names.pop() if len(names) == 1 else ""
 
 
-# Every variable `gh` accepts a credential from. A fingerprint covers all
-# of them, so switching a fallback token changes the cache key too.
-TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
-              "GITHUB_ENTERPRISE_TOKEN")
-
-
 def _token_id():
-    """Return a short fingerprint of the credentials in the environment.
-
-    The value is never kept, only a hash of every credential variable that
-    is set, so any change of identity changes the key."""
-    import hashlib
-    tokens = [os.environ.get(name) or "" for name in TOKEN_VARS]
-    if not any(tokens):
-        return ""
-    return hashlib.sha256("\0".join(tokens).encode()).hexdigest()[:16]
+    return core_gh_cli._token_id(os.environ)
 
 
 def argv_host(argv):
-    """Return the host a command targets, or "" when it names none.
-
-    Two forms name a host: `--hostname HOST`, and a repository selector with
-    a host in it, `-R HOST/OWNER/REPO` (or `GH_REPO`). Both decide which
-    host's quota and account apply."""
-    words = [str(word) for word in (argv or [])[1:]]
-    for index, word in enumerate(words):
-        if word == "--hostname" and index + 1 < len(words):
-            return words[index + 1]
-        if word.startswith("--hostname="):
-            return word.split("=", 1)[1]
-    selector = os.environ.get("GH_REPO") or ""
-    for index, word in enumerate(words):
-        if word in ("-R", "--repo") and index + 1 < len(words):
-            selector = words[index + 1]
-        elif word.startswith("--repo="):
-            selector = word.split("=", 1)[1]
-    parts = selector.split("/")
-    if len(parts) == 3 and parts[0]:
-        return parts[0]
-    return ""
+    return core_gh_cli.argv_host(argv, default_repo=os.environ.get("GH_REPO") or "")
 
 
 def context(argv=None):
@@ -562,18 +450,7 @@ def record(argv, count=1, caller_name=None, via=None, free=None):
 
 
 def quota_key(host=None):
-    """Return the identity a quota sample belongs to, or "" if unknown.
-
-    The token, the host, the gh configuration directory and the account the
-    configuration selects can all change inside a long-lived process. A
-    balance read for one identity must not set the floor for another, and an
-    identity that cannot be established is never reused."""
-    host = host or os.environ.get("GH_HOST") or "github.com"
-    account = os.environ.get("COORDINATOR_GH_ACCOUNT") or _hosts_account(host)
-    if not account:
-        return ""
-    config = os.environ.get("GH_CONFIG_DIR") or ""
-    return "|".join([host, account, config, _token_id()])
+    return core_gh_cli.quota_key(host, env=os.environ, account_lookup=_hosts_account, token_id=_token_id)
 
 
 def api_remaining(timeout=60, host=None):
@@ -605,16 +482,7 @@ def api_remaining(timeout=60, host=None):
 
 
 def remaining_or_none(timeout=60, host=None):
-    """Return the quota, or None when it cannot be read.
-
-    A caller that only skips optional reads uses this: a quota it cannot
-    read is not a reason to stop the work, and a read that matters still
-    fails on its own when GitHub refuses it. The timeout is the caller's,
-    so a probe inside a deadline cannot outlast it."""
-    try:
-        return api_remaining(timeout=timeout, host=host)
-    except ApiBudgetExhausted:
-        return None
+    return core_gh_cli.remaining_or_none(api_remaining, timeout=timeout, host=host)
 
 
 def require_budget(limit=None):
@@ -628,71 +496,23 @@ def require_budget(limit=None):
 
 
 def guard_floor(limit=None, timeout=60, host=None):
-    """Raise only when the quota is known to be below the floor.
-
-    A quota that cannot be read does not stop a read: the read fails on its
-    own if GitHub refuses it, and a failed rate-limit read is not evidence
-    that the quota is gone."""
-    if _PRIORITY_READS.get():
-        return None
-    remaining = remaining_or_none(timeout=timeout, host=host)
-    limit = floor() if limit is None else limit
-    if remaining and min(remaining.values()) < limit:
-        raise ApiBudgetExhausted(
-            f"optional reads stopped: remaining={remaining}, floor={limit}")
-    return remaining
+    return core_gh_cli.guard_floor(limit, reader=lambda: remaining_or_none(timeout=timeout, host=host), default_floor=floor, priority_active=bool(_PRIORITY_READS.get()))
 
 
 def below_floor(limit=None, *, remaining=None):
-    """True when the quota is known and under the floor."""
-    remaining = remaining_or_none() if remaining is None else remaining
-    return bool(remaining) and min(remaining.values()) < (floor() if limit is None else limit)
+    return core_gh_cli.below_floor(limit, remaining=remaining, reader=remaining_or_none, default_floor=floor)
 
 
 @lru_cache(maxsize=2)
 def _merge_scores(now, log, journal_rows, _journal_dir):
-    merged, events = {}, []
-    actors = {("gate_queued", "gatekeep"): "coordq",
-              ("merge_intent", "lane"): "lane_driver", ("merged", "lane"): "lane_driver"}
-    for row in journal_rows(now):
-        if not isinstance(row, dict):
-            continue
-        event = row.get("event")
-        repo, pr, head, ts = (row.get(k) for k in ("repo", "pr", "head", "ts"))
-        if not (isinstance(repo, str) and type(pr) is int and isinstance(head, str)
-                and re.fullmatch(SHA, head) and type(ts) in (int, float) and 0 < ts <= now):
-            continue
-        key = repo, pr, head
-        if event == "merged":
-            merged[key] = min(merged.get(key, ts), ts)
-        actor = row.get("actor")
-        if isinstance(event, str) and isinstance(actor, str) and (caller_name := actors.get((event, actor))):
-            events.append((caller_name, ts, key))
-    anchors = defaultdict(list)
-    for caller_name, ts, key in sorted(events):
-        if key in merged and ts <= merged[key]:
-            anchors[caller_name].append((ts, key))
-    votes = defaultdict(set)
+    rows = journal_rows(now)
+    lines = []
     for path in (log.with_suffix(log.suffix + ".1"), log):
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines.extend(path.read_text(encoding="utf-8", errors="replace").splitlines())
         except FileNotFoundError:
             continue
-        for line in lines:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict) or row.get("cost") == 0:
-                continue
-            name, route_name, ts = (row.get(k) for k in ("caller", "route", "ts"))
-            if not (isinstance(name, str) and name in anchors and isinstance(route_name, str)
-                    and type(ts) in (int, float) and 0 < ts <= now):
-                continue
-            targets = anchors[name]
-            start, end = bisect_left(targets, (ts,)), bisect_left(targets, (ts + 30,))
-            votes[name, route_name].update(key for _, key in targets[start:end])
-    return {key: len(matches) for key, matches in votes.items()}
+    return core_gh_cli.merge_scores(now, rows, lines)
 
 
 def priority(call, *, journal_rows=None, caller_name=None, now=None):
@@ -704,7 +524,7 @@ def priority(call, *, journal_rows=None, caller_name=None, now=None):
         scores = _merge_scores(at, USAGE_LOG, journal_rows, os.environ.get("COORD_JOURNAL_DIR"))
     except (OSError, UnicodeError):
         return 0
-    return scores.get((caller_name or caller(), route(call)), 0)
+    return core_gh_cli.priority(call, scores, caller_name=caller_name or caller())
 
 
 @contextmanager
