@@ -332,30 +332,25 @@ def gate_verdict(repo, number, head, base, ledger):
         row = gate_policy.recorded_pass(repo, number, head, base)
         return row if row and (row["thread"] or gate) == gate and passes(row["reply"]) else None
 
-    writes_tests = gate_policy.gate_writes_tests(repo, CFG.get(repo, {}))
+    import core_policy
 
     @cache
     def review_reply(thread):
-        if not writes_tests and not runner_read:
+        if not runner_read and getattr(last_reply, "__module__", None) != __name__:
             return last_reply(thread)
         query = job_query(thread, 80, view="messages", maxCharsPerItem=12000)
         items = read(query, {}).get("items") or []
         item = next((i for i in reversed(items)
-                     if i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}), {})
-        item_id, offset, pieces = item.get("itemId"), 0, []
-        for _ in range(12):
-            pieces.append(item.get("text") or item.get("message") or "")
-            if not writes_tests or not item.get("textTruncated"):
-                return "".join(pieces).rstrip()
-            next_offset = item.get("nextTextOffset")
-            if not item_id or type(next_offset) is not int or next_offset <= offset:
-                break
-            offset = next_offset
-            pages = read({**query, "itemId": item_id, "textOffset": offset, "limit": 1}, {}).get("items") or []
-            if not pages or pages[0].get("itemId") != item_id:
-                break
-            item = pages[0]
-        return ""
+                     if isinstance(i, dict) and i.get("type") in {"assistant_message", "error", "run_error", "provider_error"}), {})
+
+        def read_page(item_id, offset):
+            try:
+                data = read({**query, "itemId": item_id, "textOffset": offset, "limit": 1}, {})
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                return None
+            return data.get("items") if isinstance(data, dict) else None
+
+        return core_policy.page_reply_text(item, read_page, fallback_key="message", env=os.environ) or ""
 
     reports = list(map(review_reply, finished)) if voted else [review_reply(current)]
     valid_reports = [r if gate_policy.verdict(r) in ("PASS", "FAIL") else "" for r in reports] if voted else reports
