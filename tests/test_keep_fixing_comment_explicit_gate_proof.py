@@ -3,7 +3,6 @@
 Regression 2026-12-06: alpha-agent #770 and #773 were refused at the 3-round cap after the Coordinator posted
 "keep fixing"; only gatekeep's --pr path read escalation comments.
 """
-import json
 import os
 import tempfile
 import unittest
