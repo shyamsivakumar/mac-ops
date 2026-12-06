@@ -132,3 +132,36 @@ class TestAtomicInstall(unittest.TestCase):
         with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}): self._install()
         self.assertTrue(self._status()["in_sync"])
         self.assertEqual(subprocess.check_output([sys.executable, str(self.home / ".local/bin/entry.py")], text=True).strip(), "3 3")
+    def test_second_install_waits_for_legacy_reader_drain_and_rollback_reports_errors(self):
+        self._set_rev(1)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "0"}): self._install()
+        d_old = (self.home / ".local/bin/entry.py").resolve().parent
+        first = _imp(d_old, "mod_a").REV
+        self._set_rev(2)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}): self._install()
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}), mock.patch.object(ic, "legacy_bin_readers", return_value=[99999]):
+            with self.assertRaisesRegex(RuntimeError, "legacy ~/.local/bin readers"):
+                self._install()
+        self.assertEqual(first, _imp(d_old, "mod_b").REV)
+        with mock.patch.dict(os.environ, {ic.ATOMIC_FLAG: "1"}), mock.patch.object(ic, "legacy_bin_readers", return_value=[]):
+            self._install()
+        self.assertTrue(self._status()["in_sync"])
+        self.assertFalse((self.home / ic.BIN_RELEASES / ".migrated-at").exists())
+    def test_fresh_rollback_unlinks_current_even_if_restore_fails_and_reports_unlink_error(self):
+        self._set_rev(1)
+        pinned = []
+        def smoke(home):
+            pinned.append((home / ".local/bin/entry.py").resolve().parent)
+            raise RuntimeError("smoke failed")
+        with mock.patch.object(ic, "restore_files", side_effect=RuntimeError("restore boom")):
+            with self.assertRaisesRegex(RuntimeError, "rollback incomplete.*restore boom"):
+                self._install(healthy=smoke)
+        self.assertFalse((self.home / ic.BIN_RELEASES / "current").exists())
+        self.assertTrue((pinned[0] / "mod_b.py").is_file())
+        real_unlink = os.unlink
+        def deny_current(path, *args, **kw):
+            if path == "current": raise PermissionError("denied")
+            return real_unlink(path, *args, **kw)
+        with mock.patch.object(os, "unlink", side_effect=deny_current):
+            with self.assertRaisesRegex(RuntimeError, "rollback incomplete.*current unlink"):
+                self._install(healthy=RuntimeError("smoke2"))

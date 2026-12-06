@@ -925,8 +925,33 @@ def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
         os.rename(stage, release); return release
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True); raise
+def legacy_bin_readers(home: Path, migrated_at: float) -> list[int]:
+    output = run_quiet(["ps", "-eo", "pid=,lstart=,args="])
+    if output is None:
+        raise RuntimeError("Cannot check running ~/.local/bin readers via ps")
+    prefix = str((home / ".local/bin").resolve()) + "/"
+    raw_prefix = str(home / ".local/bin") + "/"
+    cutoff, pids, me = int(migrated_at) + 1, [], os.getpid()
+    for line in output.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 7 or not parts[0].isdigit():
+            continue
+        pid, args = int(parts[0]), parts[6]
+        if pid == me or (prefix not in args and raw_prefix not in args):
+            continue
+        try:
+            started = time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            pids.append(pid)
+            continue
+        if started <= cutoff:
+            pids.append(pid)
+    return pids
+
+
 def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], backups: Path, state: list) -> bool:
     current, prev_dir = home / BIN_RELEASES / "current", current_release_dir(home)
+    marker = home / BIN_RELEASES / ".migrated-at"
     prev_link = state[0] = f"releases/{prev_dir.name}" if prev_dir is not None else None
     missing_links, existing_links, pre_items = [], [], []
     for target, _, _ in bin_wanted:
@@ -956,7 +981,16 @@ def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], ba
         for target, expected in existing_links:
             backup_target(target, backups, home)
             atomic_symlink(target, expected, allow_link=expected)
+        write(marker, f"{time.time():.6f}\n".encode(), 0o600, backups)
         return True
+    saved_marker = read_regular(marker)
+    if saved_marker is not None:
+        try:
+            migrated_at = float(saved_marker[0].decode().strip())
+        except ValueError:
+            migrated_at = time.time()
+        if active := legacy_bin_readers(home, migrated_at):
+            raise RuntimeError(f"Waiting for legacy ~/.local/bin readers to exit before switching revision: {active}")
     release = stage_bin_release(home, bin_wanted)
     state[1].append(release)
     if prev_link is None:
@@ -1424,18 +1458,34 @@ def install(
             write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
         require_healthy(home)
     except (OSError, ValueError, RuntimeError) as exc:
+        rb_errors = []
         if bin_state and bin_state[0] and bin_state[2]:
-            atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
-        restore_files(backups, home)
+            try:
+                atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
+            except (OSError, ValueError) as rb_exc:
+                rb_errors.append(f"current restore: {rb_exc}")
+        try:
+            restore_files(backups, home)
+        except (OSError, ValueError, RuntimeError) as rb_exc:
+            rb_errors.append(str(rb_exc))
         if bin_state and not bin_state[0] and bin_state[2]:
-            with contextlib.suppress(FileNotFoundError, OSError, ValueError), safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
-                os.unlink("current", dir_fd=p)
+            try:
+                with safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink("current", dir_fd=p)
+            except (OSError, ValueError) as rb_exc:
+                rb_errors.append(f"current unlink: {rb_exc}")
         for rel_path in (bin_state[1] if bin_state else ()):
             shutil.rmtree(rel_path, ignore_errors=True)
+        if rb_errors:
+            raise RuntimeError(f"{exc}; rollback incomplete: {'; '.join(rb_errors)}") from exc
         raise RuntimeError(f"{exc}; replaced files rolled back") from exc
     if migrated:
         print(f"Migrated ~/.local/bin to atomic release links; re-run install to apply the new revision. Backups: {backups}")
         return
+    if bin_state is not None:
+        with contextlib.suppress(FileNotFoundError), safe_parent(home / BIN_RELEASES / ".migrated-at") as p:
+            os.unlink(".migrated-at", dir_fd=p)
     print(f"Wrote {len(pending)} coordinator files. Backups: {backups}")
     finish_jobs()
 
