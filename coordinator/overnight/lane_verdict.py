@@ -5,10 +5,19 @@ import json as _json
 import os as _os
 import re as _re
 import sqlite3 as _sqlite3
+import sys as _sys
 import time as _time
 from pathlib import Path
 from typing import TYPE_CHECKING
-import gate_policy as _gate_policy
+
+for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
+    if ((_dir / "core_policy.py").is_file() or (_dir / "journal.py").is_file()) and str(_dir) not in _sys.path:
+        _sys.path.insert(0, str(_dir))
+
+if __package__ == "coordinator.overnight":
+    from ..bin import core_policy as _core_policy
+else:
+    import core_policy as _core_policy
 import journal as _journal
 
 if TYPE_CHECKING:
@@ -23,6 +32,7 @@ if TYPE_CHECKING:
 
 
 def scope_refused(repo, number, head, queue=None):
+    import core_policy
     if not repo or not head:
         return False
     if queue is None:
@@ -31,18 +41,13 @@ def scope_refused(repo, number, head, queue=None):
                 queue = json.load(handle)
         except (OSError, ValueError):
             return False
-    if not isinstance(queue, dict):
-        return False
-    heads = queue.get("scopeHeads")
-    state = heads.get(f"gate:{repo}#{number}:{head}") if isinstance(heads, dict) else None
-    refused = state.get("refused") if isinstance(state, dict) else None
-    return isinstance(refused, list) and len(refused) > 0
+    return core_policy.scope_refused_in_queue(repo, number, head, queue)
 
 
 def gatekeep_gave_up(repo, number, head):
+    import core_policy
     queue = json.load(open(QUEUE)) if os.path.exists(QUEUE) else {}
-    state = (queue.get("gatedHeads") or {}).get(f"gate:{repo}#{number}:{head}")
-    return isinstance(state, dict) and bool(state.get("givenUp"))
+    return core_policy.gatekeep_gave_up_in_queue(repo, number, head, queue)
 
 
 def gate_in_flight(thread_id, reader=None):
@@ -51,30 +56,7 @@ def gate_in_flight(thread_id, reader=None):
     return status in ("running", "queued", "starting", "preparing")
 
 
-def classify_failure(report, size, prev_lines):
-    if size == "recut":
-        return "size"
-    if "fails the same on origin/main" in report.lower():
-        return "environment"
-    findings = read_verdict(report)[1]
-    if not findings:
-        return "logic"
-    blocking = [(f["path"], f.get("line")) for f in findings if f["severity"] in ("critical", "major")]
-    if not blocking:
-        return "minor_only"
-    if all(line in prev_lines.get(path, ()) for path, line in blocking):
-        return "moved_bar"
-    return "logic"
-
-
-def finding_class(report):
-    findings = read_verdict(report)[1]
-    texts = [f["text"] for f in findings if f["severity"] in ("critical", "major")]
-    if not findings:
-        texts = [part for part in report.split("\n\n") if re.search(r"(?i)\b(?:critical|major)\b", part)]
-    if not texts:
-        return None
-    return next((name for name, pattern in FINDING_CLASSES if pattern.search(texts[0].split(". ")[0])), "logic")
+classify_failure, finding_class = _core_policy.classify_failure, _core_policy.finding_class
 
 
 def size_exempt(repo, pr):
@@ -109,28 +91,17 @@ def fail_size(repo, number, head, ledger, report):
     return ledger[key]
 
 
-def route_for(cls):
-    return "recut" if cls == "size" else "today"
-
-
-def failure_class(report, size, prev_lines):
-    cls = classify_failure(report, size, prev_lines)
-    return (finding_class(report) or cls) if cls == "logic" else cls
+route_for, failure_class = _core_policy.route_for, _core_policy.failure_class
 
 
 def verdict_builder_models(thread_id):
+    import core_policy
     try:
         with open(RECEIPTS) as handle:
             receipts = json.load(handle)
     except (OSError, ValueError):
         return None, None
-    if not isinstance(receipts, dict):
-        return None, None
-    raw_models = receipts.get(f"builder_models:{thread_id}")
-    cleaned = [m.strip() for m in raw_models if isinstance(m, str) and m.strip()] if isinstance(raw_models, list) else []
-    primary = receipts.get(f"builder_model:{thread_id}")
-    primary = primary.strip() if isinstance(primary, str) and primary.strip() else (cleaned[0] if cleaned else None)
-    return primary, cleaned or None
+    return core_policy.builder_models_from_receipts(receipts, thread_id)
 
 
 def verdict_reviewer(thread, report):
@@ -177,66 +148,18 @@ def verdict_reviewer(thread, report):
     return fields
 
 
-FINDING = _re.compile(r"^\s*(?:[-*>] +|\d+[.)] +)?(?:#{1,6} +)?\**\[?(critical|major|minor)\b"
-                     r"(?:\]|\*+|[ \t]*(?:\d+[.:)]|[:.,—–·-]|(?=\()))[ \t]*\**[ \t]*", _re.I | _re.M)
-END = _re.compile(r"\n[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|VERDICT):|```json\b)", _re.I)
-LOCATION = _re.compile(r"[\w./-]+:\d+(?::\d+)?(?:[,–-]\d+)*")
-LINK = _re.compile(r"\[([^\]\n]+)\]\(([^)\n]+)\)")
-FINDING_PATH = _re.compile(
-    r"(?<![\w./:@-])(?:[.~]?/)?(?:"
-    r"(?:[\w.-]+/){2,}[\w-]+|"
-    r"(?:[\w.-]+/)*(?:[\w.-]*\.[A-Za-z][\w-]*|[\w-]+(?=:\d)|Makefile|Dockerfile|README|LICENSE))"
-    r"(?![\w/-]|\.[\w-])"
-)
-REFUSALS = {
-    "SIZE_CAP": r"\bover (?:the )?(?:size|line|file) cap\b|\b(?:exceeds?|against) (?:the )?(?:strict )?(?:\d+[- ](?:runtime |code )?(?:lines?|files?)|size) (?:cap|limit)\b",
-    "ROUND_CAP": r"\breached the (?:gate )?round cap\b|\bround cap (?:reached|exhausted)\b",
-    "PROOF_RECEIPT": r"\b(?:missing|invalid) (?:check )?proof receipt\b|\bproof receipt (?:is (?:missing|invalid|stale)|names the wrong head)\b",
-    "POLICY_SCOPE": r"\bout-of-scope (?:edits?|runtime changes?)\b|\boutside (?:the |this )?(?:ticket(?:'s)? |declared |allowed )scope\b|\bscope check refused\b",
-}
-MODES = {*REFUSALS, "LOGIC_STATE", "LOGIC_WRONG_RESULT", "CLAIM_UNMET", "PROOF_GAP", "unlabeled"}
-FINDING_EVENT, LABEL_EVENT = "gate_finding", "gate_finding_label"
+FINDING, END, LOCATION = _core_policy.FINDING, _core_policy.END, _core_policy.LOCATION
+LINK, FINDING_PATH, REFUSALS = _core_policy.LINK, _core_policy.FINDING_PATH, _core_policy.REFUSALS
+MODES = set(_core_policy.MODES)
+FINDING_EVENT, LABEL_EVENT = _core_policy.FINDING_EVENT, _core_policy.LABEL_EVENT
 
 def findings(source, report, *, at_verdict=False, test_checkout=None):
-    block, outcome = _gate_policy.parse_verdict(report), _gate_policy.verdict(report)
-    failed_report = (block or {}).get("verdict", outcome) == "FAIL" and outcome != "PASS"
-    if not (failed_report or at_verdict):
-        return
-    structured = block is not None and failed_report
-    if structured:
-        records = [(entry["severity"], entry["path"].strip(), entry["text"]) for entry in block["findings"]]
-    elif block is None and outcome != "PASS":
-        parts = FINDING.split(report)
-        records = [(parts[i], "", END.split(parts[i + 1], maxsplit=1)[0].strip()) for i in range(1, len(parts), 2)]
-    else:
-        records = []
+    def run_test(head, attachment):
+        from proof_run import finding_test_red
+        return finding_test_red(test_checkout, head, attachment)
+    yield from _core_policy.extract_findings(source, report, at_verdict=at_verdict,
+                                             test_runner=run_test if test_checkout is not None else None)
 
-    parsed = [(i, severity.lower(), path, text) for i, (severity, path, text) in enumerate(records, 1)
-              if severity.lower() in {"critical", "major", "minor"} and text.strip()]
-    if at_verdict and (not parsed or (structured and len(parsed) != len(records))):
-        parsed = [(1, None, "", report)]
-
-    for index, severity, path, text in parsed:
-        lead = _re.split(r"\n[ \t]*\n", text, maxsplit=1)[0] if severity and not structured else text
-        plain = LOCATION.sub(" ", LINK.sub(r"\1", lead))
-        fingerprint = " ".join(_re.findall(r"\w+", plain.casefold()))
-        mode = (next((name for name, pattern in REFUSALS.items() if _re.search(pattern, plain, _re.I)), "unlabeled")
-                if severity else "unparsed")
-        refs = LINK.sub(lambda match: match[1] if FINDING_PATH.search(match[1]) else match[2], text)
-        paths = [path] if path and path.casefold() != "n/a" else []
-        paths.extend(FINDING_PATH.findall(_re.sub(r"https?://\S+", "", refs)))
-        row = {**{k: source.get(k) for k in ("repo", "pr", "head", "thread", "ticket")}, "finding_index": index,
-               "severity": severity, "text": text, "fingerprint": fingerprint, "paths": list(dict.fromkeys(paths)),
-               "builder_model": source["data"].get("builder_model"), "mode": mode,
-               "reason": source["data"].get("class"), "observed_at": source["ts"]}
-        if test_checkout is not None and severity == "major":
-            from proof_run import finding_test_red
-            attachment = block["findings"][index - 1].get("failing_test") if structured else None
-            row["failing_test"] = attachment
-            row["test_result"] = ({"state": "none", "output": attachment}
-                                  if isinstance(attachment, str) and _re.fullmatch(r"none \(.+\)", attachment)
-                                  else finding_test_red(test_checkout, source["head"], attachment))
-        yield row
 
 def read_rows(path=None):
     paths = (path,) if path else sorted(p for p in Path(_journal.journal_dir()).iterdir() if p.match("events-*.jsonl"))
@@ -250,7 +173,8 @@ def read_rows(path=None):
             if path or (row and row.get("event") in (FINDING_EVENT, LABEL_EVENT)):
                 yield row
 
-def key(row): return (row["repo"], row["pr"], row["head"], row.get("data", row)["finding_index"])
+
+key = _core_policy.finding_key
 
 def append_findings(rows):
     directory = _journal.journal_dir()
