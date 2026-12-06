@@ -33,17 +33,23 @@ Ran 1 test in 0.140s
 FAILED (failures=1)
 ```
 
-## Green on branch `mo2095-atomic-install`
+## Green on branch `mo2095-atomic-install` (after self-review fixes)
 
 Command:
 ```
-~/.local/bin/heavy /usr/bin/python3 -m unittest -v tests.test_install_atomic
+~/.local/bin/heavy /usr/bin/python3 -m unittest -v tests.test_install_atomic tests.case_install_coordinator
 ```
 
 Output (exit 0):
 ```
-test_concurrent_reader_never_sees_mixed_revisions (tests.test_install_atomic.TestAtomicInstall) ... ok
-test_failed_staging_noop_rollback_bad_link_and_flag_off (tests.test_install_atomic.TestAtomicInstall) ... ok
-Ran 2 tests in 0.351s
+test_bad_symlinks_refused (tests.test_install_atomic.TestAtomicInstall) ... ok
+test_failed_staging_keeps_old_install_and_noop_on_same_revision (tests.test_install_atomic.TestAtomicInstall) ... ok
+test_first_migration_from_regular_files_has_no_mixed_revisions (tests.test_install_atomic.TestAtomicInstall) ... ok
+test_off_switch_converts_unchanged_entrypoint_and_rolls_back_links (tests.test_install_atomic.TestAtomicInstall) ... ok
+test_overlapping_installers_serialize_without_clobbering_success (tests.test_install_atomic.TestAtomicInstall) ... ok
+test_smoke_rollback_retains_published_release_for_in_flight_reader (tests.test_install_atomic.TestAtomicInstall) ... ok
+test_subprocess_forced_switch_between_imports_and_concurrent_loop (tests.test_install_atomic.TestAtomicInstall) ... ok
+... (all 86 tests in tests.case_install_coordinator ok) ...
+Ran 93 tests in 39.455s
 OK
 ```
