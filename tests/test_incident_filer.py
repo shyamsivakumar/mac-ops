@@ -1,4 +1,5 @@
 import importlib.machinery, importlib.util, io, json, os, subprocess, sys, tempfile, unittest
+from http import client as http_client
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -51,6 +52,15 @@ class IncidentFilerTests(unittest.TestCase):
             calls, ok_run = self._runner()
             res = incident_filer.file(row, state_file=st, runner=ok_run, now=1005.0)
             self.assertEqual((res["issue"], res["started"], len([c for c in calls if "open" in c])), (801, True, 1))
+        st_popen_fail = self.root / "popen-fail.json"
+        with patch.object(incident_filer.subprocess, "Popen", side_effect=BlockingIOError("eagain")):
+            self.assertIsNone(incident_filer.file(row, state_file=st_popen_fail, now=1000.0))
+        self.assertEqual(incident_filer.poll([row], state_file=st_popen_fail), [row])
+        st_comm_fail, fake_proc = self.root / "comm-fail.json", Mock()
+        fake_proc.communicate.side_effect = OSError("pipe read failed")
+        with patch.object(incident_filer.subprocess, "Popen", return_value=fake_proc):
+            self.assertIsNone(incident_filer.file(row, state_file=st_comm_fail, now=1000.0))
+        self.assertEqual(incident_filer.poll([row], state_file=st_comm_fail), [])
         st_refused = self.root / "refused.json"
         _, refused_run = self._runner(fail_open_id="1578436280394448942", open_code=2)
         self.assertIsNone(incident_filer.file(row, state_file=st_refused, runner=refused_run, now=1000.0))
@@ -59,6 +69,7 @@ class IncidentFilerTests(unittest.TestCase):
             ("timeout", Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120))),
             ("child", Mock(side_effect=ChildProcessError("reaped"))),
             ("badjson", lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout="{bad", stderr="")),
+            ("foreignurl", lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout=json.dumps({"url": "https://evil.example/shyamsivakumar/alpha-agent/issues/801"}), stderr="")),
         ):
             st = self.root / f"uncertain-{name}.json"
             self.assertIsNone(incident_filer.file(row, state_file=st, runner=runner, now=1000.0))
@@ -76,13 +87,24 @@ class IncidentFilerTests(unittest.TestCase):
             if cmd[0] == "gh":
                 calls.append(cmd)
                 return SimpleNamespace(returncode=0, stdout=json.dumps([
-                    {"number": True, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/1", "body": marker, "createdAt": "2026-12-04T15:30:00Z"},
-                    {"number": 812, "url": "https://evil.example/shyamsivakumar/alpha-agent/issues/812", "body": marker, "createdAt": "2026-12-04T15:30:00Z"},
+                    {"number": 700, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/700", "body": f"<!-- incident-id: other -->\nquoted:\n{marker}", "createdAt": "2026-12-04T15:20:00Z"},
                     {"number": 812, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/812", "body": f"{marker}\nbody", "createdAt": "2026-12-04T15:30:00Z"},
                 ]), stderr="")
             return base_run(cmd, timeout=timeout)
         res = incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=st_found, now=1050.0, force=True, opener=lambda r, timeout=10: io.BytesIO(single), runner=found_run)
         self.assertEqual((res, len([c for c in calls if "open" in c]), len([c for c in calls if "start" in c])), ([{"id": iid, "issue": 812, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/812", "started": True}], 0, 1))
+        st_gw = self.root / "reconcile-gw.json"
+        self.assertIsNone(incident_filer.file(row, state_file=st_gw, runner=Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120)), now=1000.0))
+        with patch.object(incident_filer.gh_gateway, "run", return_value=SimpleNamespace(returncode=0, stdout="[]", stderr="")) as mock_gw:
+            incident_filer.reconcile_pending(state_file=st_gw, now=1400.0)
+        self.assertEqual(mock_gw.call_args.args[0][:4], ["gh", "issue", "list", "-R"])
+        self.assertEqual(incident_filer.poll([row], state_file=st_gw), [row])
+        st_bad = self.root / "reconcile-bad.json"
+        self.assertIsNone(incident_filer.file(row, state_file=st_bad, runner=Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120)), now=1000.0))
+        for bad_rows in ([{}], [{"number": True, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/1", "body": marker, "createdAt": "2026-12-04T15:30:00Z"}], [{"number": 812, "url": "https://evil.example/shyamsivakumar/alpha-agent/issues/812", "body": marker, "createdAt": "2026-12-04T15:30:00Z"}], [{"number": 812, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/812", "body": marker, "createdAt": "2026-12-04T15:30:00Z"}, {"number": 813, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/813", "body": marker, "createdAt": "2026-12-04T15:31:00Z"}]):
+            bad_gh = lambda cmd, timeout=120, payload=bad_rows: SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            self.assertEqual(incident_filer.reconcile_pending(state_file=st_bad, runner=bad_gh, now=1400.0), [])
+            self.assertTrue(json.loads(st_bad.read_text())["seen"][iid]["pending"])
         st_clear = self.root / "reconcile-clear.json"
         self.assertIsNone(incident_filer.file(row, state_file=st_clear, runner=Mock(side_effect=subprocess.TimeoutExpired(["ticket"], 120)), now=1000.0))
         empty_gh = lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout="[]", stderr="") if cmd[0] == "gh" else SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
@@ -109,6 +131,25 @@ class IncidentFilerTests(unittest.TestCase):
         self.assertEqual(calls, [])
         filed = tick_health.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=self.state, now=100.0, opener=opener, runner=run)
         self.assertEqual((len(filed), len([c for c in calls if "open" in c])), (2, 2))
+        st_batch, (_, base_batch), now_box = self.root / "batch-ts.json", self._runner(), [1000.0]
+        def slow_batch(cmd, timeout=120):
+            res = base_batch(cmd, timeout=timeout)
+            if "open" in cmd: now_box[0] += 400.0
+            return res
+        with patch.object(incident_filer.time, "time", side_effect=lambda: now_box[0]):
+            incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=st_batch, opener=opener, runner=slow_batch)
+        seen_batch = json.loads(st_batch.read_text())["seen"]
+        self.assertEqual((seen_batch[self.payload["incidents"][0]["id"]]["filed_at"], seen_batch[self.payload["incidents"][2]["id"]]["filed_at"]), (1000.0, 1400.0))
+        st_http = self.root / "http-err.json"
+        self.assertEqual(tick_health.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=st_http, now=200.0, opener=Mock(side_effect=http_client.IncompleteRead(b"part")), runner=run), [])
+        opaque = "opaque-read-secret-42"
+        echoed = {**self.payload["incidents"][0], "bundle": {**self.payload["incidents"][0]["bundle"], "actual": f"leaked {opaque}"}}
+        c_tok, r_tok = self._runner()
+        self.assertEqual(incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", token=opaque, state_file=self.root / "tok.json", now=300.0, opener=lambda r, timeout=10: io.BytesIO(json.dumps({"incidents": [echoed]}).encode()), runner=r_tok), [])
+        self.assertEqual(c_tok, [])
+        with patch.dict(os.environ, {"PAPER_INTERNAL_READ_TOKEN": opaque}):
+            with self.assertRaises(ValueError): incident_filer.issue_body(echoed)
+        self.assertNotIn(opaque, json.dumps(list(incident_filer.journal.recent_rows())))
         with patch.object(tick_health, "stale_log_alarm", return_value=""), patch.object(tick_health, "job_exit_alarms", return_value=""), patch.object(tick_health, "drift_alarm", return_value=""), patch.object(tick_health, "stop_rules_alarm", return_value=""), patch.object(tick_health, "refusal_alarm", return_value=""), patch.object(tick_health.subprocess, "run", return_value=SimpleNamespace(stdout="")), patch.object(tick_health, "incident_pass", return_value=[]) as mock_pass:
             with patch.object(sys, "argv", ["/tmp/coordq"]): tick_health.tick_alarm()
             mock_pass.assert_not_called()
@@ -116,3 +157,78 @@ class IncidentFilerTests(unittest.TestCase):
             mock_pass.assert_called_once_with(scheduled=True)
         with patch.object(tick_health.incident_filer, "incident_pass", side_effect=OSError("disk full")):
             self.assertEqual(tick_health.incident_pass(scheduled=True), [])
+        with patch.object(tick_health.incident_filer, "incident_pass", side_effect=RuntimeError("boom")):
+            self.assertEqual(tick_health.incident_pass(scheduled=True), [])
+    def test_rejects_secret_or_token_in_published_kind_and_fields(self):
+        base, clean = self.payload["incidents"][0], self.payload["incidents"][2]
+        token = "opaque-read-token"
+        for bad_kind in (token, f"err_{token}_1"):
+            row = {**base, "kind": bad_kind}
+            with self.assertRaises(ValueError): incident_filer.issue_body(row, token=token)
+            with patch.dict(os.environ, {"PAPER_INTERNAL_READ_TOKEN": token}):
+                with self.assertRaises(ValueError): incident_filer.issue_body(row)
+            calls, run = self._runner()
+            st = self.root / f"kind-{bad_kind}.json"
+            self.assertEqual(incident_filer.poll([row], state_file=st, token=token), [])
+            self.assertIsNone(incident_filer.file(row, state_file=st, runner=run, token=token))
+            self.assertEqual(calls, [])
+        for pat_kind in ("ghp_secret1234567890", "sk-12345678"):
+            row = {**base, "kind": pat_kind}
+            with self.assertRaises(ValueError): incident_filer.issue_body(row)
+            calls, run = self._runner()
+            self.assertEqual(incident_filer.poll([row], state_file=self.root / f"pat-{pat_kind}.json"), [])
+            self.assertIsNone(incident_filer.file(row, state_file=self.root / f"pat-{pat_kind}.json", runner=run))
+            self.assertEqual(calls, [])
+        tok_q = 'tok"quote\\slash'
+        row_q = {**base, "bundle": {**base["bundle"], "posts": [{"text": f"leaked {tok_q}"}]}}
+        with self.assertRaises(ValueError): incident_filer.issue_body(row_q, token=tok_q)
+        c_mix, r_mix = self._runner()
+        st_mix = self.root / "kind-mixed.json"
+        mixed = json.dumps({"incidents": [{**base, "kind": token}, clean]}).encode()
+        filed = incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", token=token, state_file=st_mix, now=500.0, opener=lambda r, timeout=10: io.BytesIO(mixed), runner=r_mix)
+        self.assertEqual(([r["id"] for r in filed], len([c for c in c_mix if "open" in c]), list(json.loads(st_mix.read_text())["seen"])), ([clean["id"]], 1, [clean["id"]]))
+        self.assertNotIn(token, json.dumps(list(incident_filer.journal.recent_rows())))
+    def test_rejects_numeric_count_encoded_echoes_and_persisted_secret_recovery(self):
+        base = self.payload["incidents"][0]
+        num_tok = "42424242"
+        row_cnt = {**base, "count": int(num_tok)}
+        with self.assertRaises(ValueError): incident_filer.issue_body(row_cnt, token=num_tok)
+        calls, run = self._runner()
+        st_cnt = self.root / "count-tok.json"
+        self.assertEqual(incident_filer.poll([row_cnt], state_file=st_cnt, token=num_tok), [])
+        self.assertIsNone(incident_filer.file(row_cnt, state_file=st_cnt, runner=run, token=num_tok))
+        self.assertEqual(calls, [])
+        pct_tok = "opaque/read?token=9"
+        row_pct = {**base, "bundle": {**base["bundle"], "actual": "leaked %6fpaque%2fread%3Ftoken%3d9"}}
+        with self.assertRaises(ValueError): incident_filer.issue_body(row_pct, token=pct_tok)
+        self.assertEqual(incident_filer.poll([row_pct], state_file=self.root / "pct.json", token=pct_tok), [])
+        self.assertIsNone(incident_filer.file(row_pct, state_file=self.root / "pct.json", runner=run, token=pct_tok))
+        self.assertNotIn(pct_tok, incident_filer._scrub("err opaque%2fread%3Ftoken%3d9", pct_tok))
+        self.assertNotIn("opaque%2f", incident_filer._scrub("err opaque%2fread%3Ftoken%3d9", pct_tok))
+        self.assertNotIn("ghp_secret", incident_filer._scrub("err ghp%5Fsecret1234567890"))
+        tok_q = 'tok"quote\\slash'
+        row_q = {**base, "bundle": {**base["bundle"], "posts": [{"text": f"leaked {tok_q}"}]}}
+        self.assertEqual(incident_filer.poll([row_q], state_file=self.root / "q.json", token=tok_q), [])
+        self.assertIsNone(incident_filer.file(row_q, state_file=self.root / "q.json", runner=run, token=tok_q))
+        rec_tok = "persisted-secret-token"
+        st_rec = self.root / "persisted-rec.json"
+        st_rec.write_text(json.dumps({"last_poll": 0.0, "seen": {
+            rec_tok: {"pending": True, "kind": "canary_failed", "first_seen_at": base["firstSeenAt"], "filed_at": 100.0, "started": False},
+            "ok:1": {"pending": True, "kind": rec_tok, "first_seen_at": base["firstSeenAt"], "filed_at": 100.0, "started": False},
+            "ok:2": {"issue": 888, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/888", "kind": rec_tok, "first_seen_at": base["firstSeenAt"], "filed_at": 100.0, "started": False},
+        }}))
+        gh_hit = lambda cmd, timeout=120: SimpleNamespace(returncode=0, stdout=json.dumps([
+            {"number": 887, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/887", "body": f"<!-- incident-id: {rec_tok} -->\nbody", "createdAt": "2026-12-04T15:30:00Z"},
+            {"number": 889, "url": "https://github.com/shyamsivakumar/alpha-agent/issues/889", "body": "<!-- incident-id: ok:1 -->\nbody", "createdAt": "2026-12-04T15:30:00Z"},
+        ]), stderr="") if cmd[0] == "gh" else run(cmd, timeout=timeout)
+        self.assertEqual(incident_filer.reconcile_pending(state_file=st_rec, runner=gh_hit, now=600.0, token=rec_tok), [])
+        res_retry = incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", token=rec_tok, state_file=st_rec, now=700.0, opener=lambda r, timeout=10: io.BytesIO(b'{"incidents":[]}'), runner=gh_hit)
+        self.assertEqual((len(res_retry), res_retry[0]["started"], calls), (1, False, []))
+        after = json.loads(st_rec.read_text())["seen"]
+        self.assertTrue(after[rec_tok]["pending"] and after["ok:1"]["pending"] and not after["ok:2"]["started"])
+        self.assertNotIn(rec_tok, json.dumps(list(incident_filer.journal.recent_rows())))
+        with patch.dict(os.environ, {"PAPER_INTERNAL_READ_TOKEN": "env-kind-secret"}):
+            row_env = {**base, "kind": "env-kind-secret"}
+            c_env, r_env = self._runner()
+            self.assertEqual(incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", state_file=self.root / "env-kind.json", now=800.0, opener=lambda r, timeout=10: io.BytesIO(json.dumps({"incidents": [row_env]}).encode()), runner=r_env), [])
+            self.assertEqual(c_env, [])

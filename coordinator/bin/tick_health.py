@@ -588,7 +588,7 @@ def incident_pass(*, scheduled=True, **kwargs):
         return []
     try:
         return incident_filer.incident_pass(**kwargs)
-    except OSError as exc:
+    except Exception as exc:
         journal.emit("incident_poll_failed", "tick_health", repo=incident_filer.TARGET_REPO, reason=type(exc).__name__)
         return []
 
