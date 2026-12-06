@@ -3,22 +3,22 @@
 Command: `python3 scripts/mac_ops_fast_check.py`
 Host: Shyams-M4.local
 Python: `/usr/bin/python3`
-Checked commit: `08e99d00945deef0fee3289eb5a4faafeb4925aa`
+Checked commit: `e62cfa55a88e719a08acc44698fb1c5cf5af1ea8`
 Working tree clean when the checks ran: yes
 Run result: passed
 
-Wall seconds: 209
+Wall seconds: 180
 
 | Check | Command | Result | Detail | Seconds |
 | --- | --- | --- | --- | --- |
-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 14551 -> 14864; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 889 tests ran (unittest exited 0, selftest exited 0) | 208.6 |
+| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 15649 -> 16225; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 889 tests ran (unittest exited 0, selftest exited 0) | 180.1 |
 | lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.2 |
-| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 11.4 |
-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 43 findings, all in the baseline | 0.4 |
-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py coordinator/bin/core_gh.py coordinator/bin/core_gh_cli.py coordinator/bin/core_policy.py coordinator/bin/core_runner.py coordinator/bin/core_scheduler.py coordinator/bin/core_stall.py coordinator/bin/core_status.py coordinator/bin/core_store.py` | passed | 9 modules, no issues | 0.9 |
-| finding rules | `check_finding_rules(changed files)` | passed |  | 0.3 |
-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-0i2vzm/mac-ops-test/heavy-queue-tlc-lcdpmr1t -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-0i2vzm/mac-ops-test/heavy-queue-tlc-lcdpmr1t/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 1.2 |
-| heavy help | `python3 heavy.py --help` | passed |  | 0.4 |
+| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 10.8 |
+| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 43 findings, all in the baseline | 0.2 |
+| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py coordinator/bin/core_gh.py coordinator/bin/core_gh_cli.py coordinator/bin/core_policy.py coordinator/bin/core_runner.py coordinator/bin/core_scheduler.py coordinator/bin/core_stall.py coordinator/bin/core_status.py coordinator/bin/core_store.py` | passed | 9 modules, no issues | 1.7 |
+| finding rules | `check_finding_rules(changed files)` | passed |  | 0.2 |
+| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-0i2vzm/mac-ops-test/heavy-queue-tlc-5s87vf70 -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-0i2vzm/mac-ops-test/heavy-queue-tlc-5s87vf70/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 1.4 |
+| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
 | python syntax: tests/case_merge_watch_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_merge_watch_proof.py` | passed |  | 0.0 |
 | python syntax: tests/test_core_status_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_core_status_proof.py` | passed |  | 0.0 |
 | python syntax: tests/test_stage2_restored_proofs.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_stage2_restored_proofs.py` | passed |  | 0.0 |
