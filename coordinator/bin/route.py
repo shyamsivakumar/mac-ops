@@ -1,11 +1,9 @@
 import fcntl
-import json
 import os
 import stat
 import subprocess as subprocess
 import sys
 import time
-from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,92 +41,7 @@ def _same_checkpoint_head(path, initial, final, timeout):
 
 
 def evidence(task_type, rows, now, *, runner=None):
-    completions = []
-    capacity, resets, starts, verdicts, results = {}, set(), {}, {}, []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        data = row.get("data") or {}
-        if not isinstance(data, dict):
-            continue
-        event, attempt = row.get("event"), row.get("attempt")
-        provider = data.get("provider") or row.get("provider")
-        if (row.get("kind") == "reset" and number(row.get("at")) > now
-                or event == "provider_exhausted" and number(data.get("reset_at")) > now):
-            if isinstance(provider, str):
-                resets.add(provider)
-        if runner is not None and event == "job_ended" and isinstance(row.get("data"), dict):
-            completions.append(row)
-        if event == "route_observed" and isinstance(provider, str) and (demand := number(data.get("demand"))):
-            previous = capacity.get(provider, demand)
-            capacity[provider] = max(previous, demand) if data.get("success") else max(1, min(previous, demand - 1))
-        elif event == "attempt_started" and isinstance(attempt, str):
-            starts[attempt] = row
-        elif event in ("route_result", "attempt_ended"):
-            results.append(row)
-        elif event == "gate_queued" and isinstance(row.get("model"), str):
-            starts[tuple(str(row.get(field)) for field in ("repo", "pr", "head"))] = row
-        elif event == "gate_verdict":
-            queued = starts.get(tuple(str(row.get(field)) for field in ("repo", "pr", "head")))
-            if queued and task_type == "review":
-                results.append({**queued, "data": {"verified": True, "seconds": number(row.get("ts")) - number(queued.get("ts"))}})
-            if isinstance(row.get("thread"), str):
-                verdicts[row["thread"]] = data.get("verdict")
-            for model in data.get("builder_models") or [data.get("builder_model")]:
-                if isinstance(model, str):
-                    results.append({"model": model, "kind": "build", "data": {"verified": data.get("verdict") == "PASS"}})
-    stats = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
-    build_attempts = defaultdict(list)
-    observations, aggregates = [], []
-    for row in results:
-        start = starts.get(row.get("attempt") if isinstance(row.get("attempt"), str) else None) or row
-        data, fields = row.get("data") or {}, start.get("data") or {}
-        kind = fields.get("taskType") or start.get("kind")
-        if kind != task_type and not (task_type == "review" and kind == "gate"):
-            continue
-        model = start.get("model")
-        if not isinstance(model, str):
-            continue
-        provider = fields.get("provider") or start.get("provider")
-        key = (provider if isinstance(provider, str) else None, model.rsplit("/", 1)[-1])
-        verdict = verdicts.get(row.get("thread")) if isinstance(row.get("thread"), str) else None
-        passed = data.get("verified") is True or (task_type == "review" and verdict in ("PASS", "FAIL", "SPLIT"))
-        aggregate = stats[key]
-        aggregate[0] += 1
-        aggregate[1] += int(passed)
-        aggregate[2] += int(passed or data.get("outcome") == "completed")
-        aggregate[4] += number(data.get("seconds"))
-        thread = row.get("thread")
-        completed_attempt = start.get("event") == "attempt_started" and row.get("event") == "attempt_ended"
-        checkpoint = (completed_attempt and not passed and start.get("kind") == "build"
-                      and data.get("outcome") == "completed" and isinstance(thread, str) and thread)
-        launch, seen = number(fields.get("started", start.get("ts"))), number(row.get("ts"))
-        if runner is not None:
-            job, head = row.get("attempt"), start.get("head")
-            key = (job, head) if completed_attempt and isinstance(job, str) and (head is None or isinstance(head, str)) else None
-            observations.append(dict(handle=thread if completed_attempt and isinstance(thread, str) else None,
-                                     early_candidate=checkpoint, model=model, cost_usd=data.get("cost_usd"),
-                                     receipt_key=key, launched_at=launch, seen_at=seen))
-            aggregates.append(aggregate)
-        else:
-            aggregate[3] += number(data.get("cost_usd"))
-            if checkpoint:
-                build_attempts[thread].append((launch, seen, aggregate))
-    if runner is None and build_attempts:
-        deadline = time.monotonic() + 1
-        for aggregate, path, initial, final, _, _ in _first_run_checkpoints(build_attempts, deadline, 180):
-            if _same_checkpoint_head(path, initial, final, min(deadline - time.monotonic(), 0.25)):
-                aggregate[2] -= 1
-                aggregate[5] += 1
-    elif runner is not None and observations:
-        for index, measured in enumerate(runner.read(attempts=observations, completions=completions, timeout=1, max_seconds=180)):
-            aggregate = aggregates[index]
-            aggregate[3] += number(measured["cost_usd"])
-            if (observations[index]["early_candidate"] and measured["head_before"] is not None
-                    and measured["head_before"] == measured["head_after"] and measured["seconds"] < 180):
-                aggregate[2] -= 1
-                aggregate[5] += 1
-    return capacity, resets, stats
+    return core_scheduler.route_evidence(task_type, rows, now, runner=runner, first_run_checkpoints_fn=_first_run_checkpoints, same_checkpoint_head_fn=_same_checkpoint_head, monotonic_fn=time.monotonic)
 
 
 def place(job, manifests, *, live_local, slots, load, cpus, local_repos=(), rows=None, active_counts=None, now=None):
@@ -136,33 +49,7 @@ def place(job, manifests, *, live_local, slots, load, cpus, local_repos=(), rows
 
 
 def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=None, why=None):
-    capacity, resets, stats = evidence(task_type, rows, time.time() if now is None else now, runner=live_runner(None))
-    blocked = set(blocked) | resets
-
-    def score(entry, explanation=None):
-        selection = models.selection_for(entry, task_type)
-        provider, model = selection["instanceId"], selection["model"].rsplit("/", 1)[-1]
-        count, passed, succeeded, cost, seconds, early_ends = stats.get(
-            (provider, model), stats.get((None, model), (0, 0, 0, 0, 0, 0)),
-        )
-        pressure = provider_load(provider, active_counts) / capacity[provider] if provider in capacity else 0
-        load = models.load_of(entry, active_counts)
-        if explanation is not None:
-            explanation.update(provider=provider, observations=count, verified=passed, completed=succeeded,
-                               cost_usd=cost, seconds=seconds, capacity=capacity.get(provider),
-                               provider_pressure=pressure, active_on_route=load, early_ends=early_ends)
-        return (pressure >= 1, -(passed / cost if cost else 0), early_ends / count if count else 0,
-                -(succeeded / count if count else 0),
-                seconds / count if seconds else float("inf"), pressure, load)
-
-    available = (entry for entry in candidates
-                 if not models.entry_blocked(entry, blocked)
-                 and models.identity(models.selection_for(entry, task_type)) not in blocked
-                 and entry["vendor"] not in resets and entry["selection"]["instanceId"] not in resets)
-    selected = min(available, key=score, default=None)
-    if selected is not None and why is not None:
-        score(selected, why)
-    return selected
+    return core_scheduler.select_route(task_type, candidates, rows, blocked=blocked, active_counts=active_counts, now=now, why=why, evidence_fn=evidence, runner_fn=live_runner, now_fn=time.time, selection_for_fn=models.selection_for, load_of_fn=models.load_of, provider_load_fn=provider_load, entry_blocked_fn=models.entry_blocked, identity_fn=models.identity)
 
 
 def shadow_default(task_type, chosen, rows, *, ticket=None, request_id=None, candidates=None,
@@ -175,31 +62,17 @@ def shadow_default(task_type, chosen, rows, *, ticket=None, request_id=None, can
             settings = models.read_json(config)
         except FileNotFoundError:
             settings = {}
-        if not isinstance(settings, dict) or settings.get("routerShadow", "on") not in ("on", "off"):
-            raise ValueError("routerShadow must be on or off")
-        if settings.get("routerShadow") == "off":
+        if not core_scheduler.router_shadow_enabled(settings):
             return chosen
-        if ticket is None and request_id:
-            request = journal.parse_request_id(request_id)
-            if request["ticket"] is not None:
-                ticket = f"{request['repo']}#{request['ticket']}"
         now = time.time() if now is None else now
         if candidates is None:
             candidates = models.in_order("fix" if task_type == "fix" else "build", task_type=task_type)
-        alternatives = (entry for entry in candidates if models.selection_for(entry, task_type)["model"] != chosen)
         if blocked is None:
             blocked_path = models.blocked_path()
             provider_blocks = models.read_blocked_file(blocked_path)["blocked"]
             anchor = models._file_anchor(blocked_path, now)
             blocked = {key for key, data in provider_blocks.items() if models.expiry(data, anchor) > now}
-        why = {}
-        alternative = choose(task_type, alternatives, signals() if rows is None else rows,
-                             blocked=blocked, active_counts=active_counts,
-                             now=now, why=why)
-        would_pick = models.selection_for(alternative, task_type)["model"] if alternative else None
-        line = (json.dumps({"ts": now, "ticket": ticket, "task_type": task_type, "chosen": chosen,
-                            "would_pick": would_pick, "why": why or {"outcome": "no eligible non-default model"}},
-                           allow_nan=False) + "\n").encode("utf-8")
+        line = core_scheduler.format_shadow_record(task_type, chosen, signals() if rows is None else rows, ticket=ticket, request_id=request_id, candidates=candidates, blocked=blocked, active_counts=active_counts, now=now, parse_request_id_fn=journal.parse_request_id, choose_fn=choose, selection_for_fn=models.selection_for)
         journal_dir = Path(os.environ.get("COORD_JOURNAL_DIR") or journal.DEFAULT_DIR).expanduser()
         path = journal_dir.with_name("router-shadow.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,11 +97,7 @@ def shadow_default(task_type, chosen, rows, *, ticket=None, request_id=None, can
 
 
 def reviewer(builder_vendor, rows, *, candidates=None, blocked=(), now=None):
-    excluded = {builder_vendor} if isinstance(builder_vendor, str) else set(builder_vendor or ())
-    candidates = models.entries("review") if candidates is None else candidates
-    selected = choose("review", (e for e in candidates if e["vendor"] not in excluded), rows,
-                      blocked=blocked, now=now)
-    return selected["selection"] if selected else None
+    return core_scheduler.select_reviewer(builder_vendor, rows, candidates=candidates, blocked=blocked, now=now, entries_fn=models.entries, choose_fn=choose)
 
 
 def gate_model(builder_models, *, table, candidates, rows, blocked, exclude_vendors, now):
@@ -240,12 +109,8 @@ def rebalance_launch_args(args, *, entry, blocked, refused, unsupported, after_r
 
 
 def available(list_name, task_type, *, active_counts=None, allow=None, blocked=None):
-    blocked = models.blocked_identities() if blocked is None else blocked
-    candidates = (e for e in models.in_order(list_name, task_type=task_type) if allow is None or allow(e))
-    return choose(task_type, candidates, signals(), blocked=blocked, active_counts=active_counts)
+    return core_scheduler.select_available(list_name, task_type, active_counts=active_counts, allow=allow, blocked=blocked, blocked_identities_fn=models.blocked_identities, in_order_fn=models.in_order, signals_fn=signals, choose_fn=choose)
 
 
 def on_refusal(selection, task_type, list_name, *, active_counts, allow):
-    refused = models.selection_identities(selection, list_name)
-    return available(list_name, task_type, active_counts=active_counts, allow=allow,
-                     blocked=models.blocked_identities(table=None) | refused)
+    return core_scheduler.select_after_refusal(selection, task_type, list_name, active_counts=active_counts, allow=allow, selection_identities_fn=models.selection_identities, blocked_identities_fn=models.blocked_identities, available_fn=available)
