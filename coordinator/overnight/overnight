@@ -6776,27 +6776,6 @@ def main() -> int:
         prog="overnight", description="The overnight shift's command line."
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    order = sub.add_parser(
-        "order",
-        help="order the whole board and write one summary line to the shift log",
-    )
-    order.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="read only; the one shift-log line is the record of the night",
-    )
-    order.add_argument(
-        "--root",
-        default=None,
-        help="the folder that holds the shift's records (default the runtime folder)",
-    )
-    order.add_argument(
-        "--deadline",
-        type=int,
-        default=DEFAULT_DEADLINE,
-        help=f"seconds the whole order may take (default {DEFAULT_DEADLINE})",
-    )
-    order.set_defaults(func=cmd_order)
     board = sub.add_parser(
         "board",
         help="return the whole board, ordered, with the action each item needs",
@@ -6917,24 +6896,6 @@ def main() -> int:
         help=f"seconds the whole run may take (default {DEFAULT_DEADLINE})",
     )
     park.set_defaults(func=cmd_park)
-    turncap = sub.add_parser("turncap", help="run one canonical turn cap pass")
-    turncap.add_argument("--dry-run", action="store_true")
-    turncap.set_defaults(func=lambda args: __import__("turn_cap").one_pass(args.dry_run))
-    integrity = sub.add_parser("board-integrity", help="audit a complete JSON board snapshot from stdin")
-    integrity.set_defaults(func=lambda args: __import__("board_integrity").main())
-    results = sub.add_parser("script-results", help="reconcile script records from stdin; emit recut actions")
-    results.add_argument("--now", type=float, required=True)
-    results.set_defaults(func=lambda args: __import__("script_results").audit_main(args.now))
-    wrapper = sub.add_parser("script-run", help="run a bounded script and post its RESULT")
-    wrapper.add_argument("--repo", required=True)
-    wrapper.add_argument("--issue", type=int, required=True)
-    wrapper.add_argument("--sha", required=True)
-    wrapper.add_argument("--timeout", type=float, required=True)
-    wrapper.add_argument("--artifact", required=True)
-    wrapper.add_argument("command", nargs=argparse.REMAINDER)
-    wrapper.set_defaults(func=lambda args: __import__("script_results").run_script(
-        args.repo, args.issue, args.sha, args.timeout,
-        args.command[1:] if args.command[:1] == ["--"] else args.command, args.artifact))
     selftest = sub.add_parser("selftest", help="run isolated registered fixture evals")
     selftest.add_argument("--live", action="store_true", help="run two bounded read-only GitHub/T3 smoke passes")
     selftest.set_defaults(func=lambda args: (__import__("live_smoke").main() if args.live
