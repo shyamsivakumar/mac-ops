@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
+import fnmatch
 import glob
 import json
 import math
+import posixpath
 import random
 import re
 import shlex
 import time
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 GATE_ROUND_CAP = 3
 OPEN_FINDINGS_NONE = "Open critical or major findings: none"
@@ -301,11 +303,15 @@ def matches(row: Mapping[str, Any], event: str, fields: Sequence[tuple[str, str,
     return bool((row.get("event") or row.get("cls")) == event) and all(
         (a := _lookup(row, k)) is not None and (v in str(a) if op == "~=" else str(a) == str(v)) for k, op, v in fields)
 
-def read_sources(sources: Sequence[str]) -> tuple[list[dict[str, Any]], int, list[str]]:
+class _PathLike(Protocol):
+    def __fspath__(self) -> str: ...
+
+def read_sources(sources: Sequence[str | _PathLike]) -> tuple[list[dict[str, Any]], int, list[str]]:
     rows: list[dict[str, Any]] = []
     errors: list[str] = []
     bad = 0
-    for src in sources:
+    for raw_src in sources:
+        src = str(raw_src)
         norm = glob.escape(src.rstrip("/"))
         files = sorted(glob.glob(f"{norm}/events-*.jsonl")) if src and glob.glob(f"{norm}/") else ([src] if src and glob.glob(glob.escape(src)) else [])
         if not files:
@@ -326,7 +332,7 @@ def read_sources(sources: Sequence[str]) -> tuple[list[dict[str, Any]], int, lis
                 errors.append(f"{path}: {exc}")
     return rows, bad, errors
 
-def verify_fix(event: str, fields: Sequence[tuple[str, str, str]], merged_at: Any, sources: Sequence[str] | None = None, now: Any = None, window_hours: float = 72.0,
+def verify_fix(event: str, fields: Sequence[tuple[str, str, str]], merged_at: Any, sources: Sequence[str | _PathLike] | None = None, now: Any = None, window_hours: float = 72.0,
                min_window_hours: float = 12.0, max_ratio: float = 0.25, loaded: tuple[Sequence[Mapping[str, Any]], int, Sequence[str]] | None = None) -> dict[str, Any]:
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in (window_hours, min_window_hours, max_ratio)) or window_hours <= 0 or min_window_hours < 0 or window_hours < min_window_hours or not (0.0 <= max_ratio <= 1.0):
         raise ValueError("invalid window or ratio parameters")
@@ -353,3 +359,77 @@ def format_reopen_comment(res: Mapping[str, Any]) -> str:
         raise ValueError("cannot reopen without numeric before/after counts and rates")
     return (f"Post-merge fix verification: **{res['verdict']}** for `{' '.join([str(res['event']), *(str(f) for f in res.get('fields', ()))])}`.\n"
             f"- Before ({res['window_hours']:.1f}h): {res['before_count']} ({res['before_rate']:.2f}/d)\n- After ({res.get('after_hours', res['elapsed_hours']):.1f}h): {res['after_count']} ({res['after_rate']:.2f}/d)\n- Reason: {res['reason']} (unreadable lines skipped: {res['bad_lines']})")
+
+MAC_OPS_REPO, DEFAULT_PROOF = "shyamsivakumar/mac-ops", "evidence/check-proof.md"
+MAC_OPS_MODULE_REGISTRIES: frozenset[str] = frozenset({"coordinator/PARTS.md", "policy/fr_dp.json", "scripts/design_matrix.py"})
+_NOT_IN_PATH, _FILE_END = r"(?<![A-Za-z0-9_.*~/\\-])", r"(?!\.[A-Za-z0-9])(?![A-Za-z0-9_/\\])"
+FILE_TOKEN = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.(?:py|js|mjs|cjs|json|md|sh|ts|tsx|jsx|yml|yaml|cfg|toml|txt|html|css|swift)" + _FILE_END)
+DOCKERFILE_TOKEN = re.compile(_NOT_IN_PATH + r"Dockerfile(?:\.[A-Za-z0-9_-]+)?\b")
+def token_matches_any(token: str, tokens: Iterable[str]) -> bool:
+    t_norm = re.sub(r"^(?:\./)+", "", token)
+    for other in tokens:
+        o_norm = re.sub(r"^(?:\./)+", "", other)
+        if t_norm == o_norm or (not ("/" in token and "/" in other) and t_norm.rsplit("/", 1)[-1] == o_norm.rsplit("/", 1)[-1]):
+            return True
+    return False
+def evidence_dir(proof_path: str | None, *, default_proof: str = DEFAULT_PROOF) -> str:
+    return "" if not proof_path or proof_path == default_proof else posixpath.dirname(proof_path.rstrip("/"))
+def in_evidence(path: str, evidence: str | None = "") -> bool:
+    directory = (evidence or "").rstrip("/")
+    return directory.startswith("evidence/") and path.startswith(directory + "/")
+def is_test_file(name: str) -> bool:
+    return name.startswith("test_") and name.endswith(".py")
+def named_sources(changed: Iterable[str], tokens: Any = None) -> list[str]:
+    return [path for path in changed if not path.startswith(("evidence/", "tests/"))]
+def token_matches(path: str, token: str, *, match_dir: bool = False) -> bool:
+    qualified, target, base = "/" in token, token, posixpath.basename(path)
+    while target.startswith("./"):
+        target = target[2:]
+    if path == target or (not qualified and base == target) or ((qualified or match_dir) and target and path.startswith(target.rstrip("/") + "/")):
+        return True
+    if "*" in target or "?" in target:
+        pattern = target.replace("[", "[[]")
+        return fnmatch.fnmatchcase(path, pattern) or (not qualified and fnmatch.fnmatchcase(base, pattern))
+    return False
+def in_scope(path: str, tokens: Iterable[str], changed: Iterable[str] = (), evidence: str | None = "") -> tuple[bool, str]:
+    base = posixpath.basename(path)
+    if in_evidence(path, evidence):
+        return True, f"{path} is the ticket's evidence and travels with the change"
+    for token in tokens:
+        if token_matches(path, token):
+            return True, f"{path} is named by {token}"
+    if path.startswith("tests/") and is_test_file(base):
+        stem = posixpath.splitext(base)[0].removeprefix("test_")
+        for other in named_sources(changed, tokens):
+            if stem == posixpath.splitext(posixpath.basename(other))[0]:
+                return True, f"{path} tests {other}"
+    return False, ""
+def names_a_scope(tokens: Iterable[str]) -> bool:
+    return any(any(c in t for c in "*?[/") or FILE_TOKEN.fullmatch(t.rsplit("/", 1)[-1]) is not None
+               or DOCKERFILE_TOKEN.fullmatch(t.rsplit("/", 1)[-1]) is not None for t in tokens)
+def _is_coordinator_bin_module(path: Any) -> bool:
+    name = path[len("coordinator/bin/"):] if isinstance(path, str) and path.startswith("coordinator/bin/") else ""
+    return bool(name) and "/" not in name and not name.startswith(".") and name.endswith(".py")
+def evaluate_scope(files: Iterable[str], tokens: Collection[str], excluded: Collection[str] = (),
+                   evidence: str | None = "", error: str = "", *, strict: bool = True,
+                   added: Iterable[str] | None = (), repo: str | None = MAC_OPS_REPO) -> dict[str, Any]:
+    if error:
+        return {"item": "scope", "status": "fail", "required": True, "unknown": True,
+                "detail": f"the files of the pull request were not read to the end, so the scope cannot be judged: {error}"}
+    file_list = list(files)
+    if blocked := [p for p in file_list if any(token_matches(p, t, match_dir=True) for t in excluded)]:
+        return {"item": "scope", "status": "fail", "required": True, "detail": "the ticket excludes it: " + ", ".join(sorted(blocked))}
+    if not tokens or not names_a_scope(tokens):
+        return {"item": "scope", "status": "fail" if strict else "pass", "required": True,
+                "detail": ("the ticket names no file in this repository, so the scope cannot be judged: the ticket has to name the files it changes"
+                           if strict else "no excluded files changed (product repo scope reviewed by gate)")}
+    scope_set = set(file_list)
+    registry_allowed = (strict and (repo or "").lower() == MAC_OPS_REPO.lower()
+                        and any(p in scope_set and _is_coordinator_bin_module(p) and in_scope(p, tokens, file_list, evidence)[0] for p in (added or ())))
+    test_changed = ([p for p in file_list if p not in MAC_OPS_MODULE_REGISTRIES or any(token_matches(p, t) for t in tokens)]
+                    if registry_allowed else file_list)
+    if outside := [p for p in file_list if not in_scope(p, tokens, test_changed, evidence)[0] and not (registry_allowed and p in MAC_OPS_MODULE_REGISTRIES)]:
+        return {"item": "scope", "status": "fail" if strict else "pass", "required": True,
+                "detail": (("outside the ticket's stated scope: " if strict else "no excluded files changed (product repo scope reviewed by gate; additional files: ")
+                           + ", ".join(sorted(outside)) + ("" if strict else ")"))}
+    return {"item": "scope", "status": "pass", "required": True, "detail": "every changed file is inside the ticket's stated scope"}
