@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import ast
 import collections
+from contextlib import closing
 import datetime
 import json
 import os
 from pathlib import Path
 import pwd
+import re
+import sqlite3
 import unittest
 
 from coordinator.v2 import gate
@@ -15,18 +18,32 @@ from coordinator.v2 import gate
 ROOT = Path(__file__).resolve().parents[1]
 GATE_PATH = ROOT / "coordinator" / "v2" / "gate.py"
 JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-2026-12.jsonl"
+STATE_DB_REL = Path(".t3") / "userdata" / "statev2.sqlite"
+ORB_REGISTRY_REL = Path("Code") / "coordinator" / "queue" / "orb-projects.json"
 DEFAULT_JOURNAL = Path.home() / JOURNAL_REL
 
 
-def resolve_journal_path() -> Path:
-    override = os.environ.get("V2_GATE_JOURNAL")
+def _resolve_home_file(rel: Path, env_var: str) -> Path:
+    override = os.environ.get(env_var)
     if override:
         return Path(override)
     for home in (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir)):
-        candidate = home / JOURNAL_REL
+        candidate = home / rel
         if candidate.is_file():
             return candidate
-    return DEFAULT_JOURNAL
+    return Path.home() / rel
+
+
+def resolve_journal_path() -> Path:
+    return _resolve_home_file(JOURNAL_REL, "V2_GATE_JOURNAL")
+
+
+def resolve_state_db_path() -> Path:
+    return _resolve_home_file(STATE_DB_REL, "V2_GATE_STATE_DB")
+
+
+def resolve_orb_registry_path() -> Path:
+    return _resolve_home_file(ORB_REGISTRY_REL, "V2_GATE_ORB_REGISTRY")
 REPO = "shyamsivakumar/mac-ops"
 HEAD_A = "1" * 40
 HEAD_B = "2" * 40
@@ -38,8 +55,25 @@ def _pass_reply(head: str, *, extra: str = "") -> str:
     return f"{extra}CHECK RECORD: {head} unittest | passed\nPROVIDES: PASS {head}\nCHECK: PASS {head}\nVERDICT: PASS"
 
 
-def _load_day(path: Path, day: str) -> list[dict]:
-    rows: list[dict] = []
+_DUMMY_HEAD_RE = re.compile(r"([0-9a-f])\1{39}")
+
+
+def _iso_epoch(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _is_leaked_selftest_fixture(head: str, gvs: list[dict]) -> bool:
+    return bool(gvs) and all(g.get("thread") == "gate" for g in gvs) and bool(_DUMMY_HEAD_RE.fullmatch(head))
+
+
+def _load_through_day(path: Path, day: str) -> tuple[list[dict], list[dict]]:
+    prior_rows: list[dict] = []
+    day_rows: list[dict] = []
     with path.open(encoding="utf-8") as fh:
         for line in fh:
             s = line.strip()
@@ -48,31 +82,245 @@ def _load_day(path: Path, day: str) -> list[dict]:
             row = json.loads(s)
             ts = row.get("ts")
             if isinstance(ts, (int, float)):
-                if datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d") == day:
-                    rows.append(row)
-    return rows
+                rday = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
+                if rday < day:
+                    prior_rows.append(row)
+                elif rday == day:
+                    day_rows.append(row)
+    return prior_rows, day_rows
+
+
+def _load_transcripts(
+    pairs: set[tuple[str, str]], state_db_path: Path, orb_path: Path,
+) -> tuple[dict[tuple[str, str], tuple[str, str | None, str | None, float | None]], int]:
+    """Bind each (thread, head) to a unique verdict-bearing assistant message; ambiguous matches count as missing."""
+    out: dict[tuple[str, str], tuple[str, str | None, str | None, float | None]] = {}
+    ambiguous = 0
+    by_thread: dict[str, set[str]] = collections.defaultdict(set)
+    for thr, head in pairs:
+        by_thread[thr].add(head)
+
+    if state_db_path.is_file():
+        with closing(sqlite3.connect(state_db_path.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as db:
+            for thr, heads in sorted(by_thread.items()):
+                msgs = db.execute(
+                    """
+                    SELECT json_extract(i.payload_json, '$.text'),
+                           i.updated_at,
+                           json_extract(p.payload_json, '$.model'),
+                           (SELECT json_extract(initial.payload_json, '$.workspacePreparation.baseRef')
+                            FROM orchestration_v2_projection_runs initial
+                            WHERE initial.thread_id = r.thread_id AND initial.ordinal <= r.ordinal
+                              AND json_extract(initial.payload_json, '$.workspacePreparation.type') = 'worktree'
+                            ORDER BY initial.ordinal DESC LIMIT 1)
+                    FROM orchestration_v2_projection_turn_items i
+                    JOIN orchestration_v2_projection_runs r ON r.run_id = i.run_id AND r.thread_id = i.thread_id
+                    LEFT JOIN orchestration_v2_projection_provider_turns p
+                         ON p.provider_turn_id = i.provider_turn_id AND p.thread_id = i.thread_id
+                    WHERE i.thread_id = ? AND i.type = 'assistant_message'
+                    ORDER BY r.ordinal ASC, i.ordinal ASC
+                    """,
+                    (thr,),
+                ).fetchall()
+                for head in sorted(heads):
+                    hits = [
+                        m for m in msgs
+                        if isinstance(m[0], str) and head in m[0] and gate.parse_reply(m[0], head) is not None
+                    ]
+                    if len(hits) == 1:
+                        text, updated_at, model, base_sha = hits[0]
+                        out[(thr, head)] = (
+                            text,
+                            model if isinstance(model, str) else None,
+                            base_sha if isinstance(base_sha, str) else None,
+                            _iso_epoch(updated_at),
+                        )
+                    elif len(hits) > 1:
+                        ambiguous += 1
+
+    missing = pairs - out.keys()
+    if missing and orb_path.is_file():
+        orb = json.loads(orb_path.read_text(encoding="utf-8"))
+        for thr, head in sorted(missing):
+            rec = orb.get(thr)
+            rep = rec.get("gateReport") if isinstance(rec, dict) else None
+            if isinstance(rep, str) and head in rep and gate.parse_reply(rep, head) is not None:
+                out[(thr, head)] = (
+                    rep,
+                    rec.get("model") if isinstance(rec.get("model"), str) else None,
+                    None,
+                    _iso_epoch(rec.get("completedAt") or rec.get("updatedAt")),
+                )
+    return out, ambiguous
+
+
+def replay_independent_day(
+    journal_path: Path, state_db_path: Path, orb_path: Path, day: str = "2026-12-05",
+) -> dict:
+    """Replay launched production gate outcomes from run-bound raw transcripts at completion time."""
+    prior_rows, rows = _load_through_day(journal_path, day)
+    all_launches = [
+        r for r in (*prior_rows, *rows)
+        if r.get("event") == "launched" and r.get("kind") == "gate" and r.get("repo") and r.get("pr") and r.get("head")
+    ]
+    launched_keys = {(r["repo"], r["pr"], r["head"]) for r in all_launches}
+
+    truth_by_key: dict[tuple[str, int, str], list[dict]] = collections.defaultdict(list)
+    unlaunched_keys: dict[tuple[str, int, str], list[dict]] = collections.defaultdict(list)
+    for r in rows:
+        if r.get("event") == "gate_verdict":
+            key = (r["repo"], r["pr"], r["head"])
+            if key in launched_keys:
+                truth_by_key[key].append(r)
+            else:
+                unlaunched_keys[key].append(r)
+
+    unexplained_unlaunched = [
+        {"repo": repo, "pr": pr, "head": head, "threads": [g.get("thread") for g in gvs]}
+        for (repo, pr, head), gvs in sorted(unlaunched_keys.items())
+        if not _is_leaked_selftest_fixture(head, gvs)
+    ]
+
+    relevant_launches = [r for r in all_launches if (r["repo"], r["pr"], r["head"]) in truth_by_key or r in rows]
+    pairs = {
+        (r["thread"], r["head"])
+        for r in relevant_launches
+        if isinstance(r.get("thread"), str) and r["thread"]
+    }
+    transcripts, ambiguous = _load_transcripts(pairs, state_db_path, orb_path)
+
+    # Include prior-day launches for cross-day verdicts on `day`, strip ALL gate_verdict and gate_finding rows,
+    # and insert each uniquely bound transcript at its actual completion timestamp.
+    carry_in = [
+        r for r in prior_rows
+        if r.get("event") not in ("gate_verdict", "gate_finding")
+        and (r.get("repo"), r.get("pr"), r.get("head")) in truth_by_key
+    ]
+    base_stream = [r for r in (*carry_in, *rows) if r.get("event") not in ("gate_verdict", "gate_finding")]
+    stamped: list[tuple[float, int, dict]] = [
+        (float(r["ts"]) if isinstance(r.get("ts"), (int, float)) else 0.0, idx, r)
+        for idx, r in enumerate(base_stream)
+    ]
+    emitted_pairs: set[tuple[str, str]] = set()
+    seq = len(stamped)
+    for r in relevant_launches:
+        thr, head = r.get("thread"), r.get("head")
+        if not isinstance(thr, str) or not thr or (thr, head) in emitted_pairs or (thr, head) not in transcripts:
+            continue
+        emitted_pairs.add((thr, head))
+        reply, model, base_sha, done_ts = transcripts[(thr, head)]
+        launch_ts = float(r["ts"]) if isinstance(r.get("ts"), (int, float)) else 0.0
+        event_ts = done_ts if done_ts is not None and done_ts >= launch_ts else launch_ts + 1e-3
+        data: dict[str, str] = {"reply": reply}
+        if base_sha:
+            data["base_sha"] = base_sha
+        stamped.append((event_ts, seq, {
+            "ts": event_ts, "event": "gate", "repo": r.get("repo"),
+            "pr": r.get("pr"), "head": head, "thread": thr,
+            "kind": "gate", "model": model or r.get("model"), "data": data,
+        }))
+        seq += 1
+    stamped.sort(key=lambda item: (item[0], item[1]))
+    independent = [ev for _, _, ev in stamped]
+
+    agree = 0
+    mismatches = []
+    base_sha_agree = 0
+    base_sha_total = 0
+    mid_running_ok = 0
+    mid_running_total = 0
+    max_unknown = 0
+    transcripts_found = 0
+    for (repo, pr, head), gvs in sorted(truth_by_key.items()):
+        expected = gvs[-1]["data"]["verdict"]
+        if any((g.get("thread"), head) in transcripts for g in gvs):
+            transcripts_found += 1
+        dec = gate.decide(independent, repo, pr, head)
+        max_unknown = max(max_unknown, len(dec.unknown))
+        if dec.verdict == expected:
+            agree += 1
+        else:
+            mismatches.append({
+                "repo": repo, "pr": pr, "head": head,
+                "old": expected, "v2": dec.verdict, "rejected": list(dec.rejected), "class": "new_bug",
+            })
+        bsha = gvs[-1]["data"].get("base_sha")
+        if bsha:
+            base_sha_total += 1
+            if gate.verdict(independent, repo, pr, head, base=bsha) == expected:
+                base_sha_agree += 1
+        launch_idx = next(
+            (i for i, r in enumerate(independent)
+             if r.get("event") == "launched" and r.get("kind") == "gate"
+             and (r.get("repo"), r.get("pr"), r.get("head")) == (repo, pr, head)),
+            None,
+        )
+        if launch_idx is not None:
+            mid_running_total += 1
+            if gate.verdict(independent[:launch_idx + 1], repo, pr, head) == "running":
+                mid_running_ok += 1
+
+    return {
+        "day": day, "total_rows": len(rows), "unknown_shapes": max_unknown,
+        "input_verdict_rows": sum(1 for e in independent if e.get("event") == "gate_verdict"),
+        "input_finding_rows": sum(1 for e in independent if e.get("event") == "gate_finding"),
+        "total": len(truth_by_key), "transcripts_found": transcripts_found,
+        "ambiguous_transcripts": ambiguous,
+        "agree": agree, "mismatches": mismatches,
+        "base_sha_agree": base_sha_agree, "base_sha_total": base_sha_total,
+        "mid_running_ok": mid_running_ok, "mid_running_total": mid_running_total,
+        "unlaunched_keys": len(unlaunched_keys),
+        "unexplained_unlaunched": unexplained_unlaunched,
+    }
 
 
 def replay_day(path: Path, day: str = "2026-12-05") -> dict:
-    rows = _load_day(path, day)
+    """Journal-only replay with every recorded data['verdict'] label stripped (no circular outcome supply)."""
+    prior_rows, rows = _load_through_day(path, day)
+    launched_keys = {
+        (r["repo"], r["pr"], r["head"])
+        for r in (*prior_rows, *rows)
+        if r.get("event") == "launched" and r.get("kind") == "gate" and r.get("repo") and r.get("pr") and r.get("head")
+    }
     real_by_key: dict[tuple[str, int, str], list[dict]] = collections.defaultdict(list)
     raw_by_key: dict[tuple[str, int, str], list[dict]] = collections.defaultdict(list)
+    unlaunched_keys: dict[tuple[str, int, str], list[dict]] = collections.defaultdict(list)
     for r in rows:
         if r.get("event") == "gate_verdict":
             key = (r["repo"], r["pr"], r["head"])
             raw_by_key[key].append(r)
-            if r.get("thread") != "gate":
+            if key in launched_keys:
                 real_by_key[key].append(r)
+            else:
+                unlaunched_keys[key].append(r)
+    unexplained_unlaunched = [
+        {"repo": repo, "pr": pr, "head": head, "threads": [g.get("thread") for g in gvs]}
+        for (repo, pr, head), gvs in sorted(unlaunched_keys.items())
+        if not _is_leaked_selftest_fixture(head, gvs)
+    ]
+
+    carry_in = [
+        r for r in prior_rows
+        if r.get("event") not in ("gate_verdict", "gate_finding")
+        and (r.get("repo"), r.get("pr"), r.get("head")) in real_by_key
+    ]
+    stripped_rows: list[dict] = list(carry_in)
+    for r in rows:
+        if r.get("event") == "gate_verdict":
+            data = r.get("data") or {}
+            if any(isinstance(data.get(f), str) for f in ("reply", "text", "lines")):
+                clean_data = {k: v for k, v in data.items() if k != "verdict"}
+                stripped_rows.append({**r, "data": clean_data})
+            continue
+        stripped_rows.append(r)
 
     real_agree = 0
     real_mismatches = []
     base_agree = 0
-    mid_running_ok = 0
-    mid_running_total = 0
     max_unknown = 0
     for (repo, pr, head), gvs in sorted(real_by_key.items()):
         expected = gvs[-1]["data"]["verdict"]
-        dec = gate.decide(rows, repo, pr, head)
+        dec = gate.decide(stripped_rows, repo, pr, head)
         max_unknown = max(max_unknown, len(dec.unknown))
         if dec.verdict == expected:
             real_agree += 1
@@ -81,28 +329,18 @@ def replay_day(path: Path, day: str = "2026-12-05") -> dict:
                 "repo": repo, "pr": pr, "head": head,
                 "old": expected, "v2": dec.verdict, "class": "new_bug",
             })
-        if gate.verdict(rows, repo, pr, head, base=gvs[-1]["data"].get("base")) == expected:
+        if gate.verdict(stripped_rows, repo, pr, head, base=gvs[-1]["data"].get("base")) == expected:
             base_agree += 1
-        launch_idx = next(
-            (i for i, r in enumerate(rows)
-             if r.get("event") == "launched" and r.get("kind") == "gate"
-             and (r.get("repo"), r.get("pr"), r.get("head")) == (repo, pr, head)),
-            None,
-        )
-        if launch_idx is not None:
-            mid_running_total += 1
-            if gate.verdict(rows[:launch_idx + 1], repo, pr, head) == "running":
-                mid_running_ok += 1
 
     raw_agree = 0
     raw_mismatches = []
     for (repo, pr, head), gvs in sorted(raw_by_key.items()):
         expected = gvs[-1]["data"]["verdict"]
-        dec = gate.decide(rows, repo, pr, head)
+        dec = gate.decide(stripped_rows, repo, pr, head)
         if dec.verdict == expected:
             raw_agree += 1
         else:
-            cls = "leaked_selftest_fixture" if all(g.get("thread") == "gate" for g in gvs) else "mismatch"
+            cls = "leaked_selftest_fixture" if (repo, pr, head) not in launched_keys and _is_leaked_selftest_fixture(head, gvs) else "mismatch"
             raw_mismatches.append({
                 "repo": repo, "pr": pr, "head": head, "old": expected, "v2": dec.verdict,
                 "class": cls, "threads": [g.get("thread") for g in gvs],
@@ -110,9 +348,11 @@ def replay_day(path: Path, day: str = "2026-12-05") -> dict:
             })
     return {
         "day": day, "total_rows": len(rows), "unknown_shapes": max_unknown,
+        "stripped_verdict_labels": sum(1 for e in stripped_rows if e.get("event") == "gate_verdict" and "verdict" in (e.get("data") or {})),
         "real_total": len(real_by_key), "real_agree": real_agree, "real_mismatches": real_mismatches,
-        "base_agree": base_agree, "mid_running_ok": mid_running_ok, "mid_running_total": mid_running_total,
+        "base_agree": base_agree,
         "raw_total": len(raw_by_key), "raw_agree": raw_agree, "raw_mismatches": raw_mismatches,
+        "unexplained_unlaunched": unexplained_unlaunched,
     }
 
 
@@ -265,18 +505,134 @@ class V2GatePolicyTests(unittest.TestCase):
         self.assertEqual(gate.verdict(iter(stream), "shyamsivakumar/alpha-agent", 20, HEAD_A), "running")
         self.assertEqual(gate.verdict(iter(stream), "shyamsivakumar/alpha-agent", 20, HEAD_B), "none")
 
+    def test_fix_and_continue_author_vendor_independence(self) -> None:
+        head = "a" * 40
+        target = {"repo": "org/repo", "pr": 1, "head": head}
+        fix_same_vendor = [
+            dict(target, event="launched", kind="fix", thread="author", model="gpt-6.2-sol"),
+            dict(target, event="gate", thread="reviewer", model="gpt-6.2-astra", data={"reply": _pass_reply(head)}),
+        ]
+        dec_fix = gate.decide(fix_same_vendor, **target)
+        self.assertEqual((dec_fix.verdict, dec_fix.rejected), ("none", ("same_vendor",)))
+
+        cont_same_vendor = [
+            dict(target, event="launched", kind="continue", thread="author", model="claude-sonnet-5-5"),
+            dict(target, event="gate", thread="reviewer", model="claude-opus-5-5", data={"reply": _pass_reply(head)}),
+        ]
+        dec_cont = gate.decide(cont_same_vendor, **target)
+        self.assertEqual((dec_cont.verdict, dec_cont.rejected), ("none", ("same_vendor",)))
+
+        fix_cross_vendor = [
+            dict(target, event="launched", kind="fix", thread="author", model="gpt-6.2-sol"),
+            dict(target, event="gate", thread="reviewer", model="claude-opus-5-5", data={"reply": _pass_reply(head)}),
+        ]
+        dec_cross = gate.decide(fix_cross_vendor, **target)
+        self.assertEqual((dec_cross.verdict, dec_cross.rejected), ("PASS", ()))
+
+        # A fixer launched AFTER a gate FAIL on a head does not retroactively invalidate that earlier verdict.
+        post_fail_fix = [
+            dict(target, event="gate", thread="reviewer", model="gpt-6.2-astra", data={"reply": "Bug.\nVERDICT: FAIL"}),
+            dict(target, event="launched", kind="fix", thread="fixer", model="gpt-6.2-sol"),
+        ]
+        dec_post = gate.decide(post_fail_fix, **target)
+        self.assertEqual((dec_post.verdict, dec_post.rejected), ("FAIL", ()))
+
+        # Launch identity cannot be bypassed by a different data.reviewer_model on the verdict.
+        spoofed_override = [
+            dict(target, event="launched", kind="fix", thread="author", model="gpt-6.2-sol"),
+            dict(target, event="launched", kind="gate", thread="reviewer", model="gpt-6.2-astra"),
+            dict(target, event="gate", thread="reviewer", data={"reviewer_model": "claude-opus-5-5", "reply": _pass_reply(head)}),
+        ]
+        dec_spoof = gate.decide(spoofed_override, **target)
+        self.assertEqual((dec_spoof.verdict, dec_spoof.rejected), ("running", ("same_vendor",)))
+        dec_spoof_ended = gate.decide([*spoofed_override, {"event": "attempt_ended", "thread": "reviewer"}], **target)
+        self.assertEqual((dec_spoof_ended.verdict, dec_spoof_ended.rejected), ("none", ("same_vendor",)))
+
+        # Missing or unrecognized reviewer vendor cannot bypass vendor independence to PASS when author vendor is known.
+        for bad_rev in (None, "mystery-llm-v1"):
+            missing_rev = [
+                dict(target, event="launched", kind="fix", thread="author", model="gpt-6.2-sol"),
+                dict(target, event="gate", thread="reviewer", model=bad_rev, data={"reply": _pass_reply(head)}),
+            ]
+            dec_unk = gate.decide(missing_rev, **target)
+            self.assertEqual((dec_unk.verdict, dec_unk.rejected), ("none", ("unknown_reviewer_vendor",)))
+
+    def test_bare_verdict_not_echoed_and_gate_finding_evidence(self) -> None:
+        target = {"repo": REPO, "pr": 25, "head": HEAD_A}
+        self.assertEqual(gate.verdict([dict(target, event="gate_verdict", thread="T-r", data={"verdict": "FAIL"})], **target), "none")
+        self.assertEqual(gate.verdict([dict(target, event="gate_verdict", thread="T-r", data={"verdict": "PASS"})], **target), "none")
+
+        major_finding = [
+            dict(target, event="launched", kind="gate", thread="T-r", model="gpt-6.2-astra"),
+            dict(target, event="gate_finding", thread="T-r", data={"severity": "major", "text": "race condition"}),
+        ]
+        self.assertEqual(gate.verdict(major_finding, **target), "FAIL")
+
+        same_vendor_finding = [
+            dict(target, event="launched", kind="fix", thread="T-b", model="gpt-6.2-sol"),
+            dict(target, event="launched", kind="gate", thread="T-r", model="gpt-6.2-astra"),
+            dict(target, event="gate_finding", thread="T-r", data={"severity": "major", "text": "race condition"}),
+        ]
+        dec_sv = gate.decide(same_vendor_finding, **target)
+        self.assertEqual((dec_sv.verdict, dec_sv.rejected), ("running", ("same_vendor",)))
+
+        minor_only_finding = [dict(target, event="gate_finding", thread="T-r", data={"severity": "minor", "text": "nit"})]
+        self.assertEqual(gate.verdict(minor_only_finding, **target), "none")
+
+        unparsed_fail = [dict(target, event="gate_finding", thread="T-r", data={"severity": None, "text": f"CHECK: FAIL {HEAD_A}\nVERDICT: FAIL"})]
+        self.assertEqual(gate.verdict(unparsed_fail, **target), "FAIL")
+        unparsed_conflict = [dict(target, event="gate_finding", thread="T-r", data={"severity": None, "text": f"CHECK: PASS {HEAD_A}\nCHECK: FAIL {HEAD_A}\nVERDICT: FAIL"})]
+        self.assertEqual(gate.verdict(unparsed_conflict, **target), "SPLIT")
+
+        # Prereview gate_finding (both major and parseable PASS text) and non-prereview PASS text in gate_finding never decide the gate.
+        self.assertEqual(gate.verdict([dict(target, event="gate_finding", kind="prereview", thread="T-p", data={"severity": "major", "text": "pre"})], **target), "none")
+        self.assertEqual(gate.verdict([dict(target, event="gate_finding", kind="prereview", thread="T-p", data={"severity": None, "text": _pass_reply(HEAD_A)})], **target), "none")
+        self.assertEqual(gate.verdict([dict(target, event="gate_finding", thread="T-r", data={"severity": None, "text": _pass_reply(HEAD_A)})], **target), "none")
+
+        # Two-reviewer prefix: non-qualifying events from T2 (minor finding, bare verdict, wrong-base finding) keep running.
+        two_rev_base = [
+            dict(target, event="launched", kind="gate", thread="T1", model="gpt-6.2-astra"),
+            dict(target, event="launched", kind="gate", thread="T2", model="claude-opus-5-5"),
+            dict(target, event="gate", thread="T1", data={"reply": _pass_reply(HEAD_A), "base": "main"}),
+        ]
+        for non_terminal in (
+            dict(target, event="gate_finding", thread="T2", data={"severity": "minor", "text": "nit"}),
+            dict(target, event="gate_verdict", thread="T2", data={"verdict": "FAIL"}),
+            dict(target, event="gate_finding", thread="T2", data={"severity": "major", "text": "bug", "base": "other"}),
+        ):
+            self.assertEqual(gate.verdict([*two_rev_base, non_terminal], **target, base="main"), "running")
+
 
 class V2GateReplay20261205Tests(unittest.TestCase):
     def test_replay_2026_12_05_meets_99_percent_agreement(self) -> None:
         journal_path = resolve_journal_path()
+        state_db_path = resolve_state_db_path()
+        orb_path = resolve_orb_registry_path()
         self.assertTrue(journal_path.is_file(), f"journal missing: {journal_path}")
+        self.assertTrue(state_db_path.is_file(), f"T3 state DB missing: {state_db_path}")
+        self.assertTrue(orb_path.is_file(), f"orb registry missing: {orb_path}")
+
+        indep = replay_independent_day(journal_path, state_db_path, orb_path, "2026-12-05")
+        self.assertEqual(indep["total"], 81, f"expected 81 launched production keys on 2026-12-05, got {indep['total']}")
+        self.assertEqual(indep["unexplained_unlaunched"], [], f"unexplained unlaunched keys: {indep['unexplained_unlaunched']}")
+        self.assertEqual(indep["input_verdict_rows"], 0, "gate_verdict rows must not enter independent replay")
+        self.assertEqual(indep["input_finding_rows"], 0, "gate_finding rows must not enter independent replay")
+        self.assertEqual(indep["ambiguous_transcripts"], 0)
+        self.assertEqual(indep["transcripts_found"], indep["total"])
+        self.assertGreaterEqual(indep["agree"] / indep["total"], 0.99, f"independent agreement < 0.99: {indep['mismatches']}")
+        self.assertEqual(indep["mismatches"], [])
+        self.assertGreater(indep["base_sha_total"], 0)
+        self.assertEqual(indep["base_sha_agree"], indep["base_sha_total"])
+        self.assertEqual(indep["mid_running_ok"], indep["mid_running_total"])
+        self.assertEqual(indep["unknown_shapes"], 0)
+
         summary = replay_day(journal_path, "2026-12-05")
-        self.assertGreater(summary["real_total"], 0, "zero-witness replay is invalid")
-        agreement = summary["real_agree"] / summary["real_total"]
-        self.assertGreaterEqual(agreement, 0.99, f"agreement {agreement:.4f} < 0.99: {summary['real_mismatches']}")
+        self.assertEqual(summary["stripped_verdict_labels"], 0)
+        self.assertEqual(summary["real_total"], 81)
+        self.assertEqual(summary["unexplained_unlaunched"], [])
+        self.assertGreaterEqual(summary["real_agree"] / summary["real_total"], 0.99, f"journal agreement < 0.99: {summary['real_mismatches']}")
         self.assertEqual(summary["real_mismatches"], [])
         self.assertEqual(summary["base_agree"], summary["real_total"])
-        self.assertEqual(summary["mid_running_ok"], summary["mid_running_total"])
         self.assertEqual(summary["unknown_shapes"], 0)
         for m in summary["raw_mismatches"]:
             self.assertEqual(m["class"], "leaked_selftest_fixture", f"unexpected raw mismatch: {m}")

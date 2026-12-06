@@ -54,6 +54,8 @@ HEAD = "b" * 40
 # Pre-refactor merge base of PR #2000 (09113d7c7~1): independent reference digests
 # captured from that commit plus the 55-byte _MERGE_BAR cap-lift update in 11a6f2d6b.
 PRE_REFACTOR_GATE_POLICY_SHA = "5012ddd2143ae066d11262d1dea3234bc8dae44e"
+# References re-recorded 2026-12-06 for the mac-ops cap lift (#2108): each old hash is reproduced by swapping that one
+# sentence back (tests/test_stage2_noncircular_proofs.py), so nothing else in the gate brief changed.
 GATE_BRIEF_REFERENCE_CASES: tuple[
     tuple[dict[str, object], str, int | None, int, bool, dict[str, object], int, str], ...
 ] = (

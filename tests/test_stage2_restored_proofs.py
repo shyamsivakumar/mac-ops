@@ -528,9 +528,9 @@ class TestRestoredTicketSizeCommand(unittest.TestCase):
             )
             commit("big")
             res = run_size()
+            # mac-ops cap lifted (Shyam, 2026-12-06): 160 lines is over the guidance, not refused.
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("runtime lines: 160 (guidance 150)", res.stdout)
-            self.assertIn("size guidance: 160 runtime lines in 1 code files", res.stdout)
 
             branch("edit")
             with open(repo / "tests/test_a.py", "a", encoding="utf-8") as fh:
