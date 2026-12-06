@@ -53,12 +53,14 @@ def _lock(path):
         fcntl.flock(fh, fcntl.LOCK_EX)
         try: yield
         finally: fcntl.flock(fh, fcntl.LOCK_UN)
+def _has_secret(text, tok):
+    return bool(_SECRET_RE.search(text) or (tok and (tok in text or json.dumps(tok)[1:-1] in text)))
 def _valid_incident(row, *, token=None):
     if not isinstance(row, dict): return None
     iid, kind, b, cnt, first, last, tok = row.get("id"), row.get("kind"), row.get("bundle"), row.get("count", 1), row.get("firstSeenAt"), row.get("lastSeenAt"), _configured_token(token)
-    if not (isinstance(iid, str) and _ID_RE.fullmatch(iid) and ".." not in iid and not _SECRET_RE.search(iid) and not (tok and tok in iid) and isinstance(kind, str) and _KIND_RE.fullmatch(kind) and type(cnt) is int and 1 <= cnt <= 10**9 and isinstance(first, str) and _ISO_RE.fullmatch(first) and isinstance(last, str) and _ISO_RE.fullmatch(last) and isinstance(b, dict) and isinstance(b.get("posts"), list) and b.get("expected") is not None and b.get("actual") is not None): return None
+    if not (isinstance(iid, str) and _ID_RE.fullmatch(iid) and ".." not in iid and isinstance(kind, str) and _KIND_RE.fullmatch(kind) and type(cnt) is int and 1 <= cnt <= 10**9 and isinstance(first, str) and _ISO_RE.fullmatch(first) and isinstance(last, str) and _ISO_RE.fullmatch(last) and isinstance(b, dict) and isinstance(b.get("posts"), list) and b.get("expected") is not None and b.get("actual") is not None): return None
     bundle_json = json.dumps({k: v for k, v in b.items() if k != "replayCommand"}, indent=2, sort_keys=True)
-    return None if _SECRET_RE.search(bundle_json) or (tok and tok in bundle_json) else (iid, kind, cnt, first, last, bundle_json)
+    return None if any(_has_secret(v, tok) for v in (iid, kind, first, last, str(b["expected"]), str(b["actual"]), bundle_json)) else (iid, kind, cnt, first, last, bundle_json)
 def poll(rows, *, state_file=None, token=None):
     items = rows.get("incidents") if isinstance(rows, dict) else rows
     if not isinstance(items, (list, tuple)) or (state := _read_state(state_path(state_file))) is None: return []
