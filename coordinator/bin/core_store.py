@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import calendar
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import datetime as dt
 import fcntl
+import glob
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 from itertools import chain
@@ -17,6 +19,7 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 from typing import Any, cast
 
 _QUEUE_FILE = "queue.json"
@@ -938,3 +941,93 @@ def format_decision_batch(rows: Iterable[Mapping[str, Any]]) -> str:
         f"(default: {clean_decision_text(e.get('default', ''))}, deadline: {format_decision_utc(e.get('deadline'))}"
         + (f", options: {' / '.join(clean_decision_text(o) for o in (e.get('options') or []))})" if e.get("options") else ")")
         for i, e in enumerate(entries, 1)])
+
+
+JOURNAL_INBOX_WAIT, JOURNAL_SIDE_EFFECT_WINDOW = 2, 600
+JOURNAL_LEGACY_DIR, JOURNAL_DEFAULT_DIR = "~/Library/Logs/coordinator", "~/.local/state/coordinator/journal"
+JOURNAL_RECEIPT_PATH, FACTORY_STATE_DEFAULT = "~/.local/state/mac-ops/coordinator-installation.json", "~/Code/coordinator/factory"
+def runner_port_enabled(config_path: str | Path | None = None) -> bool:
+    config = str(config_path) if config_path is not None else (os.environ.get("COORDQ_TICKETS_CONFIG") or os.path.expanduser("~/.coordinator/tickets.json"))
+    try:
+        with open(config, encoding="utf-8") as handle: return json.load(handle)["RUNNER_PORT"] is True
+    except (OSError, ValueError, TypeError, KeyError, RecursionError): return False
+def merge_journal_lines(src_lines: Iterable[str], dest_lines: Iterable[str] = ()) -> list[str]:
+    lines = list(src_lines); seen = set(lines)
+    return lines + [line for line in dest_lines if line not in seen]
+def merge_journal_file(src: str | Path, dest: str | Path) -> None:
+    with open(src) as fh: lines = fh.readlines()
+    if os.path.exists(dest):
+        with open(dest) as fh: lines = merge_journal_lines(lines, fh.readlines())
+    tmp = f"{dest}.tmp"
+    with open(tmp, "w") as fh: fh.writelines(lines)
+    os.replace(tmp, dest)
+def migrate_legacy_journal(new: str | Path, old: str | Path) -> None:
+    marker = os.path.join(str(new), ".migrated")
+    if not os.path.isdir(old) or os.path.exists(marker): return
+    with file_lock(os.path.join(str(new), ".migrate.lock")):
+        if os.path.exists(marker): return
+        for path in glob.glob(os.path.join(str(old), "events-*.jsonl")): merge_journal_file(path, os.path.join(str(new), os.path.basename(path)))
+        open(marker, "w").close()
+def resolve_journal_dir(default_dir: str = JOURNAL_DEFAULT_DIR, legacy_dir: str = JOURNAL_LEGACY_DIR, migrated: set[str] | None = None, migrate: Callable[[str, str], None] = migrate_legacy_journal) -> str:
+    if override := os.environ.get("COORD_JOURNAL_DIR"): return override
+    new = os.path.expanduser(default_dir)
+    if migrated is None or new not in migrated:
+        if migrated is not None: migrated.add(new)
+        migrate(new, os.path.expanduser(legacy_dir))
+    return new
+def journal_month_filename(now: float) -> str: return time.strftime("events-%Y-%m.jsonl", time.gmtime(now))
+def journal_prev_month_ts(now: float) -> float:
+    year, month = time.gmtime(now)[:2]; return float(calendar.timegm((year, month, 1, 0, 0, 0)) - 86400)
+def journal_month_paths(base: str | Path | Callable[[float], str], now: float, *, newest_first: bool = False) -> tuple[str, ...]:
+    make = base if callable(base) else (lambda ts: os.path.join(str(base), journal_month_filename(ts)))
+    curr, prev = make(now), make(journal_prev_month_ts(now))
+    return (curr, prev) if newest_first else tuple(sorted({prev, curr}))
+def journal_spool_path(default_dir: str = JOURNAL_DEFAULT_DIR) -> str: return os.path.abspath(os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(default_dir)) + ".spool"
+def journal_event_files(directory: str | Path, *, reverse: bool = False) -> list[str]: return sorted(glob.glob(os.path.join(str(directory), "events-*.jsonl")), reverse=reverse)
+def read_journal_lines(path: str | Path, *, encoding: str | None = None, errors: str | None = None) -> tuple[list[str] | None, str | None]:
+    try:
+        with open(path, encoding=encoding, errors=errors) as fh: return fh.readlines(), None
+    except FileNotFoundError: return None, None
+    except (OSError, UnicodeDecodeError) as exc: return None, str(exc)
+def parse_ticket_number(ticket: Any) -> int | None:
+    try: return int(ticket)
+    except (TypeError, ValueError): return None
+def read_installation_receipt(path: str | Path = JOURNAL_RECEIPT_PATH) -> dict[str, Any]:
+    resolved = os.path.expanduser(str(path))
+    if not os.path.exists(resolved): return {}
+    with open(resolved) as fh: return cast(dict[str, Any], json.load(fh))
+def load_factory_experiments(module_file: str | Path = __file__) -> tuple[list[dict[str, Any]], list[str]]:
+    here = os.path.dirname(os.path.realpath(str(module_file)))
+    for candidate in (os.path.join(here, "..", "config", "factory.json"), os.path.expanduser("~/.coordinator/factory.json")):
+        if os.path.exists(candidate):
+            try:
+                with open(candidate) as fh: return valid_experiments(json.load(fh).get("experiments", []))
+            except (OSError, ValueError, AttributeError) as exc: return [], [f"{candidate} unreadable, no experiment registered: {exc}"]
+    return [], []
+def factory_state_dir() -> str: return os.environ.get("COORD_FACTORY_DIR") or os.path.expanduser(FACTORY_STATE_DEFAULT)
+def load_factory_state(state_dir: str | Path) -> tuple[dict[str, Any] | None, str | None]:
+    path = os.path.join(str(state_dir), "state.json")
+    if not os.path.exists(path): return {}, None
+    try:
+        with open(path) as fh: state = json.load(fh)
+    except (OSError, ValueError) as exc: return None, f"{path} unreadable, no promotion applies: {exc}"
+    return (state, None) if isinstance(state, dict) else (None, f"{path} is not an object, no promotion applies")
+def append_journal_row(
+    row: dict[str, Any], line: str, directory: str | Path, path_for: Callable[[float], str], *,
+    write: Callable[[int, bytes], int] | None = None, lock: int = fcntl.LOCK_EX,
+    has_merged: Callable[[Iterable[str | bytes], Any, Any], bool] = has_merged_row,
+) -> dict[str, Any] | None:
+    now, event = row["ts"], row["event"]; os.makedirs(directory, exist_ok=True); curr = path_for(now)
+    paths = sorted({path_for(journal_prev_month_ts(now)), curr}) if event == "merged" else [curr]
+    fds: list[tuple[str, int]] = []
+    try:
+        for p in paths: fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644); fds.append((p, fd)); fcntl.flock(fd, lock)
+        if event == "merged":
+            repo, pr = row.get("repo"), row.get("pr")
+            for _, fd in fds:
+                os.lseek(fd, 0, os.SEEK_SET)
+                if has_merged(os.read(fd, 1 << 28).splitlines(), repo, pr): return None
+        wfd = next(fd for p, fd in fds if p == curr); os.lseek(wfd, 0, os.SEEK_END); (write or os.write)(wfd, line.encode())
+    finally:
+        for _, fd in fds: os.close(fd)
+    return row
