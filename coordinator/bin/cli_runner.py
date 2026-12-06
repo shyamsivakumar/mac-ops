@@ -1,14 +1,12 @@
 import asyncio
 from contextlib import contextmanager, suppress
-import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import shlex
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 if __package__:
     from . import journal
@@ -16,6 +14,12 @@ if __package__:
 else:
     import journal
     from proof_run import _checkout
+if TYPE_CHECKING:
+    import core_runner
+elif __package__:
+    from . import core_runner
+else:
+    import core_runner
 
 COMMANDS = {
     "codex": shlex.split("""codex exec --sandbox read-only --ephemeral --ignore-user-config
@@ -27,7 +31,8 @@ COMMANDS = {
         --model claude-opus-5-5 --effort medium"""),
     "pi": ["npx", "-y", "pi-acp@0.0.35"],
 }
-QUOTA = re.compile(rb"quota|usage limit|rate.limit|billing|auth.required|log in|not logged in", re.I)
+QUOTA = core_runner.QUOTA
+exchange = core_runner.exchange
 
 
 def environment(keychain, job_id):
@@ -44,52 +49,12 @@ def environment(keychain, job_id):
 
 
 def sandbox(scratch, home):
-    def literal(p):
-        return json.dumps(str(Path(p).resolve()))
-
     host = Path.home()
-    return ["/usr/bin/sandbox-exec", "-p", rf"""(version 1)(allow default)
-(deny process-exec (regex #"/(git|gh|ssh)(-[^/]*)?$"))
-(deny file-read-data (subpath {literal(host)}) (subpath "/private/tmp") (subpath "/private/var/folders"))
-(allow file-read-data (subpath {literal(home)}) (subpath {literal(scratch)})
-  (subpath {literal(host / ".local/lib/node_modules")}) (subpath {literal(host / ".local/share/claude/versions")})
-  (subpath {literal(host / ".hermes/node")}))
-(deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))
-(deny file-write*)(allow file-write* (subpath {literal(scratch)}) (subpath {literal(Path(home) / ".codex")}))
-(deny file-write* (subpath {literal(Path(scratch) / "checkout")}))"""]
-
-
-async def exchange(process, cwd, prompt):
-    chunks = []
-
-    async def call(number, method, **params):
-        process.stdin.write(json.dumps(dict(jsonrpc="2.0", id=number, method=method, params=params)).encode() + b"\n")
-        await process.stdin.drain()
-        while line := await process.stdout.readline():
-            message = json.loads(line)
-            if not message.get("method") and message.get("id") == number:
-                if message.get("error", {}).get("code") == -32000:
-                    return None
-                return message["result"]
-            update = message.get("params", {}).get("update", {})
-            if update.get("sessionUpdate") == "agent_message_chunk":
-                chunks.append(update["content"]["text"])
-        raise EOFError(method)
-
-    if (await call(1, "initialize", protocolVersion=1, clientCapabilities={}))["protocolVersion"] != 1:
-        raise ValueError("unsupported ACP version")
-    session = await call(2, "session/new", cwd=cwd, mcpServers=[])
-    if session is None:
-        return None
-    key = session["sessionId"]
-    try:
-        result = await call(3, "session/prompt", sessionId=key, prompt=[dict(type="text", text=prompt)])
-    except asyncio.CancelledError:
-        with suppress(OSError):
-            process.stdin.write(json.dumps(dict(jsonrpc="2.0", method="session/cancel", params=dict(sessionId=key))).encode() + b"\n")
-            await process.stdin.drain()
-        raise
-    return ("".join(chunks) if result["stopReason"] == "end_turn" else "") if result else None
+    return core_runner.sandbox_profile(
+        scratch, home,
+        extra_read_paths=(host / ".local/lib/node_modules", host / ".local/share/claude/versions", host / ".hermes/node"),
+        extra_write_paths=(Path(home) / ".codex",), host=host,
+    )
 
 
 class CliRunner:
@@ -104,7 +69,7 @@ class CliRunner:
         trust = job["gateTrust"]
         extra = environment(trust.get("tokenKeychain"), job["clientRequestId"])
         final, evidence = asyncio.run(self._run(_checkout(self.checkout, trust["head"]["sha"]), job["message"], extra_env=extra))
-        return (0, final) if evidence["outcome"] == "completed" else (1, json.dumps(evidence))
+        return core_runner.format_start_result(final, evidence)
 
     async def run_workspace(self, job_id, base_ref, branch, prompt, *, deliver=None):
         head = None
@@ -112,12 +77,9 @@ class CliRunner:
         @contextmanager
         def workspace():
             nonlocal head
-            key = hashlib.sha256(job_id.encode()).hexdigest()[:16]
-            with TemporaryDirectory(prefix=f"runner-{key}-") as scratch:
+            with TemporaryDirectory(prefix=core_runner.workspace_prefix(job_id)) as scratch:
                 cwd = Path(scratch) / "checkout"
-                env = {"PATH": os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p)),
-                       "LANG": "C", "HOME": scratch, "TMPDIR": scratch,
-                       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+                env = core_runner.workspace_git_env(scratch)
 
                 def git(directory, *args):
                     return subprocess.check_output(["git", "-C", directory, *args], env=env,
@@ -137,14 +99,12 @@ class CliRunner:
         return final, evidence, head
 
     async def _run(self, checkout, prompt, *, deliver=None, extra_env=None):
-        if self.included_only is not True:
-            return None, dict(outcome="refused", kind="quota_or_billing")
-        if not self.home.is_dir() or Path.home().resolve().is_relative_to(self.home):
-            return None, dict(outcome="failed", reason="isolated_subscription_home_required")
+        if failure := core_runner.preflight_guard(self.included_only, self.home):
+            return None, failure
         try:
             with checkout as (cwd, env):
                 scratch = Path(cwd).parent
-                env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if os.path.isabs(p))
+                env["PATH"] = core_runner.sanitize_path(env["PATH"])
                 # Codex writes its own state under CODEX_HOME; without it the app-server fails with EPERM (#1660, 2026-12-04).
                 env.update(HOME=str(self.home), CODEX_HOME=str(self.home / ".codex"), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
                 env.update(extra_env or {})
@@ -168,22 +128,18 @@ class CliRunner:
                         final = await asyncio.wait_for(exchange(process, cwd, prompt), 120)
                     else:
                         out, err = await asyncio.wait_for(process.communicate(prompt.encode()), 120)
-                        if process.returncode and not QUOTA.search(out + err):
-                            return None, dict(outcome="failed", reason="process_exit", returncode=process.returncode)
-                        final = None if process.returncode else out.decode(errors="replace")
+                        final, exit_err = core_runner.classify_process_output(process.returncode, out, err, quota_re=QUOTA)
+                        if exit_err:
+                            return None, exit_err
                 finally:
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                     await process.communicate()
-                if deliver and final and final.rstrip().endswith("\nVERDICT: PASS"):
-                    deliver(Path(cwd), final.rstrip().removesuffix("\nVERDICT: PASS"))
+                if deliver and (payload := core_runner.extract_pass_payload(final)) is not None:
+                    deliver(Path(cwd), payload)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, asyncio.TimeoutError) as exc:
             return None, dict(outcome="failed", reason=type(exc).__name__)
-        if final is None:
-            return None, dict(outcome="refused", kind="quota_or_billing")
-        verdict = re.search(r"^VERDICT: (PASS|FAIL)\Z", final.strip(), re.M)
-        return final, (dict(outcome="completed", verdict=verdict[1]) if verdict
-                       else dict(outcome="failed", reason="missing_verdict"))
+        return core_runner.classify_verdict(final)
 
 
 def ticket_builder(selection, repo, settings, ticket):
@@ -195,41 +151,33 @@ def ticket_builder(selection, repo, settings, ticket):
     home = os.environ.get("COORD_CLI_BUILD_HOME")
     if selection != "cli:codex" or repo != close_check.MAC_OPS_REPO or ticket["builderAlias"] != "sol":
         raise ValueError("the pilot requires cli:codex on a mac-ops ticket assigned to sol")
-    if not home or not Path(home).is_absolute() or not Path(home).is_dir() or Path.home().resolve().is_relative_to(Path(home).resolve()):
+    if not core_runner.is_isolated_home(home, require_absolute=True):
         raise ValueError("an isolated subscription home must be set in COORD_CLI_BUILD_HOME")
-    paths = close_check.scope_tokens(ticket["body"])
-    docs = [p for p in paths if re.fullmatch(r"docs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.]md", p)]
-    if len(docs) != 1 or ticket.get("stackedOn") or not settings.get("checkout"):
-        raise ValueError("the pilot needs one existing document under docs/ and an unstacked checkout")
-    path, number, title = docs[0], ticket["number"], ticket["title"]
+    path = core_runner.select_pilot_doc(close_check.scope_tokens(ticket["body"]), stacked_on=ticket.get("stackedOn"), checkout=settings.get("checkout"))
+    number, title = ticket["number"], ticket["title"]
     proof = path_for(settings["key"], number)
     backend = CliRunner("codex", Path(settings["checkout"]).expanduser(), home, included_only=True)
 
     def launch(payload, preflight, may_publish):
         job = payload["clientRequestId"]
         attempt = journal.parse_request_id(job)["attempt"]
-        branch = f"mo{number}-runner-a{attempt}"
+        branch = core_runner.runner_branch_name(number, attempt)
         base = payload["workspaceStrategy"]["baseRef"]
         pushed = None
 
         def prompt(cwd):
-            file = cwd.resolve() / path
-            if file.resolve() != file or not file.is_file() or file.stat().st_size > 24_000:
-                raise ValueError("the pilot document must be a small regular file")
-            return (f"{payload['message']}\n\nEdit only {path}. Return a raw Git unified diff followed by "
-                    f"VERDICT: PASS on its own line. The current file follows.\n\n{file.read_text()}")
+            return core_runner.build_doc_edit_prompt(cwd, path, payload["message"])
 
         def deliver(cwd, diff):
             nonlocal pushed
-            env = {"PATH": os.defpath, "HOME": str(cwd.parent), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+            env = core_runner.deliver_git_env(cwd)
             def git(*args, stdin=None):
                 return subprocess.run(["git", *args], cwd=cwd, env=env, timeout=30, check=True,
                                       input=stdin, capture_output=True, text=True).stdout.strip()
-            if len(diff) > 32_000 or not diff.startswith(f"diff --git a/{path} b/{path}\n"):
-                raise ValueError("missing or oversized pilot patch")
+            core_runner.validate_single_file_patch(diff, path)
             git("apply", "--index", "--whitespace=error", "-", stdin=diff + "\n")
-            if git("diff", "--cached", "--name-status", "--no-renames") != f"M\t{path}" or not git("ls-files", "-s", "--", path).startswith("100644 "):
-                raise ValueError("patch must only edit the pilot document")
+            core_runner.validate_staged_doc_change(git("diff", "--cached", "--name-status", "--no-renames"),
+                                                   git("ls-files", "-s", "--", path), path)
             git("remote", "set-url", "origin", f"https://github.com/{repo}.git")
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
@@ -246,18 +194,16 @@ def ticket_builder(selection, repo, settings, ticket):
 
         try:
             _, evidence, head = asyncio.run(backend.run_workspace(job, base, branch, prompt, deliver=deliver))
-            finished = pushed is not None and pushed == head and evidence.get("outcome") == "completed"
+            finished, outcome = core_runner.resolve_builder_outcome(pushed, head, evidence)
         except KeyboardInterrupt:
-            evidence, finished = {"outcome": "stopped"}, False
-        outcome = "finished" if finished else evidence["outcome"].replace("completed", "failed")
+            evidence, finished, outcome = {"outcome": "stopped"}, False, "stopped"
         if not journal.emit("job_ended", "ticket-runner", job_id=job, outcome=outcome, head=pushed,
-                            repo=repo, ticket=number, attempt=job, kind="build", model=COMMANDS["codex"][COMMANDS["codex"].index("-m") + 1]):
+                            repo=repo, ticket=number, attempt=job, kind="build",
+                            model=core_runner.command_flag_value(COMMANDS["codex"], "-m")):
             return subprocess.CompletedProcess([], 1, "", "refused: builder completion could not be recorded")
         if not finished:
             return subprocess.CompletedProcess([], 1, "", f"refused: builder {outcome} ({evidence.get('reason', 'no checked patch')})")
-        output = gh_gateway.run_text(["pr", "create", "-R", repo, "--base", "main", "--head", branch,
-                                      "--title", f"{title} (Refs #{number})", "--body",
-                                      f"Refs #{number}\n\nBuilder check: PASS {head}\n\n## Proof\n\n{proof}"], timeout=40)
+        output = gh_gateway.run_text(core_runner.build_pr_create_argv(repo, branch, title, number, head, proof), timeout=40)
         return subprocess.CompletedProcess([], 0, output, "")
 
     return launch

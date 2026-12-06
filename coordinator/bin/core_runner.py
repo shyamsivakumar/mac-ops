@@ -1,8 +1,8 @@
 """Tier-0 stdlib-only worktree pool and shadow Runner core."""
 from __future__ import annotations
 import asyncio
-from collections.abc import Callable, Generator, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, suppress
 import fcntl, hashlib, importlib, json, os, re, shutil, sqlite3, subprocess, sys, uuid
 from pathlib import Path
 from typing import Any
@@ -255,3 +255,100 @@ class Runner:
                 return result if journal.emit("job_ended", "shadow", job_id=job_id, head=head, **evidence) else None
         except (OSError, ValueError, sqlite3.Error): return None
 
+
+QUOTA, VERDICT_RE = re.compile(rb"quota|usage limit|rate.limit|billing|auth.required|log in|not logged in", re.I), re.compile(r"^VERDICT: (PASS|FAIL)\Z", re.M)
+PILOT_DOC_RE, PASS_SUFFIX = re.compile(r"docs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.]md"), "\nVERDICT: PASS"
+
+def sandbox_profile(scratch: str | Path, home: str | Path, *, extra_read_paths: Sequence[str | Path] = (),
+                    extra_write_paths: Sequence[str | Path] = (), host: str | Path | None = None) -> list[str]:
+    def _lit(p: str | Path) -> str: return json.dumps(str(Path(p).resolve()))
+    host_path = Path.home() if host is None else Path(host)
+    reads = " ".join(f"(subpath {_lit(p)})" for p in (home, scratch, *extra_read_paths))
+    writes = " ".join(f"(subpath {_lit(p)})" for p in (scratch, *extra_write_paths))
+    return ["/usr/bin/sandbox-exec", "-p", rf"""(version 1)(allow default)
+(deny process-exec (regex #"/(git|gh|ssh)(-[^/]*)?$"))
+(deny file-read-data (subpath {_lit(host_path)}) (subpath "/private/tmp") (subpath "/private/var/folders"))
+(allow file-read-data {reads})
+(deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))
+(deny file-write*)(allow file-write* {writes})
+(deny file-write* (subpath {_lit(Path(scratch) / "checkout")}))"""]
+
+def acp_frame(method: str, params: dict[str, Any], request_id: int | None = None) -> bytes:
+    payload: dict[str, Any] = {"jsonrpc": "2.0", **({"id": request_id} if request_id is not None else {}), "method": method, "params": params}
+    return json.dumps(payload).encode() + b"\n"
+def acp_step(raw_line: bytes | str, request_id: int) -> tuple[str, Any]:
+    message = json.loads(raw_line)
+    if not message.get("method") and message.get("id") == request_id:
+        return ("reply", None if message.get("error", {}).get("code") == -32000 else message["result"])
+    update = message.get("params", {}).get("update", {})
+    return ("chunk", update["content"]["text"]) if update.get("sessionUpdate") == "agent_message_chunk" else ("ignore", None)
+async def exchange(process: Any, cwd: str, prompt: str) -> str | None:
+    chunks: list[str] = []
+    async def call(number: int, method: str, **params: Any) -> Any:
+        process.stdin.write(acp_frame(method, params, number)); await process.stdin.drain()
+        while line := await process.stdout.readline():
+            kind, value = acp_step(line, number)
+            if kind == "reply": return value
+            if kind == "chunk": chunks.append(value)
+        raise EOFError(method)
+    if (await call(1, "initialize", protocolVersion=1, clientCapabilities={}))["protocolVersion"] != 1:
+        raise ValueError("unsupported ACP version")
+    if (session := await call(2, "session/new", cwd=cwd, mcpServers=[])) is None: return None
+    key = session["sessionId"]
+    try: result = await call(3, "session/prompt", sessionId=key, prompt=[{"type": "text", "text": prompt}])
+    except asyncio.CancelledError:
+        with suppress(OSError): process.stdin.write(acp_frame("session/cancel", {"sessionId": key})); await process.stdin.drain()
+        raise
+    return ("".join(chunks) if result["stopReason"] == "end_turn" else "") if result else None
+
+def sanitize_path(raw: str | Sequence[str], *, pathsep: str = os.pathsep) -> str:
+    return pathsep.join(p for p in (raw.split(pathsep) if isinstance(raw, str) else raw) if os.path.isabs(p))
+def workspace_prefix(job_id: str) -> str: return f"runner-{hashlib.sha256(job_id.encode()).hexdigest()[:16]}-"
+def workspace_git_env(scratch: str | Path, exec_path: Sequence[str] | None = None) -> dict[str, str]:
+    return {"PATH": sanitize_path(os.get_exec_path() if exec_path is None else exec_path), "LANG": "C",
+            "HOME": str(scratch), "TMPDIR": str(scratch), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+def deliver_git_env(cwd: str | Path) -> dict[str, str]:
+    return {"PATH": os.defpath, "HOME": str(Path(cwd).parent), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+def is_isolated_home(home: str | Path | None, *, require_absolute: bool = False, host_home: Path | None = None) -> bool:
+    if not home: return False
+    candidate = Path(home)
+    return not ((require_absolute and not candidate.is_absolute()) or not candidate.is_dir()
+                or (Path.home() if host_home is None else host_home).resolve().is_relative_to(candidate.resolve()))
+def preflight_guard(included_only: Any, home: str | Path | None, *, host_home: Path | None = None) -> dict[str, Any] | None:
+    if included_only is not True: return {"outcome": "refused", "kind": "quota_or_billing"}
+    return None if is_isolated_home(home, host_home=host_home) else {"outcome": "failed", "reason": "isolated_subscription_home_required"}
+
+def classify_process_output(returncode: int | None, out: bytes, err: bytes, *, quota_re: re.Pattern[bytes] = QUOTA) -> tuple[str | None, dict[str, Any] | None]:
+    if returncode and not quota_re.search(out + err): return None, {"outcome": "failed", "reason": "process_exit", "returncode": returncode}
+    return (None if returncode else out.decode(errors="replace")), None
+def extract_pass_payload(final: str | None) -> str | None:
+    trimmed = final.rstrip() if final else ""
+    return trimmed.removesuffix(PASS_SUFFIX) if trimmed.endswith(PASS_SUFFIX) else None
+def classify_verdict(final: str | None) -> tuple[str | None, dict[str, Any]]:
+    if final is None: return None, {"outcome": "refused", "kind": "quota_or_billing"}
+    verdict = VERDICT_RE.search(final.strip())
+    return final, ({"outcome": "completed", "verdict": verdict[1]} if verdict else {"outcome": "failed", "reason": "missing_verdict"})
+def format_start_result(final: Any, evidence: Mapping[str, Any]) -> tuple[int, Any]:
+    return (0, final) if evidence["outcome"] == "completed" else (1, json.dumps(dict(evidence)))
+
+def command_flag_value(argv: Sequence[str], flag: str) -> str: return argv[list(argv).index(flag) + 1]
+def runner_branch_name(number: int, attempt: Any) -> str: return f"mo{number}-runner-a{attempt}"
+def select_pilot_doc(paths: Sequence[str], *, stacked_on: Any = None, checkout: Any = None) -> str:
+    docs = [p for p in paths if PILOT_DOC_RE.fullmatch(p)]
+    if len(docs) != 1 or stacked_on or not checkout: raise ValueError("the pilot needs one existing document under docs/ and an unstacked checkout")
+    return docs[0]
+def build_doc_edit_prompt(cwd: str | Path, path: str, message: str, *, max_bytes: int = 24_000) -> str:
+    file = Path(cwd).resolve() / path
+    if file.resolve() != file or not file.is_file() or file.stat().st_size > max_bytes: raise ValueError("the pilot document must be a small regular file")
+    return (f"{message}\n\nEdit only {path}. Return a raw Git unified diff followed by "
+            f"VERDICT: PASS on its own line. The current file follows.\n\n{file.read_text()}")
+def validate_single_file_patch(diff: str, path: str, *, max_bytes: int = 32_000) -> None:
+    if len(diff) > max_bytes or not diff.startswith(f"diff --git a/{path} b/{path}\n"): raise ValueError("missing or oversized pilot patch")
+def validate_staged_doc_change(name_status: str, ls_files_stage: str, path: str) -> None:
+    if name_status != f"M\t{path}" or not ls_files_stage.startswith("100644 "): raise ValueError("patch must only edit the pilot document")
+def resolve_builder_outcome(pushed: str | None, head: str | None, evidence: Mapping[str, Any]) -> tuple[bool, str]:
+    finished = pushed is not None and pushed == head and evidence.get("outcome") == "completed"
+    return finished, ("finished" if finished else str(evidence["outcome"]).replace("completed", "failed"))
+def build_pr_create_argv(repo: str, branch: str, title: str, number: int, head: str | None, proof: str, *, base: str = "main") -> list[str]:
+    return ["pr", "create", "-R", repo, "--base", base, "--head", branch, "--title", f"{title} (Refs #{number})",
+            "--body", f"Refs #{number}\n\nBuilder check: PASS {head}\n\n## Proof\n\n{proof}"]
