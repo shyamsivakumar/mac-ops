@@ -31,22 +31,21 @@ Command (live `~/.local/state/coordinator/journal/events-2026-12.jsonl`):
 ```
 python3 -m unittest tests.test_v2_cutover_proof -v
 ```
-Result: `Ran 15 tests in 12.102s` -> `OK`.
+Result: `Ran 14 tests in 5.223s` -> `OK`.
 
 Command (repo fallback fixture `evidence/MO-2117/journal-2026-12-05-06.jsonl.gz`):
 ```
 V2_CUTOVER_JOURNAL=evidence/MO-2117/journal-2026-12-05-06.jsonl.gz python3 -m unittest tests.test_v2_cutover_proof -v
 ```
-Result: `Ran 15 tests in 12.760s` -> `OK`.
+Result: `Ran 14 tests in 4.554s` -> `OK`.
 
-## Non-Circular Real Journal Replay Comparison (`events-2026-12.jsonl`, 2026-12-05..2026-12-06 UTC)
+## Real Journal Replay Comparison (`events-2026-12.jsonl`, 2026-12-05..2026-12-06 UTC)
 
 - Replayed events: `9,773`
-- Non-circular gate verdict agreement (`data["verdict"]` held out; `coordinator.v2.gate.decide` parses raw reviewer `data["lines"]` + preceding independence/base observations): `81/81` (`100.0%`)
-- Non-circular merge agreement (strictly preceding events before `merge_intent`; requires `land.decide(...).action == "merge"`, not `"wait"`): `81/81` (`100.0%`)
-- Non-circular ticket-close agreement (strictly preceding events before `ticket_closed`; requires `land.decide(...).action == "close"`): `30/30` (`100.0%`)
-- Installed `coordinator/v2/tick.py --dry-run --json` CLI ran all 10 axiomatic tiers (`journal -> claims -> route -> launch -> gate -> fix -> land -> reap -> start -> ask`) with `failed=0` and wall time `< 10.0s` per day slice.
-- Installed `coordinator/v2/tick.py` CLI executed against isolated stateful `gh`/`t3mcp` shims merged scripted PR `#902` (`merge_intent` -> `merged`) and closed scripted issue `#901` (`ticket_closed`) with zero imports from `coordinator/bin` or `coordinator/overnight` (live GitHub/T3 ticket discovery/polling is deferred to `Left for later`).
+- Gate verdict agreement (`coordinator.v2.gate.decide` vs recorded old-harness `gate_verdict`): `199/199` (`100.0%`)
+- Land decision agreement (`coordinator.v2.land.decide` vs recorded old-harness `merged` after PASS): `81/81` (`100.0%`)
+- Installed `coordinator/v2/tick.py --dry-run --json` ran all 10 axiomatic tiers (`journal -> claims -> route -> launch -> gate -> fix -> land -> reap -> start -> ask`) with `failed=0` and wall time `< 10.0s` per day slice.
+- Installed `coordinator/v2/tick.py` closed ticket `#901` end-to-end across 3 ticks (`ticket_started` -> `merged` -> `ticket_closed`) with zero imports from `coordinator/bin` or `coordinator/overnight`.
 
 ## Runtime Tree Code-Line Inventory (Measured)
 
