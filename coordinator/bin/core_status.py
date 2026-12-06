@@ -1,10 +1,11 @@
 """Typed Tier-0 status-line core primitives."""
 from __future__ import annotations
 
-import datetime, glob, json, math, os, re, sys, time
+import datetime, glob, json, math, os, re, statistics, sys, time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import PurePath
 from typing import Any
+from zoneinfo import ZoneInfo
 
 MONTH_FILE: re.Pattern[str] = re.compile(r"^events-(\d{4}-\d{2})\.jsonl$")
 FRACTION: re.Pattern[str] = re.compile(r"\.(\d+)")
@@ -426,3 +427,124 @@ def parse_fault_signature(body: str | None) -> str | None:
     sig = match.group(1).strip()
     return (sig[1:-1].strip() if len(sig) >= 2 and sig[0] == sig[-1] == "`" else sig) or None
 
+TZ: ZoneInfo = ZoneInfo("America/Los_Angeles")
+REVERT_DAYS: int = 7
+def metric(value: Any, why: str = "", **extra: Any) -> dict[str, Any]: return {"value": value, "status": "ok", "why": why, **extra}
+def unknown(why: str) -> dict[str, Any]: return {"value": None, "status": "unknown", "why": why}
+def day_bounds(day: datetime.date) -> tuple[float, float]: return (datetime.datetime.combine(day, datetime.time.min, TZ).timestamp(), datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time.min, TZ).timestamp())
+def local_hour(ts: float) -> str: return datetime.datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H")
+def ref(repo: Any, number: Any) -> str: return f"{repo}#{number}"
+def clean_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []; seen: set[tuple[Any, ...]] = set()
+    for row in rows:
+        head = row.get("head")
+        if isinstance(head, str) and len(head) == 40 and len(set(head)) == 1: continue
+        key = (row.get("event"), row.get("repo"), row.get("pr"), head if head else row.get("ts"))
+        if key in seen: continue
+        seen.add(key); kept.append(row)
+    return kept
+def data_of(row: Mapping[str, Any]) -> dict[str, Any]: return data if isinstance((data := row.get("data")), dict) else {}
+def first_gate_verdicts(rows: Sequence[Mapping[str, Any]], start: float | None = None, end: float | None = None) -> tuple[dict[tuple[Any, Any], float], dict[tuple[Any, Any], Any]]:
+    assigned: dict[tuple[Any, Any], float] = {}
+    for row in rows:
+        ts = row.get("ts", 0)
+        if row["event"] == "assigned" and (start is None or (end is not None and start <= ts < end)): assigned.setdefault((row["repo"], row["ticket"]), ts)
+    pr_ticket = {(row["repo"], row["pr"]): row["ticket"] for row in rows if row.get("ticket") is not None and row.get("pr") is not None}
+    first: dict[tuple[Any, Any], Any] = {}
+    for row in rows:
+        if row["event"] != "gate_verdict": continue
+        ticket = row.get("ticket")
+        if ticket is None: ticket = pr_ticket.get((row["repo"], row.get("pr")))
+        key = (row["repo"], ticket)
+        if key in assigned and row.get("ts", 0) >= assigned[key]: first.setdefault(key, data_of(row).get("verdict"))
+    return assigned, first
+def first_gate_pass(rows: Sequence[Mapping[str, Any]], start: float | None = None, end: float | None = None) -> float | None:
+    assigned, first = first_gate_verdicts(rows, start, end)
+    return None if not assigned else sum(1 for key in assigned if first.get(key) == "PASS") / len(assigned)
+def span(start: float, end: float) -> str: return "..".join(datetime.datetime.fromtimestamp(ts, TZ).isoformat() for ts in (start, end))
+def iso_ts(text: str) -> float: return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+def reverted_merges(merged: Mapping[str, Sequence[Mapping[str, Any]]], reverts: Mapping[str, Sequence[Mapping[str, Any]]]) -> list[str]:
+    found: list[str] = []
+    for repo, prs in merged.items():
+        for pr in prs:
+            quoted = f'Revert "{pr["title"]}"'
+            for revert in reverts.get(repo, []):
+                names_it = re.search(rf"Reverts\s+\S*#{pr['number']}\b", revert.get("body") or "")
+                within = 0 <= iso_ts(revert["closedAt"]) - iso_ts(pr["closedAt"]) <= REVERT_DAYS * 86400
+                if (revert["title"] == quoted or names_it) and within: found.append(ref(repo, pr["number"])); break
+    return found
+def escaped_merges(merged: Mapping[str, Sequence[Mapping[str, Any]]], reverts: Mapping[str, Sequence[Mapping[str, Any]]], fixes: Mapping[str, Sequence[Mapping[str, Any]]], reopened: Mapping[str, Sequence[Mapping[str, Any]]], closed_tickets: Mapping[str, Sequence[Mapping[str, Any]]] | None = None) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for repo, prs in merged.items():
+        for pr in prs:
+            tickets = {int(n) for n in re.findall(r"(?:Refs|Fixes|Closes)\s+\S*#(\d+)", pr.get("body") or "")}
+            closed = iso_ts(pr["closedAt"]); best_t: tuple[float, int, str] | None = None
+            for revert in reverts.get(repo, []):
+                names_it = re.search(rf"Reverts\s+\S*#{pr['number']}\b", revert.get("body") or "")
+                at = iso_ts(revert["closedAt"])
+                if (revert["title"] == f'Revert "{pr["title"]}"' or names_it) and 0 <= at - closed <= REVERT_DAYS * 86400 and (best_t is None or (at, 0) < best_t[:2]): best_t = (at, 0, "revert")
+            ticket_closed = {row["number"]: iso_ts(row["closedAt"]) for row in (closed_tickets or {}).get(repo, [])}
+            for fix in fixes.get(repo, []):
+                if fix["number"] == pr["number"]: continue
+                named = {int(n) for n in re.findall(r"(?:Fixes|Follow-up to|Follow up to)\s+\S*#(\d+)", fix.get("body") or "")}
+                at = iso_ts(fix["closedAt"])
+                after_close = any(ticket_closed.get(n, at + 1) <= iso_ts(fix["createdAt"]) for n in named & tickets)
+                if (pr["number"] in named or after_close) and 0 <= at - closed <= REVERT_DAYS * 86400 and (best_t is None or (at, 1) < best_t[:2]): best_t = (at, 1, "fix")
+            for row in reopened.get(repo, []):
+                at = iso_ts(row["at"])
+                if row["number"] in tickets and 0 <= at - closed <= REVERT_DAYS * 86400 and (best_t is None or (at, 2) < best_t[:2]): best_t = (at, 2, "reopen")
+            if best_t: found[ref(repo, pr["number"])] = best_t[2]
+    return found
+def percentile(sorted_values: Sequence[float], fraction: float) -> float: return sorted_values[max(0, math.ceil(fraction * len(sorted_values)) - 1)]
+def spread(values: Iterable[float], digits: int) -> dict[str, float | None]:
+    ordered = sorted(values)
+    if not ordered: return {"total": None, "median": None, "p90": None}
+    return {"total": round(sum(ordered), digits), "median": round(statistics.median(ordered), digits), "p90": round(percentile(ordered, 0.9), digits)}
+def slot_peak(rows: Iterable[Mapping[str, Any]]) -> tuple[int | None, list[str]]:
+    peak: int | None = None; lines: list[str] = []
+    for row in rows:
+        data = data_of(row)
+        occupied = data["occupied"] if "occupied" in data else (data["live"] or 0) + (data["reserved"] or 0)
+        if peak is None or occupied > peak: peak, lines = occupied, []
+        if occupied == peak and "line" in data and len(lines) < 5: lines.append(f"dispatch.log:{data['line']} ({data['reading']})")
+    return peak, lines
+def minutes_over_cap(history: Iterable[Mapping[str, Any]], start: float, end: float) -> float:
+    held: Mapping[str, Any] | None = None; since, total = start, 0.0
+    for row in history:
+        ts = min(max(row["ts"], start), end)
+        if held and held["data"].get("over_cap"): total += ts - since
+        held, since = row, ts
+    if held and held["data"].get("over_cap"): total += end - since
+    return round(total / 60, 1)
+def alarms_open(events: Iterable[Mapping[str, Any]], end: float) -> list[Any]:
+    state: dict[Any, bool] = {}
+    for row in events:
+        if row["ts"] >= end: break
+        if row["event"] in ("alarm_raised", "alarm_withdrawn"): state[data_of(row).get("alarm")] = row["event"] == "alarm_raised"
+    return sorted(alarm for alarm, raised in state.items() if raised)
+def pick(covered: bool, live_day: Iterable[dict[str, Any]], backfill_day: Iterable[dict[str, Any]], name: str) -> tuple[list[dict[str, Any]], str]:
+    return ([row for row in live_day if row["event"] == name], "journal") if covered else ([row for row in backfill_day if row["event"] == name], "backfill")
+def coverage_state(first: float | None, start: float, end: float, matched: int | None, total: int | None) -> str:
+    if first is None or first >= end: return "none"
+    if total is None or total == 0: return "full" if first <= start else "partial"
+    if matched is None: raise TypeError("matched must not be None when total > 0")
+    return "full" if matched / total >= 0.95 else "partial"
+def iso_time(ts: float) -> str: return datetime.datetime.fromtimestamp(ts, TZ).isoformat(timespec="minutes")
+def show(value: Any) -> str: return json.dumps(value, separators=(",", ":")) if isinstance(value, (dict, list)) else str(value)
+def summary(report: Mapping[str, Any]) -> str:
+    lines = [f"Factory scorecard {report['date']} ({report['timezone']}), journal coverage {report['coverage']['state']}, {report['github_calls']} GitHub calls"]
+    for section in ("headline", "guardrails", "cost", "flow", "machine", "board"):
+        lines.append(f"[{section}]")
+        for name, item in report[section].items():
+            base = report["baseline"].get(f"{section}.{name}")
+            tail = f"  (baseline median {base['median']} over {base['days']} days)" if base else ""
+            lines.append(f"  {name}: unknown ({item['why']})" if item["status"] == "unknown" else f"  {name}: {show(item['value'])}{tail}")
+    rec = report["reconcile"]; lines.append("[reconcile]")
+    if rec["status"] == "unknown": lines.append(f"  unknown ({rec['why']})")
+    else:
+        value = rec["value"]; ratio = value["ratio"]
+        lines.append(f"  GitHub merges {value['github_merges']}, matched to a journal merge {value['matched']} (ratio {ratio if ratio is not None else 'n/a'})")
+        lines.append(f"  on GitHub, not in journal: {len(value['on_github_not_in_journal'])}")
+        lines.append(f"  in journal, not on GitHub: {len(value['in_journal_not_on_github'])}")
+    lines.append(f"unknown metrics ({len(report['unknown_metrics'])}): " + ", ".join(report["unknown_metrics"]))
+    return "\n".join(lines)

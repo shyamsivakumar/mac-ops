@@ -20,17 +20,17 @@ import sqlite3
 import statistics
 import subprocess
 import sys
-from datetime import date as Date, datetime, time as Time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date as Date, datetime, timedelta
 
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+_BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+if _BIN_DIR not in sys.path: sys.path.insert(0, _BIN_DIR)
+import core_status
+from core_status import (REVERT_DAYS, TZ, alarms_open, clean_rows, coverage_state, data_of, day_bounds, escaped_merges, first_gate_pass, first_gate_verdicts, iso_time, iso_ts, local_hour, metric, minutes_over_cap, percentile, pick, ref, reverted_merges, slot_peak, span, spread, summary, unknown)
 import gh_gateway
 import journal
-
-TZ = ZoneInfo("America/Los_Angeles")
+show = core_status.show
 CALLER = "scorecard"
 CALL_LIMIT = 60
-REVERT_DAYS = 7
 LIVE_FILE = re.compile(r"^events-\d{4}-\d{2}\.jsonl$")
 BACKFILL_FILE = "events-backfill.jsonl"
 TIME = r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"
@@ -43,28 +43,6 @@ COMMON = ("repo", "ticket", "pr", "head", "thread", "item", "attempt", "kind")
 
 class Unavailable(Exception):
     pass
-
-
-def metric(value, why="", **extra):
-    return {"value": value, "status": "ok", "why": why, **extra}
-
-
-def unknown(why):
-    return {"value": None, "status": "unknown", "why": why}
-
-
-def day_bounds(day):
-    start = datetime.combine(day, Time.min, TZ)
-    end = datetime.combine(day + timedelta(days=1), Time.min, TZ)
-    return start.timestamp(), end.timestamp()
-
-
-def local_hour(ts):
-    return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H")
-
-
-def ref(repo, number):
-    return f"{repo}#{number}"
 
 
 def read_events(path):
@@ -86,23 +64,6 @@ def read_events(path):
     return rows, bad
 
 
-def clean_rows(rows):
-    kept, seen = [], set()
-    for row in rows:
-        head = row.get("head")
-        if isinstance(head, str) and len(head) == 40 and len(set(head)) == 1:
-            continue
-        if head:
-            key = (row.get("event"), row.get("repo"), row.get("pr"), head)
-        else:
-            key = (row.get("event"), row.get("repo"), row.get("pr"), row.get("ts"))
-        if key in seen:
-            continue
-        seen.add(key)
-        kept.append(row)
-    return kept
-
-
 def load_journal(directory):
     live, backfill, bad = [], [], 0
     if os.path.isdir(directory):
@@ -115,38 +76,6 @@ def load_journal(directory):
     live = clean_rows(sorted(live, key=lambda row: row["ts"]))
     backfill = clean_rows(sorted(backfill, key=lambda row: row["ts"]))
     return live, backfill, bad + unreadable
-
-
-def data_of(row):
-    return row.get("data") or {}
-
-
-def first_gate_verdicts(rows, start=None, end=None):
-    assigned = {}
-    for row in rows:
-        ts = row.get("ts", 0)
-        if row["event"] == "assigned" and (start is None or start <= ts < end):
-            assigned.setdefault((row["repo"], row["ticket"]), ts)
-    pr_ticket = {(row["repo"], row["pr"]): row["ticket"] for row in rows
-                 if row.get("ticket") is not None and row.get("pr") is not None}
-    first = {}
-    for row in rows:
-        if row["event"] != "gate_verdict":
-            continue
-        ticket = row.get("ticket")
-        if ticket is None:
-            ticket = pr_ticket.get((row["repo"], row.get("pr")))
-        key = (row["repo"], ticket)
-        if key in assigned and row.get("ts", 0) >= assigned[key]:
-            first.setdefault(key, data_of(row).get("verdict"))
-    return assigned, first
-
-
-def first_gate_pass(rows, start=None, end=None):
-    assigned, first = first_gate_verdicts(rows, start, end)
-    if not assigned:
-        return None
-    return sum(1 for key in assigned if first.get(key) == "PASS") / len(assigned)
 
 
 class GitHub:
@@ -215,10 +144,6 @@ class GitHub:
         return found
 
 
-def span(start, end):
-    return "..".join(datetime.fromtimestamp(ts, TZ).isoformat() for ts in (start, end))
-
-
 def fetch_github(repos, start, end, revert_window_closed):
     github = GitHub(repos)
     try:
@@ -233,62 +158,6 @@ def fetch_github(repos, start, end, revert_window_closed):
     except (Unavailable, gh_gateway.ApiBudgetExhausted, json.JSONDecodeError,
             subprocess.TimeoutExpired, OSError) as exc:
         return {"error": f"GitHub read failed: {exc}", "calls": github.calls}
-
-
-def reverted_merges(merged, reverts):
-    found = []
-    for repo, prs in merged.items():
-        for pr in prs:
-            quoted = f'Revert "{pr["title"]}"'
-            for revert in reverts.get(repo, []):
-                names_it = re.search(rf"Reverts\s+\S*#{pr['number']}\b", revert.get("body") or "")
-                within = 0 <= iso_ts(revert["closedAt"]) - iso_ts(pr["closedAt"]) <= REVERT_DAYS * 86400
-                if (revert["title"] == quoted or names_it) and within:
-                    found.append(ref(repo, pr["number"]))
-                    break
-    return found
-
-
-def escaped_merges(merged, reverts, fixes, reopened, closed_tickets=None):
-    found = {}
-    for repo, prs in merged.items():
-        for pr in prs:
-            tickets = {int(n) for n in re.findall(r"(?:Refs|Fixes|Closes)\s+\S*#(\d+)", pr.get("body") or "")}
-            closed = iso_ts(pr["closedAt"])
-            best = None
-            for revert in reverts.get(repo, []):
-                names_it = re.search(rf"Reverts\s+\S*#{pr['number']}\b", revert.get("body") or "")
-                at = iso_ts(revert["closedAt"])
-                if (revert["title"] == f'Revert "{pr["title"]}"' or names_it) and 0 <= at - closed <= REVERT_DAYS * 86400:
-                    if best is None or (at, 0) < best[:2]:
-                        best = (at, 0, "revert")
-            ticket_closed = {row["number"]: iso_ts(row["closedAt"]) for row in (closed_tickets or {}).get(repo, [])}
-            for fix in fixes.get(repo, []):
-                if fix["number"] == pr["number"]:
-                    continue
-                named = {int(n) for n in re.findall(r"(?:Fixes|Follow-up to|Follow up to)\s+\S*#(\d+)",
-                                                    fix.get("body") or "")}
-                at = iso_ts(fix["closedAt"])
-                after_close = any(ticket_closed.get(n, at + 1) <= iso_ts(fix["createdAt"]) for n in named & tickets)
-                if (pr["number"] in named or after_close) and 0 <= at - closed <= REVERT_DAYS * 86400:
-                    if best is None or (at, 1) < best[:2]:
-                        best = (at, 1, "fix")
-            for row in reopened.get(repo, []):
-                at = iso_ts(row["at"])
-                if row["number"] in tickets and 0 <= at - closed <= REVERT_DAYS * 86400:
-                    if best is None or (at, 2) < best[:2]:
-                        best = (at, 2, "reopen")
-            if best:
-                found[ref(repo, pr["number"])] = best[2]
-    return found
-
-
-def iso_ts(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-
-
-def percentile(sorted_values, fraction):
-    return sorted_values[max(0, math.ceil(fraction * len(sorted_values)) - 1)]
 
 
 TOKEN_KINDS = ("input", "output", "cacheRead", "cacheWrite")
@@ -314,14 +183,6 @@ def thread_usage(path):
     except OSError:
         return None
     return {"tokens": tokens, "billed": billed}
-
-
-def spread(values, digits):
-    ordered = sorted(values)
-    if not ordered:
-        return {"total": None, "median": None, "p90": None}
-    return {"total": round(sum(ordered), digits), "median": round(statistics.median(ordered), digits),
-            "p90": round(percentile(ordered, 0.9), digits)}
 
 
 def ticket_costs(accepted, receipts, journal_rows, db_path):
@@ -371,54 +232,6 @@ def ticket_costs(accepted, receipts, journal_rows, db_path):
             "tokens": spread(per_ticket["tokens"], 0),
             "dollars": {**spread(per_ticket["billed"], 2), "tickets": len(per_ticket["billed"])},
             "unpriced_threads": unpriced}
-
-
-def slot_peak(rows):
-    peak, lines = None, []
-    for row in rows:
-        data = data_of(row)
-        occupied = data["occupied"] if "occupied" in data else (data["live"] or 0) + (data["reserved"] or 0)
-        if peak is None or occupied > peak:
-            peak, lines = occupied, []
-        if occupied == peak and "line" in data and len(lines) < 5:
-            lines.append(f"dispatch.log:{data['line']} ({data['reading']})")
-    return peak, lines
-
-
-def minutes_over_cap(history, start, end):
-    held, since, total = None, start, 0.0
-    for row in history:
-        ts = min(max(row["ts"], start), end)
-        if held and held["data"].get("over_cap"):
-            total += ts - since
-        held, since = row, ts
-    if held and held["data"].get("over_cap"):
-        total += end - since
-    return round(total / 60, 1)
-
-
-def alarms_open(events, end):
-    state = {}
-    for row in events:
-        if row["ts"] >= end:
-            break
-        if row["event"] in ("alarm_raised", "alarm_withdrawn"):
-            state[data_of(row).get("alarm")] = row["event"] == "alarm_raised"
-    return sorted(alarm for alarm, raised in state.items() if raised)
-
-
-def pick(covered, live_day, backfill_day, name):
-    if covered:
-        return [row for row in live_day if row["event"] == name], "journal"
-    return [row for row in backfill_day if row["event"] == name], "backfill"
-
-
-def coverage_state(first, start, end, matched, total):
-    if first is None or first >= end:
-        return "none"
-    if total is None or total == 0:
-        return "full" if first <= start else "partial"
-    return "full" if matched / total >= 0.95 else "partial"
 
 
 def build(day, live, backfill, bad_lines, github, window_closed, repos, cost_sources=None):
@@ -755,10 +568,6 @@ def cmd_pareto(args):
         print(f"{arm}: {axis['tickets']} tickets, quality {axis['quality']:.1%}, cost {cost}, latency {latency}: {state}")
 
 
-def iso_time(ts):
-    return datetime.fromtimestamp(ts, TZ).isoformat(timespec="minutes")
-
-
 def look(live, tickets, args, side, name, size, now, cutoff=None):
     cutoff = cutoff or tickets[size - 1][0] + SETTLE_DAYS * 86400
     print(f"{name} cohort is the first {size} tickets, read at {iso_time(cutoff)}")
@@ -800,38 +609,6 @@ def baseline(out_dir, day, days):
                 if item["status"] == "ok" and isinstance(item["value"], (int, float)):
                     values[f"{section}.{name}"].append(item["value"])
     return {key: {"median": statistics.median(found), "days": len(found)} for key, found in values.items()}
-
-
-def show(value):
-    return json.dumps(value, separators=(",", ":")) if isinstance(value, (dict, list)) else str(value)
-
-
-def summary(report):
-    lines = [f"Factory scorecard {report['date']} ({report['timezone']}), "
-             f"journal coverage {report['coverage']['state']}, "
-             f"{report['github_calls']} GitHub calls"]
-    for section in ("headline", "guardrails", "cost", "flow", "machine", "board"):
-        lines.append(f"[{section}]")
-        for name, item in report[section].items():
-            base = report["baseline"].get(f"{section}.{name}")
-            tail = f"  (baseline median {base['median']} over {base['days']} days)" if base else ""
-            if item["status"] == "unknown":
-                lines.append(f"  {name}: unknown ({item['why']})")
-            else:
-                lines.append(f"  {name}: {show(item['value'])}{tail}")
-    rec = report["reconcile"]
-    lines.append("[reconcile]")
-    if rec["status"] == "unknown":
-        lines.append(f"  unknown ({rec['why']})")
-    else:
-        value = rec["value"]
-        ratio = value["ratio"]
-        lines.append(f"  GitHub merges {value['github_merges']}, matched to a journal merge {value['matched']} "
-                     f"(ratio {ratio if ratio is not None else 'n/a'})")
-        lines.append(f"  on GitHub, not in journal: {len(value['on_github_not_in_journal'])}")
-        lines.append(f"  in journal, not on GitHub: {len(value['in_journal_not_on_github'])}")
-    lines.append(f"unknown metrics ({len(report['unknown_metrics'])}): " + ", ".join(report["unknown_metrics"]))
-    return "\n".join(lines)
 
 
 def configured_repos():
