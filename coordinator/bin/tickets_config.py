@@ -1,25 +1,17 @@
-import json
-import os
+from __future__ import annotations
+
 from pathlib import Path
+from typing import Any
+
+if __package__:
+    from . import core_store
+else:
+    import core_store
 
 
 def path() -> Path:
-    override = os.environ.get("COORDQ_TICKETS_CONFIG")
-    if override:
-        return Path(override)
-
-    local = Path.home() / ".coordinator" / "tickets.json"
-    try:
-        local.lstat()
-    except FileNotFoundError:
-        return Path(__file__).resolve().parents[1] / "config" / "tickets.json"
-    return local
+    return core_store.tickets_config_path(__file__)
 
 
-def load() -> dict:
-    source = path()
-    with source.open(encoding="utf-8") as stream:
-        config = json.load(stream)
-    if not isinstance(config, dict):
-        raise ValueError(f"{source} must contain a JSON object")
-    return config
+def load() -> dict[str, Any]:
+    return core_store.load_tickets_config(__file__)
