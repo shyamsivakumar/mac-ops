@@ -181,7 +181,9 @@ class TestInstallSelftestHelpersNonCircularProof(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "partial"], cwd=repo, env=env, check=True, capture_output=True)
 
-            with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(journal_dir)}), patch.object(
+            with patch.dict(
+                os.environ, {"HOME": str(home), "COORD_JOURNAL_DIR": str(journal_dir)}
+            ), patch.object(
                 sys, "path", list(sys.path)
             ):
                 result = install_coordinator.verify(
@@ -192,6 +194,7 @@ class TestInstallSelftestHelpersNonCircularProof(unittest.TestCase):
                     fetch=False,
                     session=lambda _home: None,
                 )
+            self.assertIn("Refusing coordinator install or launchctl", result["jobs_error"] or "")
             differ = set(result["differ"])
             self.assertIn(str(home / ".local/bin/board_integrity_proof.py"), differ)
             self.assertIn(str(home / ".local/bin/live_smoke_proof.py"), differ)

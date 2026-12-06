@@ -128,7 +128,9 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
                 })
                 return real_changes(snapshot, target_home, coordinator)
 
-            with patch.dict(os.environ, {"COORD_JOURNAL_DIR": str(journal_dir)}), patch.object(
+            with patch.dict(
+                os.environ, {"HOME": str(home), "COORD_JOURNAL_DIR": str(journal_dir)}
+            ), patch.object(
                 sys, "path", list(sys.path)
             ), patch.object(
                 install_coordinator, "changes", side_effect=observe_changes
@@ -142,6 +144,7 @@ class TestInstallSelftestHelperProofs(unittest.TestCase):
                     session=lambda _home: None,
                 )
 
+            self.assertIn("Refusing coordinator install or launchctl", result["jobs_error"] or "")
             self.assertEqual(len(observed_snapshots), 1)
             snapshot_files = observed_snapshots[0]
             differ = set(result["differ"])
