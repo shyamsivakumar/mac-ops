@@ -3,9 +3,9 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
-import fcntl, glob, json, os, sys, time
+import fcntl, glob, json, os, re, sys, time
 from pathlib import Path
-from typing import Any, IO, Literal, TypeVar, overload
+from typing import Any, IO, Literal, NoReturn, TypeVar, overload
 
 ROOT, _MAX_TS = Path(__file__).resolve().parents[2], 253402300799
 Row = dict[str, Any]
@@ -219,3 +219,110 @@ def report(path: str | Path | None = None, now: float | None = None, file: IO[st
             print("%s %s spend=%.4f in=%d out=%d cache=%d" % (provider, model, v["spend"], v["input"], v["output"], v["cacheRead"]), file=out)
         print("  state spend=%.4f limit=%s remaining=%s next_reset=%s" % (st["spend"], "none" if st["limit"] is None else "%.4f" % st["limit"], "n/a" if st["remaining"] is None else "%.2f%%" % (100 * st["remaining"]), "none" if st["next_reset"] is None else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(st["next_reset"]))), file=out)
     print("malformed_lines=%d" % malformed, file=out)
+
+LISTS: tuple[str, ...] = ("build", "fix", "review", "panel")
+ROUTER_INSTANCE, ROUTE_PREFIX, DEFAULT_CHAIN = "router", "task/", "standard"
+class ModelsError(ValueError): pass
+
+def nonempty_string(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+def reject_constant(token: str) -> NoReturn:
+    raise ValueError(f"{token} is not a JSON value")
+def identity(selection: Any) -> str:
+    if not isinstance(selection, dict): return ""
+    instance, model = selection.get("instanceId"), str(selection.get("model") or "").split("/")[-1]
+    return f"{instance}:{model}" if instance and model else ""
+def same_selection(a: Any, b: Any) -> bool:
+    return (isinstance(a, dict) and isinstance(b, dict) and bool(a.get("instanceId")) and bool(a.get("model"))
+            and a.get("instanceId") == b.get("instanceId") and a.get("model") == b.get("model"))
+
+def is_router(entry: Any) -> bool:
+    """Whether an entry runs on the router instance."""
+    selection = entry.get("selection") if isinstance(entry, dict) else None
+    return isinstance(selection, dict) and selection.get("instanceId") == ROUTER_INSTANCE
+def validate_router(entry: Mapping[str, Any], list_name: str) -> None:
+    chains = entry.get("chains")
+    if not isinstance(chains, dict) or not chains:
+        raise ModelsError(f"models.json {list_name} router entry needs a non-empty chains table: {entry!r}")
+    for chain, models in chains.items():
+        if not (nonempty_string(chain) and isinstance(models, list) and models and all(nonempty_string(m) for m in models)):
+            raise ModelsError(f"models.json {list_name} router chain {chain!r} must be a non-empty list of models: {entry!r}")
+    routes = entry.get("routes")
+    if not isinstance(routes, dict) or not routes:
+        raise ModelsError(f"models.json {list_name} router entry needs a non-empty routes table: {entry!r}")
+    for task_type, chain in routes.items():
+        if not (nonempty_string(task_type) and nonempty_string(chain) and chain in chains):
+            raise ModelsError(f"models.json {list_name} router route {task_type!r} must name a chain: {entry!r}")
+    if DEFAULT_CHAIN not in chains:
+        raise ModelsError(f"models.json {list_name} router entry needs a {DEFAULT_CHAIN!r} chain: {entry!r}")
+def validate(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict): raise ModelsError("models.json must be an object")
+    for name in LISTS:
+        entries = data.get(name)
+        if not isinstance(entries, list) or not entries:
+            raise ModelsError(f"models.json needs a non-empty {name} list")
+        seen: set[str] = set()
+        for entry in entries:
+            selection = entry.get("selection") if isinstance(entry, dict) else None
+            if not (isinstance(selection, dict) and all(nonempty_string(selection.get(k)) for k in ("instanceId", "model"))
+                    and all(nonempty_string(entry.get(k)) for k in ("id", "vendor"))):
+                raise ModelsError(f"models.json {name} entry needs id, vendor and a selection with instanceId and model: {entry!r}")
+            for key in ("leads", "only"):
+                types = entry.get(key, [])
+                if not (isinstance(types, list) and all(nonempty_string(t) for t in types)):
+                    raise ModelsError(f"models.json {name} entry {key} must be a list of task types: {entry!r}")
+            if "maxConcurrent" in entry:
+                cap = entry["maxConcurrent"]
+                if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+                    raise ModelsError(f"models.json {name} entry maxConcurrent must be a positive integer: {entry!r}")
+            if is_router(entry): validate_router(entry, name)
+            if entry["id"] in seen: raise ModelsError(f"models.json {name} lists {entry['id']} twice")
+            seen.add(entry["id"])
+    return data
+
+def chain_of(entry: Mapping[str, Any], task_type: str | None = None) -> str:
+    routes = entry.get("routes") or {}
+    route = routes.get(task_type) if isinstance(routes, Mapping) else None
+    return route if isinstance(route, str) and route else DEFAULT_CHAIN
+def router_route(selection: Any) -> str | None:
+    model = str(selection.get("model") or "") if isinstance(selection, dict) else ""
+    return model[len(ROUTE_PREFIX):] if model.startswith(ROUTE_PREFIX) else None
+def route_of(entry: Mapping[str, Any], task_type: str | None = None) -> str:
+    return f"{ROUTE_PREFIX}{chain_of(entry, task_type)}"
+def selection_for(entry: Mapping[str, Any], task_type: str | None = None) -> dict[str, Any]:
+    sel: dict[str, Any] = entry["selection"]
+    return {**sel, "model": route_of(entry, task_type)} if is_router(entry) else sel
+def chain_models(entry: Mapping[str, Any]) -> list[str]:
+    models: list[str] = []
+    for chain in (entry.get("chains") or {}).values():
+        for model in chain:
+            if model not in models:
+                models.append(model)
+    return models
+
+def read_router_chain(route: Any, source_path: str | Path) -> list[str] | None:
+    if not isinstance(route, str) or not route.startswith(ROUTE_PREFIX): return None
+    try:
+        with open(source_path, encoding="utf-8") as f:
+            source = f.read()
+    except (OSError, UnicodeError): return None
+    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
+    chain = re.search(r"^\s*" + re.escape(route[len(ROUTE_PREFIX):]) + r":\s*\[([^\]]*)\]", routes.group(1), re.M) if routes else None
+    if not chain: return None
+    try: entries = json.loads("[" + chain.group(1).rstrip().rstrip(",") + "]")
+    except ValueError: return None
+    return entries if isinstance(entries, list) and entries and all(isinstance(m, str) and "/" in m for m in entries) else None
+def _executed_models(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        found = [value["executedModel"]] if nonempty_string(value.get("executedModel")) else []
+        return found + [m for child in value.values() for m in _executed_models(child)]
+    if isinstance(value, list):
+        return [m for child in value for m in _executed_models(child)]
+    return []
+def read_json(file_path: str | Path) -> Any:
+    try:
+        with open(file_path) as f:
+            return json.load(f, parse_constant=reject_constant)
+    except FileNotFoundError: raise
+    except OSError as e: raise ModelsError(f"{file_path} cannot be read: {e}") from e
+    except ValueError as e: raise ModelsError(f"{file_path} is not valid JSON text: {e}") from e
