@@ -14,7 +14,6 @@ import collections
 import json
 import math
 import os
-import random
 import re
 import sqlite3
 import statistics
@@ -25,10 +24,11 @@ from datetime import date as Date, datetime, timedelta
 _BIN_DIR = os.path.dirname(os.path.realpath(__file__))
 if _BIN_DIR not in sys.path: sys.path.insert(0, _BIN_DIR)
 import core_status
-from core_status import (REVERT_DAYS, TZ, alarms_open, clean_rows, coverage_state, data_of, day_bounds, escaped_merges, first_gate_pass, first_gate_verdicts, iso_time, iso_ts, local_hour, metric, minutes_over_cap, percentile, pick, ref, reverted_merges, slot_peak, span, spread, summary, unknown)
+from core_status import (DEFAULT_TARGET, REVERT_DAYS, SETTLE_DAYS, TZ, alarms_open, clean_rows, coverage_state, data_of, day_bounds, escaped_merges, first_gate_pass, first_gate_verdicts, iso_time, iso_ts, local_hour, metric, minutes_over_cap, percentile, pick, ref, reverted_merges, slot_peak, span, spread, summary, unknown)
 import gh_gateway
 import journal
-show = core_status.show
+show, _num, _eligible_build_ids, _mean_or_none = core_status.show, core_status._num, core_status._eligible_build_ids, core_status._mean_or_none
+INTERIM_P, FINAL_P, SLOWER_LIMIT, BOOTSTRAP_DRAWS, NAME_FIELD = core_status.INTERIM_P, core_status.FINAL_P, core_status.SLOWER_LIMIT, core_status.BOOTSTRAP_DRAWS, core_status.NAME_FIELD
 CALLER = "scorecard"
 CALL_LIMIT = 60
 LIVE_FILE = re.compile(r"^events-\d{4}-\d{2}\.jsonl$")
@@ -424,78 +424,13 @@ def build(day, live, backfill, bad_lines, github, window_closed, repos, cost_sou
     return report
 
 
-INTERIM_P, FINAL_P, SLOWER_LIMIT, BOOTSTRAP_DRAWS = 0.005, 0.048, 1.15, 4000
-
-
-NAME_FIELD = {"builder": "experiment", "gate": "gate_experiment"}
-DEFAULT_TARGET = 260
-SETTLE_DAYS = 7
-
-
-def experiment_side(rows, name):
-    for side, field in NAME_FIELD.items():
-        if any(row["event"] == "assigned" and data_of(row).get(field) == name for row in rows):
-            return side
-    return "builder"
-
-
-def arm_outcomes(rows, name, side):
-    assigned, first = first_gate_verdicts(rows)
-    arms = {}
-    for row in rows:
-        key = (row.get("repo"), row.get("ticket"))
-        if row["event"] != "assigned" or key not in assigned or assigned[key] != row["ts"]:
-            continue
-        if data_of(row).get(NAME_FIELD[side]) != name:
-            continue
-        arm = data_of(row).get("gate_arm") if side == "gate" else row.get("arm") or data_of(row).get("arm")
-        if arm in ("control", "treatment"):
-            arms[key] = (arm, data_of(row).get("cluster") or ref(*key))
-    pr_ticket = {(row["repo"], row["pr"]): row["ticket"] for row in rows
-                 if row.get("ticket") is not None and row.get("pr") is not None}
-    merged = {}
-    for row in rows:
-        if row["event"] == "merged":
-            merged.setdefault((row["repo"], pr_ticket.get((row["repo"], row.get("pr")))), row["ts"])
-    ordered = sorted(arms, key=lambda key: (assigned[key], str(key)))
-    return [(assigned[key], arms[key][0], arms[key][1], first.get(key) == "PASS", merged[key] - assigned[key] if key in merged else None, key)
-            for key in ordered]
-
-
-def cohort(tickets, size):
-    out = {"control": {}, "treatment": {}}
-    for _, arm, cluster, won, wait, _ in tickets[:size]:
-        out[arm].setdefault(cluster, []).append((won, wait))
-    return out
-
-
-def pass_rate(clusters):
-    tickets = [won for items in clusters for won, _ in items]
-    return sum(tickets) / len(tickets)
-
-
-def bootstrap_p(control, treatment, seed=7):
-    rng = random.Random(seed)
-    below = above = 0
-    for _ in range(BOOTSTRAP_DRAWS):
-        draw = pass_rate(rng.choices(treatment, k=len(treatment))) - pass_rate(rng.choices(control, k=len(control)))
-        below += draw <= 0
-        above += draw >= 0
-    return min(1.0, 2 * (min(below, above) + 1) / (BOOTSTRAP_DRAWS + 1))
-
-
-def decide(p, gap, merge_ok, final):
-    stop = gap != 0 and p < (FINAL_P if final else INTERIM_P)
-    if stop and gap < 0:
-        return "control wins"
-    if stop and merge_ok:
-        return "treatment wins"
-    return "no difference" if final else "continue"
-
-
-def median_wait(clusters):
-    waits = [wait for items in clusters for _, wait in items if wait is not None]
-    return statistics.median(waits) if waits else None
+def experiment_side(rows, name): return core_status.experiment_side(rows, name)
+def arm_outcomes(rows, name, side): return core_status.arm_outcomes(rows, name, side, verdicts_fn=first_gate_verdicts)
+def cohort(tickets, size): return core_status.cohort(tickets, size)
+def pass_rate(clusters): return core_status.pass_rate(clusters)
+def bootstrap_p(control, treatment, seed=7): return core_status.bootstrap_p(control, treatment, seed=seed)
+def decide(p, gap, merge_ok, final): return core_status.decide(p, gap, merge_ok, final)
+def median_wait(clusters): return core_status.median_wait(clusters)
 
 
 def cmd_compare(args):
@@ -541,11 +476,7 @@ def arm_axes(tickets, live, sources):
             "cost": cost, "latency": statistics.median(waits) if waits else None}
 
 
-def dominates(left, right):
-    better = ((left["quality"], right["quality"]), (right["cost"], left["cost"]), (right["latency"], left["latency"]))
-    if any(value is None for pair in better for value in pair):
-        return False
-    return all(a >= b for a, b in better) and any(a > b for a, b in better)
+def dominates(left, right): return core_status.dominates(left, right)
 
 
 def cmd_pareto(args):
@@ -557,38 +488,13 @@ def cmd_pareto(args):
             if (group := [ticket for ticket in tickets if ticket[1] == arm])}
     if not axes:
         sys.exit(f"pareto: no assignments for {args.experiment} in the journal")
-    print("cost is median tokens per ticket (recorded dollars are 0 on flat plans); latency is median hours from assignment to merge")
-    for arm, axis in axes.items():
-        dominated_by = [other for other in axes if other != arm and dominates(axes[other], axis)]
-        unknown = [name for name in ("cost", "latency") if axis[name] is None]
-        state = f"dominated by {dominated_by[0]}" if dominated_by else (
-            f"on the front, not comparable ({', '.join(unknown)} unknown)" if unknown else "on the front")
-        cost = "unknown" if axis["cost"] is None else f"{axis['cost']:.0f} tokens"
-        latency = "unknown" if axis["latency"] is None else f"{axis['latency'] / 3600:.1f} h"
-        print(f"{arm}: {axis['tickets']} tickets, quality {axis['quality']:.1%}, cost {cost}, latency {latency}: {state}")
+    print("\n".join(core_status.format_pareto_report(axes, dominates_fn=dominates)))
 
 
 def look(live, tickets, args, side, name, size, now, cutoff=None):
-    cutoff = cutoff or tickets[size - 1][0] + SETTLE_DAYS * 86400
-    print(f"{name} cohort is the first {size} tickets, read at {iso_time(cutoff)}")
-    if now < cutoff:
-        return f"continue ({name} cohort settles at {iso_time(cutoff)})"
-    arms = cohort(arm_outcomes([row for row in live if row["ts"] <= cutoff], args.experiment, side), size)
-    if not arms["control"] or not arms["treatment"]:
-        return "continue"
-    control, treatment = list(arms["control"].values()), list(arms["treatment"].values())
-    gap, p = pass_rate(treatment) - pass_rate(control), bootstrap_p(control, treatment)
-    slow, fast = median_wait(treatment), median_wait(control)
-    merge_ok = None if slow is None or fast is None else slow <= fast * SLOWER_LIMIT
-    for arm, group in (("control", control), ("treatment", treatment)):
-        print(f"{arm}: {sum(len(items) for items in group)} tickets in {len(group)} clusters, first-gate PASS {pass_rate(group):.1%}")
-    print(f"gap {gap * 100:+.1f} points, cluster-bootstrap p {p:.4f} ({BOOTSTRAP_DRAWS} draws, seed 7)")
-    if merge_ok is None:
-        print("time to merge: not enough merges")
-    else:
-        print(f"time to merge median: control {fast}, treatment {slow}, " +
-              ("non-inferior" if merge_ok else f"more than {SLOWER_LIMIT - 1:.0%} slower"))
-    return decide(p, gap, merge_ok, name == "final")
+    lines, decision = core_status.evaluate_look(live, tickets, args.experiment, side, name, size, now, cutoff=cutoff, arm_outcomes_fn=arm_outcomes, cohort_fn=cohort, pass_rate_fn=pass_rate, bootstrap_p_fn=bootstrap_p, median_wait_fn=median_wait, decide_fn=decide)
+    for line in lines: print(line)
+    return decision
 
 
 def today_ts():
@@ -741,56 +647,7 @@ def cmd_backfill(args):
         f"{name} {count}" for name, count in sorted(counts.items())))
 
 
-def _num(v):
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
-
-
-def _eligible_build_ids(entries, ctype):
-    ok = [e for e in entries if "only" not in e or ctype in e["only"]]
-    return [e["id"] for e in ok if ctype in e.get("leads", ())] + [e["id"] for e in ok if ctype not in e.get("leads", ())]
-
-
-def _mean_or_none(vals):
-    return statistics.mean(vals) if vals and all(v is not None for v in vals) else None
-
-
-def quota_report(runs, models_cfg, noise=0.10, min_wins=2):
-    if min_wins < 2:
-        raise ValueError("min_wins must be >= 2")
-    entries, by_type, wins = models_cfg.get("build") or [], collections.defaultdict(lambda: collections.defaultdict(list)), collections.defaultdict(collections.Counter)
-    distinct = list({json.dumps({**r, "results": sorted((r.get("results") or []), key=lambda x: json.dumps(x, sort_keys=True))}, sort_keys=True): r for r in runs}.values())
-    for run in distinct:
-        per = collections.defaultdict(dict)
-        for item in run.get("results") or []:
-            ctype, mid = item.get("card_type") or "standard", item.get("model")
-            if not mid:
-                continue
-            pr, cost, q = _num(item.get("pass_rate")), _num(item.get("cost_per_correct")), _num(item.get("quota_used"))
-            rec = {"pass_rate": pr, "cost_per_correct": cost, "quota_used": q, "pass_rate_per_quota": (pr / q) if (pr is not None and q and q > 0) else None}
-            by_type[ctype][mid].append(rec)
-            per[ctype][mid] = rec
-        for ctype, m_map in per.items():
-            ordered = _eligible_build_ids(entries, ctype)
-            leader = ordered[0] if ordered else None
-            lr = m_map.get(leader) or {}
-            if lr.get("pass_rate_per_quota") is None or lr.get("pass_rate") is None:
-                continue
-            for mid, r in m_map.items():
-                if mid != leader and mid in ordered and r["pass_rate_per_quota"] is not None and r["pass_rate"] is not None and r["pass_rate_per_quota"] > lr["pass_rate_per_quota"] * (1.0 + noise) and r["pass_rate"] >= lr["pass_rate"] - noise:
-                    wins[ctype][mid] += 1
-    rows, proposals = [], []
-    for ctype in sorted(by_type):
-        ordered = _eligible_build_ids(entries, ctype)
-        leader = ordered[0] if ordered else None
-        means = {m: (_mean_or_none([r["pass_rate_per_quota"] for r in rs]) or -1.0) for m, rs in by_type[ctype].items()}
-        best = max(wins[ctype].items(), key=lambda kv: (kv[1], means.get(kv[0], -1.0), kv[0]), default=(None, 0))
-        if best[0] and best[1] >= min_wins:
-            proposals.append({"card_type": ctype, "current_leader": leader, "proposed_leader": best[0], "clear_wins": best[1], "runs": len(distinct)})
-        for mid in sorted(by_type[ctype]):
-            rs, w = by_type[ctype][mid], wins[ctype][mid]
-            st = "PROPOSE_REORDER" if best[0] == mid and w >= min_wins else ("LEADER" if mid == leader else "1_WIN_HOLD" if w == 1 else "HOLD")
-            rows.append({"card_type": ctype, "model": mid, "runs": len(rs), "clear_wins": w, "status": st, **{k: _mean_or_none([r[k] for r in rs]) for k in ("pass_rate", "cost_per_correct", "pass_rate_per_quota")}})
-    return {"rows": rows, "proposals": proposals, "noise": noise, "min_wins": min_wins, "distinct_runs": len(distinct)}
+def quota_report(runs, models_cfg, noise=0.10, min_wins=2): return core_status.quota_report(runs, models_cfg, noise=noise, min_wins=min_wins)
 
 
 def cmd_quota(args):
@@ -807,15 +664,7 @@ def cmd_quota(args):
         if os.path.exists(args.propose_out):
             sys.exit(f"quota: refusing to overwrite existing --propose-out path: {args.propose_out}")
         if res["proposals"]:
-            prop = json.loads(json.dumps(models_cfg))
-            for p in res["proposals"]:
-                for e in prop.get("build", []):
-                    leads = [t for t in e.get("leads", []) if t != p["card_type"]] + ([p["card_type"]] if e["id"] == p["proposed_leader"] else [])
-                    if leads:
-                        e["leads"] = leads
-                    else:
-                        e.pop("leads", None)
-            prop.update({"_proposed_for_shyam_review": True, "_proposals": res["proposals"]})
+            prop = core_status.propose_models_reorder(models_cfg, res["proposals"])
             try:
                 with open(args.propose_out, "x") as f:
                     f.write(json.dumps(prop, indent=2))
@@ -823,12 +672,7 @@ def cmd_quota(args):
                 sys.exit(f"quota: refusing to overwrite existing --propose-out path: {args.propose_out}")
     if args.json:
         return print(json.dumps(res, indent=2))
-    fmt = lambda v, pat: "UNVERIFIED" if v is None else pat.format(v)  # noqa: E731
-    print(f"{'card_type':<12}{'model':<16}{'runs':>5}{'pass_rate':>12}{'$/correct':>13}{'pass/quota':>13}  status")
-    for r in res["rows"]:
-        print(f"{r['card_type']:<12}{r['model']:<16}{r['runs']:>5}{fmt(r['pass_rate'], '{:.1%}'):>12}{fmt(r['cost_per_correct'], '${:.4f}'):>13}{fmt(r['pass_rate_per_quota'], '{:.4f}'):>13}  {r['status']} (wins={r['clear_wins']})")
-    print(f"decision: HOLD_ORDER (no challenger beat leader on >= {res['min_wins']} runs)" if not res["proposals"] else
-          "\n".join(f"decision: PROPOSE_REORDER {p['card_type']}: {p['current_leader']} -> {p['proposed_leader']} ({p['clear_wins']}/{p['runs']} clear wins)" for p in res["proposals"]))
+    print(core_status.format_quota_report(res))
 
 
 def main():

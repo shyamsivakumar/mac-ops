@@ -1,7 +1,7 @@
 """Typed Tier-0 status-line core primitives."""
 from __future__ import annotations
 
-import datetime, glob, json, math, os, re, statistics, sys, time
+import collections, datetime, glob, json, math, os, random, re, statistics, sys, time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import PurePath
 from typing import Any
@@ -547,4 +547,122 @@ def summary(report: Mapping[str, Any]) -> str:
         lines.append(f"  on GitHub, not in journal: {len(value['on_github_not_in_journal'])}")
         lines.append(f"  in journal, not on GitHub: {len(value['in_journal_not_on_github'])}")
     lines.append(f"unknown metrics ({len(report['unknown_metrics'])}): " + ", ".join(report["unknown_metrics"]))
+    return "\n".join(lines)
+INTERIM_P: float = 0.005; FINAL_P: float = 0.048; SLOWER_LIMIT: float = 1.15; BOOTSTRAP_DRAWS: int = 4000
+NAME_FIELD: dict[str, str] = {"builder": "experiment", "gate": "gate_experiment"}; DEFAULT_TARGET: int = 260; SETTLE_DAYS: int = 7
+def experiment_side(rows: Sequence[Mapping[str, Any]], name: str) -> str:
+    for side, field in NAME_FIELD.items():
+        if any(row["event"] == "assigned" and data_of(row).get(field) == name for row in rows): return side
+    return "builder"
+def arm_outcomes(rows: Sequence[Mapping[str, Any]], name: str, side: str, *, verdicts_fn: Callable[..., tuple[dict[tuple[Any, Any], float], dict[tuple[Any, Any], Any]]] | None = None) -> list[tuple[float, str, str, bool, float | None, tuple[Any, Any]]]:
+    assigned, first = (verdicts_fn or first_gate_verdicts)(rows)
+    arms: dict[tuple[Any, Any], tuple[str, str]] = {}
+    for row in rows:
+        key = (row.get("repo"), row.get("ticket"))
+        if row["event"] != "assigned" or key not in assigned or assigned[key] != row["ts"] or data_of(row).get(NAME_FIELD[side]) != name: continue
+        arm = data_of(row).get("gate_arm") if side == "gate" else row.get("arm") or data_of(row).get("arm")
+        if arm in ("control", "treatment"): arms[key] = (arm, data_of(row).get("cluster") or ref(*key))
+    pr_ticket = {(row["repo"], row["pr"]): row["ticket"] for row in rows if row.get("ticket") is not None and row.get("pr") is not None}
+    merged: dict[tuple[Any, Any], float] = {}
+    for row in rows:
+        if row["event"] == "merged": merged.setdefault((row["repo"], pr_ticket.get((row["repo"], row.get("pr")))), row["ts"])
+    return [(assigned[key], arms[key][0], arms[key][1], first.get(key) == "PASS", merged[key] - assigned[key] if key in merged else None, key)
+            for key in sorted(arms, key=lambda key: (assigned[key], str(key)))]
+def cohort(tickets: Sequence[tuple[Any, ...]], size: int) -> dict[str, dict[Any, list[tuple[Any, Any]]]]:
+    out: dict[str, dict[Any, list[tuple[Any, Any]]]] = {"control": {}, "treatment": {}}
+    for _, arm, cluster, won, wait, _ in tickets[:size]: out[arm].setdefault(cluster, []).append((won, wait))
+    return out
+def pass_rate(clusters: Iterable[Sequence[tuple[bool, Any]]]) -> float: tickets = [won for items in clusters for won, _ in items]; return sum(tickets) / len(tickets)
+def bootstrap_p(control: Sequence[Sequence[tuple[bool, Any]]], treatment: Sequence[Sequence[tuple[bool, Any]]], seed: int = 7) -> float:
+    rng = random.Random(seed); below = above = 0
+    for _ in range(BOOTSTRAP_DRAWS):
+        draw = pass_rate(rng.choices(treatment, k=len(treatment))) - pass_rate(rng.choices(control, k=len(control)))
+        below += draw <= 0; above += draw >= 0
+    return min(1.0, 2 * (min(below, above) + 1) / (BOOTSTRAP_DRAWS + 1))
+def decide(p: float, gap: float, merge_ok: bool | None, final: bool) -> str:
+    stop = gap != 0 and p < (FINAL_P if final else INTERIM_P)
+    if stop and gap < 0: return "control wins"
+    if stop and merge_ok: return "treatment wins"
+    return "no difference" if final else "continue"
+def median_wait(clusters: Iterable[Sequence[tuple[Any, float | None]]]) -> float | None: waits = [w for items in clusters for _, w in items if w is not None]; return statistics.median(waits) if waits else None
+def dominates(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool: better = ((left["quality"], right["quality"]), (right["cost"], left["cost"]), (right["latency"], left["latency"])); return False if any(v is None for p in better for v in p) else (all(a >= b for a, b in better) and any(a > b for a, b in better))
+def format_pareto_report(axes: Mapping[str, Mapping[str, Any]], *, dominates_fn: Callable[[Mapping[str, Any], Mapping[str, Any]], bool] | None = None) -> list[str]:
+    dom = dominates_fn or dominates; lines = ["cost is median tokens per ticket (recorded dollars are 0 on flat plans); latency is median hours from assignment to merge"]
+    for arm, axis in axes.items():
+        dominated_by = [other for other in axes if other != arm and dom(axes[other], axis)]
+        unk = [name for name in ("cost", "latency") if axis[name] is None]
+        state = f"dominated by {dominated_by[0]}" if dominated_by else (f"on the front, not comparable ({', '.join(unk)} unknown)" if unk else "on the front")
+        cost = "unknown" if axis["cost"] is None else f"{axis['cost']:.0f} tokens"; latency = "unknown" if axis["latency"] is None else f"{axis['latency'] / 3600:.1f} h"
+        lines.append(f"{arm}: {axis['tickets']} tickets, quality {axis['quality']:.1%}, cost {cost}, latency {latency}: {state}")
+    return lines
+def evaluate_look(live: Sequence[Mapping[str, Any]], tickets: Sequence[tuple[Any, ...]], experiment: str, side: str, name: str, size: int, now: float, cutoff: float | None = None, *, arm_outcomes_fn: Callable[..., list[tuple[Any, ...]]] | None = None, cohort_fn: Callable[..., dict[str, dict[Any, list[tuple[Any, Any]]]]] | None = None, pass_rate_fn: Callable[..., float] | None = None, bootstrap_p_fn: Callable[..., float] | None = None, median_wait_fn: Callable[..., float | None] | None = None, decide_fn: Callable[..., str] | None = None) -> tuple[list[str], str]:
+    cutoff_ts: float = cutoff if cutoff else float(tickets[size - 1][0]) + SETTLE_DAYS * 86400
+    lines = [f"{name} cohort is the first {size} tickets, read at {iso_time(cutoff_ts)}"]
+    if now < cutoff_ts: return lines, f"continue ({name} cohort settles at {iso_time(cutoff_ts)})"
+    arms = (cohort_fn or cohort)((arm_outcomes_fn or arm_outcomes)([row for row in live if row["ts"] <= cutoff_ts], experiment, side), size)
+    if not arms["control"] or not arms["treatment"]: return lines, "continue"
+    control, treatment = list(arms["control"].values()), list(arms["treatment"].values())
+    pr_fn = pass_rate_fn or pass_rate; mw_fn = median_wait_fn or median_wait
+    gap, p = pr_fn(treatment) - pr_fn(control), (bootstrap_p_fn or bootstrap_p)(control, treatment)
+    slow, fast = mw_fn(treatment), mw_fn(control)
+    merge_ok = None if slow is None or fast is None else slow <= fast * SLOWER_LIMIT
+    for arm, group in (("control", control), ("treatment", treatment)):
+        lines.append(f"{arm}: {sum(len(items) for items in group)} tickets in {len(group)} clusters, first-gate PASS {pr_fn(group):.1%}")
+    lines.append(f"gap {gap * 100:+.1f} points, cluster-bootstrap p {p:.4f} ({BOOTSTRAP_DRAWS} draws, seed 7)")
+    lines.append("time to merge: not enough merges" if merge_ok is None else f"time to merge median: control {fast}, treatment {slow}, " + ("non-inferior" if merge_ok else f"more than {SLOWER_LIMIT - 1:.0%} slower"))
+    return lines, (decide_fn or decide)(p, gap, merge_ok, name == "final")
+def _num(v: Any) -> float | None: return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+def _eligible_build_ids(entries: Sequence[Mapping[str, Any]], ctype: str) -> list[Any]:
+    ok = [e for e in entries if "only" not in e or ctype in e["only"]]
+    return [e["id"] for e in ok if ctype in e.get("leads", ())] + [e["id"] for e in ok if ctype not in e.get("leads", ())]
+def _mean_or_none(vals: Sequence[float | None]) -> float | None: clean = [v for v in vals if v is not None]; return statistics.mean(clean) if vals and len(clean) == len(vals) else None
+def quota_report(runs: Iterable[Mapping[str, Any]], models_cfg: Mapping[str, Any], noise: float = 0.10, min_wins: int = 2) -> dict[str, Any]:
+    if min_wins < 2: raise ValueError("min_wins must be >= 2")
+    entries: Sequence[Mapping[str, Any]] = models_cfg.get("build") or []
+    by_type: dict[str, dict[str, list[dict[str, float | None]]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+    wins: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    distinct = list({json.dumps({**r, "results": sorted((r.get("results") or []), key=lambda x: json.dumps(x, sort_keys=True))}, sort_keys=True): r for r in runs}.values())
+    for run in distinct:
+        per: dict[str, dict[str, dict[str, float | None]]] = collections.defaultdict(dict)
+        for item in run.get("results") or []:
+            ctype, mid = item.get("card_type") or "standard", item.get("model")
+            if not mid: continue
+            pr, cost, q = _num(item.get("pass_rate")), _num(item.get("cost_per_correct")), _num(item.get("quota_used"))
+            rec: dict[str, float | None] = {"pass_rate": pr, "cost_per_correct": cost, "quota_used": q, "pass_rate_per_quota": (pr / q) if (pr is not None and q and q > 0) else None}
+            by_type[ctype][mid].append(rec); per[ctype][mid] = rec
+        for ctype, m_map in per.items():
+            ordered = _eligible_build_ids(entries, ctype); leader = ordered[0] if ordered else None
+            lr = m_map.get(leader) or {} if leader is not None else {}
+            l_prq, l_pr = lr.get("pass_rate_per_quota"), lr.get("pass_rate")
+            if l_prq is None or l_pr is None: continue
+            for mid, r in m_map.items():
+                r_prq, r_pr = r["pass_rate_per_quota"], r["pass_rate"]
+                if mid != leader and mid in ordered and r_prq is not None and r_pr is not None and r_prq > l_prq * (1.0 + noise) and r_pr >= l_pr - noise: wins[ctype][mid] += 1
+    rows: list[dict[str, Any]] = []; proposals: list[dict[str, Any]] = []
+    for ctype in sorted(by_type):
+        ordered = _eligible_build_ids(entries, ctype); leader = ordered[0] if ordered else None
+        means = {m: (_mean_or_none([r["pass_rate_per_quota"] for r in rs]) or -1.0) for m, rs in by_type[ctype].items()}
+        best: tuple[str | None, int] = max(wins[ctype].items(), key=lambda kv: (kv[1], means.get(kv[0], -1.0), kv[0]), default=(None, 0))
+        if best[0] and best[1] >= min_wins: proposals.append({"card_type": ctype, "current_leader": leader, "proposed_leader": best[0], "clear_wins": best[1], "runs": len(distinct)})
+        for mid in sorted(by_type[ctype]):
+            rs, w = by_type[ctype][mid], wins[ctype][mid]
+            st = "PROPOSE_REORDER" if best[0] == mid and w >= min_wins else ("LEADER" if mid == leader else "1_WIN_HOLD" if w == 1 else "HOLD")
+            rows.append({"card_type": ctype, "model": mid, "runs": len(rs), "clear_wins": w, "status": st, **{k: _mean_or_none([r[k] for r in rs]) for k in ("pass_rate", "cost_per_correct", "pass_rate_per_quota")}})
+    return {"rows": rows, "proposals": proposals, "noise": noise, "min_wins": min_wins, "distinct_runs": len(distinct)}
+def propose_models_reorder(models_cfg: Mapping[str, Any], proposals: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    prop: dict[str, Any] = json.loads(json.dumps(models_cfg))
+    for p in proposals:
+        for e in prop.get("build", []):
+            leads = [t for t in e.get("leads", []) if t != p["card_type"]] + ([p["card_type"]] if e["id"] == p["proposed_leader"] else [])
+            if leads: e["leads"] = leads
+            else: e.pop("leads", None)
+    prop.update({"_proposed_for_shyam_review": True, "_proposals": list(proposals)})
+    return prop
+def format_quota_report(res: Mapping[str, Any]) -> str:
+    def fmt(v: Any, pat: str) -> str: return "UNVERIFIED" if v is None else pat.format(v)
+    lines = [f"{'card_type':<12}{'model':<16}{'runs':>5}{'pass_rate':>12}{'$/correct':>13}{'pass/quota':>13}  status"]
+    for r in res["rows"]:
+        lines.append(f"{r['card_type']:<12}{r['model']:<16}{r['runs']:>5}{fmt(r['pass_rate'], '{:.1%}'):>12}{fmt(r['cost_per_correct'], '${:.4f}'):>13}{fmt(r['pass_rate_per_quota'], '{:.4f}'):>13}  {r['status']} (wins={r['clear_wins']})")
+    lines.append(f"decision: HOLD_ORDER (no challenger beat leader on >= {res['min_wins']} runs)" if not res["proposals"] else
+                 "\n".join(f"decision: PROPOSE_REORDER {p['card_type']}: {p['current_leader']} -> {p['proposed_leader']} ({p['clear_wins']}/{p['runs']} clear wins)" for p in res["proposals"]))
     return "\n".join(lines)
