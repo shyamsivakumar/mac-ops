@@ -80,22 +80,22 @@ def overlap(a: str, b: str) -> bool:
 
 
 def narrow_entries(entries: Iterable[str]) -> set[str]:
-    items = set(entries)
-    narrow = {entry(e)[0] for e in items if entry(e)[1]}
-    return {e for e in items if entry(e)[1] or e not in narrow}
+    parsed = [(e, *entry(e)) for e in set(entries)]
+    narrow = {p for _, p, funcs in parsed if funcs}
+    return {e for e, p, funcs in parsed if funcs or p not in narrow}
 
 
 def scope_paths(files: Any) -> tuple[str, ...]:
-    if not isinstance(files, (list, tuple, set, frozenset)) or any(
-        not isinstance(p, str) or not p or p.startswith("/") or "\0" in p or ".." in p.split("/")
-        or posixpath.normpath(p) == "." or posixpath.normpath(entry(p)[0]) == "."
-        for p in files
-    ):
+    if not isinstance(files, (list, tuple, set, frozenset)):
         raise ValueError("files must be paths relative to the repository")
     normalized: set[str] = set()
     for path in files:
+        if not isinstance(path, str) or not path or path.startswith("/") or "\0" in path or ".." in path.split("/"):
+            raise ValueError("files must be paths relative to the repository")
         base, funcs = entry(path)
-        clean = posixpath.normpath(_GLOB_TAIL.sub("", base))
+        if posixpath.normpath(path) == "." or posixpath.normpath(base) == ".":
+            raise ValueError("files must be paths relative to the repository")
+        clean = posixpath.normpath(_GLOB_TAIL.sub("", base) if ("*" in base or "?" in base) else base)
         normalized.add(clean + (("::" + ",".join(sorted(funcs))) if funcs else ""))
     return tuple(sorted(narrow_entries(normalized)))
 

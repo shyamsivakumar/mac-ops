@@ -45,7 +45,7 @@ test_replay_2026_12_05_reproduces_refusals_and_no_concurrent_overlap (tests.test
 test_replay_36_mutual_wait_pairs_zero_mutual_waits (tests.test_v2_claims_proof.V2ClaimsReplayTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 15.578s
+Ran 8 tests in 4.943s
 
 OK
 ```
