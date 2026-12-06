@@ -1,12 +1,13 @@
 """Poll alpha-agent /internal/incidents, dedupe by id, open issues and start Neon."""
 from contextlib import contextmanager
+from datetime import datetime
 import fcntl, json, math, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib import error as url_error, parse as url_parse, request as url_request
 _BIN = str(Path(__file__).resolve().parent)
 if _BIN not in sys.path: sys.path.insert(0, _BIN)
-import journal
-TARGET_REPO, DEFAULT_STATE, OPEN_LABELS, TICKET_BIN, POLL_INTERVAL, FETCH_TIMEOUT, CMD_TIMEOUT, MAX_BODY, MAX_BUNDLE = "shyamsivakumar/alpha-agent", "~/.local/state/mac-ops/incident-filer.json", "stage:todo,priority:1,type:standard,builder:neon", Path(__file__).with_name("ticket"), 300, 10, 120, 2 << 20, 6000
+import gh_gateway, journal
+TARGET_REPO, DEFAULT_STATE, OPEN_LABELS, TICKET_BIN, POLL_INTERVAL, FETCH_TIMEOUT, CMD_TIMEOUT, MAX_BODY, MAX_BUNDLE, RECONCILE_LIMIT = "shyamsivakumar/alpha-agent", "~/.local/state/mac-ops/incident-filer.json", "stage:todo,priority:1,type:standard,builder:neon", Path(__file__).with_name("ticket"), 300, 10, 120, 2 << 20, 6000, 100
 _ISSUE_URL_RE, _SECRET_RE = re.compile(r"/issues/([1-9][0-9]*)$"), re.compile(r"(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|x-internal-token\s*[:=]\s*\S+)", re.I)
 _ID_RE, _KIND_RE, _ISO_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$"), re.compile(r"^[a-z][a-z0-9_.-]{0,63}$"), re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
 class _NoRedirect(url_request.HTTPRedirectHandler):
@@ -61,24 +62,68 @@ def _start_issue(state, path, iid, num, url, repo, runner):
     if started: state["seen"][iid]["started"] = True; _write_state(path, state); _emit("incident_started", repo, ticket=num, incident_id=iid, builder="neon")
     else: _emit("incident_start_failed", repo, ticket=num, incident_id=iid, reason=_scrub(err)[:200])
     return {"id": iid, "issue": num, "url": url, "started": started}
+def _parse_ts(value):
+    if not isinstance(value, str) or not _ISO_RE.fullmatch(value): return None
+    try: return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value).timestamp()
+    except ValueError: return None
+def _list_issues(repo, runner):
+    argv = ["issue", "list", "-R", repo, "--state", "all", "--limit", str(RECONCILE_LIMIT), "--json", "number,url,body,createdAt"]
+    res = _exec(runner, ["gh", *argv]) if runner is not None else gh_gateway.run(argv, timeout=CMD_TIMEOUT, fresh=True, caller_name="incident_filer")
+    if res.returncode != 0: raise ValueError((res.stderr or res.stdout or f"exit {res.returncode}").strip())
+    data = json.loads(res.stdout)
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data): raise ValueError("invalid issue list")
+    return data
+def _matching_issue(issues, repo, marker):
+    pat = re.compile(rf"^https://github\.com/{re.escape(repo)}/issues/([1-9][0-9]*)$")
+    hits = [(int(m.group(1)), str(row["url"])) for row in issues if marker in str(row.get("body") or "") and (m := pat.fullmatch(str(row.get("url") or ""))) and (row.get("number") is None or (type(row.get("number")) is int and row["number"] == int(m.group(1))))]
+    return min(hits) if hits else None
+def reconcile_pending(*, state_file=None, repo=TARGET_REPO, runner=None, now=None):
+    path, ts = state_path(state_file), time.time() if now is None else float(now)
+    try:
+        with _lock(path):
+            if (state := _read_state(path, repo=repo)) is None: return []
+            pending = {k: v for k, v in state["seen"].items() if isinstance(v, dict) and v.get("pending")}
+    except OSError as exc: _emit("incident_state_unreadable", repo, reason=type(exc).__name__); return []
+    if not pending: return []
+    try: issues = _list_issues(repo, runner)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc: _emit("incident_reconcile_failed", repo, count=len(pending), reason=_scrub(f"{type(exc).__name__}: {exc}")[:200]); return []
+    created = [t for row in issues if (t := _parse_ts(row.get("createdAt"))) is not None]
+    oldest, results = (min(created) if len(created) == len(issues) and created else None), []
+    for iid, snap in pending.items():
+        match, filed_at = _matching_issue(issues, repo, f"<!-- incident-id: {iid} -->"), snap.get("filed_at", 0.0)
+        try:
+            with _lock(path):
+                if (st := _read_state(path, repo=repo, incident_id=iid)) is None: continue
+                cur = st["seen"].get(iid)
+                if not (isinstance(cur, dict) and cur.get("pending") and cur.get("filed_at") == filed_at): continue
+                if match is not None:
+                    num, url = match; st["seen"][iid] = {"issue": num, "url": url, "kind": cur.get("kind", ""), "first_seen_at": cur.get("first_seen_at", ""), "filed_at": filed_at, "started": False}; _write_state(path, st)
+                    _emit("incident_reconciled", repo, ticket=num, incident_id=iid, outcome="found"); results.append(_start_issue(st, path, iid, num, url, repo, runner))
+                elif isinstance(filed_at, (int, float)) and not isinstance(filed_at, bool) and math.isfinite(filed_at) and ts - filed_at >= POLL_INTERVAL and (len(issues) < RECONCILE_LIMIT or (oldest is not None and oldest <= filed_at - 60)):
+                    st["seen"].pop(iid, None); _write_state(path, st); _emit("incident_reconciled", repo, incident_id=iid, outcome="cleared")
+        except OSError as exc: _emit("incident_state_unreadable", repo, incident_id=iid, reason=type(exc).__name__)
+    return results
 def file(incident, *, state_file=None, repo=TARGET_REPO, runner=None, now=None):
     if not (parsed := _valid_incident(incident)): _emit("incident_invalid", repo, reason="invalid incident payload"); return None
     iid, kind, _, first, _, bundle_json = parsed
     if len(bundle_json) > MAX_BUNDLE: _emit("incident_oversize", repo, incident_id=iid, reason=f"bundle {len(bundle_json)} > {MAX_BUNDLE}"); return None
-    path, ts = state_path(state_file), time.time() if now is None else float(now)
-    with _lock(path):
-        if (state := _read_state(path, repo=repo, incident_id=iid)) is None: return None
-        if (prev := state["seen"].get(iid)) is not None: return _start_issue(state, path, iid, int(prev["issue"]), prev.get("url", ""), repo, runner) if isinstance(prev, dict) and prev.get("issue") and not prev.get("started") and not prev.get("pending") else None
-        state["seen"][iid] = {"pending": True, "kind": kind, "first_seen_at": first, "filed_at": ts, "started": False}; _write_state(path, state)
-        try:
-            opened = _exec(runner, [sys.executable, str(TICKET_BIN), "open", "--repo", repo, "--title", f"Incident {kind}: {iid}"[:140], "--body", issue_body(incident), "--label", OPEN_LABELS])
-            out = json.loads(opened.stdout) if opened.returncode == 0 else None; hit, refused, err = (_ISSUE_URL_RE.search(str(out.get("url") or "")) if isinstance(out, dict) else None), opened.returncode == 2, (opened.stderr or opened.stdout or f"exit {opened.returncode}").strip()
-        except (OSError, ValueError, subprocess.SubprocessError) as exc: hit, refused, err = None, False, f"{type(exc).__name__}: {exc}"
-        if not hit:
-            if refused: state["seen"].pop(iid, None); _write_state(path, state)
-            _emit("incident_open_failed", repo, incident_id=iid, kind=kind, pending=not refused, reason=_scrub(err)[:200]); return None
-        num, url = int(hit.group(1)), out["url"]; state["seen"][iid] = {"issue": num, "url": url, "kind": kind, "first_seen_at": first, "filed_at": ts, "started": False}; _write_state(path, state)
-        _emit("incident_filed", repo, ticket=num, incident_id=iid, kind=kind, first_seen_at=first, filed_at=ts); return _start_issue(state, path, iid, num, url, repo, runner)
+    path, ts, body = state_path(state_file), time.time() if now is None else float(now), issue_body(incident)
+    try:
+        with _lock(path):
+            if (state := _read_state(path, repo=repo, incident_id=iid)) is None: return None
+            if (prev := state["seen"].get(iid)) is not None: return _start_issue(state, path, iid, int(prev["issue"]), prev.get("url", ""), repo, runner) if isinstance(prev, dict) and prev.get("issue") and not prev.get("started") and not prev.get("pending") else None
+            state["seen"][iid] = {"pending": True, "kind": kind, "first_seen_at": first, "filed_at": ts, "started": False}; _write_state(path, state)
+            try:
+                opened = _exec(runner, [sys.executable, str(TICKET_BIN), "open", "--repo", repo, "--title", f"Incident {kind}: {iid}"[:140], "--body", body, "--label", OPEN_LABELS])
+                out = json.loads(opened.stdout) if opened.returncode == 0 else None; hit, clear, err = (_ISSUE_URL_RE.search(str(out.get("url") or "")) if isinstance(out, dict) else None), opened.returncode == 2, (opened.stderr or opened.stdout or f"exit {opened.returncode}").strip()
+            except OSError as exc: hit, clear, err = None, not isinstance(exc, ChildProcessError), f"{type(exc).__name__}: {exc}"
+            except (ValueError, subprocess.SubprocessError) as exc: hit, clear, err = None, False, f"{type(exc).__name__}: {exc}"
+            if not hit:
+                if clear: state["seen"].pop(iid, None); _write_state(path, state)
+                _emit("incident_open_failed", repo, incident_id=iid, kind=kind, pending=not clear, reason=_scrub(err)[:200]); return None
+            num, url = int(hit.group(1)), out["url"]; state["seen"][iid] = {"issue": num, "url": url, "kind": kind, "first_seen_at": first, "filed_at": ts, "started": False}; _write_state(path, state)
+            _emit("incident_filed", repo, ticket=num, incident_id=iid, kind=kind, first_seen_at=first, filed_at=ts); return _start_issue(state, path, iid, num, url, repo, runner)
+    except OSError as exc: _emit("incident_state_unreadable", repo, incident_id=iid, reason=type(exc).__name__); return None
 def fetch_incidents(url, *, token=None, timeout=FETCH_TIMEOUT, opener=None):
     parsed = url_parse.urlparse(str(url or ""))
     if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in str(url)) or (parsed.scheme == "http" and token and (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1")): raise ValueError("invalid URL")
@@ -89,16 +134,23 @@ def incident_pass(*, url=None, token=None, state_file=None, now=None, force=Fals
     if os.environ.get("COORD_INCIDENT_FILER") == "off": return []
     ts, path, endpoint = time.time() if now is None else float(now), state_path(state_file), (url if url is not None else os.environ.get("COORD_INCIDENTS_URL", "")).strip()
     if not endpoint: _emit("incident_poll_failed", TARGET_REPO, reason="missing COORD_INCIDENTS_URL"); return []
-    with _lock(path):
-        if (state := _read_state(path)) is None or (not force and state["last_poll"] > 0 and ts - state["last_poll"] < POLL_INTERVAL): return []
+    try:
+        with _lock(path):
+            if (state := _read_state(path)) is None or (not force and state["last_poll"] > 0 and ts - state["last_poll"] < POLL_INTERVAL): return []
+    except OSError as exc: _emit("incident_state_unreadable", TARGET_REPO, reason=type(exc).__name__); return []
     tok = token if token is not None else os.environ.get("PAPER_INTERNAL_READ_TOKEN", "").strip()
     try: rows = fetch_incidents(endpoint, token=tok or None, opener=opener)
     except (OSError, ValueError, url_error.URLError, TimeoutError) as exc: _emit("incident_poll_failed", TARGET_REPO, reason=_scrub(f"{type(exc).__name__}: {exc}", tok)[:200]); return []
-    with _lock(path):
-        if (state := _read_state(path)) is None: return []
-        state["last_poll"] = ts; _write_state(path, state); retry_ids = [k for k, v in state["seen"].items() if isinstance(v, dict) and v.get("issue") and not v.get("started") and not v.get("pending")]
-    results = [r for inc in poll(rows, state_file=path) if (r := file(inc, state_file=path, runner=runner, now=ts))]
-    for iid in retry_ids:
+    try:
         with _lock(path):
-            if (st := _read_state(path)) and isinstance((e := st["seen"].get(iid)), dict) and e.get("issue") and not e.get("started"): results.append(_start_issue(st, path, iid, int(e["issue"]), e.get("url", ""), TARGET_REPO, runner))
+            if (state := _read_state(path)) is None: return []
+            state["last_poll"] = ts; _write_state(path, state); retry_ids = [k for k, v in state["seen"].items() if isinstance(v, dict) and v.get("issue") and not v.get("started") and not v.get("pending")]
+    except OSError as exc: _emit("incident_state_unreadable", TARGET_REPO, reason=type(exc).__name__); return []
+    results = reconcile_pending(state_file=path, repo=TARGET_REPO, runner=runner, now=ts)
+    results.extend(r for inc in poll(rows, state_file=path) if (r := file(inc, state_file=path, runner=runner, now=ts)))
+    for iid in retry_ids:
+        try:
+            with _lock(path):
+                if (st := _read_state(path)) and isinstance((e := st["seen"].get(iid)), dict) and e.get("issue") and not e.get("started") and not e.get("pending"): results.append(_start_issue(st, path, iid, int(e["issue"]), e.get("url", ""), TARGET_REPO, runner))
+        except OSError as exc: _emit("incident_state_unreadable", TARGET_REPO, incident_id=iid, reason=type(exc).__name__)
     return results
