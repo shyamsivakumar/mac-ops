@@ -12,6 +12,10 @@ _BIN_DIR = str(Path(__file__).resolve().parent)
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
+if __package__:
+    from . import core_policy
+else:
+    import core_policy
 from answer_format import ANSWER_FORMAT
 from gate_bar import GATE_BAR
 from gate_reply import (JSON_BLOCK as JSON_BLOCK, complete_pass as complete_pass,
@@ -61,13 +65,9 @@ def verdict(report, head=None, *, check_names=None):
     return outcome
 
 
-PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
-PARTIAL_WORD = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial\.\**(?:[ \t]|$)")
-PARTIAL_TITLE = re.compile(r"(?i)(?<![\w-])partial(?![\w-])")
-LEFT_HEADING = re.compile(r"(?im)^(#{2,3})[ \t]+Left for later[ \t]*:?[ \t]*$")
-NEXT_HEADING = re.compile(r"(?m)^#{1,2}[ \t]")
-ACCEPTANCE_HEADING = re.compile(r"(?im)^#{2,3}[ \t]+Acceptance\b[^\n]*$")
-ACCEPTANCE_ITEM = re.compile(r"(?m)^(?:[-*]|\d+[.)])[ \t]+(\S.*?)[ \t]*$")
+PARTIAL_LINE, PARTIAL_WORD, PARTIAL_TITLE = core_policy.PARTIAL_LINE, core_policy.PARTIAL_WORD, core_policy.PARTIAL_TITLE
+LEFT_HEADING, NEXT_HEADING = core_policy.LEFT_HEADING, core_policy.NEXT_HEADING
+ACCEPTANCE_HEADING, ACCEPTANCE_ITEM = core_policy.ACCEPTANCE_HEADING, core_policy.ACCEPTANCE_ITEM
 ACCEPTANCE_ASK = ("Check every Acceptance item of the ticket on head {head}. Before the final CHECK and VERDICT lines, write one "
                   "line per item as `ACCEPTANCE <n>: met | <evidence on head>` or `ACCEPTANCE <n>: unmet | <what is missing>`. "
                   "A zero-witness proof (0 matched cases, 0 replayed records, 0 tests executed, or an empty sample) counts as unmet. "
@@ -78,11 +78,8 @@ PARTIAL_MARKER_ASK = (" When the title or body calls the work partial, or `## Le
                       "the builder to add the line `Partial: yes`. If a partial PR body contains any GitHub auto-closing "
                       "keyword (`Closes #N`, `Fixes #N`, `Resolves #N`), report a Major finding (`VERDICT: FAIL`) telling "
                       "the builder to replace it with `Refs #N`.")
-CLOSING_WORD = re.compile(r"(?i)\b(?:closes?|closed|fix(?:es|ed)?|resolves?|resolved)\b")
-CLOSING_URL = re.compile(r"^[ \t]*:?[ \t]*https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b", re.IGNORECASE)
-SIZE_EXCLUDED_PREFIXES = ("evidence/", "docs/", "evals/harbor/tasks/")
-RECUT_LINES = 300
-PARTIAL_MIN_LINES = 200
+CLOSING_WORD, CLOSING_URL = core_policy.CLOSING_WORD, core_policy.CLOSING_URL
+SIZE_EXCLUDED_PREFIXES, RECUT_LINES, PARTIAL_MIN_LINES = core_policy.SIZE_EXCLUDED_PREFIXES, core_policy.RECUT_LINES, core_policy.PARTIAL_MIN_LINES
 PARTIAL_ASK = ("This pull request is partial: its body has `Partial: yes` and lists the rest under `## Left for later`. "
                "Work listed there is no finding; anything missing that the list does not name is. "
                "The delivered part must be complete, safe and proven on its own. Nothing closes the issue. "
@@ -94,201 +91,17 @@ PARTIAL_PROVIDES = ("Verify only the Provides claims the delivered part makes on
                     "`VERDICT: FAIL` when one does not. A PASS reply without the PROVIDES line is read as no verdict.")
 
 
-def acceptance_items(body):
-    text = (body or "").replace("\r\n", "\n")
-    heading = ACCEPTANCE_HEADING.search(text)
-    if not heading:
-        return []
-    return ACCEPTANCE_ITEM.findall(NEXT_HEADING.split(text[heading.end():], 1)[0])
-
-
-def partial_claim(body, title=""):
-    from pr_refs import FENCED_BLOCK
-    text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
-    if not (PARTIAL_LINE.search(text) or PARTIAL_WORD.search(text) or PARTIAL_TITLE.search(title or "")):
-        return None
-    heading = LEFT_HEADING.search(text)
-    if not heading:
-        return ""
-    next_heading = re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]")
-    return next_heading.split(text[heading.end():], 1)[0].strip()
-
-
-_EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
-_TILDE_BLOCK = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)")
-_UNCLOSED_TICK = re.compile(r"(?ms)^`{3,}.*\Z")
-_HTML_COMMENT = re.compile(r"(?s)<!--.*?-->")
-
-
-def _left_for_later_section(text):
-    for heading in LEFT_HEADING.finditer(text):
-        next_heading = re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]")
-        section = next_heading.split(text[heading.end():], 1)[0].strip()
-        lines = [line.strip() for line in section.splitlines() if line.strip()]
-        if lines and not all(_EMPTY_LEFT.match(line) for line in lines):
-            return section
-    return ""
-
-
-def closing_issue_refs(body):
-    """GitHub auto-closing issue references (`Closes #N`, `Fixes #N`, `Resolves #N`) outside code spans."""
-    from pr_refs import FENCED_BLOCK, PR_REF_NUMBER, reference_numbers
-    text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
-    text = _HTML_COMMENT.sub(" ", _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text)))
-    text = re.sub(r"`[^`\n]*`", " ", text)
-    found = []
-    for line in text.splitlines():
-        qualified = [token.span() for token in PR_REF_NUMBER.finditer(line)]
-        for match in CLOSING_WORD.finditer(line):
-            if any(start <= match.start() < end for start, end in qualified):
-                continue
-            if match.start() and line[match.start() - 1] in "'\"`":
-                continue
-            verb = match.group(0)
-            url = CLOSING_URL.match(line[match.end():])
-            if url:
-                found.append(f"{verb} {url.group(1)}#{url.group(2)}")
-                continue
-            for named_repo, number in reference_numbers(line, match.end()):
-                ref = f"{named_repo}#{number}" if named_repo else f"#{number}"
-                found.append(f"{verb} {ref}")
-    return found
-
-
-def partial_closing_refs(body, title=""):
-    """Auto-closing issue references on a partial PR (empty when not partial or none present)."""
-    from pr_refs import FENCED_BLOCK
-    text = _TILDE_BLOCK.sub(" ", FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n")))
-    if partial_claim(body, title) is None and not _left_for_later_section(text):
-        return []
-    return closing_issue_refs(body)
-
-
-def is_test_file(f):
-    name = f["filename"]
-    base = name.rsplit("/", 1)[-1]
-    return (base.startswith("test_") or base.endswith("_test.py")
-            or "selftest" in name or "tests" in name.split("/"))
-
-
-def counted_code_file(f):
-    name = f["filename"]
-    base = name.rsplit("/", 1)[-1]
-    if name.startswith(SIZE_EXCLUDED_PREFIXES) or name.endswith(".md"):
-        return False
-    if "fixtures" in name.split("/") or "proof" in base:
-        return False
-    if f.get("status") != "added" and is_test_file(f):
-        return False
-    return True
-
-
-def _patch_lines(f, sign):
-    return [line[1:].strip() for line in (f.get("patch") or "").splitlines()
-            if line.startswith(sign) and not line.startswith(sign * 3) and line[1:].strip()]
-
-
-def moved_lines(files):
-    """Added non-blank lines whose text is also among the PR's deleted lines: a move, not new code."""
-    deleted = {}
-    for f in files:
-        for text in _patch_lines(f, "-"):
-            deleted[text] = deleted.get(text, 0) + 1
-    moved = 0
-    for f in files:
-        for text in _patch_lines(f, "+"):
-            if deleted.get(text):
-                deleted[text] -= 1
-                moved += 1
-    return moved
-
-
-def code_size(files):
-    """Counted code lines are new lines only (Shyam, 2026-12-02): added non-blank lines minus lines the PR only
-    moves. Deleted lines are not charged. A file without a patch counts all its additions."""
-    code = [f for f in files if counted_code_file(f)]
-    added = sum(len(_patch_lines(f, "+")) if f.get("patch") is not None else f["additions"] for f in code)
-    return added - moved_lines([f for f in code if f.get("patch") is not None]), len(code)
-
-
-def size_numbers(files):
-    proof = [f for f in files if not counted_code_file(f) and not f["filename"].startswith("docs/")
-             and (f["filename"].startswith("evidence/") or not f["filename"].endswith(".md"))]
-    runtime, count = code_size(files)
-    return {"runtime": runtime, "proof": sum(f["additions"] + f["deletions"] for f in proof), "files": count}
-
-
-DELETION_ONLY_UNWIRE_MAX = 150
-
-
-def deletion_only_summary(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
-    """Summary dict when a diff meets preliminary deletion-only counts, else None."""
-    non_ev = [f for f in files if not f["filename"].startswith("evidence/")]
-    removed = [f for f in non_ev if f.get("status") == "removed"]
-    if not non_ev or not any(counted_code_file(f) for f in removed):
-        return None
-    if any(f.get("status") not in ("removed", "modified") or f.get("binary") for f in non_ev):
-        return None
-    kept = [f for f in non_ev if f.get("status") == "modified"]
-    kept_lines = sum(f["additions"] + f["deletions"] for f in kept)
-    if kept_lines > max_unwire:
-        return None
-    return {"deleted_files": len(removed), "deleted_lines": sum(f["deletions"] for f in removed),
-            "kept_files": len(kept), "kept_lines": kept_lines}
-
-
-def is_deletion_only(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
-    return deletion_only_summary(files, max_unwire) is not None
-
-
-STRICT_SIZE_REPOS = frozenset({"shyamsivakumar/mac-ops"})
-
-
-def _is_size_meta(path):
-    return path.startswith(SIZE_EXCLUDED_PREFIXES) or path.endswith(".md")
-
-
-def is_new_web_only(files):
-    """True when a diff only adds new files under web/ (plus docs/evidence/proofs) without changing existing behavior."""
-    for f in files:
-        prev = f.get("previous_filename") or ""
-        if prev and not _is_size_meta(prev):
-            return False
-        if f.get("status") == "renamed" and (not prev or not _is_size_meta(prev)):
-            return False
-    non_meta = [f for f in files if not _is_size_meta(f["filename"])]
-    code = [f for f in non_meta if counted_code_file(f)]
-    if not code or any(f.get("status") != "added" for f in non_meta):
-        return False
-    return all("web" in f["filename"].split("/")[:-1] for f in code)
-
-
-def size_text(files, cap_lines, cap_files, *, guidance=False):
-    n = size_numbers(files)
-    label = (f"guidance {cap_lines} lines, {cap_files} files — a builder may exceed this when splitting would only create "
-             "a dependent chain of PRs; judge on findings, not size alone" if guidance else f"caps {cap_lines} lines, {cap_files} files")
-    text = (f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in "
-            f"{n['files']} code files ({label}); proof, fixture and evidence lines {n['proof']}. "
-            "The cap counts runtime code only.")
-    if guidance and is_new_web_only(files):
-        text += " New files under web/ (no existing behavior changed): never re-cut for size."
-    summary = deletion_only_summary(files, cap_lines)
-    if summary is not None:
-        text += (f" Deletion-only exception (preliminary count match: {summary['deleted_files']} deleted files, {summary['deleted_lines']} deleted lines; "
-                 f"{summary['kept_lines']} changed lines in {summary['kept_files']} kept files <= {cap_lines} unwiring cap): "
-                 f"grant exemption from the {cap_lines}-line and {cap_files}-file caps only after confirming kept-file edits are unwiring only, "
-                 "no kept callers remain, deleted tests/fixtures/proofs only cover deleted modules (tests covering kept code may not be deleted), "
-                 "and required (a)/(b)/(c) proofs pass.")
-    return text
-
-
-def edited_proof_or_test(files, max_unwire=DELETION_ONLY_UNWIRE_MAX):
-    allow_removed = is_deletion_only(files, max_unwire)
-    return [f["filename"] for f in files
-            if f.get("status") != "added"
-            and not (allow_removed and f.get("status") == "removed")
-            and (is_test_file(f) or "proof" in f["filename"].rsplit("/", 1)[-1]
-                 or f["filename"].startswith("evidence/"))]
+DELETION_ONLY_UNWIRE_MAX, STRICT_SIZE_REPOS = core_policy.DELETION_ONLY_UNWIRE_MAX, core_policy.STRICT_SIZE_REPOS
+_EMPTY_LEFT, _TILDE_BLOCK, _UNCLOSED_TICK, _HTML_COMMENT = (
+    core_policy._EMPTY_LEFT, core_policy._TILDE_BLOCK, core_policy._UNCLOSED_TICK, core_policy._HTML_COMMENT)
+acceptance_items, partial_claim, _left_for_later_section = (
+    core_policy.acceptance_items, core_policy.partial_claim, core_policy._left_for_later_section)
+closing_issue_refs, partial_closing_refs = core_policy.closing_issue_refs, core_policy.partial_closing_refs
+is_test_file, counted_code_file, _patch_lines = core_policy.is_test_file_entry, core_policy.counted_code_file, core_policy._patch_lines
+moved_lines, code_size, size_numbers = core_policy.moved_lines, core_policy.code_size, core_policy.size_numbers
+deletion_only_summary, is_deletion_only, _is_size_meta = (
+    core_policy.deletion_only_summary, core_policy.is_deletion_only, core_policy._is_size_meta)
+is_new_web_only, size_text, edited_proof_or_test = core_policy.is_new_web_only, core_policy.size_text, core_policy.edited_proof_or_test
 
 
 def diff_files(base="origin/main", cwd=None, timeout=30):
@@ -335,27 +148,7 @@ def diff_files(base="origin/main", cwd=None, timeout=30):
     return files
 
 
-def partial_state(body, read_files, title=""):
-    claim = partial_claim(body, title)
-    if claim is None:
-        return None
-    return bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
-
-
-def thread_is_gone(report):
-    """True when a thread read says the thread no longer exists."""
-    text = report if isinstance(report, str) else json.dumps(report)
-    return "thread_not_found" in text or "thread not found" in text
-
-
-def pass_lines(reply, head=None):
-    """The PROVIDES, CHECK and VERDICT lines of a gate reply, for a durable record."""
-    plain = [line if line.startswith("CHECK RECORD:") else re.sub(r"[*`_]", "", line)
-             for line in evidence_lines(reply)]
-    lines = [line for line in plain if re.match(r"(?:PROVIDES|CHECK|CHECK RECORD|VERDICT):", line)]
-    if head and minor_only_pass(reply, head, provides=False):
-        lines = ["VERDICT: PASS" if line.startswith("VERDICT:") else line for line in lines]
-    return "\n".join(lines)
+partial_state, thread_is_gone, pass_lines = core_policy.partial_state, core_policy.thread_is_gone, core_policy.pass_lines
 
 
 def recorded_pass(repo, number, head, base=None):

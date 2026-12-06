@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
 import fnmatch
 import glob
@@ -549,3 +550,109 @@ def _revert_receipt(text: str | None) -> tuple[str | None, dict[str, Any] | None
         if checks["status"] == PASS:
             return checked[1], checks
     return checked[1], None
+
+PARTIAL_LINE, PARTIAL_WORD = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$"), re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial\.\**(?:[ \t]|$)")
+PARTIAL_TITLE, NEXT_HEADING = re.compile(r"(?i)(?<![\w-])partial(?![\w-])"), re.compile(r"(?m)^#{1,2}[ \t]")
+LEFT_HEADING, CLOSING_WORD = re.compile(r"(?im)^(#{2,3})[ \t]+Left for later[ \t]*:?[ \t]*$"), re.compile(r"(?i)\b(?:closes?|closed|fix(?:es|ed)?|resolves?|resolved)\b")
+ACCEPTANCE_HEADING, ACCEPTANCE_ITEM = re.compile(r"(?im)^#{2,3}[ \t]+Acceptance\b[^\n]*$"), re.compile(r"(?m)^(?:[-*]|\d+[.)])[ \t]+(\S.*?)[ \t]*$")
+CLOSING_URL = re.compile(r"^[ \t]*:?[ \t]*https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b", re.IGNORECASE)
+_PR_REF_NUMBER, _PR_REF_OPEN = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)"), re.compile(r"^[ \t]*:?[ \t]*$")
+_PR_REF_SEPARATOR, _EMPTY_LEFT = re.compile(r"^[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]*)?|(?:and|&)[ \t]*)?$"), re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
+_TILDE_BLOCK, _UNCLOSED_TICK, _HTML_COMMENT = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)"), re.compile(r"(?ms)^`{3,}.*\Z"), re.compile(r"(?s)<!--.*?-->")
+SIZE_EXCLUDED_PREFIXES, STRICT_SIZE_REPOS = ("evidence/", "docs/", "evals/harbor/tasks/"), frozenset({MAC_OPS_REPO})
+RECUT_LINES, PARTIAL_MIN_LINES, DELETION_ONLY_UNWIRE_MAX = 300, 200, 150
+def _heading_body(text: str, heading: re.Match[str]) -> str:
+    return re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]").split(text[heading.end():], 1)[0].strip()
+def acceptance_items(body: str | None) -> list[str]:
+    text = (body or "").replace("\r\n", "\n")
+    return ACCEPTANCE_ITEM.findall(NEXT_HEADING.split(text[h.end():], 1)[0]) if (h := ACCEPTANCE_HEADING.search(text)) else []
+def partial_claim(body: str | None, title: str | None = "") -> str | None:
+    text = _FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    return (_heading_body(text, h) if (h := LEFT_HEADING.search(text)) else "") if (PARTIAL_LINE.search(text) or PARTIAL_WORD.search(text) or PARTIAL_TITLE.search(title or "")) else None
+def _left_for_later_section(text: str) -> str:
+    return next((s for h in LEFT_HEADING.finditer(text) for s in (_heading_body(text, h),) if (lines := [ln.strip() for ln in s.splitlines() if ln.strip()]) and not all(_EMPTY_LEFT.match(ln) for ln in lines)), "")
+def _reference_numbers(line: str, start: int) -> list[tuple[str | None, int]]:
+    numbers, position, gap = [], start, _PR_REF_OPEN
+    for token in _PR_REF_NUMBER.finditer(line, start):
+        if not gap.match(line[position:token.start()]):
+            break
+        numbers.append((token.group(1), int(token.group(2))))
+        position, gap = token.end(), _PR_REF_SEPARATOR
+    return numbers
+def closing_issue_refs(body: str | None) -> list[str]:
+    text = re.sub(r"`[^`\n]*`", " ", _HTML_COMMENT.sub(" ", _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", _FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))))))
+    found: list[str] = []
+    for line in text.splitlines():
+        qualified = [tok.span() for tok in _PR_REF_NUMBER.finditer(line)]
+        for m in CLOSING_WORD.finditer(line):
+            if any(s <= m.start() < e for s, e in qualified) or (m.start() and line[m.start() - 1] in "'\"`"):
+                continue
+            if url := CLOSING_URL.match(line[m.end():]):
+                found.append(f"{m[0]} {url[1]}#{url[2]}")
+            else:
+                found.extend(f"{m[0]} {f'{r}#{n}' if r else f'#{n}'}" for r, n in _reference_numbers(line, m.end()))
+    return found
+def partial_closing_refs(body: str | None, title: str | None = "") -> list[str]:
+    text = _TILDE_BLOCK.sub(" ", _FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n")))
+    return [] if partial_claim(body, title) is None and not _left_for_later_section(text) else closing_issue_refs(body)
+def is_test_file_entry(f: Mapping[str, Any]) -> bool:
+    name = str(f["filename"])
+    return (base := name.rsplit("/", 1)[-1]).startswith("test_") or base.endswith("_test.py") or "selftest" in name or "tests" in name.split("/")
+def counted_code_file(f: Mapping[str, Any]) -> bool:
+    name = str(f["filename"])
+    return not (name.startswith(SIZE_EXCLUDED_PREFIXES) or name.endswith(".md") or "fixtures" in name.split("/") or "proof" in name.rsplit("/", 1)[-1] or (f.get("status") != "added" and is_test_file_entry(f)))
+def _patch_lines(f: Mapping[str, Any], sign: str) -> list[str]:
+    return [ln[1:].strip() for ln in (f.get("patch") or "").splitlines() if ln.startswith(sign) and not ln.startswith(sign * 3) and ln[1:].strip()]
+def moved_lines(files: Iterable[Mapping[str, Any]]) -> int:
+    fl = list(files)
+    return sum((Counter(t for f in fl for t in _patch_lines(f, "-")) & Counter(t for f in fl for t in _patch_lines(f, "+"))).values())
+def code_size(files: Iterable[Mapping[str, Any]]) -> tuple[int, int]:
+    code = [f for f in files if counted_code_file(f)]
+    added = sum(len(_patch_lines(f, "+")) if f.get("patch") is not None else int(f["additions"]) for f in code)
+    return added - moved_lines([f for f in code if f.get("patch") is not None]), len(code)
+def size_numbers(files: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    fl = list(files)
+    runtime, count = code_size(fl)
+    return {"runtime": runtime, "proof": sum(int(f["additions"]) + int(f["deletions"]) for f in fl if not counted_code_file(f) and not str(f["filename"]).startswith("docs/") and (str(f["filename"]).startswith("evidence/") or not str(f["filename"]).endswith(".md"))), "files": count}
+def deletion_only_summary(files: Iterable[Mapping[str, Any]], max_unwire: int = DELETION_ONLY_UNWIRE_MAX) -> dict[str, int] | None:
+    non_ev = [f for f in files if not str(f["filename"]).startswith("evidence/")]
+    removed = [f for f in non_ev if f.get("status") == "removed"]
+    if not non_ev or not any(counted_code_file(f) for f in removed) or any(f.get("status") not in ("removed", "modified") or f.get("binary") for f in non_ev):
+        return None
+    kept = [f for f in non_ev if f.get("status") == "modified"]
+    kept_lines = sum(int(f["additions"]) + int(f["deletions"]) for f in kept)
+    return None if kept_lines > max_unwire else {"deleted_files": len(removed), "deleted_lines": sum(int(f["deletions"]) for f in removed), "kept_files": len(kept), "kept_lines": kept_lines}
+def is_deletion_only(files: Iterable[Mapping[str, Any]], max_unwire: int = DELETION_ONLY_UNWIRE_MAX) -> bool:
+    return deletion_only_summary(files, max_unwire) is not None
+def _is_size_meta(path: str) -> bool:
+    return path.startswith(SIZE_EXCLUDED_PREFIXES) or path.endswith(".md")
+def is_new_web_only(files: Iterable[Mapping[str, Any]]) -> bool:
+    fl = list(files)
+    if any(((p := str(f.get("previous_filename") or "")) and not _is_size_meta(p)) or (f.get("status") == "renamed" and (not p or not _is_size_meta(p))) for f in fl):
+        return False
+    non_meta = [f for f in fl if not _is_size_meta(str(f["filename"]))]
+    code = [f for f in non_meta if counted_code_file(f)]
+    return bool(code) and all(f.get("status") == "added" for f in non_meta) and all("web" in str(f["filename"]).split("/")[:-1] for f in code)
+def size_text(files: Iterable[Mapping[str, Any]], cap_lines: int, cap_files: int, *, guidance: bool = False) -> str:
+    fl = list(files)
+    n = size_numbers(fl)
+    label = f"guidance {cap_lines} lines, {cap_files} files — a builder may exceed this when splitting would only create a dependent chain of PRs; judge on findings, not size alone" if guidance else f"caps {cap_lines} lines, {cap_files} files"
+    text = f"Computed counts, from the same function as `ticket size`; do not recount: runtime {n['runtime']} code lines in {n['files']} code files ({label}); proof, fixture and evidence lines {n['proof']}. The cap counts runtime code only."
+    if guidance and is_new_web_only(fl):
+        text += " New files under web/ (no existing behavior changed): never re-cut for size."
+    if (s := deletion_only_summary(fl, cap_lines)) is not None:
+        text += (f" Deletion-only exception (preliminary count match: {s['deleted_files']} deleted files, {s['deleted_lines']} deleted lines; {s['kept_lines']} changed lines in {s['kept_files']} kept files <= {cap_lines} unwiring cap): "
+                 f"grant exemption from the {cap_lines}-line and {cap_files}-file caps only after confirming kept-file edits are unwiring only, no kept callers remain, deleted tests/fixtures/proofs only cover deleted modules (tests covering kept code may not be deleted), and required (a)/(b)/(c) proofs pass.")
+    return text
+def edited_proof_or_test(files: Iterable[Mapping[str, Any]], max_unwire: int = DELETION_ONLY_UNWIRE_MAX) -> list[str]:
+    fl = list(files)
+    allow_removed = is_deletion_only(fl, max_unwire)
+    return [str(f["filename"]) for f in fl if f.get("status") != "added" and not (allow_removed and f.get("status") == "removed") and (is_test_file_entry(f) or "proof" in str(f["filename"]).rsplit("/", 1)[-1] or str(f["filename"]).startswith("evidence/"))]
+def partial_state(body: str | None, read_files: Callable[[], Iterable[Mapping[str, Any]]], title: str | None = "") -> bool | None:
+    return None if (claim := partial_claim(body, title)) is None else bool(claim) and PARTIAL_MIN_LINES <= code_size(read_files())[0] <= RECUT_LINES
+def thread_is_gone(report: Any) -> bool:
+    text = report if isinstance(report, str) else json.dumps(report)
+    return "thread_not_found" in text or "thread not found" in text
+def pass_lines(reply: str | None, head: str | None = None) -> str:
+    lines = [ln for raw in evidence_lines(reply) for ln in (raw if raw.startswith("CHECK RECORD:") else re.sub(r"[*`_]", "", raw),) if re.match(r"(?:PROVIDES|CHECK|CHECK RECORD|VERDICT):", ln)]
+    return "\n".join(["VERDICT: PASS" if ln.startswith("VERDICT:") else ln for ln in lines] if head and minor_only_pass(reply or "", head, provides=False) else lines)
