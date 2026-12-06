@@ -25,9 +25,14 @@ class SizeStatusTests(unittest.TestCase):
         with patch.dict(os.environ, {"COORDQ_DIR": cls.tmp.name,
                                      "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
             cls.q = load_coordq()
+        # These cases prove the strict-repo status; mac-ops is no longer strict (cap lifted 2026-12-06), so mark it strict here.
+        import gate_policy
+        cls._strict = patch.object(gate_policy, "STRICT_SIZE_REPOS", frozenset({"shyamsivakumar/mac-ops"}))
+        cls._strict.start()
 
     @classmethod
     def tearDownClass(cls):
+        cls._strict.stop()
         cls.tmp.cleanup()
 
     EVENT = {"size": "ok", "lines": 40, "files": 2, "whole": False, "number": 20}

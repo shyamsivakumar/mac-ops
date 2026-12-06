@@ -15,6 +15,7 @@ for _part in ("bin", "overnight"):
 
 import core_policy
 import lane_driver as lane
+import lane_verdict
 from tests.test_gatekeep_backstop_reviewer import load_coordq
 
 REPO = "shyamsivakumar/mac-ops"
@@ -513,6 +514,189 @@ class GateTruncatedVerdictProof(unittest.TestCase):
         self.assertTrue(decided)
         self.assertEqual(seen, [(OPUS_THREAD, 0), (OPUS_THREAD, 20000)])
 
+
+    def test_lane_verdict_injected_real_last_reply_pages_20000_char_pass_and_blocks_partial(self):
+        long_pass = make_long_reply(ASTRA_2085_REPLY, min_prefix=20500)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "receipts.json"
+            receipts.write_text(
+                json.dumps({f"gate:{REPO}#2085:{HEAD_2085}": ASTRA_THREAD, f"base:{ASTRA_THREAD}": "main"})
+            )
+            for label, cut in (("12000-slice", 12000), ("20000-slice", 20000)):
+                with self.subTest(label=label):
+                    offsets = []
+
+                    def fake_read_thread(params, fallback, _cut=cut, _offsets=offsets):
+                        if params.get("view") != "messages":
+                            return {"thread": {"status": "completed"}}
+                        offset = params.get("textOffset", 0)
+                        _offsets.append(offset)
+                        return make_paged_reply(
+                            ASTRA_THREAD, "run-astra", ASTRA_ITEM_ID, long_pass, _cut, offset=offset
+                        )
+
+                    injected = {
+                        name: getattr(lane, name)
+                        for name in (
+                            "CFG", "COORDQ", "DRY", "_PASS_CFG", "RECEIPTS", "complete_pass",
+                            "gate_in_flight", "gate_policy", "gate_receipt_names", "gate_score",
+                            "gate_score_on", "gate_vote", "json", "last_reply", "os", "read_verdict",
+                            "reply_updated_at", "run", "subprocess", "thread_gone", "thread_missing",
+                            "time",
+                        )
+                    }
+                    injected.update({
+                        "RECEIPTS": str(receipts),
+                        "CFG": {REPO: {"gateWritesTests": "off"}},
+                        "read_thread": fake_read_thread,
+                        "gate_receipt_names": lambda *a, **kw: {"installed selftest"},
+                        "gate_score_on": lambda *a, **kw: False,
+                    })
+                    with patch.dict(lane_verdict.__dict__, injected),                          patch.object(lane, "read_thread", side_effect=fake_read_thread),                          patch.object(core_policy, "page_reply_text", wraps=core_policy.page_reply_text) as pager_spy:
+                        outcome, gate, reply = lane_verdict.gate_verdict(REPO, 2085, HEAD_2085, "main", {})
+                    self.assertEqual(outcome, "PASS")
+                    self.assertEqual(gate, {"threadId": ASTRA_THREAD})
+                    self.assertEqual(reply, long_pass.rstrip())
+                    self.assertEqual(offsets, [0, cut])
+                    self.assertGreaterEqual(pager_spy.call_count, 1)
+
+            # Truncated slice 1 with fake PASS and stalled page 2 must return "none", never PASS.
+            def stalled_read_thread(params, fallback):
+                if params.get("view") != "messages":
+                    return {"thread": {"status": "completed"}}
+                return {
+                    "thread": {"threadId": ASTRA_THREAD, "status": "completed"},
+                    "items": [{
+                        "type": "assistant_message",
+                        "itemId": ASTRA_ITEM_ID,
+                        "runId": "run-astra",
+                        "text": ASTRA_2085_REPLY,
+                        "textTruncated": True,
+                        "nextTextOffset": 12000,
+                    }],
+                }
+
+            stalled_injected = {
+                name: getattr(lane, name)
+                for name in (
+                    "CFG", "COORDQ", "DRY", "_PASS_CFG", "RECEIPTS", "complete_pass",
+                    "gate_in_flight", "gate_policy", "gate_receipt_names", "gate_score",
+                    "gate_score_on", "gate_vote", "json", "last_reply", "os", "read_verdict",
+                    "reply_updated_at", "run", "subprocess", "thread_gone", "thread_missing",
+                    "time",
+                )
+            }
+            stalled_injected.update({
+                "RECEIPTS": str(receipts),
+                "CFG": {REPO: {"gateWritesTests": "off"}},
+                "read_thread": stalled_read_thread,
+                "gate_receipt_names": lambda *a, **kw: {"installed selftest"},
+                "gate_score_on": lambda *a, **kw: False,
+            })
+            with patch.dict(lane_verdict.__dict__, stalled_injected),                  patch.object(lane, "read_thread", side_effect=stalled_read_thread):
+                outcome_stalled, _, reply_stalled = lane_verdict.gate_verdict(REPO, 2085, HEAD_2085, "main", {})
+            self.assertEqual((outcome_stalled, reply_stalled), ("none", ""))
+
+            # Bound lane.gate_verdict with real last_reply (spied via wraps) never calls last_reply.
+            for switch in ("off", "on"):
+                with self.subTest(gateWritesTests=switch):
+                    bound_offsets = []
+
+                    def fake_bound_read(params, fallback, _offsets=bound_offsets):
+                        if params.get("view") != "messages":
+                            return {"thread": {"status": "completed"}}
+                        offset = params.get("textOffset", 0)
+                        _offsets.append(offset)
+                        return make_paged_reply(
+                            ASTRA_THREAD, "run-astra", ASTRA_ITEM_ID, long_pass, params["maxCharsPerItem"], offset=offset
+                        )
+
+                    with patch.object(lane, "RECEIPTS", str(receipts)),                          patch.object(lane, "CFG", {REPO: {"gateWritesTests": switch}}),                          patch.object(lane, "read_thread", side_effect=fake_bound_read),                          patch.object(lane, "last_reply", wraps=lane.last_reply) as last_reply_spy,                          patch.object(lane, "gate_receipt_names", return_value={"installed selftest"}),                          patch.object(lane, "gate_score_on", return_value=False):
+                        outcome, _, reply = lane.gate_verdict(REPO, 2085, HEAD_2085, "main", {})
+                    self.assertEqual(outcome, "PASS")
+                    self.assertEqual(reply, long_pass.rstrip())
+                    self.assertEqual(bound_offsets, [0, 12000])
+                    last_reply_spy.assert_not_called()
+
+        lv_source = (ROOT / "coordinator/overnight/lane_verdict.py").read_text(encoding="utf-8")
+        self.assertNotIn("__module__", lv_source, "lane_verdict.py must not use __module__ heuristic")
+
+    def test_lane_verdict_failure_paths_and_voted_truncated_ballots(self):
+        long_astra = make_long_reply(ASTRA_2085_REPLY, min_prefix=20500)
+        long_opus = make_long_reply(OPUS_2085_REPLY, min_prefix=20500)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "receipts.json"
+            receipts.write_text(
+                json.dumps({f"gate:{REPO}#2085:{HEAD_2085}": ASTRA_THREAD, f"base:{ASTRA_THREAD}": "main"})
+            )
+
+            # Malformed read_thread payloads and page-2 transport/state-change failures return "none".
+            for label, page_fn in (
+                ("none-payload", lambda _p, _f: None),
+                ("bad-items", lambda _p, _f: {"items": "not-a-list"}),
+                ("page2-oserror", lambda p, _f: (_ for _ in ()).throw(OSError("reset")) if p.get("textOffset") else
+                 make_paged_reply(ASTRA_THREAD, "run-astra", ASTRA_ITEM_ID, long_astra, 12000, offset=0)),
+                ("page2-timeout", lambda p, _f: (_ for _ in ()).throw(subprocess.TimeoutExpired(["t3mcp"], 10))
+                 if p.get("textOffset") else
+                 make_paged_reply(ASTRA_THREAD, "run-astra", ASTRA_ITEM_ID, long_astra, 12000, offset=0)),
+                ("page2-item-changed", lambda p, _f: {"items": [{"itemId": "other-item", "runId": "run-astra", "text": ASTRA_2085_REPLY, "textTruncated": False}]}
+                 if p.get("textOffset") else
+                 make_paged_reply(ASTRA_THREAD, "run-astra", ASTRA_ITEM_ID, long_astra, 12000, offset=0)),
+                ("page2-run-changed", lambda p, _f: {"items": [{"itemId": ASTRA_ITEM_ID, "runId": "run-other", "text": ASTRA_2085_REPLY, "textTruncated": False}]}
+                 if p.get("textOffset") else
+                 make_paged_reply(ASTRA_THREAD, "run-astra", ASTRA_ITEM_ID, long_astra, 12000, offset=0)),
+            ):
+                with self.subTest(label=label):
+                    def fake_read(params, fallback, _fn=page_fn):
+                        if params.get("view") != "messages":
+                            return {"thread": {"status": "completed"}}
+                        return _fn(params, fallback)
+
+                    with patch.object(lane, "RECEIPTS", str(receipts)),                          patch.object(lane, "CFG", {REPO: {"gateWritesTests": "off"}}),                          patch.object(lane, "read_thread", side_effect=fake_read),                          patch.object(lane, "gate_receipt_names", return_value={"installed selftest"}),                          patch.object(lane, "gate_score_on", return_value=False):
+                        outcome, _, reply = lane.gate_verdict(REPO, 2085, HEAD_2085, "main", {})
+                    self.assertEqual((outcome, reply), ("none", ""))
+
+            # Multiple inputs: 2 voted ballots both truncated >20000 chars page and merge to PASS.
+            receipts.write_text(json.dumps({
+                f"gate:{REPO}#2085:{HEAD_2085}": ASTRA_THREAD,
+                f"vote:{REPO}#2085:{HEAD_2085}:2": OPUS_THREAD,
+                f"voters:{ASTRA_THREAD}": 2,
+                f"base:{ASTRA_THREAD}": "main",
+                f"base:{OPUS_THREAD}": "main",
+            }))
+            seen = []
+
+            def multi_read(params, fallback):
+                if params.get("view") != "messages":
+                    return {"thread": {"status": "completed"}}
+                tid = params["threadId"]
+                offset = params.get("textOffset", 0)
+                seen.append((tid, offset))
+                if tid == ASTRA_THREAD:
+                    return make_paged_reply(tid, "run-astra", ASTRA_ITEM_ID, long_astra, 12000, offset=offset)
+                return make_paged_reply(tid, "run-opus", OPUS_ITEM_ID, long_opus, 12000, offset=offset)
+
+            with patch.object(lane, "RECEIPTS", str(receipts)),                  patch.object(lane, "CFG", {REPO: {"gateWritesTests": "off"}}),                  patch.object(lane, "read_thread", side_effect=multi_read),                  patch.object(lane, "gate_receipt_names", return_value={
+                     "installed selftest",
+                     "test isolation: unittest + overnight selftest, no live gh call or log row",
+                 }),                  patch.object(lane, "gate_score_on", return_value=False):
+                outcome, _, reply = lane.gate_verdict(REPO, 2085, HEAD_2085, "main", {})
+            self.assertEqual(outcome, "PASS")
+            self.assertIn((ASTRA_THREAD, 12000), seen)
+            self.assertIn((OPUS_THREAD, 12000), seen)
+
+    def test_lane_verdict_mock_last_reply_compat_routes_through_core_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp) / "receipts.json"
+            receipts.write_text(
+                json.dumps({f"gate:{REPO}#2085:{HEAD_2085}": ASTRA_THREAD, f"base:{ASTRA_THREAD}": "main"})
+            )
+            with patch.object(lane, "RECEIPTS", str(receipts)),                  patch.object(lane, "gate_in_flight", return_value=False),                  patch.object(lane, "last_reply", return_value=ASTRA_2085_REPLY),                  patch.object(lane, "gate_receipt_names", return_value={"installed selftest"}),                  patch.object(lane, "gate_score_on", return_value=False),                  patch.object(core_policy, "page_reply_text", wraps=core_policy.page_reply_text) as pager_spy:
+                outcome, _, reply = lane.gate_verdict(REPO, 2085, HEAD_2085, "main", {})
+        self.assertEqual(outcome, "PASS")
+        self.assertEqual(reply, ASTRA_2085_REPLY.rstrip())
+        pager_spy.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()
