@@ -654,9 +654,19 @@ def retire_pi_files(home: Path) -> list[str]:
     return notes
 
 
+def _job_loaded_state(label: str) -> bool | None:
+    """Return True when loaded, False when confirmed absent (exit 113), or None when indeterminate."""
+    code = run_status(["launchctl", "list", label])
+    if code == 0:
+        return True
+    if code == 113:
+        return False
+    return None
+
+
 def job_loaded(label: str) -> bool:
     """Return True when launchd has the job loaded."""
-    return run_status(["launchctl", "list", label]) == 0
+    return _job_loaded_state(label) is True
 
 
 def retire_jobs(home: Path) -> list[str]:
@@ -2041,10 +2051,10 @@ def _rollback_v2_handoff(
     uid = os.getuid()
     muts = set(v2_mutations or ())
     v2_still_loaded = False
-    if live and "loaded" in muts and job_loaded(V2_TICK_JOB):
+    if live and "loaded" in muts and _job_loaded_state(V2_TICK_JOB) is not False:
         code = run_status(["launchctl", "bootout", f"gui/{uid}/{V2_TICK_JOB}"])
-        released = job_released(V2_TICK_JOB, uid, timeout) if code == 0 else not job_loaded(V2_TICK_JOB)
-        if not released or job_loaded(V2_TICK_JOB):
+        released = job_released(V2_TICK_JOB, uid, timeout) if code == 0 else (_job_loaded_state(V2_TICK_JOB) is False)
+        if not released or _job_loaded_state(V2_TICK_JOB) is not False:
             errors.append(f"could not unload {V2_TICK_JOB}")
             v2_still_loaded = True
     if backups is not None:
@@ -2064,6 +2074,8 @@ def _rollback_v2_handoff(
             note = reload_job(V2_TICK_JOB, plist_path, uid)
             if note.startswith("Refused to reload"):
                 errors.append(note)
+    restored_legacy: list[str] = []
+    v2_conflict: str | None = f"{V2_TICK_JOB} still loaded" if v2_still_loaded else None
     for label, plist, plist_bytes, was_loaded in reversed(retired_records):
         if plist_bytes is not None:
             existing = None
@@ -2078,8 +2090,8 @@ def _rollback_v2_handoff(
                     errors.append(f"restore {plist}: {exc}")
                     continue
         if live and was_loaded:
-            if v2_still_loaded:
-                errors.append(f"skipped re-bootstrap {label}: {V2_TICK_JOB} still loaded")
+            if v2_conflict is not None:
+                errors.append(f"skipped re-bootstrap {label}: {v2_conflict}")
                 continue
             if not plist.is_file():
                 errors.append(f"re-bootstrap {label}: missing plist {plist}")
@@ -2087,12 +2099,35 @@ def _rollback_v2_handoff(
             if job_loaded(label) and not job_released(label, uid, timeout):
                 errors.append(f"re-bootstrap {label}: bootout release still pending")
                 continue
-            if job_loaded(V2_TICK_JOB):
-                errors.append(f"skipped re-bootstrap {label}: {V2_TICK_JOB} still loaded")
+            v2_state = _job_loaded_state(V2_TICK_JOB)
+            if v2_state is not False:
+                v2_conflict = (
+                    f"{V2_TICK_JOB} still loaded"
+                    if v2_state is True
+                    else f"could not verify {V2_TICK_JOB} is unloaded"
+                )
+                errors.append(f"skipped re-bootstrap {label}: {v2_conflict}")
                 continue
             code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist)])
             if code != 0 and not job_loaded(label):
                 errors.append(f"re-bootstrap {label}: {err}")
+                continue
+            restored_legacy.append(label)
+            v2_after = _job_loaded_state(V2_TICK_JOB)
+            if v2_after is not False:
+                v2_conflict = (
+                    f"{V2_TICK_JOB} still loaded"
+                    if v2_after is True
+                    else f"could not verify {V2_TICK_JOB} is unloaded"
+                )
+    if live and v2_conflict is not None and restored_legacy:
+        for label in reversed(restored_legacy):
+            code = run_status(["launchctl", "bootout", f"gui/{uid}/{label}"])
+            released = job_released(label, uid, timeout) if code == 0 else (_job_loaded_state(label) is False)
+            if not released or _job_loaded_state(label) is not False:
+                errors.append(f"could not unload {label}: {v2_conflict}")
+            else:
+                errors.append(f"unloaded {label} after rollback conflict: {v2_conflict}")
     if live and "enabled" in muts:
         code, err = run_status_text(["launchctl", "disable", f"gui/{uid}/{V2_TICK_JOB}"])
         if code != 0:
