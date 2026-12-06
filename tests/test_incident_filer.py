@@ -159,3 +159,32 @@ class IncidentFilerTests(unittest.TestCase):
             self.assertEqual(tick_health.incident_pass(scheduled=True), [])
         with patch.object(tick_health.incident_filer, "incident_pass", side_effect=RuntimeError("boom")):
             self.assertEqual(tick_health.incident_pass(scheduled=True), [])
+    def test_rejects_secret_or_token_in_published_kind_and_fields(self):
+        base, clean = self.payload["incidents"][0], self.payload["incidents"][2]
+        token = "opaque-read-token"
+        for bad_kind in (token, f"err_{token}_1"):
+            row = {**base, "kind": bad_kind}
+            with self.assertRaises(ValueError): incident_filer.issue_body(row, token=token)
+            with patch.dict(os.environ, {"PAPER_INTERNAL_READ_TOKEN": token}):
+                with self.assertRaises(ValueError): incident_filer.issue_body(row)
+            calls, run = self._runner()
+            st = self.root / f"kind-{bad_kind}.json"
+            self.assertEqual(incident_filer.poll([row], state_file=st, token=token), [])
+            self.assertIsNone(incident_filer.file(row, state_file=st, runner=run, token=token))
+            self.assertEqual(calls, [])
+        for pat_kind in ("ghp_secret1234567890", "sk-12345678"):
+            row = {**base, "kind": pat_kind}
+            with self.assertRaises(ValueError): incident_filer.issue_body(row)
+            calls, run = self._runner()
+            self.assertEqual(incident_filer.poll([row], state_file=self.root / f"pat-{pat_kind}.json"), [])
+            self.assertIsNone(incident_filer.file(row, state_file=self.root / f"pat-{pat_kind}.json", runner=run))
+            self.assertEqual(calls, [])
+        tok_q = 'tok"quote\\slash'
+        row_q = {**base, "bundle": {**base["bundle"], "posts": [{"text": f"leaked {tok_q}"}]}}
+        with self.assertRaises(ValueError): incident_filer.issue_body(row_q, token=tok_q)
+        c_mix, r_mix = self._runner()
+        st_mix = self.root / "kind-mixed.json"
+        mixed = json.dumps({"incidents": [{**base, "kind": token}, clean]}).encode()
+        filed = incident_filer.incident_pass(url="http://127.0.0.1:8787/internal/incidents", token=token, state_file=st_mix, now=500.0, opener=lambda r, timeout=10: io.BytesIO(mixed), runner=r_mix)
+        self.assertEqual(([r["id"] for r in filed], len([c for c in c_mix if "open" in c]), list(json.loads(st_mix.read_text())["seen"])), ([clean["id"]], 1, [clean["id"]]))
+        self.assertNotIn(token, json.dumps(list(incident_filer.journal.recent_rows())))
