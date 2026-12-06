@@ -3,7 +3,7 @@
 import argparse, contextlib, csv, datetime as dt, fcntl, gzip, io, itertools, json, math, os, re, statistics, sys, tarfile, tempfile, zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_POLICY, DEFAULT_HISTORY = ROOT / "policy/turn_cap.json", ROOT / "policy/history.jsonl"
 DEFAULT_DATA, DEFAULT_SPLIT = Path.home() / "Code/artifacts/self-healing-harness/cap-raw.tgz", "2026-11-25T21:00:00Z"
 TRT, ASCEND = dt.timezone(dt.timedelta(hours=3)), frozenset(("MCP", "AUH", "OPS", "DBT", "OMN"))

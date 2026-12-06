@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from coordinator.bin import policy_gym
+from tests import policy_gym_proof as policy_gym
 
 
 DEV = dt.datetime(2026, 11, 25, 8, tzinfo=dt.timezone.utc)
@@ -177,7 +177,7 @@ class LearnedLimitsProofTest(unittest.TestCase):
                 self.assertFalse(self.history.exists())
 
     def test_invalidated_archived_promotion_is_absent(self):
-        root = Path(policy_gym.__file__).resolve().parents[2]
+        root = Path(policy_gym.__file__).resolve().parents[1]
         bad = {"gh": 341, "git": 604, "model_turn": 748}
         self.assertNotEqual(json.loads((root / "policy/turn_cap.json").read_text()).get("learned"), bad)
         rows = (root / "policy/history.jsonl").read_text().splitlines()

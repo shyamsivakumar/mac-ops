@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from coordinator.bin import policy_gym
+from tests import policy_gym_proof as policy_gym
 from coordinator.overnight import turn_cap
 
 

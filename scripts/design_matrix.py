@@ -17,7 +17,7 @@ TIERS = (
     "lane_driver lane_fix lane_merge lane_dead lane_cards lane_verdict lane_watch gym incident_filer",
     "decision_queue board alarms stall curator",
     "wait_graph supervisor overnight coord-watch coordinator-refresh hourly_selftest inbox inbox_poll inbox_worker inbox_outbox inbox_replay tick_health live_smoke status_line turn_summary invariant_check",
-    "policy_gym scorecard",
+    "scorecard",
 )
 TIER = {name: tier for tier, names in enumerate(TIERS) for name in names.split()}
 RUN = "run Popen call check_call check_output health_run run_read run_write".split()
