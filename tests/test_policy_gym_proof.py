@@ -9,11 +9,10 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN_DIR = str(ROOT / "coordinator" / "bin")
-if BIN_DIR not in sys.path:
-    sys.path.insert(0, BIN_DIR)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import policy_gym
+from tests import policy_gym_proof as policy_gym
 
 
 def _write_json(directory, name, payload):
