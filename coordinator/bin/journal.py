@@ -12,15 +12,11 @@ running when the journal cannot be written, and the scorecard's reconcile
 against GitHub catches the missing line.
 """
 
-import calendar
 import fcntl
 import functools
-import glob
-import json
 import os
 import sys
 import time
-
 from typing import TYPE_CHECKING
 
 _BIN_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -33,194 +29,81 @@ else:
         sys.path.insert(0, _BIN_DIR)
     import core_store
 
-VERSION = core_store.JOURNAL_VERSION
-INBOX_WAIT = 2
-LEGACY_DIR = "~/Library/Logs/coordinator"
-DEFAULT_DIR = "~/.local/state/coordinator/journal"
-_MIGRATED = set()
-COMMON = core_store.JOURNAL_COMMON
+VERSION, COMMON = core_store.JOURNAL_VERSION, core_store.JOURNAL_COMMON
+INBOX_WAIT, LEGACY_DIR, DEFAULT_DIR, SIDE_EFFECT_WINDOW = (
+    core_store.JOURNAL_INBOX_WAIT, core_store.JOURNAL_LEGACY_DIR,
+    core_store.JOURNAL_DEFAULT_DIR, core_store.JOURNAL_SIDE_EFFECT_WINDOW,
+)
+_MIGRATED, _NOTED = set(), set()
 
 JOB_KEY = core_store.JOB_KEY
 PROMOTION_DAYS, HOLDBACK_PERCENT, SETTLE_DAYS = core_store.PROMOTION_DAYS, core_store.HOLDBACK_PERCENT, core_store.SETTLE_DAYS
 _factors, has_promotion, promotion_open = core_store.experiment_factors, core_store.has_promotion, core_store.promotion_open
 _bucket, parse_request_id = core_store.experiment_bucket, core_store.parse_request_id
 _nonempty_text, _valid_subject, _valid_ts = core_store.nonempty_text, core_store.valid_subject, core_store.valid_ts
+_merge_file, _migrate_legacy = core_store.merge_journal_file, core_store.migrate_legacy_journal
 
 
 def runner_port_enabled():
-    config = os.environ.get("COORDQ_TICKETS_CONFIG") or os.path.expanduser("~/.coordinator/tickets.json")
-    try:
-        with open(config, encoding="utf-8") as handle:
-            return json.load(handle)["RUNNER_PORT"] is True
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        return False
-
-
-def _merge_file(src, dest):
-    with open(src) as fh:
-        lines = fh.readlines()
-    if os.path.exists(dest):
-        seen = set(lines)
-        with open(dest) as fh:
-            lines += [line for line in fh.readlines() if line not in seen]
-    tmp = dest + ".tmp"
-    with open(tmp, "w") as fh:
-        fh.writelines(lines)
-    os.replace(tmp, dest)
-
-
-def _migrate_legacy(new, old):
-    if not os.path.isdir(old):
-        return
-    marker = os.path.join(new, ".migrated")
-    if os.path.exists(marker):
-        return
-    os.makedirs(new, exist_ok=True)
-    with open(os.path.join(new, ".migrate.lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if os.path.exists(marker):
-            return
-        for path in glob.glob(os.path.join(old, "events-*.jsonl")):
-            _merge_file(path, os.path.join(new, os.path.basename(path)))
-        open(marker, "w").close()
-
-
+    return core_store.runner_port_enabled()
 def journal_dir():
-    override = os.environ.get("COORD_JOURNAL_DIR")
-    if override:
-        return override
-    new = os.path.expanduser(DEFAULT_DIR)
-    if new not in _MIGRATED:
-        _MIGRATED.add(new)
-        _migrate_legacy(new, os.path.expanduser(LEGACY_DIR))
-    return new
-
-
+    return core_store.resolve_journal_dir(DEFAULT_DIR, LEGACY_DIR, _MIGRATED, _migrate_legacy)
 def journal_path(now):
-    return os.path.join(
-        journal_dir(), time.strftime("events-%Y-%m.jsonl", time.gmtime(now))
-    )
-
-
+    return os.path.join(journal_dir(), core_store.journal_month_filename(now))
 @functools.lru_cache(maxsize=1)
 def installation_receipt():
-    path = os.path.expanduser("~/.local/state/mac-ops/coordinator-installation.json")
-    if not os.path.exists(path):
-        return {}
-    with open(path) as fh:
-        return json.load(fh)
-
-
+    return core_store.read_installation_receipt()
 def installed_sha():
     return installation_receipt().get("source_sha")
-
-
-_NOTED = set()
-
-
 def _note(message):
     if message not in _NOTED:
         _NOTED.add(message)
         print(f"journal: {message}", file=sys.stderr)
-
-
 def _valid_experiments(entries):
     kept, notes = core_store.valid_experiments(entries)
     for message in notes:
         _note(message)
     return kept
-
-
 def factory_experiments():
-    here = os.path.dirname(os.path.realpath(__file__))
-    for candidate in (os.path.join(here, "..", "config", "factory.json"), os.path.expanduser("~/.coordinator/factory.json")):
-        if os.path.exists(candidate):
-            try:
-                with open(candidate) as fh:
-                    return _valid_experiments(json.load(fh).get("experiments", []))
-            except (OSError, ValueError, AttributeError) as exc:
-                _note(f"{candidate} unreadable, no experiment registered: {exc}")
-                return []
-    return []
-
-
+    kept, notes = core_store.load_factory_experiments(__file__)
+    for message in notes:
+        _note(message)
+    return kept
 def factory_state_dir():
-    return os.environ.get("COORD_FACTORY_DIR") or os.path.expanduser("~/Code/coordinator/factory")
-
-
+    return core_store.factory_state_dir()
 def factory_state(state_dir=None):
-    path = os.path.join(state_dir or factory_state_dir(), "state.json")
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path) as fh:
-            state = json.load(fh)
-    except (OSError, ValueError) as exc:
-        _note(f"{path} unreadable, no promotion applies: {exc}")
-        return None
-    if not isinstance(state, dict):
-        _note(f"{path} is not an object, no promotion applies")
-        return None
+    state, note = core_store.load_factory_state(state_dir or factory_state_dir())
+    if note:
+        _note(note)
     return state
-
-
 def arm_for(cluster_root, experiment, state_dir=None, now=None):
     if not experiment:
         return "control"
     return core_store.resolve_arm(cluster_root, experiment, factory_state(state_dir), now or time.time())
-
-
 def treatment_names(arm, side, name):
     return arm == "treatment" and core_store.treatment_matches(factory_experiments(), arm, side, name)
-
-
 def arms_for(cluster_root):
     return core_store.stamp_experiment_arms(factory_experiments(), lambda e: arm_for(cluster_root, e))
-
-
 def assigned_arm(repo, ticket, gate=False):
-    if not factory_experiments():
+    if not factory_experiments() or (number := core_store.parse_ticket_number(ticket)) is None:
         return None
-    try:
-        number = int(ticket)
-    except (TypeError, ValueError):
-        return None
-    for path in sorted(glob.glob(os.path.join(journal_dir(), "events-*.jsonl")), reverse=True):
-        try:
-            with open(path) as fh:
-                lines = fh.readlines()
-        except (OSError, ValueError):
-            continue
-        found, arm = core_store.find_assigned_arm(lines, repo, number, gate=gate)
-        if found:
-            return arm
+    for path in core_store.journal_event_files(journal_dir(), reverse=True):
+        lines, _ = core_store.read_journal_lines(path)
+        if lines is not None:
+            found, arm = core_store.find_assigned_arm(lines, repo, number, gate=gate)
+            if found:
+                return arm
     return None
-
-
 def emit(event, actor, **fields):
     row, line = core_store.build_journal_row(
         event, actor, time.time(), fields, runner_port=runner_port_enabled, sha=installed_sha(),
         manifest=installation_receipt().get("manifest"), via_tick=bool(os.environ.get("COORD_TICK_RUN")), version=VERSION,
     )
-    def append(row, line, write=os.write, lock=fcntl.LOCK_EX):
-        now, event = row["ts"], row["event"]
-        os.makedirs(journal_dir(), exist_ok=True)
-        y, m = time.gmtime(now)[:2]; curr = journal_path(now)
-        paths = sorted({journal_path(calendar.timegm((y, m, 1, 0, 0, 0)) - 86400), curr}) if event == "merged" else [curr]
-        fds = []
-        try:
-            for p in paths:
-                fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644); fds.append((p, fd)); fcntl.flock(fd, lock)
-            if event == "merged":
-                repo, pr = row.get("repo"), row.get("pr")
-                for _, fd in fds:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    if core_store.has_merged_row(os.read(fd, 1 << 28).splitlines(), repo, pr):
-                        return None
-            wfd = next(fd for p, fd in fds if p == curr); os.lseek(wfd, 0, os.SEEK_END); write(wfd, line.encode())
-        finally:
-            for _, fd in fds: os.close(fd)
-        return row
+    def append(row, line, write=None, lock=fcntl.LOCK_EX):
+        return core_store.append_journal_row(
+            row, line, journal_dir(), journal_path, write=write, lock=lock,
+            has_merged=lambda lines, repo, pr: core_store.has_merged_row(lines, repo, pr),
+        )
     try:
         row = replay_spool(row, line, append)
     except OSError as exc:
@@ -230,57 +113,35 @@ def emit(event, actor, **fields):
         if row is not None and not row.get("spooled") and os.environ.get("COORD_INBOX_HOOK") == "on":
             _record_inbox(row)
         return row
-
 def replay_spool(row, line, append):
-    spool = os.path.abspath(os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(DEFAULT_DIR)) + ".spool"
+    spool = core_store.journal_spool_path(DEFAULT_DIR)
     if row["event"] != "job_ended" and not os.path.isfile(spool):
         return append(row, line)
     storage = __import__(f"{__package__}.inbox" if __package__ else "inbox", fromlist=["write_journal_row"])
     return storage.write_journal_row(row, line, append, _record_inbox, spool)
-
-
 def _decision_months(now=None):
-    at = time.time() if now is None else now
-    prev = at - time.gmtime(at).tm_mday * 86400
-    return (journal_path(at), journal_path(prev))
-
-
+    return core_store.journal_month_paths(journal_path, time.time() if now is None else now, newest_first=True)
 def record_decision(subject, answer, by, source):
     values, bad = core_store.validate_decision(subject, answer, by, source)
     if bad:
         print(f"journal: decision not written: invalid {', '.join(bad)}", file=sys.stderr)
         return None
     row = emit("decision", values["source"], **values)
-    if not row:
-        return None
-    return {**values, "time": row["ts"], "ts": row["ts"]}
-
-
+    return {**values, "time": row["ts"], "ts": row["ts"]} if row else None
 def latest_decision(subject, now=None):
     if not _valid_subject(subject):
         return None
     for path in _decision_months(now):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            print(f"journal: decision not read ({path}): {exc}", file=sys.stderr)
+        lines, err = core_store.read_journal_lines(path, encoding="utf-8", errors="replace")
+        if err is not None:
+            print(f"journal: decision not read ({path}): {err}", file=sys.stderr)
             return None
-        decision = core_store.latest_decision_in_lines(lines, subject)
-        if decision is not None:
+        if lines is not None and (decision := core_store.latest_decision_in_lines(lines, subject)) is not None:
             return decision
     return None
-
-
 def recent_rows(now=None):
     """Rows from this month's and last month's journal, oldest first."""
-    now = time.time() if now is None else now
-    # The previous calendar month (UTC, as journal_path names files): the day before the first.
-    year, month = time.gmtime(now)[:2]
-    first = calendar.timegm((year, month, 1, 0, 0, 0))
-    for path in sorted({journal_path(first - 86400), journal_path(now)}):
+    for path in core_store.journal_month_paths(journal_path, time.time() if now is None else now):
         if not os.path.exists(path):
             continue
         try:
@@ -288,30 +149,18 @@ def recent_rows(now=None):
                 yield from core_store.parse_jsonl_rows(handle)
         except OSError:
             continue
-
-
 def open_attempt(repo, ticket, now=None):
     """The last started attempt of a ticket that has no attempt_ended row, or None."""
     return core_store.fold_open_attempt(recent_rows(now), repo, ticket)
-
-
 def end_attempt(repo, ticket, status, **fields):
     """Write attempt_ended{completed|failed|cut|superseded} once for an open attempt."""
-    row = open_attempt(repo, ticket)
-    if row is None:
+    if (row := open_attempt(repo, ticket)) is None:
         return False
     emit("attempt_ended", fields.pop("actor", "ticket"), repo=repo, ticket=ticket, status=status,
          attempt=row.get("attempt"), started=row.get("ts"), **fields)
     return True
-
-
-SIDE_EFFECT_WINDOW = 600
-
-
 def emit_gap(actor, card, missing, looked, topic=None):
     emit("gap", actor, **core_store.gap_fields(card, missing, looked, topic))
-
-
 def _record_inbox(row):
     try:
         import inbox
