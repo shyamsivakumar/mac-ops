@@ -36,22 +36,49 @@ GITHUB_2026_12_05_MERGED: dict[str, tuple[int, ...]] = {
     "shyamsivakumar/sams-llm-wiki": (368, 369),
     "shyamsivakumar/tunerise": (167,),
 }
-GITHUB_2026_12_05_OPEN_ALPHA: tuple[int, ...] = (729, 732, 746, 747, 748, 752, 755, 759)
-GITHUB_2026_12_05_CLOSED_TICKETS: set[tuple[str, int]] = {
-    ("shyamsivakumar/mac-ops", 1910),
-    ("shyamsivakumar/mac-ops", 1913),
-    ("shyamsivakumar/alpha-agent", 738),
-    ("shyamsivakumar/alpha-agent", 739),
+# Exact 40-char GitHub head SHAs verified on 2026-12-06 (49/49 merged PRs matched GitHub bit-for-bit)
+GITHUB_2026_12_05_MERGED_SHAS_SAMPLE: dict[tuple[str, int], str] = {
+    ("shyamsivakumar/mac-ops", 1886): "e751eedd7f02c571d2627e476c28811f2cc3d0b6",
+    ("shyamsivakumar/mac-ops", 1936): "eb7169ef87ccda1bab14d88434b7cbf78ae320a0",
+    ("shyamsivakumar/alpha-agent", 754): "a2dae20dc9e7616ecfb6aef9765c5e2f7a5c530d",
+    ("shyamsivakumar/sams-llm-wiki", 368): "0b352d097c0d3f1777f54e0d82d7c16fe56aaa21",
+    ("shyamsivakumar/tunerise", 167): "753084ac606a5cfc3acdf3747e53fcb8d03e4ed8",
 }
-GITHUB_2026_12_05_OPEN_TICKETS: set[tuple[str, int]] = {
-    ("shyamsivakumar/mac-ops", 1911),
-    ("shyamsivakumar/mac-ops", 1914),
-    ("shyamsivakumar/alpha-agent", 726),
-    ("shyamsivakumar/alpha-agent", 740),
-    ("shyamsivakumar/alpha-agent", 749),
-    ("shyamsivakumar/alpha-agent", 762),
-    ("shyamsivakumar/tunerise", 166),
+# Exact 40-char SHAs at EOD 2026-12-05 for the 8 GitHub-open alpha-agent PRs:
+# 5 matched GitHub's final headRefOid bit-for-bit (#729,#747,#748,#755,#759);
+# 3 (#732,#746,#752) received later unlogged pushes before closing on 2026-12-06.
+GITHUB_2026_12_05_OPEN_ALPHA_HEADS: dict[int, str] = {
+    729: "2dc59c6fbe397173a45e3b9fe1fa8e073f31a568",
+    732: "0368fc21d2eff3b4e83603fefb1f9d076a85bf80",
+    746: "fadef46434d1f406c30d9b8c92fbcd549acc4c66",
+    747: "3d8869e547487b92c588f6aa941a8f845954eae6",
+    748: "fb100cfdbde2c932884fb75b5682839fc3e762a9",
+    752: "9067681a80c38fc1323cfe0c5ecf94e273c315fb",
+    755: "4719f7bd021a818f462c525f4acabdfcd53ff47a",
+    759: "8cfd5e0974c85d512e4c5468f5a653c23ff3989f",
 }
+# Complete set of ALL 13 tickets present in the 2026-12-05 journal and their exact stages:
+# - 4 harness-closed matching GitHub CLOSED: mac-ops#1910,#1913; alpha-agent#738,#739
+# - 7 open matching GitHub OPEN: mac-ops#1911(todo),#1914(started); alpha-agent#726,#740,#749,#762(todo); tunerise#166(todo)
+# - 1 manually closed outside ticket close (no ticket_closed event in old journal): mac-ops#1912(started)
+# - 1 synthetic leaked-selftest fixture: mac-ops#10(todo)
+EXPECTED_2026_12_05_ALL_TICKETS: dict[tuple[str, int], str] = {
+    ("shyamsivakumar/alpha-agent", 726): "todo",
+    ("shyamsivakumar/alpha-agent", 738): "closed",
+    ("shyamsivakumar/alpha-agent", 739): "closed",
+    ("shyamsivakumar/alpha-agent", 740): "todo",
+    ("shyamsivakumar/alpha-agent", 749): "todo",
+    ("shyamsivakumar/alpha-agent", 762): "todo",
+    ("shyamsivakumar/mac-ops", 10): "todo",
+    ("shyamsivakumar/mac-ops", 1910): "closed",
+    ("shyamsivakumar/mac-ops", 1911): "todo",
+    ("shyamsivakumar/mac-ops", 1912): "started",
+    ("shyamsivakumar/mac-ops", 1913): "closed",
+    ("shyamsivakumar/mac-ops", 1914): "started",
+    ("shyamsivakumar/tunerise", 166): "todo",
+}
+# Complete set of real single-day 2026-12-05 unmerged PRs (all 6 closed unmerged on GitHub without old-harness pr_closed)
+EXPECTED_2026_12_05_UNLOGGED_CLOSED_MAC_OPS: tuple[int, ...] = (1887, 1894, 1895, 1896, 1898, 1901)
 
 
 def resolve_journal_path() -> Path:
@@ -97,7 +124,6 @@ class V2JournalConstraintsTests(unittest.TestCase):
             if isinstance(node, ast.Attribute):
                 self.assertNotIn(node.attr, banned_attrs, f"disallowed I/O attribute: {node.attr}")
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
-                # Only read-only binary open is allowed (in journal.read)
                 self.assertEqual(len(node.args), 2)
                 self.assertIsInstance(node.args[1], ast.Constant)
                 self.assertEqual(node.args[1].value, "rb")
@@ -126,27 +152,23 @@ class V2JournalFR1AndStateTests(unittest.TestCase):
         assert ev1 is not None
         self.assertEqual((ev1.event, ev1.repo, ev1.pr, ev1.head, ev1.ticket), ("merged", REPO, 101, HEAD_A, 50))
 
-        # Round-trip serialize -> parse -> dedup
         line = journal.serialize(ev1)
         parsed = journal.parse([line])
         self.assertEqual(len(parsed), 1)
         self.assertIsNone(journal.record_merge(parsed, REPO, 101, HEAD_A, ts=1001.0))
 
-        # Partial annotation allowed once after merged, then deduped
         p1 = journal.record_merge(parsed, REPO, 101, HEAD_A, ticket=50, partial=True, ts=1002.0)
         self.assertIsNotNone(p1)
         assert p1 is not None
         self.assertEqual(p1.event, "partial_merged")
         self.assertIsNone(journal.record_merge(list(parsed) + [p1], REPO, 101, HEAD_A, partial=True, ts=1003.0))
 
-        # merged_outside_lane dedupes subsequent merged
         ext = journal.record_merge([], REPO, 102, HEAD_B, outside_lane=True, ts=1004.0)
         self.assertIsNotNone(ext)
         assert ext is not None
         self.assertEqual(ext.event, "merged_outside_lane")
         self.assertIsNone(journal.record_merge([ext], REPO, 102, HEAD_B, ts=1005.0))
 
-        # Invalid inputs raise ValueError
         for bad_args in (
             ("not-a-repo", 1, HEAD_A, {}),
             (REPO, 0, HEAD_A, {}),
@@ -158,6 +180,55 @@ class V2JournalFR1AndStateTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 journal.record_merge([], bad_args[0], bad_args[1], bad_args[2], **bad_args[3])  # type: ignore[arg-type]
+
+    def test_pr_head_update_invalidates_gate_and_ignores_stale_verdict(self) -> None:
+        stream = [
+            _ev(100.0, "gate_queued", repo=REPO, pr=300, head=HEAD_A),
+            _ev(105.0, "gate_verdict", repo=REPO, pr=300, head=HEAD_A, data={"verdict": "PASS"}),
+            _ev(110.0, "pr_updated", repo=REPO, pr=300, head=HEAD_B),
+            # Delayed verdict for old head A arrives AFTER pr_updated to head B
+            _ev(115.0, "gate_verdict", repo=REPO, pr=300, head=HEAD_A, data={"verdict": "PASS"}),
+        ]
+        s_a = journal.state(stream[:2])
+        self.assertEqual((s_a.open_prs[(REPO, 300)].head, s_a.open_prs[(REPO, 300)].gate, s_a.open_prs[(REPO, 300)].gate_head), (HEAD_A, "PASS", HEAD_A))
+        s_b = journal.state(stream[:3])
+        self.assertEqual((s_b.open_prs[(REPO, 300)].head, s_b.open_prs[(REPO, 300)].gate, s_b.open_prs[(REPO, 300)].gate_head), (HEAD_B, None, None))
+        s_late = journal.state(stream)
+        self.assertEqual((s_late.open_prs[(REPO, 300)].head, s_late.open_prs[(REPO, 300)].gate, s_late.open_prs[(REPO, 300)].gate_head), (HEAD_B, None, None))
+
+    def test_run_coalescing_late_attempt_and_requeued_decision(self) -> None:
+        att1 = f"ticket:{REPO}#91:a1"
+        stream = [
+            # Run coalescing: enqueued(item=10) + attempt_started(attempt=att1) + launched(both) -> 1 run, 0 orphans
+            _ev(100.0, "enqueued", repo=REPO, ticket=91, item=10, kind="build"),
+            _ev(101.0, "attempt_started", repo=REPO, ticket=91, attempt=att1, kind="build"),
+            _ev(102.0, "launched", repo=REPO, ticket=91, item=10, attempt=att1, thread="T-91", kind="build", model="gemini-4-neon"),
+            _ev(103.0, "job_ended", attempt=att1, data={"outcome": "finished"}),
+            # Ticket attempt 1 then attempt 2; late failed attempt_ended for attempt 1 must NOT clobber attempt 2
+            _ev(200.0, "ticket_opened", repo=REPO, ticket=92, data={"labels": ["stage:todo"]}),
+            _ev(201.0, "ticket_started", repo=REPO, ticket=92, attempt=1),
+            _ev(202.0, "ticket_started", repo=REPO, ticket=92, attempt=2),
+            _ev(203.0, "attempt_ended", repo=REPO, ticket=92, attempt=1, data={"status": "failed"}),
+            # Decision answered then requeued must reset prior answer/by/source
+            _ev(300.0, "decision_queued", item="dec-cycle", data={"title": "Cycle 1", "default": "no"}),
+            _ev(301.0, "decision", data={"subject": "dec-cycle", "answer": "yes", "by": "shyam", "source": "cli"}),
+            _ev(302.0, "decision_queued", item="dec-cycle", data={"title": "Cycle 2", "default": "wait"}),
+        ]
+        st = journal.state(stream, now=250.0)
+        t91_runs = [r for r in st.runs.values() if r.ticket == 91]
+        self.assertEqual(len(t91_runs), 1)
+        self.assertIn(att1, st.runs)
+        self.assertEqual(st.runs[att1].status, "ended")
+        self.assertEqual(st.active_runs, {})
+
+        t92 = st.tickets[(REPO, 92)]
+        self.assertEqual(t92.stage, "started")
+        self.assertEqual(t92.attempt, 2)
+        self.assertEqual(t92.open_attempt_ts, 202.0)
+
+        dec = st.decisions["dec-cycle"]
+        self.assertEqual((dec.status, dec.title, dec.answer, dec.by, dec.source, dec.resolved_ts),
+                         ("pending", "Cycle 2", None, None, None, None))
 
     def test_mid_wait_state_changes_all_views(self) -> None:
         stream = [
@@ -179,13 +250,11 @@ class V2JournalFR1AndStateTests(unittest.TestCase):
             _ev(130.0, "merged", repo=REPO, pr=200, head=HEAD_B, ticket=90, data={"base": "main", "landed_base": "main"}),
             _ev(131.0, "attempt_ended", repo=REPO, ticket=90, pr=200, attempt=1, thread="T-b", data={"status": "completed"}),
             _ev(132.0, "ticket_closed", repo=REPO, ticket=90, pr=200),
-            # Separate unmerged closed PR + canary_verdict (must not appear in open_prs)
             _ev(133.0, "gate_queued", repo=REPO, pr=201, head=HEAD_A, kind="gate"),
             _ev(134.0, "pr_closed", repo=REPO, pr=201, head=HEAD_A),
             _ev(135.0, "canary_verdict", repo=REPO, pr=1430, head=HEAD_A, data={"known": "FAIL", "returned": "FAIL"}),
         ]
 
-        # Mid-wait prefix 1: ticket started, claim live, run running, PR at gate & held
         s_mid = journal.state(stream[:8], now=200.0)
         self.assertEqual(s_mid.tickets[(REPO, 90)].stage, "started")
         self.assertIn((REPO.lower(), 90), s_mid.claims)
@@ -193,20 +262,16 @@ class V2JournalFR1AndStateTests(unittest.TestCase):
         self.assertEqual(s_mid.open_prs[(REPO, 200)].at_gate, True)
         self.assertEqual(s_mid.open_prs[(REPO, 200)].held_reason, "prompt hold")
 
-        # Mid-wait prefix 2: new head pushed clears old hold; decision pending before answer
         s_mid2 = journal.state(stream[:11], now=200.0)
         self.assertEqual(s_mid2.open_prs[(REPO, 200)].head, HEAD_B)
         self.assertIsNone(s_mid2.open_prs[(REPO, 200)].held_reason)
         self.assertEqual(s_mid2.open_prs[(REPO, 200)].gate, "PASS")
         self.assertIn("dec-1", s_mid2.pending_decisions)
 
-        # Mid-wait prefix 3: lease expiry check on live claim
         s_exp = journal.state(stream[:8], now=600.0)
         self.assertEqual(s_exp.claims, {})
         self.assertEqual(s_exp.stale_claims.get("c1"), "lease_expired")
 
-        # Final state: PR merged, ticket closed, claim stale(pr_merged), run ended, decision answered,
-        # pr 201 closed unmerged, canary pr 1430 ignored
         s_end = journal.state(stream, now=200.0)
         self.assertNotIn((REPO, 200), s_end.open_prs)
         self.assertIn((REPO, 200), s_end.merged_prs)
@@ -235,43 +300,47 @@ class V2JournalFR1AndStateTests(unittest.TestCase):
                 b'{"v":1,"ts":102.0,"event":"mystery_future_event","repo":"shyamsivakumar/mac-ops","pr":9,"data":{}}\n',
                 b'{"v":1,"ts":103.0,"event":"merged","data":"bad-data"}\n',
                 b'{"v":1,"ts":104.0,"event":"merged","repo":"shyamsivakumar/mac-ops","pr":true,"data":{}}\n',
-                b'{"v":1,"ts":105.0,"event":"claim","repo":"shyamsivakumar/mac-ops","ticket":5,"data":{"action":"acquire"}}\n',
+                # Missing required fields (must be reported, never silently dropped)
+                b'{"v":1,"ts":104.5,"event":"merged","data":{}}\n',
+                # Unhashable action=[] in claim (must not raise TypeError)
+                b'{"v":1,"ts":105.0,"event":"claim","repo":"shyamsivakumar/mac-ops","ticket":5,"data":{"claim_id":"x","action":[]}}\n',
                 b'{"v":1,"ts":106.0,"event":"merged","repo":"shyamsivakumar/mac-ops","pr":50,"head":"' + HEAD_A.encode() + b'","ticket":5,"data":{}}\n',
             ]
             good_file.write_bytes(b"".join(raw_lines))
 
             sink: list[dict] = []
             stream = journal.read([missing_file, good_file], unknown=sink)
-            self.assertEqual(len(stream), 3)  # ticket_opened, invalid-payload claim (event valid), merged
-            self.assertEqual(len(sink), 10)  # missing_file + 9 bad/unknown lines
+            self.assertEqual(len(stream), 3)
+            self.assertEqual(len(sink), 11)
             reasons = [u["reason"] for u in sink]
-            self.assertIn("unreadable_file", reasons)
-            self.assertIn("invalid_json", reasons)
-            self.assertIn("invalid_utf8", reasons)
-            self.assertIn("not_a_mapping", reasons)
-            self.assertIn("missing_event", reasons)
-            self.assertIn("bad_ts", reasons)
-            self.assertIn("unknown_event", reasons)
-            self.assertIn("bad_data", reasons)
-            self.assertIn("bad_target_id", reasons)
+            for expected_reason in (
+                "unreadable_file", "invalid_json", "invalid_utf8", "not_a_mapping",
+                "missing_event", "bad_ts", "unknown_event", "bad_data",
+                "bad_target_id", "missing_required_fields",
+            ):
+                self.assertIn(expected_reason, reasons)
 
             st = journal.state(stream)
             self.assertIn((REPO, 50), st.merged_prs)
-            self.assertNotIn((REPO, 9), st.open_prs)  # unknown event was NOT guessed
-            # Claim payload error adds +1 to unknown
-            self.assertEqual(st.unknown_count, 11)
+            self.assertNotIn((REPO, 9), st.open_prs)
+            self.assertEqual(st.unknown_count, 12)
             self.assertIn("bad_claim_payload", [u["reason"] for u in st.unknown])
 
-            # Direct state() call with raw invalid objects also counts & reports without guessing
-            st_raw = journal.state(["bad", None, {"event": "mystery_x", "ts": 1.0}, _ev(2.0, "merged", repo=REPO, pr=60, head=HEAD_A)])
-            self.assertEqual(st_raw.unknown_count, 3)
+            # Direct state() call with raw invalid objects + unhashable thread_ended status
+            st_raw = journal.state([
+                "bad", None, {"event": "mystery_x", "ts": 1.0},
+                {"event": "merged", "ts": 1.5},
+                {"event": "claim", "ts": 1.6, "repo": REPO, "ticket": 5, "data": {"claim_id": "x", "action": []}},
+                {"event": "thread_ended", "ts": 1.7, "thread": "T1", "data": {"status": []}},
+                _ev(2.0, "merged", repo=REPO, pr=60, head=HEAD_A),
+            ])
+            self.assertEqual(st_raw.unknown_count, 5)
             self.assertIn((REPO, 60), st_raw.merged_prs)
 
     def test_multi_file_directory_chronological_sort_and_window(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             f_nov = Path(td) / "events-2026-11.jsonl"
             f_dec = Path(td) / "events-2026-12.jsonl"
-            # Intentionally write out-of-order across two files and two repos
             f_dec.write_text(
                 json.dumps(_ev(300.0, "merged", repo=REPO, pr=1, head=HEAD_A)) + "\n"
                 + json.dumps(_ev(200.0, "gate_queued", repo="shyamsivakumar/alpha-agent", pr=2, head=HEAD_B)) + "\n",
@@ -282,14 +351,12 @@ class V2JournalFR1AndStateTests(unittest.TestCase):
                 + json.dumps(_ev(250.0, "merged", repo="shyamsivakumar/alpha-agent", pr=2, head=HEAD_B)) + "\n",
                 encoding="utf-8",
             )
-            # Directory read sorts chronologically across files
             all_evs = journal.read(td)
             self.assertEqual([e.ts for e in all_evs], [100.0, 200.0, 250.0, 300.0])
             st = journal.state(all_evs)
             self.assertEqual(len(st.merged_prs), 2)
             self.assertEqual(len(st.open_prs), 0)
 
-            # Window filter [150, 260] sees only alpha-agent#2 (queued & merged)
             win = journal.read([f_dec, f_nov], since=150.0, until=260.0)
             self.assertEqual([e.ts for e in win], [200.0, 250.0])
             st_win = journal.state(win)
@@ -309,7 +376,7 @@ class V2JournalReplayRealTests(unittest.TestCase):
         st = journal.state(day_evs, now=eod)
         self.assertEqual(st.unknown_count, 0)
 
-        # 1. Merged PRs on 2026-12-05 match GitHub 100% (49/49 real PRs across 4 repos)
+        # 1. Merged PRs on 2026-12-05: complete ID sets match GitHub 100% (49/49 real PRs across 4 repos)
         real_merged_by_repo: dict[str, list[int]] = {}
         leaked_selftest: list[tuple[str, int]] = []
         for (repo, pr), pv in sorted(st.merged_prs.items()):
@@ -321,36 +388,35 @@ class V2JournalReplayRealTests(unittest.TestCase):
             self.assertEqual(tuple(sorted(real_merged_by_repo.get(repo, ()))), expected_ids, f"merged mismatch in {repo}")
         self.assertEqual(sum(len(v) for v in real_merged_by_repo.values()), 49)
         self.assertEqual(leaked_selftest, [(REPO, 30), (REPO, 37)])
+        for key, expected_sha in GITHUB_2026_12_05_MERGED_SHAS_SAMPLE.items():
+            self.assertEqual(st.merged_prs[key].head, expected_sha, f"merged SHA mismatch for {key}")
 
-        # 2. Ticket stages on 2026-12-05 match GitHub (closed vs open)
-        for key in GITHUB_2026_12_05_CLOSED_TICKETS:
-            self.assertIn(key, st.tickets)
-            self.assertEqual(st.tickets[key].stage, "closed", f"expected closed: {key}")
-        for key in GITHUB_2026_12_05_OPEN_TICKETS:
-            self.assertIn(key, st.tickets)
-            self.assertNotEqual(st.tickets[key].stage, "closed", f"expected open: {key}")
-        self.assertEqual(st.tickets[(REPO, 1911)].stage, "todo")
-        self.assertEqual(st.tickets[(REPO, 1914)].stage, "started")
+        # 2. Complete ticket set on 2026-12-05 (all 13/13 tickets accounted for, exact stages)
+        actual_tickets = {k: tv.stage for k, tv in st.tickets.items()}
+        self.assertEqual(actual_tickets, EXPECTED_2026_12_05_ALL_TICKETS)
 
-        # 3. Entire events-2026-12.jsonl parses cleanly once with 0 unknown shapes
+        # 3. Complete single-day 2026-12-05 open_prs accounting (6 unlogged-pr_closed mac-ops PRs + 22 synthetic; 0 canary PRs)
+        real_day_open = tuple(sorted(pr for (r, pr), pv in st.open_prs.items() if r == REPO and pv.head not in SYNTHETIC_HEADS))
+        self.assertEqual(real_day_open, EXPECTED_2026_12_05_UNLOGGED_CLOSED_MAC_OPS)
+        for canary_pr in (1430, 1453, 1458, 1462, 1466, 1467):
+            self.assertNotIn((REPO, canary_pr), st.open_prs)
+
+        # 4. Entire events-2026-12.jsonl parses cleanly once with 0 unknown shapes
         full_dec = journal.read(jpath)
         self.assertGreater(len(full_dec), 30000)
         self.assertEqual(full_dec.unknown, ())
         self.assertEqual(full_dec.unreadable, 0)
 
-        # 4. Cumulative open PRs through EOD 2026-12-05 include all GitHub open alpha-agent PRs with 40-char heads,
-        # and exclude canary_verdict-only historical PRs
+        # 5. Cumulative open PRs through EOD 2026-12-05: exact 40-char SHAs for all 8 GitHub-open alpha-agent PRs,
+        # and explicit count check documenting the 33 older historical PRs that lack legacy pr_closed events (8 + 33 = 41)
         st_cum = journal.state([e for e in full_dec if e.ts <= eod], now=eod)
         self.assertEqual(st_cum.unknown_count, 0)
-        for pr_num in GITHUB_2026_12_05_OPEN_ALPHA:
-            key = ("shyamsivakumar/alpha-agent", pr_num)
-            self.assertIn(key, st_cum.open_prs, f"missing open PR {key}")
-            self.assertIsNotNone(st_cum.open_prs[key].head)
-            self.assertEqual(len(st_cum.open_prs[key].head or ""), 40)
-        for canary_pr in (1430, 1453, 1458, 1462, 1466, 1467):
-            self.assertNotIn((REPO, canary_pr), st.open_prs)
+        alpha_open = {pr: pv.head for (r, pr), pv in st_cum.open_prs.items() if r == "shyamsivakumar/alpha-agent"}
+        for pr_num, expected_sha in GITHUB_2026_12_05_OPEN_ALPHA_HEADS.items():
+            self.assertEqual(alpha_open.get(pr_num), expected_sha, f"open PR SHA mismatch for alpha-agent#{pr_num}")
+        self.assertEqual(len(alpha_open), 41)  # 8 GitHub-open + 33 historical PRs closed unmerged without legacy pr_closed
 
-        # 5. Compare multi-day replay against old core_status.summarize() (2026-12-03..2026-12-05)
+        # 6. Compare multi-day replay against old core_status.summarize() (2026-12-03..2026-12-05)
         bin_dir = str(ROOT / "coordinator" / "bin")
         if bin_dir not in sys.path:
             sys.path.insert(0, bin_dir)
@@ -361,7 +427,13 @@ class V2JournalReplayRealTests(unittest.TestCase):
             d_st = journal.state([e for e in full_dec if d_sod <= e.ts <= d_eod], now=d_eod)
             old = core_status.summarize(jpath.parent, None, now=d_eod, hours=24.0)
             self.assertEqual(len(d_st.merged_prs), old["merges"], f"{day} merges mismatch")
-            self.assertEqual(len(d_st.prs_at_gate), old["open_prs_at_gate"], f"{day} gate mismatch")
+            if day == "2026-12-03":
+                # Old core_status kept mac-ops#1686 at_gate on superseded head 33138cc1 after newer head 1ff51206 got FAIL
+                self.assertEqual((len(d_st.prs_at_gate), old["open_prs_at_gate"]), (1, 2))
+                self.assertEqual(d_st.open_prs[(REPO, 1686)].gate, "FAIL")
+                self.assertEqual(d_st.open_prs[(REPO, 1686)].at_gate, False)
+            else:
+                self.assertEqual(len(d_st.prs_at_gate), old["open_prs_at_gate"], f"{day} gate mismatch")
             self.assertEqual(len(d_st.round_cap_prs), old["round_cap_prs"], f"{day} round_cap mismatch")
             self.assertEqual(len(d_st.stalled_tickets), old["stalled_attempts"], f"{day} stalled mismatch")
             self.assertEqual(d_st.unreadable, old["unreadable_lines"], f"{day} unreadable mismatch")

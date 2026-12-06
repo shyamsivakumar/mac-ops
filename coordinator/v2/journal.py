@@ -20,6 +20,9 @@ _CLAIM_OWNER_PR = re.compile(r"^(?:check|fix|continue|prereview-fix|review|prere
 _CLAIM_ACTIONS = frozenset("acquire handover stuck release".split())
 MERGED_EVENTS = frozenset("merged merged_outside_lane partial_merged".split())
 TERMINAL_STATUSES = frozenset("completed interrupted failed cancelled rolled_back archived".split())
+_REQ_PR_EVENTS = frozenset("merged merged_outside_lane partial_merged pr_opened pr_updated pr_closed gate_verdict gate review".split())
+_REQ_TICKET_EVENTS = frozenset("ticket_opened ticket_started ticket_closed ticket_abandoned ticket_stage".split())
+_RUN_STATUS_RANK: dict[str, int] = {"queued": 0, "running": 1, "ended": 2, "dropped": 2, "failed": 2, "reaped": 2}
 _GATE_CLEARS = frozenset("merged merged_outside_lane partial_merged round_cap recut fix_sent fix gate_skipped".split())
 _CAP_CLEARS = frozenset("merged merged_outside_lane partial_merged gate_cap_waived recut".split())
 _PR_ACTIVE_EVENTS = frozenset(
@@ -40,7 +43,7 @@ _RUN_EVENTS = frozenset(
 )
 KNOWN_EVENTS: frozenset[str] = frozenset((
     "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
-    "attempt_ended attempt_started auto_release_config_error auto_revert background_wake_resend backstop_catch "
+    "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch "
     "board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned close_failed "
     "conflict_sent dead_run_reported decision decision_answered decision_cleared decision_expired "
     "decision_queue_cleared decision_queue_fallback decision_queue_fallback_failed decision_queued decision_shown "
@@ -127,7 +130,7 @@ class EventStream(_EventTupleBase):
 class PRView:
     repo: str; pr: int; status: str; head: str | None = None; heads: tuple[str, ...] = ()
     base: str | None = None; landed_base: str | None = None; ticket: int | None = None
-    gate: str | None = None; at_gate: bool = False; round_cap: bool = False
+    gate: str | None = None; gate_head: str | None = None; at_gate: bool = False; round_cap: bool = False
     held_reason: str | None = None; merge_intent: bool = False; partial: bool = False
     outside_lane: bool = False; full_merged: bool = False; merged_ts: float | None = None
     actor: str | None = None; last_ts: float = 0.0
@@ -191,7 +194,10 @@ def _coerce_event(raw: Any, *, source: str | None = None, line: int | None = Non
     def err(reason: str, ev_name: Any = None) -> tuple[None, dict[str, Any]]:
         return None, {"source": source, "line": line, "event": ev_name, "reason": reason}
     if isinstance(raw, Event):
-        return (raw, None) if raw.event in KNOWN_EVENTS else err("unknown_event", raw.event)
+        if raw.event not in KNOWN_EVENTS: return err("unknown_event", raw.event)
+        if (raw.event in _REQ_PR_EVENTS and (not raw.repo or raw.pr is None)) or (raw.event in _REQ_TICKET_EVENTS and (not raw.repo or raw.ticket is None)):
+            return err("missing_required_fields", raw.event)
+        return raw, None
     if not isinstance(raw, Mapping): return err("not_a_mapping")
     if (ev := _nonempty_str(raw.get("event"))) is None: return err("missing_event")
     if (ts := _finite(raw.get("ts"))) is None: return err("bad_ts", ev)
@@ -209,6 +215,8 @@ def _coerce_event(raw: Any, *, source: str | None = None, line: int | None = Non
     item, attempt = raw.get("item"), raw.get("attempt")
     if isinstance(item, bool) or (item is not None and not isinstance(item, (int, str))): return err("bad_item", ev)
     if isinstance(attempt, bool) or (attempt is not None and not isinstance(attempt, (int, str))): return err("bad_attempt", ev)
+    if (ev in _REQ_PR_EVENTS and (not strs["repo"] or pr is None)) or (ev in _REQ_TICKET_EVENTS and (not strs["repo"] or ticket is None)):
+        return err("missing_required_fields", ev)
     return Event(
         ts=ts, event=ev, actor=strs["actor"], repo=strs["repo"], ticket=ticket, pr=pr, head=strs["head"],
         thread=strs["thread"], item=item, attempt=attempt, kind=strs["kind"], model=strs["model"], arm=strs["arm"],
@@ -233,13 +241,14 @@ def parse(lines: Iterable[str | bytes], *, source: str | None = None, unknown: l
         try: row = json.loads(text, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
             unreadable += 1; unk.append({"source": source, "line": lineno, "event": None, "reason": "invalid_json"}); continue
+        if isinstance(row, Mapping) and (row_ts := _finite(row.get("ts"))) is not None:
+            if (since is not None and row_ts < since) or (until is not None and row_ts > until): continue
         ev, issue = _coerce_event(row, source=source, line=lineno)
         if issue is not None or ev is None:
             if issue is not None:
                 if issue["reason"] in ("not_a_mapping", "missing_event", "bad_ts"): unreadable += 1
                 unk.append(issue)
             continue
-        if (since is not None and ev.ts < since) or (until is not None and ev.ts > until): continue
         events.append(ev)
     if unknown is not None: unknown.extend(unk)
     return EventStream(events, unknown=unk, unreadable=unreadable)
@@ -293,7 +302,7 @@ def record_merge(events_or_state: JournalState | Iterable[Any], repo: str, pr: i
 def _valid_claim_data(ev: Event) -> bool:
     if not ev.repo or ev.ticket is None: return False
     d, expires, files = ev.data, _finite(ev.data.get("expires_at")), ev.data.get("files")
-    return (isinstance(d.get("claim_id"), str) and bool(d["claim_id"]) and d.get("action") in _CLAIM_ACTIONS
+    return (isinstance(d.get("claim_id"), str) and bool(d["claim_id"]) and isinstance(d.get("action"), str) and d["action"] in _CLAIM_ACTIONS
             and isinstance(d.get("owner"), str) and isinstance(files, list) and all(isinstance(p, str) for p in files)
             and expires is not None and expires > 0
             and ("hint" not in d or (isinstance(d["hint"], str) and isinstance(d.get("reason"), str))))
@@ -307,6 +316,11 @@ def _stage_from_labels(labels: Any) -> str:
         for lbl in labels:
             if isinstance(lbl, str) and lbl.startswith("stage:"): return lbl.split(":", 1)[1] or "todo"
     return "todo"
+
+def _event_attempt_num(ev: Event) -> int | None:
+    if isinstance(ev.attempt, int) and not isinstance(ev.attempt, bool): return ev.attempt
+    if isinstance(ev.attempt, str) and (m := _TICKET_REQ_RE.match(ev.attempt)): return int(m.group(3))
+    return None
 
 def _run_alias_keys(ev: Event) -> list[tuple[str, Any]]:
     keys: list[tuple[str, Any]] = []
@@ -370,25 +384,32 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
                 if rec["status"] != "merged": rec.update(status="closed", at_gate=False, round_cap=False)
             elif name in _PR_ACTIVE_EVENTS and (prs.get((ev.repo, ev.pr)) is None or prs[(ev.repo, ev.pr)]["status"] == "open"):
                 rec = ensure_pr(ev.repo, ev.pr, ev.ts)
-                if ev.head:
-                    if rec.get("head") and rec["head"] != ev.head: rec["held_reason"] = None; rec["merge_intent"] = False
-                    rec["head"] = ev.head
-                    if ev.head not in rec["heads"]: rec["heads"].append(ev.head)
                 if ev.ticket is not None: rec["ticket"] = ev.ticket
                 if isinstance(d.get("base"), str): rec["base"] = d["base"]
-                if name == "gate_queued": rec.update(at_gate=True, gate_head=ev.head, gate="queued")
-                elif name in ("gate_verdict", "gate", "review") and ev.kind != "prereview":
-                    verdict = str(d.get("verdict") or "").upper()
-                    if verdict: rec["gate"] = verdict
-                    if rec.get("at_gate") and (not ev.head or not rec.get("gate_head") or ev.head == rec["gate_head"]): rec["at_gate"] = False
-                    if verdict == "PASS" and rec.get("round_cap") and (not ev.head or not rec.get("cap_head") or ev.head == rec["cap_head"]): rec["round_cap"] = False
-                elif name in _GATE_CLEARS:
-                    rec["at_gate"] = False
-                    if name == "gate_skipped": rec["gate"] = "skipped"
+                stale_head = False
+                if ev.head:
+                    is_new = ev.head not in rec["heads"] or (name in ("pr_opened", "pr_updated") and rec.get("head") != ev.head)
+                    if is_new:
+                        if rec.get("head") and rec["head"] != ev.head:
+                            rec.update(gate=None, gate_head=None, at_gate=False, held_reason=None, merge_intent=False)
+                        rec["head"] = ev.head
+                        if ev.head not in rec["heads"]: rec["heads"].append(ev.head)
+                    elif rec.get("head") and ev.head != rec["head"]:
+                        stale_head = True
+                if not stale_head:
+                    if name == "gate_queued": rec.update(at_gate=True, gate_head=ev.head, gate="queued")
+                    elif name in ("gate_verdict", "gate", "review") and ev.kind != "prereview":
+                        verdict = str(d.get("verdict") or "").upper()
+                        if verdict: rec["gate"], rec["gate_head"] = verdict, ev.head or rec.get("head")
+                        if rec.get("at_gate") and (not ev.head or not rec.get("gate_head") or ev.head == rec["gate_head"]): rec["at_gate"] = False
+                        if verdict == "PASS" and rec.get("round_cap") and (not ev.head or not rec.get("cap_head") or ev.head == rec["cap_head"]): rec["round_cap"] = False
+                    elif name in _GATE_CLEARS:
+                        rec["at_gate"] = False
+                        if name == "gate_skipped": rec["gate"] = "skipped"
+                    if name in ("merge_held", "merge_hold") and isinstance(d.get("reason"), str): rec["held_reason"] = d["reason"]
+                    elif name == "merge_intent": rec["merge_intent"] = True
                 if name == "round_cap": rec.update(round_cap=True, cap_head=ev.head)
                 elif name in _CAP_CLEARS: rec["round_cap"] = False
-                if name in ("merge_held", "merge_hold") and isinstance(d.get("reason"), str): rec["held_reason"] = d["reason"]
-                elif name == "merge_intent": rec["merge_intent"] = True
 
         if ev.repo and ev.ticket is not None and name in _TICKET_EVENTS:
             trec = ensure_ticket(ev.repo, ev.ticket, ev.ts)
@@ -403,11 +424,15 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
                 if isinstance(ev.attempt, int): trec["attempt"] = ev.attempt
             elif name in ("start_deferred", "start_refused"): trec["deferred"] = True
             elif name in ("attempt_ended", "card_stopped"):
-                trec["open_attempt_ts"] = None
-                st_str, rsn_str = str(d.get("status") or "").lower(), str(d.get("reason") or "").lower()
-                if (name == "attempt_ended" and st_str in ("cut", "stalled")) or "stall" in rsn_str: trec["stalled"] = True
-                elif name == "attempt_ended": trec["stalled"] = False
-                if trec["stage"] == "started" and st_str in ("failed", "cut", "stalled"): trec["stage"] = "todo"
+                ev_att = _event_attempt_num(ev)
+                if name == "attempt_ended" and ev_att is not None and trec.get("attempt") is not None and ev_att != trec["attempt"]:
+                    pass
+                else:
+                    trec["open_attempt_ts"] = None
+                    st_str, rsn_str = str(d.get("status") or "").lower(), str(d.get("reason") or "").lower()
+                    if (name == "attempt_ended" and st_str in ("cut", "stalled")) or "stall" in rsn_str: trec["stalled"] = True
+                    elif name == "attempt_ended": trec["stalled"] = False
+                    if trec["stage"] == "started" and st_str in ("failed", "cut", "stalled"): trec["stage"] = "todo"
             elif name in MERGED_EVENTS:
                 trec["open_attempt_ts"], trec["stalled"] = None, False
                 if name == "partial_merged": trec["partial_merges"] = trec.get("partial_merges", 0) + 1
@@ -417,8 +442,27 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
 
         if name in _RUN_EVENTS:
             akeys = _run_alias_keys(ev)
-            rk = next((run_aliases[k] for k in akeys if k in run_aliases), None)
-            if rk is None:
+            matched = list(dict.fromkeys(run_aliases[k] for k in akeys if k in run_aliases))
+            rk: str | None = None
+            if matched:
+                primary = next((k for k in matched if not k.startswith(("item:", "thread:"))), matched[0])
+                rk = primary
+                for other in matched:
+                    if other == primary or other not in runs: continue
+                    orec, keep = runs.pop(other), runs[primary]
+                    keep["last_ts"] = max(keep["last_ts"], orec["last_ts"])
+                    if orec.get("started_ts") is not None and (keep.get("started_ts") is None or orec["started_ts"] < keep["started_ts"]):
+                        keep["started_ts"] = orec["started_ts"]
+                    if orec.get("ended_ts") is not None and (keep.get("ended_ts") is None or orec["ended_ts"] > keep["ended_ts"]):
+                        keep["ended_ts"] = orec["ended_ts"]
+                    if _RUN_STATUS_RANK.get(orec["status"], 0) > _RUN_STATUS_RANK.get(keep["status"], 0):
+                        keep["status"] = orec["status"]
+                        if orec.get("outcome") is not None: keep["outcome"] = orec["outcome"]
+                    for attr in ("kind", "repo", "ticket", "pr", "head", "thread", "item", "attempt", "model", "outcome"):
+                        if keep.get(attr) is None and orec.get(attr) is not None: keep[attr] = orec[attr]
+                    for ak, av in list(run_aliases.items()):
+                        if av == other: run_aliases[ak] = primary
+            else:
                 if isinstance(ev.attempt, str) and ev.attempt: rk = ev.attempt
                 elif ev.thread: rk = f"thread:{ev.thread}"
                 elif ev.item not in (None, ""): rk = f"item:{ev.item}"
@@ -458,14 +502,14 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
             repo_l = ev.repo.lower()
             if ev.pr is not None: merged_seq[(repo_l, ev.pr)] = seq
             if name != "partial_merged" and ev.ticket is not None: merged_seq[(repo_l, ev.ticket)] = seq
-        elif name in ("thread_ended", "attempt_ended") and ev.thread and (d.get("status") or d.get("outcome")) in TERMINAL_STATUSES:
+        elif name in ("thread_ended", "attempt_ended") and ev.thread and isinstance(st_val := d.get("status") or d.get("outcome"), str) and st_val in TERMINAL_STATUSES:
             ended_threads[ev.thread] = seq
 
         if name in ("decision_queued", "decision_raised", "decision_shown", "decision", "decision_answered", "decision_expired", "decision_cleared"):
             if subj := (_nonempty_str(d.get("subject")) or _nonempty_str(ev.item)):
                 drec = decisions.setdefault(subj, {"subject": subj, "status": "pending", "since_ts": ev.ts})
                 if name in ("decision_queued", "decision_raised", "decision_shown"):
-                    if drec["status"] != "pending": drec.update(status="pending", since_ts=ev.ts, resolved_ts=None)
+                    if drec["status"] != "pending": drec = decisions[subj] = {"subject": subj, "status": "pending", "since_ts": ev.ts}
                     for fld in ("title", "default"):
                         if isinstance(d.get(fld), str): drec[fld] = d[fld]
                     if (dl := _finite(d.get("deadline"))) is not None: drec["deadline"] = dl
@@ -490,7 +534,7 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
 
     open_prs: dict[tuple[str, int], PRView] = {}; merged_prs: dict[tuple[str, int], PRView] = {}; closed_prs: dict[tuple[str, int], PRView] = {}
     for key, rec in prs.items():
-        pr_kw: dict[str, Any] = {k: v for k, v in rec.items() if k not in ("gate_head", "cap_head")}
+        pr_kw: dict[str, Any] = {k: v for k, v in rec.items() if k != "cap_head"}
         pr_kw["heads"] = tuple(rec["heads"])
         view = PRView(**pr_kw)
         (merged_prs if view.status == "merged" else closed_prs if view.status == "closed" else open_prs)[key] = view
