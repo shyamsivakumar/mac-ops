@@ -942,3 +942,133 @@ def extract_findings(source: Mapping[str, Any], report: str, *, at_verdict: bool
 def finding_key(row: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
     return (row["repo"], row["pr"], row["head"], row.get("data", row)["finding_index"])
 
+
+PATH_TOKEN = re.compile(_NOT_IN_PATH + r"(?=[A-Za-z0-9_.*-]*/)[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*/?")
+URL_SPAN, SENTENCE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+"), re.compile(r";|\.\s")
+CODE_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
+EXT_EXCLUSION = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.[A-Za-z][A-Za-z0-9_-]{0,15}" + _FILE_END)
+BACKTICK_TOKEN, STANDALONE_EXCLUSION = re.compile(r"`([^`\r\n]+)`"), re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
+BARE_EXCLUSION_FILE = re.compile(_NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|README|LICENSE|CHANGELOG|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|NOTICE|CNAME)\b")
+EXCLUSION_NOOPS: frozenset[str] = frozenset({"none", "nothing", "tbd", "e.g", "i.e", "and", "or", "/"})
+_REMOVE_BEFORE = re.compile(r"\b(?:deletes?|removes?|drops?)\s+(?:the\s+)?(?:files?\s+)?$", re.I)
+_REMOVE_AFTER, _PATH_PART = re.compile(r"^\s+(?:is|are|was|were|will be)\s+(?:deleted|removed|dropped)\b", re.I), r"[\w.@+()\[\]-]+"
+def token_text(text: str | None) -> str:
+    return URL_SPAN.sub(" ", text or "")
+def markdown_section(body: Any, name: str) -> tuple[int, str] | None:
+    if not isinstance(body, str):
+        return None
+    in_comment, level = False, 0
+    fence: str | None = None
+    start: int | None = None
+    content: list[str] = []
+    for index, line in enumerate(body.splitlines()):
+        delimiter = CODE_FENCE.match(line)
+        if fence is not None:
+            if delimiter and delimiter[1].startswith(fence) and not delimiter[2].strip():
+                fence = None
+            continue
+        if in_comment:
+            _, end, line = line.partition("-->")
+            if not end:
+                continue
+        line, comment, _ = re.sub(r"<!--.*?-->", "", line).partition("<!--")
+        in_comment = bool(comment)
+        if delimiter := CODE_FENCE.match(line):
+            fence = delimiter[1]
+            continue
+        if heading := re.match(r"^ {0,3}(#{1,6})[ \t]+(.*)$", line):
+            if start is not None and len(heading[1]) <= level:
+                break
+            title = re.sub(r"[ \t]+#+$", "", heading[2].strip()).rstrip(":").strip()
+            if start is None and title.casefold() == name.casefold():
+                start, level = index, len(heading[1])
+                continue
+        if start is not None:
+            content.append(line)
+    return None if start is None else (start, "\n".join(content).strip())
+def _inline_code_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        run, end, closed = j - i, j, -1
+        while end < n and (pos := text.find("`", end)) >= 0:
+            k = pos
+            while k < n and text[k] == "`":
+                k += 1
+            if k - pos == run:
+                closed = k
+                break
+            end = k
+        if closed >= 0:
+            spans.append((i, closed))
+            i = closed
+        else:
+            i = j
+    return spans
+def _in_spans(start: int, end: int, spans: Iterable[tuple[int, int]]) -> bool:
+    return any(s < end and start < e for s, e in spans)
+def _split_sentences(line: str) -> list[str]:
+    spans, pos = _inline_code_spans(line), 0
+    parts: list[str] = []
+    for m in SENTENCE.finditer(line):
+        if not _in_spans(m.start(), m.end(), spans):
+            parts.append(line[pos:m.start()])
+            pos = m.end()
+    parts.append(line[pos:])
+    return parts
+def strip_token(raw: str) -> str:
+    return raw.lstrip("([").rstrip(".,;:)]")
+def _provides_tokens(body: Any) -> set[str]:
+    if (section := markdown_section(body, "Provides")) is None:
+        return set()
+    paths: set[str] = set()
+    for line in section[1].splitlines():
+        previous, removing = 0, False
+        for start, end in _inline_code_spans(line):
+            before = line[previous:start]
+            removing = bool(_REMOVE_BEFORE.search(before)) or (removing and before.strip().casefold() in (",", "and", ", and"))
+            previous = end
+            token = line[start:end].strip("`").strip()
+            path = token.removeprefix("./")
+            if not (removing or _REMOVE_AFTER.match(line[end:]) or path.startswith("-")
+                    or not re.fullmatch(fr"{_PATH_PART}(?:/{_PATH_PART})*", path)
+                    or any(p in (".", "..") for p in path.split("/"))):
+                paths.add(token)
+    return paths
+def exclusion_tokens(text: str | None) -> set[str]:
+    tokens: set[str] = set()
+    prose_lines: list[str] = []
+    text = token_text(text)
+    def add(raw: str, quoted: bool = False) -> None:
+        token = raw.strip()
+        if token and "://" not in token and (quoted or token.lower() not in EXCLUSION_NOOPS):
+            tokens.add(token)
+    for match in BACKTICK_TOKEN.finditer(text):
+        add(match.group(1), quoted=True)
+    for raw_line in BACKTICK_TOKEN.sub(" ", text).splitlines():
+        remainder: list[str] = []
+        for part in re.sub(r"^\s*(?:[-*+]\s+)?", "", raw_line).strip().split(","):
+            piece = part.strip()
+            if len(piece) > 4 and piece[:2] == piece[-2:] and piece[:2] in ("**", "__"):
+                piece = piece[2:-2].strip()
+            piece = piece.rstrip(".,;:")
+            if len(piece) > 2 and piece[0] == "(" and piece[-1] == ")":
+                piece = piece[1:-1].strip()
+            if piece and STANDALONE_EXCLUSION.fullmatch(piece):
+                add(piece)
+            elif part.strip():
+                remainder.append(part)
+        if remainder:
+            prose_lines.append(",".join(remainder))
+    for match in (m for pat in (PATH_TOKEN, EXT_EXCLUSION, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE) for m in pat.finditer("\n".join(prose_lines))):
+        add(strip_token(match.group(0)))
+    return tokens
+
+

@@ -46,24 +46,9 @@ REVERT_TITLE = re.compile(r"^Revert #([1-9][0-9]*)(?:$|[: ])")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 CHECKED_COMMIT, COST_REPORT, COST_NOTE = core_policy.CHECKED_COMMIT, core_policy.COST_REPORT, core_policy.COST_NOTE
 TICKET_KEY, ISSUE_REF = core_policy.TICKET_KEY, core_policy.ISSUE_REF
-_NOT_IN_PATH = core_policy._NOT_IN_PATH
-# A path token keeps the slash a directory declaration ends with, so
-# "In: src/" stays "src/" and bounds every path under it.
-PATH_TOKEN = re.compile(_NOT_IN_PATH +
-                        r"(?=[A-Za-z0-9_.*-]*/)[A-Za-z0-9_.*-]+(?:/[A-Za-z0-9_.*-]+)*/?")
-_FILE_END = core_policy._FILE_END
-FILE_TOKEN = core_policy.FILE_TOKEN
-# A URL is not a repository path, and a name inside one is not a file the
-# ticket names: `https://example.org/?file=Foo.swift` names no file here.
-# The address is read out of the text before tokens are, so a pasted link
-# cannot hand out a permission it carries in its path or its query.
-URL_SPAN = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S+")
-DOCKERFILE_TOKEN = core_policy.DOCKERFILE_TOKEN
-
-
-def token_text(text):
-    """The ticket text with its URLs read out, so only names are left."""
-    return URL_SPAN.sub(" ", text or "")
+_NOT_IN_PATH, PATH_TOKEN = core_policy._NOT_IN_PATH, core_policy.PATH_TOKEN
+_FILE_END, FILE_TOKEN = core_policy._FILE_END, core_policy.FILE_TOKEN
+URL_SPAN, DOCKERFILE_TOKEN, token_text = core_policy.URL_SPAN, core_policy.DOCKERFILE_TOKEN, core_policy.token_text
 
 STANDING_INSTRUCTION = "Standing instruction"
 OPEN_QUESTIONS = "Open questions and assumptions"
@@ -95,7 +80,6 @@ PROHIBITION = re.compile(r"(?i)\b(?:must not|do not|never)\s+"
                           r"(?:change|changes|changing|touch|touches|touching|edit|edits|editing|include|includes)\b")
 WITHOUT_CLAUSE = re.compile(r"(?i)\bwithout\s+"
                             r"(?:change|changes|changing|touch|touches|touching|edit|edits|editing|include|includes)\b")
-SENTENCE = re.compile(r";|\.\s")
 # A Markdown heading opens a section, and a section states its own intent.
 HEADING = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]*(.*)$")
 # A heading that declares the scope of the change: the section under it is
@@ -104,90 +88,8 @@ SCOPE_HEADING = re.compile(r"(?i)^[*_ ]*scope\b")
 # A heading that names only exclusions excludes what its section names.
 EXCLUSION_HEADING = re.compile(
     r"(?i)^[*_ ]*(out|out of scope|not in scope|excludes?|non-goals?|except(?: for)?)[*_ :]*$")
-CODE_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
-
-
-def markdown_section(body, name):
-    if not isinstance(body, str):
-        return None
-    in_comment = False
-    fence = None
-    start = None
-    level = 0
-    content = []
-    for index, line in enumerate(body.splitlines()):
-        delimiter = CODE_FENCE.match(line)
-        if fence is not None:
-            if delimiter and delimiter[1].startswith(fence) and not delimiter[2].strip():
-                fence = None
-            continue
-        if in_comment:
-            _, end, line = line.partition("-->")
-            if not end:
-                continue
-        line = re.sub(r"<!--.*?-->", "", line)
-        line, comment, _ = line.partition("<!--")
-        in_comment = bool(comment)
-        delimiter = CODE_FENCE.match(line)
-        if delimiter:
-            fence = delimiter[1]
-            continue
-        heading = re.match(r"^ {0,3}(#{1,6})[ \t]+(.*)$", line)
-        if heading:
-            if start is not None and len(heading[1]) <= level:
-                break
-            title = re.sub(r"[ \t]+#+$", "", heading[2].strip()).rstrip(":").strip()
-            if start is None and title.casefold() == name.casefold():
-                start, level = index, len(heading[1])
-                continue
-        if start is not None:
-            content.append(line)
-    return None if start is None else (start, "\n".join(content).strip())
-
-
-def _inline_code_spans(text):
-    """CommonMark backtick code spans as half-open (start, end) offsets."""
-    spans, i, n = [], 0, len(text)
-    while i < n:
-        if text[i] != "`":
-            i += 1
-            continue
-        j = i
-        while j < n and text[j] == "`":
-            j += 1
-        run, end, closed = j - i, j, None
-        while end < n:
-            pos = text.find("`", end)
-            if pos < 0:
-                break
-            k = pos
-            while k < n and text[k] == "`":
-                k += 1
-            if k - pos == run:
-                closed = k
-                break
-            end = k
-        if closed is not None:
-            spans.append((i, closed))
-            i = closed
-        else:
-            i = j
-    return spans
-
-
-def _in_spans(start, end, spans):
-    return any(s < end and start < e for s, e in spans)
-
-
-def _split_sentences(line):
-    spans = _inline_code_spans(line)
-    parts, pos = [], 0
-    for m in SENTENCE.finditer(line):
-        if not _in_spans(m.start(), m.end(), spans):
-            parts.append(line[pos:m.start()])
-            pos = m.end()
-    parts.append(line[pos:])
-    return parts
+SENTENCE, CODE_FENCE, markdown_section = core_policy.SENTENCE, core_policy.CODE_FENCE, core_policy.markdown_section
+_inline_code_spans, _in_spans, _split_sentences = core_policy._inline_code_spans, core_policy._in_spans, core_policy._split_sentences
 
 
 def scope_texts(body):
@@ -299,8 +201,7 @@ def scope_texts(body):
     return "\n".join(declared), "\n".join(exclusion)
 
 
-def strip_token(raw):
-    return raw.lstrip("([").rstrip(".,;:)]")
+strip_token = core_policy.strip_token
 
 
 def scope_tokens(body):
@@ -326,76 +227,10 @@ def scope_tokens(body):
     return {token for token in tokens if not token_matches_any(token, excluded)}
 
 
-DOTFILE_TOKEN = re.compile(_NOT_IN_PATH + r"\.[A-Za-z0-9][A-Za-z0-9._-]*\b")
-EXT_EXCLUSION = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.[A-Za-z][A-Za-z0-9_-]{0,15}" + _FILE_END)
-BACKTICK_TOKEN = re.compile(r"`([^`\r\n]+)`")
-BARE_EXCLUSION_FILE = re.compile(
-    _NOT_IN_PATH + r"(?:Makefile|CODEOWNERS|README|LICENSE|CHANGELOG|Procfile|Gemfile|Brewfile|Rakefile|Justfile|Vagrantfile|Jenkinsfile|Tiltfile|NOTICE|CNAME)\b")
-STANDALONE_EXCLUSION = re.compile(r"^[A-Za-z0-9_.@+\[\]()/*?-]+$")
-EXCLUSION_NOOPS = frozenset({"none", "nothing", "tbd", "e.g", "i.e", "and", "or", "/"})
-
-
-_REMOVE_BEFORE = re.compile(r"\b(?:deletes?|removes?|drops?)\s+(?:the\s+)?(?:files?\s+)?$", re.I)
-_REMOVE_AFTER = re.compile(r"^\s+(?:is|are|was|were|will be)\s+(?:deleted|removed|dropped)\b", re.I)
-_PATH_PART = r"[\w.@+()\[\]-]+"
-
-
-def _provides_tokens(body):
-    section = markdown_section(body, "Provides")
-    if section is None:
-        return set()
-    paths = set()
-    for line in section[1].splitlines():
-        previous, removing = 0, False
-        for start, end in _inline_code_spans(line):
-            before = line[previous:start]
-            removing = bool(_REMOVE_BEFORE.search(before)) or (
-                removing and before.strip().casefold() in (",", "and", ", and")
-            )
-            previous = end
-            if removing or _REMOVE_AFTER.match(line[end:]):
-                continue
-            token = line[start:end].strip("`").strip()
-            path = token.removeprefix("./")
-            if (path.startswith("-") or not re.fullmatch(fr"{_PATH_PART}(?:/{_PATH_PART})*", path)
-                    or any(part in (".", "..") for part in path.split("/"))):
-                continue
-            paths.add(token)
-    return paths
-
-
-def exclusion_tokens(text):
-    """The files and paths the ticket excludes."""
-    tokens, prose_lines = set(), []
-    text = token_text(text)
-
-    def add(raw, quoted=False):
-        token = raw.strip()
-        if token and "://" not in token and (quoted or token.lower() not in EXCLUSION_NOOPS):
-            tokens.add(token)
-
-    for match in BACKTICK_TOKEN.finditer(text):
-        add(match.group(1), quoted=True)
-    for raw_line in BACKTICK_TOKEN.sub(" ", text).splitlines():
-        remainder = []
-        for part in re.sub(r"^\s*(?:[-*+]\s+)?", "", raw_line).strip().split(","):
-            piece = part.strip()
-            if len(piece) > 4 and piece[:2] == piece[-2:] and piece[:2] in ("**", "__"):
-                piece = piece[2:-2].strip()
-            piece = piece.rstrip(".,;:")
-            if len(piece) > 2 and piece[0] == "(" and piece[-1] == ")":
-                piece = piece[1:-1].strip()
-            if piece and STANDALONE_EXCLUSION.fullmatch(piece):
-                add(piece)
-            elif part.strip():
-                remainder.append(part)
-        if remainder:
-            prose_lines.append(",".join(remainder))
-    prose = "\n".join(prose_lines)
-    for pattern in (PATH_TOKEN, EXT_EXCLUSION, DOCKERFILE_TOKEN, DOTFILE_TOKEN, BARE_EXCLUSION_FILE):
-        for match in pattern.finditer(prose):
-            add(strip_token(match.group(0)))
-    return tokens
+DOTFILE_TOKEN, EXT_EXCLUSION, BACKTICK_TOKEN = core_policy.DOTFILE_TOKEN, core_policy.EXT_EXCLUSION, core_policy.BACKTICK_TOKEN
+BARE_EXCLUSION_FILE, STANDALONE_EXCLUSION, EXCLUSION_NOOPS = core_policy.BARE_EXCLUSION_FILE, core_policy.STANDALONE_EXCLUSION, core_policy.EXCLUSION_NOOPS
+_REMOVE_BEFORE, _REMOVE_AFTER, _PATH_PART = core_policy._REMOVE_BEFORE, core_policy._REMOVE_AFTER, core_policy._PATH_PART
+_provides_tokens, exclusion_tokens = core_policy._provides_tokens, core_policy.exclusion_tokens
 
 
 token_matches_any, evidence_dir, in_evidence = core_policy.token_matches_any, core_policy.evidence_dir, core_policy.in_evidence
