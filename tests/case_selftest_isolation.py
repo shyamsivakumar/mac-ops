@@ -11,7 +11,7 @@ import hourly_selftest  # noqa: E402
 
 class SelftestIsolation(unittest.TestCase):
     def test_selftest_pins_the_repo_ticket_config(self):
-        src = (ROOT / "coordinator/overnight/selftest.py").read_text()
+        src = (ROOT / "tests/overnight_selftest_proof.py").read_text()
         main = src[src.index("def main():"):src.index("def main():") + 1200]
         self.assertIn('os.environ["COORDQ_TICKETS_CONFIG"]', main)
         self.assertIn('"config/tickets.json"', main)

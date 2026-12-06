@@ -15,7 +15,10 @@ sys.path[:0] = [str(ROOT / "coordinator" / folder) for folder in ("overnight", "
 import decision_queue
 import lane_driver as lane
 from lane_cards import reconcile_queued_decisions
-from selftest import load_runner
+if __package__:
+    from .overnight_selftest_proof import load_runner
+else:
+    from overnight_selftest_proof import load_runner
 
 REPO = "shyamsivakumar/alpha-agent"
 HEAD = "a" * 40

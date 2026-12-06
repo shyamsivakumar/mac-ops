@@ -222,6 +222,20 @@ class TestInstallCoordinatorVerifyArchive(unittest.TestCase):
                  mock.patch.object(install_coordinator, "require_real_home"), \
                  self._fake_launchctl(labels), \
                  mock.patch.object(install_coordinator.subprocess, "check_output", side_effect=spy_check_output):
+                if (checkout / install_coordinator.SELFTEST_PROOF_PATH).is_file():
+                    subprocess.run(
+                        ["git", "-C", str(checkout), "mv",
+                         install_coordinator.SELFTEST_PROOF_PATH, "coordinator/overnight/selftest.py"],
+                        check=True,
+                        timeout=30,
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(checkout),
+                         "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                         "commit", "-q", "-m", "restore legacy selftest path"],
+                        check=True,
+                        timeout=30,
+                    )
                 # Before relocation: archive does not include tests/overnight_selftest_proof.py.
                 write_matching_install()
                 before = install_coordinator.verify(
@@ -260,6 +274,22 @@ class TestInstallCoordinatorVerifyArchive(unittest.TestCase):
                 )
                 self.assertFalse(drifted["match"])
                 self.assertIn(str(installed_selftest), drifted["differ"])
+
+
+class TestSelftestRelocated(unittest.TestCase):
+    def test_selftest_relocated_out_of_runtime(self):
+        import json
+
+        sys.path.insert(0, str(ROOT / "coordinator" / "bin"))
+        import proof_run
+
+        self.assertFalse((ROOT / "coordinator" / "overnight" / "selftest.py").exists())
+        self.assertTrue((ROOT / "tests" / "overnight_selftest_proof.py").is_file())
+        self.assertIn("tests/overnight_selftest_proof.py", proof_run.SELFTEST_PATHS)
+        tickets = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text())
+        hot_files = tickets["repos"]["shyamsivakumar/mac-ops"]["hotFiles"]
+        self.assertIn("tests/overnight_selftest_proof.py", hot_files)
+        self.assertNotIn("coordinator/overnight/selftest.py", hot_files)
 
 
 if __name__ == "__main__":

@@ -16,23 +16,6 @@
 1	coordinator/overnight/live_smoke.py	B023	Function definition does not bind loop variable `response`
 2	coordinator/overnight/overnight	B904	Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None` to distinguish them from errors in exception handling
 1	coordinator/overnight/overnight	F841	Local variable `budget` is assigned to but never used
-9	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `actions`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `after`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `branch`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `calls`
-2	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `commands`
-2	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `events`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `expected`
-3	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `failure`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `listing`
-2	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `live`
-3	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `outcome`
-2	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `reads`
-2	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `reply`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `target`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `thread`
-1	coordinator/overnight/selftest.py	B023	Function definition does not bind loop variable `verdict`
-2	coordinator/overnight/selftest.py	F541	f-string without any placeholders
 1	coordinator/overnight/stall.py	F401	`datetime` imported but unused
 1	coordinator/overnight/stall.py	F401	`json` imported but unused
 1	evidence/MO-220/prove-park.py	F841	Local variable `outcome` is assigned to but never used
@@ -49,6 +32,20 @@
 1	replay_controller.py	B023	Function definition does not bind loop variable `helper`
 2	replay_controller.py	B023	Function definition does not bind loop variable `store`
 2	scripts/worktree-cleaner/cleaner.py	B905	`zip()` without an explicit `strict=` parameter
+3	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `actions`
+1	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `after`
+1	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `branch`
+1	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `calls`
+2	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `commands`
+2	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `events`
+1	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `expected`
+3	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `failure`
+1	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `listing`
+2	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `live`
+3	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `outcome`
+2	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `reads`
+1	tests/overnight_selftest_proof.py	B023	Function definition does not bind loop variable `thread`
+2	tests/overnight_selftest_proof.py	F541	f-string without any placeholders
 1	tests/test_check_proof.py	F401	`sys` imported but unused
 1	tests/test_coordq_action_key.py	F541	f-string without any placeholders
 1	tests/test_coordq_message_dedupe.py	F401	`pathlib.Path` imported but unused

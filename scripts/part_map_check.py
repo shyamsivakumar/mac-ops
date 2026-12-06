@@ -23,7 +23,7 @@ ADDITIONAL_FILES = {
                "coordinator/bin/judge_canary.py"),
     "Schedule": ("coordinator/bin/coordstart", "coordinator/bin/gh_gateway.py",
                  "coordinator/bin/gh_isolation.py", "coordinator/bin/hourly_selftest.py",
-                 "coordinator/overnight/README.md", "coordinator/overnight/selftest.py"),
+                 "coordinator/overnight/README.md"),
 }
 ADDITIONAL_STATE = {
     "Cards": ("run/mute-state.json",),

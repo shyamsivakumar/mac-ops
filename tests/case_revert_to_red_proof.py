@@ -208,14 +208,15 @@ class RevertToRedProof(unittest.TestCase):
         import proof_run
 
         self.assertTrue(hasattr(proof_run, "test_command"), "revert_to_red must run an overnight selftest")
-        path = "coordinator/overnight/selftest.py"
-        command = proof_run.test_command(path)
-        with patch.object(proof_run, "_execute", side_effect=[(0, "PASS fixture", False),
-                                                              (1, "FAIL fixture", False)]) as execute:
-            head = proof_run._test_exit(path, command, "head", {})
-            base = proof_run._test_exit(path, command, "base", {})
-        self.assertEqual((head, base), (0, 1))
-        self.assertEqual([call.kwargs["timeout"] for call in execute.call_args_list], [180, 180])
+        for path in ("coordinator/overnight/selftest.py", "tests/overnight_selftest_proof.py"):
+            command = proof_run.test_command(path)
+            self.assertIsNotNone(command, f"missing command for {path}")
+            with patch.object(proof_run, "_execute", side_effect=[(0, "PASS fixture", False),
+                                                                  (1, "FAIL fixture", False)]) as execute:
+                head = proof_run._test_exit(path, command, "head", {})
+                base = proof_run._test_exit(path, command, "base", {})
+            self.assertEqual((head, base), (0, 1))
+            self.assertEqual([call.kwargs["timeout"] for call in execute.call_args_list], [180, 180])
 
     def test_no_changed_test_keeps_existing_proof(self):
         proof, record, _ = self.gate()
