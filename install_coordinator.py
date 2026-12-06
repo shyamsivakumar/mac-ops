@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import fnmatch
 import hashlib
 import importlib.util
@@ -26,7 +27,9 @@ from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape
 
 RECEIPT_NAME = "coordinator-installation.json"
-ATOMIC_FLAG, FLAG_OFF, BIN_RELEASES = "MAC_OPS_ATOMIC_INSTALL", frozenset({"0", "false", "no", "off"}), ".local/lib/coordinator"
+ATOMIC_FLAG = "MAC_OPS_ATOMIC_INSTALL"
+FLAG_OFF = frozenset({"0", "false", "no", "off"})
+BIN_RELEASES = ".local/lib/coordinator"
 HOME_TOKEN = "@HOME@"
 CONFIG_FILES = ("AGENT-RULES.md", "hooks.json", "agents/code-reviewer.md", "tickets.json", "factory.json")
 LOCAL_CONFIG_FILES = ("tickets.json",)
@@ -848,7 +851,11 @@ def safe_parent(target: Path, *, create: bool = False, allow_link: str | None = 
         except FileNotFoundError:
             pass
         else:
-            ok_link = stat.S_ISLNK(info.st_mode) and allow_link is not None and (allow_link == "*" or os.readlink(target.name, dir_fd=fd) == allow_link)
+            ok_link = (
+                stat.S_ISLNK(info.st_mode)
+                and allow_link is not None
+                and (allow_link == "*" or os.readlink(target.name, dir_fd=fd) == allow_link)
+            )
             if not ok_link and not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Not a regular file: {target}")
         yield fd
@@ -856,25 +863,49 @@ def safe_parent(target: Path, *, create: bool = False, allow_link: str | None = 
         os.close(fd)
 
 
+def atomic_bin_enabled() -> bool:
+    return os.environ.get(ATOMIC_FLAG, "1").strip().lower() not in FLAG_OFF
+
+
 def bin_link_target(target: Path, home: Path) -> str | None:
     bin_root = home / ".local/bin"
-    return os.path.relpath(home / BIN_RELEASES / "current" / target.relative_to(bin_root), target.parent) if target.is_relative_to(bin_root) else None
+    if not target.is_relative_to(bin_root):
+        return None
+    rel = target.relative_to(bin_root)
+    return os.path.relpath(home / BIN_RELEASES / "current" / rel, target.parent)
+
+
 def current_release_dir(home: Path) -> Path | None:
     link = home / BIN_RELEASES / "current"
     with contextlib.suppress(FileNotFoundError):
-        with safe_parent(link, allow_link="*") as p: raw = os.readlink(link.name, dir_fd=p)
+        with safe_parent(link, allow_link="*") as parent:
+            raw = os.readlink(link.name, dir_fd=parent)
         parts = Path(raw).parts
         if len(parts) != 2 or parts[0] != "releases" or parts[1] in ("", ".", "..") or raw.startswith("/"):
             raise ValueError(f"Unexpected release link: {link} -> {raw}")
         return link.parent / parts[0] / parts[1]
     return None
+
+
+def is_managed_bin_link(target: Path, home: Path) -> str | None:
+    expected = bin_link_target(target, home)
+    if expected is None:
+        return None
+    with contextlib.suppress(FileNotFoundError):
+        with safe_parent(target, allow_link=expected) as parent:
+            info = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                return expected
+    return None
+
+
 def read_regular(target: Path, home: Path | None = None):
     allow = bin_link_target(target, home) if home is not None else None
     try:
         with safe_parent(target, allow_link=allow) as parent:
             if allow and stat.S_ISLNK(os.stat(target.name, dir_fd=parent, follow_symlinks=False).st_mode):
-                rel = current_release_dir(home)
-                return None if rel is None else read_regular(rel / target.relative_to(home / ".local/bin"))
+                release = current_release_dir(home)
+                return None if release is None else read_regular(release / target.relative_to(home / ".local/bin"))
             fd = os.open(
                 target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
             )
@@ -887,80 +918,161 @@ def read_regular(target: Path, home: Path | None = None):
         return None
 
 
+def _write_fd(parent: int, target_name: str, data: bytes, mode: int) -> None:
+    name = f".mac-ops-coordinator-{uuid.uuid4().hex}"
+    fd = os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600, dir_fd=parent,
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(name, target_name, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=parent)
+
+
 def atomic_write(target: Path, data: bytes, mode: int, *, allow_link: str | None = None) -> None:
     with safe_parent(target, create=True, allow_link=allow_link) as parent:
-        name = f".mac-ops-coordinator-{uuid.uuid4().hex}"
-        fd = os.open(
-            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600, dir_fd=parent,
-        )
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fchmod(stream.fileno(), mode)
-                os.fsync(stream.fileno())
-            os.replace(name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
-        finally:
-            try:
-                os.unlink(name, dir_fd=parent)
-            except FileNotFoundError:
-                pass
+        _write_fd(parent, target.name, data, mode)
 
 
 def atomic_symlink(target: Path, dest: str, *, allow_link: str | None = None) -> None:
     with safe_parent(target, create=True, allow_link=allow_link) as parent:
         name = f".mac-ops-link-{uuid.uuid4().hex}"
         os.symlink(dest, name, dir_fd=parent)
-        try: os.replace(name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+        try:
+            os.replace(name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
         finally:
-            with contextlib.suppress(FileNotFoundError): os.unlink(name, dir_fd=parent)
-def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
-    bin_root, releases = home / ".local/bin", home / BIN_RELEASES / "releases"
-    with safe_parent(releases / ".keep", create=True): pass
-    stage, release = releases / f".stage-{uuid.uuid4().hex}", releases / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:12]}"
-    os.mkdir(stage, 0o755)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent)
+
+
+def _rmtree_fd(parent_fd: int, name: str) -> None:
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     try:
-        for target, data, mode in items: atomic_write(stage / target.relative_to(bin_root), data, mode)
-        os.rename(stage, release); return release
-    except BaseException:
-        shutil.rmtree(stage, ignore_errors=True); raise
-def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], backups: Path, state: list) -> None:
-    current, prev_dir = home / BIN_RELEASES / "current", current_release_dir(home)
+        for entry in os.listdir(fd):
+            st = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                _rmtree_fd(fd, entry)
+            else:
+                os.unlink(entry, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _write_rel_in_fd(root_fd: int, rel: Path, data: bytes, mode: int) -> None:
+    cur = os.dup(root_fd)
+    try:
+        for part in rel.parts[:-1]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o755, dir_fd=cur)
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        _write_fd(cur, rel.name, data, mode)
+    finally:
+        os.close(cur)
+
+
+def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
+    bin_root = home / ".local/bin"
+    releases = home / BIN_RELEASES / "releases"
+    stage_name = f".stage-{uuid.uuid4().hex}"
+    release_name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:12]}"
+    with safe_parent(releases / ".keep", create=True) as rel_fd:
+        os.mkdir(stage_name, 0o755, dir_fd=rel_fd)
+        try:
+            stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=rel_fd)
+            try:
+                for target, data, mode in items:
+                    _write_rel_in_fd(stage_fd, target.relative_to(bin_root), data, mode)
+            finally:
+                os.close(stage_fd)
+            os.rename(stage_name, release_name, src_dir_fd=rel_fd, dst_dir_fd=rel_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                _rmtree_fd(rel_fd, stage_name)
+            raise
+    return releases / release_name
+
+
+def install_bin_atomic(
+    home: Path, bin_wanted: list[tuple[Path, bytes, int]], backups: Path, state: list
+) -> None:
+    current = home / BIN_RELEASES / "current"
+    prev_dir = current_release_dir(home)
     prev_link = state[0] = f"releases/{prev_dir.name}" if prev_dir is not None else None
     release = stage_bin_release(home, bin_wanted)
-    state[1].append(release)
-    to_link, existing = [], []
+    to_link: list[tuple[Path, str]] = []
+    existing: list[tuple[Path, bytes, int]] = []
     for target, _, _ in bin_wanted:
         expected = bin_link_target(target, home)
-        with safe_parent(target, create=True, allow_link=expected) as p:
-            with contextlib.suppress(FileNotFoundError):
-                if stat.S_ISLNK(os.stat(target.name, dir_fd=p, follow_symlinks=False).st_mode): continue
-        if (cur := read_regular(target)) is not None: existing.append((target, cur[0], stat.S_IMODE(cur[1].st_mode)))
+        assert expected is not None
+        if is_managed_bin_link(target, home) is not None:
+            continue
+        cur = read_regular(target)
+        if cur is not None:
+            existing.append((target, cur[0], stat.S_IMODE(cur[1].st_mode)))
         to_link.append((target, expected))
     if prev_link is None and existing:
-        pre = stage_bin_release(home, existing); state[1].append(pre); prev_link = f"releases/{pre.name}"
+        pre = stage_bin_release(home, existing)
+        prev_link = f"releases/{pre.name}"
         atomic_symlink(current, prev_link, allow_link="*")
-    if prev_link is None: atomic_symlink(current, f"releases/{release.name}", allow_link="*")
-    for target, expected in to_link: backup_target(target, backups, home); atomic_symlink(target, expected, allow_link=expected)
-    if prev_link is not None: atomic_symlink(current, f"releases/{release.name}", allow_link="*")
+        state[1] = True
+    if prev_link is None:
+        atomic_symlink(current, f"releases/{release.name}", allow_link="*")
+        state[1] = True
+    for target, expected in to_link:
+        backup_target(target, backups, home)
+        atomic_symlink(target, expected, allow_link=expected)
+    if prev_link is not None:
+        atomic_symlink(current, f"releases/{release.name}", allow_link="*")
+        state[1] = True
+
+
+@contextlib.contextmanager
+def install_lock(home: Path):
+    lock = home / ".local/state/mac-ops/coordinator-install.lock"
+    with safe_parent(lock, create=True) as parent:
+        fd = os.open(lock.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def backup_target(target: Path, backups: Path, home: Path | None = None) -> None:
     manifest_path = backups / "manifest.json"
     saved = read_regular(manifest_path)
     manifest = json.loads(saved[0]) if saved is not None else {"version": 1, "files": []}
     if not any(entry["path"] == str(target) for entry in manifest["files"]):
-        original = read_regular(target, home)
+        link = is_managed_bin_link(target, home) if home is not None else None
         entry = {"path": str(target), "backup": None}
-        if original is not None:
-            contents, info = original
-            name = f"file-{len(manifest['files']):04d}"
-            atomic_write(backups / name, contents, stat.S_IMODE(info.st_mode))
-            entry.update(
-                backup=name, mode=stat.S_IMODE(info.st_mode),
-                atime_ns=info.st_atime_ns, mtime_ns=info.st_mtime_ns,
-            )
+        if link is not None:
+            entry["symlink"] = link
+        else:
+            original = read_regular(target)
+            if original is not None:
+                contents, info = original
+                name = f"file-{len(manifest['files']):04d}"
+                atomic_write(backups / name, contents, stat.S_IMODE(info.st_mode))
+                entry.update(
+                    backup=name, mode=stat.S_IMODE(info.st_mode),
+                    atime_ns=info.st_atime_ns, mtime_ns=info.st_mtime_ns,
+                )
         manifest["files"].append(entry)
         atomic_write(manifest_path, json.dumps(manifest, indent=2).encode(), 0o600)
+
+
 def write(target: Path, data: bytes, mode: int, backups: Path, home: Path | None = None) -> None:
     backup_target(target, backups, home)
     atomic_write(target, data, mode, allow_link=bin_link_target(target, home) if home is not None else None)
@@ -1003,7 +1115,8 @@ def changes(
     ignore = gitignore_item(coordinator)
     if ignore is not None:
         wanted.append((ignore[0], ignore[1], 0o644))
-    if out_wanted is not None: out_wanted.extend(wanted)
+    if out_wanted is not None:
+        out_wanted.extend(wanted)
     pending = []
     for target, data, mode in wanted:
         current = read_regular(target, home)
@@ -1098,9 +1211,12 @@ def restore_files(backups: Path, home: Path | None = None) -> None:
         return
     failures = []
     for entry in reversed(json.loads(saved[0])["files"]):
-        target, allow = Path(entry["path"]), (bin_link_target(Path(entry["path"]), home) if home is not None else None)
+        target = Path(entry["path"])
+        allow = bin_link_target(target, home) if home is not None else None
         try:
-            if entry["backup"] is None:
+            if entry.get("symlink"):
+                atomic_symlink(target, entry["symlink"], allow_link=allow)
+            elif entry["backup"] is None:
                 with safe_parent(target, allow_link=allow) as parent:
                     try:
                         os.unlink(target.name, dir_fd=parent)
@@ -1272,10 +1388,29 @@ def install(
     require_real_home()
     home = home or Path.home()
     coordinator = coordinator or coordinator_dir(home)
+    with contextlib.nullcontext() if dry_run else install_lock(home):
+        _install_locked(checkout, dry_run, home, coordinator, source_sha, overwrite_local_mods, revive_disabled)
+
+
+def _install_locked(
+    checkout: Path,
+    dry_run: bool,
+    home: Path,
+    coordinator: Path,
+    source_sha: str,
+    overwrite_local_mods: bool,
+    revive_disabled: str | None,
+) -> None:
     tickets = home / ".coordinator/tickets.json"
     initial_tickets = read_regular(tickets)
     wanted: list[tuple[Path, bytes, int]] = []
     pending = changes(checkout, home, coordinator, out_wanted=wanted)
+    use_atomic = atomic_bin_enabled()
+    if not use_atomic:
+        pending_paths = {t for t, _, _ in pending}
+        for item in wanted:
+            if item[0] not in pending_paths and is_managed_bin_link(item[0], home) is not None:
+                pending.append(item)
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
     # Validate the receipt before any installation writes, even on a no-op.
@@ -1375,11 +1510,13 @@ def install(
     print(f"Backup transaction: {backups}", flush=True)
     bin_state: list | None = None
     try:
-        use_atomic = os.environ.get(ATOMIC_FLAG, "1").strip().lower() not in FLAG_OFF
-        if use_atomic and any(bin_link_target(t, home) is not None for t, _, _ in pending):
-            bin_state = [None, []]
-            install_bin_atomic(home, [i for i in wanted if bin_link_target(i[0], home) is not None], backups, bin_state)
-        for target, data, mode in ([i for i in pending if bin_link_target(i[0], home) is None] if use_atomic else pending):
+        bin_pending = [item for item in pending if bin_link_target(item[0], home) is not None]
+        if use_atomic and bin_pending:
+            bin_state = [None, False]
+            bin_wanted = [item for item in wanted if bin_link_target(item[0], home) is not None]
+            install_bin_atomic(home, bin_wanted, backups, bin_state)
+        non_bin = [item for item in pending if bin_link_target(item[0], home) is None] if use_atomic else pending
+        for target, data, mode in non_bin:
             if target == tickets:
                 current_tickets = read_regular(tickets)
                 initial_data = initial_tickets[0] if initial_tickets is not None else None
@@ -1399,12 +1536,13 @@ def install(
         write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
         require_healthy(home)
     except (OSError, ValueError, RuntimeError) as exc:
-        if bin_state and bin_state[0]: atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
+        if bin_state is not None and bin_state[0] is not None:
+            atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
         restore_files(backups, home)
-        if bin_state and not bin_state[0] and bin_state[1]:
-            with contextlib.suppress(FileNotFoundError, OSError, ValueError), safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
-                os.unlink("current", dir_fd=p)
-        for rel_path in (bin_state[1] if bin_state else ()): shutil.rmtree(rel_path, ignore_errors=True)
+        if bin_state is not None and bin_state[0] is None and bin_state[1]:
+            with contextlib.suppress(FileNotFoundError, OSError, ValueError):
+                with safe_parent(home / BIN_RELEASES / "current", allow_link="*") as parent:
+                    os.unlink("current", dir_fd=parent)
         raise RuntimeError(f"{exc}; replaced files rolled back") from exc
     print(f"Wrote {len(pending)} coordinator files. Backups: {backups}")
     finish_jobs()
