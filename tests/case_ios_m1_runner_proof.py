@@ -51,7 +51,7 @@ class IosM1RunnerProof(unittest.TestCase):
         with patch.object(orb, "_run", return_value=URL) as run:
             for repo, row in ios.items():
                 with self.subTest(repo=repo):
-                    self.assertEqual(row.get("maxBuilders"), 0)
+                    self.assertEqual(row.get("maxBuilders"), {"CineJar": 1, "tunerise": 1}.get(repo.split("/")[-1], 0))  # Shyam 2026-12-06
                     self.assertEqual(row.get("ampRunner"), "m1")
                     self.assertEqual(orb.launch("build", repo=repo)["url"], URL)
                     self.assertEqual(run.call_args.args[0], [
