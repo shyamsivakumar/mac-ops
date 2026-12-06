@@ -1,99 +1,32 @@
 #!/usr/bin/env python3
-import fcntl, glob, json, os, sys, time
+import glob, json, os, sys, time
 from collections import defaultdict
-from datetime import datetime
 from pathlib import Path
-ROOT = Path(__file__).resolve().parents[2]
-def quota_path(path=None): return Path(path or os.environ.get("COORD_QUOTA_PATH") or ROOT / "policy/quota.jsonl")
-def day_of(ts): return time.strftime("%Y-%m-%d", time.gmtime(ts))
-def parse_iso(text): return float(text) if isinstance(text, (int, float)) and not isinstance(text, bool) else datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
-def _num(v, cast=float):
-    if isinstance(v, bool) or not isinstance(v, (int, float, str)): raise ValueError
-    return cast(v)
-def _load(text):
-    rows, bad = [], 0
-    for line in text.splitlines():
-        if not line.strip(): continue
-        try: row = json.loads(line)
-        except json.JSONDecodeError: bad += 1; continue
-        if isinstance(row, dict): rows.append(row)
-        else: bad += 1
-    return rows, bad
-def read_rows(path):
-    rows, bad = _load(Path(path).read_text(encoding="utf-8", errors="replace") if Path(path).exists() else "")
-    if any(row.get("source") == "job_ended" for row in rows) and not _runner_enabled():
-        rows = [row for row in rows if row.get("source") != "job_ended"]
-    return rows, bad
-def _cursor(rows):
-    for row in reversed(rows):
-        if row.get("kind") == "cursor" and isinstance(row.get("files"), dict): return dict(row["files"]), float(row.get("journal_ts") or 0)
-    return {}, 0.0
-def spend_through(rows, provider, day, until=None):
-    total = 0.0
-    for r in rows:
-        if r.get("kind") != "usage" or r.get("provider") != provider or r.get("day") != day: continue
-        at = r.get("at", r.get("ts"))
-        if until is not None and not (isinstance(at, (int, float)) and at <= until): continue
-        try: total += _num(r.get("spend") or 0)
-        except ValueError: pass
-    return total
-def _locked(path, build):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX); fh.seek(0)
-        rows, bad = _load(fh.read()); new, result = build(rows, bad)
-        blob = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in new)
-        if blob: fh.seek(0, os.SEEK_END); fh.write(blob); fh.flush()
-        return result
-def _turn(rec):
-    if not isinstance(rec, dict): return "bad"
-    msg = rec.get("message")
-    if rec.get("type") != "message" or not isinstance(msg, dict) or msg.get("role") != "assistant": return None
-    usage = msg.get("usage")
-    if not isinstance(usage, dict): return None
-    cost = {} if usage.get("cost") is None else usage.get("cost")
-    if not isinstance(cost, dict): return "bad"
-    try:
-        ts = parse_iso(rec["timestamp"])
-        return (ts, msg.get("provider") or "unknown", msg.get("model") or "unknown", _num(cost.get("total") or 0),
-                _num(usage.get("input") or 0, int), _num(usage.get("output") or 0, int), _num(usage.get("cacheRead") or 0, int))
-    except (KeyError, TypeError, ValueError, AttributeError): return "bad"
-def _runner_enabled():
-    override = os.environ.get("COORDQ_TICKETS_CONFIG")
-    config = Path(override) if override else Path.home() / ".coordinator/tickets.json"
-    try:
-        if not override and not config.exists():
-            config = ROOT / "coordinator/config/tickets.json"
-        return json.loads(config.read_text(encoding="utf-8"))["RUNNER_PORT"] is True
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        return False
 
+if __package__:
+    from . import core_scheduler
+else:
+    _BIN = str(Path(__file__).resolve().parent)
+    if _BIN not in sys.path:
+        sys.path.insert(0, _BIN)
+    import core_scheduler
 
-def _runner_rows(ev, now):
-    data = ev.get("data")
-    at = ev.get("ts")
-    if not isinstance(data, dict) or type(at) not in (int, float) or not 0 <= at <= 253402300799:
-        return
-    job, outcome, provider = (data.get(key) for key in ("job_id", "outcome", "provider"))
-    head = ev.get("head")
-    if not all(isinstance(value, str) and value for value in (job, outcome, provider)) or (head is not None and not isinstance(head, str)):
-        return
-    day = day_of(at)
-    common = dict(provider=provider, day=day, at=at, ts=now, completion=[job, head, outcome], source="job_ended")
-    model = data.get("model", ev.get("model"))
-    cost, tokens = data.get("cost_usd"), data.get("tokens")
-    if isinstance(model, str) and isinstance(tokens, dict) and type(cost) in (int, float) and 0 <= cost < float("inf"):
-        counts = dict(input=tokens.get("input"), output=tokens.get("output"), cacheRead=tokens.get("cacheRead", 0))
-        if all(type(value) is int and value >= 0 for value in counts.values()):
-            yield dict(common, kind="usage", model=model, spend=cost, **counts)
-    refusal = data.get("kind", ev.get("kind"))
-    if outcome != "refused" or refusal not in ("quota_or_billing", "rate_limit"):
-        return
-    if refusal == "quota_or_billing":
-        yield dict(common, kind="limit")
-    reset = data.get("reset")
-    if type(reset) in (int, float) and at < reset <= 253402300799:
-        yield dict(common, kind="reset", at=reset)
+ROOT = core_scheduler.ROOT
+quota_path = core_scheduler.quota_path
+day_of = core_scheduler.day_of
+parse_iso = core_scheduler.parse_iso
+_num = core_scheduler._num
+_load = core_scheduler._load
+_cursor = core_scheduler._cursor
+spend_through = core_scheduler.spend_through
+_locked = core_scheduler._locked
+_turn = core_scheduler._turn
+_runner_enabled = core_scheduler._runner_enabled
+_runner_rows = core_scheduler._runner_rows
+read_rows = core_scheduler.read_rows
+refusal = core_scheduler.refusal
+reset_event = core_scheduler.reset_event
+state = core_scheduler.state
 
 
 def sample(pi_root=None, path=None, now=None, journal_dir=None):
@@ -153,37 +86,6 @@ def sample(pi_root=None, path=None, now=None, journal_dir=None):
         new.append({"kind": "cursor", "files": files, "journal_ts": newest, "skipped": skipped, "malformed": malformed + bad, "sampled_at": now})
         return new, {"rows": sum(row["kind"] == "usage" for row in new), "skipped": skipped, "malformed": malformed + bad, "journal_ts": newest}
     return _locked(path, build)
-def refusal(provider, at=None, spend=None, path=None, source="refusal"):
-    path, at = quota_path(path), time.time() if at is None else float(at); day = day_of(at)
-    def build(rows, bad):
-        rows = [row for row in rows if row.get("source") != "job_ended"]
-        value = float(spend) if spend is not None else spend_through(rows, provider, day, at)
-        row = {"kind": "limit", "provider": provider, "day": day, "spend": value, "at": at, "source": source, "ts": time.time()}
-        return [row], row
-    return _locked(path, build)
-def reset_event(provider, at, source, path=None):
-    at = parse_iso(at) if isinstance(at, str) else float(at)
-    def build(rows, bad):
-        row = {"kind": "reset", "provider": provider, "at": at, "source": source, "ts": time.time()}
-        return [row], row
-    return _locked(quota_path(path), build)
-def state(provider, path=None, now=None):
-    path, now = quota_path(path), time.time() if now is None else float(now)
-    day, rows, malformed = day_of(now), *read_rows(path)
-    spend = spend_through(rows, provider, day, None)
-    limits = [r for r in rows if r.get("kind") == "limit" and r.get("provider") == provider and r.get("day") == day]
-    runner_at = max((r["at"] for r in limits if r.get("source") == "job_ended"), default=None)
-    limit = (spend_through(rows, provider, day, runner_at) if runner_at is not None
-             else float(limits[-1]["spend"]) if limits else None)
-    future = [float(r["at"]) for r in rows if r.get("kind") == "reset" and r.get("provider") == provider and isinstance(r.get("at"), (int, float)) and float(r["at"]) >= now]
-    models = defaultdict(lambda: {"spend": 0.0, "input": 0, "output": 0, "cacheRead": 0})
-    for r in rows:
-        if r.get("kind") == "usage" and r.get("provider") == provider and r.get("day") == day:
-            m = models[r.get("model") or "unknown"]
-            try: m["spend"] += _num(r.get("spend") or 0); m["input"] += _num(r.get("input") or 0, int); m["output"] += _num(r.get("output") or 0, int); m["cacheRead"] += _num(r.get("cacheRead") or 0, int)
-            except ValueError: pass
-    remaining = None if not limit else max(0.0, (limit - spend) / limit)
-    return {"provider": provider, "day": day, "spend": spend, "limit": limit, "remaining": remaining, "next_reset": (future[-1] if future else None), "models": dict(models), "malformed": malformed}
 def report(path=None, now=None, file=None):
     path, now, out = quota_path(path), time.time() if now is None else float(now), file or sys.stdout
     day, rows, malformed = day_of(now), *read_rows(path)
