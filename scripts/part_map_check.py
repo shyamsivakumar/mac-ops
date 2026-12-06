@@ -18,6 +18,7 @@ ADDITIONAL_FILES = {
     "Gate": ("coordinator/bin/answer_format.py", "coordinator/bin/core_policy.py", "coordinator/bin/lane_briefs.py",
              "coordinator/bin/proof_file.py", "coordinator/bin/proof_run.py"),
     "Intake": ("coordinator/bin/handoff_check.py",),
+    "Model": ("coordinator/bin/core_scheduler.py",),
     "Recover": ("coordinator/bin/unstick-brief.md",),
     "Report": ("coordinator/bin/fail_ledger.py", "coordinator/bin/gym.py",
                "coordinator/bin/judge_canary.py"),
