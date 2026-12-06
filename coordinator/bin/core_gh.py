@@ -1,7 +1,7 @@
 """Typed Tier-0/1 GitHub and merge-watch core primitives."""
 from __future__ import annotations
 
-import argparse, json, os, re, subprocess, sys, time
+import argparse, base64, json, os, re, subprocess, sys, time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -140,3 +140,71 @@ def merge_watch_main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     print(f"merge_watch: wrote {run_watch(state_path=args.state, lookback_days=args.lookback_days, dry_run=args.dry_run)} merged row(s)")
     return 0
+
+
+PROOF_NAME: str = "check-proof.md"
+DEFAULT_PROOF: str = f"evidence/{PROOF_NAME}"
+FOUND: str = "found"
+MISSING: str = "missing"
+UNREADABLE: str = "unreadable"
+
+
+def proof_path_for(key: str | None, issue: int | str | None) -> str:
+    if not key or issue is None:
+        return DEFAULT_PROOF
+    return f"evidence/{key}-{issue}/{PROOF_NAME}"
+
+
+def fetch_proof(
+    repo: str,
+    path: str | None,
+    head: str,
+    *,
+    run: Callable[..., Any] | None = None,
+) -> tuple[str, str | None]:
+    if not path:
+        return MISSING, None
+    runner = cast(Any, gh_gateway).run if run is None else run
+    try:
+        result = runner(["gh", "api", f"repos/{repo}/contents/{path}?ref={head}"], timeout=60)
+    except subprocess.TimeoutExpired:
+        return UNREADABLE, "the read timed out"
+    except OSError as exc:
+        return UNREADABLE, str(exc)
+    if result.returncode:
+        stderr = str(result.stderr or "")
+        if "404" in stderr or "Not Found" in stderr:
+            return MISSING, None
+        return UNREADABLE, stderr.strip().splitlines()[0] if stderr.strip() else "GitHub returned an error"
+    try:
+        blob = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        return UNREADABLE, "GitHub returned no JSON"
+    if not isinstance(blob, Mapping) or "content" not in blob:
+        return UNREADABLE, "GitHub returned no content for the file"
+    if blob.get("encoding") not in (None, "base64"):
+        return UNREADABLE, "GitHub returned a file this reader cannot decode"
+    try:
+        raw = blob["content"]
+        if not isinstance(raw, (str, bytes)):
+            raise ValueError("non-string content")
+        text = base64.b64decode(raw).decode("utf-8", "replace")
+    except (ValueError, UnicodeDecodeError):
+        return UNREADABLE, "GitHub returned a file this reader cannot decode"
+    if not text.strip():
+        return UNREADABLE, "the file is empty"
+    return FOUND, text
+
+
+def proof_section(state: str, text: str | None, path: str) -> str:
+    if state == FOUND:
+        return (f"Proof file `{path}` at this head:\n\n```\n{(text or '').strip()}\n```\n\n"
+                "Read it before the diff. Every check it lists must be `passed`; a `failed` or "
+                "`not run` check is a finding. It names the commit it checked: confirm that "
+                "commit is this head or an ancestor of it, and that the diff between them only "
+                "adds the proof file.")
+    if state == UNREADABLE:
+        return (f"Proof file `{path}` could not be read ({text}). That is a failed read, not a "
+                "confirmed absence: say so in one line, and treat the checks as unproven.")
+    return (f"Proof file: this pull request carries none at `{path}`. Say so in one line; "
+            "a missing proof file alone does not block.")
