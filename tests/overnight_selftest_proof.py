@@ -7496,6 +7496,11 @@ EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "wo
 
 
 def main():
+    # The tick (dev.coordinator.tick) runs this selftest with ORB_DISPATCH=1 and ORB_REPOS set; the fixtures assume the
+    # default dispatch path, so the tick's routing flags must not leak in (tick alert 2026-12-06: root-workspace and
+    # router-blocked failed only under the tick's environment).
+    for name in ("ORB_DISPATCH", "ORB_REPOS"):
+        os.environ.pop(name, None)
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
     source = ROOT.parent / "config/tickets.json"
     if not source.is_file():
