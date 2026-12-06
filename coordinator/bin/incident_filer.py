@@ -19,7 +19,16 @@ def _configured_token(token=None): return (token if token is not None else os.en
 def _issue_num(repo, url):
     m = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/issues/([1-9][0-9]*)", str(url or "").strip())
     return int(m.group(1)) if m else None
-def _scrub(text, token=""): return _SECRET_RE.sub("[redacted]", str(text or "").replace(token, "[redacted]") if token else str(text or "")).replace("```", "'''")
+def _scrub(text, token=""):
+    s = str(text or "")
+    if token:
+        for needle in (token, json.dumps(token)[1:-1], url_parse.quote(token, safe=""), url_parse.quote_plus(token)):
+            if needle: s = s.replace(needle, "[redacted]")
+        if token in url_parse.unquote(s): s = url_parse.unquote(s).replace(token, "[redacted]")
+        if token in url_parse.unquote_plus(s): s = url_parse.unquote_plus(s).replace(token, "[redacted]")
+    s = _SECRET_RE.sub("[redacted]", s)
+    if _SECRET_RE.search(url_parse.unquote(s)): s = _SECRET_RE.sub("[redacted]", url_parse.unquote(s))
+    return s.replace("```", "'''")
 def _emit(event, repo, **kw): return journal.emit(event, "incident_filer", repo=repo, **kw)
 def _exec(runner, cmd): return runner(cmd, timeout=CMD_TIMEOUT) if runner is not None else subprocess.run(cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT)
 def _exec_open(runner, cmd):
@@ -54,13 +63,15 @@ def _lock(path):
         try: yield
         finally: fcntl.flock(fh, fcntl.LOCK_UN)
 def _has_secret(text, tok):
-    return bool(_SECRET_RE.search(text) or (tok and (tok in text or json.dumps(tok)[1:-1] in text)))
+    s = str(text or "")
+    tok_json = json.dumps(tok)[1:-1] if tok else ""
+    return any(_SECRET_RE.search(v) or (tok and (tok in v or tok_json in v)) for v in (s, url_parse.unquote(s), url_parse.unquote_plus(s)))
 def _valid_incident(row, *, token=None):
     if not isinstance(row, dict): return None
     iid, kind, b, cnt, first, last, tok = row.get("id"), row.get("kind"), row.get("bundle"), row.get("count", 1), row.get("firstSeenAt"), row.get("lastSeenAt"), _configured_token(token)
     if not (isinstance(iid, str) and _ID_RE.fullmatch(iid) and ".." not in iid and isinstance(kind, str) and _KIND_RE.fullmatch(kind) and type(cnt) is int and 1 <= cnt <= 10**9 and isinstance(first, str) and _ISO_RE.fullmatch(first) and isinstance(last, str) and _ISO_RE.fullmatch(last) and isinstance(b, dict) and isinstance(b.get("posts"), list) and b.get("expected") is not None and b.get("actual") is not None): return None
     bundle_json = json.dumps({k: v for k, v in b.items() if k != "replayCommand"}, indent=2, sort_keys=True)
-    return None if any(_has_secret(v, tok) for v in (iid, kind, first, last, str(b["expected"]), str(b["actual"]), bundle_json)) else (iid, kind, cnt, first, last, bundle_json)
+    return None if any(_has_secret(v, tok) for v in (iid, kind, str(cnt), first, last, str(b["expected"]), str(b["actual"]), bundle_json, f"Incident {kind}: {iid}")) else (iid, kind, cnt, first, last, bundle_json)
 def poll(rows, *, state_file=None, token=None):
     items = rows.get("incidents") if isinstance(rows, dict) else rows
     if not isinstance(items, (list, tuple)) or (state := _read_state(state_path(state_file))) is None: return []
@@ -75,6 +86,8 @@ def issue_body(incident, *, token=None):
     return (f"<!-- incident-id: {iid} -->\n## Goal and why\nAuto-filed incident `{iid}` (`{kind}`, count={cnt}, firstSeenAt={first}, lastSeenAt={last}).\n\n## Context\nExpected: `{_scrub(incident['bundle']['expected'], tok)}` | Actual: `{_scrub(incident['bundle']['actual'], tok)}`\n\n```json\n{_scrub(bundle_json, tok)}\n```\n\n## Scope and non-goals\nIn:\n- `bot1/`\n- `replay/`\n\nOut:\n- live trading, secrets, paid services, force push\n\n## Design fit\nFix root cause without weakening checks.\n\n## Blocked by\nNone.\n\n"
             f"## Acceptance and proof\n- Replay command fails on origin/main and exits 0 on head.\n\nProof command:\n```\n{cmd}\n```\nExpected red signature: FAIL|Error|mismatch|exit|AssertionError\n\n## Empirical proof\nBe empirical. Prove it empirically.\n- Run `{cmd}` red on origin/main and green on head; run `timeout 900 bash scripts/check.sh` on head.\n\n## CI\n`timeout 900 bash scripts/check.sh`\n\n## Must not cause\nDuplicate orders, live trading mutations, or leaked secrets.\n\n## Data/secrets and stop conditions\nPaper only; no secrets read or printed.\n\n## Failure behavior\nFail closed on malformed inputs; preserve existing refusal reasons.\n\n## Rollback\nRevert the PR.\n\n## Gate\nAstra.\n\n## Finish\nPR body: `Refs #ISSUE`, `Builder check: PASS <head>`, and replay proof output.\n")
 def _start_issue(state, path, iid, num, url, repo, runner, token=""):
+    if _has_secret(iid, token) or (isinstance((entry := state["seen"].get(iid)), dict) and _has_secret(str(entry.get("kind", "")), token)):
+        _emit("incident_start_failed", repo, ticket=num, reason="persisted entry contains secret"); return {"id": "[redacted]", "issue": num, "url": url, "started": False}
     try: res = _exec(runner, [sys.executable, str(TICKET_BIN), "start", f"{repo}#{num}"]); started, err = res.returncode == 0, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
     except (OSError, subprocess.SubprocessError) as exc: started, err = False, f"{type(exc).__name__}: {exc}"
     if started: state["seen"][iid]["started"] = True; _write_state(path, state); _emit("incident_started", repo, ticket=num, incident_id=iid, builder="neon")
@@ -106,19 +119,21 @@ def reconcile_pending(*, state_file=None, repo=TARGET_REPO, runner=None, now=Non
     except (OSError, ValueError, subprocess.SubprocessError) as exc: _emit("incident_reconcile_failed", repo, count=len(pending), reason=_scrub(f"{type(exc).__name__}: {exc}", tok)[:200]); return []
     oldest, results = (min(_parse_ts(row["createdAt"]) for row in issues) if issues else None), []
     for iid, snap in pending.items():
+        if _has_secret(iid, tok) or _has_secret(str(snap.get("kind", "")), tok): _emit("incident_reconcile_failed", repo, reason="persisted entry contains secret"); continue
         match, filed_at, ts = _matching_issue(issues, f"<!-- incident-id: {iid} -->"), snap.get("filed_at", 0.0), time.time() if now is None else float(now)
-        if match == "ambiguous": _emit("incident_reconcile_failed", repo, incident_id=iid, reason="ambiguous marker match"); continue
+        if match == "ambiguous": _emit("incident_reconcile_failed", repo, incident_id=_scrub(iid, tok), reason="ambiguous marker match"); continue
         try:
             with _lock(path):
-                if (st := _read_state(path, repo=repo, incident_id=iid)) is None: continue
+                if (st := _read_state(path, repo=repo)) is None: continue
                 cur = st["seen"].get(iid)
                 if not (isinstance(cur, dict) and cur.get("pending") and cur.get("filed_at") == filed_at): continue
+                if _has_secret(str(cur.get("kind", "")), tok): _emit("incident_reconcile_failed", repo, reason="persisted entry contains secret"); continue
                 if match is not None:
                     num, url = match; st["seen"][iid] = {"issue": num, "url": url, "kind": cur.get("kind", ""), "first_seen_at": cur.get("first_seen_at", ""), "filed_at": filed_at, "started": False}; _write_state(path, st)
                     _emit("incident_reconciled", repo, ticket=num, incident_id=iid, outcome="found"); results.append(_start_issue(st, path, iid, num, url, repo, runner, tok))
                 elif isinstance(filed_at, (int, float)) and not isinstance(filed_at, bool) and math.isfinite(filed_at) and ts - filed_at >= POLL_INTERVAL and (len(issues) < RECONCILE_LIMIT or (oldest is not None and oldest <= filed_at - 60)):
                     st["seen"].pop(iid, None); _write_state(path, st); _emit("incident_reconciled", repo, incident_id=iid, outcome="cleared")
-        except OSError as exc: _emit("incident_state_unreadable", repo, incident_id=iid, reason=type(exc).__name__)
+        except OSError as exc: _emit("incident_state_unreadable", repo, incident_id=_scrub(iid, tok), reason=type(exc).__name__)
     return results
 def file(incident, *, state_file=None, repo=TARGET_REPO, runner=None, now=None, token=None):
     tok = _configured_token(token)
@@ -171,5 +186,5 @@ def incident_pass(*, url=None, token=None, state_file=None, now=None, force=Fals
         try:
             with _lock(path):
                 if (st := _read_state(path)) and isinstance((e := st["seen"].get(iid)), dict) and e.get("issue") and not e.get("started") and not e.get("pending"): results.append(_start_issue(st, path, iid, int(e["issue"]), e.get("url", ""), TARGET_REPO, runner, tok))
-        except OSError as exc: _emit("incident_state_unreadable", TARGET_REPO, incident_id=iid, reason=type(exc).__name__)
+        except OSError as exc: _emit("incident_state_unreadable", TARGET_REPO, incident_id=_scrub(iid, tok), reason=type(exc).__name__)
     return results
