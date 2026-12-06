@@ -97,9 +97,8 @@ class TestCoreStatusModuleBound(unittest.TestCase):
         bound = test_core_status_proof.CORE_STATUS_MAX_LINES
         actual = len((BIN_DIR / "core_status.py").read_text(encoding="utf-8").splitlines())
         self.assertIsInstance(bound, int)
-        self.assertGreater(bound, 0)
+        self.assertEqual(bound, 924)
         self.assertLessEqual(actual, bound)
-        self.assertEqual(bound, actual)
         case = test_core_status_proof.CoreStatusPurityAndRegistrationProof(
             "test_tier0_purity_stdlib_only_no_forbidden_imports_and_py39_syntax"
         )
@@ -291,6 +290,45 @@ class TestRestoredWorktreeCreateFallback(unittest.TestCase):
             self.assertEqual(Path(out7["path"]), (tmp / "wt-path").resolve())
             _run(["git", "-C", str(plain_repo), "worktree", "remove", out7["path"]])
 
+            clove_ok_bin = tmp / "clove-ok-bin"
+            clove_ok_bin.mkdir()
+            clone_dest = (tmp / "clove-clone").resolve()
+            fake_ok = clove_ok_bin / "clove"
+            fake_ok.write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                '  *"hook check"*) echo \'{"managed": true}\';;\n'
+                "  *)\n"
+                f'    git clone -q "{plain_repo}" "{clone_dest}" || exit 1\n'
+                f'    git -C "{clone_dest}" checkout -q -b clove-ok || exit 1\n'
+                f'    printf \'{{"path": "{clone_dest}", "branch": "clove-ok"}}\\n\'\n'
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_ok.chmod(0o755)
+            out_ok = json.loads(
+                _run(
+                    [
+                        sys.executable,
+                        str(WORKTREE_SCRIPT),
+                        "--repo",
+                        str(plain_repo),
+                        "--branch",
+                        "clove-ok",
+                        "--base",
+                        "main",
+                        "--json",
+                    ],
+                    env={**env_on, "PATH": f"{clove_ok_bin}:/usr/bin:/bin"},
+                ).stdout
+            )
+            self.assertEqual((out_ok["backend"], out_ok["fallback_reason"]), ("clove", None))
+            clone_path = Path(out_ok["path"])
+            self.assertEqual(clone_path.resolve(), clone_dest)
+            self.assertEqual(_run(["git", "-C", str(clone_path), "status", "--porcelain"]).stdout.strip(), "")
+            self.assertEqual([p.name for p in clone_path.rglob(".env*")], [])
+
             bad_branch = _run(
                 [
                     sys.executable,
@@ -341,7 +379,7 @@ class TestRestoredCoordinatorHomeGuard(unittest.TestCase):
 
     def test_status_reports_json_and_exits_nonzero_on_unsourced_code(self) -> None:
         with tempfile.TemporaryDirectory(prefix="stage2-status-") as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             home = root / "home"
             coord = home / "Code" / "coordinator"
             coord.mkdir(parents=True)
