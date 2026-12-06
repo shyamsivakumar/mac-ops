@@ -16,7 +16,12 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent
+_HERE = Path(__file__).resolve().parent
+ROOT = _HERE if (_HERE / "overnight").is_file() else _HERE.parent / "coordinator" / "overnight"
+
+
+def _coordq_path():
+    return ROOT / "coordq" if (ROOT / "coordq").is_file() else ROOT.parent / "bin" / "coordq"
 
 
 def load_runner():
@@ -40,7 +45,7 @@ def load_ticket():
 
 def load_coordq():
     """Return coordq as a module, so an eval runs the real dispatch path."""
-    path = ROOT / "coordq" if (ROOT / "coordq").is_file() else ROOT.parent / "bin" / "coordq"
+    path = _coordq_path()
     loader = importlib.machinery.SourceFileLoader("fixture_coordq", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
@@ -2153,7 +2158,7 @@ def consolidation_guard():
     gate = ticket.gate_brief("fixture/repo", {"key": "FIX"}, 1, 2,
                              "a" * 40, "main", False, False)
     import ast
-    queue_path = Path(__file__).resolve().parents[1] / "bin" / "coordq"
+    queue_path = _coordq_path()
     tree = ast.parse(queue_path.read_text())
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "gate_args")
     namespace = {"GATE_BAR": ticket.GATE_BAR, "GATE_TRUST_REPO": load_coordq().GATE_TRUST_REPO}
@@ -2240,7 +2245,7 @@ def worktree_base_ref():
     """
     import ast
     import copy
-    queue_path = Path(__file__).resolve().parents[1] / "bin" / "coordq"
+    queue_path = _coordq_path()
     tree = ast.parse(queue_path.read_text())
     function = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "worktree_base")
@@ -2636,7 +2641,7 @@ def gate_round_cap():
         # A repository the owner does not build in is not asked on the board:
         # the lane writes the round cap to its ledger and coordq status lists it.
         import importlib.machinery, importlib.util
-        loader = importlib.machinery.SourceFileLoader("coordq_status", str(Path(__file__).parents[1] / "bin" / "coordq"))
+        loader = importlib.machinery.SourceFileLoader("coordq_status", str(_coordq_path()))
         coordq = importlib.util.module_from_spec(importlib.util.spec_from_loader("coordq_status", loader))
         loader.exec_module(coordq)
         cards = len(json.loads(board.read_text())["items"])
@@ -7388,7 +7393,7 @@ def hot_file_guard():
     cfg = ticket.load_config()
     repo = "shyamsivakumar/mac-ops"
     hot = cfg["repos"][repo].get("hotFiles", [])
-    exact(("coordinator/bin/coordq" in hot, "coordinator/overnight/selftest.py" in hot), (True, True))
+    exact(("coordinator/bin/coordq" in hot, "tests/overnight_selftest_proof.py" in hot), (True, True))
     body = "\n".join([
         "## Goal and why\nFix queue.", "## Context\nQueue.",
         "## Scope and non-goals\nIn:\n- `coordinator/bin/coordq`: edit.\nOut: none.\nSize: about 10 code lines, 1 code files.",
@@ -7466,7 +7471,7 @@ EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "wo
 
 def main():
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
-    source = Path(__file__).resolve().parents[1] / "config/tickets.json"
+    source = ROOT.parent / "config/tickets.json"
     if not source.is_file():
         source = Path.home() / ".coordinator/tickets.json"
     live = json.loads(source.read_text(encoding="utf-8"))

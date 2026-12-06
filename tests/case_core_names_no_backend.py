@@ -265,7 +265,7 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
                          {"limit": 20, "runLimit": 5})
 
     def test_selftest_send_and_refill_fake_runner_reads(self):
-        text = (Path(__file__).resolve().parents[1] / "coordinator/overnight/selftest.py").read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[1] / "tests/overnight_selftest_proof.py").read_text(encoding="utf-8")
         self.assertIn("def runner_reads(read):", text)
         for name in ("def send_integrity():", "def stale_started_refill():"):
             body = text.split(name, 1)[1].split("\ndef ", 1)[0]
@@ -273,7 +273,7 @@ class RunnerEvidenceReadsTests(unittest.TestCase):
             self.assertNotIn('patch.object(lane, "t3"', body)
 
     def test_selftest_start_routing_and_stall_reply_through_the_runner(self):
-        text = (Path(__file__).resolve().parents[1] / "coordinator/overnight/selftest.py").read_text(encoding="utf-8")
+        text = (Path(__file__).resolve().parents[1] / "tests/overnight_selftest_proof.py").read_text(encoding="utf-8")
         self.assertIn("def runner_reply(reply):", text)
         for name in ("def start_routing():", "def stall():"):
             body = text.split(name, 1)[1].split("\ndef ", 1)[0]

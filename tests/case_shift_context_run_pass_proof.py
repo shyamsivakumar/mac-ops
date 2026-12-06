@@ -9,7 +9,10 @@ from unittest.mock import DEFAULT, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coordinator/overnight"))
 
 import lane_driver as lane
-from selftest import load_runner
+if __package__:
+    from .overnight_selftest_proof import load_runner
+else:
+    from overnight_selftest_proof import load_runner
 
 REPOS = ["fixture/one", "fixture/two"]
 

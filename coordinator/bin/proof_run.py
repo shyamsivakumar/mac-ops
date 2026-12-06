@@ -106,10 +106,13 @@ def _git(repo_dir, *args):
     return subprocess.check_output(["git", "-C", repo_dir, *args], stderr=subprocess.PIPE, timeout=30)
 
 
+SELFTEST_PATHS = frozenset({"coordinator/overnight/selftest.py", "tests/overnight_selftest_proof.py"})
+
+
 def test_command(path):
     if re.fullmatch(r"tests/test[^/]*\.py", path):
         return shlex.join([sys.executable, "-m", "unittest", path])
-    if path == "coordinator/overnight/selftest.py":
+    if path in SELFTEST_PATHS:
         return shlex.join([sys.executable, "coordinator/overnight/overnight", "selftest"])
     return None
 
@@ -128,7 +131,7 @@ def revert_changed_tests(repo_dir, base, head):
     tests = {path: command for path, status in paths.items()
              if status in ("A", "M", "T") and (command := test_command(path))}
     if not tests or any(not (path.startswith(("tests/", "evidence/")) or path.endswith(".md")
-                            or path == "coordinator/overnight/selftest.py") for path in paths):
+                            or path in SELFTEST_PATHS) for path in paths):
         return merge_base, revert_to_red(repo_dir, merge_base, head, list(tests))
 
     outcomes = {"red": [], "green": [], "skipped": [], "head_only": []}
@@ -144,7 +147,8 @@ def revert_changed_tests(repo_dir, base, head):
 
 
 def _test_exit(path, command, checkout, env, *, reverted=False):
-    timeout = TIMEOUT if path.startswith("tests/") else 180
+    is_selftest = path in SELFTEST_PATHS
+    timeout = 180 if is_selftest else (TIMEOUT if path.startswith("tests/") else 180)
     failed_run = "base_crash" if reverted else "head_not_green"
     try:
         code, output, timed_out = _execute(command, checkout, env, timeout=timeout)
@@ -154,7 +158,7 @@ def _test_exit(path, command, checkout, env, *, reverted=False):
         return "base_timeout" if reverted else "head_timeout"
     if code not in (0, 1):
         return failed_run
-    if path.startswith("tests/"):
+    if path.startswith("tests/") and not is_selftest:
         ran = re.search(r"^Ran ([1-9]\d*) tests? in ", output, re.M)
         skipped = re.search(r"\bskipped=(\d+)", output)
         if "unittest.loader._FailedTest" in output:
