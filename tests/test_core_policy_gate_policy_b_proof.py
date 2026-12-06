@@ -54,72 +54,74 @@ HEAD = "b" * 40
 # Pre-refactor merge base of PR #2000 (09113d7c7~1): independent reference digests
 # captured by running coordinator/bin/gate_policy.py from that commit, never from HEAD.
 PRE_REFACTOR_GATE_POLICY_SHA = "5012ddd2143ae066d11262d1dea3234bc8dae44e"
+# References re-recorded 2026-12-06 for the mac-ops cap lift (#2108): each old hash is reproduced by swapping that one
+# sentence back (tests/test_stage2_noncircular_proofs.py), so nothing else in the gate brief changed.
 GATE_BRIEF_REFERENCE_CASES: tuple[
     tuple[dict[str, object], str, int | None, int, bool, dict[str, object], int, str], ...
 ] = (
     (
         {"key": "MO"}, "shyamsivakumar/mac-ops", 10, 11, False,
         {"proof_path": "evidence/MO-10/check-proof.md", "proof_state": "missing"},
-        11980, "0c327bffc0143ee3826638c274286a75bb06598eedd8f8af823b2602f602217d",
+        12035, "78124424a3cd3928c198353e219971ca03d5ad13682dba6b638be1658b1dcc8a",
     ),
     (
         {"key": "MO"}, "shyamsivakumar/mac-ops", 10, 11, False,
         {"proof": "| fast | cmd | passed |", "proof_path": "evidence/MO-10/check-proof.md",
          "proof_state": "found", "sizes": "Computed counts: 20 lines"},
-        12262, "6cbaa19addbbf9916da41ea1b3bf32fd13f2c96e8086c458d16726e2b14bd7b2",
+        12317, "94a2ed4610898907ddf38d5edc5d0a14a2400241e78a8a47ed592eab2528d999",
     ),
     (
         {"key": "MO", "checkCountGuard": "off", "gateWritesTests": "on"}, "shyamsivakumar/mac-ops", 10, 11, False,
         {"proof": "unreadable err", "proof_path": "evidence/MO-10/check-proof.md",
          "proof_state": "unreadable", "acceptance": ["first", "second"]},
-        12462, "24817a6a350ece691965567be3f81114a78158766979960052c629b8513c2b37",
+        12517, "3a988d6f8d8129c134a56d11c499d2b80478fb4f072057ed417ee25c63869f5b",
     ),
     (
         {"key": "MO", "merge": "manual"}, "shyamsivakumar/mac-ops", 10, 11, False,
         {"manual": True, "partial": True, "prompt": True, "json_verdict": True, "base": "release"},
-        13305, "ec7bad3e413cb987886398fcca689bdb3be8729f80f033b110d84591ed2e5405",
+        13360, "136247ab30601b6c94fa4a96db6c0a1d49e41a659612a5a6cb437e2ebbebd374",
     ),
     (
         {"key": "ASC"}, "ascend/service", 12, 13, False,
         {"ascend_override": True, "partial": True},
-        11208, "db7baa1206ceedfe8f6773d7788e1535f76e4c913b506cf66a9bbf591ce32cfe",
+        11263, "df77e1abbee566fe2db302390b4b69a2365faf819d6ad259d03a191496cfe895",
     ),
     (
         {"key": "SRW"}, "shyamsivakumar/strategy-replay-workbench", 14, 15, True,
         {"partial": False, "fast_forward_main": True},
-        11423, "0399af523fd59b4def65fba39e2d3d971ff128de608c8691eccdaf854cae5cc8",
+        11478, "6df8281664105e6507cdeb874d1bd9659cc83f6c12a79c4bd7340fcb973905fc",
     ),
     (
         {"key": "FIX"}, "shyamsivakumar/unlisted-repo", 16, 17, False,
         {"fast_forward_main": True, "partial": None},
-        12772, "6111274a3ca3ab62eb94c65c5aec2ab7fcdcc56a76e9146b1b6b305b938c79bb",
+        12827, "8bf43308d324b0f0346c701c39b6524ec8b3b08c4023c74f3a08f1cce65175f6",
     ),
     (
         {"key": "FIX"}, "shyamsivakumar/unlisted-repo", None, 18, False,
         {"fast_forward_main": False},
-        10746, "ae487327f5b7d100d545cde2a8b7ae6778b7519361c49047b4dbce02eca88c08",
+        10801, "c902f03524d9183c89ccfb113cf478f1ee499c89302ff4d3a02fdcc9c3635843",
     ),
     (
         {"key": "MO"}, "shyamsivakumar/mac-ops", 19, 20, False,
         {"manual": True, "partial": False,
          "proof": "| unit | cmd | passed |", "proof_path": "evidence/MO-19/check-proof.md", "proof_state": "found"},
-        12639, "d0a64bebaa3acbf17b3af567f618e9e70630dff76a138b996383db7d8eb62f73",
+        12694, "29d9226b02c8a7b39c77036df922e8e93f0320c419c57be5f61df6919efe2d00",
     ),
     (
         {"key": "FIX"}, "shyamsivakumar/unlisted-repo", 21, 22, False,
         {"partial": True, "fast_forward_main": False, "json_verdict": True, "acceptance": ["one"]},
-        12631, "1f7010cb791d978cb665efd5e61e3beb137b4699f915911000327d891f05a573",
+        12686, "de244b3cf50030b19ca2b3f7787c7db8d0907a831903a07d61b6d01f298d961d",
     ),
     (
         {"key": "DATA"}, "shyamsivakumar/data-ops-pipeline", 23, 24, False,
         {"partial": False, "prompt": True, "sizes": "Computed counts: 5 lines"},
-        11292, "61c960ea438d61969f9824fb1ab6e72948b432ca699357b52b7ec1f6d181ff61",
+        11347, "b709ed79e606db34a352ecc99aca01cc46da3ff8e215d5a837f548a837bcc3b1",
     ),
     (
         {"key": "SRW"}, "shyamsivakumar/strategy-replay-workbench", 25, 26, True,
         {"partial": True, "fast_forward_main": False,
          "proof_path": "evidence/SRW-25/check-proof.md", "proof_state": "missing"},
-        11469, "630afbf8819c15020de809f53a8bd066b2b55b6fda3ed41b4e872e21cc180bd8",
+        11524, "35f3ad257ba405838a7b9517c166278dc8283e50fc84a5d5fc0be414e9d126c8",
     ),
 )
 
