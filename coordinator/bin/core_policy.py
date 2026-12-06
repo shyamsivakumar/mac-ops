@@ -1,9 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
+from datetime import datetime, timezone
+import fnmatch
+import glob
 import json
+import math
+import posixpath
+import random
 import re
-from typing import Any, NamedTuple
+import shlex
+import time
+from typing import Any, NamedTuple, Protocol
 
 GATE_ROUND_CAP = 3
 OPEN_FINDINGS_NONE = "Open critical or major findings: none"
@@ -139,3 +147,289 @@ def minor_only_pass(reply: str, head: str | None, provides: bool = True) -> bool
 
 def complete_pass(reply: str, head: str | None, provides: bool = True) -> bool:
     return read(reply, head, provides).complete
+
+CHECK_RECORD = re.compile(r"CHECK RECORD: ([0-9a-f]{40}) (\S[^|]*?) \| (passed|failed|not run)")
+VOTERS, AGREE, LINE_WINDOW, VOTER_WAIT_HOURS = 3, 2, 5, 2
+BLOCKING: tuple[str, ...] = ("critical", "major")
+JSON_VERDICT_ASK = (
+    "Machine-readable verdict. Before the final CHECK and VERDICT lines, post exactly one fenced json block, and only one:\n\n```json\n"
+    '{"verdict": "PASS", "findings": [{"id": "F1", "severity": "major", "bar_clause": "the bar line this finding breaks", "path": "file/that/changed.py", "line": 42, "text": "what is wrong, in one sentence", "fixed_when": "the check that proves it is fixed"}]}\n'
+    '```\n\n- "verdict" is "PASS" or "FAIL" and must match the VERDICT line.\n'
+    '- "findings" holds one entry per finding, in the order you list them in prose. Use an empty list when there are none.\n'
+    '- Every entry carries all seven keys: id, severity, bar_clause, path, line, text, fixed_when. Use "n/a" for path and null for line when a finding has no file.\n'
+    "- Follow the block with a one-line prose summary of the verdict.\n- The VERDICT line stays last, after the json block and the summary."
+)
+
+def check_record_count(report: str, head: str, names: Collection[str] | None = None) -> int:
+    records: set[str] = set()
+    for line in evidence_lines(report):
+        if line.startswith("CHECK RECORD:"):
+            row = CHECK_RECORD.fullmatch(line)
+            if not row or row.group(1) != head or row.group(3) != "passed" or (names is not None and row.group(2) not in names):
+                return 0
+            records.add(row.group(2))
+    return len(records)
+
+def voter_args(args: Mapping[str, Any], key: str, paths: Sequence[str],
+               *, voters: int = VOTERS, json_verdict_ask: str = JSON_VERDICT_ASK) -> list[dict[str, Any]]:
+    ballots: list[dict[str, Any]] = []
+    for number in range(1, voters + 1):
+        order = random.Random(f"{key}:{number}").sample(paths, len(paths))
+        ordered = "\nReview the changed files in this order: " + ", ".join(order) if order else ""
+        ballot: dict[str, Any] = {**args, "message": args["message"] + ordered + "\n" + json_verdict_ask}
+        if number > 1:
+            ballot["clientRequestId"] = "vote:" + key.removeprefix("gate:") + f":{number}"
+            ballot["title"] = f"{args['title']} vote {number}"
+        ballots.append(ballot)
+    return ballots
+
+def replied_epoch(replied_at: str | None) -> float | None:
+    return datetime.fromisoformat(replied_at.replace("Z", "+00:00")).timestamp() if replied_at else None
+
+def overdue(since: float, *, now: float | None = None, wait_hours: float = VOTER_WAIT_HOURS) -> bool:
+    return (time.time() if now is None else now) - since >= wait_hours * 3600
+
+def vote_threads(receipts: Mapping[str, Any], key: str, *, base: str | None = None) -> list[Any]:
+    prefix = "vote:" + key.removeprefix("gate:") + ":"
+    voters = [thread for name, thread in sorted(receipts.items()) if name.startswith(prefix)]
+    if base is not None:
+        current = receipts.get(key)
+        if any(name.startswith(key + ":") and ":retry:" in name and thread == current for name, thread in receipts.items()):
+            return []
+        voters = [thread for thread in dict.fromkeys(voters) if receipts.get(f"base:{thread}") == base]
+    return voters
+
+def same(a: Mapping[str, Any], b: Mapping[str, Any], *, line_window: int = LINE_WINDOW) -> bool:
+    if a["severity"] != b["severity"] or a["path"] != b["path"]:
+        return False
+    return a["line"] is b["line"] if a["line"] is None or b["line"] is None else bool(abs(a["line"] - b["line"]) <= line_window)
+
+def survivors(finding_lists: Sequence[Sequence[dict[str, Any]]], *, agree: int = AGREE,
+              line_window: int = LINE_WINDOW) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    for findings in finding_lists:
+        for finding in findings:
+            if (not any(same(finding, other, line_window=line_window) for other in kept)
+                    and sum(any(same(finding, other, line_window=line_window) for other in theirs) for theirs in finding_lists) >= agree):
+                kept.append(finding)
+    return kept
+
+def own_line(report: str, tag: str, head: str) -> str | None:
+    match = re.search(rf"(?m)^{tag}: (PASS|FAIL) {head}\s*$", report)
+    return match.group(1) if match else None
+
+def counts(report: str, outcome: str | None, head: str) -> bool:
+    return (parse_verdict(report) is not None and outcome in ("PASS", "FAIL")
+            and None not in (own_line(report, "CHECK", head), own_line(report, "PROVIDES", head)))
+
+def merge_reports(reports: Sequence[str], head: str, *, check_names: Collection[str] | None = None,
+                  agree: int = AGREE, line_window: int = LINE_WINDOW,
+                  blocking: Collection[str] = BLOCKING) -> str:
+    counted = [(r, outcome, findings) for r in reports for outcome, findings in (read_verdict(r),) if counts(r, outcome, head)]
+    if len(counted) < agree:
+        return "" if check_names is not None else (
+            f"Merged gate review of {len(reports)} reports on {head}: only {len(counted)} carried a JSON verdict block "
+            "with its own CHECK and PROVIDES lines for this head.\nVERDICT: FAIL"
+        )
+    kept = survivors([findings for _, _, findings in counted], agree=agree, line_window=line_window)
+    unparsed = sum(1 for _, outcome, findings in counted if outcome == "FAIL" and not findings)
+    mechanical = {tag: "PASS" if sum(own_line(r, tag, head) == "PASS" for r, _, _ in counted) >= agree else "FAIL"
+                  for tag in ("PROVIDES", "CHECK")}
+    failed = unparsed >= agree or "FAIL" in mechanical.values() or any(f["severity"] in blocking for f in kept)
+    lines = [f"Merged gate review of {len(counted)} reports on {head}: a finding stays when {agree} agree on file, line within {line_window} and severity."]
+    for f in kept:
+        where = f["path"] + (f":{f['line']}" if f["line"] is not None else "")
+        lines.append(f"[{f['severity']}] {where} {f['text']}".rstrip())
+    if unparsed >= agree:
+        lines.append(f"{unparsed} reports ended FAIL without a finding line the merge could read.")
+    if not failed and check_names is not None:
+        cited = [ev for r, _, _ in counted for ev in (evidence_lines(r),)
+                 if f"CHECK: PASS {head}" in ev and check_record_count(r, head, check_names)]
+        if len(cited) < agree:
+            return ""
+        lines.extend(sorted({line for reply in cited for line in reply if line.startswith("CHECK RECORD:")}))
+    lines += [f"{tag}: {mechanical[tag]} {head}" for tag in ("PROVIDES", "CHECK")]
+    lines.append(f"VERDICT: {'FAIL' if failed else 'PASS'}")
+    return "\n".join(lines)
+
+FIXED, NOT_FIXED, TOO_EARLY = "fixed", "not fixed", "too early"
+REPO_RE, EVENT_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"), re.compile(r"^[A-Za-z0-9_.:-]+$")
+SIG_RE = re.compile(r"(?im)^\s*fault\s+signature\s*:\s*(.+?)\s*$")
+
+def parse_ts(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"invalid timestamp: {value!r}")
+    try:
+        ts = float(value)
+    except (TypeError, ValueError, OverflowError):
+        p = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        ts = (p if p.tzinfo else p.replace(tzinfo=timezone.utc)).timestamp()
+    if not math.isfinite(ts):
+        raise ValueError(f"non-finite timestamp: {value!r}")
+    return ts
+def parse_ticket(value: Any) -> int | None:
+    if value is not None and (isinstance(value, bool) or not (isinstance(value, int) or (isinstance(value, str) and value.isdigit())) or int(value) <= 0):
+        raise ValueError(f"invalid ticket number: {value!r}")
+    return None if value is None else int(value)
+def parse_signature(spec: str | None) -> tuple[str, list[tuple[str, str, str]]]:
+    event: str | None = None
+    fields: list[tuple[str, str, str]] = []
+    for tok in shlex.split((spec or "").strip()):
+        op = "~=" if "~=" in tok else ("=" if "=" in tok else None)
+        if not op and event is None:
+            event = tok
+        elif op and (parts := tok.split(op, 1))[0]:
+            if parts[0] == "event" and op == "=" and event is None:
+                event = parts[1]
+            else:
+                fields.append((parts[0], op, parts[1]))
+        else:
+            raise ValueError(f"invalid signature token: {tok!r}")
+    if not event or not EVENT_RE.match(event):
+        raise ValueError(f"invalid event name in signature: {spec!r}")
+    return event, fields
+def extract_signature(body: str | None) -> tuple[str, list[tuple[str, str, str]]]:
+    if not (m := SIG_RE.search(body or "")):
+        raise ValueError("ticket body has no 'Fault signature:' line")
+    return parse_signature(m.group(1))
+def _lookup(row: Mapping[str, Any], key: str) -> Any:
+    if "." not in key:
+        return row[key] if row.get(key) is not None else (row["data"].get(key) if isinstance(row.get("data"), Mapping) else None)
+    cur: Any = row
+    for part in key.split("."):
+        cur = cur.get(part) if isinstance(cur, Mapping) else None
+    return cur
+def matches(row: Mapping[str, Any], event: str, fields: Sequence[tuple[str, str, str]]) -> bool:
+    return bool((row.get("event") or row.get("cls")) == event) and all(
+        (a := _lookup(row, k)) is not None and (v in str(a) if op == "~=" else str(a) == str(v)) for k, op, v in fields)
+
+class _PathLike(Protocol):
+    def __fspath__(self) -> str: ...
+
+def read_sources(sources: Sequence[str | _PathLike]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    bad = 0
+    for raw_src in sources:
+        src = str(raw_src)
+        norm = glob.escape(src.rstrip("/"))
+        files = sorted(glob.glob(f"{norm}/events-*.jsonl")) if src and glob.glob(f"{norm}/") else ([src] if src and glob.glob(glob.escape(src)) else [])
+        if not files:
+            errors.append(f"unreadable or empty source: {src}")
+        for path in files:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    for raw in fh:
+                        if raw.strip():
+                            try:
+                                obj = json.loads(raw)
+                                if not isinstance(obj, dict) or isinstance(obj.get("ts"), bool) or not math.isfinite(ts := float(obj["ts"])):
+                                    raise ValueError
+                                rows.append({**obj, "ts": ts})
+                            except (ValueError, KeyError, TypeError, OverflowError):
+                                bad += 1
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"{path}: {exc}")
+    return rows, bad, errors
+
+def verify_fix(event: str, fields: Sequence[tuple[str, str, str]], merged_at: Any, sources: Sequence[str | _PathLike] | None = None, now: Any = None, window_hours: float = 72.0,
+               min_window_hours: float = 12.0, max_ratio: float = 0.25, loaded: tuple[Sequence[Mapping[str, Any]], int, Sequence[str]] | None = None) -> dict[str, Any]:
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in (window_hours, min_window_hours, max_ratio)) or window_hours <= 0 or min_window_hours < 0 or window_hours < min_window_hours or not (0.0 <= max_ratio <= 1.0):
+        raise ValueError("invalid window or ratio parameters")
+    m_ts, now_ts = parse_ts(merged_at), (time.time() if now is None else parse_ts(now))
+    rows, bad, errors = (loaded[0], loaded[1], list(loaded[2])) if loaded is not None else read_sources(sources or ())
+    elapsed_h, win_s = (now_ts - m_ts) / 3600.0, window_hours * 3600.0
+    after_end = min(now_ts, m_ts + win_s)
+    after_h = max(0.0, (after_end - m_ts) / 3600.0)
+    bc = sum(1 for r in rows if m_ts - win_s <= r["ts"] < m_ts and matches(r, event, fields))
+    ac = sum(1 for r in rows if m_ts <= r["ts"] <= after_end and matches(r, event, fields))
+    br, ar = round(bc / (window_hours / 24.0), 3), (round(ac / (after_h / 24.0), 3) if after_h > 0 else 0.0)
+    verdict_val, reason = (
+        (TOO_EARLY, f"read error: {errors[0]}") if errors else
+        (TOO_EARLY, f"observed {after_h:.1f}h < min {min_window_hours:.1f}h") if after_h < min_window_hours else
+        (TOO_EARLY, "no baseline events in before/after windows") if bc == 0 and ac == 0 else
+        (NOT_FIXED, "fault rate did not drop") if bc == 0 or ac * window_hours > bc * after_h * max_ratio else (FIXED, "fault rate dropped"))
+    return {"verdict": verdict_val, "reason": reason, "event": event, "fields": [f"{k}{op}{v}" for k, op, v in fields], "merged_at": m_ts, "elapsed_hours": round(elapsed_h, 2),
+            "after_hours": round(after_h, 2), "window_hours": window_hours, "before_count": bc, "before_rate": br, "after_count": ac, "after_rate": ar, "bad_lines": bad, "read_errors": errors}
+
+def format_reopen_comment(res: Mapping[str, Any]) -> str:
+    if res.get("verdict") != NOT_FIXED:
+        raise ValueError(f"refusing to reopen on verdict {res.get('verdict')!r}")
+    if any(isinstance(res.get(k), bool) or not isinstance(res.get(k), (int, float)) for k in ("before_count", "before_rate", "after_count", "after_rate")):
+        raise ValueError("cannot reopen without numeric before/after counts and rates")
+    return (f"Post-merge fix verification: **{res['verdict']}** for `{' '.join([str(res['event']), *(str(f) for f in res.get('fields', ()))])}`.\n"
+            f"- Before ({res['window_hours']:.1f}h): {res['before_count']} ({res['before_rate']:.2f}/d)\n- After ({res.get('after_hours', res['elapsed_hours']):.1f}h): {res['after_count']} ({res['after_rate']:.2f}/d)\n- Reason: {res['reason']} (unreadable lines skipped: {res['bad_lines']})")
+
+MAC_OPS_REPO, DEFAULT_PROOF = "shyamsivakumar/mac-ops", "evidence/check-proof.md"
+MAC_OPS_MODULE_REGISTRIES: frozenset[str] = frozenset({"coordinator/PARTS.md", "policy/fr_dp.json", "scripts/design_matrix.py"})
+_NOT_IN_PATH, _FILE_END = r"(?<![A-Za-z0-9_.*~/\\-])", r"(?!\.[A-Za-z0-9])(?![A-Za-z0-9_/\\])"
+FILE_TOKEN = re.compile(_NOT_IN_PATH + r"[A-Za-z0-9_.*-]+\.(?:py|js|mjs|cjs|json|md|sh|ts|tsx|jsx|yml|yaml|cfg|toml|txt|html|css|swift)" + _FILE_END)
+DOCKERFILE_TOKEN = re.compile(_NOT_IN_PATH + r"Dockerfile(?:\.[A-Za-z0-9_-]+)?\b")
+def token_matches_any(token: str, tokens: Iterable[str]) -> bool:
+    t_norm = re.sub(r"^(?:\./)+", "", token)
+    for other in tokens:
+        o_norm = re.sub(r"^(?:\./)+", "", other)
+        if t_norm == o_norm or (not ("/" in token and "/" in other) and t_norm.rsplit("/", 1)[-1] == o_norm.rsplit("/", 1)[-1]):
+            return True
+    return False
+def evidence_dir(proof_path: str | None, *, default_proof: str = DEFAULT_PROOF) -> str:
+    return "" if not proof_path or proof_path == default_proof else posixpath.dirname(proof_path.rstrip("/"))
+def in_evidence(path: str, evidence: str | None = "") -> bool:
+    directory = (evidence or "").rstrip("/")
+    return directory.startswith("evidence/") and path.startswith(directory + "/")
+def is_test_file(name: str) -> bool:
+    return name.startswith("test_") and name.endswith(".py")
+def named_sources(changed: Iterable[str], tokens: Any = None) -> list[str]:
+    return [path for path in changed if not path.startswith(("evidence/", "tests/"))]
+def token_matches(path: str, token: str, *, match_dir: bool = False) -> bool:
+    qualified, target, base = "/" in token, token, posixpath.basename(path)
+    while target.startswith("./"):
+        target = target[2:]
+    if path == target or (not qualified and base == target) or ((qualified or match_dir) and target and path.startswith(target.rstrip("/") + "/")):
+        return True
+    if "*" in target or "?" in target:
+        pattern = target.replace("[", "[[]")
+        return fnmatch.fnmatchcase(path, pattern) or (not qualified and fnmatch.fnmatchcase(base, pattern))
+    return False
+def in_scope(path: str, tokens: Iterable[str], changed: Iterable[str] = (), evidence: str | None = "") -> tuple[bool, str]:
+    base = posixpath.basename(path)
+    if in_evidence(path, evidence):
+        return True, f"{path} is the ticket's evidence and travels with the change"
+    for token in tokens:
+        if token_matches(path, token):
+            return True, f"{path} is named by {token}"
+    if path.startswith("tests/") and is_test_file(base):
+        stem = posixpath.splitext(base)[0].removeprefix("test_")
+        for other in named_sources(changed, tokens):
+            if stem == posixpath.splitext(posixpath.basename(other))[0]:
+                return True, f"{path} tests {other}"
+    return False, ""
+def names_a_scope(tokens: Iterable[str]) -> bool:
+    return any(any(c in t for c in "*?[/") or FILE_TOKEN.fullmatch(t.rsplit("/", 1)[-1]) is not None
+               or DOCKERFILE_TOKEN.fullmatch(t.rsplit("/", 1)[-1]) is not None for t in tokens)
+def _is_coordinator_bin_module(path: Any) -> bool:
+    name = path[len("coordinator/bin/"):] if isinstance(path, str) and path.startswith("coordinator/bin/") else ""
+    return bool(name) and "/" not in name and not name.startswith(".") and name.endswith(".py")
+def evaluate_scope(files: Iterable[str], tokens: Collection[str], excluded: Collection[str] = (),
+                   evidence: str | None = "", error: str = "", *, strict: bool = True,
+                   added: Iterable[str] | None = (), repo: str | None = MAC_OPS_REPO) -> dict[str, Any]:
+    if error:
+        return {"item": "scope", "status": "fail", "required": True, "unknown": True,
+                "detail": f"the files of the pull request were not read to the end, so the scope cannot be judged: {error}"}
+    file_list = list(files)
+    if blocked := [p for p in file_list if any(token_matches(p, t, match_dir=True) for t in excluded)]:
+        return {"item": "scope", "status": "fail", "required": True, "detail": "the ticket excludes it: " + ", ".join(sorted(blocked))}
+    if not tokens or not names_a_scope(tokens):
+        return {"item": "scope", "status": "fail" if strict else "pass", "required": True,
+                "detail": ("the ticket names no file in this repository, so the scope cannot be judged: the ticket has to name the files it changes"
+                           if strict else "no excluded files changed (product repo scope reviewed by gate)")}
+    scope_set = set(file_list)
+    registry_allowed = (strict and (repo or "").lower() == MAC_OPS_REPO.lower()
+                        and any(p in scope_set and _is_coordinator_bin_module(p) and in_scope(p, tokens, file_list, evidence)[0] for p in (added or ())))
+    test_changed = ([p for p in file_list if p not in MAC_OPS_MODULE_REGISTRIES or any(token_matches(p, t) for t in tokens)]
+                    if registry_allowed else file_list)
+    if outside := [p for p in file_list if not in_scope(p, tokens, test_changed, evidence)[0] and not (registry_allowed and p in MAC_OPS_MODULE_REGISTRIES)]:
+        return {"item": "scope", "status": "fail" if strict else "pass", "required": True,
+                "detail": (("outside the ticket's stated scope: " if strict else "no excluded files changed (product repo scope reviewed by gate; additional files: ")
+                           + ", ".join(sorted(outside)) + ("" if strict else ")"))}
+    return {"item": "scope", "status": "pass", "required": True, "detail": "every changed file is inside the ticket's stated scope"}

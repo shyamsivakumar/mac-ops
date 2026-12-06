@@ -15,168 +15,24 @@ prompt text waits for the loop label: loop code cannot ride a prompt edit past
 it.
 """
 
-import subprocess
+import os
+import sys
 
-# File names, compared without case. The coordinator's agent rules, the bar,
-# the brief and the answer format the gate reads, the playbook, the reviewer
-# prompt and every skill file.
-PROMPT_FILE_NAMES = (
-    "agent-rules.md",
-    "answer_format.py",
-    "gate_bar.py",
-    "gate_policy.py",
-    "lane_briefs.py",
-    "playbook.md",
-    "code-reviewer.md",
-    "skill.md",
-)
-# Directories that hold prompt text: any path under them is prompt text.
-PROMPT_DIRS = ("skills", "prompts")
+if __package__:
+    from . import core_gh
+else:
+    _BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+    if _BIN_DIR not in sys.path: sys.path.insert(0, _BIN_DIR)
+    import core_gh
 
-
-def is_prompt_path(path):
-    """True when one changed path carries prompt, skill or playbook text."""
-    parts = [part.lower() for part in str(path or "").split("/") if part]
-    if not parts:
-        return False
-    if parts[-1] in PROMPT_FILE_NAMES:
-        return True
-    return any(part in PROMPT_DIRS for part in parts[:-1])
-
-
-def is_loop_path(path):
-    parts = [part.lower() for part in str(path or "").split("/") if part]
-    if not parts:
-        return False
-    if parts[0] == "coordinator":
-        return True
-    return parts[-1].startswith("heavy") or parts[-1] == "install_coordinator.py"
-
-
-# The three answers a changed-path read gives. UNKNOWN is a list GitHub could
-# not give, and it never reads as CLEAR: a clear answer authorizes the merge
-# the gate brief orders for an ordinary pull request.
-HOLD, CLEAR, UNKNOWN = "hold", "clear", "unknown"
-LOOP_HOLD = "loop_hold"
-
-# The branch a merge lands on when nothing retargets the pull request. A
-# retarget moves a pull request onto another base without moving its head, and
-# no head-only merge can refuse that, so the classification covers this branch
-# as well as the pull request's own base.
-DEFAULT_BASE = "main"
-
-
-def scan_diff(fetch, repo, base, head, attempts=2):
-    """HOLD, CLEAR or UNKNOWN for one head against its own base.
-
-    The reviewed base is the only base this pull request is classified
-    against. Scanning another base as well would hold ordinary code work: a
-    feature branch can carry a prompt edit the default branch does not have,
-    and a child pull request that changes only code would then read as a
-    prompt change it never made.
-    """
-    for _ in range(max(1, attempts)):
-        try:
-            paths = tree_diff(fetch, repo, base, head)
-        except (RuntimeError, ValueError, subprocess.SubprocessError):
-            continue
-        if paths is not None:
-            return prompt_scan(paths)
-    return UNKNOWN
-
-
-def entry_paths(entry):
-    """Both names of one changed file of a pull request.
-
-    A rename carries the name it left as `previous_filename`. Moving
-    `prompts/reviewer.md` to `archive/reviewer.md` removed prompt text, so
-    the name it left is prompt text too, and a read that checks only the new
-    name would let that pull request merge.
-    """
-    if not isinstance(entry, dict):
-        return []
-    return [path for path in (entry.get("filename"), entry.get("previous_filename")) if path]
-
-
-def entries_paths(entries):
-    """Every path a list of changed-file entries names, old names included."""
-    return [path for entry in entries or () for path in entry_paths(entry)]
-
-
-def page_entries(pages):
-    """The file entries of a slurped page list, or None when it is not one.
-
-    `gh api --paginate --slurp` wraps every page in a single array, so one
-    page arrives as `[[entry, ...]]` and several as `[[...], [...]]`. Reading
-    the raw paginated output instead concatenates the pages, which is not JSON
-    at all: a 101-file pull request then read as unknown on every run.
-    """
-    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
-        return None
-    return [entry for page in pages for entry in page if isinstance(entry, dict)]
-
-
-def prompt_change(paths):
-    """True when one known path list carries prompt, skill or playbook text.
-
-    A list GitHub could not give is not a path list, so it raises here rather
-    than reading as clear. Callers that may not have a list use `prompt_scan`.
-    """
-    if paths is None:
-        raise ValueError("a path list GitHub could not give is unknown, not clear; use prompt_scan")
-    return any(is_prompt_path(path) for path in paths)
-
-
-def list_is_complete(entries, changed_files):
-    """False when the changed-file list may leave a file out.
-
-    GitHub's pull-request files endpoint returns at most 3,000 files, so a
-    list shorter than the pull request's own changed-file count may have
-    dropped the one prompt file. A count that is not known is not a complete
-    list either: without it the caller cannot tell, and the safe answer for a
-    list that authorizes a merge is defer. An entry GitHub gave no name for
-    makes the list unusable too: the missing name could be the prompt file.
-    """
-    if not isinstance(changed_files, int):
-        return False
-    entries = list(entries or ())
-    if len(entries) < changed_files:
-        return False
-    return all(isinstance(entry, dict) and isinstance(entry.get("filename"), str)
-               and bool(entry["filename"]) for entry in entries)
-
-
-def prompt_scan(paths):
-    """HOLD, CLEAR or UNKNOWN for one changed-path list.
-
-    An unreadable list (None) is UNKNOWN, never CLEAR: its caller retries or
-    defers the gate, because CLEAR lets the pull request merge.
-
-    Loop code that is not prompt text decides the answer before prompt text
-    does, so a prompt edit cannot carry loop code past its release label.
-    Prompt text that lives under `coordinator/` is still prompt text: a
-    playbook, an agent rule or a reviewer prompt merges on its verdict.
-    """
-    if paths is None:
-        return UNKNOWN
-    if any(is_loop_path(path) and not is_prompt_path(path) for path in paths):
-        return LOOP_HOLD
-    return HOLD if prompt_change(paths) else CLEAR
-
-
-def one_object(value):
-    """The single object a reader's JSON helper returned, or None.
-
-    A reader may hand back the object itself or the one-row slurped list of
-    it, so both shapes read the same here.
-    """
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, list):
-        for row in value:
-            if isinstance(row, dict):
-                return row
-    return None
+PROMPT_FILE_NAMES, PROMPT_DIRS = core_gh.PROMPT_FILE_NAMES, core_gh.PROMPT_DIRS
+HOLD, CLEAR, UNKNOWN = core_gh.HOLD, core_gh.CLEAR, core_gh.UNKNOWN
+LOOP_HOLD, DEFAULT_BASE = core_gh.LOOP_HOLD, core_gh.DEFAULT_BASE
+is_prompt_path, is_loop_path = core_gh.is_prompt_path, core_gh.is_loop_path
+scan_diff, entry_paths, entries_paths = core_gh.scan_diff, core_gh.entry_paths, core_gh.entries_paths
+page_entries, prompt_change = core_gh.page_entries, core_gh.prompt_change
+list_is_complete, prompt_scan, one_object = core_gh.list_is_complete, core_gh.prompt_scan, core_gh.one_object
+core_gh._tree_diff = lambda fetch, repo, base, head: tree_diff(fetch, repo, base, head)
 
 
 def tree_entries(tree, prefix=""):

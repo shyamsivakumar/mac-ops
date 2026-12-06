@@ -208,3 +208,102 @@ def proof_section(state: str, text: str | None, path: str) -> str:
                 "confirmed absence: say so in one line, and treat the checks as unproven.")
     return (f"Proof file: this pull request carries none at `{path}`. Say so in one line; "
             "a missing proof file alone does not block.")
+
+
+PROMPT_FILE_NAMES: tuple[str, ...] = (
+    "agent-rules.md", "answer_format.py", "gate_bar.py", "gate_policy.py",
+    "lane_briefs.py", "playbook.md", "code-reviewer.md", "skill.md",
+)
+PROMPT_DIRS: tuple[str, ...] = ("skills", "prompts")
+HOLD: str = "hold"
+CLEAR: str = "clear"
+UNKNOWN: str = "unknown"
+LOOP_HOLD: str = "loop_hold"
+DEFAULT_BASE: str = "main"
+_tree_diff: Callable[[Callable[[str], Any], str, str, str], Iterable[Any] | None] | None = None
+
+
+def is_prompt_path(path: Any) -> bool:
+    parts = [part.lower() for part in str(path or "").split("/") if part]
+    if not parts:
+        return False
+    return parts[-1] in PROMPT_FILE_NAMES or any(part in PROMPT_DIRS for part in parts[:-1])
+
+
+def is_loop_path(path: Any) -> bool:
+    parts = [part.lower() for part in str(path or "").split("/") if part]
+    if not parts:
+        return False
+    return parts[0] == "coordinator" or parts[-1].startswith("heavy") or parts[-1] == "install_coordinator.py"
+
+
+def scan_diff(
+    fetch: Callable[[str], Any],
+    repo: str,
+    base: str,
+    head: str,
+    attempts: int = 2,
+    *,
+    diff_fn: Callable[[Callable[[str], Any], str, str, str], Iterable[Any] | None] | None = None,
+) -> str:
+    differ = _tree_diff if diff_fn is None else diff_fn
+    if differ is None:
+        return UNKNOWN
+    for _ in range(max(1, attempts)):
+        try:
+            paths = differ(fetch, repo, base, head)
+        except (RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+        if paths is not None:
+            return prompt_scan(paths)
+    return UNKNOWN
+
+
+def entry_paths(entry: Any) -> list[str]:
+    if not isinstance(entry, dict):
+        return []
+    return [cast(str, path) for path in (entry.get("filename"), entry.get("previous_filename")) if path]
+
+
+def entries_paths(entries: Iterable[Any] | None) -> list[str]:
+    return [path for entry in entries or () for path in entry_paths(entry)]
+
+
+def page_entries(pages: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        return None
+    return [cast(dict[str, Any], entry) for page in pages for entry in page if isinstance(entry, dict)]
+
+
+def prompt_change(paths: Iterable[Any] | None) -> bool:
+    if paths is None:
+        raise ValueError("a path list GitHub could not give is unknown, not clear; use prompt_scan")
+    return any(is_prompt_path(path) for path in paths)
+
+
+def list_is_complete(entries: Iterable[Any] | None, changed_files: Any) -> bool:
+    if not isinstance(changed_files, int):
+        return False
+    items = list(entries or ())
+    if len(items) < changed_files:
+        return False
+    return all(isinstance(e, dict) and isinstance(e.get("filename"), str) and bool(e["filename"]) for e in items)
+
+
+def prompt_scan(paths: Iterable[Any] | None) -> str:
+    if paths is None:
+        return UNKNOWN
+    if any(is_loop_path(path) and not is_prompt_path(path) for path in paths):
+        return LOOP_HOLD
+    return HOLD if prompt_change(paths) else CLEAR
+
+
+def one_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value)
+    if isinstance(value, list):
+        for row in value:
+            if isinstance(row, dict):
+                return cast(dict[str, Any], row)
+    return None
+

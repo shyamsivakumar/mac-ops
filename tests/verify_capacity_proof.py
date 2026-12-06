@@ -2,16 +2,20 @@
 """Explore bounded capacity inputs against the real decision function."""
 import argparse
 import ast
-import itertools
 import dataclasses
-import heavy
+import itertools
 import json
-from types import SimpleNamespace
 from pathlib import Path
 import runpy
+import sys
+from types import SimpleNamespace
 
 GIB = 1024 ** 3
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import heavy
 
 
 def base_reading(now=1000):
@@ -181,10 +185,10 @@ def explore_local_board(module, cfg):
         reading = dataclasses.replace(sample, captured_monotonic=now)
         result = tick(helper, reading, compressor, cfg, "100")
         assert board["limit"] == 7, result
-        for reading in (None, dataclasses.replace(reading, captured_monotonic=now - 30),
-                        dataclasses.replace(reading, free_percent=None)):
+        for invalid_reading in (None, dataclasses.replace(reading, captured_monotonic=now - 30),
+                                dataclasses.replace(reading, free_percent=None)):
             board["limit"] = 0
-            result = tick(helper, reading, compressor, cfg, "100")
+            result = tick(helper, invalid_reading, compressor, cfg, "100")
             assert board["limit"] == 0, result
             cases += 1
         board.update(limit=7, active=[{"id": "fixture/" + str(n), "stage": "working"} for n in range(6)])
