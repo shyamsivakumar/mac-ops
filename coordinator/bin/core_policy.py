@@ -5,6 +5,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapp
 from datetime import datetime, timezone
 import fnmatch
 import glob
+import hashlib
 import json
 import math
 import posixpath
@@ -741,3 +742,96 @@ def score_findings(report: str, call: Callable[[str], str | None], *, keep_at: i
         return original, []
     titles = [(str(f["text"]).splitlines() or [""])[0][:160] for f in dropped]
     return "Second pass scored these below the merge bar and dropped them:\n" + "\n".join(f"- dropped: {t}" for t in titles) + "\n\n" + report, titles
+
+LANE_REPOS: tuple[str, ...] = ("shyamsivakumar/mac-ops", "shyamsivakumar/strategy-replay-workbench", "shyamsivakumar/fantasy-football-toolkit", "shyamsivakumar/catalouge")
+PERSONAL_OWNER, ASCEND_PARTS = "shyamsivakumar", ("action-underwriting-hub", "ascend-mcp", "data-ops", "/dbt", "/omni")
+NO_LATER_MERGE = " This thread never merges this pull request later, whoever asks, and reports the request instead."
+ACCEPTANCE_ASK = "Check every Acceptance item of the ticket on head {head}. Before the final CHECK and VERDICT lines, write one line per item as `ACCEPTANCE <n>: met | <evidence on head>` or `ACCEPTANCE <n>: unmet | <what is missing>`. A zero-witness proof (0 matched cases, 0 replayed records, 0 tests executed, or an empty sample) counts as unmet. An unmet item is a Major finding with `VERDICT: FAIL` unless the pull request is a declared partial that names the item under `## Left for later`."
+PARTIAL_MARKER_ASK = " When the title or body calls the work partial, or `## Left for later` names ticket scope this diff does not deliver, and the body lacks the exact line `Partial: yes`, report a Major finding that tells the builder to add the line `Partial: yes`. If a partial PR body contains any GitHub auto-closing keyword (`Closes #N`, `Fixes #N`, `Resolves #N`), report a Major finding (`VERDICT: FAIL`) telling the builder to replace it with `Refs #N`."
+PARTIAL_ASK = "This pull request is partial: its body has `Partial: yes` and lists the rest under `## Left for later`. Work listed there is no finding; anything missing that the list does not name is. The delivered part must be complete, safe and proven on its own. Nothing closes the issue. If the PR body uses any GitHub auto-closing keyword (`Closes #N`, `Fixes #N`, `Resolves #N`), report a Major finding (`VERDICT: FAIL`) telling the builder to replace it with `Refs #N`."
+PARTIAL_PROVIDES = "Verify only the Provides claims the delivered part makes on head {head}; a claim the left work delivers is not checked. Include the exact line `PROVIDES: PASS {head}` before the final CHECK and VERDICT lines whenever every claim of the delivered part holds, and `PROVIDES: FAIL {head}` with `VERDICT: FAIL` when one does not. A PASS reply without the PROVIDES line is read as no verdict."
+PROMPT_SCOPE, SHYAM_REVIEW_LABEL, SHYAM_REVIEW_HOLD = " This pull request's task is prompt, skill or playbook text.", "merge:shyam-review", "shyam review hold"
+ANSWER_FORMAT = "When a turn ends by asking Shyam a question, put the question on one line, then 2 to 4 options as lines `1. <option>`, `2. <option>` and so on, and end with the line `(Recommended: <option text word for word>)`."
+GATE_REVIEW_RULES = (
+    "Type: review gate · finish in 4 minutes.\nCheck out nothing. Do NOT rerun the suite.\nRe-read prior gate findings and say whether each is resolved.\n"
+    "Tag findings critical, major, minor with file:line. Runtime changes outside the task, unrelated test weakening, circular proof and workflow files are major; secrets are critical.\n"
+    "List any test, selftest or fixture lines the PR deletes; a PR that removes test or selftest lines to satisfy a scope or size rule is a major finding. Exception (deletion-only PRs): a PR whose diff only deletes files plus at most 150 changed lines in kept files for import, route, link and config unwiring is exempt from the 150-line and 3-file caps and may delete tests, fixtures and proofs that ONLY exercise deleted modules when it shows (a) a git grep / import walk with no kept caller of any deleted path, (b) `timeout 900 bash scripts/check.sh` / repo check CHECK: PASS on head (with pinned dashboard case where applicable), and (c) Bot 1 and parity proofs still pass where applicable; deleting any test that covers kept code is still a major finding."
+)
+MAC_OPS_SIZE_BAR = "The strict cap for `mac-ops` is 300 counted lines and 3 code files (Shyam, 2026-12-02). Count new lines only. Lines moved between files are free."
+PROOF_FOUND, PROOF_MISSING, PROOF_UNREADABLE = "found", "missing", "unreadable"
+def check_records_required(repo: str, settings: Mapping[str, Any]) -> bool:
+    return repo == MAC_OPS_REPO and settings.get("checkCountGuard") != "off"
+def gate_verdict(report: str, head: str | None = None, *, check_names: Collection[str] | None = None) -> str | None:
+    outcome = verdict(report)
+    return None if (outcome == "PASS" and head is not None and (f"CHECK: PASS {head}" not in evidence_lines(report) or not check_record_count(report, head, check_names))) else outcome
+def report_for_builder(report: str) -> str:
+    if (data := parse_verdict(report)) is None:
+        return report
+    return report + "\n\nFindings from the verdict block:\n" + "\n".join(f"[{f.get('severity', '')}] {f.get('path', '')}:{f.get('line', '')} {f.get('text', '')} (fixed when: {f.get('fixed_when', '')})" for f in data["findings"])
+def brief_base(message: str, head: str) -> str | None:
+    return found.group(1) if (found := re.search(rf"git diff origin/(\S+?)\.\.\.{re.escape(head)}", message)) else None
+def has_shyam_review_label(labels: Iterable[Any] | None) -> bool:
+    return any((label.get("name") if isinstance(label, dict) else label) == SHYAM_REVIEW_LABEL for label in (labels or ()))
+def merge_mode(repo: str, settings: Mapping[str, Any], ascend: bool | None = None, manual: bool = False,
+               *, merge_repos: Collection[str] = (), personal_owner: str = PERSONAL_OWNER, ascend_parts: Iterable[str] = ASCEND_PARTS) -> str:
+    if ascend is None:
+        ascend = bool(settings.get("ascend", False) or repo.split("/")[0] != personal_owner or any(part in repo for part in ascend_parts))
+    return "manual" if (settings.get("merge") == "manual" or manual) else "ascend" if ascend else ("lane" if repo in merge_repos else "reviewer")
+def manual_gate_ending() -> str:
+    return "Do not merge or close; Shyam merges passed PRs himself." + NO_LATER_MERGE
+def gate_writes_tests(repo: str, settings: Mapping[str, Any]) -> bool:
+    return repo == MAC_OPS_REPO and settings.get("gateWritesTests") == "on"
+def gate_brief_prefix(json_verdict: bool = False, *, gate_bar: str = GATE_BAR, answer_format: str = ANSWER_FORMAT) -> str:
+    parts = [GATE_REVIEW_RULES, gate_bar, MAC_OPS_SIZE_BAR, answer_format, "Never call emp. Never print secrets."]
+    return "\n".join([*parts, JSON_VERDICT_ASK] if json_verdict else parts)
+def gate_brief_prefix_sha(json_verdict: bool = False, *, gate_bar: str = GATE_BAR, answer_format: str = ANSWER_FORMAT) -> str:
+    return hashlib.sha256(gate_brief_prefix(json_verdict=json_verdict, gate_bar=gate_bar, answer_format=answer_format).encode()).hexdigest()
+def brief_merger(message: str, *, gate_bar: str = GATE_BAR, answer_format: str = ANSWER_FORMAT) -> str:
+    if any(" trusted operator command is `gh pr merge " in line for line in evidence_lines(message)):
+        return "reviewer-merges"
+    if any(message.startswith(gate_brief_prefix(json_verdict=v, gate_bar=gate_bar, answer_format=answer_format) + "\n\nMerge owner: trusted launcher\n") for v in (False, True)):
+        return "launcher-merges"
+    return "reviewer-merges" if re.search(r"(?m)^If and only if CHECK and VERDICT are PASS on .+, run `gh pr merge ", message) else "lane-merges"
+def _proof_section(state: str, text: str | None, path: str | None) -> str:
+    if state == PROOF_FOUND:
+        return f"Proof file `{path}` at this head:\n\n```\n{(text or '').strip()}\n```\n\nRead it before the diff. Every check it lists must be `passed`; a `failed` or `not run` check is a finding. It names the commit it checked: confirm that commit is this head or an ancestor of it, and that the diff between them only adds the proof file."
+    if state == PROOF_UNREADABLE:
+        return f"Proof file `{path}` could not be read ({text}). That is a failed read, not a confirmed absence: say so in one line, and treat the checks as unproven."
+    return f"Proof file: this pull request carries none at `{path}`. Say so in one line; a missing proof file alone does not block."
+def build_gate_brief(settings: Mapping[str, Any], repo: str, issue: int | str | None, number: int | str, head: str, publisher: Any,
+                     base: str = "main", fast_forward_main: bool = True, ascend_override: bool | None = None, proof: str | None = None,
+                     proof_path: str | None = None, proof_state: str | None = None, prompt: bool = False, json_verdict: bool = False,
+                     partial: bool | None = None, sizes: str | None = None, manual: bool = False, acceptance: Iterable[str] | None = None,
+                     *, merge_repos: Collection[str] = (), personal_owner: str = PERSONAL_OWNER, ascend_parts: Iterable[str] = ASCEND_PARTS,
+                     answer_format: str = ANSWER_FORMAT, gate_bar: str = GATE_BAR, proof_section: Callable[[str, str | None, str | None], str] | None = None,
+                     proof_missing: str = PROOF_MISSING) -> str:
+    mode = merge_mode(repo, settings, ascend_override, manual=manual, merge_repos=merge_repos, personal_owner=personal_owner, ascend_parts=ascend_parts)
+    lane = mode == "lane"
+    merge = ((("Do not merge or fast-forward main: the lane does both on your verdict. Nothing closes the issue." if partial is not None else "Do not merge, close the issue or fast-forward main: the lane does all three on your verdict.") + NO_LATER_MERGE) if lane
+             else "Ascend repo: do not merge; stop at the verdict." if mode == "ascend"
+             else "Do not merge, close or fast-forward main. The launcher owns the merge." + NO_LATER_MERGE + f" The following landing checklist belongs to the launcher and trusted operators only. After CHECK, PROVIDES and VERDICT pass and GitHub checks are green, the launcher pins the squash merge to {head} with the same head check as `--match-head-commit {head}`. The launcher must report the merge commit or refusal.")
+    provides_ask = (PARTIAL_ASK + " " + PARTIAL_PROVIDES.format(head=head)) if partial else f"Verify every Provides claim from the ticket on head {head}. A ticket with no Provides section has no claims, so it passes this check trivially. Include the exact line `PROVIDES: PASS {head}` before the final CHECK and VERDICT lines whenever every claim holds, and `PROVIDES: FAIL {head}` with `VERDICT: FAIL` when one does not. A PASS reply without the PROVIDES line is read as no verdict."
+    fast_forward = "" if mode == "ascend" or lane or not fast_forward_main else " Only when that merge produced a merge commit, fast-forward this repository's local main to origin/main and never force: find the worktree that has main checked out in `git worktree list` and run `git fetch origin` then `git merge --ff-only origin/main` there; when no worktree has main checked out, run `git fetch origin main:main`. Report `git rev-parse main origin/main` (one hash twice) or the exact refusal. Fast-forward no other repository."
+    close = ("" if lane else " Ascend repo: do not close the issue." if mode == "ascend" else
+             f" Only when that merge produced a merge commit, verify every Provides claim from the ticket on that merge commit and report the commit SHA, evidence and result for each claim. If any Provides claim is false, missing or unverified, close nothing and report the refusal. Before the close, run the close checklist: `python3 coordinator/bin/close_check.py --repo {repo} --pr {number}" + (f" --issue {issue}" if issue is not None else "") + '` (the coordinator\'s mac-ops checkout holds it). If it ends `RESULT: FAIL`, send the work back to the builder with the failing item it names, close nothing, and report the refusal. ' + f'Only after every Provides claim passes on the merge commit and the checklist passes, close the ticket: run `gh issue close {issue} -R {repo} --comment "VERDICT: PASS. Merged via #{number} (<merge commit sha>)."` with <merge commit sha> the merge commit you reported, or read it with `gh pr view {number} -R {repo} --json mergeCommit --jq .mergeCommit.oid` when the merge output did not give it. On VERDICT: FAIL, or when the merge did not happen, close nothing.')
+    if partial is not None and close and mode != "ascend":
+        close = " Close nothing: this pull request is partial, so the issue stays open."
+    if issue is None:
+        close = " No ticket is associated with this PR; close no issue."
+    check = f"Confirm srw/agent-check success on {head} using gh api repos/{repo}/commits/{head}/statuses." if publisher else f"Confirm the exact PR-body line `Builder check: PASS {head}`."
+    task = f"https://github.com/{repo}/issues/{issue}" if issue is not None else f"https://github.com/{repo}/pull/{number}"
+    label, source = (f"{settings['key']}-{issue}" if issue is not None else f"{settings['key']} PR"), ("ticket" if issue is not None else "PR description")
+    receipt_state = proof_state or (PROOF_FOUND if proof else proof_missing)
+    proof_text = (_proof_section if proof_section is None else proof_section)(receipt_state, proof, proof_path)
+    if check_records_required(repo, settings):
+        proof_text = f"Proof file: this pull request carries none at `{proof_path}`. The gate must retry." if receipt_state == proof_missing else proof_text.replace("only adds the proof file", "only adds or refreshes the proof file")
+        check += f"\nBefore reviewing the diff or giving a verdict, read the proof file's check rows and run `gh pr view {number} -R {repo} --json headRefOid,statusCheckRollup`. Confirm both are for {head}. Confirm the receipt records a clean passing run. Use `git merge-base --is-ancestor` and `git diff --name-only <checked commit> <PR head>` to verify its scope. If the receipt names an ancestor, the only changed file may be the receipt itself. An empty rollup is unverified. If either source cannot be read or lists zero checks, report the gap and leave out the CHECK, PROVIDES and VERDICT lines and the JSON verdict so the gate can retry. The retry instruction overrides the reply format below. Object only to objective gaps such as later file changes, a required output without evidence, or a failed, skipped or pending check. When all checks pass, keep the check findings list empty. Before CHECK: PASS, cite a passed receipt row on its own line as `CHECK RECORD: {head} <check name> | passed`. Use the receipt's exact check name. A PASS without that record is discarded."
+    if sizes:
+        proof_text += "\n" + sizes
+    writes_tests = gate_writes_tests(repo, settings)
+    prefix = gate_brief_prefix(json_verdict=json_verdict or writes_tests, gate_bar=gate_bar, answer_format=answer_format)
+    if writes_tests:
+        prefix += "\n\nAdd a `Failing test:` line to every Major finding with the path and exact command. Use one new `tests/test_*.py` module with an assertion that fails on the reviewed head. Use `python3 -m unittest tests.test_name` with the module name matching the file. Keep the test self-contained and use fixtures or mocks for subprocesses, host files and network calls. In the JSON finding, set `failing_test` to an object with `path`, `content` and `command` strings. Put the file content only in that JSON field. When you cannot write one, say `Failing test: none (<why>)` and use `none (<why>)` as the JSON field. The harness runs the test. Keep the severity even when there is no test."
+    acceptance_ask = "" if issue is None else ("\n" + ACCEPTANCE_ASK.format(head=head) + (PARTIAL_MARKER_ASK if partial is False else "") + " " + ("The ticket's Acceptance items:\n" + "\n".join(f"{n}. {item}" for n, item in enumerate(acceptance, 1)) if acceptance else "Number the items in the order the ticket lists them."))
+    tail = f"{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}\nTask: {task}\nRead the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.\n{check}\n{proof_text}\nReconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.\n{manual_gate_ending() if mode == 'manual' else merge + fast_forward + close} {provides_ask}{acceptance_ask}"
+    return prefix + "\n\n" + ("Merge owner: trusted launcher\n" if mode == "reviewer" else "") + tail
