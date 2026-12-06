@@ -25,6 +25,7 @@ ADDITIONAL_FILES = {
     "Schedule": ("coordinator/bin/coordstart", "coordinator/bin/core_gh.py", "coordinator/bin/core_gh_cli.py", "coordinator/bin/gh_gateway.py",
                  "coordinator/bin/gh_isolation.py", "coordinator/bin/hourly_selftest.py",
                  "coordinator/overnight/README.md"),
+    "Stall": ("coordinator/bin/core_stall.py",),
 }
 ADDITIONAL_STATE = {
     "Cards": ("run/mute-state.json",),
