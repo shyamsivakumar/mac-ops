@@ -51,6 +51,77 @@ DIRECT_FUNCTIONS = (
 )
 BACKEND_RE = re.compile(r"(?i)\b(?:amp|t3|claude|codex|orb|pi)\b")
 HEAD = "b" * 40
+# Pre-refactor merge base of PR #2000 (09113d7c7~1): independent reference digests
+# captured by running coordinator/bin/gate_policy.py from that commit, never from HEAD.
+PRE_REFACTOR_GATE_POLICY_SHA = "5012ddd2143ae066d11262d1dea3234bc8dae44e"
+GATE_BRIEF_REFERENCE_CASES: tuple[
+    tuple[dict[str, object], str, int | None, int, bool, dict[str, object], int, str], ...
+] = (
+    (
+        {"key": "MO"}, "shyamsivakumar/mac-ops", 10, 11, False,
+        {"proof_path": "evidence/MO-10/check-proof.md", "proof_state": "missing"},
+        11980, "0c327bffc0143ee3826638c274286a75bb06598eedd8f8af823b2602f602217d",
+    ),
+    (
+        {"key": "MO"}, "shyamsivakumar/mac-ops", 10, 11, False,
+        {"proof": "| fast | cmd | passed |", "proof_path": "evidence/MO-10/check-proof.md",
+         "proof_state": "found", "sizes": "Computed counts: 20 lines"},
+        12262, "6cbaa19addbbf9916da41ea1b3bf32fd13f2c96e8086c458d16726e2b14bd7b2",
+    ),
+    (
+        {"key": "MO", "checkCountGuard": "off", "gateWritesTests": "on"}, "shyamsivakumar/mac-ops", 10, 11, False,
+        {"proof": "unreadable err", "proof_path": "evidence/MO-10/check-proof.md",
+         "proof_state": "unreadable", "acceptance": ["first", "second"]},
+        12462, "24817a6a350ece691965567be3f81114a78158766979960052c629b8513c2b37",
+    ),
+    (
+        {"key": "MO", "merge": "manual"}, "shyamsivakumar/mac-ops", 10, 11, False,
+        {"manual": True, "partial": True, "prompt": True, "json_verdict": True, "base": "release"},
+        13305, "ec7bad3e413cb987886398fcca689bdb3be8729f80f033b110d84591ed2e5405",
+    ),
+    (
+        {"key": "ASC"}, "ascend/service", 12, 13, False,
+        {"ascend_override": True, "partial": True},
+        11208, "db7baa1206ceedfe8f6773d7788e1535f76e4c913b506cf66a9bbf591ce32cfe",
+    ),
+    (
+        {"key": "SRW"}, "shyamsivakumar/strategy-replay-workbench", 14, 15, True,
+        {"partial": False, "fast_forward_main": True},
+        11423, "0399af523fd59b4def65fba39e2d3d971ff128de608c8691eccdaf854cae5cc8",
+    ),
+    (
+        {"key": "FIX"}, "shyamsivakumar/unlisted-repo", 16, 17, False,
+        {"fast_forward_main": True, "partial": None},
+        12772, "6111274a3ca3ab62eb94c65c5aec2ab7fcdcc56a76e9146b1b6b305b938c79bb",
+    ),
+    (
+        {"key": "FIX"}, "shyamsivakumar/unlisted-repo", None, 18, False,
+        {"fast_forward_main": False},
+        10746, "ae487327f5b7d100d545cde2a8b7ae6778b7519361c49047b4dbce02eca88c08",
+    ),
+    (
+        {"key": "MO"}, "shyamsivakumar/mac-ops", 19, 20, False,
+        {"manual": True, "partial": False,
+         "proof": "| unit | cmd | passed |", "proof_path": "evidence/MO-19/check-proof.md", "proof_state": "found"},
+        12639, "d0a64bebaa3acbf17b3af567f618e9e70630dff76a138b996383db7d8eb62f73",
+    ),
+    (
+        {"key": "FIX"}, "shyamsivakumar/unlisted-repo", 21, 22, False,
+        {"partial": True, "fast_forward_main": False, "json_verdict": True, "acceptance": ["one"]},
+        12631, "1f7010cb791d978cb665efd5e61e3beb137b4699f915911000327d891f05a573",
+    ),
+    (
+        {"key": "DATA"}, "shyamsivakumar/data-ops-pipeline", 23, 24, False,
+        {"partial": False, "prompt": True, "sizes": "Computed counts: 5 lines"},
+        11292, "61c960ea438d61969f9824fb1ab6e72948b432ca699357b52b7ec1f6d181ff61",
+    ),
+    (
+        {"key": "SRW"}, "shyamsivakumar/strategy-replay-workbench", 25, 26, True,
+        {"partial": True, "fast_forward_main": False,
+         "proof_path": "evidence/SRW-25/check-proof.md", "proof_state": "missing"},
+        11469, "630afbf8819c15020de809f53a8bd066b2b55b6fda3ed41b4e872e21cc180bd8",
+    ),
+)
 
 
 class CorePolicyGatePolicyBDelegationAndPurityProof(unittest.TestCase):
@@ -303,35 +374,10 @@ class CorePolicyGatePolicyBBehaviorAndParityProof(unittest.TestCase):
         self.assertEqual(core_policy.brief_merger("plain lane brief"), "lane-merges")
 
     def test_build_gate_brief_byte_parity_across_modes_and_options(self) -> None:
-        cases: list[tuple[dict[str, object], str, int | None, int, bool, dict[str, object]]] = [
-            ({"key": "MO"}, "shyamsivakumar/mac-ops", 10, 11, False, {
-                "proof_path": "evidence/MO-10/check-proof.md", "proof_state": "missing",
-            }),
-            ({"key": "MO"}, "shyamsivakumar/mac-ops", 10, 11, False, {
-                "proof": "| fast | cmd | passed |", "proof_path": "evidence/MO-10/check-proof.md",
-                "proof_state": "found", "sizes": "Computed counts: 20 lines",
-            }),
-            ({"key": "MO", "checkCountGuard": "off", "gateWritesTests": "on"}, "shyamsivakumar/mac-ops", 10, 11, False, {
-                "proof": "unreadable err", "proof_path": "evidence/MO-10/check-proof.md",
-                "proof_state": "unreadable", "acceptance": ["first", "second"],
-            }),
-            ({"key": "MO", "merge": "manual"}, "shyamsivakumar/mac-ops", 10, 11, False, {
-                "manual": True, "partial": True, "prompt": True, "json_verdict": True, "base": "release",
-            }),
-            ({"key": "ASC"}, "ascend/service", 12, 13, False, {
-                "ascend_override": True, "partial": True,
-            }),
-            ({"key": "SRW"}, "shyamsivakumar/strategy-replay-workbench", 14, 15, True, {
-                "partial": False, "fast_forward_main": True,
-            }),
-            ({"key": "FIX"}, "shyamsivakumar/unlisted-repo", 16, 17, False, {
-                "fast_forward_main": True, "partial": None,
-            }),
-            ({"key": "FIX"}, "shyamsivakumar/unlisted-repo", None, 18, False, {
-                "fast_forward_main": False,
-            }),
-        ]
-        for idx, (settings, repo, issue, number, publisher, kwargs) in enumerate(cases):
+        self.assertEqual(len(GATE_BRIEF_REFERENCE_CASES), 12)
+        for idx, (settings, repo, issue, number, publisher, kwargs, expected_len, expected_sha256) in enumerate(
+            GATE_BRIEF_REFERENCE_CASES
+        ):
             with self.subTest(case=idx, repo=repo):
                 from_gate = gate_policy.build_gate_brief(settings, repo, issue, number, HEAD, publisher, **kwargs)
                 from_core = core_policy.build_gate_brief(
@@ -340,6 +386,11 @@ class CorePolicyGatePolicyBBehaviorAndParityProof(unittest.TestCase):
                     **kwargs,
                 )
                 self.assertEqual(from_core, from_gate)
+                gate_bytes = from_gate.encode("utf-8")
+                core_bytes = from_core.encode("utf-8")
+                self.assertEqual(len(gate_bytes), expected_len)
+                self.assertEqual(hashlib.sha256(gate_bytes).hexdigest(), expected_sha256)
+                self.assertEqual(hashlib.sha256(core_bytes).hexdigest(), expected_sha256)
 
         # Spot-check key branch outputs
         missing_mo = core_policy.build_gate_brief(
