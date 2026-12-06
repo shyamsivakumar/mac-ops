@@ -635,12 +635,15 @@ class V2TickFailurePathsTests(unittest.TestCase):
             self.assertIn(f"merge-hold:{REPO_AT}#40", card_ids)
             self.assertIn(f"close-failed:{REPO_AT}#403", card_ids)
 
-            # CLI returns exit 1 when a live action fails (e.g. malformed board file)
+            # CLI returns exit 1 when a live action fails (e.g. malformed board file; isolated journal needs no gh/t3 calls)
+            j_cli = _write_jsonl(Path(td) / "cli_fail.jsonl", [
+                {"v": 1, "ts": now, "event": "merge_held", "actor": "lane", "repo": REPO_AT, "pr": 49, "head": HEAD_1, "data": {"reason": "manual"}},
+            ])
             bad_dec = Path(td) / "corrupt.json"
             bad_dec.write_text("{corrupt", encoding="utf-8")
             out_buf = io.StringIO()
             with contextlib.redirect_stdout(out_buf):
-                rc = tick.main(["--json", "--journal", str(jfile), "--decisions", str(bad_dec), "--owner-board", str(own_file), "--now", str(now + 10)])
+                rc = tick.main(["--json", "--journal", str(j_cli), "--decisions", str(bad_dec), "--owner-board", str(own_file), "--now", str(now + 10)])
             self.assertEqual(rc, 1)
             payload = json.loads(out_buf.getvalue())
             self.assertGreater(payload["failed"], 0)
