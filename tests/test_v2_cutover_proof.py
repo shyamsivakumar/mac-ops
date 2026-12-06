@@ -857,12 +857,30 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
             self.assertEqual(v2_plist.read_bytes(), orig_bytes)
 
         # 3. Receipt write failure after successful reinstall reload restores original plist and reloads v2 tick.
+        # Also verify launchd actually reloaded the restored 60s StartInterval (not just file bytes).
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-reinstall-receipt-") as td:
             home = Path(td).resolve()
+            bootstrapped: dict[str, dict] = {}
             fake = FakeLaunchd()
+            orig_run_subprocess = fake.run_subprocess
+
+            def tracking_run(real_run):
+                base = orig_run_subprocess(real_run)
+
+                def wrapped(argv, *args, **kwargs):
+                    res = base(argv, *args, **kwargs)
+                    if argv and Path(argv[0]).name == "launchctl" and len(argv) >= 4 and argv[1] == "bootstrap":
+                        parsed = plistlib.loads(Path(argv[3]).read_bytes())
+                        bootstrapped[parsed["Label"]] = parsed
+                    return res
+
+                return wrapped
+
+            fake.run_subprocess = tracking_run  # type: ignore[method-assign]
             with _fake_real_home_stack(home, fake):
                 with contextlib.redirect_stdout(io.StringIO()):
                     install_coordinator.install_v2(ROOT, False, home, interval=60)
+            self.assertEqual(bootstrapped[install_coordinator.V2_TICK_JOB]["StartInterval"], 60)
             v2_plist = home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist"
             orig_bytes = v2_plist.read_bytes()
             receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
@@ -880,6 +898,7 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
                         install_coordinator.install_v2(ROOT, False, home, interval=120)
             self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
             self.assertEqual(v2_plist.read_bytes(), orig_bytes)
+            self.assertEqual(bootstrapped[install_coordinator.V2_TICK_JOB]["StartInterval"], 60)
 
         # 4. First-time install failing on receipt write AFTER bootstrapping v2 tick unloads v2 and restores legacy jobs.
         with tempfile.TemporaryDirectory(prefix="mac-ops-v2-fresh-receipt-") as td:
@@ -995,6 +1014,149 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
             self.assertEqual(fake.loaded, set(old_labels))
             self.assertTrue(all(p.is_file() for p in planted))
             self.assertNotIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+
+    def test_selfreview_timeout_missing_plist_external_v2_release_wait_and_revive_rollback(self) -> None:
+        # 1. Accepted legacy bootout followed by release timeout records rollback and reconciles or surfaces incomplete.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-timeout-rb-") as td:
+            home = Path(td).resolve()
+            old = "dev.coordinator.dispatch"
+            planted = _plant_old_plists(home, (old,))
+            fake = FakeLaunchd(loaded={old})
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "job_released", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertIn(old, fake.loaded)
+            self.assertTrue(planted[0].is_file())
+
+            # If job stays loaded through rollback timeout too, report rollback incomplete.
+            with mock.patch.object(install_coordinator, "is_real_home", return_value=True), \
+                    mock.patch.object(install_coordinator, "job_loaded", return_value=True), \
+                    mock.patch.object(install_coordinator, "job_released", return_value=False):
+                errs = install_coordinator._rollback_v2_handoff(
+                    home, None, [(old, planted[0], planted[0].read_bytes(), True)],
+                )
+            self.assertTrue(any("bootout release still pending" in e for e in errs), errs)
+
+        # 2. Loaded legacy or v2 job with missing plist is refused before bootout; direct rollback reports missing plist.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-missing-plist-") as td:
+            home = Path(td).resolve()
+            old = "dev.coordinator.dispatch"
+            fake = FakeLaunchd(loaded={old})
+            with _fake_real_home_stack(home, fake):
+                with self.assertRaisesRegex(RuntimeError, "Legacy coordinator jobs still loaded: dev.coordinator.dispatch"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertIn(old, fake.loaded)
+            self.assertFalse(any(c[:2] == ["launchctl", "bootout"] for c in fake.calls))
+
+            missing = home / "Library/LaunchAgents/dev.coordinator.dispatch.plist"
+            with mock.patch.object(install_coordinator, "is_real_home", return_value=True):
+                errs_leg = install_coordinator._rollback_v2_handoff(home, None, [(old, missing, None, True)])
+                errs_v2 = install_coordinator._rollback_v2_handoff(
+                    home, None, [], v2_mutations={"reloaded"},
+                    v2_plist=home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist",
+                )
+            self.assertTrue(any("missing plist" in e for e in errs_leg), errs_leg)
+            self.assertTrue(any("missing plist" in e for e in errs_v2), errs_v2)
+
+            # Loaded v2 tick with missing plist refuses before touching files or legacy jobs.
+            fake_v2 = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})
+            with _fake_real_home_stack(home, fake_v2):
+                with self.assertRaisesRegex(RuntimeError, "Cannot replace loaded dev.coordinator.v2.tick: missing plist"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertIn(install_coordinator.V2_TICK_JOB, fake_v2.loaded)
+
+        # 3. External actor loads v2 tick during retirement while plist is unchanged -> receipt failure does NOT unload it.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-external-load-") as td:
+            home = Path(td).resolve()
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home)
+            receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+            receipt_path.unlink()
+            fake.loaded.discard(install_coordinator.V2_TICK_JOB)
+            old_labels = ("dev.coordinator.dispatch",)
+            _plant_old_plists(home, old_labels)
+            fake.loaded.add("dev.coordinator.dispatch")
+            real_retire = install_coordinator.retire_v2_legacy_jobs
+            real_atomic = install_coordinator.atomic_write
+
+            def retire_with_external_load(*args, **kwargs):
+                res = real_retire(*args, **kwargs)
+                fake.loaded.add(install_coordinator.V2_TICK_JOB)
+                return res
+
+            def fail_receipt_atomic(target, *args, **kwargs):
+                if target == receipt_path:
+                    raise OSError("disk full on receipt")
+                return real_atomic(target, *args, **kwargs)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "retire_v2_legacy_jobs", side_effect=retire_with_external_load), \
+                    mock.patch.object(install_coordinator, "atomic_write", side_effect=fail_receipt_atomic):
+                with self.assertRaisesRegex(RuntimeError, "disk full on receipt"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+
+        # 4. Fresh-cutover rollback waits for confirmed v2 release before legacy bootstrap; timeout reports incomplete.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-release-wait-") as td:
+            home = Path(td).resolve()
+            old = "dev.coordinator.dispatch"
+            planted = _plant_old_plists(home, (old,))
+            fake = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})
+            fake.print_sequence[install_coordinator.V2_TICK_JOB] = [0, 113]
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator.time, "sleep"):
+                errs = install_coordinator._rollback_v2_handoff(
+                    home, None, [(old, planted[0], planted[0].read_bytes(), True)],
+                    v2_mutations={"loaded"},
+                )
+            self.assertEqual(errs, [])
+            self.assertEqual(fake.loaded, {old})
+            print_idxs = [i for i, c in enumerate(fake.calls) if c[:2] == ["launchctl", "print"]]
+            boot_idxs = [i for i, c in enumerate(fake.calls) if c[:2] == ["launchctl", "bootstrap"]]
+            self.assertEqual(len(print_idxs), 2)
+            self.assertTrue(boot_idxs and max(print_idxs) < min(boot_idxs))
+
+            fake_stuck = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})
+            with _fake_real_home_stack(home, fake_stuck), \
+                    mock.patch.object(install_coordinator, "job_released", return_value=False):
+                errs_stuck = install_coordinator._rollback_v2_handoff(
+                    home, None, [(old, planted[0], planted[0].read_bytes(), True)],
+                    v2_mutations={"loaded"},
+                )
+            self.assertTrue(any("could not unload" in e for e in errs_stuck), errs_stuck)
+            self.assertNotIn(old, fake_stuck.loaded)
+
+        # 5. --revive-disabled enabled override is restored to disabled on later receipt failure.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-revive-rb-") as td:
+            home = Path(td).resolve()
+            old_labels = ("dev.coordinator.dispatch",)
+            planted = _plant_old_plists(home, old_labels)
+            fake = FakeLaunchd(loaded=set(old_labels), disabled={install_coordinator.V2_TICK_JOB})
+            receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+            real_write = install_coordinator.write
+
+            def fail_receipt(target, data, mode, backups, *args, **kwargs):
+                if target == receipt_path:
+                    raise OSError("disk full on receipt")
+                return real_write(target, data, mode, backups, *args, **kwargs)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "write", side_effect=fail_receipt):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(
+                            ROOT, False, home, revive_disabled=install_coordinator.V2_TICK_JOB,
+                        )
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertIn(install_coordinator.V2_TICK_JOB, fake.disabled)
+            self.assertTrue(all(p.is_file() for p in planted))
 
 
 if __name__ == "__main__":
