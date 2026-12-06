@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
 import argparse, fcntl, json, math, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.request
-from datetime import datetime, timezone; from pathlib import Path; sys.path[:0] = [str(Path(__file__).resolve().parent)]; import journal, tickets_config
-REPO, PROJECT, SERVICE, ENV_ID = "shyamsivakumar/alpha-agent", "b00a19ea-e989-4c5b-a385-fa3e6daf0b95", "d609e19a-70bb-4ce9-8d0e-a0fe876d16ab", "cbdf2e73-bb69-460e-aac6-554f67c02657"
-CANARY_CHANNEL, OWNER_ID, REPORT_ISSUE, BATCH_WINDOW, WATCH_SECONDS, DEFAULT_REPO_DIR = "#botalerts_test", "710164108754026670", 313, 600, 600, str(Path.home() / "Code/alpha-trader")
-SHA_RE, SHORT_SHA_RE, TERMINAL_STATUSES, MAX_PREFLIGHT_RETRIES, PREFLIGHT_RETRY_DELAY, RETRYABLE_PREFLIGHT_STAGES, GATES = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{8,40}$"), ("passed", "rolled_back", "rollback_failed", "gate_failed", "superseded"), 3, 30.0, ("preflight_live", "preflight", "preflight_checkout", "journal_unreadable", "state_unreadable", "start_journal_failed"), (("sim", ("node", "sim/run.cjs", "--seconds", "60", "--max-seed", "100")), ("replay", ("node", "replay/run.cjs", "--full")), ("golden", ("node", "evidence/golden-path/run.cjs")), ("staging", ("heavy", "bash", "staging/replay.sh", "{head}")))
-RW_STATUS_CMD, TERMINAL_DEPLOY_STATES, IDLE_DEPLOY_STATES = ("railway", "deployment", "list", "--project", PROJECT, "--environment", ENV_ID, "--service", SERVICE, "--limit", "20", "--json"), frozenset(("success", "failed", "crashed", "removed", "skipped")), frozenset(("idle", "none", "success", "failed", "crashed", "removed", "skipped"))
+from pathlib import Path; from typing import TYPE_CHECKING; sys.path[:0] = [str(Path(__file__).resolve().parent)]; import journal, tickets_config
+if TYPE_CHECKING:
+    import core_gh
+elif __package__:
+    from . import core_gh
+else:
+    import core_gh
+REPO, PROJECT, SERVICE, ENV_ID = core_gh.AUTO_RELEASE_REPO, core_gh.AUTO_RELEASE_PROJECT, core_gh.AUTO_RELEASE_SERVICE, core_gh.AUTO_RELEASE_ENV_ID
+CANARY_CHANNEL, OWNER_ID, REPORT_ISSUE, BATCH_WINDOW, WATCH_SECONDS, DEFAULT_REPO_DIR = "#botalerts_test", "710164108754026670", 313, core_gh.AUTO_RELEASE_BATCH_WINDOW, 600, str(Path.home() / "Code/alpha-trader")
+SHA_RE, SHORT_SHA_RE, TERMINAL_STATUSES, MAX_PREFLIGHT_RETRIES, PREFLIGHT_RETRY_DELAY, RETRYABLE_PREFLIGHT_STAGES, GATES = core_gh.AUTO_RELEASE_SHA_RE, re.compile(r"^[0-9a-f]{8,40}$"), core_gh.AUTO_RELEASE_TERMINAL_STATUSES, core_gh.AUTO_RELEASE_MAX_PREFLIGHT_RETRIES, 30.0, ("preflight_live", "preflight", "preflight_checkout", "journal_unreadable", "state_unreadable", "start_journal_failed"), (("sim", ("node", "sim/run.cjs", "--seconds", "60", "--max-seed", "100")), ("replay", ("node", "replay/run.cjs", "--full")), ("golden", ("node", "evidence/golden-path/run.cjs")), ("staging", ("heavy", "bash", "staging/replay.sh", "{head}")))
+RW_STATUS_CMD, TERMINAL_DEPLOY_STATES, IDLE_DEPLOY_STATES = core_gh.AUTO_RELEASE_RW_STATUS_CMD, core_gh.AUTO_RELEASE_TERMINAL_DEPLOY_STATES, core_gh.AUTO_RELEASE_IDLE_DEPLOY_STATES
+_sha, _ts, _check_cmd = core_gh.auto_release_sha, core_gh.auto_release_ts, core_gh.auto_release_check_cmd
+plan, daily_metric = core_gh.auto_release_plan, core_gh.auto_release_daily_metric
+_fmt, format_dm, format_issue_table = core_gh.auto_release_fmt, core_gh.auto_release_format_dm, core_gh.auto_release_format_issue_table
+_deploy_is_idle, _unrecovered = core_gh.auto_release_deploy_is_idle, core_gh.auto_release_unrecovered
 def _read_enabled():
     if os.environ.get("AUTO_RELEASE", "").strip().lower() in ("0", "off", "false"): return False
     return tickets_config.load().get("autoRelease") not in (False, "off")
 def enabled():
     try: return _read_enabled()
     except (OSError, ValueError) as exc: journal.emit("auto_release_config_error", "auto_release", repo=REPO, error=str(exc)); return False
-def _sha(v):
-    if isinstance(v, str) and SHA_RE.fullmatch(v): return v
-    raise ValueError(f"invalid sha: {v!r}")
-def _ts(v):
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v): return float(v)
-    if isinstance(v, str) and v.strip(): dt = datetime.fromisoformat(v.strip().replace("Z", "+00:00")); return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
-    raise ValueError(f"invalid timestamp: {v!r}")
-def _check_cmd(argv):
-    cmd = list(argv) if isinstance(argv, (list, tuple)) else []
-    if not cmd or not all(isinstance(a, str) and a for a in cmd): raise ValueError("invalid command argv")
-    if cmd[0] == "railway" and cmd != list(RW_STATUS_CMD) and (len(cmd) != 11 or cmd[:3] != ["railway", "redeploy", "--commit"] or cmd[4:] != ["--project", PROJECT, "--environment", ENV_ID, "--service", SERVICE, "--yes"] or not SHA_RE.fullmatch(cmd[3])): raise ValueError(f"forbidden railway command: {cmd!r}")
-    return cmd
 def _rw_cmd(sha): return _check_cmd(["railway", "redeploy", "--commit", _sha(sha), "--project", PROJECT, "--environment", ENV_ID, "--service", SERVICE, "--yes"])
 def _load_state():
     try: data = json.loads((Path(journal.journal_dir()) / "auto-release-state.json").read_text(encoding="utf-8"))
@@ -35,27 +33,6 @@ def _mutate_state(fn):
         fcntl.flock(lfh, fcntl.LOCK_EX); st = _load_state(); out = fn(st)
         with open(tmp, "w", encoding="utf-8") as fh: json.dump(st, fh, sort_keys=True); fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp, path); return out
-def plan(merges, window=BATCH_WINDOW):
-    if isinstance(merges, (str, bytes, dict)) or isinstance(window, bool) or not isinstance(window, (int, float)) or not math.isfinite(window) or window < 0: raise ValueError("invalid merges or window")
-    items, batches = [], []
-    for i, raw in enumerate(merges):
-        if not isinstance(raw, dict): raise ValueError("merge entry must be a dict")
-        if raw.get("repo", REPO) != REPO or raw.get("branch", "main") != "main": continue
-        pr, ts = raw.get("pr"), _ts(raw.get("merged_at"))
-        if pr is not None and (isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0): raise ValueError(f"invalid pr: {pr!r}")
-        items.append((ts, pr or 0, i, {"repo": REPO, "branch": "main", "head": _sha(raw.get("head")), "merged_at": ts, **({"pr": pr} if pr is not None else {}), **({"miss_at": _ts(raw["miss_at"])} if raw.get("miss_at") is not None else {})}))
-    for _, _, _, e in sorted(items, key=lambda r: r[:3]):
-        if not batches or e["merged_at"] - batches[-1]["started_at"] > window: batches.append({"repo": REPO, "head": e["head"], "merges": [e], "started_at": e["merged_at"], "ended_at": e["merged_at"]})
-        else: batches[-1]["merges"].append(e); batches[-1]["head"], batches[-1]["ended_at"] = e["head"], e["merged_at"]
-    for b in batches: misses = [m["miss_at"] for m in b["merges"] if "miss_at" in m]; b["prs"], b["miss_at"] = [m["pr"] for m in b["merges"] if "pr" in m], (min(misses) if misses else None); b["miss_to_fix_s"] = round(max(0.0, b["ended_at"] - b["miss_at"]), 3) if b["miss_at"] is not None else None
-    return batches
-def daily_metric(runs, day=None):
-    vals = sorted(r["miss_to_fix_s"] / 60.0 for r in runs if isinstance(r, dict) and r.get("status") == "passed" and isinstance(r.get("miss_to_fix_s"), (int, float)) and r["miss_to_fix_s"] >= 0 and (day is None or (isinstance(r.get("released_at"), (int, float)) and time.strftime("%Y-%m-%d", time.gmtime(r["released_at"])) == day)))
-    if not vals: return {"count": 0, "median_m": None, "mean_m": None, "max_m": None}
-    m = len(vals) // 2; return {"count": len(vals), "median_m": round(vals[m] if len(vals) % 2 else (vals[m - 1] + vals[m]) / 2.0, 1), "mean_m": round(sum(vals) / len(vals), 1), "max_m": round(vals[-1], 1)}
-def _fmt(res): return (res.get("prs") or (), f"{res['miss_to_fix_s'] / 60.0:.1f}m" if isinstance(res.get("miss_to_fix_s"), (int, float)) else "-", "ok" if res.get("rolled_back") else ("failed" if res.get("status") == "rollback_failed" else "none"))
-def format_dm(res): prs, mtf, rb = _fmt(res); return " ".join(f"alpha-agent auto-release {str(res['status']).upper()} head={res['head'][:8]} prs={','.join(f'#{p}' for p in prs) or '-'} failed={res.get('failed_stage') or 'none'} rollback={rb} miss_to_fix={mtf}".splitlines())
-def format_issue_table(res): prs, mtf, rb = _fmt(res); return f"| Head | PRs | Status | Failed stage | Rollback | Miss-to-fix |\n| --- | --- | --- | --- | --- | --- |\n| `{res['head'][:8]}` | {', '.join(f'#{p}' for p in prs) or '-'} | {res['status']} | {res.get('failed_stage') or '-'} | {rb} | {mtf} |"
 def _http_json(url, body=None, hdrs=None):
     with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode() if body is not None else None, hdrs or {}, method="POST" if body is not None else "GET"), timeout=15) as r: return json.loads(r.read().decode() or "{}")
 def _send_dm(line, api_base="https://discord.com/api/v10"):
@@ -125,39 +102,6 @@ def _read_deploy_status():
     try: cp = subprocess.run(_check_cmd(RW_STATUS_CMD), capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL); data = json.loads(cp.stdout or "") if cp.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError): return None
     return data if (isinstance(data, list) and data and all(isinstance(d, dict) and isinstance(d.get("status"), str) for d in data)) else None
-def _deploy_is_idle(st):
-    if isinstance(st, bool): return not st
-    if isinstance(st, str): return st.strip().lower() in IDLE_DEPLOY_STATES
-    if isinstance(st, list): return bool(st) and all(isinstance(d, dict) and isinstance(d.get("status"), str) and d["status"].strip().lower() in TERMINAL_DEPLOY_STATES for d in st)
-    return isinstance(st, dict) and not (("active" in st and st["active"] is not False) or ("status" in st and (not isinstance(st["status"], str) or st["status"].strip().lower() not in IDLE_DEPLOY_STATES))) and (_deploy_is_idle(st["deployments"]) if "deployments" in st else (("status" in st) or (st.get("active") is False)))
-def _unrecovered(jrows):
-    open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue, pending_reports = {}, set(), set(), set(), set(), set(), set(), {}
-    for r in jrows:
-        ev, d, h = r.get("event"), (r.get("data") if isinstance(r.get("data"), dict) else r), r["head"]
-        if ev == "auto_release_started": open_heads[h] = d.get("previous_sha"); [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]; dm_done.clear(); issue_done.clear()
-        elif ev == "auto_release_verified" and h in open_heads and h not in rb_failed: verified.add(h)
-        elif ev == "auto_release_rollback_started" or (ev == "auto_release" and d.get("status") == "rollback_failed"): open_heads.setdefault(h, d.get("previous_sha")); verified.discard(h); rb_failed.add(h)
-        elif ev == "auto_release_reported":
-            dm_ok, issue_ok, rid = (d.get("dm_sent") is True), (d.get("issue_sent") is True), d.get("report_id")
-            if dm_ok: rep_dm.add(h)
-            if issue_ok: rep_issue.add(h)
-            targets = [rid] if (isinstance(rid, str) and rid in pending_reports) else ([k for k, v in pending_reports.items() if v.get("head", k) == h] if not isinstance(rid, str) else [])
-            for k in targets:
-                if dm_ok: pending_reports[k]["dm_sent"] = True
-                if issue_ok: pending_reports[k]["issue_sent"] = True
-                if pending_reports[k]["dm_sent"] and pending_reports[k]["issue_sent"]: pending_reports.pop(k, None)
-        elif (ev == "auto_release" and d.get("status") in ("passed", "rolled_back")) or ev == "auto_release_reconciled":
-            open_heads.pop(h, None)
-            if ev == "auto_release_reconciled" and d.get("report_pending") is True and d.get("outcome") in ("passed", "rolled_back"):
-                dm_ok, issue_ok = (d.get("dm_sent") is True or h in rep_dm), (d.get("issue_sent") is True or h in rep_issue)
-                rid = d.get("report_id") if (isinstance(d.get("report_id"), str) and d["report_id"]) else h
-                if not (dm_ok and issue_ok): pending_reports[rid] = {"head": h, "outcome": d["outcome"], "serving_sha": d.get("serving_sha") if isinstance(d.get("serving_sha"), str) else h, "failed_stage": d.get("failed_stage") if isinstance(d.get("failed_stage"), str) else None, "dm_sent": dm_ok, "issue_sent": issue_ok}
-                else: pending_reports.pop(rid, None)
-            [s.discard(h) for s in (verified, rb_failed, rep_dm, rep_issue)]
-        elif ev == "auto_release_blocked":
-            if d.get("dm_sent", not d.get("dm_error")): dm_done.add(h)
-            if d.get("issue_sent", not d.get("issue_error")): issue_done.add(h)
-    return open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue, pending_reports
 def _send_reports(res, runner, dm_sender, do_dm, do_issue):
     dm_ok, issue_ok = False, False
     if do_dm: ok, err = dm_sender(res["dm_line"]) if dm_sender else _send_dm(res["dm_line"]); dm_ok = bool(ok); (not ok and res.__setitem__("dm_error", err or "dm_failed"))
@@ -335,22 +279,7 @@ def reconcile(*, health_url=None, health_reader=None, deploy_status_reader=None,
     rep_fail = _drain_pending_reports(jdir, runner, dm_sender, dry_run, res["resolved"], resolved_rids)
     return res if res["status"] == "failed" else ({**rep_fail, "resolved": res["resolved"]} if rep_fail is not None else res)
 def _journal_state(cur_now, fallback_ts=None):
-    seen, non_main, merges, pre_fails, last_ok = set(), set(), [], {}, None
-    for row in _journal_rows(cur_now):
-        if not SHA_RE.fullmatch(row["head"]): continue
-        ev, data = row.get("event"), (row.get("data") if isinstance(row.get("data"), dict) else row)
-        if ev == "auto_release":
-            if data.get("status") in TERMINAL_STATUSES: seen.add(row["head"])
-            if data.get("status") == "passed": last_ok = row["head"]
-        elif ev == "auto_release_reconciled" and data.get("outcome") in ("passed", "rolled_back"): seen.add(row["head"]); last_ok = row["head"] if data.get("outcome") == "passed" else last_ok
-    for row in journal.recent_rows(cur_now):
-        if not isinstance(row, dict) or row.get("repo") != REPO or not isinstance(row.get("head"), str) or not SHA_RE.fullmatch(row["head"]): continue
-        ev, data = row.get("event"), (row.get("data") if isinstance(row.get("data"), dict) else {})
-        if ev == "auto_release_preflight_failed": pre_fails[row["head"]] = pre_fails.get(row["head"], 0) + 1; (pre_fails[row["head"]] >= MAX_PREFLIGHT_RETRIES and seen.add(row["head"]))
-        elif ev == "merged":
-            if data.get("landed_base", data.get("base", "main")) == "main": merges.append({"repo": REPO, "branch": "main", "head": data.get("merge_commit") or row["head"], "pr": row.get("pr"), "merged_at": data.get("merged_at") or row.get("ts") or fallback_ts, **({"miss_at": data["miss_at"]} if data.get("miss_at") is not None else {})})
-            else: non_main.add((row.get("pr"), row["head"]))
-    return seen, non_main, merges, last_ok
+    return core_gh.auto_release_journal_state(_journal_rows(cur_now), journal.recent_rows(cur_now), fallback_ts)
 def record_and_schedule(repo, number, head, *, issue=None, merged_at=None, miss_at=None, landed_base=None, dry_run=False, spawner=None):
     if repo != REPO or dry_run or not enabled() or landed_base != "main": return None
     oid, ts = _sha(head), (time.time() if merged_at is None else _ts(merged_at)); entry = {"repo": REPO, "branch": "main", "head": oid, "pr": number, "merged_at": ts, **({"miss_at": _ts(miss_at)} if miss_at is not None else {})}

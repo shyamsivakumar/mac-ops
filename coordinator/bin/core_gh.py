@@ -1,8 +1,9 @@
 """Typed Tier-0/1 GitHub and merge-watch core primitives."""
 from __future__ import annotations
 
-import argparse, base64, json, os, re, subprocess, sys, time
+import argparse, base64, json, math, os, re, subprocess, sys, time
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -424,3 +425,108 @@ def tree_diff(fetch: Callable[[str], Any], repo: str, base: str, head: str, requ
     return walked_changes(fetch, repo, before, merge_base, after, head, budget)
 
 _tree_diff: Callable[[Callable[[str], Any], str, str, str], Iterable[Any] | None] | None = tree_diff
+
+AUTO_RELEASE_REPO, AUTO_RELEASE_PROJECT, AUTO_RELEASE_SERVICE, AUTO_RELEASE_ENV_ID = "shyamsivakumar/alpha-agent", "b00a19ea-e989-4c5b-a385-fa3e6daf0b95", "d609e19a-70bb-4ce9-8d0e-a0fe876d16ab", "cbdf2e73-bb69-460e-aac6-554f67c02657"
+AUTO_RELEASE_BATCH_WINDOW, AUTO_RELEASE_MAX_PREFLIGHT_RETRIES, AUTO_RELEASE_SHA_RE = 600, 3, re.compile(r"^[0-9a-f]{40}$")
+AUTO_RELEASE_TERMINAL_STATUSES = ("passed", "rolled_back", "rollback_failed", "gate_failed", "superseded")
+AUTO_RELEASE_RW_STATUS_CMD = ("railway", "deployment", "list", "--project", AUTO_RELEASE_PROJECT, "--environment", AUTO_RELEASE_ENV_ID, "--service", AUTO_RELEASE_SERVICE, "--limit", "20", "--json")
+AUTO_RELEASE_TERMINAL_DEPLOY_STATES, AUTO_RELEASE_IDLE_DEPLOY_STATES = frozenset(("success", "failed", "crashed", "removed", "skipped")), frozenset(("idle", "none", "success", "failed", "crashed", "removed", "skipped"))
+def auto_release_sha(v: Any) -> str:
+    if isinstance(v, str) and AUTO_RELEASE_SHA_RE.fullmatch(v): return v
+    raise ValueError(f"invalid sha: {v!r}")
+def auto_release_ts(v: Any) -> float:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v): return float(v)
+    if isinstance(v, str) and v.strip():
+        dt = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+        return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).timestamp()
+    raise ValueError(f"invalid timestamp: {v!r}")
+def auto_release_check_cmd(argv: Any) -> list[str]:
+    raw = list(argv) if isinstance(argv, (list, tuple)) else []
+    if not raw or not all(isinstance(a, str) and a for a in raw): raise ValueError("invalid command argv")
+    cmd = cast(list[str], raw)
+    if cmd[0] == "railway" and cmd != list(AUTO_RELEASE_RW_STATUS_CMD) and (len(cmd) != 11 or cmd[:3] != ["railway", "redeploy", "--commit"] or cmd[4:] != ["--project", AUTO_RELEASE_PROJECT, "--environment", AUTO_RELEASE_ENV_ID, "--service", AUTO_RELEASE_SERVICE, "--yes"] or not AUTO_RELEASE_SHA_RE.fullmatch(cmd[3])): raise ValueError(f"forbidden railway command: {cmd!r}")
+    return cmd
+def auto_release_plan(merges: Any, window: int | float = AUTO_RELEASE_BATCH_WINDOW) -> list[dict[str, Any]]:
+    if isinstance(merges, (str, bytes, dict)) or isinstance(window, bool) or not isinstance(window, (int, float)) or not math.isfinite(window) or window < 0: raise ValueError("invalid merges or window")
+    items: list[tuple[float, int, int, dict[str, Any]]] = []; batches: list[dict[str, Any]] = []
+    for i, raw in enumerate(merges):
+        if not isinstance(raw, dict): raise ValueError("merge entry must be a dict")
+        if raw.get("repo", AUTO_RELEASE_REPO) != AUTO_RELEASE_REPO or raw.get("branch", "main") != "main": continue
+        pr, ts = raw.get("pr"), auto_release_ts(raw.get("merged_at"))
+        if pr is not None and (isinstance(pr, bool) or not isinstance(pr, int) or pr <= 0): raise ValueError(f"invalid pr: {pr!r}")
+        entry: dict[str, Any] = {"repo": AUTO_RELEASE_REPO, "branch": "main", "head": auto_release_sha(raw.get("head")), "merged_at": ts, **({"pr": pr} if pr is not None else {}), **({"miss_at": auto_release_ts(raw["miss_at"])} if raw.get("miss_at") is not None else {})}
+        items.append((ts, pr if isinstance(pr, int) else 0, i, entry))
+    for _, _, _, e in sorted(items, key=lambda r: r[:3]):
+        if not batches or e["merged_at"] - batches[-1]["started_at"] > window: batches.append({"repo": AUTO_RELEASE_REPO, "head": e["head"], "merges": [e], "started_at": e["merged_at"], "ended_at": e["merged_at"]})
+        else: batches[-1]["merges"].append(e); batches[-1]["head"], batches[-1]["ended_at"] = e["head"], e["merged_at"]
+    for b in batches:
+        misses: list[float] = [m["miss_at"] for m in b["merges"] if "miss_at" in m]
+        b["prs"], b["miss_at"] = [m["pr"] for m in b["merges"] if "pr" in m], (min(misses) if misses else None)
+        b["miss_to_fix_s"] = round(max(0.0, b["ended_at"] - b["miss_at"]), 3) if b["miss_at"] is not None else None
+    return batches
+def auto_release_daily_metric(runs: Iterable[Any], day: str | None = None) -> dict[str, Any]:
+    vals: list[float] = sorted(r["miss_to_fix_s"] / 60.0 for r in runs if isinstance(r, dict) and r.get("status") == "passed" and isinstance(r.get("miss_to_fix_s"), (int, float)) and r["miss_to_fix_s"] >= 0 and (day is None or (isinstance(r.get("released_at"), (int, float)) and time.strftime("%Y-%m-%d", time.gmtime(r["released_at"])) == day)))
+    if not vals: return {"count": 0, "median_m": None, "mean_m": None, "max_m": None}
+    m = len(vals) // 2; return {"count": len(vals), "median_m": round(vals[m] if len(vals) % 2 else (vals[m - 1] + vals[m]) / 2.0, 1), "mean_m": round(sum(vals) / len(vals), 1), "max_m": round(vals[-1], 1)}
+def auto_release_fmt(res: Mapping[str, Any]) -> tuple[Iterable[Any], str, str]:
+    return (res.get("prs") or (), f"{res['miss_to_fix_s'] / 60.0:.1f}m" if isinstance(res.get("miss_to_fix_s"), (int, float)) else "-", "ok" if res.get("rolled_back") else ("failed" if res.get("status") == "rollback_failed" else "none"))
+def auto_release_format_dm(res: Mapping[str, Any]) -> str:
+    prs, mtf, rb = auto_release_fmt(res); return " ".join(f"alpha-agent auto-release {str(res['status']).upper()} head={res['head'][:8]} prs={','.join(f'#{p}' for p in prs) or '-'} failed={res.get('failed_stage') or 'none'} rollback={rb} miss_to_fix={mtf}".splitlines())
+def auto_release_format_issue_table(res: Mapping[str, Any]) -> str:
+    prs, mtf, rb = auto_release_fmt(res); return f"| Head | PRs | Status | Failed stage | Rollback | Miss-to-fix |\n| --- | --- | --- | --- | --- | --- |\n| `{res['head'][:8]}` | {', '.join(f'#{p}' for p in prs) or '-'} | {res['status']} | {res.get('failed_stage') or '-'} | {rb} | {mtf} |"
+def auto_release_deploy_is_idle(st: Any) -> bool:
+    if isinstance(st, bool): return not st
+    if isinstance(st, str): return st.strip().lower() in AUTO_RELEASE_IDLE_DEPLOY_STATES
+    if isinstance(st, list): return bool(st) and all(isinstance(d, dict) and isinstance(d.get("status"), str) and d["status"].strip().lower() in AUTO_RELEASE_TERMINAL_DEPLOY_STATES for d in st)
+    return isinstance(st, dict) and not (("active" in st and st["active"] is not False) or ("status" in st and (not isinstance(st["status"], str) or st["status"].strip().lower() not in AUTO_RELEASE_IDLE_DEPLOY_STATES))) and (auto_release_deploy_is_idle(st["deployments"]) if "deployments" in st else (("status" in st) or (st.get("active") is False)))
+def auto_release_unrecovered(jrows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any], set[str], set[str], set[str], set[str], set[str], set[str], dict[str, dict[str, Any]]]:
+    open_heads: dict[str, Any] = {}; dm_done: set[str] = set(); issue_done: set[str] = set(); verified: set[str] = set()
+    rb_failed: set[str] = set(); rep_dm: set[str] = set(); rep_issue: set[str] = set(); pending_reports: dict[str, dict[str, Any]] = {}
+    for r in jrows:
+        raw_d = r.get("data"); ev, d, h = r.get("event"), cast(Mapping[str, Any], raw_d if isinstance(raw_d, dict) else r), str(r["head"])
+        if ev == "auto_release_started":
+            open_heads[h] = d.get("previous_sha"); dm_done.clear(); issue_done.clear()
+            for s in (verified, rb_failed, rep_dm, rep_issue): s.discard(h)
+        elif ev == "auto_release_verified" and h in open_heads and h not in rb_failed: verified.add(h)
+        elif ev == "auto_release_rollback_started" or (ev == "auto_release" and d.get("status") == "rollback_failed"): open_heads.setdefault(h, d.get("previous_sha")); verified.discard(h); rb_failed.add(h)
+        elif ev == "auto_release_reported":
+            dm_ok, issue_ok, raw_rid = (d.get("dm_sent") is True), (d.get("issue_sent") is True), d.get("report_id")
+            if dm_ok: rep_dm.add(h)
+            if issue_ok: rep_issue.add(h)
+            targets = [raw_rid] if (isinstance(raw_rid, str) and raw_rid in pending_reports) else ([k for k, v in pending_reports.items() if v.get("head", k) == h] if not isinstance(raw_rid, str) else [])
+            for k in targets:
+                if dm_ok: pending_reports[k]["dm_sent"] = True
+                if issue_ok: pending_reports[k]["issue_sent"] = True
+                if pending_reports[k]["dm_sent"] and pending_reports[k]["issue_sent"]: pending_reports.pop(k, None)
+        elif (ev == "auto_release" and d.get("status") in ("passed", "rolled_back")) or ev == "auto_release_reconciled":
+            open_heads.pop(h, None)
+            if ev == "auto_release_reconciled" and d.get("report_pending") is True and d.get("outcome") in ("passed", "rolled_back"):
+                dm_ok, issue_ok, raw_rid = (d.get("dm_sent") is True or h in rep_dm), (d.get("issue_sent") is True or h in rep_issue), d.get("report_id")
+                rid: str = raw_rid if (isinstance(raw_rid, str) and raw_rid) else h
+                if not (dm_ok and issue_ok): pending_reports[rid] = {"head": h, "outcome": d["outcome"], "serving_sha": d.get("serving_sha") if isinstance(d.get("serving_sha"), str) else h, "failed_stage": d.get("failed_stage") if isinstance(d.get("failed_stage"), str) else None, "dm_sent": dm_ok, "issue_sent": issue_ok}
+                else: pending_reports.pop(rid, None)
+            for s in (verified, rb_failed, rep_dm, rep_issue): s.discard(h)
+        elif ev == "auto_release_blocked":
+            if d.get("dm_sent", not d.get("dm_error")): dm_done.add(h)
+            if d.get("issue_sent", not d.get("issue_error")): issue_done.add(h)
+    return open_heads, dm_done, issue_done, verified, rb_failed, rep_dm, rep_issue, pending_reports
+def auto_release_journal_state(all_rows: Iterable[Mapping[str, Any]], recent_rows: Iterable[Any], fallback_ts: Any = None) -> tuple[set[str], set[tuple[Any, str]], list[dict[str, Any]], str | None]:
+    seen: set[str] = set(); non_main: set[tuple[Any, str]] = set(); merges: list[dict[str, Any]] = []; pre_fails: dict[str, int] = {}; last_ok: str | None = None
+    for row in all_rows:
+        head = row.get("head")
+        if not isinstance(head, str) or not AUTO_RELEASE_SHA_RE.fullmatch(head): continue
+        raw_d = row.get("data"); ev, data = row.get("event"), cast(Mapping[str, Any], raw_d if isinstance(raw_d, dict) else row)
+        if ev == "auto_release":
+            if data.get("status") in AUTO_RELEASE_TERMINAL_STATUSES: seen.add(head)
+            if data.get("status") == "passed": last_ok = head
+        elif ev == "auto_release_reconciled" and data.get("outcome") in ("passed", "rolled_back"): seen.add(head); last_ok = head if data.get("outcome") == "passed" else last_ok
+    for r in recent_rows:
+        if not isinstance(r, dict) or r.get("repo") != AUTO_RELEASE_REPO or not isinstance(r.get("head"), str) or not AUTO_RELEASE_SHA_RE.fullmatch(r["head"]): continue
+        rhead: str = r["head"]; raw_rd = r.get("data"); ev, rdata = r.get("event"), cast(dict[str, Any], raw_rd if isinstance(raw_rd, dict) else {})
+        if ev == "auto_release_preflight_failed":
+            pre_fails[rhead] = pre_fails.get(rhead, 0) + 1
+            if pre_fails[rhead] >= AUTO_RELEASE_MAX_PREFLIGHT_RETRIES: seen.add(rhead)
+        elif ev == "merged":
+            if rdata.get("landed_base", rdata.get("base", "main")) == "main": merges.append({"repo": AUTO_RELEASE_REPO, "branch": "main", "head": rdata.get("merge_commit") or rhead, "pr": r.get("pr"), "merged_at": rdata.get("merged_at") or r.get("ts") or fallback_ts, **({"miss_at": rdata["miss_at"]} if rdata.get("miss_at") is not None else {})})
+            else: non_main.add((r.get("pr"), rhead))
+    return seen, non_main, merges, last_ok
