@@ -48,11 +48,6 @@ Stripped **all** old `gate_verdict` rows from the 2026-12-05 journal and replaye
   2. `shyamsivakumar/mac-ops#1894` (`e078436799609d0ccb3f1e32d5f309baad3980a8`): old `wait` vs v2 `hold` (`round_cap`, `old_bug_missed_intermediate_fail_round`). All 3 heads (`69669d3c`, `f9260949`, `e0784367`) received completed `VERDICT: FAIL` gate transcripts (recorded transcript completion times `02:04:17Z`, `02:14:43Z`, `02:21:57Z`; head 2 has no journal `gate_verdict`, indicating the old lane did not record the intermediate round before head 3 was pushed).
 - **Journal-only baseline (without `statev2.sqlite` / `orb-projects.json`)**: **49 / 53 (92.45%)** (4 `old_bug_unlogged_harness_verdict` from `drive.py`: `#1923`, `#1926`, `#1931`, `#1935`).
 
-## 5. F2 Blocker — Pre-Existing `origin/main` (`098a473bc`) Out-of-Scope Fast-Check Failures
+## 5. F2 Full-Check Receipt (`evidence/MO-2100/check-proof.md`)
 
-Running the full fast-check on clean `origin/main` (`098a473bc`, zero PR edits) fails on two regressions introduced by commit `11a6f2d6b` (`#2108`, lifting the `mac-ops` size cap) in files under `#2100` `Scope Out` (`coordinator/bin`, `coordinator/overnight`, existing unrelated tests):
-
-1. `mypy`: `coordinator/bin/core_policy.py:624: error: Need type annotation for "STRICT_SIZE_REPOS" [var-annotated]` (exit 1).
-2. `installed_selftest`: `FAIL gate-round-cap: expected 'parked', got '#40 fix: sent'` (`tests/overnight_selftest_proof.py:2556`).
-
-Because modifying `coordinator/bin` or `tests/overnight_selftest_proof.py` is prohibited by `#2100` `Scope Out`, `evidence/MO-2100/check-proof.md` cannot record all rows `passed` until `origin/main` fixes those two `11a6f2d6b` regressions.
+Merged `origin/main` (`f245ddfdd`, PR #2135: "Make main green after the mac-ops cap lift") and ran the full `python3 scripts/mac_ops_fast_check.py --proof evidence/MO-2100/check-proof.md` on the clean merged tree, committing the all-`passed` receipt at `evidence/MO-2100/check-proof.md`.
