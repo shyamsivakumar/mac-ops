@@ -1235,6 +1235,53 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
             self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
             self.assertTrue(planted[0].is_file())
 
+        # 4. External v2 load appearing between two legacy restores unloads the already-restored legacy job.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-mid-rb-") as td:
+            home = Path(td).resolve()
+            labels = ("dev.coordinator.lanes", "dev.coordinator.dispatch")
+            p_lanes, p_dispatch = _plant_old_plists(home, labels)
+            fake = FakeLaunchd(loaded=set())
+            real_run_status_text = install_coordinator.run_status_text
+
+            def inject_v2_after_first_bootstrap(cmd):
+                res = real_run_status_text(cmd)
+                if cmd[:2] == ["launchctl", "bootstrap"] and str(p_dispatch) in cmd:
+                    fake.loaded.add(install_coordinator.V2_TICK_JOB)
+                return res
+
+            records = [
+                ("dev.coordinator.lanes", p_lanes, p_lanes.read_bytes(), True),
+                ("dev.coordinator.dispatch", p_dispatch, p_dispatch.read_bytes(), True),
+            ]
+            with _fake_real_home_stack(home, fake),                     mock.patch.object(install_coordinator, "run_status_text", side_effect=inject_v2_after_first_bootstrap):
+                errors = install_coordinator._rollback_v2_handoff(home, None, records, v2_mutations=set())
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertTrue(any("skipped re-bootstrap dev.coordinator.lanes" in e for e in errors), errors)
+            self.assertTrue(any("unloaded dev.coordinator.dispatch" in e for e in errors), errors)
+
+        # 5. Indeterminate v2 status query (launchctl list I/O error) refuses legacy bootstrap and reports incomplete.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-ioerr-") as td:
+            home = Path(td).resolve()
+            labels = ("dev.coordinator.lanes", "dev.coordinator.dispatch")
+            p_lanes, p_dispatch = _plant_old_plists(home, labels)
+            fake = FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})
+            real_run_status = install_coordinator.run_status
+
+            def fail_v2_list(argv, *args, **kwargs):
+                if argv == ["launchctl", "list", install_coordinator.V2_TICK_JOB]:
+                    return 5
+                return real_run_status(argv, *args, **kwargs)
+
+            records = [
+                ("dev.coordinator.lanes", p_lanes, p_lanes.read_bytes(), True),
+                ("dev.coordinator.dispatch", p_dispatch, p_dispatch.read_bytes(), True),
+            ]
+            with _fake_real_home_stack(home, fake),                     mock.patch.object(install_coordinator, "run_status", side_effect=fail_v2_list):
+                errors = install_coordinator._rollback_v2_handoff(home, None, records, v2_mutations=set())
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(len(errors), 2, errors)
+            self.assertTrue(all("could not verify dev.coordinator.v2.tick is unloaded" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()
