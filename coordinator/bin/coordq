@@ -3640,10 +3640,6 @@ def cmd_wait(a):
     print(json.dumps(wait_ages(queue)))
 
 
-def cmd_waits(a):
-    print(json.dumps(wait_ages(load())))
-
-
 BOARD_READS = ("t3_thread_list", "t3_thread_read")
 
 
@@ -6446,31 +6442,6 @@ def cmd_decision(a):
             journal.emit("decision_cleared", "coordq", item=item, kind=kind)
 
 
-def cmd_actrate(a):
-    since = time.time() - a.days * 86400
-    waiting = {}
-    kinds = {}
-    for row in decision_rows():
-        counts = kinds.setdefault(row.get("kind") or "other", {"shown": 0, "answered": 0, "expired": 0})
-        if row["event"] == "decision_shown":
-            waiting[row["item"]] = row["ts"]
-            if row["ts"] >= since:
-                counts["shown"] += 1
-        elif row["event"] in ("decision_answered", "decision_expired") and row["item"] in waiting:
-            if waiting.pop(row["item"]) >= since:
-                counts[row["event"][9:]] += 1
-    print(f"decision act rate, last {a.days} days")
-    print(f"{'kind':<20}{'shown':>7}{'answered':>10}{'expired':>9}{'open':>6}{'act rate':>10}")
-    for kind, c in sorted(kinds.items()):
-        closed = c["answered"] + c["expired"]
-        rate = f"{100 * c['answered'] / closed:.0f}%" if closed else "-"
-        print(f"{kind:<20}{c['shown']:>7}{c['answered']:>10}{c['expired']:>9}{c['shown'] - closed:>6}{rate:>10}")
-    answered = sum(c["answered"] for c in kinds.values())
-    closed = answered + sum(c["expired"] for c in kinds.values())
-    if closed and answered / closed < 0.5:
-        print(f"Act rate is low: {100 * answered / closed:.0f}% of closed items answered in {a.days} days, so the inbox is too noisy.")
-
-
 def main():
     p = argparse.ArgumentParser(prog="coordq")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -6514,9 +6485,6 @@ def main():
     de.add_argument("ids", nargs="*", help="for answered: <id> or <id>=<chosen option label>")
     de.add_argument("--by", default="shyam", help="for answered: who made the decision (default: shyam)")
     de.set_defaults(fn=cmd_decision)
-    ar = sub.add_parser("actrate", help="print how often decision items are acted on, per kind")
-    ar.add_argument("--days", type=int, default=7)
-    ar.set_defaults(fn=cmd_actrate)
     k = sub.add_parser("kill", help="stop new work from starting (on), allow it again (off), or show the state")
     k.add_argument("state", choices=("on", "off", "status"))
     k.set_defaults(fn=cmd_kill)
@@ -6532,7 +6500,6 @@ def main():
     lg.add_argument("--grep", help="only lines that match this regex, ignoring case")
     lg.add_argument("--tail", type=int, default=200, help="at most this many lines per source")
     lg.set_defaults(fn=cmd_logs)
-    sub.add_parser("waits", help="list open approval waits with owner and age").set_defaults(fn=cmd_waits)
     t3 = sub.add_parser("t3", help="one t3 call for the board; thread reads include orb runs")
     t3.add_argument("tool")
     t3.add_argument("args", help="JSON arguments, or - to read them from stdin")
