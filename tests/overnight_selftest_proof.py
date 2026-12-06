@@ -2551,25 +2551,26 @@ def gate_round_cap():
         buggy = ("FAIL", {"threadId": "gate"}, "Major — a.py:9 loses a write.\n\nThe diff also exceeds the 150-line limit.\n\nVERDICT: FAIL")
         before = list(sent)
         emitted = []
-        with patch.object(lane.journal, "emit", lambda event, *a, **kw: emitted.append(kw)):
-            fresh = {}
-            exact(act(40, heads[0], fresh, verdict=sized), "parked")
+        with patch.object(lane.gate_policy, "STRICT_SIZE_REPOS", frozenset({repo})):
+            with patch.object(lane.journal, "emit", lambda event, *a, **kw: emitted.append(kw)):
+                fresh = {}
+                exact(act(40, heads[0], fresh, verdict=sized), "parked")
+                files = None
+                exact(act(40, heads[0], fresh, verdict=sized), "parked")
+            exact((parked, sent, fresh[f"size:{repo}#40:{heads[0]}"]), ([40, 40], before, "recut"))
+            exact([row.get("class") for row in emitted if row.get("verdict") == "FAIL"], ["size"])
+            exact(lane.route_for("size"), "recut")
+            exact(lane.route_for("logic"), "today")
+            files = [{"filename": "a.py", "status": "modified", "additions": 200, "deletions": 0}]
+            act(41, heads[0], {}, verdict=sized, body="Partial: yes\n\n## Left for later\n\nthe rest")
+            act(42, heads[0], {}, verdict=buggy)
+            act(43, heads[0], {}, verdict=sized, issue_labels=["type:large"])
+            act(44, heads[0], {}, verdict=sized, labels=["gate:whole"])
+            files = [{"filename": "a.py", "status": "modified", "additions": 20, "deletions": 0}]
+            act(45, heads[0], {}, verdict=sized)
             files = None
-            exact(act(40, heads[0], fresh, verdict=sized), "parked")
-        exact((parked, sent, fresh[f"size:{repo}#40:{heads[0]}"]), ([40, 40], before, "recut"))
-        exact([row.get("class") for row in emitted if row.get("verdict") == "FAIL"], ["size"])
-        exact(lane.route_for("size"), "recut")
-        exact(lane.route_for("logic"), "today")
-        files = [{"filename": "a.py", "status": "modified", "additions": 200, "deletions": 0}]
-        act(41, heads[0], {}, verdict=sized, body="Partial: yes\n\n## Left for later\n\nthe rest")
-        act(42, heads[0], {}, verdict=buggy)
-        act(43, heads[0], {}, verdict=sized, issue_labels=["type:large"])
-        act(44, heads[0], {}, verdict=sized, labels=["gate:whole"])
-        files = [{"filename": "a.py", "status": "modified", "additions": 20, "deletions": 0}]
-        act(45, heads[0], {}, verdict=sized)
-        files = None
-        act(46, heads[0], {}, verdict=sized)
-        exact((parked, sent[len(before):]), ([40, 40], [f"fix:{repo}#{n}:{heads[0]}" for n in range(41, 47)]))
+            act(46, heads[0], {}, verdict=sized)
+            exact((parked, sent[len(before):]), ([40, 40], [f"fix:{repo}#{n}:{heads[0]}" for n in range(41, 47)]))
 
         check_pass = f"CHECK: PASS {heads[2]}"
         none_line = f"finding\n{check_pass}\n{lane.OPEN_FINDINGS_NONE}\nVERDICT: FAIL"
