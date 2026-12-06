@@ -795,5 +795,207 @@ class V2CutoverEndToEndAndReplayTests(unittest.TestCase):
             self.assertGreaterEqual(close_matched / close_checked, 0.95, f"close agreement {close_matched}/{close_checked}")
 
 
+class V2CutoverRollbackRegressionTests(unittest.TestCase):
+    def test_f1_rollback_before_job_changes_preserves_running_v2_tick(self) -> None:
+        with mock.patch.object(install_coordinator, "is_real_home", return_value=True), \
+                mock.patch.object(install_coordinator, "job_loaded", return_value=True), \
+                mock.patch.object(install_coordinator, "run_status", return_value=0) as launchctl:
+            errors = install_coordinator._rollback_v2_handoff(Path("/unused"), None, [])
+        self.assertEqual(errors, [])
+        launchctl.assert_not_called()
+
+    def test_f1_failed_reinstall_preserves_existing_v2_tick_across_smoke_reload_and_receipt_errors(self) -> None:
+        # 1. Smoke failure during reinstall keeps previously running v2 tick loaded and restores files.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-reinstall-smoke-") as td:
+            home = Path(td).resolve()
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home, interval=60)
+            v2_plist = home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist"
+            orig_bytes = v2_plist.read_bytes()
+            fake.calls.clear()
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(
+                        install_coordinator, "v2_smoke_checks",
+                        return_value=[{"command": ["tick.py"], "healthy": False, "error": "smoke fail"}],
+                    ):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home, interval=120)
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(v2_plist.read_bytes(), orig_bytes)
+            self.assertFalse(any(c[:2] == ["launchctl", "bootout"] for c in fake.calls))
+
+        # 2. Failed reload bootstrap mid-reinstall restores original plist and re-bootstraps v2 tick.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-reinstall-reload-") as td:
+            home = Path(td).resolve()
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home, interval=60)
+            v2_plist = home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist"
+            orig_bytes = v2_plist.read_bytes()
+            real_run_status_text = install_coordinator.run_status_text
+            boot_attempts = 0
+
+            def fail_first_bootstrap(cmd):
+                nonlocal boot_attempts
+                if cmd[:2] == ["launchctl", "bootstrap"] and str(v2_plist) in cmd:
+                    boot_attempts += 1
+                    if boot_attempts == 1:
+                        return 5, "Bootstrap failed: 5: injected"
+                return real_run_status_text(cmd)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "run_status_text", side_effect=fail_first_bootstrap):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home, interval=120)
+            self.assertEqual(boot_attempts, 2)
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(v2_plist.read_bytes(), orig_bytes)
+
+        # 3. Receipt write failure after successful reinstall reload restores original plist and reloads v2 tick.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-reinstall-receipt-") as td:
+            home = Path(td).resolve()
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home, interval=60)
+            v2_plist = home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist"
+            orig_bytes = v2_plist.read_bytes()
+            receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+            real_write = install_coordinator.write
+
+            def fail_receipt_write(target, data, mode, backups, *args, **kwargs):
+                if target == receipt_path:
+                    raise OSError("disk full on receipt")
+                return real_write(target, data, mode, backups, *args, **kwargs)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "write", side_effect=fail_receipt_write):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home, interval=120)
+            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(v2_plist.read_bytes(), orig_bytes)
+
+        # 4. First-time install failing on receipt write AFTER bootstrapping v2 tick unloads v2 and restores legacy jobs.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-fresh-receipt-") as td:
+            home = Path(td).resolve()
+            old_labels = ("dev.coordinator.dispatch",)
+            planted = _plant_old_plists(home, old_labels)
+            fake = FakeLaunchd(loaded=set(old_labels))
+            receipt_path = home / ".local/state/mac-ops" / install_coordinator.RECEIPT_NAME
+            real_write = install_coordinator.write
+
+            def fail_receipt_write(target, data, mode, backups, *args, **kwargs):
+                if target == receipt_path:
+                    raise OSError("disk full on receipt")
+                return real_write(target, data, mode, backups, *args, **kwargs)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "write", side_effect=fail_receipt_write):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertNotIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+            self.assertTrue(all(p.is_file() for p in planted))
+
+    def test_f2_unlink_failure_keeps_bootout_record_and_restores_job(self) -> None:
+        # 1. Exact unit check: unlink PermissionError after bootout still emits rollback record.
+        plist = mock.Mock(spec=Path)
+        plist.is_file.return_value = True
+        plist.read_bytes.return_value = b"original"
+        plist.unlink.side_effect = PermissionError("denied")
+        with mock.patch.object(install_coordinator, "retired_plist", return_value=plist), \
+                mock.patch.object(install_coordinator, "is_real_home", return_value=True), \
+                mock.patch.object(install_coordinator, "job_loaded", side_effect=[True, False]), \
+                mock.patch.object(install_coordinator, "run_status", return_value=0), \
+                mock.patch.object(install_coordinator, "job_released", return_value=True):
+            _, still_loaded, records = install_coordinator.retire_v2_legacy_jobs(Path("/unused"), ("legacy",))
+        self.assertEqual(still_loaded, ["legacy"])
+        self.assertIn(("legacy", plist, b"original", True), records)
+
+        # 2. End-to-end cutover: unlink PermissionError aborts install and re-bootstraps unloaded legacy job
+        # without requiring a rewrite of the still-intact plist on disk.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-unlink-fail-") as td:
+            home = Path(td).resolve()
+            old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
+            planted = _plant_old_plists(home, old_labels)
+            target_plist = planted[1]
+            fake = FakeLaunchd(loaded=set(old_labels))
+            real_unlink = Path.unlink
+            real_atomic_write = install_coordinator.atomic_write
+
+            def deny_target_unlink(path_self, *args, **kwargs):
+                if path_self == target_plist:
+                    raise PermissionError("read-only LaunchAgents")
+                return real_unlink(path_self, *args, **kwargs)
+
+            def deny_target_rewrite(target, *args, **kwargs):
+                if target == target_plist:
+                    raise PermissionError("read-only LaunchAgents")
+                return real_atomic_write(target, *args, **kwargs)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(Path, "unlink", autospec=True, side_effect=deny_target_unlink), \
+                    mock.patch.object(install_coordinator, "atomic_write", side_effect=deny_target_rewrite):
+                with self.assertRaisesRegex(RuntimeError, "Legacy coordinator jobs still loaded: dev.coordinator.lanes"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
+            self.assertNotIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+
+    def test_f2_later_plist_read_error_or_unexpected_error_preserves_earlier_retirement_records(self) -> None:
+        # 1. Unreadable later plist (read_bytes PermissionError) keeps earlier retired job in rollback.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-read-fail-") as td:
+            home = Path(td).resolve()
+            old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
+            planted = _plant_old_plists(home, old_labels)
+            unreadable_plist = planted[1]
+            fake = FakeLaunchd(loaded=set(old_labels))
+            real_read_bytes = Path.read_bytes
+
+            def deny_second_read(path_self):
+                if path_self == unreadable_plist:
+                    raise PermissionError("unreadable plist")
+                return real_read_bytes(path_self)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=deny_second_read):
+                with self.assertRaisesRegex(RuntimeError, "Legacy coordinator jobs still loaded: dev.coordinator.lanes"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
+            self.assertNotIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+
+        # 2. Unexpected exception raised mid-loop after job 1 is retired still rolls back job 1 via shared records list.
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-midloop-exc-") as td:
+            home = Path(td).resolve()
+            old_labels = ("dev.coordinator.dispatch", "dev.coordinator.lanes")
+            planted = _plant_old_plists(home, old_labels)
+            fake = FakeLaunchd(loaded=set(old_labels))
+            real_job_loaded = install_coordinator.job_loaded
+
+            def fail_on_second_label(label):
+                if label == "dev.coordinator.lanes":
+                    raise OSError("transient launchctl failure")
+                return real_job_loaded(label)
+
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "job_loaded", side_effect=fail_on_second_label):
+                with self.assertRaisesRegex(RuntimeError, "transient launchctl failure"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(fake.loaded, set(old_labels))
+            self.assertTrue(all(p.is_file() for p in planted))
+            self.assertNotIn(install_coordinator.V2_TICK_JOB, fake.loaded)
+
+
 if __name__ == "__main__":
     unittest.main()

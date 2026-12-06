@@ -1943,21 +1943,37 @@ def stop_drive_processes(
 
 
 def retire_v2_legacy_jobs(
-    home: Path, labels: tuple[str, ...], *, timeout: float = 5.0
+    home: Path,
+    labels: tuple[str, ...],
+    *,
+    timeout: float = 5.0,
+    records: list[tuple[str, Path, bytes | None, bool]] | None = None,
 ) -> tuple[list[str], list[str], list[tuple[str, Path, bytes | None, bool]]]:
     """Unload legacy coordinator jobs for v2 cutover; keep plist if bootout fails."""
     notes: list[str] = []
     still_loaded: list[str] = []
-    retired_records: list[tuple[str, Path, bytes | None, bool]] = []
+    retired_records: list[tuple[str, Path, bytes | None, bool]] = [] if records is None else records
     live = is_real_home(home)
     uid = os.getuid()
     for label in labels:
         plist = retired_plist(label, home)
-        has_plist = plist.is_file()
+        try:
+            has_plist = plist.is_file()
+        except OSError as exc:
+            notes.append(f"Could not inspect {plist}: {exc}")
+            still_loaded.append(label)
+            continue
         was_loaded = live and job_loaded(label)
         if not has_plist and not was_loaded:
             continue
-        plist_bytes = plist.read_bytes() if has_plist else None
+        plist_bytes: bytes | None = None
+        if has_plist:
+            try:
+                plist_bytes = plist.read_bytes()
+            except OSError as exc:
+                notes.append(f"Could not read {plist}: {exc}")
+                still_loaded.append(label)
+                continue
         if not live:
             notes.append(f"Removed {plist}. The running job was left alone: this is not the real home.")
         elif was_loaded:
@@ -1973,15 +1989,20 @@ def retire_v2_legacy_jobs(
             notes.append(f"Unloaded the retired job {label}.")
         else:
             notes.append(f"The retired job {label} was not loaded.")
+        unlinked = False
         if has_plist:
             try:
                 plist.unlink()
             except OSError as exc:
                 notes.append(f"Could not remove {plist}: {exc}")
                 still_loaded.append(label)
+                if live and was_loaded:
+                    retired_records.append((label, plist, plist_bytes, True))
                 continue
+            unlinked = True
             notes.append(f"Removed the retired job's plist {plist}.")
-        retired_records.append((label, plist, plist_bytes, was_loaded))
+        if unlinked or (live and was_loaded):
+            retired_records.append((label, plist, plist_bytes, was_loaded))
     return notes, still_loaded, retired_records
 
 
@@ -1989,21 +2010,32 @@ def _rollback_v2_handoff(
     home: Path,
     backups: Path | None,
     retired_records: list[tuple[str, Path, bytes | None, bool]],
+    *,
+    v2_was_loaded: bool = False,
+    v2_touched: bool = False,
+    v2_plist: Path | None = None,
+    v2_reloaded: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     live = is_real_home(home)
     uid = os.getuid()
-    if live and job_loaded(V2_TICK_JOB):
+    if live and v2_touched and not v2_was_loaded and job_loaded(V2_TICK_JOB):
         code = run_status(["launchctl", "bootout", f"gui/{uid}/{V2_TICK_JOB}"])
         if code != 0 and job_loaded(V2_TICK_JOB):
             errors.append(f"could not unload {V2_TICK_JOB}")
     for label, plist, plist_bytes, was_loaded in reversed(retired_records):
         if plist_bytes is not None:
+            existing = None
             try:
-                atomic_write(plist, plist_bytes, 0o644)
-            except (OSError, ValueError) as exc:
-                errors.append(f"restore {plist}: {exc}")
-                continue
+                existing = read_regular(plist)
+            except (OSError, ValueError):
+                existing = None
+            if existing is None or existing[0] != plist_bytes:
+                try:
+                    atomic_write(plist, plist_bytes, 0o644)
+                except (OSError, ValueError) as exc:
+                    errors.append(f"restore {plist}: {exc}")
+                    continue
         if live and was_loaded and plist.is_file():
             code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist)])
             if code != 0 and not job_loaded(label):
@@ -2013,6 +2045,17 @@ def _rollback_v2_handoff(
             restore_files(backups)
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(str(exc))
+    if live and v2_touched and v2_was_loaded:
+        plist_path = v2_plist or (home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")
+        if plist_path.is_file():
+            if not job_loaded(V2_TICK_JOB):
+                code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
+                if code != 0 and not job_loaded(V2_TICK_JOB):
+                    errors.append(f"re-bootstrap {V2_TICK_JOB}: {err}")
+            elif v2_reloaded:
+                note = reload_job(V2_TICK_JOB, plist_path, uid)
+                if note.startswith("Refused to reload"):
+                    errors.append(note)
     return errors
 
 
@@ -2125,6 +2168,10 @@ def install_v2(
     backups: Path | None = None
     retired_records: list[tuple[str, Path, bytes | None, bool]] = []
     written: list[str] = []
+    v2_was_loaded = is_real_home(home) and job_loaded(V2_TICK_JOB)
+    v2_job_touched = False
+    v2_reloaded = False
+    v2_plist = jobs[V2_TICK_JOB]
     try:
         if pending:
             transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
@@ -2140,7 +2187,7 @@ def install_v2(
                     write(target, data, mode, backups)
                     written.append(str(target))
         require_v2_healthy(home)
-        retire_notes, still_loaded, retired_records = retire_v2_legacy_jobs(home, retired)
+        retire_notes, still_loaded, _ = retire_v2_legacy_jobs(home, retired, records=retired_records)
         for note in retire_notes:
             print(note)
         if still_loaded:
@@ -2150,7 +2197,9 @@ def install_v2(
             print(note)
         if still_drive:
             raise RuntimeError(f"Legacy drive.py processes still running: {still_drive}")
+        v2_job_touched = True
         job_plan = converge_jobs(home, holds, jobs, changed_plists, revive_disabled=revive_disabled)
+        v2_reloaded = bool(job_plan and V2_TICK_JOB in job_plan.get("would_reload", ()))
         for note in reload_jobs(home, [(label, target) for label, target in changed_jobs
                                        if job_plan is None or label not in jobs]):
             print(note)
@@ -2172,7 +2221,15 @@ def install_v2(
             else:
                 atomic_write(receipt_target, json.dumps(receipt).encode(), 0o600)
     except (OSError, ValueError, RuntimeError) as exc:
-        rb_errors = _rollback_v2_handoff(home, backups, retired_records)
+        rb_errors = _rollback_v2_handoff(
+            home,
+            backups,
+            retired_records,
+            v2_was_loaded=v2_was_loaded,
+            v2_touched=v2_job_touched,
+            v2_plist=v2_plist,
+            v2_reloaded=v2_reloaded,
+        )
         if rb_errors:
             raise RuntimeError(f"{exc}; rollback incomplete: {'; '.join(rb_errors)}") from exc
         raise RuntimeError(f"{exc}; replaced files rolled back") from exc
