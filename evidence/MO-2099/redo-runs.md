@@ -79,8 +79,10 @@ All `gate_verdict` rows without reply lines (all `49` FAIL rows) are dropped, an
 - **Base-pinned replay** (`base=recorded_base`): **`81 / 81` (`100.00%`)**.
 - **Multi-day sanity check (`2026-12-03` .. `2026-12-06`)**:
   - `2026-12-03`: independent `115/115` (`100.00%`), journal-stripped `115/115` (`100.00%`)
-  - `2026-12-04`: independent `175/177` (`98.87%`, 176/177 transcripts), journal-stripped `177/177` (`100.00%`)
-  - `2026-12-05`: independent `81/81` (`100.00%`), journal-stripped `81/81` (`100.00%`)
+  - `2026-12-04`: independent `175/177` (`98.87%`, 176/177 transcripts), journal-stripped `177/177` (`100.00%`). Both independent disagreements classified:
+    - `digitized/Concerning#128` (`d4d5cfc44aa40958f43bd0324891026cc8f1a839`): old `FAIL`, v2 `none` (`missing_transcript` — `runner:3799e60b...` in `orb-projects.json` has no cached `gateReport`; explains the 1 missing transcript; journal-stripped replay matches `FAIL` via `gate_finding`).
+    - `shyamsivakumar/mac-ops#1811` (`ae29b12fe42ca3f58edba014ce82a853af9c7f06`): old `FAIL`, v2 `SPLIT` (`second_gate_disagreement` — two launched gate threads reviewed the same head: `mcp:launch:48687a29...` emitted `FAIL` and `mcp:launch:6c8d12f2...` emitted `PASS`, while the old harness only recorded the first `FAIL`; not caused by a missing transcript).
+  - `2026-12-05`: independent `81/81` (`100.00%`, `ambiguous_transcripts=0`, `unexplained_unlaunched=0`), journal-stripped `81/81` (`100.00%`)
   - `2026-12-06`: independent `86/86` (`100.00%`), journal-stripped `86/86` (`100.00%`)
 
 ### C. Unfiltered `gate_verdict` population on 2026-12-05 (including leaked selftest fixtures)
