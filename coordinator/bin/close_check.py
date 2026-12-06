@@ -111,49 +111,12 @@ def report_state(repo, ref):
     return core_policy.classify_report_state(result.returncode, result.stderr)
 
 
-# The pages of a pull request's files the checklist reads. A pull request
-# with more files than a page holds would hide its last files from the
-# scope, so the pages are read to the end.
-FILE_PAGES = 30
+FILE_PAGES, _tree_delta = core_policy.FILE_PAGES, core_policy.tree_delta
 
 
 def fetch_files(repo, pr, expected=None, *, added=None):
-    """The files a pull request changes, and the path a rename came from.
-
-    A rename has two paths: the file it came from and the file it is now.
-    The scope is judged against both, so a rename cannot carry an
-    out-of-scope file into an in-scope name.
-    """
-    changed = []
-    scope = []
-    error = ""
-    for page in range(1, FILE_PAGES + 1):
-        try:
-            entries = gh_json(["api", f"repos/{repo}/pulls/{pr}/files?per_page=100&page={page}"])
-        except RuntimeError as exc:
-            # The pages were not read to the end, so the diff is not known:
-            # the scope cannot be judged and the close is refused.
-            error = str(exc)
-            break
-        if not isinstance(entries, list) or not entries:
-            break
-        for entry in entries:
-            path = entry.get("filename")
-            if path:
-                changed.append(path)
-                scope.append(path)
-                if added is not None and entry.get("status") == "added":
-                    added.add(path)
-            previous = entry.get("previous_filename")
-            if previous:
-                scope.append(previous)
-        if len(entries) < 100:
-            break
-    if not error and expected is not None and len(changed) != expected:
-        # The pages ended before the diff did, so the diff is not known:
-        # the scope cannot be judged and the close is refused.
-        error = (f"the pull request changes {expected} files and {len(changed)} were read")
-    return changed, scope, error
+    """The files a pull request changes, and the path a rename came from."""
+    return core_policy.collect_pr_files(lambda page: gh_json(["api", f"repos/{repo}/pulls/{pr}/files?per_page=100&page={page}"]), expected, added=added, max_pages=FILE_PAGES)
 
 
 def fetch_statuses(repo, head):
@@ -165,57 +128,11 @@ def _revert_api(repo, endpoint):
 
 
 def _merge_base(repo, base, head):
-    if not all(FULL_SHA.fullmatch(ref) for ref in (base, head)):
-        raise ValueError("expected full commit SHAs")
-    comparison = _revert_api(repo, f"compare/{base}...{head}?per_page=1")
-    return comparison["merge_base_commit"]["sha"]
-
-
-def _tree_delta(before, after):
-    return {path: (before.get(path), after.get(path))
-            for path in prompt_paths.changed_paths(before, after)}
+    return core_policy.merge_base_sha(base, head, lambda ep: _revert_api(repo, ep))
 
 
 def _inverse_revert(pr, repo, proof_path=None, checked=None):
-    match = REVERT_TITLE.match(pr.get("title") or "")
-    if not match:
-        return None
-    head = pr.get("headRefOid") or ""
-    trees = {}
-
-    def tree(ref):
-        if not FULL_SHA.fullmatch(ref):
-            raise ValueError("expected a full tree ref")
-        if ref not in trees:
-            listing = _revert_api(repo, f"git/trees/{ref}?recursive=1")
-            files = prompt_paths.tree_entries(listing)
-            if not core_policy.commit_tree_is_complete(listing, files):
-                raise ValueError("incomplete commit tree")
-            trees[ref] = files
-        return trees[ref]
-
-    try:
-        number = int(match[1])
-        original = _revert_api(repo, f"pulls/{number}")
-        merged = original.get("merge_commit_sha") or ""
-        if original.get("merged") is not True or not FULL_SHA.fullmatch(merged):
-            return None
-        parent = _revert_api(repo, f"git/commits/{merged}")["parents"][0]["sha"]
-        inverse = _tree_delta(tree(merged), tree(parent))
-        base = tree(_merge_base(repo, pr["baseRefOid"], head))
-        tip = tree(head)
-        actual = _tree_delta(base, tip)
-        if inverse and actual == inverse:
-            return number, inverse, checked == head
-        if (checked and checked != head and actual.keys() == inverse.keys()
-                and tip.get(proof_path, ())[:2] == ("blob", "100644")
-                and _merge_base(repo, checked, head) == checked
-                and _tree_delta(tree(checked), tip).keys() == {proof_path}
-                and _tree_delta(base, tree(checked)) == inverse):
-            return number, inverse, True
-    except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-        return None
-    return None
+    return core_policy.evaluate_inverse_revert(pr, lambda ep: _revert_api(repo, ep), proof_path=proof_path, checked=checked, tree_entries_fn=prompt_paths.tree_entries, merge_base_fn=lambda b, h: _merge_base(repo, b, h), tree_delta_fn=_tree_delta)
 
 
 def pure_revert_of(pr, repo=MAC_OPS_REPO):
@@ -253,87 +170,24 @@ def _check_provided_files(scope, body, repo, head):
 
 
 def run_check(repo, pr, issue=None, reader=None, status_reader=None):
-    """Run the checklist on a merged pull request.
-
-    A reader reads one file at a ref and returns the state and the text
-    of it, the way `proof_file.fetch` does. The close step reads through
-    GitHub; the replay reads through the local checkout, so it runs
-    without the API. A status_reader does the same for the commit
-    statuses of a head, and defaults to the API.
-    """
     """Run the checklist on a merged pull request."""
     pull = gh_json(["pr", "view", str(pr), "-R", repo, "--json",
                     "state,baseRefOid,headRefOid,body,mergeCommit,title,changedFiles"])
-    head = pull["headRefOid"]
-    merge = (pull.get("mergeCommit") or {}).get("oid") or head
+    head, merge, number, pr_title = core_policy.extract_pr_metadata(pull, issue, issue_of_fn=issue_of)
     added_files = set()
     files, scope_files, files_error = fetch_files(repo, pr, pull.get("changedFiles"), added=added_files)
-    number = issue if issue is not None else issue_of(pull.get("body"))
-    body = ""
-    title = pull.get("title") or ""
-    if number is not None:
-        ticket = gh_json(["issue", "view", str(number), "-R", repo, "--json", "body,title"])
-        ticket_body = ticket.get("body")
-        body = ticket_body if isinstance(ticket_body, str) else ""
-        title = ticket.get("title") or title
-    proof_path = proof_file.path_for(ticket_key(title), number)
-    repo_items = None
-    state, text, proof_detail = proof_file.MISSING, None, ""
-    is_mac_ops = (repo or "").lower() == MAC_OPS_REPO.lower()
-    is_srw = (repo or "").lower() == SRW_REPO.lower()
-    revert = None
-    if is_mac_ops:
-        read = reader or (lambda path, ref: proof_file.fetch(repo, path, ref))
-        candidate = not files_error and REVERT_TITLE.match(pull.get("title") or "")
-        state, text = read(proof_path, head if candidate else merge)
-        if candidate:
-            checked, receipt_checks = _revert_receipt(text if state == proof_file.FOUND else None)
-            revert = _inverse_revert(pull, repo, proof_path, checked)
-            if revert and revert[1].keys() != set(scope_files):
-                revert = None
-            if not revert and head != merge:
-                state, text = read(proof_path, merge)
-            if revert:
-                _, changes, receipt_matches = revert
-                if receipt_matches and receipt_checks:
-                    repo_items = (item_proof(state, proof_path), receipt_checks)
-                else:
-                    repo_items = _revert_proof(repo, head, proof_path, state, changes.get(proof_path),
-                                               status_reader)
-    else:
-        statuses = (status_reader or fetch_statuses)(repo, head) if is_srw else []
-        repo_items = (item_agent_check(repo, head, pull.get("body"), statuses),
-                      item_checks_skipped(repo))
-    proof_unknown = False
-    if state == proof_file.FOUND and not changed_proof(files, proof_path):
-        # The file is on the base branch: it is an earlier run's proof.
-        state, text = proof_file.MISSING, None
-        proof_detail = (f"the proof file at {proof_path} is not part of this change: the pull "
-                        "request does not change it, so it is an earlier run's proof")
-        proof_unknown = bool(files_error)
-    if not is_mac_ops:
-        report, report_detail = "absent", ""
-    elif reader is None:
-        report, report_detail = report_state(repo, merge)
-    else:
-        found, _ = reader(COST_REPORT, merge)
-        report = {"found": "exists", "missing": "absent"}.get(found, "unknown")
-        report_detail = ""
-    scope_override = None
-    if revert:
-        scope_override = {"item": "scope", "status": PASS, "required": True,
-                          "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
-    items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report,
-                      report_detail, proof_detail, scope_files, files_error, repo_items,
-                      strict_scope=is_mac_ops, scope_override=scope_override,
-                      pr_title=pull.get("title") or "", added_files=added_files, repo=repo)
+    body, title = core_policy.extract_ticket_metadata(gh_json(["issue", "view", str(number), "-R", repo, "--json", "body,title"]) if number is not None else None, pr_title)
+    proof_path, (is_mac_ops, _) = proof_file.path_for(ticket_key(title), number), core_policy.classify_check_repo(repo)
+    state, text, revert, repo_items = core_policy.resolve_repo_proof(
+        repo, pull, head, merge, proof_path, scope_files, files_error, read_proof=reader or (lambda p, r: proof_file.fetch(repo, p, r)),
+        inverse_revert_fn=lambda ch: _inverse_revert(pull, repo, proof_path, ch), revert_proof_fn=lambda st, ch: _revert_proof(repo, head, proof_path, st, ch, status_reader),
+        read_statuses=lambda: (status_reader or fetch_statuses)(repo, head), revert_receipt_fn=_revert_receipt, item_proof_fn=item_proof, item_agent_check_fn=item_agent_check, item_checks_skipped_fn=item_checks_skipped)
+    state, text, proof_detail, proof_unknown = core_policy.resolve_proof_change(state, text, files, proof_path, files_error, changed_proof_fn=changed_proof)
+    report, report_detail = (("absent", "") if not is_mac_ops else (report_state(repo, merge) if reader is None else core_policy.reader_report_state(reader(COST_REPORT, merge)[0])))
+    items = checklist(body, pull.get("body") or "", files, state, text, proof_path, report, report_detail, proof_detail, scope_files, files_error, repo_items, strict_scope=is_mac_ops, scope_override=core_policy.revert_scope_override(revert), pr_title=pr_title, added_files=added_files, repo=repo)
     if is_mac_ops and not revert:
         _check_provided_files(items[0], body, repo, head)
-    if proof_unknown:
-        for item in items:
-            if item["item"] in ("proof file", "checks"):
-                item["unknown"] = True
-    return {"repo": repo, "pr": pr, "issue": number, "merge": merge, "files": files, "items": items}
+    return core_policy.finalize_check_result(repo, pr, number, merge, files, items, proof_unknown)
 
 
 def main(argv=None):
@@ -343,17 +197,11 @@ def main(argv=None):
     parser.add_argument("--issue", type=int)
     args = parser.parse_args(argv)
     try:
-        result = run_check(args.repo, args.pr, args.issue)
+        lines, code = core_policy.render_close_check_output(args.repo, args.pr, run_check(args.repo, args.pr, args.issue), blocking_fn=blocking)
     except RuntimeError as exc:
-        print(f"close check: could not read the pull request: {exc}")
-        print("RESULT: FAIL")
-        return 1
-    print(f"close check: {args.repo}#{args.pr} (merge {result['merge'][:12]})")
-    for item in result["items"]:
-        print(f"{item['item']}: {item['status']} - {item['detail']}")
-    target = f" {args.repo}#{result['issue']}" if result["issue"] is not None else ""
-    print(f"RESULT: {'FAIL' if blocking(result['items']) else 'PASS'}{target}")
-    return 1 if blocking(result["items"]) else 0
+        lines, code = core_policy.render_close_check_error(exc)
+    print("\n".join(lines))
+    return code
 
 
 if __name__ == "__main__":

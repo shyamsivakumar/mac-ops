@@ -1186,3 +1186,123 @@ def apply_provided_files_result(scope: MutableMapping[str, Any], missing: Sequen
     elif missing:
         detail = "missing Provides files at the PR head: " + ", ".join(missing)
         scope.update(status=FAIL, unknown=False, detail=f'{scope["detail"]}. {detail}' if scope["status"] == FAIL else detail)
+
+FILE_PAGES = 30
+def collect_pr_files(read_page: Callable[[int], Any], expected: int | None = None, *, added: set[str] | None = None, max_pages: int = FILE_PAGES) -> tuple[list[str], list[str], str]:
+    changed: list[str] = []
+    scope: list[str] = []
+    error = ""
+    for page in range(1, max_pages + 1):
+        try:
+            entries = read_page(page)
+        except RuntimeError as exc:
+            error = str(exc)
+            break
+        if not isinstance(entries, list) or not entries:
+            break
+        for entry in (e for e in entries if isinstance(e, Mapping)):
+            if isinstance(path := entry.get("filename"), str) and path:
+                changed.append(path)
+                scope.append(path)
+                if added is not None and entry.get("status") == "added":
+                    added.add(path)
+            if isinstance(prev := entry.get("previous_filename"), str) and prev:
+                scope.append(prev)
+        if len(entries) < 100:
+            break
+    return changed, scope, (f"the pull request changes {expected} files and {len(changed)} were read" if not error and expected is not None and len(changed) != expected else error)
+def validate_full_sha(ref: Any, message: str = "expected full commit SHAs") -> str:
+    if not isinstance(ref, str) or not FULL_SHA.fullmatch(ref):
+        raise ValueError(message)
+    return ref
+def merge_base_sha(base: Any, head: Any, api_fn: Callable[[str], Any]) -> str:
+    if not isinstance(sha := api_fn(f"compare/{validate_full_sha(base)}...{validate_full_sha(head)}?per_page=1")["merge_base_commit"]["sha"], str):
+        raise ValueError("expected full commit SHAs")
+    return sha
+def tree_delta(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, tuple[Any, Any]]:
+    return {p: (before.get(p), after.get(p)) for p in sorted(before.keys() | after.keys()) if p not in before or p not in after or before[p] != after[p]}
+def _tree_entries_from_listing(listing: Any) -> dict[str, tuple[str, str, str]] | None:
+    if not isinstance(listing, Mapping) or listing.get("truncated") or not isinstance(entries := listing.get("tree"), list):
+        return None
+    rows = [e for e in entries if isinstance(e, Mapping) and e.get("type") != "tree"]
+    if any(not isinstance(e.get("path"), str) or not e["path"] for e in rows):
+        return None
+    return {e["path"]: (str(e.get("type") or ""), str(e.get("mode") or ""), str(e.get("sha") or "")) for e in rows}
+def evaluate_inverse_revert(pr: Mapping[str, Any], api_fn: Callable[[str], Any], *, proof_path: str | None = None, checked: str | None = None,
+                            tree_entries_fn: Callable[[Any], Mapping[str, tuple[str, str, str]] | None] | None = None,
+                            merge_base_fn: Callable[[str, str], str] | None = None, tree_delta_fn: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, tuple[Any, Any]]] | None = None) -> tuple[int, dict[str, tuple[Any, Any]], bool] | None:
+    if not (match := REVERT_TITLE.match(pr.get("title") or "")):
+        return None
+    head, trees = pr.get("headRefOid") or "", {}
+    parse_entries, diff_trees = (_tree_entries_from_listing if tree_entries_fn is None else tree_entries_fn), (tree_delta if tree_delta_fn is None else tree_delta_fn)
+    find_base = (lambda b, h: merge_base_sha(b, h, api_fn)) if merge_base_fn is None else merge_base_fn
+    def tree(ref: str) -> Mapping[str, tuple[str, str, str]]:
+        validate_full_sha(ref, "expected a full tree ref")
+        if ref not in trees:
+            listing = api_fn(f"git/trees/{ref}?recursive=1")
+            files = parse_entries(listing)
+            if not commit_tree_is_complete(listing, files) or files is None:
+                raise ValueError("incomplete commit tree")
+            trees[ref] = files
+        return trees[ref]
+    try:
+        number, original = int(match[1]), api_fn(f"pulls/{int(match[1])}")
+        if original.get("merged") is not True or not isinstance(merged := original.get("merge_commit_sha"), str) or not FULL_SHA.fullmatch(merged):
+            return None
+        parent = api_fn(f"git/commits/{merged}")["parents"][0]["sha"]
+        inverse, base, tip = diff_trees(tree(merged), tree(parent)), tree(find_base(pr["baseRefOid"], head)), tree(head)
+        actual = diff_trees(base, tip)
+        if inverse and actual == inverse:
+            return number, inverse, checked == head
+        if (checked and checked != head and actual.keys() == inverse.keys() and proof_path is not None
+                and tip.get(proof_path, ())[:2] == ("blob", "100644") and find_base(checked, head) == checked
+                and diff_trees(tree(checked), tip).keys() == {proof_path} and diff_trees(base, tree(checked)) == inverse):
+            return number, inverse, True
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    return None
+def extract_pr_metadata(pull: Mapping[str, Any], issue: int | None = None, *, issue_of_fn: Callable[[str | None], int | None] | None = None) -> tuple[str, str, int | None, str]:
+    return (h := str(pull["headRefOid"])), str((pull.get("mergeCommit") or {}).get("oid") or h), (issue if issue is not None else (issue_of if issue_of_fn is None else issue_of_fn)(pull.get("body"))), str(pull.get("title") or "")
+def extract_ticket_metadata(ticket: Mapping[str, Any] | None, fallback_title: str = "") -> tuple[str, str]:
+    return ("", fallback_title) if ticket is None else ((raw if isinstance(raw := ticket.get("body"), str) else ""), str(ticket.get("title") or fallback_title))
+def classify_check_repo(repo: str | None) -> tuple[bool, bool]:
+    return (low := (repo or "").lower()) == MAC_OPS_REPO.lower(), low == SRW_REPO.lower()
+def resolve_repo_proof(repo: str, pull: Mapping[str, Any], head: str, merge: str, proof_path: str, scope_files: Iterable[str], files_error: str, *,
+                       read_proof: Callable[[str, str], tuple[str, str | None]], inverse_revert_fn: Callable[[str | None], tuple[int, dict[str, tuple[Any, Any]], bool] | None], revert_proof_fn: Callable[[str, Any], tuple[dict[str, Any], dict[str, Any]]],
+                       read_statuses: Callable[[], Iterable[Mapping[str, Any]]], revert_receipt_fn: Callable[[str | None], tuple[str | None, dict[str, Any] | None]] | None = None, item_proof_fn: Callable[[str, str], dict[str, Any]] | None = None,
+                       item_agent_check_fn: Callable[[str | None, str, str | None, Iterable[Mapping[str, Any]]], dict[str, Any]] | None = None, item_checks_skipped_fn: Callable[[str | None], dict[str, Any]] | None = None) -> tuple[str, str | None, tuple[int, dict[str, tuple[Any, Any]], bool] | None, tuple[dict[str, Any], dict[str, Any]] | None]:
+    is_mac_ops, is_srw = classify_check_repo(repo)
+    if not is_mac_ops:
+        return PROOF_MISSING, None, None, ((item_agent_check if item_agent_check_fn is None else item_agent_check_fn)(repo, head, pull.get("body"), read_statuses() if is_srw else []), (item_checks_skipped if item_checks_skipped_fn is None else item_checks_skipped_fn)(repo))
+    candidate = bool(not files_error and REVERT_TITLE.match(pull.get("title") or ""))
+    state, text = read_proof(proof_path, head if candidate else merge)
+    if not candidate:
+        return state, text, None, None
+    checked, receipt_checks = (_revert_receipt if revert_receipt_fn is None else revert_receipt_fn)(text if state == PROOF_FOUND else None)
+    revert = inverse_revert_fn(checked)
+    if revert and revert[1].keys() != set(scope_files):
+        revert = None
+    if not revert and head != merge:
+        state, text = read_proof(proof_path, merge)
+    if not revert:
+        return state, text, None, None
+    _, changes, receipt_matches = revert
+    return state, text, revert, (((item_proof if item_proof_fn is None else item_proof_fn)(state, proof_path), receipt_checks) if receipt_matches and receipt_checks else revert_proof_fn(state, changes.get(proof_path)))
+def resolve_proof_change(state: str, text: str | None, files: Iterable[str], proof_path: str, files_error: str = "", *, changed_proof_fn: Callable[[Iterable[str], str], bool] | None = None) -> tuple[str, str | None, str, bool]:
+    if state == PROOF_FOUND and not (changed_proof if changed_proof_fn is None else changed_proof_fn)(files, proof_path):
+        return PROOF_MISSING, None, f"the proof file at {proof_path} is not part of this change: the pull request does not change it, so it is an earlier run's proof", bool(files_error)
+    return state, text, "", False
+def reader_report_state(found: str) -> tuple[str, str]:
+    return {"found": "exists", "missing": "absent"}.get(found, "unknown"), ""
+def revert_scope_override(revert: tuple[int, Mapping[str, Any], bool] | None) -> dict[str, Any] | None:
+    return None if not revert else {"item": "scope", "status": PASS, "required": True, "detail": f"the diff reverses the merged changes from PR #{revert[0]}"}
+def finalize_check_result(repo: str, pr: int, issue: int | None, merge: str, files: list[str], items: list[dict[str, Any]], proof_unknown: bool = False) -> dict[str, Any]:
+    for item in (i for i in (items if proof_unknown else ()) if i.get("item") in ("proof file", "checks")):
+        item["unknown"] = True
+    return {"repo": repo, "pr": pr, "issue": issue, "merge": merge, "files": files, "items": items}
+def render_close_check_output(repo: str, pr: int, result: Mapping[str, Any], *, blocking_fn: Callable[[Iterable[Mapping[str, Any]]], list[dict[str, Any]]] | None = None) -> tuple[list[str], int]:
+    items, failed = result["items"], bool((blocking if blocking_fn is None else blocking_fn)(result["items"]))
+    target = f" {repo}#{result['issue']}" if result.get("issue") is not None else ""
+    return [f"close check: {repo}#{pr} (merge {str(result['merge'])[:12]})", *(f"{i['item']}: {i['status']} - {i['detail']}" for i in items), f"RESULT: {'FAIL' if failed else 'PASS'}{target}"], (1 if failed else 0)
+def render_close_check_error(error: Any) -> tuple[list[str], int]:
+    return [f"close check: could not read the pull request: {error}", "RESULT: FAIL"], 1
