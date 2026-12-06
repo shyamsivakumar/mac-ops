@@ -103,7 +103,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, head: str, *, base: str | 
             if thr and (d.get("base") or d.get("base_sha")): tb[thr] = (_s(d.get("base")), _s(d.get("base_sha")))
             if same_pr and kind in ("build", "fix", "continue"):
                 if thr: bt.add(thr)
-                if same and kind == "build" and _s(raw.get("model")): bm.add(raw["model"])
+                if same and _s(raw.get("model")): bm.add(raw["model"])
         base_ok = not base or not d.get("base") or d.get("base") == base
         att_ok = att is not None and (att == att_pre or att.startswith(att_pre + ":"))
         if (ev == "gate_queued" and same or ev == "attempt_started" and ((same and kind == "gate") or att_ok)) and base_ok:
@@ -112,16 +112,20 @@ def decide(events: Iterable[Any], repo: str, pr: int, head: str, *, base: str | 
             track(None, item, eff_att, None)
             if base_ok: track(("t", thr) if thr else (("i", item) if item is not None else ("u", idx)), item, eff_att, thr)
         elif ev in ("attempt_ended", "job_ended"): track(None, item, eff_att, thr)
-        elif ev in _VERDICT_EVS and kind != "prereview":
+        elif (ev in _VERDICT_EVS and kind != "prereview") or ev == "gate_finding":
             if not _s(r_repo) or _pr_int(r_pr) is None or not _s(r_head): unk.append({"index": idx, "event": ev, "reason": "bad_verdict_target"}); continue
             if not same: continue
             track(None, item, eff_att, thr)
-            reply, decl = next((d[f] for f in ("reply", "text", "lines") if f in d and d[f] is not None), None), d.get("verdict")
-            if (reply is not None and not isinstance(reply, str)) or (decl is not None and decl not in _VERDICTS) or (reply is None and decl is None):
-                unk.append({"index": idx, "event": ev, "reason": "bad_verdict_payload"}); continue
-            parsed = parse_reply(reply, head) if reply is not None else None
-            out = ("SPLIT" if parsed == "CONFLICT" or decl == "SPLIT" else ("PASS" if parsed == "PASS" else None) if decl == "PASS"
-                   else ("PASS" if parsed == "PASS" else "FAIL") if decl == "FAIL" else parsed)
+            if ev == "gate_finding":
+                sev, txt = d.get("severity"), d.get("text")
+                parsed = parse_reply(txt, head) if sev is None and isinstance(txt, str) else None
+                out = "FAIL" if sev in ("critical", "major") else ("SPLIT" if parsed == "CONFLICT" else parsed)
+            else:
+                reply, decl = next((d[f] for f in ("reply", "text", "lines") if f in d and d[f] is not None), None), d.get("verdict")
+                if (reply is not None and not isinstance(reply, str)) or (decl is not None and decl not in _VERDICTS) or (reply is None and decl is None):
+                    unk.append({"index": idx, "event": ev, "reason": "bad_verdict_payload"}); continue
+                parsed = parse_reply(reply, head) if reply is not None else None
+                out = "SPLIT" if parsed == "CONFLICT" else parsed
             if out is None: continue
             if not _base_ok(base, out, d, tb.get(thr, (None, None)) if thr else (None, None)): rej.append("base_mismatch"); continue
             ev_bt = bt | ({d["builder_thread"]} if _s(d.get("builder_thread")) else set())
