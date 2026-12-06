@@ -33,11 +33,11 @@ Ran 3 tests in 0.012s
 OK
 ```
 
-### Live dry-run twice in a row (`2026-12-06T22:56:02Z`)
+### Live dry-run twice in a row (post self-review fixes, `2026-12-06T23:07Z`)
 ```
-RUN1: 7.3900s | unknown_count: 0 | unreadable: 0 | counts: {'journal_event': 15, 'gh_comment': 2, 't3_settle': 5, 't3_launch': 9, 'gh_label': 2, 'board_sync': 1}
-RUN2: 6.7717s | unknown_count: 0 | unreadable: 0 | counts: {'journal_event': 15, 'gh_comment': 2, 't3_settle': 5, 't3_launch': 9, 'gh_label': 2, 'board_sync': 1}
-IDEMPOTENT: True (len=34, identical (kind, target, detail) sequence across both runs; 0 growth)
+RUN1: 6.8641s | unknown_count: 0 | unreadable: 0 | counts: {'journal_event': 14, 'gh_comment': 2, 't3_settle': 5, 't3_launch': 10, 'gh_label': 2, 'board_sync': 1}
+RUN2: 6.8223s | unknown_count: 0 | unreadable: 0 | counts: {'journal_event': 14, 'gh_comment': 2, 't3_settle': 5, 't3_launch': 10, 'gh_label': 2, 'board_sync': 1}
+IDEMPOTENT: True (len=34, identical (kind, target, detail) sequence across both runs; 0 growth; +1 gate vs 22:56Z is newly opened PR #2156 itself)
 ```
 
 ## 3. Live Side-by-Side Comparison (`2026-12-06T22:56Z`)
