@@ -222,6 +222,20 @@ class TestInstallCoordinatorVerifyArchive(unittest.TestCase):
                  mock.patch.object(install_coordinator, "require_real_home"), \
                  self._fake_launchctl(labels), \
                  mock.patch.object(install_coordinator.subprocess, "check_output", side_effect=spy_check_output):
+                if (checkout / install_coordinator.SELFTEST_PROOF_PATH).is_file():
+                    subprocess.run(
+                        ["git", "-C", str(checkout), "mv",
+                         install_coordinator.SELFTEST_PROOF_PATH, "coordinator/overnight/selftest.py"],
+                        check=True,
+                        timeout=30,
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(checkout),
+                         "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                         "commit", "-q", "-m", "restore legacy selftest path"],
+                        check=True,
+                        timeout=30,
+                    )
                 # Before relocation: archive does not include tests/overnight_selftest_proof.py.
                 write_matching_install()
                 before = install_coordinator.verify(
