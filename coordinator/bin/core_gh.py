@@ -1,0 +1,142 @@
+"""Typed Tier-0/1 GitHub and merge-watch core primitives."""
+from __future__ import annotations
+
+import argparse, json, os, re, subprocess, sys, time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    import core_store, gh_gateway, journal
+elif __package__:
+    from . import core_store, journal
+    sys.modules.setdefault("journal", journal)
+    from . import gh_gateway
+else:
+    import core_store, gh_gateway, journal
+
+REFS: re.Pattern[str] = re.compile(r"\bRefs #(\d+)")
+LANE_EV: frozenset[str] = frozenset(("gate_queued", "gate_verdict", "merge_held"))
+STATE: str = os.path.expanduser("~/.local/state/coordinator/merge-watch-cursors.json")
+TICKETS: str = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "config", "tickets.json")
+LOOKBACK: int = 3
+LIMIT: int = 300
+_REQUIRED_HEALTH_TICKS: dict[str, int] = {"selftest": 1, "journal_writes": 1, "gate_runs": 2, "builder_starts": 2, "load": 2}
+
+def watched_repos(path: str | Path = TICKETS) -> dict[str, Any]:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict): raise ValueError("tickets config must be a JSON object")
+        raw = loaded.get("repos")
+        repos: dict[str, Any] = dict(raw) if isinstance(raw, Mapping) else {}
+    except (OSError, ValueError) as exc:
+        print(f"merge_watch: tickets unreadable: {exc}", file=sys.stderr); repos = {}
+    repos.setdefault("shyamsivakumar/sams-llm-wiki", {})
+    return repos
+
+def gh_merged(repo: str, since_day: str, fields: str = "number,headRefOid,body,mergedAt,mergedBy",
+              run: Callable[..., Any] = subprocess.run) -> list[dict[str, Any]]:
+    cmd = ["gh", "pr", "list", "-R", repo, "--state", "merged", "--search", f"merged:>={since_day}", "--limit", str(LIMIT), "--json", fields]
+    try: result = run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc: raise RuntimeError(str(exc)) from exc
+    if result.returncode: raise RuntimeError((result.stderr or result.stdout or "gh failed").strip())
+    try: rows = json.loads(result.stdout or "[]")
+    except ValueError as exc: raise RuntimeError(f"bad json: {exc}") from exc
+    if not isinstance(rows, list): raise RuntimeError("gh pr list did not return a list")
+    return cast(list[dict[str, Any]], rows)
+
+def classify_path(prior: Sequence[Mapping[str, Any]], merged_by: Any, cfg: Mapping[str, Any] | None) -> str:
+    events, actors = {row.get("event") for row in prior}, {row.get("actor") for row in prior}
+    if events & LANE_EV and "lane" in actors: return "lane"
+    if (cfg or {}).get("builtBy") == "harness" or "harness" in actors: return "harness"
+    if isinstance(merged_by, Mapping) and merged_by.get("login") and not merged_by.get("is_bot"): return "human"
+    return "outside"
+
+def emit_merged_once(repo: str, number: int, head: str, ticket: int | None, fields: Mapping[str, Any],
+                     now: float | None = None) -> dict[str, Any] | None:
+    del now
+    row = cast(Any, journal).emit("merged", "merge_watch", repo=repo, pr=number, head=head, ticket=ticket, **fields)
+    return row if isinstance(row, dict) else None
+
+def run_watch(
+    state_path: str | Path = STATE, lookback_days: float = LOOKBACK, dry_run: bool = False,
+    now: float | None = None, run: Callable[..., Any] = subprocess.run, repos: Mapping[str, Any] | None = None,
+    *, emit: Callable[[str, int, str, int | None, Mapping[str, Any]], dict[str, Any] | None] | None = None,
+    fetch_merged: Callable[..., list[dict[str, Any]]] | None = None, load_repos: Callable[[], Mapping[str, Any]] | None = None,
+) -> int:
+    now_ts = time.time() if now is None else now
+    floor = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts - lookback_days * 86400))
+    try:
+        with open(state_path, encoding="utf-8") as handle: loaded = json.load(handle)
+        state: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+    except Exception as exc:
+        if not isinstance(exc, FileNotFoundError): print(f"merge_watch: state unreadable: {exc}", file=sys.stderr)
+        state = {}
+    emit_fn, fetch_fn = (emit_merged_once if emit is None else emit), (gh_merged if fetch_merged is None else fetch_merged)
+    cfg = repos if repos is not None else (watched_repos if load_repos is None else load_repos)()
+    by_pr: dict[tuple[str, Any], list[dict[str, Any]]] = {}
+    by_head: dict[tuple[str, Any], dict[str, Any]] = {}
+    total, advanced = 0, dict(state)
+    for row in cast(Any, journal).recent_rows(now_ts):
+        if isinstance(row, dict) and isinstance(row.get("repo"), str):
+            rname, pr_num = row["repo"], row.get("pr")
+            if pr_num is not None: by_pr.setdefault((rname, int(pr_num) if str(pr_num).isdigit() else pr_num), []).append(row)
+            if row.get("event") == "gate_verdict" and row.get("head"): by_head[(rname, row["head"])] = row
+    for repo, repo_cfg in sorted(cfg.items()):
+        cursor = state.get(repo)
+        try: merged = fetch_fn(repo, (cursor if isinstance(cursor, str) and cursor else floor)[:10], run=run)
+        except RuntimeError as exc: print(f"merge_watch: skip {repo}: {exc}", file=sys.stderr); continue
+        truncated, written, newest, hold = len(merged) >= LIMIT, 0, cursor if isinstance(cursor, str) else None, False
+        if truncated: print(f"merge_watch: {repo}: truncated at {LIMIT}, cursor held", file=sys.stderr)
+        for pr in merged:
+            at, number, head = str(pr.get("mergedAt") or ""), pr.get("number"), pr.get("headRefOid")
+            if number is None or not head or (not cursor and at and at < floor): continue
+            pr_int = int(number)
+            prior = by_pr.setdefault((repo, pr_int), [])
+            if any(r.get("event") == "merged" for r in prior): newest = max(newest or "", at); continue
+            found, vdata = REFS.search(pr.get("body") or ""), (by_head.get((repo, head)) or {}).get("data")
+            data = vdata if isinstance(vdata, dict) else {}
+            fields: dict[str, Any] = {"path": classify_path(prior, pr.get("mergedBy"), repo_cfg), "merged_at": at or None,
+                                      **({"verdict": data["verdict"]} if "verdict" in data else {})}
+            emitted: Any = True if dry_run else emit_fn(repo, pr_int, str(head), int(found.group(1)) if found else None, fields)
+            if emitted is None and not dry_run and not any(
+                isinstance(r, dict) and r.get("event") == "merged" and r.get("repo") == repo and r.get("pr") == pr_int
+                for r in cast(Any, journal).recent_rows(now_ts)
+            ): hold = True; continue
+            written += 1; newest = max(newest or "", at)
+            if not dry_run: prior.append({"event": "merged", "actor": "merge_watch", "repo": repo, "pr": pr_int})
+        if newest and not truncated and not hold: advanced[repo] = newest
+        total += written; print(f"merge_watch: {repo}: wrote {written}, cursor {advanced.get(repo) or cursor or floor}")
+    if not dry_run: core_store.atomic_write_text(state_path, json.dumps(advanced, sort_keys=True, indent=2) + "\n")
+    return total
+
+def post_merge_watch(rows: Iterable[Any], merge: Any) -> list[dict[str, Any]]:
+    if not isinstance(merge, Mapping) or type(merge.get("ts")) not in (int, float): return []
+    merge_ts: float = merge["ts"]
+    ticks: dict[float, Mapping[str, Any]] = {
+        r["ts"]: r for r in rows if isinstance(r, Mapping) and r.get("event") == "merge_health_tick"
+        and type(r.get("ts")) in (int, float) and 0 <= r["ts"] < float("inf")}
+    before_ts = max((ts for ts in ticks if ts < merge_ts), default=None)
+    before = ticks.get(before_ts, {}) if before_ts is not None else {}
+    before_data = before.get("data")
+    if not merge.get("sha") or not merge.get("parent") or before.get("head") != merge["parent"] or not isinstance(before_data, Mapping):
+        return []
+    after = [cast(Mapping[str, Any], ticks[ts]["data"]) for ts in sorted(ts for ts in ticks if ts >= merge_ts)[:2]
+             if ticks[ts].get("head") == merge["sha"] and isinstance(ticks[ts].get("data"), Mapping)]
+    return [{"merge": merge["sha"], "signal": signal, "before": True, "after": False}
+            for signal, required in _REQUIRED_HEALTH_TICKS.items()
+            if before_data.get(signal) is True and sum(tick.get(signal) is False for tick in after) >= required]
+
+def revert_merge(repo: str, sha: str, *, signal: str | None = None, before: Any = None, after: Any = None,
+                 observed_head: str | None = None) -> bool:
+    return bool(cast(Any, gh_gateway).revert_merge(repo, sha, signal=signal, before=before, after=after, observed_head=observed_head))
+
+def merge_watch_main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", default=os.environ.get("COORD_MERGE_WATCH_STATE", STATE))
+    parser.add_argument("--lookback-days", type=float, default=LOOKBACK)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    print(f"merge_watch: wrote {run_watch(state_path=args.state, lookback_days=args.lookback_days, dry_run=args.dry_run)} merged row(s)")
+    return 0
