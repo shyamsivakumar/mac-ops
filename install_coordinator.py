@@ -925,25 +925,86 @@ def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
         os.rename(stage, release); return release
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True); raise
-def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], backups: Path, state: list) -> None:
+def legacy_bin_readers(home: Path, migrated_at: float) -> list[int]:
+    if home.resolve() != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
+        return []
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,lstart=,args="], capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Cannot check running ~/.local/bin readers via ps: {exc}") from exc
+    if res.returncode != 0:
+        raise RuntimeError(f"Cannot check running ~/.local/bin readers via ps: {(res.stderr or res.stdout).strip()}")
+    prefix, raw_prefix = str((home / ".local/bin").resolve()) + "/", str(home / ".local/bin") + "/"
+    cutoff, pids, me = int(migrated_at) + 1, [], os.getpid()
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 7 or not parts[0].isdigit():
+            continue
+        pid, args = int(parts[0]), parts[6]
+        if pid == me or (prefix not in args and raw_prefix not in args):
+            continue
+        try:
+            started = time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            pids.append(pid)
+            continue
+        if started <= cutoff:
+            pids.append(pid)
+    return pids
+
+
+def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], backups: Path, state: list) -> bool:
     current, prev_dir = home / BIN_RELEASES / "current", current_release_dir(home)
+    marker = home / BIN_RELEASES / ".migrated-at"
     prev_link = state[0] = f"releases/{prev_dir.name}" if prev_dir is not None else None
-    release = stage_bin_release(home, bin_wanted)
-    state[1].append(release)
-    to_link, existing = [], []
+    missing_links, existing_links, pre_items = [], [], []
     for target, _, _ in bin_wanted:
         expected = bin_link_target(target, home)
         with safe_parent(target, create=True, allow_link=expected) as p:
-            with contextlib.suppress(FileNotFoundError):
-                if stat.S_ISLNK(os.stat(target.name, dir_fd=p, follow_symlinks=False).st_mode): continue
-        if (cur := read_regular(target)) is not None: existing.append((target, cur[0], stat.S_IMODE(cur[1].st_mode)))
-        to_link.append((target, expected))
-    if prev_link is None and existing:
-        pre = stage_bin_release(home, existing); state[1].append(pre); prev_link = f"releases/{pre.name}"
-        atomic_symlink(current, prev_link, allow_link="*")
-    if prev_link is None: atomic_symlink(current, f"releases/{release.name}", allow_link="*")
-    for target, expected in to_link: backup_target(target, backups, home); atomic_symlink(target, expected, allow_link=expected)
-    if prev_link is not None: atomic_symlink(current, f"releases/{release.name}", allow_link="*")
+            try:
+                is_link = stat.S_ISLNK(os.stat(target.name, dir_fd=p, follow_symlinks=False).st_mode)
+            except FileNotFoundError:
+                missing_links.append((target, expected))
+                continue
+        cur = read_regular(target, home) if is_link else read_regular(target)
+        if cur is not None:
+            pre_items.append((target, cur[0], stat.S_IMODE(cur[1].st_mode)))
+            if not is_link:
+                existing_links.append((target, expected))
+        elif not is_link:
+            missing_links.append((target, expected))
+    def expose(rel: Path) -> None:
+        atomic_symlink(current, f"releases/{rel.name}", allow_link="*")
+        state[2] = True
+        if rel in state[1]:
+            state[1].remove(rel)
+    if existing_links:
+        pre = stage_bin_release(home, pre_items)
+        state[1].append(pre)
+        expose(pre)
+        for target, expected in existing_links:
+            backup_target(target, backups, home)
+            atomic_symlink(target, expected, allow_link=expected)
+        write(marker, f"{time.time():.6f}\n".encode(), 0o600, backups)
+        return True
+    saved_marker = read_regular(marker)
+    if saved_marker is not None:
+        try:
+            migrated_at = float(saved_marker[0].decode().strip())
+        except ValueError:
+            migrated_at = time.time()
+        if active := legacy_bin_readers(home, migrated_at):
+            raise RuntimeError(f"Waiting for legacy ~/.local/bin readers to exit before switching revision: {active}")
+    release = stage_bin_release(home, bin_wanted)
+    state[1].append(release)
+    if prev_link is None:
+        expose(release)
+    for target, expected in missing_links:
+        backup_target(target, backups, home)
+        atomic_symlink(target, expected, allow_link=expected)
+    if prev_link is not None:
+        expose(release)
+    return False
 def backup_target(target: Path, backups: Path, home: Path | None = None) -> None:
     manifest_path = backups / "manifest.json"
     saved = read_regular(manifest_path)
@@ -1374,38 +1435,61 @@ def install(
         pass
     print(f"Backup transaction: {backups}", flush=True)
     bin_state: list | None = None
+    migrated = False
     try:
         use_atomic = os.environ.get(ATOMIC_FLAG, "1").strip().lower() not in FLAG_OFF
         if use_atomic and any(bin_link_target(t, home) is not None for t, _, _ in pending):
-            bin_state = [None, []]
-            install_bin_atomic(home, [i for i in wanted if bin_link_target(i[0], home) is not None], backups, bin_state)
-        for target, data, mode in ([i for i in pending if bin_link_target(i[0], home) is None] if use_atomic else pending):
-            if target == tickets:
-                current_tickets = read_regular(tickets)
-                initial_data = initial_tickets[0] if initial_tickets is not None else None
-                current_data = current_tickets[0] if current_tickets is not None else None
-                if current_data != initial_data:
-                    raise RuntimeError("tickets.json changed during install. Run install again.")
-            write(target, data, mode, backups, home)
-        receipt = {
-            "checkout": str(checkout),
-            "source_sha": source_sha,
-            "installed_at": time.time(),
-            "written": [str(t) for t, _, _ in pending],
-            "mod_hashes": mod_hashes,
-            "manifest": manifest_hashes(checkout),
-            "backups": str(backups),
-        }
-        write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
+            bin_state = [None, [], False]
+            migrated = install_bin_atomic(home, [i for i in wanted if bin_link_target(i[0], home) is not None], backups, bin_state)
+        if not migrated:
+            for target, data, mode in ([i for i in pending if bin_link_target(i[0], home) is None] if use_atomic else pending):
+                if target == tickets:
+                    current_tickets = read_regular(tickets)
+                    initial_data = initial_tickets[0] if initial_tickets is not None else None
+                    current_data = current_tickets[0] if current_tickets is not None else None
+                    if current_data != initial_data:
+                        raise RuntimeError("tickets.json changed during install. Run install again.")
+                write(target, data, mode, backups, home)
+            receipt = {
+                "checkout": str(checkout),
+                "source_sha": source_sha,
+                "installed_at": time.time(),
+                "written": [str(t) for t, _, _ in pending],
+                "mod_hashes": mod_hashes,
+                "manifest": manifest_hashes(checkout),
+                "backups": str(backups),
+            }
+            write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
         require_healthy(home)
     except (OSError, ValueError, RuntimeError) as exc:
-        if bin_state and bin_state[0]: atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
-        restore_files(backups, home)
-        if bin_state and not bin_state[0] and bin_state[1]:
-            with contextlib.suppress(FileNotFoundError, OSError, ValueError), safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
-                os.unlink("current", dir_fd=p)
-        for rel_path in (bin_state[1] if bin_state else ()): shutil.rmtree(rel_path, ignore_errors=True)
+        rb_errors = []
+        if bin_state and bin_state[0] and bin_state[2]:
+            try:
+                atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
+            except (OSError, ValueError) as rb_exc:
+                rb_errors.append(f"current restore: {rb_exc}")
+        try:
+            restore_files(backups, home)
+        except (OSError, ValueError, RuntimeError) as rb_exc:
+            rb_errors.append(str(rb_exc))
+        if bin_state and not bin_state[0] and bin_state[2]:
+            try:
+                with safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink("current", dir_fd=p)
+            except (OSError, ValueError) as rb_exc:
+                rb_errors.append(f"current unlink: {rb_exc}")
+        for rel_path in (bin_state[1] if bin_state else ()):
+            shutil.rmtree(rel_path, ignore_errors=True)
+        if rb_errors:
+            raise RuntimeError(f"{exc}; rollback incomplete: {'; '.join(rb_errors)}") from exc
         raise RuntimeError(f"{exc}; replaced files rolled back") from exc
+    if migrated:
+        print(f"Migrated ~/.local/bin to atomic release links; re-run install to apply the new revision. Backups: {backups}")
+        return
+    if bin_state is not None:
+        with contextlib.suppress(FileNotFoundError), safe_parent(home / BIN_RELEASES / ".migrated-at") as p:
+            os.unlink(".migrated-at", dir_fd=p)
     print(f"Wrote {len(pending)} coordinator files. Backups: {backups}")
     finish_jobs()
 

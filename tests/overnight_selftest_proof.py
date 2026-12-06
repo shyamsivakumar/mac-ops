@@ -2551,7 +2551,9 @@ def gate_round_cap():
         buggy = ("FAIL", {"threadId": "gate"}, "Major — a.py:9 loses a write.\n\nThe diff also exceeds the 150-line limit.\n\nVERDICT: FAIL")
         before = list(sent)
         emitted = []
-        with patch.object(lane.journal, "emit", lambda event, *a, **kw: emitted.append(kw)):
+        # mac-ops is no longer strict (cap lifted 2026-12-06); mark the fixture repo strict to keep proving the park path.
+        with patch.object(lane.journal, "emit", lambda event, *a, **kw: emitted.append(kw)), \
+             patch.object(lane.gate_policy, "STRICT_SIZE_REPOS", frozenset({repo})):
             fresh = {}
             exact(act(40, heads[0], fresh, verdict=sized), "parked")
             files = None
