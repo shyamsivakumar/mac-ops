@@ -109,3 +109,26 @@ FAILED (failures=1)
   Ran 1 test in 0.001s
   FAILED (failures=8)
   ```
+- **3g (`scripts/worktree_create.py` — force `try_clove` to fall back instead of returning `"clove"`):**
+  Command: `python3 -m unittest tests.test_stage2_restored_proofs.TestRestoredWorktreeCreateFallback` (exit 1)
+  ```
+  AssertionError: Tuples differ: ('git-worktree', 'forced_fallback') != ('clove', None)
+  Ran 1 test in 2.054s
+  FAILED (failures=1)
+  ```
+
+## 4. Green under default macOS `TMPDIR` and `TMPDIR=/tmp` (`62523ff80`)
+
+Commands:
+```
+env -u TMPDIR python3 -m unittest -v tests.test_stage2_restored_proofs tests.test_orphan_script_proofs_removed_proof
+TMPDIR=/tmp python3 -m unittest tests.test_stage2_restored_proofs
+```
+
+Outputs (both exit 0):
+```
+Ran 17 tests in 8.906s
+OK
+Ran 14 tests in 5.941s
+OK
+```
