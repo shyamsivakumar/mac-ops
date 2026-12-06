@@ -1,8 +1,10 @@
 """Pure Tier-0 GitHub CLI argv tables, tokenizer, and HTTP header/pagination parsers."""
 from __future__ import annotations
 
-from collections.abc import Sequence
-import json, re
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+import hashlib, json, re
 
 COLLECTION_ROUTES: tuple[str, ...] = (
     r"repos/[^/]+/[^/]+/(?:issues|pulls|commits|branches|tags|releases|labels|milestones|events|contributors|collaborators|forks|stargazers|subscribers|topics|environments|deployments|comments|statuses|check-runs|actions/runs|actions/workflows)",
@@ -234,3 +236,103 @@ def classify(stderr: str) -> str:
     if any(k in text for k in ("401", "bad credentials", "gh auth login", "not logged in", "authentication", "requires authentication")): return "auth"
     if any(k in text for k in ("error connecting", "no such host", "dial tcp", "network", "timeout", "tls", "connection")): return "offline"
     return "error"
+
+DEFAULT_FLOOR: int = 1500
+TOKEN_VARS: tuple[str, ...] = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+MERGE_SCORE_ACTORS: dict[tuple[str, str], str] = {("gate_queued", "gatekeep"): "coordq", ("merge_intent", "lane"): "lane_driver", ("merged", "lane"): "lane_driver"}
+class ApiBudgetExhausted(RuntimeError): pass
+
+def cacheable(argv: Sequence[object] | None, *, enabled: bool | Callable[[], bool] = True, account: str | Callable[[], str] = "") -> bool:
+    if not _is_gh(argv) or not (enabled() if callable(enabled) else enabled): return False
+    words = [str(word) for word in (argv or [])[1:]]
+    if not words or has_flag(argv, "--web", "-w") or unknown_short_flag(argv) or any(w in CREDENTIAL_FLAGS for w in words) or has_body(argv): return False
+    if not (account() if callable(account) else account): return False
+    if (words[0], verb(argv)) in READ_COMMANDS: return True
+    if words[0] != "api": return False
+    if immutable(argv): return True
+    path = endpoint(argv)
+    if method(argv) != "GET" or "?" not in path: return False
+    clean = path.split("?", 1)[0].rstrip("/").lstrip("/")
+    return any(re.fullmatch(pattern, clean) for pattern in COLLECTION_ROUTES)
+
+def single_object(argv: Sequence[object] | None, *, enabled: bool | Callable[[], bool] = True, account: str | Callable[[], str] = "") -> bool:
+    if not _is_gh(argv) or not (enabled() if callable(enabled) else enabled) or has_body(argv) or unknown_short_flag(argv): return False
+    if not (account() if callable(account) else account): return False
+    path = endpoint(argv)
+    return bool(path) and "?" not in path and method(argv) == "GET" and any(re.fullmatch(p, path.lstrip("/")) for p in SINGLE_OBJECT_ROUTES)
+
+def conditional(argv: Sequence[object] | None, *, enabled: bool | Callable[[], bool] = True, account: str | Callable[[], str] = "", eligible: bool | None = None) -> bool:
+    allowed = (cacheable(argv, enabled=enabled, account=account) or single_object(argv, enabled=enabled, account=account)) if eligible is None else eligible
+    if not allowed: return False
+    words = [str(word) for word in (argv or [])[1:]]
+    if not words or words[0] != "api" or include_requested(argv) or paginated(argv) != has_flag(argv, "--slurp"): return False
+    return not any(word in ("-X", "--method") for word in words)
+
+def _token_id(env: Mapping[str, str] | None = None) -> str:
+    if not env: return ""
+    values = [env.get(name) or "" for name in TOKEN_VARS]
+    return hashlib.sha256("\0".join(values).encode()).hexdigest()[:16] if any(values) else ""
+
+def argv_host(argv: Sequence[object] | None, *, default_repo: str = "") -> str:
+    words = [str(word) for word in (argv or [])[1:]]
+    for index, word in enumerate(words):
+        if word == "--hostname" and index + 1 < len(words): return words[index + 1]
+        if word.startswith("--hostname="): return word.split("=", 1)[1]
+    selector = default_repo or ""
+    for index, word in enumerate(words):
+        if word in ("-R", "--repo") and index + 1 < len(words): selector = words[index + 1]
+        elif word.startswith("--repo="): selector = word.split("=", 1)[1]
+    parts = selector.split("/")
+    return parts[0] if len(parts) == 3 and parts[0] else ""
+
+def quota_key(host: str | None = None, *, env: Mapping[str, str] | None = None, account_lookup: Callable[[str], str] | None = None, token_id: str | Callable[[], str] | None = None) -> str:
+    env_map = env or {}
+    resolved_host = host or env_map.get("GH_HOST") or "github.com"
+    account = env_map.get("COORDINATOR_GH_ACCOUNT") or (account_lookup(resolved_host) if account_lookup else "")
+    if not account: return ""
+    tid = _token_id(env_map) if token_id is None else (token_id() if callable(token_id) else token_id)
+    return "|".join((resolved_host, account, env_map.get("GH_CONFIG_DIR") or "", tid))
+
+def remaining_or_none(reader: Callable[..., dict[str, int]], *, timeout: float = 60, host: str | None = None) -> dict[str, int] | None:
+    try: return reader(timeout=timeout, host=host)
+    except ApiBudgetExhausted: return None
+
+def guard_floor(limit: int | None = None, *, remaining: Mapping[str, int] | None = None, reader: Callable[[], Mapping[str, int] | None] | None = None, default_floor: int | Callable[[], int] = DEFAULT_FLOOR, priority_active: bool = False) -> Mapping[str, int] | None:
+    if priority_active: return None
+    quota = reader() if (remaining is None and reader is not None) else remaining
+    resolved_limit = (default_floor() if callable(default_floor) else default_floor) if limit is None else limit
+    if quota and min(quota.values()) < resolved_limit: raise ApiBudgetExhausted(f"optional reads stopped: remaining={quota}, floor={resolved_limit}")
+    return quota
+
+def below_floor(limit: int | None = None, *, remaining: Mapping[str, int] | None = None, reader: Callable[[], Mapping[str, int] | None] | None = None, default_floor: int | Callable[[], int] = DEFAULT_FLOOR) -> bool:
+    quota = reader() if (remaining is None and reader is not None) else remaining
+    return bool(quota and min(quota.values()) < ((default_floor() if callable(default_floor) else default_floor) if limit is None else limit))
+
+def merge_scores(now: float, journal_rows: Iterable[object], log_lines: Iterable[str]) -> dict[tuple[str, str], int]:
+    merged: dict[tuple[str, int, str], float] = {}
+    events: list[tuple[str, float, tuple[str, int, str]]] = []
+    for row in journal_rows:
+        if not isinstance(row, Mapping): continue
+        event, repo, pr, head, ts = (row.get(k) for k in ("event", "repo", "pr", "head", "ts"))
+        if not (isinstance(repo, str) and isinstance(pr, int) and type(pr) is int and isinstance(head, str) and re.fullmatch(SHA, head) and isinstance(ts, (int, float)) and type(ts) in (int, float) and 0 < ts <= now): continue
+        key, ts_val = (repo, pr, head), float(ts)
+        if event == "merged": merged[key] = min(merged.get(key, ts_val), ts_val)
+        actor = row.get("actor")
+        if isinstance(event, str) and isinstance(actor, str) and (actor_caller := MERGE_SCORE_ACTORS.get((event, actor))) is not None: events.append((actor_caller, ts_val, key))
+    anchors: dict[str, list[tuple[float, tuple[str, int, str]]]] = defaultdict(list)
+    for actor_caller, ts_val, key in sorted(events):
+        if key in merged and ts_val <= merged[key]: anchors[actor_caller].append((ts_val, key))
+    anchor_times = {name: [t for t, _ in items] for name, items in anchors.items()}
+    votes: dict[tuple[str, str], set[tuple[str, int, str]]] = defaultdict(set)
+    for line in log_lines:
+        try: entry = json.loads(line)
+        except ValueError: continue
+        if not isinstance(entry, Mapping) or entry.get("cost") == 0: continue
+        name, route_name, ts = (entry.get(k) for k in ("caller", "route", "ts"))
+        if not (isinstance(name, str) and name in anchors and isinstance(route_name, str) and isinstance(ts, (int, float)) and type(ts) in (int, float) and 0 < ts <= now): continue
+        start, end = bisect_left(anchor_times[name], float(ts)), bisect_left(anchor_times[name], float(ts) + 30)
+        votes[(name, route_name)].update(key for _, key in anchors[name][start:end])
+    return {key: len(matches) for key, matches in votes.items()}
+
+def priority(call: Sequence[object] | None, scores: Mapping[tuple[str, str], int], *, caller_name: str) -> int:
+    return scores.get((caller_name, route(call)), 0)
