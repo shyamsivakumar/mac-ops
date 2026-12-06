@@ -13,7 +13,7 @@ else:
 MAP = Path("coordinator/PARTS.md")
 ADDITIONAL_FILES = {
     "Close": ("coordinator/bin/prompt_paths.py", "coordinator/bin/pr_refs.py"),
-    "Dispatch": ("coordinator/bin/core_store.py",),
+    "Dispatch": ("coordinator/bin/core_runner.py", "coordinator/bin/core_store.py"),
     "Drive": ("coordinator/overnight/proofs/item_failure.py",),
     "Gate": ("coordinator/bin/answer_format.py", "coordinator/bin/core_policy.py", "coordinator/bin/lane_briefs.py",
              "coordinator/bin/proof_file.py", "coordinator/bin/proof_run.py"),
