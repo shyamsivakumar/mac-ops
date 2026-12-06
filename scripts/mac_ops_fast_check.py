@@ -55,7 +55,7 @@ RUFF_VERSION = TOOL_VERSIONS["ruff"]
 # Only the pyflakes and bugbear rule sets are on.
 RUFF_RULES = "F,B"
 # mypy checks these modules only; each one is added once it is clean.
-MYPY_TARGETS = ("board_resources.py", "coordinator/bin/core_store.py")
+MYPY_TARGETS = ("board_resources.py", "coordinator/bin/core_gh.py", "coordinator/bin/core_policy.py", "coordinator/bin/core_store.py")
 RUFF_BASELINE = "scripts/ruff-baseline.txt"
 FINDING_RULES = "scripts/finding_rules.json"
 
