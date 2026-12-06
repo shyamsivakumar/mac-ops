@@ -1306,3 +1306,110 @@ def render_close_check_output(repo: str, pr: int, result: Mapping[str, Any], *, 
     return [f"close check: {repo}#{pr} (merge {str(result['merge'])[:12]})", *(f"{i['item']}: {i['status']} - {i['detail']}" for i in items), f"RESULT: {'FAIL' if failed else 'PASS'}{target}"], (1 if failed else 0)
 def render_close_check_error(error: Any) -> tuple[list[str], int]:
     return [f"close check: could not read the pull request: {error}", "RESULT: FAIL"], 1
+
+PROOF_SHA, PROOF_TIMEOUT, SELFTEST_TIMEOUT = re.compile(r"^[0-9a-f]{40}$"), 120, 180
+PROOF_LINE = re.compile(r"^\s*(?:\d+\.\s*)?proof command:[ \t]*(.*)$", re.I | re.M)
+SELFTEST_PATHS: frozenset[str] = frozenset({"coordinator/overnight/selftest.py", "tests/overnight_selftest_proof.py"})
+UNITTEST_PATH, FINDING_TEST_PATH, FINDING_TEST_MAX_CHARS = re.compile(r"tests/test[^/]*\.py"), re.compile(r"tests/test_[a-zA-Z0-9_]+\.py"), 16000
+UNITTEST_RAN, UNITTEST_SKIPPED, UNITTEST_FAILED = re.compile(r"^Ran ([1-9]\d*) tests? in ", re.M), re.compile(r"\bskipped=(\d+)"), re.compile(r"^FAILED \((.*)\)$", re.M)
+SELFTEST_STATUS_LINE, SELFTEST_IMPORT_ERROR = re.compile(r"^(PASS|FAIL) ", re.M), re.compile(r"^(?:ImportError|ModuleNotFoundError|AttributeError):", re.M)
+SANDBOX_LIBRARIES: tuple[str, ...] = ("/System/Library", "/usr/lib", "/usr/share", "/opt/homebrew/Cellar")
+SANDBOX_RLIMIT_SCRIPT = "import os, resource, sys\nresource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))\nos.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+_PROOF_META_KEYS = {"expected red signature": "signature", "expected on main": "expected_main", "expected on the head": "expected_head"}
+def parse_proof_body(text: str) -> dict[str, str | None]:
+    lines = text.splitlines()
+    if (found := next(((i, m) for i, line in enumerate(lines) if (m := PROOF_LINE.match(line))), None)) is None:
+        raise ValueError("the ticket body carries no proof command")
+    inline = found[1].group(1).strip()
+    inline = inline.strip("`").strip() if len(inline) > 1 and inline.startswith("`") and inline.endswith("`") else inline
+    cmd_lines, i = ([inline] if inline else []), found[0] + 1
+    if not cmd_lines and i < len(lines) and lines[i].strip().startswith("```"):
+        i += 1
+    while i < len(lines) and not (lines[i].strip().startswith("```") or lines[i].strip().lower().startswith(("expected on", "expected red signature"))):
+        cmd_lines.append(lines[i])
+        i += 1
+    if not (cmd := "\n".join(cmd_lines).strip()):
+        raise ValueError("the ticket body carries no proof command")
+    spec: dict[str, str | None] = {"cmd": cmd, "expected_main": None, "expected_head": None, "signature": None}
+    for line in lines[i:i + 6]:
+        head, sep, tail = line.partition(":")
+        if sep and (key := _PROOF_META_KEYS.get(head.lstrip().lower())):
+            spec[key] = tail.strip() or (None if key == "signature" else "")
+    return spec
+def classify_proof_run(mode: str, sha: str, code: int, output: str, timed_out: bool, signature: str | None = None) -> dict[str, Any]:
+    matched = bool(re.search(signature, output)) if signature else None
+    state = "unresolved" if timed_out else (("red" if code != 0 and (signature is None or matched) else "unresolved") if mode == "red" else ("green" if code == 0 else "unresolved"))
+    return {"state": state, "exit": code, "matched": matched, "ref": sha}
+def format_proof_record(mode: str, sha: str, cmd: str, output: str, result: Mapping[str, Any]) -> str:
+    return f"## Proof run: {mode} {sha}\n\n```sh\n{cmd}\n```\n\n```\n{output[-4000:]}\n```\n\n{json.dumps(result)}\n"
+def proof_test_command(path: str, python: str = "python3", *, selftest_paths: Collection[str] = SELFTEST_PATHS) -> str | None:
+    return shlex.join([python, "-m", "unittest", path]) if UNITTEST_PATH.fullmatch(path) else (shlex.join([python, "coordinator/overnight/overnight", "selftest"]) if path in selftest_paths else None)
+def parse_name_status_z(raw: str) -> dict[str, str]:
+    return {f[i + 1]: f[i] for f in (raw.split("\0")[:-1],) for i in range(0, len(f) - 1, 2)}
+def select_changed_proof_tests(paths: Mapping[str, str], command_fn: Callable[[str], str | None], *, selftest_paths: Collection[str] = SELFTEST_PATHS) -> tuple[dict[str, str], bool]:
+    tests = {p: cmd for p, st in paths.items() if st in ("A", "M", "T") and (cmd := command_fn(p))}
+    return tests, bool(tests) and all(p.startswith(("tests/", "evidence/")) or p.endswith(".md") or p in selftest_paths for p in paths)
+def build_head_only_outcomes(results: Mapping[str, int | str]) -> dict[str, Any]:
+    head_only = [p for p, r in results.items() if r == 0]
+    skip_reasons = {p: (r if isinstance(r, str) else "head_not_green") for p, r in results.items() if r != 0}
+    return {"red": [], "green": [], "skipped": list(skip_reasons), "head_only": head_only, **({"skip_reasons": skip_reasons} if skip_reasons else {})}
+def proof_test_timeout(path: str, *, default_timeout: int = PROOF_TIMEOUT, selftest_paths: Collection[str] = SELFTEST_PATHS) -> int:
+    return SELFTEST_TIMEOUT if path in selftest_paths or not path.startswith("tests/") else default_timeout
+def classify_test_exit(path: str, code: int | None, output: str, timed_out: bool, *, reverted: bool = False, selftest_paths: Collection[str] = SELFTEST_PATHS) -> int | str:
+    is_selftest, failed_run = path in selftest_paths, "base_crash" if reverted else "head_not_green"
+    if timed_out:
+        return "base_timeout" if reverted else "head_timeout"
+    if code is None or code not in (0, 1):
+        return failed_run
+    if path.startswith("tests/") and not is_selftest:
+        ran, skipped = UNITTEST_RAN.search(output), UNITTEST_SKIPPED.search(output)
+        if "unittest.loader._FailedTest" in output:
+            return 1 if reverted and code == 1 else failed_run
+        if not ran:
+            return "base_no_tests" if reverted and code == 0 else failed_run
+        if skipped and skipped[1] == ran[1]:
+            return "base_all_skipped" if reverted else failed_run
+    elif not SELFTEST_STATUS_LINE.search(output):
+        return 1 if reverted and code == 1 and SELFTEST_IMPORT_ERROR.search(output) else failed_run
+    return code
+def build_revert_overlay(commands: Mapping[str, str | None], changed_z: str) -> list[str]:
+    return [f":(literal){p}" for p in sorted({p for p, c in commands.items() if c} | set(filter(None, changed_z.split("\0"))))]
+def evaluate_revert_tests(commands: Mapping[str, str | None], run_test: Callable[[str, str, bool], int | str] | None = None, *, overlay_failed: bool = False) -> dict[str, Any]:
+    outcomes: dict[str, Any] = {"red": [], "green": [], "skipped": []}
+    skip_reasons: dict[str, str] = dict.fromkeys(commands, "overlay_failed") if overlay_failed else {}
+    if not overlay_failed:
+        for path, command in commands.items():
+            if not command:
+                skip_reasons[path] = "unsupported_test"
+            elif run_test is None:
+                raise ValueError("run_test callback is required")
+            elif (after := run_test(path, command, False)) != 0:
+                skip_reasons[path] = after if isinstance(after, str) else "head_not_green"
+            elif isinstance(before := run_test(path, command, True), str):
+                skip_reasons[path] = before
+            else:
+                outcomes["red" if before else "green"].append(path)
+    return {**outcomes, "skipped": list(skip_reasons), "skip_reasons": skip_reasons} if skip_reasons else outcomes
+def validate_finding_test(repo_dir: Any, head: Any, test: Any) -> tuple[str, str, str] | dict[str, str]:
+    if not isinstance(test, dict) or not all(isinstance(test.get(k), str) for k in ("path", "content", "command")):
+        return {"state": "error", "output": "expected path, content and command for one new unittest module"}
+    path, content = test["path"], test["content"]
+    if not FINDING_TEST_PATH.fullmatch(path) or not content.strip() or len(content) > FINDING_TEST_MAX_CHARS:
+        return {"state": "error", "output": "expected a non-empty tests/test_*.py attachment (at most 16000 characters)"}
+    module = path[:-3].replace("/", ".")
+    if test["command"] != f"python3 -m unittest {module}":
+        return {"state": "error", "output": f"expected python3 -m unittest {module}"}
+    if not repo_dir or not isinstance(head, str) or not PROOF_SHA.fullmatch(head):
+        return {"state": "error", "output": "a repository checkout and full commit SHA are required"}
+    return path, content, module
+def build_finding_sandbox_argv(python: str, base_prefix: str, scratch_dir: str, git_path: str, module: str) -> list[str]:
+    scratch, libraries = json.dumps(scratch_dir), " ".join(f"(subpath {json.dumps(str(p))})" for p in (base_prefix, *SANDBOX_LIBRARIES))
+    profile = (f"(version 1)(deny default)(deny network*)(allow file-read-metadata sysctl-read)\n(allow process-exec (literal {json.dumps(python)}))\n"
+               f'(allow file-read* file-map-executable {libraries} (subpath {scratch})\n  (literal "/") (literal "/dev/null") (literal "/dev/urandom"))\n'
+               f"(allow file-write* (subpath {scratch}))\n(deny file-write* (literal {json.dumps(git_path)}))")
+    return ["/usr/bin/sandbox-exec", "-p", profile, python, "-I", "-c", SANDBOX_RLIMIT_SCRIPT, "-m", "unittest", module]
+def classify_finding_test_output(returncode: int, output: str) -> tuple[str, str]:
+    ran, skipped = UNITTEST_RAN.search(output), UNITTEST_SKIPPED.search(output)
+    ok = bool(ran and not (skipped and skipped[1] == ran[1]))
+    state = "green" if ok and returncode == 0 else ("red" if ok and returncode == 1 and (s := UNITTEST_FAILED.search(output)) and "failures=" in s[1] and "errors=" not in s[1] else "error")
+    return state, output or f"test exited {returncode} without output"
