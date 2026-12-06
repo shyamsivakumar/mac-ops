@@ -750,7 +750,7 @@ def merged_restart():
 
         def command(cmd, timeout=150, actions=actions, board=board, searches=searches):
             if cmd[:3] == ["gh", "pr", "list"]:
-                exact(cmd[cmd.index("--limit") + 1], "300")
+                exact(cmd[cmd.index("--limit") + 1], str(lane.SETTLE_PR_LIMIT))
                 searches.append(cmd[cmd.index("--search") + 1])
                 return json.dumps(merged)
             if cmd[:2] == ["ticket", "close"]:
@@ -791,7 +791,7 @@ def merged_restart():
             for _ in range(2):
                 lane.settle_merged_prs(repo, ledger)
                 exact(actions, expected)
-            exact(searches, [f"merged:>={days_ago(lane.SETTLE_LOOKBACK_DAYS)[:10]}"] * 2)
+            exact(searches, [f"merged:>={days_ago(lane.SETTLE_LOOKBACK_DAYS)[:10]} sort:updated-desc"] * 2)
             item_id = f"lane-merged-unreviewed-{key}-20"
             queue = Path(scratch, "decision-queue.json")
             entries = json.loads(queue.read_text())["items"] if queue.exists() else {}
@@ -6916,7 +6916,7 @@ def inbox():
         script = ("import json,sys;sys.path.insert(0,sys.argv[1]);import inbox;"
                   "open(sys.argv[3],'w').write(json.dumps([r['id'] for r in inbox.claim('coordinator',worker=sys.argv[2],now=50.0,limit=6)]))")
         outputs = [os.path.join(os.environ["COORD_INBOX_DIR"], name + ".json") for name in ("w1", "w2")]
-        children = [os.spawnv(os.P_NOWAIT, sys.executable, [sys.executable, "-c", script, str(ROOT.parent / "bin"), f"w{n + 1}", outputs[n]])
+        children = [os.spawnv(os.P_NOWAIT, sys.executable, [sys.executable, "-c", script, str(ROOT if (ROOT / "inbox.py").is_file() else ROOT.parent / "bin"), f"w{n + 1}", outputs[n]])
                     for n in range(2)]
         for child in children:
             exact(os.waitpid(child, 0)[1], 0)
@@ -7496,6 +7496,11 @@ EVALS = {"send-integrity": send_integrity, "root-workspace": root_workspace, "wo
 
 
 def main():
+    # The tick (dev.coordinator.tick) runs this selftest with ORB_DISPATCH=1 and ORB_REPOS set; the fixtures assume the
+    # default dispatch path, so the tick's routing flags must not leak in (tick alert 2026-12-06: root-workspace and
+    # router-blocked failed only under the tick's environment).
+    for name in ("ORB_DISPATCH", "ORB_REPOS"):
+        os.environ.pop(name, None)
     os.environ["COORD_JOURNAL_DIR"] = tempfile.mkdtemp(prefix="selftest-journal-")
     source = ROOT.parent / "config/tickets.json"
     if not source.is_file():

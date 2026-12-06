@@ -253,13 +253,13 @@ def close_after_merge(repo, number, head, issue, gate, ledger, merged_at=None):
 
 
 SETTLE_LOOKBACK_DAYS = 3
-SETTLE_PR_LIMIT = 300
+SETTLE_PR_LIMIT = 1000  # mac-ops merged 300+ PRs in 3 days on 2026-12-06
 
 
 def settle_merged_prs(repo, ledger):
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - SETTLE_LOOKBACK_DAYS * 86400))
     merged = json.loads(run(["gh", "pr", "list", "-R", repo, "--state", "merged",
-                             "--search", f"merged:>={since[:10]}", "--limit", str(SETTLE_PR_LIMIT),
+                             "--search", f"merged:>={since[:10]} sort:updated-desc", "--limit", str(SETTLE_PR_LIMIT),
                              "--json", "number,headRefOid,body,mergedAt,baseRefName"]) or "[]")
     if len(merged) == SETTLE_PR_LIMIT:
         print(f"SETTLE TRUNCATED {repo}: {SETTLE_PR_LIMIT} merged PRs since {since[:10]}, "
