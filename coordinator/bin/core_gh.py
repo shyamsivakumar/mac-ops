@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import core_store, gh_gateway, journal
+    _TreeEntry = tuple[Any, Any, Any]
+    _TreeListing = tuple[dict[str, _TreeEntry], dict[str, str]]
 elif __package__:
     from . import core_store, journal
     sys.modules.setdefault("journal", journal)
@@ -220,7 +222,7 @@ CLEAR: str = "clear"
 UNKNOWN: str = "unknown"
 LOOP_HOLD: str = "loop_hold"
 DEFAULT_BASE: str = "main"
-_tree_diff: Callable[[Callable[[str], Any], str, str, str], Iterable[Any] | None] | None = None
+TREE_REQUESTS: int = 5000
 
 
 def is_prompt_path(path: Any) -> bool:
@@ -307,3 +309,118 @@ def one_object(value: Any) -> dict[str, Any] | None:
                 return cast(dict[str, Any], row)
     return None
 
+
+def tree_entries(tree: Any, prefix: str = "") -> dict[str, _TreeEntry] | None:
+    obj = one_object(tree)
+    if not isinstance(obj, dict) or obj.get("truncated"): return None
+    entries = obj.get("tree")
+    if not isinstance(entries, list): return None
+    paths: dict[str, _TreeEntry] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") == "tree": continue
+        path = entry.get("path")
+        if not isinstance(path, str) or not path: return None
+        paths[prefix + path] = (entry.get("type"), entry.get("mode"), entry.get("sha"))
+    return paths
+
+def tree_paths(fetch: Callable[[str], Any], repo: str, ref: str, requests: list[int] | None = None) -> dict[str, _TreeEntry] | None:
+    budget = [TREE_REQUESTS] if requests is None else requests
+    budget[0] -= 1
+    if budget[0] < 0: return None
+    root = fetch(f"repos/{repo}/git/trees/{ref}?recursive=1")
+    complete = tree_entries(root)
+    if complete is not None: return complete
+    tree = one_object(root)
+    if not isinstance(tree, dict) or not tree.get("truncated"): return None
+    paths: dict[str, _TreeEntry] = {}
+    stack: list[tuple[Any, str]] = [(ref, "")]
+    while stack:
+        sha, prefix = stack.pop()
+        if not isinstance(sha, str) or not sha: return None
+        budget[0] -= 1
+        if budget[0] < 0: return None
+        directory = one_object(fetch(f"repos/{repo}/git/trees/{sha}"))
+        if not isinstance(directory, dict) or directory.get("truncated"): return None
+        entries = directory.get("tree")
+        if not isinstance(entries, list): return None
+        for entry in entries:
+            if not isinstance(entry, dict): return None
+            path = entry.get("path")
+            if not isinstance(path, str) or not path: return None
+            if entry.get("type") == "tree":
+                sub_sha = entry.get("sha")
+                if not isinstance(sub_sha, str) or not sub_sha: return None
+                stack.append((sub_sha, f"{prefix}{path}/")); continue
+            paths[prefix + path] = (entry.get("type"), entry.get("mode"), entry.get("sha"))
+    return paths
+
+def parse_listing(listing: Any) -> _TreeListing | None:
+    obj = one_object(listing)
+    if not isinstance(obj, dict) or obj.get("truncated"): return None
+    entries = obj.get("tree")
+    if not isinstance(entries, list): return None
+    files: dict[str, _TreeEntry] = {}
+    directories: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict): return None
+        path = entry.get("path")
+        if not isinstance(path, str) or not path: return None
+        if entry.get("type") == "tree":
+            sha = entry.get("sha")
+            if not isinstance(sha, str) or not sha: return None
+            directories[path] = sha; continue
+        files[path] = (entry.get("type"), entry.get("mode"), entry.get("sha"))
+    return files, directories
+
+def read_listing(fetch: Callable[[str], Any], repo: str, ref: str, budget: list[int], recursive: bool = False) -> _TreeListing | None:
+    budget[0] -= 1
+    if budget[0] < 0: return None
+    return parse_listing(fetch(f"repos/{repo}/git/trees/{ref}{'?recursive=1' if recursive else ''}"))
+
+def walked_changes(
+    fetch: Callable[[str], Any], repo: str, before: _TreeListing | None, base: str,
+    after: _TreeListing | None, head: str, budget: list[int],
+) -> list[str] | None:
+    def root(side: _TreeListing | None, ref: str) -> _TreeListing | None:
+        if side is None: return read_listing(fetch, repo, ref, budget)
+        files, directories = side
+        return ({p: e for p, e in files.items() if "/" not in p}, {p: s for p, s in directories.items() if "/" not in p})
+
+    before_root, after_root = root(before, base), root(after, head)
+    if before_root is None or after_root is None: return None
+    changed: set[str] = set()
+    stack: list[tuple[_TreeListing, _TreeListing, str]] = [(before_root, after_root, "")]
+    while stack:
+        (before_files, before_dirs), (after_files, after_dirs), prefix = stack.pop()
+        for name, entry in after_files.items():
+            if before_files.get(name) != entry: changed.add(prefix + name)
+        for name in before_files:
+            if name not in after_files: changed.add(prefix + name)
+        for name in set(before_dirs) | set(after_dirs):
+            before_sha, after_sha = before_dirs.get(name), after_dirs.get(name)
+            if before_sha is not None and before_sha == after_sha: continue
+            sides: list[_TreeListing] = []
+            for sha in (before_sha, after_sha):
+                side: _TreeListing | None = ({}, {}) if sha is None else read_listing(fetch, repo, sha, budget)
+                if side is None: return None
+                sides.append(side)
+            stack.append((sides[0], sides[1], f"{prefix}{name}/"))
+    return sorted(changed)
+
+def changed_paths(before: Any, after: Any) -> list[str] | None:
+    if not isinstance(before, dict) or not isinstance(after, dict): return None
+    changed: set[str] = {path for path, sha in after.items() if before.get(path) != sha}
+    changed.update(path for path in before if path not in after)
+    return sorted(changed)
+
+def tree_diff(fetch: Callable[[str], Any], repo: str, base: str, head: str, requests: list[int] | None = None) -> list[str] | None:
+    budget = [TREE_REQUESTS] if requests is None else requests
+    compare = one_object(fetch(f"repos/{repo}/compare/{base}...{head}"))
+    merge_base = ((compare or {}).get("merge_base_commit") or {}).get("sha")
+    if not isinstance(merge_base, str) or not merge_base: return None
+    before = read_listing(fetch, repo, merge_base, budget, recursive=True)
+    after = read_listing(fetch, repo, head, budget, recursive=True)
+    if before is not None and after is not None: return changed_paths(before[0], after[0])
+    return walked_changes(fetch, repo, before, merge_base, after, head, budget)
+
+_tree_diff: Callable[[Callable[[str], Any], str, str, str], Iterable[Any] | None] | None = tree_diff
