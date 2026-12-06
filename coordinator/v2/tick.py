@@ -126,23 +126,35 @@ def _run_t3(tool: str, args: Mapping[str, Any], *, t3_bin: str = DEFAULT_T3MCP, 
     return proc.returncode, (proc.stdout if proc.returncode == 0 else (proc.stderr or proc.stdout)).strip()
 
 
-def _append_journal_row(base_path: Path, row: Mapping[str, Any]) -> None:
-    ts = _finite(row.get("ts"))
-    target = base_path if base_path.suffix == ".jsonl" else base_path / f"events-{datetime.fromtimestamp(ts if ts is not None else time.time(), timezone.utc).strftime('%Y-%m')}.jsonl"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    raw = journal.serialize(row).encode("utf-8")
-    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        view, written = memoryview(raw), 0
-        while written < len(raw):
-            written += os.write(fd, view[written:])
-    finally:
+def _journal_target(base_path: Path, ts: float) -> Path:
+    if base_path.suffix == ".jsonl":
+        return base_path
+    return base_path / f"events-{datetime.fromtimestamp(ts, timezone.utc).strftime('%Y-%m')}.jsonl"
+
+
+def _append_journal_rows(base_path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    if not rows:
+        return
+    by_target: dict[Path, list[bytes]] = {}
+    for row in rows:
+        ts = _finite(row.get("ts"))
+        target = _journal_target(base_path, ts if ts is not None else time.time())
+        by_target.setdefault(target, []).append(journal.serialize(row).encode("utf-8"))
+    for target, chunks in by_target.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        raw = b"".join(chunks)
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            view, written = memoryview(raw), 0
+            while written < len(raw):
+                written += os.write(fd, view[written:])
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
 
 
 def _board_path_for(board: str, decisions_path: Path, owner_path: Path | None) -> Path:
@@ -187,7 +199,7 @@ def _sync_board_file(path: Path, cards: Sequence[ask.Card], withdrawals: Sequenc
         fcntl.flock(lfd, fcntl.LOCK_EX)
         existing = _read_board_items(path)
         if existing is None:
-            return False
+            raise OSError(f"unreadable or malformed board file: {path}")
         items, changed = _reconcile_board(existing, cards, withdrawals)
         if not changed:
             return False
@@ -239,49 +251,88 @@ def _extract_thread_id(raw: str) -> str | None:
     return None
 
 
-def _build_pr_index(events: Sequence[journal.Event]) -> Callable[[str, int], list[journal.Event]]:
+def _build_pr_index(events: Sequence[journal.Event]) -> Callable[[str, int], tuple[list[journal.Event], list[int]]]:
     pr_idx: dict[tuple[str, int], list[int]] = {}
     tk_idx: dict[tuple[str, int], list[int]] = {}
+    tk_prs: dict[tuple[str, int], set[tuple[str, int]]] = {}
     thr_idx: dict[str, list[int]] = {}
     item_idx: dict[Any, list[int]] = {}
-    att_idx: dict[Any, list[int]] = {}
-    pr_tks: dict[tuple[str, int], set[tuple[str, int]]] = {}
-    tk_prs: dict[tuple[str, int], set[tuple[str, int]]] = {}
-    pr_thrs: dict[tuple[str, int], set[str]] = {}
-    pr_items: dict[tuple[str, int], set[Any]] = {}
-    pr_atts: dict[tuple[str, int], set[Any]] = {}
+    att_idx: dict[str, list[int]] = {}
+    row_links: list[tuple[tuple[str, int] | None, tuple[str, int] | None, str | None, Any, str | None]] = []
     for i, ev in enumerate(events):
         pk: tuple[str, int] | None = (ev.repo, ev.pr) if ev.repo and ev.pr is not None else None
         if pk is None and isinstance(ev.attempt, str) and (m := _ATT_PR_RE.match(ev.attempt)):
             pk = (m.group(1), int(m.group(2)))
+        tk_key: tuple[str, int] | None = None
         if pk is not None:
             pr_idx.setdefault(pk, []).append(i)
             tk_num = ev.ticket
             if tk_num is None and isinstance(ev.data.get("title"), str) and (tm := _TITLE_TK_RE.search(ev.data["title"])) and int(tm.group(2)) == pk[1]:
                 tk_num = int(tm.group(1))
             if tk_num is not None:
-                pr_tks.setdefault(pk, set()).add((pk[0], tk_num))
-                tk_prs.setdefault((pk[0], tk_num), set()).add(pk)
-            if ev.thread: pr_thrs.setdefault(pk, set()).add(ev.thread)
-            if ev.item not in (None, ""): pr_items.setdefault(pk, set()).add(ev.item)
-            if ev.attempt not in (None, ""): pr_atts.setdefault(pk, set()).add(ev.attempt)
-        if ev.repo and ev.ticket is not None: tk_idx.setdefault((ev.repo, ev.ticket), []).append(i)
+                tk_key = (pk[0], tk_num)
+                tk_prs.setdefault(tk_key, set()).add(pk)
+        elif ev.repo and ev.ticket is not None:
+            tk_key = (ev.repo, ev.ticket)
+        att_s = ev.attempt if isinstance(ev.attempt, str) and ev.attempt else None
+        item_k = ev.item if ev.item not in (None, "") else None
+        if tk_key is not None: tk_idx.setdefault(tk_key, []).append(i)
         if ev.thread: thr_idx.setdefault(ev.thread, []).append(i)
-        if ev.item not in (None, ""): item_idx.setdefault(ev.item, []).append(i)
-        if ev.attempt not in (None, ""): att_idx.setdefault(ev.attempt, []).append(i)
+        if item_k is not None: item_idx.setdefault(item_k, []).append(i)
+        if att_s is not None: att_idx.setdefault(att_s, []).append(i)
+        row_links.append((pk, tk_key, ev.thread, item_k, att_s))
 
-    def slice_for(repo: str, pr_num: int) -> list[journal.Event]:
+    def slice_for(repo: str, pr_num: int) -> tuple[list[journal.Event], list[int]]:
         pk = (repo, pr_num)
-        idxs: set[int] = set(pr_idx.get(pk, ()))
-        for tk_key in pr_tks.get(pk, ()):
-            idxs.update(tk_idx.get(tk_key, ()))
-            for sib in tk_prs.get(tk_key, ()): idxs.update(pr_idx.get(sib, ()))
-        for th in pr_thrs.get(pk, ()): idxs.update(thr_idx.get(th, ()))
-        for it in pr_items.get(pk, ()): idxs.update(item_idx.get(it, ()))
-        for at in pr_atts.get(pk, ()): idxs.update(att_idx.get(at, ()))
-        return [events[i] for i in sorted(idxs)]
+        seen_idx: set[int] = set()
+        seen_thr: set[str] = set()
+        seen_item: set[Any] = set()
+        seen_att: set[str] = set()
+        pr_tks: set[tuple[str, int]] = set()
+        queue: list[int] = list(pr_idx.get(pk, ()))
+        while queue:
+            i = queue.pop()
+            if i in seen_idx:
+                continue
+            seen_idx.add(i)
+            r_pk, r_tk, r_thr, r_item, r_att = row_links[i]
+            if r_pk is not None and r_pk != pk:
+                continue
+            if r_tk is not None:
+                pr_tks.add(r_tk)
+            if r_thr is not None and r_thr not in seen_thr:
+                seen_thr.add(r_thr); queue.extend(thr_idx.get(r_thr, ()))
+            if r_item is not None and r_item not in seen_item:
+                seen_item.add(r_item); queue.extend(item_idx.get(r_item, ()))
+            if r_att is not None and r_att not in seen_att:
+                seen_att.add(r_att); queue.extend(att_idx.get(r_att, ()))
+        for tk_key in pr_tks:
+            seen_idx.update(tk_idx.get(tk_key, ()))
+            for sib in tk_prs.get(tk_key, ()):
+                if sib != pk:
+                    for j in pr_idx.get(sib, ()):
+                        if events[j].event in ("merged", "gate_verdict", "gate", "review"):
+                            seen_idx.add(j)
+        ordered = sorted(seen_idx)
+        return [events[i] for i in ordered], ordered
 
     return slice_for
+
+
+def _remap_unknowns(items: Iterable[Mapping[str, Any]], orig_indices: Sequence[int], events: Sequence[journal.Event]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        row = dict(item)
+        idx = row.get("index")
+        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(orig_indices):
+            g_idx = orig_indices[idx]
+            row["index"] = g_idx
+            if row.get("source") is None and events[g_idx].source is not None:
+                row["source"] = events[g_idx].source
+        out.append(row)
+    return out
 
 
 def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
@@ -290,7 +341,8 @@ def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
     for grp in groups:
         for item in grp:
             if isinstance(item, Mapping):
-                key = (item.get("source"), item.get("line"), item.get("index"), item.get("event"), item.get("reason"))
+                loc = item.get("source") if item.get("source") is not None else item.get("index")
+                key = (loc, item.get("line"), item.get("event"), item.get("reason"))
                 if key not in seen:
                     seen.add(key); out.append(dict(item))
     return tuple(out)
@@ -304,9 +356,49 @@ def _plan_t3_action(req: launch.LaunchRequest, att_row: Mapping[str, Any] | None
     return Action(kind, target, detail, MappingProxyType({"req": req, "attempt_row": dict(att_row) if att_row else None, "extra": dict(extra)}))
 
 
+def _verify_pr_state(gh: GhFn, repo: str, pr: int) -> tuple[bool, Mapping[str, Any] | None, str]:
+    rc, out = gh(["pr", "view", str(pr), "-R", repo, "--json", "state,mergedAt,baseRefName,headRefOid"])
+    if rc != 0:
+        return False, None, out or f"exit {rc}"
+    try:
+        obj = json.loads(out)
+    except ValueError:
+        return False, None, f"malformed gh pr view output: {out[:160]}"
+    return (True, obj, out) if isinstance(obj, Mapping) else (False, None, "non-object gh pr view output")
+
+
+def _confirm_merge(
+    action: Action, *, gh: GhFn, jstate: journal.JournalState, repo: str, pr: int, head: str,
+    ticket: int | None, base: str, now: float, append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
+    prior_events: tuple[dict[str, Any], ...] = (),
+) -> ActionResult:
+    v_ok, view, v_out = _verify_pr_state(gh, repo, pr)
+    if not v_ok or view is None:
+        return ActionResult(action, False, f"merge state unverified: {v_out}", prior_events)
+    state_s = str(view.get("state") or "").upper()
+    actual_head = _valid_head(view.get("headRefOid"))
+    landed_base = str(view.get("baseRefName") or base)
+    if state_s == "MERGED" or bool(view.get("mergedAt")):
+        eff_head = actual_head or head
+        merged_ev = journal.record_merge(jstate, repo, pr, eff_head, ticket=ticket, base=base, landed_base=landed_base, actor="tick", ts=now)
+        batch: list[dict[str, Any]] = [merged_ev.to_dict()] if merged_ev is not None else []
+        ok = True
+        if landed_base != base:
+            ok = False
+            batch.append(_norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": eff_head, "ticket": ticket,
+                                    "data": {"reason": f"base_moved:{landed_base}"}}, now=now))
+        append_batch(batch)
+        return ActionResult(action, ok, f"merged into {landed_base}", prior_events + tuple(batch))
+    if state_s == "CLOSED":
+        ev = _norm_row({"event": "pr_closed", "repo": repo, "pr": pr, "head": actual_head or head, "ticket": ticket, "data": {}}, now=now)
+        append_batch((ev,))
+        return ActionResult(action, False, "pr closed without merge", prior_events + (ev,))
+    return ActionResult(action, True, f"merge pending (state={state_s or 'OPEN'})", prior_events)
+
+
 def _exec_t3_launch_or_send(
     action: Action, *, now: float, route_state: route.RouteState, in_tick_prov: Counter[str],
-    failed_keys: set[str], t3: T3Fn, append_now: AppendFn,
+    failed_keys: set[str], t3: T3Fn, append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
 ) -> ActionResult:
     p = action.payload
     req: launch.LaunchRequest = p["req"]
@@ -328,9 +420,16 @@ def _exec_t3_launch_or_send(
     evs: list[dict[str, Any]] = []
     if rc == 0:
         tid_out = req.thread_id if action.kind == "t3_send" else _extract_thread_id(out)
+        if tid_out is None:
+            failed_keys.add(req.attempt)
+            err_ev = _norm_row({"event": "launch_failed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
+                                "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
+                                "data": {"error": "missing_thread_id_in_launch_response", "request": req.attempt}}, now=now)
+            append_batch((err_ev,))
+            return ActionResult(action, False, "missing threadId in t3_thread_launch response", (err_ev,))
         if att_row is not None:
             ar = _norm_row(att_row, now=now)
-            if tid_out: ar["thread"] = tid_out
+            ar["thread"] = tid_out
             evs.append(ar)
         evs.append(_norm_row({"event": "launched", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
                               "ticket": req.ticket, "pr": req.pr, "head": req.head, "thread": tid_out, "model": mod,
@@ -354,7 +453,7 @@ def _exec_t3_launch_or_send(
                 evs.append(_norm_row({"event": "claim", "repo": req.repo, "ticket": req.ticket, "thread": tid_out,
                                       "data": {"claim_id": f"claim:{req.attempt}", "action": "acquire", "owner": req.attempt,
                                                "files": scope, "expires_at": now + lease_s, "thread": tid_out}}, now=now))
-        for ev in evs: append_now(ev)
+        append_batch(evs)
         return ActionResult(action, True, out, tuple(evs))
     failed_keys.add(req.attempt)
     evs.append(_norm_row({"event": "launch_failed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
@@ -366,20 +465,22 @@ def _exec_t3_launch_or_send(
         prev_lim = route_state.limits.get(route.identity(sel)) or route_state.limits.get(prov)
         if (refusal := route.learn_refusal(sel, out, now=now, prev_strikes=(prev_lim.strikes if prev_lim else 0), actor="tick")) is not None:
             evs.append(_norm_row(refusal, now=now))
-    for ev in evs: append_now(ev)
+    append_batch(evs)
     return ActionResult(action, False, out, tuple(evs))
 
 
 def _execute_action(
     action: Action, *, now: float, jstate: journal.JournalState, route_state: route.RouteState,
-    in_tick_prov: Counter[str], failed_keys: set[str], gh: GhFn, t3: T3Fn, sync_board: BoardSyncFn, append_now: AppendFn,
+    in_tick_prov: Counter[str], failed_keys: set[str], gh: GhFn, t3: T3Fn, sync_board: BoardSyncFn,
+    append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
 ) -> ActionResult:
     p = action.payload
     if isinstance(rk := p.get("require_key"), str) and rk in failed_keys:
+        if isinstance(pk := p.get("provides_key"), str): failed_keys.add(pk)
         return ActionResult(action, False, f"skipped: dependency {rk} failed", (), skipped=True)
     if action.kind in ("journal_event", "claim_release"):
         row = _norm_row(p["event"], now=now)
-        append_now(row)
+        append_batch((row,))
         return ActionResult(action, True, row["event"] if action.kind == "journal_event" else f"released {p.get('claim_id', '')}", (row,))
     if action.kind == "gh_merge":
         repo, pr, head = _valid_repo(p.get("repo")), _valid_pos_int(p.get("pr")), _valid_head(p.get("head"))
@@ -387,17 +488,36 @@ def _execute_action(
         if not repo or pr is None or not head or base.startswith("-"):
             return ActionResult(action, False, "invalid merge target")
         intent = _norm_row({"event": "merge_intent", "repo": repo, "pr": pr, "head": head, "ticket": ticket, "data": {"base": base, "reason": p.get("reason")}}, now=now)
-        append_now(intent)
+        append_batch((intent,))
         rc, out = gh(["pr", "merge", str(pr), "-R", repo, "--squash", "--match-head-commit", head])
-        if rc == 0:
-            merged_ev = journal.record_merge(jstate, repo, pr, head, ticket=ticket, base=base, landed_base=base, actor="tick", ts=now)
-            if merged_ev is not None:
-                mrow = merged_ev.to_dict(); append_now(mrow); return ActionResult(action, True, out, (intent, mrow))
-            return ActionResult(action, True, out, (intent,))
-        held = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket,
-                          "data": {"reason": f"merge_failed: {out[:160] or f'exit {rc}'}"}}, now=now)
-        append_now(held)
-        return ActionResult(action, False, out, (intent, held))
+        if rc != 0:
+            held = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket,
+                              "data": {"reason": f"merge_failed: {out[:160] or f'exit {rc}'}"}}, now=now)
+            append_batch((held,))
+            return ActionResult(action, False, out, (intent, held))
+        return _confirm_merge(action, gh=gh, jstate=jstate, repo=repo, pr=pr, head=head, ticket=ticket, base=base, now=now, append_batch=append_batch, prior_events=(intent,))
+    if action.kind == "gh_reconcile_merge":
+        repo, pr, head = _valid_repo(p.get("repo")), _valid_pos_int(p.get("pr")), _valid_head(p.get("head"))
+        ticket, base = _valid_pos_int(p.get("ticket")), str(p.get("base") or "main")
+        if not repo or pr is None or not head or base.startswith("-"):
+            return ActionResult(action, False, "invalid reconcile target")
+        v_ok, view, v_out = _verify_pr_state(gh, repo, pr)
+        if not v_ok or view is None:
+            return ActionResult(action, False, f"reconcile unreadable: {v_out}")
+        state_s, actual_head = str(view.get("state") or "").upper(), _valid_head(view.get("headRefOid"))
+        if state_s in ("MERGED", "CLOSED") or bool(view.get("mergedAt")):
+            return _confirm_merge(action, gh=gh, jstate=jstate, repo=repo, pr=pr, head=head, ticket=ticket, base=base, now=now, append_batch=append_batch)
+        if actual_head and actual_head != head:
+            ev = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket, "data": {"reason": "head_moved"}}, now=now)
+            append_batch((ev,)); return ActionResult(action, True, f"head moved to {actual_head[:8]}", (ev,))
+        if p.get("retry_eligible"):
+            rc, out = gh(["pr", "merge", str(pr), "-R", repo, "--squash", "--match-head-commit", head])
+            if rc != 0:
+                held = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket,
+                                  "data": {"reason": f"merge_failed: {out[:160] or f'exit {rc}'}"}}, now=now)
+                append_batch((held,)); return ActionResult(action, False, out, (held,))
+            return _confirm_merge(action, gh=gh, jstate=jstate, repo=repo, pr=pr, head=head, ticket=ticket, base=base, now=now, append_batch=append_batch)
+        return ActionResult(action, True, "merge_intent still open (not retry-eligible)")
     if action.kind == "gh_close":
         repo, ticket, pr, head = _valid_repo(p.get("repo")), _valid_pos_int(p.get("ticket")), _valid_pos_int(p.get("pr")), _valid_head(p.get("head"))
         if not repo or ticket is None:
@@ -405,31 +525,34 @@ def _execute_action(
         rc, out = gh(["issue", "close", str(ticket), "-R", repo, "--comment", str(p.get("comment") or f"Closed after PR #{pr} merged.")])
         if rc == 0:
             ev = _norm_row({"event": "ticket_closed", "repo": repo, "ticket": ticket, "pr": pr, "head": head, "data": {"reason": p.get("reason")}}, now=now)
-            append_now(ev); return ActionResult(action, True, out, (ev,))
+            append_batch((ev,)); return ActionResult(action, True, out, (ev,))
         if "already closed" in out.lower():
             ev = _norm_row({"event": "issue_already_closed", "repo": repo, "ticket": ticket, "pr": pr, "head": head, "data": {}}, now=now)
-            append_now(ev); return ActionResult(action, True, out, (ev,))
+            append_batch((ev,)); return ActionResult(action, True, out, (ev,))
         ev = _norm_row({"event": "close_failed", "repo": repo, "ticket": ticket, "pr": pr, "head": head,
                         "data": {"check": "gh_close", "error": out[:200] or f"exit {rc}"}}, now=now)
-        append_now(ev); return ActionResult(action, False, out, (ev,))
+        append_batch((ev,)); return ActionResult(action, False, out, (ev,))
     if action.kind == "gh_label":
         repo, ticket, label = _valid_repo(p.get("repo")), _valid_pos_int(p.get("ticket")), _valid_label(p.get("label"))
         if not repo or ticket is None or not label:
+            if isinstance(pk := p.get("provides_key"), str): failed_keys.add(pk)
             return ActionResult(action, False, "invalid label target")
         argv = ["issue", "edit", str(ticket), "-R", repo, "--add-label", label]
         if (rem := _valid_label(p.get("remove_label"))) is not None: argv.extend(["--remove-label", rem])
         rc, out = gh(argv)
+        if rc != 0 and isinstance(pk := p.get("provides_key"), str): failed_keys.add(pk)
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ())) if rc == 0 else ()
-        for ev in evs: append_now(ev)
+        append_batch(evs)
         return ActionResult(action, rc == 0, out, evs)
     if action.kind == "gh_comment":
         repo, body, pr, ticket = _valid_repo(p.get("repo")), str(p.get("body") or ""), _valid_pos_int(p.get("pr")), _valid_pos_int(p.get("ticket"))
         if not repo or not body or (pr is None and ticket is None):
             return ActionResult(action, False, "invalid comment target")
-        argv = ["pr", "comment", str(pr), "-R", repo, "--body", body] if pr is not None else ["issue", "comment", str(ticket), "-R", repo, "--body", body]
+        marker = f"\n<!-- v2-tick:{p['action_id']} -->" if isinstance(p.get("action_id"), str) and p["action_id"] else ""
+        argv = ["pr", "comment", str(pr), "-R", repo, "--body", body + marker] if pr is not None else ["issue", "comment", str(ticket), "-R", repo, "--body", body + marker]
         rc, out = gh(argv)
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ())) if rc == 0 else ()
-        for ev in evs: append_now(ev)
+        append_batch(evs)
         return ActionResult(action, rc == 0, out, evs)
     if action.kind == "t3_settle":
         tid = _valid_thread(p.get("thread"))
@@ -439,19 +562,41 @@ def _execute_action(
         rc, out = t3("t3_thread_organize", {"threadId": tid, "action": "settle"})
         if rc != 0 and isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ())) if rc == 0 else ()
-        for ev in evs: append_now(ev)
+        append_batch(evs)
         return ActionResult(action, rc == 0, out, evs)
     if action.kind in ("t3_launch", "t3_send"):
-        return _exec_t3_launch_or_send(action, now=now, route_state=route_state, in_tick_prov=in_tick_prov, failed_keys=failed_keys, t3=t3, append_now=append_now)
+        return _exec_t3_launch_or_send(action, now=now, route_state=route_state, in_tick_prov=in_tick_prov, failed_keys=failed_keys, t3=t3, append_batch=append_batch)
     if action.kind == "board_sync":
         try:
             wrote = sync_board(str(p["board"]), p["cards"], p["withdrawals"])
         except OSError as exc:
             return ActionResult(action, False, str(exc))
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ()))
-        for ev in evs: append_now(ev)
+        append_batch(evs)
         return ActionResult(action, True, "wrote" if wrote else "unchanged", evs)
     return ActionResult(action, False, f"unknown action kind: {action.kind}")
+
+
+def _resolve_journal_paths(
+    journal_path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *, dry_run: bool, now: float, has_custom_append: bool
+) -> tuple[tuple[Path, ...], Path, Path]:
+    raw = [journal_path] if isinstance(journal_path, (str, os.PathLike)) else list(journal_path)
+    jpaths = tuple(Path(os.fspath(p)).expanduser() for p in raw)
+    if not jpaths:
+        raise ValueError("journal_path must contain at least one path")
+    if len(jpaths) == 1:
+        jbase = jpaths[0]
+        lock_dir = jbase if jbase.is_dir() else jbase.parent
+        return jpaths, jbase, lock_dir
+    dirs = [p for p in jpaths if p.is_dir()]
+    jbase = dirs[-1] if dirs else jpaths[-1].parent
+    lock_dir = jbase
+    if not dry_run and not has_custom_append:
+        target = _journal_target(jbase, now).resolve()
+        visible = any(target == p.resolve() or (p.is_dir() and target.parent == p.resolve()) for p in jpaths)
+        if not visible:
+            raise ValueError(f"live multi-file tick target {target} is not among input journal paths; pass a directory or append_event")
+    return jpaths, jbase, lock_dir
 
 
 def run_tick(
@@ -467,6 +612,37 @@ def run_tick(
     eff_now = _finite(now) if now is not None else time.time()
     if eff_now is None or eff_now < 0:
         raise ValueError(f"now must be a non-negative finite number, got {now!r}")
+    if not dry_run and (since is not None or until is not None):
+        raise ValueError("live tick forbids --since/--until; use --dry-run for bounded replay")
+    jpaths, jbase, lock_dir = _resolve_journal_paths(journal_path, dry_run=dry_run, now=eff_now, has_custom_append=(append_event is not None))
+
+    lock_fd: int | None = None
+    if not dry_run:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(str(lock_dir / ".v2-tick.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        return _run_tick_locked(
+            jpaths=jpaths, jbase=jbase, t0=t0, eff_now=eff_now, dry_run=dry_run, since=since, until=until,
+            wants=wants, models=models, config=config, decisions_path=decisions_path, owner_board_path=owner_board_path,
+            gh=gh, t3=t3, append_event=append_event, sync_board=sync_board, extra_state=extra_state, on_tier=on_tier,
+        )
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+
+
+def _run_tick_locked(
+    *, jpaths: tuple[Path, ...], jbase: Path, t0: float, eff_now: float, dry_run: bool, since: float | None, until: float | None,
+    wants: Sequence[Mapping[str, Any]], models: Mapping[str, Any] | None, config: Mapping[str, Any] | None,
+    decisions_path: str | os.PathLike[str], owner_board_path: str | os.PathLike[str] | None,
+    gh: GhFn | None, t3: T3Fn | None, append_event: AppendFn | None, sync_board: BoardSyncFn | None,
+    extra_state: Mapping[str, Any] | None, on_tier: Callable[[str], None] | None,
+) -> TickResult:
     cfg_raw = _load_json_optional(_ROOT / "coordinator" / "config" / "tickets.json") if config is None else config
     cfg: Mapping[str, Any] = cfg_raw if isinstance(cfg_raw, Mapping) else {}
     mod_raw = _load_json_optional(_ROOT / "coordinator" / "models.json") if models is None else models
@@ -480,7 +656,9 @@ def run_tick(
 
     # Tier 1: journal
     mark_tier("journal")
-    stream = journal.read(journal_path, since=since, until=until)
+    stream = journal.read(jpaths[0] if len(jpaths) == 1 else jpaths, since=since, until=until)
+    if not dry_run and any(u.get("reason") == "unreadable_file" for u in stream.unknown):
+        raise OSError("live tick aborted: unreadable journal file")
     jstate = journal.state(stream, now=eff_now)
     slice_for_pr = _build_pr_index(stream)
 
@@ -505,22 +683,25 @@ def run_tick(
     # Tier 4: gate
     mark_tier("gate")
     gate_decs: dict[tuple[str, int], gate.Decision] = {}
-    pr_slices: dict[tuple[str, int], list[journal.Event]] = {}
+    pr_slices: dict[tuple[str, int], tuple[list[journal.Event], list[int]]] = {}
     pr_unk: list[dict[str, Any]] = []
     for (repo, pr_num), pv in sorted(jstate.open_prs.items()):
         if not pv.head: continue
-        sub = slice_for_pr(repo, pr_num)
-        pr_slices[(repo, pr_num)] = sub
+        sub, orig_idxs = slice_for_pr(repo, pr_num)
+        pr_slices[(repo, pr_num)] = (sub, orig_idxs)
         gd = gate.decide(sub, repo, pr_num, pv.head, base=pv.base)
-        gate_decs[(repo, pr_num)] = gd; pr_unk.extend(gd.unknown)
+        gate_decs[(repo, pr_num)] = gd
+        pr_unk.extend(_remap_unknowns(gd.unknown, orig_idxs, stream))
 
     # Tier 5: fix, land
     mark_tier("fix")
     fix_decs: dict[tuple[str, int], fix.Decision] = {}
     for (repo, pr_num), pv in sorted(jstate.open_prs.items()):
         if not pv.head: continue
-        fd = fix.decide(pr_slices[(repo, pr_num)], {"repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base})
-        fix_decs[(repo, pr_num)] = fd; pr_unk.extend(fd.unknown)
+        sub, orig_idxs = pr_slices[(repo, pr_num)]
+        fd = fix.decide(sub, {"repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base})
+        fix_decs[(repo, pr_num)] = fd
+        pr_unk.extend(_remap_unknowns(fd.unknown, orig_idxs, stream))
 
     mark_tier("land")
     gen_wants: list[dict[str, Any]] = []
@@ -528,9 +709,14 @@ def run_tick(
     start_labels: dict[str, Action] = {}
     for (repo, pr_num), pv in sorted(jstate.open_prs.items()):
         if not pv.head: continue
-        sub, gd, fd = pr_slices[(repo, pr_num)], gate_decs[(repo, pr_num)], fix_decs[(repo, pr_num)]
+        (sub, orig_idxs), gd, fd = pr_slices[(repo, pr_num)], gate_decs[(repo, pr_num)], fix_decs[(repo, pr_num)]
         ld = land.decide(sub, repo, pr_num, head=pv.head, base=pv.base)
-        pr_unk.extend(ld.unknown)
+        pr_unk.extend(_remap_unknowns(ld.unknown, orig_idxs, stream))
+        if ld.action == "wait" and ld.reason == "merge_in_flight" and pv.merge_intent:
+            retry_ok = gd.verdict == "PASS" or (gd.verdict == "FAIL" and repo == "shyamsivakumar/mac-ops" and (ld.ticket or pv.ticket) is not None)
+            actions.append(Action("gh_reconcile_merge", f"{repo}#{pr_num}", f"reconcile merge_intent {repo}#{pr_num} at {pv.head[:8]}",
+                                  MappingProxyType({"repo": repo, "pr": pr_num, "head": pv.head, "ticket": ld.ticket or pv.ticket, "base": pv.base or "main", "retry_eligible": retry_ok})))
+            continue
         if ld.action == "merge" and ld.head:
             actions.append(Action("gh_merge", f"{repo}#{pr_num}", f"merge {repo}#{pr_num} at {ld.head[:8]} ({ld.reason})",
                                   MappingProxyType({"repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "base": pv.base or "main", "reason": ld.reason})))
@@ -553,21 +739,25 @@ def run_tick(
             if fd.reason == "round_cap" and not pv.round_cap:
                 ev = {"event": "round_cap", "repo": repo, "pr": pr_num, "head": fd.head, "ticket": pv.ticket, "data": {"reviews": fd.rounds}}
                 actions.append(Action("gh_comment", f"{repo}#{pr_num}", f"comment round_cap on {repo}#{pr_num}",
-                                      MappingProxyType({"repo": repo, "pr": pr_num, "body": f"Gate round cap reached on {fd.head[:8]} ({fd.rounds} rounds). Stopping automatic fixes.", "events": (ev,)})))
+                                      MappingProxyType({"repo": repo, "pr": pr_num, "action_id": f"round_cap:{repo}#{pr_num}:{fd.head}",
+                                                        "body": f"Gate round cap reached on {fd.head[:8]} ({fd.rounds} rounds). Stopping automatic fixes.", "events": (ev,)})))
             elif fd.reason == "fix_idle_exhausted" and not any(e.event == "fix_idle" and e.head == fd.head for e in sub):
                 ev = {"event": "fix_idle", "repo": repo, "pr": pr_num, "head": fd.head, "ticket": pv.ticket, "data": {"reason": "fix_idle_exhausted"}}
                 actions.append(Action("gh_comment", f"{repo}#{pr_num}", f"comment fix_idle on {repo}#{pr_num}",
-                                      MappingProxyType({"repo": repo, "pr": pr_num, "body": f"Fixer stopped on {fd.head[:8]}: fix_idle_exhausted.", "events": (ev,)})))
+                                      MappingProxyType({"repo": repo, "pr": pr_num, "action_id": f"fix_idle:{repo}#{pr_num}:{fd.head}",
+                                                        "body": f"Fixer stopped on {fd.head[:8]}: fix_idle_exhausted.", "events": (ev,)})))
             elif fd.reason == "repo_access_blocked" and pv.held_reason != "repo_access_blocked":
                 ev = {"event": "merge_held", "repo": repo, "pr": pr_num, "head": fd.head, "ticket": pv.ticket, "data": {"reason": "repo_access_blocked"}}
                 actions.append(Action("gh_comment", f"{repo}#{pr_num}", f"comment repo_access_blocked on {repo}#{pr_num}",
-                                      MappingProxyType({"repo": repo, "pr": pr_num, "body": f"Fixer blocked on {fd.head[:8]}: repository access error.", "events": (ev,)})))
+                                      MappingProxyType({"repo": repo, "pr": pr_num, "action_id": f"repo_access:{repo}#{pr_num}:{fd.head}",
+                                                        "body": f"Fixer blocked on {fd.head[:8]}: repository access error.", "events": (ev,)})))
 
     for (repo, pr_num), pv in sorted(jstate.merged_prs.items()):
         if pv.partial or pv.ticket is None or ((tv := jstate.tickets.get((repo, pv.ticket))) is not None and tv.stage in ("closed", "abandoned")):
             continue
-        ld = land.decide(slice_for_pr(repo, pr_num), repo, pr_num, head=pv.head, base=pv.base)
-        pr_unk.extend(ld.unknown)
+        sub, orig_idxs = slice_for_pr(repo, pr_num)
+        ld = land.decide(sub, repo, pr_num, head=pv.head, base=pv.base)
+        pr_unk.extend(_remap_unknowns(ld.unknown, orig_idxs, stream))
         if ld.action == "close" and ld.ticket is not None:
             actions.append(Action("gh_close", f"{repo}#{ld.ticket}", f"close {repo}#{ld.ticket} via merged PR #{pr_num} ({ld.reason})",
                                   MappingProxyType({"repo": repo, "ticket": ld.ticket, "pr": pr_num, "head": ld.head or pv.head,
@@ -622,10 +812,14 @@ def run_tick(
         start_labels[att_id] = Action("gh_label", f"{cand.repo}#{cand.ticket}", f"label {cand.repo}#{cand.ticket} stage:started",
                                       MappingProxyType({"repo": cand.repo, "ticket": cand.ticket, "label": "stage:started", "remove_label": "stage:todo", "require_key": att_id}))
     for park in start_res.parked:
+        pkey = f"park-label:{park.repo}#{park.ticket}"
         park_ev = {"event": "start_refused", "repo": park.repo, "ticket": park.ticket,
                    "data": {"reason": park.reason, "category": "parked", "consecutive": park.consecutive, "parked": True, "label": park.label}}
-        actions.append(Action("gh_label", f"{park.repo}#{park.ticket}", f"park {park.repo}#{park.ticket} ({park.label})", MappingProxyType({"repo": park.repo, "ticket": park.ticket, "label": park.label})))
-        actions.append(Action("gh_comment", f"{park.repo}#{park.ticket}", f"comment parked on {park.repo}#{park.ticket}", MappingProxyType({"repo": park.repo, "ticket": park.ticket, "body": park.comment, "events": (park_ev,)})))
+        actions.append(Action("gh_label", f"{park.repo}#{park.ticket}", f"park {park.repo}#{park.ticket} ({park.label})",
+                              MappingProxyType({"repo": park.repo, "ticket": park.ticket, "label": park.label, "provides_key": pkey})))
+        actions.append(Action("gh_comment", f"{park.repo}#{park.ticket}", f"comment parked on {park.repo}#{park.ticket}",
+                              MappingProxyType({"repo": park.repo, "ticket": park.ticket, "body": park.comment, "action_id": f"park:{park.repo}#{park.ticket}",
+                                                "require_key": pkey, "events": (park_ev,)})))
     parked_keys = {(p.repo, p.ticket) for p in start_res.parked}
     for sev in start_res.events:
         if sev.get("event") == "start_refused" and (sev.get("repo"), sev.get("ticket")) not in parked_keys:
@@ -644,24 +838,28 @@ def run_tick(
     gh_fn, t3_fn = (gh if gh is not None else _run_gh), (t3 if t3 is not None else _run_t3)
     dec_path, own_path = Path(decisions_path).expanduser(), (Path(owner_board_path).expanduser() if owner_board_path is not None else None)
     board_fn: BoardSyncFn = sync_board if sync_board is not None else (lambda b, cs, ws: _sync_board_file(_board_path_for(b, dec_path, own_path), cs, ws, now=eff_now))
-    jbase = Path(os.fspath(journal_path)).expanduser() if isinstance(journal_path, (str, os.PathLike)) else (
-        Path(os.fspath(jlist[-1])).expanduser().parent if (jlist := list(journal_path)) else DEFAULT_JOURNAL_DIR
-    )
-    append_fn: AppendFn = append_event if append_event is not None else (lambda r: _append_journal_row(jbase, r))
     results: list[ActionResult] = []
     appended: list[dict[str, Any]] = []
     preview_events: list[Mapping[str, Any]] = list(stream)
     in_tick_prov: Counter[str] = Counter()
     failed_keys: set[str] = set()
 
-    def record_append(row: Mapping[str, Any]) -> None:
-        rdict = dict(row); append_fn(rdict); appended.append(rdict); preview_events.append(rdict)
+    def record_batch(rows: Sequence[Mapping[str, Any]]) -> None:
+        if not rows:
+            return
+        dicts = [dict(r) for r in rows]
+        if append_event is not None:
+            for d in dicts: append_event(d)
+        else:
+            _append_journal_rows(jbase, dicts)
+        appended.extend(dicts)
+        preview_events.extend(dicts)
 
     def run_batch(batch: Sequence[Action]) -> None:
         for act in batch:
             results.append(ActionResult(act, True, "dry-run", (), skipped=True) if dry_run else _execute_action(
                 act, now=eff_now, jstate=jstate, route_state=route_state, in_tick_prov=in_tick_prov,
-                failed_keys=failed_keys, gh=gh_fn, t3=t3_fn, sync_board=board_fn, append_now=record_append,
+                failed_keys=failed_keys, gh=gh_fn, t3=t3_fn, sync_board=board_fn, append_batch=record_batch,
             ))
 
     run_batch(actions)
@@ -698,13 +896,17 @@ def run_tick(
 
 
 def _format_summary(res: TickResult) -> str:
+    failed = sum(1 for r in res.results if not r.ok)
     lines = [
         f"tick [{'DRY-RUN' if res.dry_run else 'LIVE'}] elapsed={res.elapsed_seconds:.3f}s tiers={' -> '.join(res.tiers)}",
-        f"actions={len(res.actions)} appended={len(res.appended)} unknown={len(res.unknown)} unreadable={res.unreadable}",
+        f"actions={len(res.actions)} failed={failed} appended={len(res.appended)} unknown={len(res.unknown)} unreadable={res.unreadable}",
     ]
     if res.counts:
         lines.append("by_kind: " + ", ".join(f"{k}={v}" for k, v in sorted(res.counts.items())))
-    lines.extend(f"  [{a.kind}] {a.target}: {a.detail}" for a in res.actions)
+    for r in res.results:
+        status = "DRY" if r.skipped and res.dry_run else ("SKIP" if r.skipped else ("OK" if r.ok else "FAIL"))
+        tail = f" ({r.output})" if not r.ok and r.output else ""
+        lines.append(f"  [{status}] [{r.action.kind}] {r.action.target}: {r.action.detail}{tail}")
     if res.unknown:
         lines.append(f"unknown_shapes ({len(res.unknown)}):")
         lines.extend(f"  - {u}" for u in res.unknown[:20])
@@ -717,8 +919,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--journal", action="append", default=None, help="Journal file or directory (repeatable).")
     p.add_argument("--decisions", default=str(DEFAULT_DECISIONS_PATH), help="Path to decisions.json board file.")
     p.add_argument("--owner-board", default=None, help="Path to mac-ops-owner.json board file.")
-    p.add_argument("--since", type=float, default=None, help="Only read events at or after this Unix timestamp.")
-    p.add_argument("--until", type=float, default=None, help="Only read events at or before this Unix timestamp.")
+    p.add_argument("--since", type=float, default=None, help="Only read events at or after this Unix timestamp (--dry-run only).")
+    p.add_argument("--until", type=float, default=None, help="Only read events at or before this Unix timestamp (--dry-run only).")
     p.add_argument("--now", type=float, default=None, help="Override current Unix timestamp.")
     p.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary.")
     args = p.parse_args(list(argv) if argv is not None else None)
@@ -735,17 +937,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                        until=args.until, decisions_path=args.decisions, owner_board_path=args.owner_board)
     except (OSError, ValueError) as exc:
         print(f"tick: {exc}", file=sys.stderr); return 1
+    failed = sum(1 for r in res.results if not r.ok)
     try:
         if args.as_json:
             print(json.dumps({"ts": res.ts, "elapsed_seconds": res.elapsed_seconds, "dry_run": res.dry_run, "tiers": list(res.tiers),
-                              "counts": dict(res.counts), "appended": len(res.appended), "unknown_count": len(res.unknown),
-                              "unknown": list(res.unknown[:50]), "unreadable": res.unreadable,
-                              "actions": [{"kind": a.kind, "target": a.target, "detail": a.detail} for a in res.actions]}, indent=2))
+                              "counts": dict(res.counts), "failed": failed, "appended": len(res.appended),
+                              "unknown_count": len(res.unknown), "unknown": list(res.unknown[:50]), "unreadable": res.unreadable,
+                              "actions": [{"kind": r.action.kind, "target": r.action.target, "detail": r.action.detail,
+                                           "ok": r.ok, "skipped": r.skipped, "output": r.output} for r in res.results]}, indent=2))
         else:
             print(_format_summary(res))
     except BrokenPipeError:
-        return 0
-    return 0
+        return 0 if (res.dry_run or failed == 0) else 1
+    return 0 if (res.dry_run or failed == 0) else 1
 
 
 if __name__ == "__main__":
