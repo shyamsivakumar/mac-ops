@@ -26,6 +26,7 @@ from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape
 
 RECEIPT_NAME = "coordinator-installation.json"
+ATOMIC_FLAG, FLAG_OFF, BIN_RELEASES = "MAC_OPS_ATOMIC_INSTALL", frozenset({"0", "false", "no", "off"}), ".local/lib/coordinator"
 HOME_TOKEN = "@HOME@"
 CONFIG_FILES = ("AGENT-RULES.md", "hooks.json", "agents/code-reviewer.md", "tickets.json", "factory.json")
 LOCAL_CONFIG_FILES = ("tickets.json",)
@@ -824,7 +825,7 @@ def manual_monitors(label: str = TURN_CAP_JOB) -> list[int]:
 
 
 @contextlib.contextmanager
-def safe_parent(target: Path, *, create: bool = False):
+def safe_parent(target: Path, *, create: bool = False, allow_link: str | None = None):
     """Pin every directory without following symlinks, including during replacement."""
     target = target.absolute()
     if ".." in target.parts:
@@ -847,16 +848,33 @@ def safe_parent(target: Path, *, create: bool = False):
         except FileNotFoundError:
             pass
         else:
-            if not stat.S_ISREG(info.st_mode):
+            ok_link = stat.S_ISLNK(info.st_mode) and allow_link is not None and (allow_link == "*" or os.readlink(target.name, dir_fd=fd) == allow_link)
+            if not ok_link and not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Not a regular file: {target}")
         yield fd
     finally:
         os.close(fd)
 
 
-def read_regular(target: Path):
+def bin_link_target(target: Path, home: Path) -> str | None:
+    bin_root = home / ".local/bin"
+    return os.path.relpath(home / BIN_RELEASES / "current" / target.relative_to(bin_root), target.parent) if target.is_relative_to(bin_root) else None
+def current_release_dir(home: Path) -> Path | None:
+    link = home / BIN_RELEASES / "current"
+    with contextlib.suppress(FileNotFoundError):
+        with safe_parent(link, allow_link="*") as p: raw = os.readlink(link.name, dir_fd=p)
+        parts = Path(raw).parts
+        if len(parts) != 2 or parts[0] != "releases" or parts[1] in ("", ".", "..") or raw.startswith("/"):
+            raise ValueError(f"Unexpected release link: {link} -> {raw}")
+        return link.parent / parts[0] / parts[1]
+    return None
+def read_regular(target: Path, home: Path | None = None):
+    allow = bin_link_target(target, home) if home is not None else None
     try:
-        with safe_parent(target) as parent:
+        with safe_parent(target, allow_link=allow) as parent:
+            if allow and stat.S_ISLNK(os.stat(target.name, dir_fd=parent, follow_symlinks=False).st_mode):
+                rel = current_release_dir(home)
+                return None if rel is None else read_regular(rel / target.relative_to(home / ".local/bin"))
             fd = os.open(
                 target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
             )
@@ -869,8 +887,8 @@ def read_regular(target: Path):
         return None
 
 
-def atomic_write(target: Path, data: bytes, mode: int) -> None:
-    with safe_parent(target, create=True) as parent:
+def atomic_write(target: Path, data: bytes, mode: int, *, allow_link: str | None = None) -> None:
+    with safe_parent(target, create=True, allow_link=allow_link) as parent:
         name = f".mac-ops-coordinator-{uuid.uuid4().hex}"
         fd = os.open(
             name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -890,12 +908,48 @@ def atomic_write(target: Path, data: bytes, mode: int) -> None:
                 pass
 
 
-def write(target: Path, data: bytes, mode: int, backups: Path) -> None:
+def atomic_symlink(target: Path, dest: str, *, allow_link: str | None = None) -> None:
+    with safe_parent(target, create=True, allow_link=allow_link) as parent:
+        name = f".mac-ops-link-{uuid.uuid4().hex}"
+        os.symlink(dest, name, dir_fd=parent)
+        try: os.replace(name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            with contextlib.suppress(FileNotFoundError): os.unlink(name, dir_fd=parent)
+def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
+    bin_root, releases = home / ".local/bin", home / BIN_RELEASES / "releases"
+    with safe_parent(releases / ".keep", create=True): pass
+    stage, release = releases / f".stage-{uuid.uuid4().hex}", releases / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:12]}"
+    os.mkdir(stage, 0o755)
+    try:
+        for target, data, mode in items: atomic_write(stage / target.relative_to(bin_root), data, mode)
+        os.rename(stage, release); return release
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True); raise
+def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], backups: Path, state: list) -> None:
+    current, prev_dir = home / BIN_RELEASES / "current", current_release_dir(home)
+    prev_link = state[0] = f"releases/{prev_dir.name}" if prev_dir is not None else None
+    release = stage_bin_release(home, bin_wanted)
+    state[1].append(release)
+    to_link, existing = [], []
+    for target, _, _ in bin_wanted:
+        expected = bin_link_target(target, home)
+        with safe_parent(target, create=True, allow_link=expected) as p:
+            with contextlib.suppress(FileNotFoundError):
+                if stat.S_ISLNK(os.stat(target.name, dir_fd=p, follow_symlinks=False).st_mode): continue
+        if (cur := read_regular(target)) is not None: existing.append((target, cur[0], stat.S_IMODE(cur[1].st_mode)))
+        to_link.append((target, expected))
+    if prev_link is None and existing:
+        pre = stage_bin_release(home, existing); state[1].append(pre); prev_link = f"releases/{pre.name}"
+        atomic_symlink(current, prev_link, allow_link="*")
+    if prev_link is None: atomic_symlink(current, f"releases/{release.name}", allow_link="*")
+    for target, expected in to_link: backup_target(target, backups, home); atomic_symlink(target, expected, allow_link=expected)
+    if prev_link is not None: atomic_symlink(current, f"releases/{release.name}", allow_link="*")
+def backup_target(target: Path, backups: Path, home: Path | None = None) -> None:
     manifest_path = backups / "manifest.json"
     saved = read_regular(manifest_path)
     manifest = json.loads(saved[0]) if saved is not None else {"version": 1, "files": []}
     if not any(entry["path"] == str(target) for entry in manifest["files"]):
-        original = read_regular(target)
+        original = read_regular(target, home)
         entry = {"path": str(target), "backup": None}
         if original is not None:
             contents, info = original
@@ -907,11 +961,13 @@ def write(target: Path, data: bytes, mode: int, backups: Path) -> None:
             )
         manifest["files"].append(entry)
         atomic_write(manifest_path, json.dumps(manifest, indent=2).encode(), 0o600)
-    atomic_write(target, data, mode)
+def write(target: Path, data: bytes, mode: int, backups: Path, home: Path | None = None) -> None:
+    backup_target(target, backups, home)
+    atomic_write(target, data, mode, allow_link=bin_link_target(target, home) if home is not None else None)
 
 
 def changes(
-    checkout: Path, home: Path, coordinator: Path | None = None
+    checkout: Path, home: Path, coordinator: Path | None = None, *, out_wanted: list | None = None
 ) -> list[tuple[Path, bytes, int]]:
     wanted = [
         (target, src.read_bytes(), mode) for src, target, mode in plan(checkout, home)
@@ -947,9 +1003,10 @@ def changes(
     ignore = gitignore_item(coordinator)
     if ignore is not None:
         wanted.append((ignore[0], ignore[1], 0o644))
+    if out_wanted is not None: out_wanted.extend(wanted)
     pending = []
     for target, data, mode in wanted:
-        current = read_regular(target)
+        current = read_regular(target, home)
         if (
             current is None or current[0] != data
             or stat.S_IMODE(current[1].st_mode) != mode
@@ -1035,16 +1092,16 @@ def require_healthy(home: Path) -> None:
         raise RuntimeError("Coordinator smoke checks failed: " + json.dumps(results))
 
 
-def restore_files(backups: Path) -> None:
+def restore_files(backups: Path, home: Path | None = None) -> None:
     saved = read_regular(backups / "manifest.json")
     if saved is None:
         return
     failures = []
     for entry in reversed(json.loads(saved[0])["files"]):
-        target = Path(entry["path"])
+        target, allow = Path(entry["path"]), (bin_link_target(Path(entry["path"]), home) if home is not None else None)
         try:
             if entry["backup"] is None:
-                with safe_parent(target) as parent:
+                with safe_parent(target, allow_link=allow) as parent:
                     try:
                         os.unlink(target.name, dir_fd=parent)
                     except FileNotFoundError:
@@ -1053,7 +1110,7 @@ def restore_files(backups: Path) -> None:
                 original = read_regular(backups / entry["backup"])
                 if original is None:
                     raise RuntimeError("Missing backup: " + entry["backup"])
-                atomic_write(target, original[0], entry["mode"])
+                atomic_write(target, original[0], entry["mode"], allow_link=allow)
                 with safe_parent(target) as parent:
                     os.utime(target.name, dir_fd=parent,
                              ns=(entry["atime_ns"], entry["mtime_ns"]),
@@ -1217,7 +1274,8 @@ def install(
     coordinator = coordinator or coordinator_dir(home)
     tickets = home / ".coordinator/tickets.json"
     initial_tickets = read_regular(tickets)
-    pending = changes(checkout, home, coordinator)
+    wanted: list[tuple[Path, bytes, int]] = []
+    pending = changes(checkout, home, coordinator, out_wanted=wanted)
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
     # Validate the receipt before any installation writes, even on a no-op.
@@ -1315,15 +1373,20 @@ def install(
     with safe_parent(backups / "manifest.json", create=True):
         pass
     print(f"Backup transaction: {backups}", flush=True)
+    bin_state: list | None = None
     try:
-        for target, data, mode in pending:
+        use_atomic = os.environ.get(ATOMIC_FLAG, "1").strip().lower() not in FLAG_OFF
+        if use_atomic and any(bin_link_target(t, home) is not None for t, _, _ in pending):
+            bin_state = [None, []]
+            install_bin_atomic(home, [i for i in wanted if bin_link_target(i[0], home) is not None], backups, bin_state)
+        for target, data, mode in ([i for i in pending if bin_link_target(i[0], home) is None] if use_atomic else pending):
             if target == tickets:
                 current_tickets = read_regular(tickets)
                 initial_data = initial_tickets[0] if initial_tickets is not None else None
                 current_data = current_tickets[0] if current_tickets is not None else None
                 if current_data != initial_data:
                     raise RuntimeError("tickets.json changed during install. Run install again.")
-            write(target, data, mode, backups)
+            write(target, data, mode, backups, home)
         receipt = {
             "checkout": str(checkout),
             "source_sha": source_sha,
@@ -1336,7 +1399,12 @@ def install(
         write(receipt_target, json.dumps(receipt).encode(), 0o600, backups)
         require_healthy(home)
     except (OSError, ValueError, RuntimeError) as exc:
-        restore_files(backups)
+        if bin_state and bin_state[0]: atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
+        restore_files(backups, home)
+        if bin_state and not bin_state[0] and bin_state[1]:
+            with contextlib.suppress(FileNotFoundError, OSError, ValueError), safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
+                os.unlink("current", dir_fd=p)
+        for rel_path in (bin_state[1] if bin_state else ()): shutil.rmtree(rel_path, ignore_errors=True)
         raise RuntimeError(f"{exc}; replaced files rolled back") from exc
     print(f"Wrote {len(pending)} coordinator files. Backups: {backups}")
     finish_jobs()

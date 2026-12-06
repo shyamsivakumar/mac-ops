@@ -16,6 +16,67 @@ import time
 from typing import Any, NamedTuple, Protocol
 
 GATE_ROUND_CAP = 3
+GATE_VERDICT_PAGING_ENV = "COORD_GATE_VERDICT_PAGING"
+GATE_VERDICT_PAGING_OFF: frozenset[str] = frozenset({"0", "false", "no", "off"})
+GATE_VERDICT_MAX_PAGES = 12
+
+def gate_verdict_paging_enabled(env: Mapping[str, str] | None = None) -> bool:
+    raw = env.get(GATE_VERDICT_PAGING_ENV, "1") if env is not None else "1"
+    return str(raw).strip().lower() not in GATE_VERDICT_PAGING_OFF
+
+def _reply_chunk(item: Mapping[str, Any], fallback_key: str | None) -> str | None:
+    raw = item.get("text")
+    if isinstance(raw, str) and (raw or fallback_key is None):
+        return raw
+    if fallback_key is not None:
+        alt = item.get(fallback_key)
+        if isinstance(alt, str):
+            return alt
+        if isinstance(raw, str):
+            return raw
+    return None
+
+def page_reply_text(
+    item: Any,
+    read_page: Callable[[str, int], Any],
+    *,
+    max_pages: int = GATE_VERDICT_MAX_PAGES,
+    fallback_key: str | None = None,
+    env: Mapping[str, str] | None = None,
+    allow_paging: bool | None = None,
+) -> str | None:
+    if not isinstance(item, Mapping) or type(max_pages) is not int or max_pages < 1:
+        return None
+    paging = gate_verdict_paging_enabled(env) if allow_paging is None else bool(allow_paging)
+    item_id, run_id, offset = item.get("itemId"), item.get("runId"), 0
+    pieces: list[str] = []
+    cur: Mapping[str, Any] = item
+    for page in range(max_pages):
+        chunk = _reply_chunk(cur, fallback_key)
+        if chunk is None:
+            return None
+        pieces.append(chunk)
+        if not cur.get("textTruncated"):
+            return "".join(pieces).rstrip()
+        if not paging or page + 1 >= max_pages:
+            return None
+        next_offset = cur.get("nextTextOffset")
+        if not isinstance(item_id, str) or not item_id or type(next_offset) is not int or next_offset <= offset:
+            return None
+        offset = next_offset
+        try:
+            pages = read_page(item_id, offset)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        if not isinstance(pages, Sequence) or isinstance(pages, (str, bytes)) or not pages:
+            return None
+        nxt = pages[0]
+        if not isinstance(nxt, Mapping) or nxt.get("itemId") != item_id:
+            return None
+        if run_id is not None and nxt.get("runId") not in (None, run_id):
+            return None
+        cur = nxt
+    return None
 OPEN_FINDINGS_NONE = "Open critical or major findings: none"
 _FENCED_BLOCK = re.compile(r"(?s)```.*?```")
 EVIDENCE_STATUS = re.compile(r"(?m)^[ \t]*(CHECK|PROVIDES):[ \t]+(PASS|FAIL)\b(?:[ \t]+([0-9a-f]{40})\b)?")
@@ -560,7 +621,8 @@ CLOSING_URL = re.compile(r"^[ \t]*:?[ \t]*https?://github\.com/([A-Za-z0-9_.-]+/
 _PR_REF_NUMBER, _PR_REF_OPEN = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)"), re.compile(r"^[ \t]*:?[ \t]*$")
 _PR_REF_SEPARATOR, _EMPTY_LEFT = re.compile(r"^[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]*)?|(?:and|&)[ \t]*)?$"), re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
 _TILDE_BLOCK, _UNCLOSED_TICK, _HTML_COMMENT = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)"), re.compile(r"(?ms)^`{3,}.*\Z"), re.compile(r"(?s)<!--.*?-->")
-SIZE_EXCLUDED_PREFIXES, STRICT_SIZE_REPOS = ("evidence/", "docs/", "evals/harbor/tasks/"), frozenset()  # Shyam 2026-12-06: the mac-ops size cap is lifted; size is guidance in every repo
+SIZE_EXCLUDED_PREFIXES: tuple[str, ...] = ("evidence/", "docs/", "evals/harbor/tasks/")
+STRICT_SIZE_REPOS: frozenset[str] = frozenset()  # Shyam 2026-12-06: the mac-ops size cap is lifted; size is guidance in every repo
 RECUT_LINES, PARTIAL_MIN_LINES, DELETION_ONLY_UNWIRE_MAX = 300, 200, 150
 def _heading_body(text: str, heading: re.Match[str]) -> str:
     return re.compile(rf"(?m)^#{{1,{len(heading.group(1))}}}[ \t]").split(text[heading.end():], 1)[0].strip()
