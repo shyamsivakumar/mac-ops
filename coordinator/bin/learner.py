@@ -1,129 +1,20 @@
 from collections import defaultdict
 from datetime import datetime, timezone
 from hashlib import sha256
-from itertools import combinations
-import json
-import re
-import time
+import json, os, re, sys, time
 
-VERSION = 1
-DAY = 86400
-SLOW = 600
+if (_BIN_DIR := os.path.dirname(os.path.abspath(__file__))) not in sys.path: sys.path.insert(0, _BIN_DIR)
+try: from . import core_status
+except ImportError: import core_status
 
+VERSION, DAY, SLOW, TICK, LEVER_NAMES = core_status.VERSION, core_status.DAY, core_status.SLOW, core_status.TICK, core_status.LEVER_NAMES
+_dated, _signals, idle_while_blocked, liveness = core_status._dated, core_status._signals, core_status.idle_while_blocked, core_status.liveness
+def _groups(rows): return core_status._groups(rows, signals_fn=_signals)
+def deep(rows, days=7, *, end=None): return core_status.deep(rows, days=days, end=end, dated_fn=_dated, groups_fn=_groups)
+def score(previous, rows): return core_status.score(previous, rows, idle_fn=idle_while_blocked, dated_fn=_dated, groups_fn=_groups)
+def levers(ticks): return core_status.levers(ticks, idle_fn=idle_while_blocked)
+def _assess(ticks): return core_status._assess(ticks, levers_fn=levers, score_fn=score, liveness_fn=liveness)
 
-def _dated(rows):
-    return sorted(
-        (row for row in rows if isinstance(row, dict) and isinstance(row.get("ts"), (int, float))
-         and -float("inf") < row["ts"] < float("inf") and isinstance(row.get("row_id"), str)),
-        key=lambda row: (row["ts"], row["row_id"]),
-    )
-
-
-def _signals(row, queued):
-    event, data = row.get("event"), row.get("data")
-    if not isinstance(data, dict):
-        return
-    if event == "gate_finding":
-        fingerprint = data.get("fingerprint")
-        if isinstance(fingerprint, str) and fingerprint:
-            yield "repeat_findings", sha256(fingerprint.encode()).hexdigest(), "Fix the recurring finding", ()
-        reason = data.get("reason")
-        if reason in ("logic", "size", "scope", "check", "proof", "conflict"):
-            yield "bug_classes", reason, f"Fix {reason} failures", ()
-    elif event == "attempt_ended":
-        if data.get("status") in ("failed", "cut", "superseded"):
-            yield "wasted_builds", data["status"], "Prevent wasted builds", ()
-        started = data.get("started")
-        if isinstance(started, (int, float)) and row["ts"] - started >= SLOW:
-            yield "slow_steps", "build", "Shorten slow builds", ()
-    elif event == "start_deferred" and isinstance(data.get("overlaps"), list):
-        for overlap in data["overlaps"]:
-            if not isinstance(overlap, dict) or type(overlap.get("ref")) is not int:
-                continue
-            blocker = str(overlap["ref"])
-            yield "slow_steps", f"blocked:{blocker}", f"Land #{blocker} first", ()
-            if (path := overlap.get("path")) == "coordinator/bin/runner.py":
-                yield "slow_steps", "runner", "Split runner.py", ()
-            elif isinstance(path, str) and path.startswith("coupled cell "):
-                yield "slow_steps", "function_locks", "Review function locks for coupled-cell deferrals", ()
-    elif event == "stack_base_unreadable":
-        yield "slow_steps", "stacking", "Restore stacking on readable bases", ()
-    elif event == "merged" and isinstance(data.get("files"), list):
-        files = sorted({path for path in data["files"] if isinstance(path, str) and path})
-        for left, right in combinations(files, 2):
-            key = sha256(repr((left, right)).encode()).hexdigest()
-            yield "co_change_coupling", key, f"Review the co-change of {left} and {right}", ()
-    elif event in ("gate_queued", "launched") and row.get("kind") == "gate" and row.get("head") and row.get("pr"):
-        key = (row.get("repo"), row["pr"], row["head"])
-        if event == "gate_queued":
-            queued[key] = row
-        elif (start := queued.pop(key, None)) and row["ts"] - start["ts"] >= 300:
-            yield "slow_steps", "review_slots", "Reduce the wait for review slots", (start["row_id"],)
-
-
-def _groups(rows):
-    groups, queued = defaultdict(dict), {}
-    for row in rows:
-        for query, key, lever, evidence in _signals(row, queued):
-            metric = (row.get("repo"), query, key)
-            groups[metric][row["row_id"]] = (row, lever, evidence)
-    return groups
-
-
-def deep(rows, days=7, *, end=None):
-    """Return versioned findings for dated journal rows with stable row IDs."""
-    rows = _dated(rows)
-    if not rows:
-        return []
-    end = rows[-1]["ts"] if end is None else end
-    groups = _groups(row for row in rows if end - days * DAY < row["ts"] <= end)
-    findings = []
-    for metric, by_id in sorted(groups.items(), key=lambda item: (-len(item[1]), str(item[0]))):
-        repo, query, _ = metric
-        if query in ("repeat_findings", "co_change_coupling") and len(by_id) < 2:
-            continue
-        evidence, tickets, baseline = set(), set(), 0
-        lever = next(iter(by_id.values()))[1]
-        for row, _, sources in by_id.values():
-            evidence.update((row["row_id"], *sources))
-            if repo and row.get("ticket"):
-                tickets.add(f"{repo}#{row['ticket']}")
-            baseline += row["ts"] > end - DAY
-        predicted = {"metric": list(metric), "change": -1 if baseline else 0, "baseline": baseline, "end": end}
-        findings.append({"version": VERSION, "query": query, "evidence": sorted(evidence), "lever": lever,
-                         "frees": sorted(tickets), "predicted": predicted, "checked": None})
-    return findings
-
-
-def score(previous, rows):
-    """Score count predictions against the next 24 hours of journal history."""
-    if isinstance(previous, dict):
-        predicted = previous["predicted"]
-        checked = None
-        if rows and rows[-1][0] - predicted["boundary"] == TICK:
-            observed = idle_while_blocked(rows[-1][1])
-            if observed is not None:
-                change = observed - predicted["idle"]
-                checked = {"count": observed, "change": change, "met": change <= predicted["change"]}
-        return {**previous, "checked": checked}
-    rows = _dated(rows)
-    scored, observed = [], {}
-    for finding in previous:
-        predicted = finding["predicted"]
-        end = predicted["end"]
-        checked = None
-        if rows and rows[-1]["ts"] >= end + DAY:
-            if end not in observed:
-                observed[end] = _groups(row for row in rows if row["ts"] <= end + DAY)
-            matches = observed[end].get(tuple(predicted["metric"]), {})
-            count = sum(row["ts"] > end for row, _, _ in matches.values())
-            change = count - predicted["baseline"]
-            checked = {"count": count, "change": change, "met": change <= predicted["change"]}
-        scored.append({**finding, "checked": checked})
-    return scored
-
-
-TICK = 30 * 60
 WAIT_AGE = 2 * TICK
 DEPARTURES = ("ticket_closed", "ticket_abandoned")
 TICKET = re.compile(r"[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*", re.ASCII)
@@ -273,114 +164,6 @@ def replay(rows, start, end):
         ticks.append((boundary, _snapshot(rows, boundary, closed)))
         ticks[-1] = (boundary, _assess(ticks[-49:]))
     return ticks
-
-LEVER_NAMES = {
-    "review_queue": "Fast-track review",
-    "coupled_cell": "Review function-level locking for",
-    "dependency": "Fast-track blocking ticket",
-    "file_claim": "Split the whole-file claim on",
-    "function_claim": "Review function claims on",
-    "load": "Review overflow capacity for",
-    "stacking": "Review stacking on",
-    "hold": "Review Shyam's hold on",
-    "review_slots": "Review available review slots for",
-}
-
-
-def idle_while_blocked(findings):
-    capacity = next((f["predicted"]["idle"] for f in findings if f["query"] == "idle_capacity"), None)
-    if capacity is None:
-        return None
-    return max(0, capacity) if any(f["query"] == "wait" for f in findings) else 0
-
-
-def levers(ticks):
-    if len(ticks) < 2:
-        return None
-    (prior, before), (boundary, current) = ticks[-2:]
-    idle = idle_while_blocked(current)
-    if boundary - prior != TICK or idle is None or idle <= 0 or not idle_while_blocked(before):
-        return None
-    groups = defaultdict(list)
-    holds = {f["frees"][0].lower() for f in current if f["query"] == "wait"
-             and any(r.get("hold") for r in f["predicted"]["reasons"])}
-    for finding in current:
-        if finding["query"] != "wait" or finding["predicted"].get("closed_dependencies"):
-            continue
-        ref = finding["frees"][0]
-        repo = ref.partition("#")[0].lower()
-        targets = {}
-        for reason in finding["predicted"]["reasons"]:
-            kind = reason["reason"]
-            blockers = {(repo + name if name.startswith("#") else name.lower()): name for name in reason["blockers"]}
-            if reason.get("hold"):
-                blockers = {ref.lower(): ref}
-            if kind not in LEVER_NAMES or len(blockers) > 1:
-                break
-            blocker, label = next(iter(blockers.items()), ("", ""))
-            if reason.get("hold"):
-                kind = "hold"
-            elif kind == "dependency":
-                if not blocker or blocker in holds:
-                    break
-                label = blocker
-            elif kind == "review_queue" and not blocker:
-                kind = "review_slots"
-            scope = reason.get("cell") or reason.get("file") or ""
-            if functions := reason.get("functions"):
-                scope += "::" + ",".join(sorted(set(functions)))
-            fallback = ref if not (scope or blocker) else ""
-            target_repo = "" if kind == "dependency" else repo
-            targets[kind, target_repo, scope, blocker, fallback] = " ".join(filter(None, (scope, label))) or fallback
-        else:
-            if len(targets) == 1:
-                key, label = next(iter(targets.items()))
-                groups[key].append((finding, label))
-    if not groups:
-        return None
-    (kind, *_), matches = min(groups.items(), key=lambda item: (-len(item[1]), item[0]))
-    waits = [finding for finding, _ in matches]
-    subject = min(label for _, label in matches)
-    frees = sorted({ref for row in waits for ref in row["frees"]})
-    samples = [next(f for f in before if f["query"] == "wait"),
-               *(f for f in before + current if f["query"] == "idle_capacity")]
-    return {"version": VERSION, "query": "top_lever", "evidence": sorted({rid for row in waits + samples for rid in row["evidence"]}),
-            "lever": f"{LEVER_NAMES[kind]} {subject}", "frees": frees,
-            "predicted": {"metric": "idle_while_blocked", "change": -min(idle, len(frees)),
-                          "idle": idle, "boundary": boundary, "kind": kind, "subject": subject}, "checked": None}
-
-
-def liveness(ticks):
-    pending, late, current, boundary = {}, [], [], 0
-    for boundary, current in ticks:
-        for finding in current:
-            if finding["query"] == "ready":
-                ref = finding["frees"][0]
-                pending.setdefault(ref.lower(), (ref, boundary))
-            elif finding["query"] in ("start", "queue_exit"):
-                pending.pop(finding["frees"][0].lower(), None)
-    waits = {f["frees"][0].lower(): f["predicted"]["reasons"] for f in current if f["query"] == "wait"}
-    for key, (ref, since) in sorted(pending.items()):
-        if boundary - since >= 2 * TICK:
-            late.append({"ticket": ref, "reasons": waits.get(key, [])})
-    return {"late": late, "violations": sum(not any(reason["reason"] != "unknown" for reason in entry["reasons"])
-                                             for entry in late)}
-
-
-def _assess(ticks):
-    _, current = ticks[-1]
-    ranked = levers(ticks)
-    results = current + ([ranked] if ranked else [])
-    previous = next((f for f in ticks[-2][1] if f["query"] == "top_lever" and f["checked"] is None
-                     and f["predicted"]["boundary"] == ticks[-2][0]), None) if len(ticks) > 1 else None
-    if previous is not None and (observed := score(previous, ticks))["checked"] is not None:
-        results.append(observed)
-    overdue = liveness(ticks)
-    if overdue["late"]:
-        results.append({"version": VERSION, "query": "liveness", "evidence": [], "lever": None,
-                        "frees": [item["ticket"] for item in overdue["late"]],
-                        "predicted": {"metric": "liveness_violations", "change": 0, **overdue}, "checked": None})
-    return results
 
 
 def _receipt_closures(data, ts):
@@ -570,11 +353,5 @@ def daily_lessons(rows, day):
     return _daily_scan(rows, day)[0]
 
 def morning_report(rows, day, *, lessons=None, unreadable=(), filed=()):
-    found, m = _daily_scan(rows, day); lessons = found if lessons is None else list(lessons)
-    inc = [x for x in lessons if x.get("category") in ("incident", "review_over_3_rounds")]
-    mins = sorted((x["fix_ts"] - x["first_ts"]) / 60.0 for x in inc if x.get("fix_ts") is not None and x["fix_ts"] >= x["first_ts"])
-    med = (mins[len(mins) // 2] if len(mins) % 2 else (mins[len(mins) // 2 - 1] + mins[len(mins) // 2]) / 2.0) if mins else None
-    shyam, checks = sum(1 for x in inc if x.get("caught_by") == "shyam"), sum(1 for x in inc if x.get("caught_by") == "check")
-    enf, pr_r = m["enforced"], m["pr_rounds"]
-    enf_s = (", ".join(enf[:10]) + (f" (+{len(enf) - 10} more)" if len(enf) > 10 else "")) if enf else "none"
-    return "\n".join([f"# Morning Harness Trace Report — {day}", "", "## Top 5 Lessons", *([f"{i}. [{x['category']}] {x['title']} (caught_by={x['caught_by']}, enforcement={x['enforcement'] or 'none'}, evidence={', '.join(x['evidence'][:3])})" for i, x in enumerate(lessons[:5], 1)] or ["- None"]), "", "## Enforced Yesterday", f"- Merged PRs: {enf_s}", f"- Tickets filed: {', '.join(str(x) for x in filed) or 'none'}", "", "## Trend", f"- Incidents found: Shyam={shyam} vs checks={checks} (unknown={len(inc) - shyam - checks})", f"- Miss-to-fix time: {f'{med:.1f} min (n={len(mins)})' if med is not None else 'n/a (n=0)'}", f"- Review rounds per PR: {f'{sum(pr_r.values()) / len(pr_r):.2f}' if pr_r else '0.00'}", f"- Wasted runs: {m['wasted']}", "", "## Unreadable Sources", *([f"- {s}" for s in unreadable] or ["- none"])]) + "\n"
+    found, m = _daily_scan(rows, day)
+    return core_status.format_morning_report(day, found if lessons is None else list(lessons), m, unreadable=unreadable, filed=filed)
