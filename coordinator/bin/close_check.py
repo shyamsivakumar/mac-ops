@@ -17,7 +17,6 @@ request through `gh`, so it answers from the same head the gate reviewed.
 """
 import argparse
 import os
-import re
 import subprocess
 import sys
 
@@ -41,191 +40,23 @@ PROOF_NAME = proof_file.PROOF_NAME
 MAC_OPS_REPO = core_policy.MAC_OPS_REPO
 MAC_OPS_MODULE_REGISTRIES = core_policy.MAC_OPS_MODULE_REGISTRIES
 SRW_REPO, SRW_CHECK_CONTEXT = core_policy.SRW_REPO, core_policy.SRW_CHECK_CONTEXT
-MAC_OPS_CHECK_CONTEXT = "mo/agent-check"
-REVERT_TITLE = re.compile(r"^Revert #([1-9][0-9]*)(?:$|[: ])")
-FULL_SHA = re.compile(r"[0-9a-f]{40}")
+MAC_OPS_CHECK_CONTEXT, REVERT_TITLE, FULL_SHA = core_policy.MAC_OPS_CHECK_CONTEXT, core_policy.REVERT_TITLE, core_policy.FULL_SHA
 CHECKED_COMMIT, COST_REPORT, COST_NOTE = core_policy.CHECKED_COMMIT, core_policy.COST_REPORT, core_policy.COST_NOTE
 TICKET_KEY, ISSUE_REF = core_policy.TICKET_KEY, core_policy.ISSUE_REF
 _NOT_IN_PATH, PATH_TOKEN = core_policy._NOT_IN_PATH, core_policy.PATH_TOKEN
 _FILE_END, FILE_TOKEN = core_policy._FILE_END, core_policy.FILE_TOKEN
 URL_SPAN, DOCKERFILE_TOKEN, token_text = core_policy.URL_SPAN, core_policy.DOCKERFILE_TOKEN, core_policy.token_text
 
-STANDING_INSTRUCTION = "Standing instruction"
-OPEN_QUESTIONS = "Open questions and assumptions"
+STANDING_INSTRUCTION, OPEN_QUESTIONS = core_policy.STANDING_INSTRUCTION, core_policy.OPEN_QUESTIONS
 
 PASS, FAIL, SKIPPED = core_policy.PASS, core_policy.FAIL, core_policy.SKIPPED
 
-# The ticket template says whether its own tests may change. The clause is
-# the ticket's statement, so it is the ticket that allows the change. The
-# clause keeps its restriction: it lets a test change when the test pins
-# what the change pins, never when the test is about something else.
-# A ticket says whether its existing tests may change. Its clause keeps its
-# restriction: a test may change as far as this needs, that is when the
-# ticket names that test or when the test is the test of a file the change
-# touches. No string ties a test to a change: a pull request can write the
-# same string into an unrelated test and into a file it changed, and that
-# proves nothing.
-
-
-# A ticket states its scope in prose, and it can exclude as well as permit.
-# "In: x. Out: y" says that y is not in scope, so the words after an "out"
-# marker, and the words of a sentence that forbids a change, name what the
-# ticket excludes. Those names are never permission.
-SEGMENT = re.compile(r"(?i)\b(in|inside|out|out of scope|not in scope|excludes|except)\b\s*:")
-OUT_MARKERS = ("out", "out of scope", "not in scope", "excludes", "except")
-# A prohibition names a change it forbids: "must not change x", "do not
-# touch x". A phrase that merely forbids something else, "never file
-# follow-up issues", forbids no file and excludes nothing.
-PROHIBITION = re.compile(r"(?i)\b(?:must not|do not|never)\s+"
-                          r"(?:change|changes|changing|touch|touches|touching|edit|edits|editing|include|includes)\b")
-WITHOUT_CLAUSE = re.compile(r"(?i)\bwithout\s+"
-                            r"(?:change|changes|changing|touch|touches|touching|edit|edits|editing|include|includes)\b")
-# A Markdown heading opens a section, and a section states its own intent.
-HEADING = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]*(.*)$")
-# A heading that declares the scope of the change: the section under it is
-# the ticket's declaration of what it changes.
-SCOPE_HEADING = re.compile(r"(?i)^[*_ ]*scope\b")
-# A heading that names only exclusions excludes what its section names.
-EXCLUSION_HEADING = re.compile(
-    r"(?i)^[*_ ]*(out|out of scope|not in scope|excludes?|non-goals?|except(?: for)?)[*_ :]*$")
+SEGMENT, OUT_MARKERS, PROHIBITION, WITHOUT_CLAUSE = core_policy.SEGMENT, core_policy.OUT_MARKERS, core_policy.PROHIBITION, core_policy.WITHOUT_CLAUSE
+HEADING, SCOPE_HEADING, EXCLUSION_HEADING = core_policy.HEADING, core_policy.SCOPE_HEADING, core_policy.EXCLUSION_HEADING
 SENTENCE, CODE_FENCE, markdown_section = core_policy.SENTENCE, core_policy.CODE_FENCE, core_policy.markdown_section
 _inline_code_spans, _in_spans, _split_sentences = core_policy._inline_code_spans, core_policy._in_spans, core_policy._split_sentences
 
-
-def scope_texts(body):
-    """The ticket's permission text and the ticket's exclusion text.
-
-    An "out" segment, a sentence that forbids a change, and the words
-    after them are exclusions, and an exclusion holds to the end of its
-    section: a Markdown list under an `Out of scope:` heading stays
-    excluded, because the list continues the exclusion the heading began.
-    A Markdown heading states its section's intent again, and an "in"
-    marker states it inside a line, so the words after it are the
-    declaration. When the ticket declares its scope, that declaration is
-    the permission and the rest of the ticket is background.
-    """
-    declared = []
-    plain = []
-    exclusion = []
-    kind = "plain"
-
-    def append_raw(text, kind):
-        if kind == "exclusion":
-            exclusion.append(text)
-        elif kind == "declared":
-            declared.append(text)
-        else:
-            plain.append(text)
-
-    def record(text, kind):
-        """File one piece of text, and answer the kind it leaves behind."""
-        if not text.strip():
-            return kind
-        spans = _inline_code_spans(text)
-        if any(not _in_spans(m.start(), m.end(), spans) for m in PROHIBITION.finditer(text)):
-            exclusion.append(text)
-            return kind
-        clause = None if kind == "exclusion" else next(
-            (m for m in WITHOUT_CLAUSE.finditer(text) if not _in_spans(m.start(), m.end(), spans)), None)
-        if clause:
-            record(text[:clause.start()], kind)
-            exclusion.append(text[clause.start():])
-            return kind
-        append_raw(text, kind)
-        return kind
-
-    # The sections that are open, each with the intent it carries. A
-    # heading ends the sections at its level and deeper and opens one of
-    # its own, and it keeps the intent of the section it sits in: a file
-    # under "### Protected files" is still excluded by the
-    # "## Out of scope" section around it, and a sibling heading restores
-    # that section's intent rather than dropping it.
-    sections = []
-    fence = None
-    for line in (body or "").splitlines():
-        if fence is not None:
-            close = CODE_FENCE.match(line)
-            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= fence[1] and not close.group(2).strip():
-                fence = None
-            else:
-                append_raw(line, kind)
-            continue
-        opened = CODE_FENCE.match(line)
-        if opened and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
-            fence = (opened.group(1)[0], len(opened.group(1)))
-            continue
-        heading = HEADING.match(line)
-        if heading:
-            named = (heading.group(2) or "").strip()
-            depth = len(heading.group(1))
-            while sections and sections[-1][0] >= depth:
-                sections.pop()
-            enclosing = sections[-1][1] if sections else "plain"
-            if EXCLUSION_HEADING.match(named):
-                kind = "exclusion"
-            elif SCOPE_HEADING.match(named):
-                # A heading that declares the scope cannot lift the
-                # exclusion of the section it sits in: the exclusion holds
-                # until a sibling or a higher heading ends it.
-                kind = "exclusion" if enclosing == "exclusion" else "declared"
-            else:
-                kind = enclosing
-            sections.append((depth, kind))
-        for sentence in _split_sentences(line):
-            spans = _inline_code_spans(sentence)
-            position = 0
-            for match in SEGMENT.finditer(sentence):
-                if _in_spans(match.start(), match.end(), spans):
-                    continue
-                kind = record(sentence[position:match.start()], kind)
-                marker = match.group(1).lower()
-                if marker in OUT_MARKERS:
-                    kind = "exclusion"
-                elif kind != "exclusion":
-                    kind = "declared"
-                # An inline marker cannot lift the exclusion of the
-                # section it sits in: the exclusion holds until a sibling
-                # or a higher heading ends it. The marker becomes the
-                # intent of the section it is in, so a heading under that
-                # section keeps it too.
-                if sections:
-                    sections[-1] = (sections[-1][0], kind)
-                position = match.end()
-            kind = record(sentence[position:], kind)
-    # A ticket is judged by its declaration: the words after an "in"
-    # marker, and the section under a heading that declares the scope.
-    # The rest of the ticket is background, and a name in the background
-    # does not widen the scope of the change the ticket asked for. A
-    # ticket that declares no scope declares none that can be judged, so
-    # the scope fails closed rather than fall back to the whole ticket.
-    return "\n".join(declared), "\n".join(exclusion)
-
-
-strip_token = core_policy.strip_token
-
-
-def scope_tokens(body):
-    """The files and paths the ticket permits.
-
-    A ticket names its area in prose, so the tokens are the path-like
-    words in the body: a path with a slash, or a file name with an
-    extension. A name the ticket excludes is not a permission, so it is
-    not a token.
-    """
-    permission, exclusion = scope_texts(body)
-    excluded = exclusion_tokens(exclusion)
-    tokens = set()
-    text = token_text(permission)
-    for match in PATH_TOKEN.finditer(text):
-        token = strip_token(match.group(0))
-        if token and "://" not in token:
-            tokens.add(token)
-    for match in FILE_TOKEN.finditer(text):
-        tokens.add(strip_token(match.group(0)))
-    for match in DOCKERFILE_TOKEN.finditer(text):
-        tokens.add(strip_token(match.group(0)))
-    return {token for token in tokens if not token_matches_any(token, excluded)}
-
+scope_texts, strip_token, scope_tokens = core_policy.scope_texts, core_policy.strip_token, core_policy.scope_tokens
 
 DOTFILE_TOKEN, EXT_EXCLUSION, BACKTICK_TOKEN = core_policy.DOTFILE_TOKEN, core_policy.EXT_EXCLUSION, core_policy.BACKTICK_TOKEN
 BARE_EXCLUSION_FILE, STANDALONE_EXCLUSION, EXCLUSION_NOOPS = core_policy.BARE_EXCLUSION_FILE, core_policy.STANDALONE_EXCLUSION, core_policy.EXCLUSION_NOOPS
@@ -240,10 +71,7 @@ token_matches, names_a_scope, _is_coordinator_bin_module = core_policy.token_mat
 
 def item_scope(body, files, evidence="", error="", *, strict=True, added=(), repo=MAC_OPS_REPO):
     """Item 1: the diff stays inside the ticket's stated scope."""
-    if error:
-        return core_policy.evaluate_scope(files, (), (), evidence, error, strict=strict, added=added, repo=repo)
-    _, exclusion = scope_texts(body)
-    return core_policy.evaluate_scope(files, scope_tokens(body), exclusion_tokens(exclusion), evidence, error, strict=strict, added=added, repo=repo)
+    return core_policy.item_scope(body, files, evidence, error, strict=strict, added=added, repo=repo, scope_texts_fn=scope_texts, scope_tokens_fn=scope_tokens, exclusion_tokens_fn=exclusion_tokens)
 
 
 PIPE_SPLIT, PROOF_HEADERS, REVERT_PROOF_HEADERS, RESULT_LINE = (
@@ -257,36 +85,8 @@ ticket_key, issue_of, _revert_receipt = core_policy.ticket_key, core_policy.issu
 
 
 def checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail="", proof_detail="", scope_files=None, scope_error="", repo_items=None, *, strict_scope=True, scope_override=None, pr_title="", added_files=(), repo=MAC_OPS_REPO):
-    """The four items, in the order the checklist reads them.
-
-    Outside mac-ops, repo_items is the (proof, checks) pair that replaces
-    the two items read from the proof file.
-    """
-    proof_item, checks_item = repo_items or (item_proof(proof_state, proof_path, proof_detail),
-                                             item_checks(proof_state, proof_text))
-    scope = scope_override or item_scope(body, files if scope_files is None else scope_files,
-                                         evidence_dir(proof_path), scope_error, strict=strict_scope,
-                                         added=added_files, repo=repo)
-    if scope_override is None and scope["status"] == PASS and pr_body is not None:
-        instruction = markdown_section(body, STANDING_INSTRUCTION)
-        if (instruction and f"'{OPEN_QUESTIONS}'" in instruction[1]
-                and markdown_section(pr_body, OPEN_QUESTIONS) is None):
-            scope = {"item": "scope", "status": FAIL, "required": True,
-                     "detail": f"the pull request body is missing the '{OPEN_QUESTIONS}' section"}
-    closing = gate_policy.partial_closing_refs(pr_body, pr_title)
-    if closing:
-        detail = (f"partial pull request uses GitHub auto-closing keyword(s): {', '.join(closing)} "
-                  "(must use `Refs #N`, never closing keywords on a partial PR)")
-        scope = dict(scope)
-        if scope["status"] == FAIL:
-            detail = f'{scope["detail"]}. {detail}'
-        scope.update(status=FAIL, required=True, unknown=False, detail=detail)
-    return [
-        scope,
-        proof_item,
-        checks_item,
-        item_cost(pr_body, report_state, report_detail),
-    ]
+    """The four items, in the order the checklist reads them."""
+    return core_policy.checklist(body, pr_body, files, proof_state, proof_text, proof_path, report_state, report_detail, proof_detail, scope_files, scope_error, repo_items, strict_scope=strict_scope, scope_override=scope_override, pr_title=pr_title, added_files=added_files, repo=repo, scope_fn=item_scope, section_fn=markdown_section, closing_refs_fn=gate_policy.partial_closing_refs)
 
 
 def gh_json(args, timeout=GH_TIMEOUT, *, optional=False, fresh=True):
@@ -308,13 +108,7 @@ def report_state(repo, ref):
         return "unknown", f"the read timed out after {GH_TIMEOUT}s"
     except OSError as exc:
         return "unknown", str(exc)
-    if result.returncode == 0:
-        return "exists", ""
-    error = result.stderr.strip()
-    if "404" in error or "Not Found" in error:
-        return "absent", error
-    first = error.splitlines()[0] if error else f"gh exited {result.returncode}"
-    return "unknown", first
+    return core_policy.classify_report_state(result.returncode, result.stderr)
 
 
 # The pages of a pull request's files the checklist reads. A pull request
@@ -395,10 +189,7 @@ def _inverse_revert(pr, repo, proof_path=None, checked=None):
         if ref not in trees:
             listing = _revert_api(repo, f"git/trees/{ref}?recursive=1")
             files = prompt_paths.tree_entries(listing)
-            if (files is None or listing["truncated"] is not False
-                    or len(files) != sum(row["type"] != "tree" for row in listing["tree"])
-                    or any(not kind or not mode or not FULL_SHA.fullmatch(sha)
-                           for kind, mode, sha in files.values())):
+            if not core_policy.commit_tree_is_complete(listing, files):
                 raise ValueError("incomplete commit tree")
             trees[ref] = files
         return trees[ref]
@@ -441,73 +232,24 @@ def _revert_proof(repo, head, path, state, change, status_reader):
             check_state = status.get("state") if status else "missing"
         except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
             check_state = "unreadable"
-        return tuple(
-            {"item": name, "status": PASS if check_state == "success" else FAIL,
-             "required": True, "unknown": check_state != "success",
-             "detail": f"{MAC_OPS_CHECK_CONTEXT} is {check_state} on {head}"}
-            for name in ("proof file", "checks")
-        )
-    if state == proof_file.FOUND:
-        state = proof_file.MISSING
-    return (item_proof(state, path, f"no passing full-check receipt for the revert at {path}"),
-            item_checks(state, None))
+        return core_policy.revert_proof_items(head, path, state, check_state, context=MAC_OPS_CHECK_CONTEXT)
+    return core_policy.revert_proof_items(head, path, state)
 
 
 def _check_provided_files(scope, body, repo, head):
     provided = _provides_tokens(body)
     if not provided:
         return
-    permission, _ = scope_texts(body)
-    declarations = {
-        field.strip().strip("`")
-        for line in permission.splitlines()
-        for field in re.sub(r"^\s*[-*+]\s+", "", line).split(": ", 1)[0].split(",")
-    }
-    required = {
-        path for path in provided
-        if path.startswith("./") or any(token_matches(path, spec) for spec in declarations)
-        or ("/" not in path and (token_matches_any(path, declarations)
-                                or BARE_EXCLUSION_FILE.fullmatch(path)
-                                or DOCKERFILE_TOKEN.fullmatch(path)))
-    }
-    unscoped_paths = {path for path in provided - required if "/" in path and "." in path.rsplit("/", 1)[1]}
+    required, unscoped_paths = core_policy.provided_file_targets(body, provided)
     if not required and not unscoped_paths:
         return
-
-    def fetch(endpoint):
-        listing = gh_json(["api", endpoint])
-        if not isinstance(listing, dict) or not isinstance(listing.get("truncated"), bool):
-            raise ValueError("invalid Git tree response")
-        if not listing["truncated"]:
-            entries = listing.get("tree")
-            if not isinstance(entries, list) or any(
-                not isinstance(row, dict) or row.get("type") not in ("blob", "commit", "tree")
-                or not isinstance(row.get("path"), str) or not row["path"]
-                for row in entries
-            ):
-                raise ValueError("invalid Git tree entries")
-        return listing
-
     try:
-        tree = prompt_paths.tree_paths(fetch, repo, head) if FULL_SHA.fullmatch(head or "") else None
+        tree = (prompt_paths.tree_paths(lambda ep: core_policy.validate_git_tree_listing(gh_json(["api", ep])), repo, head)
+                if FULL_SHA.fullmatch(head or "") else None)
     except (OSError, RuntimeError, ValueError):
         tree = None
-    if tree is None:
-        if scope["status"] == PASS:
-            scope.update(status=FAIL, unknown=True,
-                         detail="could not read the PR head tree to check Provides files")
-        return
-    roots = {path.split("/", 1)[0] for path in tree if "/" in path}
-    basenames = {path.rsplit("/", 1)[-1] for path in tree}
-    required.update(path for path in unscoped_paths if path.split("/", 1)[0] in roots)
-    exact_paths = {path.removeprefix("./") for path in required if "/" in path}
-    bare_names = {path for path in required if "/" not in path}
-    missing = sorted((exact_paths - tree.keys()) | (bare_names - basenames))
-    if missing:
-        detail = "missing Provides files at the PR head: " + ", ".join(missing)
-        if scope["status"] == FAIL:
-            detail = f'{scope["detail"]}. {detail}'
-        scope.update(status=FAIL, unknown=False, detail=detail)
+    core_policy.apply_provided_files_result(
+        scope, None if tree is None else core_policy.missing_provided_files(required, unscoped_paths, tree))
 
 
 def run_check(repo, pr, issue=None, reader=None, status_reader=None):

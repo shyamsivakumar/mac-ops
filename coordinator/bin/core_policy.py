@@ -1072,3 +1072,117 @@ def exclusion_tokens(text: str | None) -> set[str]:
     return tokens
 
 
+MAC_OPS_CHECK_CONTEXT, STANDING_INSTRUCTION, OPEN_QUESTIONS = "mo/agent-check", "Standing instruction", "Open questions and assumptions"
+REVERT_TITLE, FULL_SHA = re.compile(r"^Revert #([1-9][0-9]*)(?:$|[: ])"), re.compile(r"[0-9a-f]{40}")
+SEGMENT, OUT_MARKERS = re.compile(r"(?i)\b(in|inside|out|out of scope|not in scope|excludes|except)\b\s*:"), ("out", "out of scope", "not in scope", "excludes", "except")
+PROHIBITION = re.compile(r"(?i)\b(?:must not|do not|never)\s+(?:change|changes|changing|touch|touches|touching|edit|edits|editing|include|includes)\b")
+WITHOUT_CLAUSE = re.compile(r"(?i)\bwithout\s+(?:change|changes|changing|touch|touches|touching|edit|edits|editing|include|includes)\b")
+HEADING, SCOPE_HEADING = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]*(.*)$"), re.compile(r"(?i)^[*_ ]*scope\b")
+EXCLUSION_HEADING = re.compile(r"(?i)^[*_ ]*(out|out of scope|not in scope|excludes?|non-goals?|except(?: for)?)[*_ :]*$")
+def scope_texts(body: str | None) -> tuple[str, str]:
+    buckets: dict[str, list[str]] = {"declared": [], "exclusion": []}
+    sections: list[tuple[int, str]] = []
+    fence: tuple[str, int] | None = None
+    kind = "plain"
+    def record(text: str, k: str) -> str:
+        if not text.strip():
+            return k
+        spans = _inline_code_spans(text)
+        if any(not _in_spans(m.start(), m.end(), spans) for m in PROHIBITION.finditer(text)):
+            buckets["exclusion"].append(text)
+        elif k != "exclusion" and (clause := next((m for m in WITHOUT_CLAUSE.finditer(text) if not _in_spans(m.start(), m.end(), spans)), None)):
+            record(text[:clause.start()], k)
+            buckets["exclusion"].append(text[clause.start():])
+        elif k in buckets:
+            buckets[k].append(text)
+        return k
+    for line in (body or "").splitlines():
+        if fence is not None:
+            if (close := CODE_FENCE.match(line)) and close.group(1)[0] == fence[0] and len(close.group(1)) >= fence[1] and not close.group(2).strip():
+                fence = None
+            elif kind in buckets:
+                buckets[kind].append(line)
+            continue
+        if (opened := CODE_FENCE.match(line)) and not (opened.group(1)[0] == "`" and "`" in opened.group(2)):
+            fence = (opened.group(1)[0], len(opened.group(1)))
+            continue
+        if heading := HEADING.match(line):
+            named, depth = (heading.group(2) or "").strip(), len(heading.group(1))
+            while sections and sections[-1][0] >= depth:
+                sections.pop()
+            enclosing = sections[-1][1] if sections else "plain"
+            kind = "exclusion" if EXCLUSION_HEADING.match(named) else (("exclusion" if enclosing == "exclusion" else "declared") if SCOPE_HEADING.match(named) else enclosing)
+            sections.append((depth, kind))
+        for sentence in _split_sentences(line):
+            spans, pos = _inline_code_spans(sentence), 0
+            for match in SEGMENT.finditer(sentence):
+                if _in_spans(match.start(), match.end(), spans):
+                    continue
+                kind = record(sentence[pos:match.start()], kind)
+                kind = "exclusion" if match.group(1).lower() in OUT_MARKERS else ("declared" if kind != "exclusion" else kind)
+                if sections:
+                    sections[-1] = (sections[-1][0], kind)
+                pos = match.end()
+            kind = record(sentence[pos:], kind)
+    return "\n".join(buckets["declared"]), "\n".join(buckets["exclusion"])
+def scope_tokens(body: str | None) -> set[str]:
+    permission, exclusion = scope_texts(body)
+    excluded, text = exclusion_tokens(exclusion), token_text(permission)
+    tokens = {t for m in PATH_TOKEN.finditer(text) if (t := strip_token(m.group(0))) and "://" not in t} | {strip_token(m.group(0)) for pat in (FILE_TOKEN, DOCKERFILE_TOKEN) for m in pat.finditer(text)}
+    return {token for token in tokens if not token_matches_any(token, excluded)}
+def item_scope(body: str | None, files: Iterable[str], evidence: str | None = "", error: str = "", *, strict: bool = True, added: Iterable[str] | None = (), repo: str | None = MAC_OPS_REPO,
+               scope_texts_fn: Callable[[str | None], tuple[str, str]] = scope_texts, scope_tokens_fn: Callable[[str | None], set[str]] = scope_tokens, exclusion_tokens_fn: Callable[[str | None], set[str]] = exclusion_tokens) -> dict[str, Any]:
+    return (evaluate_scope(files, (), (), evidence, error, strict=strict, added=added, repo=repo) if error
+            else evaluate_scope(files, scope_tokens_fn(body), exclusion_tokens_fn(scope_texts_fn(body)[1]), evidence, error, strict=strict, added=added, repo=repo))
+def checklist(body: str | None, pr_body: str | None, files: Iterable[str], proof_state: str, proof_text: str | None, proof_path: str | None, report_state: str, report_detail: str = "", proof_detail: str = "",
+              scope_files: Iterable[str] | None = None, scope_error: str = "", repo_items: tuple[dict[str, Any], dict[str, Any]] | None = None, *, strict_scope: bool = True, scope_override: dict[str, Any] | None = None,
+              pr_title: str = "", added_files: Iterable[str] = (), repo: str | None = MAC_OPS_REPO, scope_fn: Callable[..., dict[str, Any]] | None = None,
+              section_fn: Callable[[Any, str], tuple[int, str] | None] | None = None, closing_refs_fn: Callable[[str | None, str | None], list[str]] | None = None) -> list[dict[str, Any]]:
+    proof_item, checks_item = repo_items or (item_proof(proof_state, proof_path or "", proof_detail), item_checks(proof_state, proof_text))
+    scope = scope_override or (item_scope if scope_fn is None else scope_fn)(body, files if scope_files is None else scope_files, evidence_dir(proof_path), scope_error, strict=strict_scope, added=added_files, repo=repo)
+    if scope_override is None and scope["status"] == PASS and pr_body is not None:
+        sec = markdown_section if section_fn is None else section_fn
+        if (ins := sec(body, STANDING_INSTRUCTION)) and f"'{OPEN_QUESTIONS}'" in ins[1] and sec(pr_body, OPEN_QUESTIONS) is None:
+            scope = {"item": "scope", "status": FAIL, "required": True, "detail": f"the pull request body is missing the '{OPEN_QUESTIONS}' section"}
+    if closing := (partial_closing_refs if closing_refs_fn is None else closing_refs_fn)(pr_body, pr_title):
+        detail = f"partial pull request uses GitHub auto-closing keyword(s): {', '.join(closing)} (must use `Refs #N`, never closing keywords on a partial PR)"
+        scope = {**scope, "status": FAIL, "required": True, "unknown": False, "detail": f'{scope["detail"]}. {detail}' if scope["status"] == FAIL else detail}
+    return [scope, proof_item, checks_item, item_cost(pr_body, report_state, report_detail)]
+def classify_report_state(returncode: int, stderr: str) -> tuple[str, str]:
+    error = stderr.strip()
+    return ("exists", "") if returncode == 0 else (("absent", error) if ("404" in error or "Not Found" in error) else ("unknown", error.splitlines()[0] if error else f"gh exited {returncode}"))
+def commit_tree_is_complete(listing: Mapping[str, Any], files: Mapping[str, tuple[str, str, str]] | None) -> bool:
+    entries = listing.get("tree")
+    return (files is not None and listing.get("truncated") is False and isinstance(entries, list)
+            and all(isinstance(row, Mapping) and "type" in row for row in entries) and len(files) == sum(row["type"] != "tree" for row in entries)
+            and not any(not kind or not mode or not FULL_SHA.fullmatch(sha) for kind, mode, sha in files.values()))
+def revert_proof_items(head: str, path: str, state: str, check_state: str | None = None, *, context: str = MAC_OPS_CHECK_CONTEXT) -> tuple[dict[str, Any], dict[str, Any]]:
+    if check_state is not None:
+        status, unknown, detail = PASS if check_state == "success" else FAIL, check_state != "success", f"{context} is {check_state} on {head}"
+        return ({"item": "proof file", "status": status, "required": True, "unknown": unknown, "detail": detail}, {"item": "checks", "status": status, "required": True, "unknown": unknown, "detail": detail})
+    effective = PROOF_MISSING if state == PROOF_FOUND else state
+    return (item_proof(effective, path, f"no passing full-check receipt for the revert at {path}"), item_checks(effective, None))
+def provided_file_targets(body: Any, provided: Iterable[str] | None = None) -> tuple[set[str], set[str]]:
+    if not (tokens := _provides_tokens(body) if provided is None else set(provided)):
+        return set(), set()
+    declarations = {f.strip().strip("`") for line in scope_texts(body if isinstance(body, str) else None)[0].splitlines() for f in re.sub(r"^\s*[-*+]\s+", "", line).split(": ", 1)[0].split(",")}
+    required = {p for p in tokens if p.startswith("./") or any(token_matches(p, s) for s in declarations) or ("/" not in p and (token_matches_any(p, declarations) or BARE_EXCLUSION_FILE.fullmatch(p) or DOCKERFILE_TOKEN.fullmatch(p)))}
+    return required, {p for p in tokens - required if "/" in p and "." in p.rsplit("/", 1)[1]}
+def validate_git_tree_listing(listing: Any) -> dict[str, Any]:
+    if not isinstance(listing, dict) or not isinstance(listing.get("truncated"), bool):
+        raise ValueError("invalid Git tree response")
+    if not listing["truncated"] and (not isinstance(entries := listing.get("tree"), list) or any(
+        not isinstance(r, dict) or r.get("type") not in ("blob", "commit", "tree") or not isinstance(r.get("path"), str) or not r["path"] for r in entries)):
+        raise ValueError("invalid Git tree entries")
+    return listing
+def missing_provided_files(required: Iterable[str], unscoped_paths: Iterable[str], tree: Mapping[str, Any]) -> list[str]:
+    roots, basenames = {p.split("/", 1)[0] for p in tree if "/" in p}, {p.rsplit("/", 1)[-1] for p in tree}
+    req = set(required) | {p for p in unscoped_paths if p.split("/", 1)[0] in roots}
+    return sorted(({p.removeprefix("./") for p in req if "/" in p} - tree.keys()) | ({p for p in req if "/" not in p} - basenames))
+def apply_provided_files_result(scope: MutableMapping[str, Any], missing: Sequence[str] | None) -> None:
+    if missing is None:
+        if scope["status"] == PASS:
+            scope.update(status=FAIL, unknown=True, detail="could not read the PR head tree to check Provides files")
+    elif missing:
+        detail = "missing Provides files at the PR head: " + ", ".join(missing)
+        scope.update(status=FAIL, unknown=False, detail=f'{scope["detail"]}. {detail}' if scope["status"] == FAIL else detail)
