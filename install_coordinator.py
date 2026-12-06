@@ -926,13 +926,17 @@ def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True); raise
 def legacy_bin_readers(home: Path, migrated_at: float) -> list[int]:
-    output = run_quiet(["ps", "-eo", "pid=,lstart=,args="])
-    if output is None:
-        raise RuntimeError("Cannot check running ~/.local/bin readers via ps")
-    prefix = str((home / ".local/bin").resolve()) + "/"
-    raw_prefix = str(home / ".local/bin") + "/"
+    if home.resolve() != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
+        return []
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,lstart=,args="], capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Cannot check running ~/.local/bin readers via ps: {exc}") from exc
+    if res.returncode != 0:
+        raise RuntimeError(f"Cannot check running ~/.local/bin readers via ps: {(res.stderr or res.stdout).strip()}")
+    prefix, raw_prefix = str((home / ".local/bin").resolve()) + "/", str(home / ".local/bin") + "/"
     cutoff, pids, me = int(migrated_at) + 1, [], os.getpid()
-    for line in output.splitlines():
+    for line in res.stdout.splitlines():
         parts = line.split(None, 6)
         if len(parts) < 7 or not parts[0].isdigit():
             continue
