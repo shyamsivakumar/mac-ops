@@ -8,7 +8,7 @@ import re
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-DEFAULT_LEASE: float = 900.0
+DEFAULT_LEASE: float = 720.0
 MERGED_EVENTS: frozenset[str] = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 TERMINAL_STATUSES: frozenset[str] = frozenset(("completed", "interrupted", "failed", "cancelled", "rolled_back", "archived"))
 _CLAIM_ACTIONS: frozenset[str] = frozenset(("acquire", "handover", "stuck", "release"))
@@ -46,6 +46,7 @@ class Deferred(NamedTuple):
 class Admission(NamedTuple):
     admitted: tuple[Request, ...]
     deferred: tuple[Deferred, ...]
+    yielded: tuple[Claim, ...] = ()
 
 
 class State(NamedTuple):
@@ -57,8 +58,19 @@ class State(NamedTuple):
 
 
 def _pos_int(v: Any) -> int | None: return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
-def _finite(v: Any) -> float | None: return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else None
 def _nonempty(v: Any) -> str | None: return v if isinstance(v, str) and bool(v.strip()) else None
+
+
+def _finite(v: Any) -> float | None:
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _require_state(state: Any) -> State:
     if not isinstance(state, State):
         raise ValueError("state must be a claims.State")
@@ -85,11 +97,14 @@ def narrow_entries(entries: Iterable[str]) -> set[str]:
     return {e for e, p, funcs in parsed if funcs or p not in narrow}
 
 
-def scope_paths(files: Any) -> tuple[str, ...]:
+def scope_paths(files: Any, *, allow_root: bool = False) -> tuple[str, ...]:
     if not isinstance(files, (list, tuple, set, frozenset)):
         raise ValueError("files must be paths relative to the repository")
     normalized: set[str] = set()
     for path in files:
+        if allow_root and path == ".":
+            normalized.add(".")
+            continue
         if not isinstance(path, str) or not path or path.startswith("/") or "\0" in path or ".." in path.split("/"):
             raise ValueError("files must be paths relative to the repository")
         base, funcs = entry(path)
@@ -133,15 +148,15 @@ def _coerce_request(raw: Request | Mapping[str, Any]) -> Request:
 def _parse_claim(raw: Mapping[str, Any], d: Mapping[str, Any]) -> tuple[str, int, str, str, str, tuple[str, ...], float] | None:
     repo, ticket, cid, action, owner = _nonempty(raw.get("repo")), _pos_int(raw.get("ticket")), _nonempty(d.get("claim_id")), d.get("action"), _nonempty(d.get("owner"))
     expires = _finite(d.get("expires_at"))
-    if repo is None or ticket is None or cid is None or action not in _CLAIM_ACTIONS or owner is None or expires is None or expires <= 0:
+    if repo is None or ticket is None or cid is None or not isinstance(action, str) or action not in _CLAIM_ACTIONS or owner is None or expires is None or expires <= 0:
         return None
     if ("hint" in d and (not isinstance(d["hint"], str) or not isinstance(d.get("reason"), str))) or not isinstance(d.get("files"), list):
         return None
     try:
-        paths = scope_paths(d["files"])
+        paths = scope_paths(d["files"], allow_root=True)
     except ValueError:
         return None
-    return repo.lower(), ticket, cid, str(action), owner, paths, expires
+    return repo.lower(), ticket, cid, action, owner, paths, expires
 
 
 def reduce(events: Iterable[Any], *, now: float | None = None) -> State:
@@ -183,17 +198,21 @@ def reduce(events: Iterable[Any], *, now: float | None = None) -> State:
                 unknown.append({"index": seq, "event": ev, "reason": "bad_claim_row"})
                 continue
             repo_l, ticket, cid, action, owner, paths, expires = parsed
-            latest_by_id[cid] = (repo_l, ticket, action, owner, paths, expires, d)
             if action == "acquire":
                 current_ids[(repo_l, ticket)] = cid
                 released_ids.discard(cid)
                 acq_seq[cid], th_seq[cid], acq_ts[cid], th_val[cid] = seq, seq, (ts_val or 0.0), d.get("thread")
+                latest_by_id[cid] = (repo_l, ticket, action, owner, paths, expires, d)
             elif action == "handover":
-                current_ids.setdefault((repo_l, ticket), cid)
-                acq_seq.setdefault(cid, seq)
-                acq_ts.setdefault(cid, ts_val or 0.0)
-                if cid not in th_seq or d.get("thread") != th_val.get(cid):
+                prev = latest_by_id.get(cid)
+                if current_ids.get((repo_l, ticket)) != cid or cid in released_ids or prev is None or prev[2] == "release" or (prev[2] == "stuck" and "hint" in prev[6]):
+                    unknown.append({"index": seq, "event": ev, "reason": "orphan_handover"})
+                    continue
+                latest_by_id[cid] = (repo_l, ticket, action, owner, paths, expires, d)
+                if d.get("thread") != th_val.get(cid):
                     th_seq[cid], th_val[cid] = seq, d.get("thread")
+            else:
+                latest_by_id[cid] = (repo_l, ticket, action, owner, paths, expires, d)
         elif ev == "claim_released":
             cid_rel = _nonempty(d.get("claim_id"))
             if cid_rel is None or ("reason" in d and d["reason"] is not None and not isinstance(d["reason"], str)):
@@ -208,14 +227,30 @@ def reduce(events: Iterable[Any], *, now: float | None = None) -> State:
             limits = {k: float(v) for k, v in raw_lim.items()}
         elif "claim" in ev.lower():
             unknown.append({"index": seq, "event": ev, "reason": "unknown_claim_event"})
-        elif ev in MERGED_EVENTS and isinstance(raw.get("repo"), str):
-            repo_m = raw["repo"].lower()
-            for field in (("pr",) if ev == "partial_merged" else ("pr", "ticket")):
-                if (val := _pos_int(raw.get(field))) is not None:
-                    merged_seq[(repo_m, val)] = seq
-        elif ev in ("thread_ended", "attempt_ended") and isinstance(raw.get("thread"), str):
-            if (d.get("status") or d.get("outcome")) in TERMINAL_STATUSES:
-                ended_threads[raw["thread"]] = seq
+        elif ev in MERGED_EVENTS:
+            repo_m = _nonempty(raw.get("repo"))
+            fields = ("pr",) if ev == "partial_merged" else ("pr", "ticket")
+            vals = [v for f in fields if (v := _pos_int(raw.get(f))) is not None]
+            if repo_m is None or not vals:
+                unknown.append({"index": seq, "event": ev, "reason": "bad_merged_row"})
+                continue
+            repo_ml = repo_m.lower()
+            for v in vals:
+                merged_seq[(repo_ml, v)] = seq
+        elif ev in ("thread_ended", "attempt_ended"):
+            raw_thr = raw.get("thread")
+            raw_st = d.get("status") if d.get("status") is not None else d.get("outcome")
+            if raw_st is not None and not isinstance(raw_st, str):
+                unknown.append({"index": seq, "event": ev, "reason": "bad_terminal_status"})
+                continue
+            if ev == "thread_ended" and _nonempty(raw_thr) is None:
+                unknown.append({"index": seq, "event": ev, "reason": "bad_thread_ended"})
+                continue
+            if ev == "attempt_ended" and raw_thr is not None and not isinstance(raw_thr, str):
+                unknown.append({"index": seq, "event": ev, "reason": "bad_attempt_ended"})
+                continue
+            if isinstance(raw_thr, str) and raw_thr.strip() and isinstance(raw_st, str) and raw_st in TERMINAL_STATUSES:
+                ended_threads[raw_thr] = seq
 
     eff_now = now_f if now_f is not None else (latest_ts if latest_ts is not None else 0.0)
     live_list: list[Claim] = []
@@ -260,27 +295,55 @@ def _files_overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return any(overlap(x, y) for x in a for y in b)
 
 
+def _conflicts_on(live: tuple[Claim, ...], req: Request) -> tuple[Claim, ...]:
+    return tuple(c for c in live if c.repo == req.repo and c.ticket != req.ticket and _files_overlap(req.files, c.files))
+
+
 def conflicts(state: State, request: Request | Mapping[str, Any], *, now: float | None = None) -> tuple[Claim, ...]:
     st, req = _require_state(state), _coerce_request(request)
     eff = expire(st, now) if now is not None else st
-    return tuple(c for c in eff.live if c.repo == req.repo and c.ticket != req.ticket and _files_overlap(req.files, c.files))
+    return _conflicts_on(eff.live, req)
 
 
 def admit(state: State, requests: Iterable[Request | Mapping[str, Any]], *, now: float | None = None) -> Admission:
     st = _require_state(state)
     eff = expire(st, now) if now is not None else st
-    ordered = [r for r, _ in sorted(((_coerce_request(r), i) for i, r in enumerate(requests)),
-                                    key=lambda pair: (pair[0].repo, pair[0].ticket, pair[0].requested_at, pair[1]))]
+    ordered = sorted((_coerce_request(r) for r in requests), key=lambda r: (r.repo, tie_key(r)))
+    live_now: list[Claim] = list(eff.live)
+    yielded: list[Claim] = []
+    # Yield partial pending reservations (no running thread) held by blocked lower-priority requests to break deadlocks
+    while True:
+        live_t = tuple(live_now)
+        drop: Claim | None = None
+        for idx_l, r_lose in enumerate(ordered):
+            if not _conflicts_on(live_t, r_lose):
+                continue
+            held = [c for c in live_now if c.repo == r_lose.repo and c.ticket == r_lose.ticket and c.thread is None]
+            if not held:
+                continue
+            higher = [r_win for r_win in ordered[:idx_l] if r_win.repo == r_lose.repo and precedes(r_win, r_lose)]
+            drop = next((c for c in held if any(_files_overlap(r_win.files, c.files) for r_win in higher)), None)
+            if drop is not None:
+                break
+        if drop is None:
+            break
+        live_now.remove(drop)
+        yielded.append(drop)
+
+    live_final = tuple(live_now)
     admitted: list[Request] = []
     deferred: list[Deferred] = []
     for req in ordered:
-        live_hits: tuple[Claim | Request, ...] = conflicts(eff, req)
+        live_hits: tuple[Claim | Request, ...] = _conflicts_on(live_final, req)
+        seen_tickets = {(c.repo, c.ticket) for c in live_hits}
         batch_hits: tuple[Claim | Request, ...] = tuple(
-            other for other in admitted if other.repo == req.repo and (other.ticket == req.ticket or _files_overlap(req.files, other.files))
+            other for other in admitted
+            if other.repo == req.repo and (other.repo, other.ticket) not in seen_tickets
+            and (other.ticket == req.ticket or _files_overlap(req.files, other.files))
         )
         blockers = live_hits + batch_hits
         if blockers:
             deferred.append(Deferred(req, blockers))
         else:
             admitted.append(req)
-    return Admission(tuple(admitted), tuple(deferred))
+    return Admission(tuple(admitted), tuple(deferred), tuple(yielded))

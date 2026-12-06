@@ -26,7 +26,7 @@ Ran 1 test in 0.000s
 FAILED (errors=1)
 ```
 
-## 2. Green run on branch `mo2111-v2-claims`
+## 2. Green run on branch `mo2111-v2-claims` (post self-review fixes)
 
 Command:
 ```
@@ -36,35 +36,37 @@ python3 -m unittest -v tests.test_v2_claims_proof
 Output (exit 0):
 ```
 test_pure_stdlib_no_io_and_size_bounds (tests.test_v2_claims_proof.V2ClaimsConstraintsTests) ... ok
-test_deadlock_freedom_tie_break_ticket_then_age (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
-test_mid_wait_state_changes_expiry_and_lease_learning (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
+test_deadlock_freedom_tie_break_partial_reservations_and_running_agents (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
+test_mid_wait_state_changes_expiry_orphan_handover_and_lease_learning (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
 test_multi_value_interleaved_repos_claims_and_requests (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
-test_path_matching_globs_functions_and_narrowing (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
-test_unknown_event_shapes_bad_input_and_partial_failure (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
+test_path_matching_globs_root_scope_and_narrowing (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
+test_unknown_event_shapes_unhashable_overflow_and_partial_failure (tests.test_v2_claims_proof.V2ClaimsPolicyTests) ... ok
 test_replay_2026_12_05_reproduces_refusals_and_no_concurrent_overlap (tests.test_v2_claims_proof.V2ClaimsReplayTests) ... ok
 test_replay_36_mutual_wait_pairs_zero_mutual_waits (tests.test_v2_claims_proof.V2ClaimsReplayTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 4.943s
+Ran 8 tests in 6.478s
 
 OK
 ```
 
 ## 3. Real Journal Replay Numbers
 
-### A. 36 Mutual-Wait Pairs (7-day journal window ending 2026-12-06)
+### A. 36 Mutual-Wait Pairs (bounded 7-day window `[2026-11-29T00:00:00Z, 2026-12-06T00:00:00Z)`)
 Sources: `~/.local/state/coordinator/journal/events-2026-11.jsonl` + `events-2026-12.jsonl`.
 - **Recorded old-harness mutual-wait pairs**: **`36`**
 - **Worst recorded mutual-wait pair**: `shyamsivakumar/alpha-agent` `#339 <-> #346` (`17.86 h` / `17.9 h`, overlapping `bot1/thala_v2_executor.js`)
-- **v2 `claims.admit` replay (both arrival orders per pair)**:
-  - Mutual waits: **`0 / 36`**
-  - Winner (lower ticket number, then older request) starts at once: **`36 / 36`**
-  - Loser defers on winner (no concurrent file overlap): **`36 / 36`**
+- **v2 `claims.admit` replay against actual journal prefix (preserving each ticket's own recorded scope and availability timestamp, both arrival orders per pair, wait edges recorded unconditionally)**:
+  - Mutual waits (at `t0` and at first eligible decision): **`0 / 36`**
+  - Winner (lower ticket number, then older request) starts at once at first eligible decision: **`36 / 36`**
+  - Loser defers on winner: **`35 / 36`** (1 pair, `mac-ops #1446 <-> #1482`, had disjoint function-narrowed scopes so both started concurrently without conflict)
 
 ### B. 2026-12-05 Replay (`events-2026-12.jsonl`)
-Source: `~/.local/state/coordinator/journal/events-2026-12.jsonl` (`36,440` rows through end of UTC `2026-12-05`).
+Source: `~/.local/state/coordinator/journal/events-2026-12.jsonl` (`36,440` unfiltered rows through end of UTC `2026-12-05`).
 - **Unknown event shapes**: **`0`** across all `36,440` unfiltered rows
-- **Claim refusals reproduced**: **`16 / 16` (`100.0%`)** matching both holding ticket and holding owner (`0` misses)
-- **Concurrent file overlaps across recorded `acquire` events**: **`0 / 50`**
+- **Claim refusals enumerated and parsed**: **`16 / 16`** (`0` unparsed, `0` missing prior independent requester scopes)
+- **Claim refusals reproduced using independent prior requester scopes** (never reading held path from refusal string as input): **`16 / 16` (`100.0%`)** matching holding ticket, holding owner, and overlapping held path (`0` misses)
+- **Independent concurrent run interval overlap check** (`[start, actual_end)` from explicit `acquire` -> `release`/`merged`/`thread_ended`/`attempt_ended`/`stuck(hint)` without dropping runs on lease expiry, checked with standalone path comparator): **`0` overlaps** across **`50`** recorded 2026-12-05 runs (`0` unmatched runs)
+- **`v2` `conflicts` check across recorded `acquire` events**: **`0 / 50`**
 - **`pr_merged` dead-claim auto-releases matched in `state.expired`**: **`15 / 15` (`100.0%`)**
 - **`claim_lease_learned` limits match latest 2026-12-05 event**: **`true`**
