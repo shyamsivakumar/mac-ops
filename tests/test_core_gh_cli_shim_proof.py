@@ -11,10 +11,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from coordinator.bin import core_gh_cli, core_store, gh_gateway
 from scripts import design_matrix
 
-ROOT = Path(__file__).resolve().parents[1]
 GH_GATEWAY_PATH = ROOT / "coordinator/bin/gh_gateway.py"
 
 MIGRATED_CONSTANTS: tuple[str, ...] = (
