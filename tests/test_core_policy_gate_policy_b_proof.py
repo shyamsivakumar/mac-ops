@@ -52,7 +52,7 @@ DIRECT_FUNCTIONS = (
 BACKEND_RE = re.compile(r"(?i)\b(?:amp|t3|claude|codex|orb|pi)\b")
 HEAD = "b" * 40
 # Pre-refactor merge base of PR #2000 (09113d7c7~1): independent reference digests
-# captured from that commit plus the 55-byte _MERGE_BAR cap-lift update in 11a6f2d6b.
+# captured by running coordinator/bin/gate_policy.py from that commit, never from HEAD.
 PRE_REFACTOR_GATE_POLICY_SHA = "5012ddd2143ae066d11262d1dea3234bc8dae44e"
 # References re-recorded 2026-12-06 for the mac-ops cap lift (#2108): each old hash is reproduced by swapping that one
 # sentence back (tests/test_stage2_noncircular_proofs.py), so nothing else in the gate brief changed.
