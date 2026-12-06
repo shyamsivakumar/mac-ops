@@ -29,7 +29,15 @@ import tempfile
 import time
 from pathlib import Path
 
-LISTS = ("build", "fix", "review", "panel")
+if __package__:
+    from . import core_scheduler
+else:
+    _BIN_DIR = str(Path(__file__).resolve().parent)
+    if _BIN_DIR not in sys.path:
+        sys.path.insert(0, _BIN_DIR)
+    import core_scheduler
+
+LISTS = core_scheduler.LISTS
 INSTALLED_PATH = "~/.coordinator/models.json"
 SEED_PATH = Path(__file__).resolve().parent.parent / "models.json"
 BLOCKED_FILE = "providers-blocked.json"
@@ -47,9 +55,10 @@ VENDOR_PREFIXES = (
     ("minimax", "minimax"),
 )
 PI_PROVIDERS = {"antigravity": "antigravity-acp"}
-ROUTER_INSTANCE = "router"
-ROUTE_PREFIX = "task/"
-DEFAULT_CHAIN = "standard"
+ROUTER_INSTANCE = core_scheduler.ROUTER_INSTANCE
+ROUTE_PREFIX = core_scheduler.ROUTE_PREFIX
+DEFAULT_CHAIN = core_scheduler.DEFAULT_CHAIN
+ROUTER_SOURCE = "~/.pi/agent/extensions/task-router.ts"
 COOLDOWN_BASE_SECONDS = 180
 COOLDOWN_MAX_SECONDS = 900
 MANUAL_BLOCK_SECONDS = 6 * 3600
@@ -68,8 +77,21 @@ def is_retired_morph(value):
     return False
 
 
-class ModelsError(ValueError):
-    pass
+ModelsError = core_scheduler.ModelsError
+nonempty_string = core_scheduler.nonempty_string
+validate = core_scheduler.validate
+reject_constant = core_scheduler.reject_constant
+is_router = core_scheduler.is_router
+validate_router = core_scheduler.validate_router
+chain_of = core_scheduler.chain_of
+router_route = core_scheduler.router_route
+route_of = core_scheduler.route_of
+selection_for = core_scheduler.selection_for
+chain_models = core_scheduler.chain_models
+_executed_models = core_scheduler._executed_models
+read_json = core_scheduler.read_json
+identity = core_scheduler.identity
+same_selection = core_scheduler.same_selection
 
 
 def path():
@@ -80,137 +102,8 @@ def path():
     return installed if installed.exists() else SEED_PATH
 
 
-def nonempty_string(value):
-    return isinstance(value, str) and bool(value)
-
-
-def validate(data):
-    if not isinstance(data, dict):
-        raise ModelsError("models.json must be an object")
-    for name in LISTS:
-        entries = data.get(name)
-        if not isinstance(entries, list) or not entries:
-            raise ModelsError(f"models.json needs a non-empty {name} list")
-        seen = set()
-        for entry in entries:
-            selection = entry.get("selection") if isinstance(entry, dict) else None
-            if not (
-                isinstance(selection, dict)
-                and all(nonempty_string(selection.get(key)) for key in ("instanceId", "model"))
-                and all(nonempty_string(entry.get(key)) for key in ("id", "vendor"))
-            ):
-                raise ModelsError(
-                    f"models.json {name} entry needs id, vendor and a selection with instanceId and model: {entry!r}"
-                )
-            for key in ("leads", "only"):
-                types = entry.get(key, [])
-                if not (isinstance(types, list) and all(nonempty_string(t) for t in types)):
-                    raise ModelsError(f"models.json {name} entry {key} must be a list of task types: {entry!r}")
-            if "maxConcurrent" in entry:
-                cap = entry["maxConcurrent"]
-                if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
-                    raise ModelsError(f"models.json {name} entry maxConcurrent must be a positive integer: {entry!r}")
-            if is_router(entry):
-                validate_router(entry, name)
-            if entry["id"] in seen:
-                raise ModelsError(f"models.json {name} lists {entry['id']} twice")
-            seen.add(entry["id"])
-    return data
-
-
-def reject_constant(token):
-    raise ValueError(f"{token} is not a JSON value")
-
-
-def is_router(entry):
-    """Whether an entry runs on the T3 router instance."""
-    selection = entry.get("selection") if isinstance(entry, dict) else None
-    return isinstance(selection, dict) and selection.get("instanceId") == ROUTER_INSTANCE
-
-
-def validate_router(entry, list_name):
-    """A router entry needs a chain table and a route table that names it."""
-    chains = entry.get("chains")
-    if not isinstance(chains, dict) or not chains:
-        raise ModelsError(f"models.json {list_name} router entry needs a non-empty chains table: {entry!r}")
-    for chain, models in chains.items():
-        if not (nonempty_string(chain) and isinstance(models, list) and models
-                and all(nonempty_string(model) for model in models)):
-            raise ModelsError(f"models.json {list_name} router chain {chain!r} must be a non-empty list of models: {entry!r}")
-    routes = entry.get("routes")
-    if not isinstance(routes, dict) or not routes:
-        raise ModelsError(f"models.json {list_name} router entry needs a non-empty routes table: {entry!r}")
-    for task_type, chain in routes.items():
-        if not (nonempty_string(task_type) and nonempty_string(chain) and chain in chains):
-            raise ModelsError(f"models.json {list_name} router route {task_type!r} must name a chain: {entry!r}")
-    if DEFAULT_CHAIN not in chains:
-        raise ModelsError(f"models.json {list_name} router entry needs a {DEFAULT_CHAIN!r} chain: {entry!r}")
-
-
-def chain_of(entry, task_type=None):
-    """The chain a router entry runs for a task type, `standard` when the type names none."""
-    routes = entry.get("routes") or {}
-    return routes.get(task_type) or DEFAULT_CHAIN
-
-
-def router_route(selection):
-    """The chain a router selection names, or None when it names none."""
-    model = str(selection.get("model") or "") if isinstance(selection, dict) else ""
-    return model[len(ROUTE_PREFIX):] if model.startswith(ROUTE_PREFIX) else None
-
-
-def route_of(entry, task_type=None):
-    """The router route a task type runs, `task/<chain>`."""
-    return f"{ROUTE_PREFIX}{chain_of(entry, task_type)}"
-
-
-def selection_for(entry, task_type=None):
-    """The selection an entry runs for a task type.
-
-    A router entry names the route for the type, so one entry serves every
-    chain; every other entry names its own selection."""
-    if is_router(entry):
-        return {**entry["selection"], "model": route_of(entry, task_type)}
-    return entry["selection"]
-
-
-def chain_models(entry):
-    """Every model a router entry can run, in chain order, without repeats."""
-    models = []
-    for chain in (entry.get("chains") or {}).values():
-        for model in chain:
-            if model not in models:
-                models.append(model)
-    return models
-
-
 def router_chain(route):
-    if not isinstance(route, str) or not route.startswith(ROUTE_PREFIX):
-        return None
-    try:
-        with open(os.path.expanduser("~/.pi/agent/extensions/task-router.ts"), encoding="utf-8") as f:
-            source = f.read()
-    except (OSError, UnicodeError):
-        return None
-    routes = re.search(r"const ROUTES: Record<string, string\[\]> = \{(.*?)\n\};", source, re.S)
-    name = re.escape(route.removeprefix(ROUTE_PREFIX))
-    chain = re.search(r"^\s*" + name + r":\s*\[([^\]]*)\]", routes[1], re.M) if routes else None
-    if not chain:
-        return None
-    try:
-        entries = json.loads("[" + chain[1].rstrip().rstrip(",") + "]")
-    except ValueError:
-        return None
-    return entries if entries and all(isinstance(m, str) and "/" in m for m in entries) else None
-
-
-def _executed_models(value):
-    if isinstance(value, dict):
-        found = [value["executedModel"]] if nonempty_string(value.get("executedModel")) else []
-        return found + [model for child in value.values() for model in _executed_models(child)]
-    if isinstance(value, list):
-        return [model for child in value for model in _executed_models(child)]
-    return []
+    return core_scheduler.read_router_chain(route, os.path.expanduser(ROUTER_SOURCE))
 
 
 def builder_evidence(thread, runs, *, read_chain=None) -> list[str]:
@@ -278,19 +171,6 @@ def selection_identities(selection, list_name="build"):
     return entry_identities(entry) if entry is not None else {identity(selection)}
 
 
-def read_json(file_path):
-    """The parsed file. A missing file raises FileNotFoundError; any other failure to read it is a ModelsError."""
-    try:
-        with open(file_path) as f:
-            return json.load(f, parse_constant=reject_constant)
-    except FileNotFoundError:
-        raise
-    except OSError as e:
-        raise ModelsError(f"{file_path} cannot be read: {e}") from e
-    except ValueError as e:
-        raise ModelsError(f"{file_path} is not valid JSON text: {e}") from e
-
-
 def load():
     try:
         return validate(read_json(path()))
@@ -300,22 +180,6 @@ def load():
 
 def entries(list_name, table=None):
     return (load() if table is None else table)[list_name]
-
-
-def identity(selection):
-    """`instanceId:model`, the model on its last segment, so a provider
-    prefixed spelling names the same provider as the plain one."""
-    if not isinstance(selection, dict):
-        return ""
-    instance = selection.get("instanceId")
-    model = str(selection.get("model") or "").split("/")[-1]
-    return f"{instance}:{model}" if instance and model else ""
-
-
-def same_selection(a, b):
-    """Whether two selections name the same provider and the exact same model string."""
-    return (isinstance(a, dict) and isinstance(b, dict) and bool(a.get("instanceId")) and bool(a.get("model"))
-            and a.get("instanceId") == b.get("instanceId") and a.get("model") == b.get("model"))
 
 
 def blocked_path():
