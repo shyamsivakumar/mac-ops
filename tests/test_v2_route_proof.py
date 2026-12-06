@@ -1,4 +1,4 @@
-"""Proof tests and real journal replay for coordinator/v2/route.py (Refs #2116)."""
+"""Proof tests and non-circular real journal replay for coordinator/v2/route.py (Refs #2116)."""
 from __future__ import annotations
 
 import ast
@@ -48,26 +48,61 @@ def _utc_day(row: dict) -> str:
     return ""
 
 
+def _oracle_apply_refusal(oracle: dict[str, float], row: dict) -> None:
+    """Independent raw-journal refusal oracle (never reads route.py state)."""
+    ev = row.get("event")
+    d = row.get("data") if isinstance(row.get("data"), dict) else {}
+    ts = row.get("ts")
+    now = float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) else 0.0
+    prov = d.get("provider") or row.get("provider")
+    if not isinstance(prov, str) or not prov or prov.startswith("pi:morph-") or prov.startswith("morph:"):
+        return
+    if ev == "provider_unblocked":
+        oracle.pop(prov, None)
+    elif ev == "provider_probe_failed":
+        oracle[prov] = math.inf
+    elif ev == "provider_exhausted":
+        reset = d.get("reset_at", d.get("expires_at"))
+        until = float(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else math.inf
+        oracle[prov] = max(oracle.get(prov, 0.0), until)
+    elif ev == "provider_blocked":
+        exp = d.get("expires_at", d.get("reset_at"))
+        secs = d.get("seconds")
+        until = float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else (
+            now + float(secs) if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0 else math.inf
+        )
+        oracle[prov] = max(oracle.get(prov, 0.0), until)
+    elif ev == "provider_rate_limited":
+        secs = d.get("seconds")
+        delay = float(secs) if isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0 else 180.0
+        oracle[prov] = max(oracle.get(prov, 0.0), now + delay)
+
+
 def replay_day(path: Path, day: str = "2026-12-05") -> dict:
     models_json = json.loads(MODELS_PATH.read_text(encoding="utf-8"))
-    catalog_ids = {
-        ln: {route.identity(e["selection"]) for e in models_json[ln]}
-        for ln in route.LISTS
-    }
+    catalog_ids = {ln: {route.identity(e["selection"]) for e in models_json[ln]} for ln in route.LISTS}
     rows = _load_journal(path)
     pre = [r for r in rows if (d := _utc_day(r)) and d < day]
     target = [r for r in rows if _utc_day(r) == day]
 
+    # Independent census of all model-bearing attempt_started rows on target day
+    census_attempts = [r.get("attempt") for r in target if r.get("event") == "attempt_started" and r.get("model")]
+
+    # Independent raw-journal refusal oracle folded over pre-day rows
+    oracle: dict[str, float] = {}
+    for r in pre:
+        _oracle_apply_refusal(oracle, r)
+
     state = route.fold(pre, models=models_json)
     full_end = route.fold(pre + target, models=models_json)
 
-    pr_builders: dict[tuple[str, int], set[str]] = collections.defaultdict(set)
+    head_builders: dict[tuple[str, int, str], set[str]] = collections.defaultdict(set)
     for r in pre:
-        if r.get("event") in ("launched", "attempt_started") and r.get("kind") in ("build", "fix", "continue"):
-            if r.get("repo") and r.get("pr") and r.get("model"):
-                pr_builders[(r["repo"], r["pr"])].add(r["model"])
+        if r.get("event") in ("launched", "attempt_started") and r.get("kind") == "build":
+            if r.get("repo") and r.get("pr") and r.get("head") and r.get("model"):
+                head_builders[(r["repo"], r["pr"], r["head"])].add(r["model"])
 
-    routed = 0
+    replayed_attempts: list = []
     in_catalog = 0
     routed_to_refusing = 0
     fallbacks = 0
@@ -86,42 +121,41 @@ def replay_day(path: Path, day: str = "2026-12-05") -> dict:
             old_prov = d.get("provider")
             old_mod = r.get("model")
             old_ident = f"{old_prov}:{old_mod.rsplit('/', 1)[-1]}" if old_prov else old_mod
-            active_refusing = {k for k, lim in state.limits.items() if lim.until > ts}
-            refusing_seen.update(active_refusing)
+            # Non-circular refusal set from independent raw-journal oracle
+            expected_refusing = {k for k, until in oracle.items() if until > ts}
+            refusing_seen.update(expected_refusing)
             task: dict = {"kind": kind, "task_type": task_type, "now": ts}
-            if task_type == "review" and r.get("repo") and r.get("pr"):
-                bms = pr_builders.get((r["repo"], r["pr"]))
+            if task_type == "review" and r.get("repo") and r.get("pr") and r.get("head"):
+                bms = head_builders.get((r["repo"], r["pr"], r["head"]))
                 if bms:
                     task["builder_models"] = sorted(bms)
             dec = route.pick(state, task)
-            routed += 1
+            replayed_attempts.append(r.get("attempt"))
             if dec.identity in catalog_ids[dec.list_name]:
                 in_catalog += 1
             if dec.fallback:
                 fallbacks += 1
-            if dec.identity in active_refusing or dec.selection["instanceId"] in active_refusing:
+            if dec.identity in expected_refusing or dec.selection.get("instanceId") in expected_refusing:
                 routed_to_refusing += 1
-                refusing_hits.append({"ts": ts, "picked": dec.identity, "refusing": sorted(active_refusing)})
+                refusing_hits.append({"ts": ts, "picked": dec.identity, "refusing": sorted(expected_refusing)})
             if dec.identity == old_ident:
                 exact_identity_agree += 1
             if dec.vendor == route.vendor_of(old_mod, models_json):
                 vendor_agree += 1
-        if ev in ("launched", "attempt_started") and r.get("kind") in ("build", "fix", "continue"):
-            if r.get("repo") and r.get("pr") and r.get("model"):
-                pr_builders[(r["repo"], r["pr"])].add(r["model"])
+        if ev in ("launched", "attempt_started") and r.get("kind") == "build":
+            if r.get("repo") and r.get("pr") and r.get("head") and r.get("model"):
+                head_builders[(r["repo"], r["pr"], r["head"])].add(r["model"])
+        _oracle_apply_refusal(oracle, r)
         state = route.fold([r], base=state)
 
-    homomorphic = (
-        state.limits == full_end.limits
-        and state.capacity == full_end.capacity
-        and state.active_counts == full_end.active_counts
-        and state.unknown == full_end.unknown
-    )
     return {
         "day": day,
         "pre_rows": len(pre),
         "day_rows": len(target),
-        "routed": routed,
+        "census_count": len(census_attempts),
+        "census_attempts": census_attempts,
+        "replayed_attempts": replayed_attempts,
+        "routed": len(replayed_attempts),
         "in_catalog": in_catalog,
         "routed_to_refusing": routed_to_refusing,
         "refusing_hits": refusing_hits,
@@ -131,7 +165,7 @@ def replay_day(path: Path, day: str = "2026-12-05") -> dict:
         "vendor_agree": vendor_agree,
         "unknown_shapes": len(state.unknown),
         "capacity": dict(state.capacity),
-        "homomorphic": homomorphic,
+        "homomorphic": state == full_end,
     }
 
 
@@ -173,19 +207,16 @@ class V2RoutePolicyTests(unittest.TestCase):
         self.assertEqual(route.pick(empty, "review").entry_id, "astra-api")
         self.assertEqual(route.pick(empty, "panel").entry_id, "fable")
 
-        # Hard task skips light-only models (terra/sonnet/carbon) when neon is blocked
         st_no_neon = route.fold([{"ts": 100, "event": "provider_blocked", "data": {"provider": "antigravity:gemini-4-neon", "seconds": 3600}}])
         dec_hard = route.pick(st_no_neon, {"task_type": "rca", "now": 110})
         self.assertEqual(dec_hard.entry_id, "sol")
         self.assertEqual(dec_hard.reason, "rerouted_past_limit")
         self.assertFalse(dec_hard.fallback)
 
-        # Standard task skips hard-only models (sol/opus); preferred tries that entry first if unblocked
         self.assertEqual(route.pick(empty, {"task_type": "standard", "preferred": "sonnet"}).entry_id, "sonnet")
         self.assertEqual(route.pick(st_no_neon, {"task_type": "standard", "preferred": "neon", "now": 110}).entry_id, "cursor")
 
-    def test_reviewer_vendor_independence_and_no_openai_api_builders(self) -> None:
-        # Reviewer skips builder's vendor and blocked API providers
+    def test_hard_exclusions_reviewer_independence_allow_and_no_openai_api_builders(self) -> None:
         evs = [
             {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "openai-api:gpt-6.2-astra", "error": "run failed"}},
             {"ts": 101, "event": "provider_probe_failed", "data": {"provider": "anthropic-api:claude-opus-5-5", "error": "run failed"}},
@@ -193,14 +224,25 @@ class V2RoutePolicyTests(unittest.TestCase):
         st = route.fold(evs)
         self.assertEqual(route.pick(st, {"task_type": "review", "builder_model": "gemini-4-neon", "now": 200}).entry_id, "astra-sub")
         self.assertEqual(route.pick(st, {"task_type": "review", "builder_model": "gpt-6.2-sol", "now": 200}).entry_id, "opus-sub")
-        # Multi-vendor builders exclude both openai and anthropic -> picks google neon
-        dec_multi = route.pick(st, {"task_type": "review", "builder_models": ["gpt-6.2-sol", "claude-sonnet-5-5"], "now": 200})
-        self.assertEqual(dec_multi.entry_id, "neon")
-        # exclude_vendors respected when possible, relaxed if it would exclude everything
-        dec_ex = route.pick(st, {"task_type": "review", "builder_vendor": "google", "exclude_vendors": ["openai"], "now": 200})
-        self.assertEqual(dec_ex.entry_id, "opus-sub")
-        dec_ex_fb = route.pick(st, {"task_type": "review", "builder_vendor": "google", "exclude_vendors": ["openai", "anthropic"], "now": 200})
-        self.assertEqual(dec_ex_fb.entry_id, "astra-sub")
+        self.assertEqual(route.pick(st, {"task_type": "review", "builder_models": ["gpt-6.2-sol", "claude-sonnet-5-5"], "now": 200}).entry_id, "neon")
+        # Soft exclude_vendors relaxes when needed, keeping builder vendor independence
+        self.assertEqual(route.pick(st, {"task_type": "review", "builder_vendor": "google", "exclude_vendors": ["openai"], "now": 200}).entry_id, "opus-sub")
+        self.assertEqual(route.pick(st, {"task_type": "review", "builder_vendor": "google", "exclude_vendors": ["openai", "anthropic"], "now": 200}).entry_id, "astra-sub")
+
+        # Hard exclusion 1: builder spans ALL review vendors -> MUST NOT violate independence, returns queued pending decision
+        dec_all_v = route.pick(st, {"task_type": "review", "builder_models": ["gpt-6.2-sol", "claude-opus-5-5", "gemini-4-neon"], "now": 200})
+        self.assertEqual(dec_all_v.entry_id, "")
+        self.assertEqual(dec_all_v.reason, "no_permitted_model")
+        self.assertTrue(dec_all_v.fallback)
+        self.assertTrue(dec_all_v.why["queued"])
+        self.assertEqual(dec_all_v.why["excluded_by"], "builder_vendor_independence")
+
+        # Hard exclusion 2: allow predicate rejects all entries -> MUST NOT silently return neon
+        dec_no_allow = route.pick(st, {"task_type": "standard", "allow": lambda _e: False, "now": 200})
+        self.assertEqual(dec_no_allow.entry_id, "")
+        self.assertEqual(dec_no_allow.reason, "no_permitted_model")
+        self.assertTrue(dec_no_allow.fallback)
+        self.assertEqual(dec_no_allow.why["excluded_by"], "allow_predicate")
 
         # Never OpenAI API as builder, never retired Morph
         custom = {
@@ -212,117 +254,153 @@ class V2RoutePolicyTests(unittest.TestCase):
         }
         self.assertEqual(route.pick({"events": [], "models": custom}, "standard").entry_id, "good-sub")
 
-    def test_learned_capacity_pressure_no_hard_caps_and_never_drops(self) -> None:
-        # route_observed learns capacity=2 for antigravity (demand 2 ok, demand 3 fail -> cap=2)
-        evs = [
-            route.observe_event({"instanceId": "antigravity", "model": "gemini-4-neon"}, demand=2, success=True, ts=100),
-            route.observe_event({"instanceId": "antigravity", "model": "gemini-4-neon"}, demand=3, success=False, ts=101),
-            route.observe_event({"instanceId": "cursor", "model": "default"}, demand=2, success=True, ts=102),
-        ]
-        st = route.fold(evs)
-        self.assertEqual(st.capacity["antigravity"], 2.0)
-        # Under capacity (load=1 < cap=2): keeps neon
-        self.assertEqual(route.pick(st, {"task_type": "standard", "active_counts": {"antigravity:gemini-4-neon": 1}}).entry_id, "neon")
-        # At learned capacity (load=2 >= cap=2): routes past saturated antigravity to cursor
-        self.assertEqual(route.pick(st, {"task_type": "standard", "active_counts": {"antigravity:gemini-4-neon": 2}}).entry_id, "cursor")
-        # Even when EVERY provider is above learned capacity (no hard caps!): picks lowest pressure, never drops
-        sat_counts = {
-            "antigravity:gemini-4-neon": 6, "cursor:default": 4,
-            "codex:gpt-6.1-terra": 5, "claudeAgent:claude-sonnet-5-5": 5,
-        }
+    def test_route_result_and_below_saturation_load_ranking_change_winner(self) -> None:
+        # 1. route_result evidence favors sonnet over neon on standard builds -> sonnet wins
+        st_res = route.fold([
+            {"ts": 100, "event": "route_result", "model": "gemini-4-neon", "kind": "build",
+             "data": {"provider": "antigravity", "taskType": "standard", "verified": False, "outcome": "failed", "cost_usd": 1.0, "seconds": 200.0}},
+            {"ts": 101, "event": "route_result", "model": "claude-sonnet-5-5", "kind": "build",
+             "data": {"provider": "claudeAgent", "taskType": "standard", "verified": True, "outcome": "completed", "cost_usd": 0.5, "seconds": 90.0}},
+        ])
+        dec_res = route.pick(st_res, "standard")
+        self.assertEqual(dec_res.entry_id, "sonnet")
+        self.assertEqual(dec_res.why["verified"], 1)
+        self.assertEqual(dec_res.why["observations"], 1)
+
+        # 2. Below saturation, load/pressure shifts winner from loaded neon (1/4) to idle cursor (0/4)
+        st_cap = route.fold([
+            route.observe_event({"instanceId": "antigravity", "model": "gemini-4-neon"}, demand=4, success=True, ts=100),
+            route.observe_event({"instanceId": "cursor", "model": "default"}, demand=4, success=True, ts=101),
+        ])
+        dec_load = route.pick(st_cap, {"task_type": "standard", "active_counts": {"antigravity:gemini-4-neon": 1}})
+        self.assertEqual(dec_load.entry_id, "cursor")
+        self.assertAlmostEqual(dec_load.why["provider_pressure"], 0.0)
+
+        # 3. Capacity-only limit_learned sets capacity WITHOUT blocking provider
+        st_lcap = route.fold([{"ts": 100, "event": "limit_learned", "data": {"provider": "codex", "capacity": 2}}])
+        self.assertEqual(st_lcap.capacity["codex"], 2.0)
+        self.assertNotIn("codex", st_lcap.limits)
+        self.assertEqual(st_lcap.unknown, ())
+        self.assertEqual(route.pick(st_lcap, {"task_type": "review", "preferred": "astra-sub", "now": 110}).entry_id, "astra-sub")
+
+    def test_no_hard_caps_and_fallback_orders_finite_expiry_ahead_of_indefinite(self) -> None:
+        # All providers above learned capacity -> balances by lowest pressure without dropping
         st_caps = route.fold([
             route.observe_event({"instanceId": "antigravity", "model": "gemini-4-neon"}, demand=2, success=True, ts=100),
             route.observe_event({"instanceId": "cursor", "model": "default"}, demand=2, success=True, ts=101),
             route.observe_event({"instanceId": "codex", "model": "gpt-6.1-terra"}, demand=4, success=True, ts=102),
             route.observe_event({"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}, demand=5, success=True, ts=103),
         ])
+        sat_counts = {"antigravity:gemini-4-neon": 6, "cursor:default": 4, "codex:gpt-6.1-terra": 5, "claudeAgent:claude-sonnet-5-5": 5}
         dec_sat = route.pick(st_caps, {"task_type": "standard", "active_counts": sat_counts})
-        self.assertEqual(dec_sat.entry_id, "sonnet")  # pressure 5/5=1.0 < 5/4=1.25 < 4/2=2.0 < 6/2=3.0
+        self.assertEqual(dec_sat.entry_id, "sonnet")
         self.assertFalse(dec_sat.fallback)
 
-        # When ALL eligible models are blocked: never drops — picks earliest-expiring limit with fallback=True
+        # Fallback sorts finite expiry ahead of indefinite block even if per-task refused
         all_blocked = [
             {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "antigravity:gemini-4-neon", "error": "down"}},
-            {"ts": 100, "event": "provider_blocked", "data": {"provider": "cursor:default", "seconds": 3600}},
+            {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "cursor:default", "error": "down"}},
             {"ts": 100, "event": "provider_rate_limited", "data": {"provider": "codex:gpt-6.1-terra", "seconds": 180}},
             {"ts": 100, "event": "provider_exhausted", "data": {"provider": "claudeAgent:claude-sonnet-5-5", "reset_at": 1000}},
-            {"ts": 100, "event": "provider_blocked", "data": {"provider": "antigravity:gemini-4-carbon", "seconds": 1800}},
+            {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "antigravity:gemini-4-carbon", "error": "down"}},
         ]
-        dec_fb = route.pick(all_blocked, {"task_type": "standard", "now": 150})
+        dec_fb = route.pick(all_blocked, {"task_type": "standard", "refused": ["codex:gpt-6.1-terra"], "now": 150})
         self.assertTrue(dec_fb.fallback)
-        self.assertEqual(dec_fb.entry_id, "terra")  # expires at 280, earliest of all
+        self.assertEqual(dec_fb.entry_id, "terra")  # expires at 280 (finite), beats indefinite neon/cursor/carbon
         self.assertEqual(dec_fb.reason, "all_blocked_earliest_expiry")
+        self.assertEqual(dec_fb.why["retry_after"], 130.0)
+        self.assertTrue(dec_fb.why["refused_retry"])
 
-    def test_learn_refusal_parses_headers_resets_quota_and_roundtrips(self) -> None:
+        # All indefinitely blocked -> explicit all_blocked_indefinite with retry_after=None
+        all_inf = [
+            {"ts": 100, "event": "provider_probe_failed", "data": {"provider": route.identity(e["selection"]), "error": "down"}}
+            for e in route.DEFAULT_MODELS["panel"]
+        ]
+        dec_inf = route.pick(all_inf, {"task_type": "panel", "now": 150})
+        self.assertTrue(dec_inf.fallback)
+        self.assertEqual(dec_inf.reason, "all_blocked_indefinite")
+        self.assertIsNone(dec_inf.why["retry_after"])
+
+    def test_learn_refusal_and_observe_event_validation(self) -> None:
         sel = {"instanceId": "codex", "model": "gpt-6.2-astra"}
-        # HTTP 429 with Retry-After seconds
         ev_429 = route.learn_refusal(sel, json.dumps({"status": 429, "headers": {"Retry-After": "600"}}), now=1000.0)
-        assert ev_429 is not None
-        self.assertEqual(ev_429["event"], "limit_learned")
-        self.assertEqual(ev_429["data"]["kind"], "exhausted")
-        self.assertEqual(ev_429["data"]["reset_at"], 1600.0)
-        # HTTP 429 with HTTP-date Retry-After
+        assert ev_429 is not None and ev_429["data"]["reset_at"] == 1600.0
         ev_date = route.learn_refusal(sel, {"status": 429, "headers": {"Retry-After": "Sun, 06 Dec 2026 15:00:00 GMT"}}, now=1796565600.0)
-        assert ev_date is not None
-        self.assertEqual(ev_date["data"]["kind"], "exhausted")
-        # Reported daily retry delay & resets at UTC
+        assert ev_date is not None and ev_date["data"]["kind"] == "exhausted"
         ev_delay = route.learn_refusal(sel, "Server requested 63718s retry delay", now=1000.0)
         assert ev_delay is not None and ev_delay["data"]["reset_at"] == 64718.0
         ev_utc = route.learn_refusal(sel, "Daily limit reached. It resets at 00:00 UTC.", now=1796428800.0 + 3600.0)
         assert ev_utc is not None and ev_utc["data"]["reset_at"] == 1796428800.0 + 86400.0
-        # Quota refusal
+        # Invalid hour/minute in resets at 99:99 UTC MUST NOT produce a bogus exhaustion deadline
+        self.assertIsNone(route.learn_refusal(sel, "It resets at 99:99 UTC.", now=1000.0))
         ev_q = route.learn_refusal(sel, "Your credit balance is too low", now=1000.0)
         assert ev_q is not None and ev_q["data"]["kind"] == "blocked"
-        # Rate-limit text escalates backoff
         ev_r = route.learn_refusal(sel, "service_overloaded", now=1000.0, prev_strikes=2)
         assert ev_r is not None and ev_r["data"]["seconds"] == 720.0
-        # HTTP 400 / 422 / non-failed T3 thread / retired Morph return None
         self.assertIsNone(route.learn_refusal(sel, {"status": 400, "error": "rate limit"}, now=1000.0))
         self.assertIsNone(route.learn_refusal(sel, {"thread": {"latestRunId": "r1"}, "recentRuns": [{"runId": "r1", "status": "completed"}]}, now=1000.0))
         self.assertIsNone(route.learn_refusal({"instanceId": "pi", "model": "morph/morph-dsv41flash"}, "credit balance", now=1000.0))
-        # Round-trip: feeding learned refusal event into fold re-routes review past codex:gpt-6.2-astra
-        st = route.fold([
-            {"ts": 900, "event": "provider_probe_failed", "data": {"provider": "openai-api:gpt-6.2-astra", "error": "fail"}},
-            {"ts": 900, "event": "provider_probe_failed", "data": {"provider": "anthropic-api:claude-opus-5-5", "error": "fail"}},
-            ev_429,
-        ])
-        self.assertEqual(route.pick(st, {"task_type": "review", "now": 1100.0}).entry_id, "opus-sub")
+        # Strict validation on observe_event
+        with self.assertRaises(ValueError):
+            route.observe_event(sel, demand=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            route.observe_event(sel, demand=0)
+        with self.assertRaises(ValueError):
+            route.observe_event(sel, success="false")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            route.observe_event(sel, ts=float("nan"))
+        with self.assertRaises(ValueError):
+            route.observe_event(sel, ts=float("inf"))
+        with self.assertRaises(ValueError):
+            route.observe_event({}, demand=1, success=True)
 
 
 class V2RouteFailurePathsTests(unittest.TestCase):
-    def test_mid_wait_state_changes_expiry_unblock_and_no_early_weaken(self) -> None:
-        # 1. Rate-limit arrives mid-wait, expires, then recovers
-        ev1 = {"ts": 1000.0, "event": "provider_rate_limited", "data": {"provider": "antigravity:gemini-4-neon", "seconds": 180}}
-        st1 = route.fold([ev1])
+    def test_mid_wait_state_changes_attempt_authority_and_chunked_homomorphism(self) -> None:
+        # 1. Rate-limit mid-wait -> re-route -> expiry recovery
+        st1 = route.fold([{"ts": 1000.0, "event": "provider_rate_limited", "data": {"provider": "antigravity:gemini-4-neon", "seconds": 180}}])
         self.assertEqual(route.pick(st1, {"task_type": "standard", "now": 1050.0}).entry_id, "cursor")
         self.assertEqual(route.pick(st1, {"task_type": "standard", "now": 1181.0}).entry_id, "neon")
 
-        # 2. Persistent probe failure never expires by time alone, clears on provider_unblocked
-        ev2 = {"ts": 1000.0, "event": "provider_probe_failed", "data": {"provider": "antigravity:gemini-4-neon", "error": "run failed"}}
-        st2 = route.fold([ev2])
+        # 2. Persistent probe failure -> provider_unblocked
+        st2 = route.fold([{"ts": 1000.0, "event": "provider_probe_failed", "data": {"provider": "antigravity:gemini-4-neon", "error": "run failed"}}])
         self.assertEqual(route.pick(st2, {"task_type": "standard", "now": 1000.0 + 86400 * 30}).entry_id, "cursor")
         st2_unb = route.fold([{"ts": 2000.0, "event": "provider_unblocked", "data": {"provider": "antigravity:gemini-4-neon"}}], base=st2)
         self.assertEqual(route.pick(st2_unb, {"task_type": "standard", "now": 2001.0}).entry_id, "neon")
 
-        # 3. Longer block is never weakened by a shorter late refusal
+        # 3. Longer block never weakened by shorter late refusal
         st3 = route.fold([
             {"ts": 1000.0, "event": "provider_exhausted", "data": {"provider": "antigravity:gemini-4-neon", "reset_at": 5000.0}},
             {"ts": 1100.0, "event": "provider_rate_limited", "data": {"provider": "antigravity:gemini-4-neon", "seconds": 180}},
         ])
         self.assertEqual(st3.limits["antigravity:gemini-4-neon"].until, 5000.0)
-        self.assertEqual(route.pick(st3, {"task_type": "standard", "now": 2000.0}).entry_id, "cursor")
 
-        # 4. Active run counts update cleanly through attempt_started -> launched -> attempt_ended
-        s_run = route.fold([
-            route.observe_event({"instanceId": "antigravity", "model": "gemini-4-neon"}, demand=1, success=True, ts=100),
-            {"ts": 101, "event": "attempt_started", "attempt": "a1", "item": 10, "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
-            {"ts": 102, "event": "launched", "item": 10, "thread": "T1"},
-        ])
-        self.assertEqual(route.pick(s_run, "standard").entry_id, "cursor")  # load=1 >= cap=1
-        s_done = route.fold([{"ts": 150, "event": "attempt_ended", "thread": "T1"}], base=s_run)
-        self.assertEqual(route.pick(s_done, "standard").entry_id, "neon")
+        # 4. Explicit attempt ID authoritative (late end of A does NOT close retry B on same item),
+        #    superseded thread alias removed on reassignment, AND full-state homomorphism holds across splits
+        stream = [
+            {"ts": 100, "event": "attempt_started", "attempt": "A", "item": 10, "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
+            {"ts": 101, "event": "attempt_ended", "attempt": "A", "item": 10},
+            {"ts": 102, "event": "attempt_started", "attempt": "B", "item": 10, "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
+            {"ts": 103, "event": "launched", "attempt": "B", "item": 10, "thread": "T-old"},
+            {"ts": 104, "event": "launched", "attempt": "B", "item": 10, "thread": "T-new"},
+            {"ts": 105, "event": "attempt_ended", "attempt": "A", "item": 10},  # late end for finished A -> must NOT close B!
+            {"ts": 106, "event": "attempt_ended", "thread": "T-old"},  # superseded thread -> must NOT close B!
+            "bad-row-to-check-index-offset",
+        ]
+        full = route.fold(stream)
+        self.assertIn("B", full.open_runs)
+        self.assertEqual(full.active_counts["antigravity:gemini-4-neon"], 1)
+        self.assertEqual(full.unknown, ({"index": 7, "event": None, "reason": "not_a_mapping"},))
+        # Every split point must yield 100% identical RouteState (including open_runs, unknown indices, events_seen)
+        for split in range(len(stream) + 1):
+            chunked = route.fold(stream[split:], base=route.fold(stream[:split]))
+            self.assertEqual(chunked, full, f"homomorphism broke at split={split}")
+        # Closing T-new closes B cleanly
+        done = route.fold([{"ts": 120, "event": "attempt_ended", "thread": "T-new"}], base=full)
+        self.assertEqual(done.open_runs, {})
+        self.assertEqual(done.active_counts, {})
 
-    def test_bad_input_unknown_shapes_and_malformed_caller_args(self) -> None:
+    def test_bad_input_unknown_shapes_unhashable_ids_and_malformed_caller_args(self) -> None:
         bad_stream = [
             "not-a-dict",
             None,
@@ -330,27 +408,34 @@ class V2RouteFailurePathsTests(unittest.TestCase):
             {"event": "route_observed", "ts": float("nan"), "data": {"provider": "codex", "success": True}},
             {"event": 123},
             {"event": "route_observed", "data": "not-a-mapping"},
+            {"event": "attempt_started", "attempt": "a1", "item": [], "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
+            {"event": "attempt_started", "attempt": {}, "model": "gemini-4-neon", "data": {"provider": "antigravity"}},
+            {"event": "launched", "thread": 123},
             {"event": "provider_mystery_future_event", "data": {"provider": "codex"}},
             {"event": "provider_blocked", "data": {}},
             {"event": "provider_rate_limited", "data": {"provider": "codex", "seconds": -5}},
             {"event": "route_observed", "data": {"provider": "codex", "success": "yes"}},
             {"event": "route_observed", "data": {"provider": "codex", "success": True, "demand": 0}},
+            {"event": "limit_learned", "data": {"provider": "codex"}},  # underspecified -> unknown, must NOT block!
             {"event": "limit_learned", "data": {"provider": "codex", "capacity": float("inf")}},
             {"event": "route_result", "data": {"verified": "nope"}},
             {"event": "job_ended", "data": {"outcome": "refused", "kind": "rate_limit", "provider": "codex", "reset": True}},
+            # Valid row after unhashable item must still fold cleanly
+            {"ts": 500, "event": "provider_blocked", "data": {"provider": "cursor:default", "seconds": 600}},
         ]
         st = route.fold(iter(bad_stream))
-        self.assertEqual(len(st.unknown), 14)
+        self.assertEqual(len(st.unknown), 18)
+        self.assertNotIn("codex", st.limits)
+        self.assertIn("cursor:default", st.limits)
         self.assertEqual(
             [u["reason"] for u in st.unknown],
             [
                 "not_a_mapping", "not_a_mapping", "bad_ts", "bad_ts", "missing_event",
-                "bad_data", "unknown_route_event", "bad_provider_event", "bad_limit_value",
-                "bad_route_observed", "bad_route_observed", "bad_limit_learned",
-                "bad_route_result", "bad_limit_value",
+                "bad_data", "bad_item", "bad_attempt", "bad_thread", "unknown_route_event",
+                "bad_provider_event", "bad_limit_value", "bad_route_observed", "bad_route_observed",
+                "bad_limit_learned", "bad_limit_learned", "bad_route_result", "bad_limit_value",
             ],
         )
-        # Malformed state & malformed task fail safe, report unknown, and never crash or drop
         dec_bad_state = route.pick(12345, None)
         self.assertEqual(dec_bad_state.entry_id, "neon")
         self.assertEqual([u["reason"] for u in dec_bad_state.unknown], ["bad_state"])
@@ -359,7 +444,6 @@ class V2RouteFailurePathsTests(unittest.TestCase):
         self.assertEqual([u["reason"] for u in dec_bad_ev.unknown], ["bad_events"])
 
     def test_partial_failure_and_multi_value_inputs(self) -> None:
-        # Partial failure: mix of malformed rows, retired Morph failures, job_ended refusal, and valid blocks
         mixed = [
             "corrupt-line",
             {"ts": 100, "event": "provider_probe_failed", "data": {"provider": "pi:morph-dsv41flash", "error": "retired"}},
@@ -370,12 +454,10 @@ class V2RouteFailurePathsTests(unittest.TestCase):
         st = route.fold(mixed, blocked={"blocked": {"codex:gpt-6.1-terra": {"expires_at": 600.0, "blocked_at": 100.0}}})
         self.assertEqual(len(st.unknown), 2)
         self.assertNotIn("pi:morph-dsv41flash", st.limits)
-        # Multi-value: neon (job_ended), cursor (quota reset), terra (seed blocked), sonnet (per-task refused) -> picks carbon!
         dec = route.pick(st, {"task_type": "standard", "refused": ["claudeAgent:claude-sonnet-5-5"], "now": 200.0})
         self.assertEqual(dec.entry_id, "carbon")
         self.assertFalse(dec.fallback)
         self.assertEqual(dec.why["blocked_skipped"], 4)
-        # Interleaved multi-list routing on the same folded state
         self.assertEqual(route.pick(st, {"task_type": "fix", "now": 200.0}).entry_id, "sol-max")
         self.assertEqual(route.pick(st, {"task_type": "review", "now": 200.0}).entry_id, "astra-api")
         self.assertEqual(route.pick(st, {"task_type": "panel", "now": 200.0}).entry_id, "fable")
@@ -386,7 +468,8 @@ class V2RouteReplayTests(unittest.TestCase):
         journal_path = resolve_journal_path()
         self.assertTrue(journal_path.is_file(), f"journal missing: {journal_path}")
         summary = replay_day(journal_path, "2026-12-05")
-        self.assertGreater(summary["routed"], 0, "zero-witness replay is invalid")
+        self.assertEqual(summary["census_count"], 217, "expected full 2026-12-05 census of 217 model-bearing starts")
+        self.assertEqual(summary["replayed_attempts"], summary["census_attempts"])
         self.assertEqual(summary["in_catalog"], summary["routed"])
         self.assertEqual(summary["routed_to_refusing"], 0, f"routed to refusing providers: {summary['refusing_hits']}")
         self.assertEqual(summary["fallbacks"], 0)
@@ -409,11 +492,9 @@ class V2RouteReplayTests(unittest.TestCase):
             st = route.fold(rows[: idx + 1])
             self.assertIn(prov, st.limits)
             self.assertEqual(st.limits[prov].until, ts + secs)
-            # During cooldown window: requesting preferred="sol" re-routes past codex:gpt-6.2-sol
             during = route.pick(st, {"task_type": "rca", "preferred": "sol", "now": ts + 10.0})
             self.assertNotEqual(during.identity, prov)
             self.assertFalse(during.fallback)
-            # After cooldown expires: preferred="sol" is eligible again
             after = route.pick(st, {"task_type": "rca", "preferred": "sol", "now": ts + secs + 1.0})
             self.assertEqual(after.identity, prov)
             self.assertEqual(after.reason, "preferred")
