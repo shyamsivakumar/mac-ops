@@ -507,8 +507,8 @@ class TestRestoredTicketSizeCommand(unittest.TestCase):
             commit("small")
             res = run_size()
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("runtime lines: 40 (cap 150)", res.stdout)
-            self.assertIn("code files: 1 (cap 3)", res.stdout)
+            self.assertIn("runtime lines: 40 (guidance 150)", res.stdout)
+            self.assertIn("code files: 1 (guidance 3)", res.stdout)
             self.assertIn("evidence/MO-7/check-proof.md present", res.stdout)
 
             branch("proofonly")
@@ -518,7 +518,7 @@ class TestRestoredTicketSizeCommand(unittest.TestCase):
             commit("proofonly")
             res = run_size()
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("runtime lines: 0 (cap 150)", res.stdout)
+            self.assertIn("runtime lines: 0 (guidance 150)", res.stdout)
             self.assertIn("proof lines: 400", res.stdout)
             self.assertIn("evidence/MO-7/check-proof.md missing", res.stdout)
 
@@ -528,8 +528,9 @@ class TestRestoredTicketSizeCommand(unittest.TestCase):
             )
             commit("big")
             res = run_size()
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("over the cap: 160 runtime lines", res.stdout + res.stderr)
+            # mac-ops cap lifted (Shyam, 2026-12-06): 160 lines is over the guidance, not refused.
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("runtime lines: 160 (guidance 150)", res.stdout)
 
             branch("edit")
             with open(repo / "tests/test_a.py", "a", encoding="utf-8") as fh:
@@ -555,7 +556,7 @@ class TestRestoredTicketSizeCommand(unittest.TestCase):
             commit("move")
             res = run_size()
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("runtime lines: 0 (cap 150)", res.stdout)
+            self.assertIn("runtime lines: 0 (guidance 150)", res.stdout)
 
             branch("nobase")
             _run(["git", "update-ref", "-d", "refs/remotes/origin/main"], cwd=repo)
