@@ -349,3 +349,80 @@ def merge_health_pending(rows: Iterable[Mapping[str, Any]], *, unreadable: bool 
         elif row.get("kind") == "build" and event in ("enqueued", "launched", "dropped"):
             builder_waiting[str(row.get("item"))] = event == "enqueued"
     return {"gate_runs": any(gate_waiting.values()), "builder_starts": any(builder_waiting.values())}
+
+VERIFY_FAULT_RE: re.Pattern[str] = re.compile(r"(?im)^[ \t]*fault(?:[ \t]+signature)?[ \t]*:[ \t]*([^\r\n]*)\r?$")
+
+def exit_status(text: str | None) -> int | None:
+    if text is None: return None
+    match = re.match(r"\s*(-?\d+)", text)
+    return int(match.group(1)) if match else None
+
+def signal_status(text: str | None) -> int:
+    if text is None: return 0
+    numbers = re.findall(r"\d+", text)
+    return int(numbers[-1]) if numbers else 0
+
+def parse_launchd_state(returncode: int, stdout: str, stderr: str = "") -> dict[str, Any] | None:
+    if returncode: return {"loaded": False} if "Could not find service" in stdout + stderr else None
+    def field(pattern: str) -> str | None:
+        match = re.search(pattern, stdout, re.MULTILINE)
+        return match.group(1) if match else None
+    return {
+        "loaded": True,
+        "runs": int(field(r"^\truns = (\d+)$") or 0),
+        "exit_code": exit_status(field(r"^\tlast exit code = (.+)$")),
+        "signal": signal_status(field(r"^\tlast terminating signal = (.+)$")),
+        "running": field(r"^\tstate = (.+)$") == "running",
+        "pid": int(field(r"^\tpid = (\d+)$") or 0),
+    }
+
+def parse_etime(text: str) -> int | None:
+    stripped, days = text.strip(), 0
+    if "-" in stripped:
+        head, _, stripped = stripped.partition("-")
+        try: days = int(head)
+        except ValueError: return None
+    try: numbers = [int(part) for part in stripped.split(":")]
+    except ValueError: return None
+    if len(numbers) == 3: hours, minutes, seconds = numbers
+    elif len(numbers) == 2: hours, minutes, seconds = 0, numbers[0], numbers[1]
+    else: return None
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+def silence_alarm(name: str, minutes: int | float, age: float | None) -> str | None:
+    if age is None or age > minutes:
+        return f"{name} silent {'no log' if age is None else f'{age:.0f} min'} (limit {minutes})"
+    return None
+
+def watchdog_signal(
+    name: str,
+    minutes: int | float,
+    label: str,
+    age: float | None,
+    state: Mapping[str, Any] | None,
+    *,
+    elapsed_reader: Callable[[int], int | None] | None = None,
+) -> tuple[str, str | None]:
+    if state is None: return "log-age", silence_alarm(name, minutes, age)
+    if not state["loaded"]: return "launchd", f"{name} stopped (launchd job {label} is not loaded)"
+    if state["running"]:
+        elapsed = elapsed_reader(state["pid"]) if state["pid"] and elapsed_reader is not None else None
+        if elapsed is None: return "log-age", silence_alarm(name, minutes, age)
+        if elapsed > minutes * 60: return "launchd", f"{name} stuck (running {elapsed // 60} min, limit {minutes})"
+        return "launchd", None
+    if state["signal"]: return "launchd", f"{name} killed (last terminating signal {state['signal']})"
+    if state["exit_code"]: return "launchd", f"{name} failing (last exit code {state['exit_code']})"
+    if state["exit_code"] is None: return "log-age", silence_alarm(name, minutes, age)
+    return "launchd", None
+
+def item_failure_summary(ledger: Mapping[str, Any]) -> Any:
+    failures = ledger.get("_item_failures", 0)
+    print(f"ITEM SUMMARY failures={failures}")
+    return failures
+
+def parse_fault_signature(body: str | None) -> str | None:
+    match = VERIFY_FAULT_RE.search(body or "")
+    if not match: return None
+    sig = match.group(1).strip()
+    return (sig[1:-1].strip() if len(sig) >= 2 and sig[0] == sig[-1] == "`" else sig) or None
+

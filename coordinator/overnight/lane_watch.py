@@ -1,86 +1,50 @@
 """lane_watch: moved from lane_driver.py (split part 2, pure move). Runs in lane_driver's namespace."""
 import fcntl
 import hashlib
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "bin"):
+    if (_dir / "core_status.py").is_file() and str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
+
+if __package__ == "coordinator.overnight":
+    from ..bin import core_status
+else:
+    import core_status
 
 if TYPE_CHECKING:
     from lane_driver import (  # noqa: F401
-        ApiBudgetExhausted, CFG, DRY, LANE_REPOS, MERGE_REPOS, Path,
-        SCORECARD, SCORECARD_DIR, SCORECARD_LOG, SCORECARD_MAX_SECONDS, SCORECARD_TRIES, VERIFY_FAULT_RE,
+        ApiBudgetExhausted, CFG, DRY, LANE_REPOS, MERGE_REPOS,
+        SCORECARD, SCORECARD_DIR, SCORECARD_LOG, SCORECARD_MAX_SECONDS, SCORECARD_TRIES,
         VERIFY_FIX_WINDOW_HOURS, ZoneInfo, _BIN_DIR, _VERIFY_FIELDS, argparse, contextlib,
         io, journal, json, local_datetime, math, merge_mode,
-        os, promotion_card, publish_decision, raise_click_once, re, read_json,
-        runpy, settle_promotion, shlex, signal, subprocess, sys,
+        os, promotion_card, publish_decision, raise_click_once, read_json,
+        runpy, settle_promotion, shlex, signal, subprocess,
         time, timedelta, verify_fix,
     )
 
-
-def exit_status(text):
-    """Return the exit status of the last run: a code, or None when unknown.
-
-    launchd prints a plain code (`0`), a code with its name
-    (`78: EX_CONFIG`) and, for a job that never ran, `(never exited)`.
-    Anything that is not a number keeps the status unknown.
-    """
-    if text is None:
-        return None
-    match = re.match(r"\s*(-?\d+)", text)
-    return int(match.group(1)) if match else None
-
-
-def signal_status(text):
-    """Return the signal that ended the last run, or 0 when there was none.
-
-    launchd prints the number (`9`) and often the name with it
-    (`Killed: 9`). The number is the signal, so the name is read past. A
-    field without a number says nothing, and that is not a signal.
-    """
-    if text is None:
-        return 0
-    numbers = re.findall(r"\d+", text)
-    return int(numbers[-1]) if numbers else 0
+exit_status = core_status.exit_status
+signal_status = core_status.signal_status
 
 
 def launchd_state(label):
-    """Return the launchd state of one job, or None when launchd cannot say.
-
-    A job that launchd no longer holds has no state: `launchctl print` fails
-    for it with "Could not find service". That is the difference between a
-    stopped job and a job that is loaded and idle, which is the difference
-    the watchdog has to see. Any other failure of launchctl is a failure to
-    read, not evidence that the job stopped, so it returns None.
-    """
+    """Return the launchd state of one job, or None when launchd cannot say."""
     try:
         result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
                                 capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode:
-        said = result.stdout + result.stderr
-        if "Could not find service" in said:
-            return {"loaded": False}
-        return None
-    text = result.stdout
-
-    def field(pattern):
-        match = re.search(pattern, text, re.MULTILINE)
-        return match.group(1) if match else None
-
-    return {"loaded": True,
-            "runs": int(field(r"^\truns = (\d+)$") or 0),
-            "exit_code": exit_status(field(r"^\tlast exit code = (.+)$")),
-            "signal": signal_status(field(r"^\tlast terminating signal = (.+)$")),
-            "running": field(r"^\tstate = (.+)$") == "running",
-            "pid": int(field(r"^\tpid = (\d+)$") or 0)}
+    core = globals().get("core_status")
+    if core is None:
+        import core_status as core
+    return core.parse_launchd_state(result.returncode, result.stdout, result.stderr)
 
 
 def process_seconds(pid):
-    """Return how long a process has been running, or None when it cannot say.
-
-    macOS ps has no `etimes`, so the elapsed time is read as `etime`, which
-    prints `[[dd-]hh:]mm:ss`.
-    """
+    """Return how long a process has been running, or None when it cannot say."""
     try:
         result = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)],
                                 capture_output=True, text=True, timeout=10)
@@ -88,26 +52,10 @@ def process_seconds(pid):
         return None
     if result.returncode:
         return None
-    text = result.stdout.strip()
-    days = 0
-    if "-" in text:
-        head, _, text = text.partition("-")
-        try:
-            days = int(head)
-        except ValueError:
-            return None
-    parts = text.split(":")
-    try:
-        numbers = [int(part) for part in parts]
-    except ValueError:
-        return None
-    if len(numbers) == 3:
-        hours, minutes, seconds = numbers
-    elif len(numbers) == 2:
-        hours, minutes, seconds = 0, numbers[0], numbers[1]
-    else:
-        return None
-    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+    core = globals().get("core_status")
+    if core is None:
+        import core_status as core
+    return core.parse_etime(result.stdout)
 
 
 def log_age(path):
@@ -118,56 +66,18 @@ def log_age(path):
         return None
 
 
-def silence_alarm(name, minutes, age):
-    """Return the alarm for a job whose only evidence is the age of its log."""
-    if age is None or age > minutes:
-        silence = "no log" if age is None else f"{age:.0f} min"
-        return f"{name} silent {silence} (limit {minutes})"
-    return None
+silence_alarm = core_status.silence_alarm
 
 
-def watchdog_signal(name, minutes, label, age, state):
-    """Return the signal and the alarm for one watched job.
-
-    The signal names the evidence used. The alarm is None when the job is
-    healthy. A job that launchd holds and that ends clean is alive even when
-    its log is quiet, because a job with nothing to write writes nothing. A
-    job that launchd no longer holds, or that fails, or that runs past its
-    limit, is not alive. When launchd cannot say how the job ended, the age
-    of the log is the only evidence left, so the old silence rule applies and
-    a real alarm is never silenced.
-
-    A job that is running now is judged by the run in flight alone. A job
-    that is idle now is judged by what its last run left behind.
-    """
-    if state is None:
-        return "log-age", silence_alarm(name, minutes, age)
-    if not state["loaded"]:
-        return "launchd", f"{name} stopped (launchd job {label} is not loaded)"
-    if state["running"]:
-        # The run in flight decides. What an earlier run left behind, an
-        # exit code or a signal, says nothing about the run that is going
-        # on now, so a job that started a moment ago after a failure does
-        # not raise an alarm. Only a run that overruns its limit is a
-        # problem now.
-        elapsed = process_seconds(state["pid"]) if state["pid"] else None
-        if elapsed is None:
-            # The job is running but nobody can say for how long, so the
-            # log age is the only evidence left.
-            return "log-age", silence_alarm(name, minutes, age)
-        if elapsed > minutes * 60:
-            return "launchd", f"{name} stuck (running {elapsed // 60} min, limit {minutes})"
-        return "launchd", None
-    # The job is idle now, so what its last run left behind is the evidence.
-    if state["signal"]:
-        return "launchd", f"{name} killed (last terminating signal {state['signal']})"
-    if state["exit_code"]:
-        return "launchd", f"{name} failing (last exit code {state['exit_code']})"
-    if state["exit_code"] is None:
-        # launchd does not say how the last run ended, so the log age is
-        # the only evidence left.
-        return "log-age", silence_alarm(name, minutes, age)
-    return "launchd", None
+def watchdog_signal(name, minutes, label, age, state, *, elapsed_reader=None):
+    """Return the signal and the alarm for one watched job."""
+    core = globals().get("core_status")
+    if core is None:
+        import core_status as core
+    return core.watchdog_signal(
+        name, minutes, label, age, state,
+        elapsed_reader=process_seconds if elapsed_reader is None else elapsed_reader,
+    )
 
 
 def inbox_liveness():
@@ -178,10 +88,7 @@ def inbox_liveness():
         return f"inbox liveness check failed ({type(exc).__name__})"
 
 
-def item_failure_summary(ledger):
-    failures = ledger.get("_item_failures", 0)
-    print(f"ITEM SUMMARY failures={failures}")
-    return failures
+item_failure_summary = core_status.item_failure_summary
 
 
 def write_factory_state(state, state_dir):
@@ -265,12 +172,7 @@ def check_experiments(ledger, state_dir=None):
             print(f"PROMOTION {name} promoted, undo card raised")
 
 
-def parse_fault_signature(body):
-    m = VERIFY_FAULT_RE.search(body or "")
-    if not m:
-        return None
-    sig = m.group(1).strip()
-    return (sig[1:-1].strip() if len(sig) >= 2 and sig[0] == sig[-1] == "`" else sig) or None
+parse_fault_signature = core_status.parse_fault_signature
 
 
 def record_verify_fix(repo, number, head, issue, ledger, merged_at=None):
