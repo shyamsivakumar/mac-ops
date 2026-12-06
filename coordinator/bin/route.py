@@ -1,15 +1,20 @@
 import fcntl
 import json
 import os
-import re
 import stat
 import subprocess as subprocess
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import core_scheduler
+elif __package__:
+    from . import core_scheduler
+else:
+    import core_scheduler
 
 import journal
 import models
@@ -17,44 +22,7 @@ import quota
 from orb_dispatch import checkpoint_heads, first_run_matches as _first_run_checkpoints, live_runner
 
 
-def refusal_response(failure, now):
-    try:
-        reply = json.loads(failure) if isinstance(failure, str) else failure
-    except ValueError:
-        return {"error": failure}, None, None
-    if isinstance(reply, str):
-        return {"error": reply}, None, None
-    if not isinstance(reply, dict):
-        return {}, None, None
-    payload = reply if "error" in reply or "thread" in reply else {"error": reply}
-    error = reply.get("error")
-    parts = (reply, error if isinstance(error, dict) else {})
-    codes = [str(part.get(key)) for part in parts for key in ("statusCode", "status", "code")]
-    status = next((int(code) for code in codes if re.fullmatch(r"[1-5][0-9]{2}", code)), None)
-    if status != 429:
-        return payload, status, None
-    headers = reply.get("headers") or (error.get("headers") if isinstance(error, dict) else None)
-    if not isinstance(headers, dict):
-        return payload, status, None
-    headers = {key.lower(): value for key, value in headers.items() if isinstance(key, str)}
-    retry = headers.get("retry-after")
-    if isinstance(retry, str) and "," in retry:
-        try:
-            stamp = parsedate_to_datetime(retry)
-            retry = stamp.timestamp() - now if stamp.tzinfo is not None else None
-        except (ValueError, OverflowError, OSError):
-            retry = None
-    for value, offset in ((retry, now), (headers.get("x-ratelimit-reset"), 0)):
-        if isinstance(value, bool):
-            continue
-        try:
-            reset = offset + float(value)
-            datetime.fromtimestamp(reset, timezone.utc)
-        except (TypeError, ValueError, OverflowError, OSError):
-            continue
-        if reset > now:
-            return payload, status, reset
-    return payload, status, None
+refusal_response = core_scheduler.refusal_response
 
 
 def signals():
@@ -65,12 +33,8 @@ def signals():
     return [*journal.recent_rows(), *quota_rows]
 
 
-def provider_load(provider, active_counts):
-    return sum(count for key, count in (active_counts or {}).items() if key.partition(":")[0] == provider)
-
-
-def number(value):
-    return value if type(value) in (int, float) and 0 <= value < float("inf") else 0
+provider_load = core_scheduler.provider_load
+number = core_scheduler.number
 
 
 def _same_checkpoint_head(path, initial, final, timeout):
@@ -168,56 +132,7 @@ def evidence(task_type, rows, now, *, runner=None):
 
 
 def place(job, manifests, *, live_local, slots, load, cpus, local_repos=(), rows=None, active_counts=None, now=None):
-    ios = job.get("platform") == "ios"
-    pins = {name.casefold().rstrip("/").rsplit("/", 1)[-1] for name in local_repos}
-    pinned = pins.intersection(name.casefold().rstrip("/").rsplit("/", 1)[-1]
-                               for name in job.get("identities", ()) if isinstance(name, str) and name)
-    required = set(job.get("enforces", ()))
-    preferred = "local"
-    local_only = True
-    if ios:
-        preferred, local_only, reason = "remote", False, "iOS requires the M1 runner"
-    elif pinned:
-        reason = "local repository"
-    elif type(slots) is not int or slots <= 0:
-        reason = "slots unread"
-    elif type(load) not in (int, float) or not 0 <= load < float("inf"):
-        reason = "load unread"
-    elif type(live_local) is not int or live_local < 0:
-        reason = "live unread"
-    else:
-        local_only = False
-        limit = 0.75 * cpus
-        preferred = "remote" if live_local >= slots or load >= limit else "local"
-        reason = f"load {load:.1f}" if load >= limit else f"{live_local}/{slots} slots, load {load:.1f}"
-    candidates = [(name, manifest) for name, manifest in manifests.items()
-                  if manifest["workspace"] in (("local",) if local_only else ("local", "remote"))
-                  and (not ios or (manifest["workspace"] == "remote" and manifest.get("provider") == "m1"))
-                  and all(manifest.get(key) == value for key, value in job.get("requires", {}).items())
-                  and required.issubset(manifest.get("enforces", ()))]
-    if not candidates:
-        return None, "no compatible runner"
-    if ios:
-        return candidates[0][0], reason
-    if rows is None:
-        try:
-            rows = signals() if any(manifest.get("provider") for _, manifest in candidates) else ()
-        except (OSError, ValueError, RecursionError):
-            rows = ()
-    capacity_rows = (row for row in rows if isinstance(row, dict)
-                     and (row.get("kind") == "reset" or row.get("event") in ("provider_exhausted", "route_observed")))
-    capacity, resets, _ = evidence("placement", capacity_rows, time.time() if now is None else now)
-
-    def score(candidate):
-        _, manifest = candidate
-        provider = manifest.get("provider")
-        pressure = provider_load(provider, active_counts) / capacity[provider] if provider in capacity else 0
-        return provider in resets, pressure >= 1, manifest["workspace"] != preferred, pressure
-
-    chosen, manifest = min(candidates, key=score)
-    if manifest["workspace"] != preferred and any(m["workspace"] == preferred for _, m in candidates):
-        reason = "learned provider pressure"
-    return chosen, reason
+    return core_scheduler.place(job, manifests, live_local=live_local, slots=slots, load=load, cpus=cpus, local_repos=local_repos, rows=rows, active_counts=active_counts, now=now, signals_fn=signals, evidence_fn=evidence, now_fn=time.time)
 
 
 def choose(task_type, candidates, rows, *, blocked=(), active_counts=None, now=None, why=None):
@@ -317,40 +232,11 @@ def reviewer(builder_vendor, rows, *, candidates=None, blocked=(), now=None):
 
 
 def gate_model(builder_models, *, table, candidates, rows, blocked, exclude_vendors, now):
-    builder_vendors = set()
-    named_vendors = {}
-    for group in models.LISTS:
-        for entry in (table or {}).get(group, ()):
-            name = entry["selection"]["model"].rsplit("/", 1)[-1]
-            named_vendors.setdefault(name, entry["vendor"])
-    for selection in builder_models:
-        model = selection.get("model") if isinstance(selection, dict) else selection
-        name = str(model or "").rsplit("/", 1)[-1].split(":")[0]
-        vendor = named_vendors.get(name) or next(
-            (vendor for prefix, vendor in models.VENDOR_PREFIXES if name.lower().startswith(prefix)), None
-        )
-        if vendor:
-            builder_vendors.add(vendor)
-    return (reviewer(builder_vendors | set(exclude_vendors), rows, candidates=candidates, blocked=blocked, now=now)
-            or (exclude_vendors and reviewer(builder_vendors, rows, candidates=candidates, blocked=blocked, now=now))
-            or None)
+    return core_scheduler.gate_model(builder_models, table=table, candidates=candidates, rows=rows, blocked=blocked, exclude_vendors=exclude_vendors, now=now, reviewer_fn=reviewer, vendor_prefixes=models.VENDOR_PREFIXES, list_names=models.LISTS)
 
 
 def rebalance_launch_args(args, *, entry, blocked, refused, unsupported, after_refusal):
-    selection = args.get("modelSelection")
-    if selection:
-        ident = models.identity(selection)
-        selection_blocked = (
-            ident in blocked or (entry is not None and models.entry_blocked(entry, blocked))
-            or ident in refused or (entry is not None and refused and models.entry_blocked(entry, refused))
-        )
-        if not (after_refusal and (selection_blocked or unsupported)):
-            if selection_blocked:
-                return "blocked"
-            if unsupported:
-                return "unsupported"
-            return "keep"
-    return "replace" if after_refusal else "reuse"
+    return core_scheduler.rebalance_launch_args(args, entry=entry, blocked=blocked, refused=refused, unsupported=unsupported, after_refusal=after_refusal, identity_fn=models.identity, entry_blocked_fn=models.entry_blocked)
 
 
 def available(list_name, task_type, *, active_counts=None, allow=None, blocked=None):
