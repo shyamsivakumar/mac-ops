@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import fcntl, glob, json, os, re, sys, time
 from pathlib import Path
-from typing import Any, IO, Literal, NoReturn, TypeVar, overload
+from typing import Any, IO, Literal, NoReturn, Optional, TypeVar, Union, overload
 
 ROOT, _MAX_TS = Path(__file__).resolve().parents[2], 253402300799
 Row = dict[str, Any]
@@ -478,19 +478,131 @@ def provider_load(provider: Any, active_counts: Mapping[str, Any] | None) -> Any
 def number(value: Any) -> int | float:
     return value if type(value) in (int, float) and isinstance(value, (int, float)) and 0 <= value < float("inf") else 0
 
-def _placement_signals(rows: Iterable[Any], now: float) -> tuple[dict[str, int | float], set[str]]:
-    capacity: dict[str, int | float] = {}
-    resets: set[str] = set()
+_SelFn = Callable[[Mapping[str, Any], Optional[str]], Mapping[str, Any]]
+_LoadFn = Callable[[Mapping[str, Any], Optional[Mapping[str, Any]]], int]
+_Stats = Mapping[tuple[Optional[str], str], Sequence[Union[int, float]]]
+_ChooseFn = Callable[..., Optional[Row]]
+def route_evidence(task_type: str, rows: Iterable[Any], now: float, *, runner: Any = None,
+                   first_run_checkpoints_fn: Callable[[Any, float, int], Iterable[tuple[list[int | float], Any, Any, Any, Any, Any]]] | None = None,
+                   same_checkpoint_head_fn: Callable[[Any, Any, Any, float], Any] | None = None,
+                   monotonic_fn: Callable[[], float] = time.monotonic) -> tuple[dict[str, int | float], set[str], defaultdict[tuple[str | None, str], list[int | float]]]:
+    completions: list[Row] = []; capacity: dict[str, int | float] = {}; resets: set[str] = set()
+    starts: dict[Any, Row] = {}; verdicts: dict[str, Any] = {}; results: list[Row] = []
     for row in rows:
         data = row.get("data") or {} if isinstance(row, dict) else None
         if not isinstance(row, dict) or not isinstance(data, dict): continue
-        event, provider = row.get("event"), data.get("provider") or row.get("provider")
+        event, attempt, provider = row.get("event"), row.get("attempt"), data.get("provider") or row.get("provider")
         if isinstance(provider, str) and (row.get("kind") == "reset" and number(row.get("at")) > now or event == "provider_exhausted" and number(data.get("reset_at")) > now):
             resets.add(provider)
+        if runner is not None and event == "job_ended" and isinstance(row.get("data"), dict): completions.append(row)
         if event == "route_observed" and isinstance(provider, str) and (demand := number(data.get("demand"))):
             previous = capacity.get(provider, demand)
             capacity[provider] = max(previous, demand) if data.get("success") else max(1, min(previous, demand - 1))
-    return capacity, resets
+        elif event == "attempt_started" and isinstance(attempt, str): starts[attempt] = row
+        elif event in ("route_result", "attempt_ended"): results.append(row)
+        elif event == "gate_queued" and isinstance(row.get("model"), str):
+            starts[tuple(str(row.get(field)) for field in ("repo", "pr", "head"))] = row
+        elif event == "gate_verdict":
+            queued = starts.get(tuple(str(row.get(field)) for field in ("repo", "pr", "head")))
+            if queued and task_type == "review":
+                results.append({**queued, "data": {"verified": True, "seconds": number(row.get("ts")) - number(queued.get("ts"))}})
+            if isinstance(row.get("thread"), str): verdicts[row["thread"]] = data.get("verdict")
+            for model in data.get("builder_models") or [data.get("builder_model")]:
+                if isinstance(model, str): results.append({"model": model, "kind": "build", "data": {"verified": data.get("verdict") == "PASS"}})
+    stats: defaultdict[tuple[str | None, str], list[int | float]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    build_attempts: defaultdict[str, list[tuple[int | float, int | float, list[int | float]]]] = defaultdict(list)
+    observations: list[Row] = []; aggregates: list[list[int | float]] = []
+    for row in results:
+        attempt_id = row.get("attempt")
+        start = (starts.get(attempt_id) if isinstance(attempt_id, str) else None) or row
+        data, fields = row.get("data") or {}, start.get("data") or {}
+        kind, model = fields.get("taskType") or start.get("kind"), start.get("model")
+        if (kind != task_type and not (task_type == "review" and kind == "gate")) or not isinstance(model, str): continue
+        provider, thread = fields.get("provider") or start.get("provider"), row.get("thread")
+        stat_key: tuple[str | None, str] = (provider if isinstance(provider, str) else None, model.rsplit("/", 1)[-1])
+        verdict = verdicts.get(thread) if isinstance(thread, str) else None
+        passed = data.get("verified") is True or (task_type == "review" and verdict in ("PASS", "FAIL", "SPLIT"))
+        aggregate = stats[stat_key]
+        aggregate[0] += 1; aggregate[1] += int(passed)
+        aggregate[2] += int(passed or data.get("outcome") == "completed"); aggregate[4] += number(data.get("seconds"))
+        completed_attempt = start.get("event") == "attempt_started" and row.get("event") == "attempt_ended"
+        checkpoint = completed_attempt and not passed and start.get("kind") == "build" and data.get("outcome") == "completed" and isinstance(thread, str) and thread
+        launch, seen = number(fields.get("started", start.get("ts"))), number(row.get("ts"))
+        if runner is not None:
+            job, head = row.get("attempt"), start.get("head")
+            receipt_key = (job, head) if completed_attempt and isinstance(job, str) and (head is None or isinstance(head, str)) else None
+            observations.append(dict(handle=thread if completed_attempt and isinstance(thread, str) else None, early_candidate=checkpoint,
+                                     model=model, cost_usd=data.get("cost_usd"), receipt_key=receipt_key, launched_at=launch, seen_at=seen))
+            aggregates.append(aggregate)
+        else:
+            aggregate[3] += number(data.get("cost_usd"))
+            if checkpoint and isinstance(thread, str): build_attempts[thread].append((launch, seen, aggregate))
+    if runner is None and build_attempts and first_run_checkpoints_fn is not None and same_checkpoint_head_fn is not None:
+        deadline = monotonic_fn() + 1
+        for aggregate, path, initial, final, _, _ in first_run_checkpoints_fn(build_attempts, deadline, 180):
+            if same_checkpoint_head_fn(path, initial, final, min(deadline - monotonic_fn(), 0.25)): aggregate[2] -= 1; aggregate[5] += 1
+    elif runner is not None and observations:
+        for index, measured in enumerate(runner.read(attempts=observations, completions=completions, timeout=1, max_seconds=180)):
+            aggregate = aggregates[index]; aggregate[3] += number(measured["cost_usd"])
+            if observations[index]["early_candidate"] and measured["head_before"] is not None and measured["head_before"] == measured["head_after"] and measured["seconds"] < 180:
+                aggregate[2] -= 1; aggregate[5] += 1
+    return capacity, resets, stats
+def score_route_candidate(entry: Mapping[str, Any], task_type: str, capacity: Mapping[str, Any], stats: _Stats, *,
+                          active_counts: Mapping[str, Any] | None = None, explanation: dict[str, Any] | None = None,
+                          selection_for_fn: _SelFn = selection_for, load_of_fn: _LoadFn = load_of,
+                          provider_load_fn: Callable[[Any, Mapping[str, Any] | None], Any] = provider_load) -> tuple[bool, float, float, float, float, float, int]:
+    selection = selection_for_fn(entry, task_type)
+    provider, model = selection["instanceId"], selection["model"].rsplit("/", 1)[-1]
+    count, passed, succeeded, cost, seconds, early_ends = stats.get((provider, model), stats.get((None, model), (0, 0, 0, 0, 0, 0)))
+    pressure: int | float = provider_load_fn(provider, active_counts) / capacity[provider] if provider in capacity else 0
+    load = load_of_fn(entry, active_counts)
+    if explanation is not None:
+        explanation.update(provider=provider, observations=count, verified=passed, completed=succeeded, cost_usd=cost, seconds=seconds,
+                           capacity=capacity.get(provider), provider_pressure=pressure, active_on_route=load, early_ends=early_ends)
+    return (pressure >= 1, -(passed / cost if cost else 0), early_ends / count if count else 0,
+            -(succeeded / count if count else 0), seconds / count if seconds else float("inf"), pressure, load)
+def select_route(task_type: str, candidates: Iterable[Row], rows: Iterable[Any], *, blocked: Iterable[str] = (),
+                 active_counts: Mapping[str, Any] | None = None, now: float | None = None, why: dict[str, Any] | None = None,
+                 evidence_fn: Callable[..., tuple[Mapping[str, Any], _StrSet, _Stats]] | None = None, runner_fn: Callable[[Any], Any] | None = None,
+                 now_fn: Callable[[], float] = time.time, selection_for_fn: _SelFn = selection_for, load_of_fn: _LoadFn = load_of,
+                 provider_load_fn: Callable[[Any, Mapping[str, Any] | None], Any] = provider_load,
+                 entry_blocked_fn: Callable[[Mapping[str, Any], _StrSet], bool] = entry_blocked, identity_fn: Callable[[Any], str] = identity) -> Row | None:
+    ts, runner = now_fn() if now is None else now, runner_fn(None) if runner_fn is not None else None
+    capacity, resets, stats = evidence_fn(task_type, rows, ts, runner=runner) if evidence_fn is not None else route_evidence(task_type, rows, ts, runner=runner)
+    blk = set(blocked) | set(resets)
+    avail = (e for e in candidates if not entry_blocked_fn(e, blk) and identity_fn(selection_for_fn(e, task_type)) not in blk and e["vendor"] not in resets and e["selection"]["instanceId"] not in resets)
+    def score(entry: Row, exp: dict[str, Any] | None = None) -> tuple[bool, float, float, float, float, float, int]:
+        return score_route_candidate(entry, task_type, capacity, stats, active_counts=active_counts, explanation=exp, selection_for_fn=selection_for_fn, load_of_fn=load_of_fn, provider_load_fn=provider_load_fn)
+    selected = min(avail, key=score, default=None)
+    if selected is not None and why is not None: score(selected, why)
+    return selected
+def router_shadow_enabled(settings: Any) -> bool:
+    if not isinstance(settings, dict) or settings.get("routerShadow", "on") not in ("on", "off"): raise ValueError("routerShadow must be on or off")
+    return settings.get("routerShadow") != "off"
+def format_shadow_record(task_type: str, chosen: str, rows: Iterable[Any], *, ticket: str | None = None, request_id: str | None = None,
+                         candidates: Iterable[Row], blocked: Iterable[str], active_counts: Mapping[str, Any] | None = None, now: float,
+                         parse_request_id_fn: Callable[[str], Mapping[str, Any]] | None = None, choose_fn: _ChooseFn = select_route, selection_for_fn: _SelFn = selection_for) -> bytes:
+    if ticket is None and request_id and parse_request_id_fn is not None:
+        request = parse_request_id_fn(request_id)
+        if request["ticket"] is not None: ticket = f"{request['repo']}#{request['ticket']}"
+    why: dict[str, Any] = {}
+    alternative = choose_fn(task_type, (e for e in candidates if selection_for_fn(e, task_type)["model"] != chosen), rows, blocked=blocked, active_counts=active_counts, now=now, why=why)
+    would_pick = selection_for_fn(alternative, task_type)["model"] if alternative else None
+    return (json.dumps({"ts": now, "ticket": ticket, "task_type": task_type, "chosen": chosen, "would_pick": would_pick, "why": why or {"outcome": "no eligible non-default model"}}, allow_nan=False) + "\n").encode("utf-8")
+def select_reviewer(builder_vendor: Any, rows: Iterable[Any], *, candidates: Iterable[Row] | None = None, blocked: Iterable[str] = (),
+                    now: float | None = None, entries_fn: Callable[[str], Iterable[Row]] | None = None, choose_fn: _ChooseFn = select_route) -> dict[str, Any] | None:
+    excluded = {builder_vendor} if isinstance(builder_vendor, str) else set(builder_vendor or ())
+    pool = entries_fn("review") if candidates is None and entries_fn is not None else (() if candidates is None else candidates)
+    selected = choose_fn("review", (e for e in pool if e["vendor"] not in excluded), rows, blocked=blocked, now=now)
+    return selected["selection"] if selected else None
+def select_available(list_name: str, task_type: str, *, active_counts: Mapping[str, Any] | None = None, allow: Callable[[Row], Any] | None = None,
+                     blocked: Iterable[str] | None = None, blocked_identities_fn: Callable[[], Iterable[str]] | None = None,
+                     in_order_fn: Callable[..., Iterable[Row]], signals_fn: Callable[[], Iterable[Any]], choose_fn: _ChooseFn = select_route) -> Row | None:
+    blk = blocked_identities_fn() if blocked is None and blocked_identities_fn is not None else (() if blocked is None else blocked)
+    return choose_fn(task_type, (e for e in in_order_fn(list_name, task_type=task_type) if allow is None or allow(e)), signals_fn(), blocked=blk, active_counts=active_counts)
+def select_after_refusal(selection: Any, task_type: str, list_name: str, *, active_counts: Mapping[str, Any] | None, allow: Callable[[Row], Any] | None,
+                         selection_identities_fn: Callable[[Any, str], _StrSet], blocked_identities_fn: Callable[..., _StrSet], available_fn: _ChooseFn) -> Row | None:
+    return available_fn(list_name, task_type, active_counts=active_counts, allow=allow, blocked=set(blocked_identities_fn(table=None)) | set(selection_identities_fn(selection, list_name)))
 
 def place(job: Mapping[str, Any], manifests: Mapping[str, Mapping[str, Any]], *, live_local: Any, slots: Any, load: Any,
           cpus: int | float, local_repos: Iterable[str] = (), rows: Iterable[Any] | None = None,
@@ -524,7 +636,7 @@ def place(job: Mapping[str, Any], manifests: Mapping[str, Mapping[str, Any]], *,
     ts = now_fn() if now is None else now
     capacity: Mapping[str, Any]
     resets: AbstractSet[str]
-    capacity, resets = evidence_fn("placement", cap_rows, ts)[:2] if evidence_fn is not None else _placement_signals(cap_rows, ts)
+    capacity, resets = evidence_fn("placement", cap_rows, ts)[:2] if evidence_fn is not None else route_evidence("placement", cap_rows, ts)[:2]
     def score(item: tuple[str, Mapping[str, Any]]) -> tuple[bool, bool, bool, float]:
         provider = item[1].get("provider")
         pressure = float(provider_load(provider, active_counts) / capacity[provider]) if isinstance(provider, str) and provider in capacity else 0.0
