@@ -29,6 +29,7 @@ if BIN_DIR not in sys.path:
 import status_line
 
 NOW = 1796169600.0  # 2026-12-02T00:00:00Z
+CORE_STATUS_MAX_LINES = 924
 
 
 def write_jsonl(path: Path, rows: list[object]) -> None:
@@ -47,6 +48,11 @@ class CoreStatusPurityAndRegistrationProof(unittest.TestCase):
         source_path = ROOT / "coordinator/bin/core_status.py"
         source = source_path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(source_path), feature_version=(3, 9))
+        self.assertLessEqual(
+            len(source.splitlines()),
+            CORE_STATUS_MAX_LINES,
+            f"coordinator/bin/core_status.py exceeds {CORE_STATUS_MAX_LINES}-line bound",
+        )
         imported: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
