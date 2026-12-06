@@ -54,7 +54,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
         self.assertIn("Size guidance (Shyam, 2026-12-01)", gate_bar.GATE_BAR)
         self.assertIn("dependent chain of PRs", gate_bar.GATE_BAR)
         self.assertIn("New files under `web/` that change no existing behavior are never re-cut for size", gate_bar.GATE_BAR)
-        self.assertIn("Keep paper-only rules, review holds, `mac-ops` strict size rules, and landing rules as they are", gate_bar.GATE_BAR)
+        self.assertIn("The `mac-ops` cap is lifted too (Shyam, 2026-12-06)", gate_bar.GATE_BAR)
         self.assertIn("A gate round with only minor findings passes", gate_bar.SEVERITY_BAR)
 
     def test_coordq_pr_size_and_gate_sizes_product_guidance_vs_mac_ops_strict(self):
@@ -84,17 +84,13 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
         self.assertEqual(self.q.size_class(new_web, whole=False, strict=False), "ok")
         self.assertEqual(self.q.size_class(big_backend, whole=False, strict=False), "over_cap")
 
-        # mac-ops stays strict: same 420-line new web/ PR is "recut" and posts failure status
+        # mac-ops cap lifted (Shyam, 2026-12-06): the same 420-line new web/ PR is guidance there too
         with patch.object(self.q, "gh_json", return_value=new_web):
             ev_mo = self.q.pr_size("shyamsivakumar/mac-ops", 703, {"labels": []})
             txt_mo = self.q.gate_sizes("shyamsivakumar/mac-ops", 703)
-        self.assertEqual(ev_mo["size"], "recut")
-        self.assertFalse(ev_mo["newWebOnly"])
-        self.assertIn("caps 300 lines, 3 files", txt_mo)  # mac-ops strict cap is 300 counted lines (Shyam, 2026-12-02)
-        self.assertNotIn("never re-cut for size", txt_mo)
-        done = subprocess.CompletedProcess([], 0, json.dumps({"state": "failure", "context": "mac-ops/size"}), "")
-        with patch.object(self.q.gh_gateway, "run", return_value=done):
-            self.assertEqual(self.q.post_size_status("shyamsivakumar/mac-ops", HEAD, ev_mo), "failure")
+        self.assertEqual(ev_mo["size"], "ok")
+        self.assertTrue(ev_mo["newWebOnly"])
+        self.assertNotIn("caps 300 lines", txt_mo)
 
     def test_coordq_cmd_fix_skips_minor_only_and_uses_single_round_prompt(self):
         repo = "shyamsivakumar/alpha-agent"
@@ -147,8 +143,8 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
         with patch.object(self.ticket, "template_status", return_value={}):
             # Product repo allows > 150 lines and > 3 files
             self.assertIsNone(self.ticket.check_body(cfg, large_body, [], repo="shyamsivakumar/alpha-agent"))
-            # mac-ops and default (repo=None) stay strict
-            self.assertIn("cap is 3", self.ticket.check_body(cfg, large_body, [], repo="shyamsivakumar/mac-ops"))
+            # mac-ops cap lifted (Shyam, 2026-12-06): guidance like product repos; default (repo=None) stays strict
+            self.assertIsNone(self.ticket.check_body(cfg, large_body, [], repo="shyamsivakumar/mac-ops"))
             self.assertIn("cap is 3", self.ticket.check_body(cfg, large_body, []))
 
         new_web = [
@@ -184,13 +180,11 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
                 self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo="shyamsivakumar/alpha-agent", issue=503))
         self.assertEqual(ctx.exception.code, 1)
 
-        # mac-ops: same oversized new web/ PR still fails strictly
+        # mac-ops cap lifted (Shyam, 2026-12-06): the same oversized new web/ PR passes there too
         with patch.object(self.ticket, "load_config", return_value=cfg), \
              patch.object(self.ticket, "diff_files", return_value=new_web), \
              redirect_stdout(io.StringIO()):
-            with self.assertRaises(SystemExit) as ctx_mo:
-                self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo="shyamsivakumar/mac-ops", issue=1378))
-        self.assertEqual(ctx_mo.exception.code, 1)
+            self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo="shyamsivakumar/mac-ops", issue=1378))
 
         # F1: omitting --repo infers target repo from git origin remote (product passes with TNR key; mac-ops fails)
         cfg_tnr = {**cfg, "repos": {**cfg["repos"], "shyamsivakumar/tunerise": {"key": "TNR"}}}
@@ -207,9 +201,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
              patch.object(self.ticket.subprocess, "check_output", return_value="git@github.com:shyamsivakumar/mac-ops.git\n"), \
              patch.object(self.ticket, "diff_files", return_value=new_web), \
              redirect_stdout(io.StringIO()):
-            with self.assertRaises(SystemExit) as ctx_infer_mo:
-                self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo=None, issue=42))
-        self.assertEqual(ctx_infer_mo.exception.code, 1)
+            self.ticket.cmd_size(SimpleNamespace(base="origin/main", repo=None, issue=42))
 
         # F1: generated builder brief carries the repo in Size check and documents product size guidance
         t_prod = {
@@ -229,7 +221,7 @@ class HarnessSpeedRulesSlice2ProofTests(unittest.TestCase):
         note = self.ticket.size_guidance_note(cfg, large_body, [], repo="shyamsivakumar/alpha-agent")
         self.assertIsNotNone(note)
         self.assertIn("size guidance (shyamsivakumar/alpha-agent)", note)
-        self.assertIsNone(self.ticket.size_guidance_note(cfg, large_body, [], repo="shyamsivakumar/mac-ops"))
+        self.assertIn("size guidance (shyamsivakumar/mac-ops)", self.ticket.size_guidance_note(cfg, large_body, [], repo="shyamsivakumar/mac-ops"))
 
     def test_ticket_cmd_gate_paginates_files_before_web_exemption(self):
         # F2: page 1 has 100 new web/ files, page 2 modifies src/worker.py -> must NOT claim web/ exemption

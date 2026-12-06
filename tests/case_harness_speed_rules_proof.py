@@ -140,10 +140,10 @@ class HarnessSpeedRulesSlice1ProofTests(unittest.TestCase):
         with patch.object(lane, "SNAPSHOT", {"repos": {"shyamsivakumar/alpha-agent": {"prs": [{"number": 601, "body": "Refs #600", "labels": []}]}}}), \
              patch.object(lane, "run", return_value=json.dumps([new_web])):
             self.assertEqual(lane.fail_size("shyamsivakumar/alpha-agent", 601, HEAD, {}, report), "ok")
-        # F2 probe: same oversized web/ addition in mac-ops yields recut
+        # mac-ops cap lifted (Shyam, 2026-12-06): the same oversized web/ addition is ok there too
         with patch.object(lane, "SNAPSHOT", {"repos": {"shyamsivakumar/mac-ops": {"prs": [{"number": 602, "body": "Refs #600", "labels": []}]}}}), \
              patch.object(lane, "run", return_value=json.dumps([new_web])):
-            self.assertEqual(lane.fail_size("shyamsivakumar/mac-ops", 602, HEAD, {}, report), "recut")
+            self.assertEqual(lane.fail_size("shyamsivakumar/mac-ops", 602, HEAD, {}, report), "ok")
 
     def test_fixer_prompts_and_agent_rules_reflect_45m_and_single_round_push(self):
         src = (ROOT / "coordinator" / "overnight" / "lane_driver.py").read_text()
