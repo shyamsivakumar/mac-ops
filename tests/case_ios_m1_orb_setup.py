@@ -38,8 +38,9 @@ class IosM1OrbSetup(unittest.TestCase):
     def test_six_ios_repos_are_marked_and_paused(self):
         marked = {name.split("/")[-1]: row.get("maxBuilders") for name, row in self.repos.items()
                   if row.get("platform") == "ios"}
-        self.assertEqual(marked, dict.fromkeys(
-            ["CineJar", "catalouge", "openscan", "recoup", "scripture-scroll", "tunerise"], 0))
+        # Shyam 2026-12-06: CineJar and tunerise resume one builder each; the other iOS repos stay paused.
+        self.assertEqual(marked, {**dict.fromkeys(["catalouge", "openscan", "recoup", "scripture-scroll"], 0),
+                                  "CineJar": 1, "tunerise": 1})
 
     def test_ios_chooses_provider_and_non_ios_uses_default(self):
         with patch.object(orb, "_run", return_value=URL) as run:
