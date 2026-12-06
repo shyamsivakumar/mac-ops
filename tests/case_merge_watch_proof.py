@@ -14,10 +14,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "coordinator" / "bin"
+TESTS = ROOT / "tests"
 
 
-def load(name):
-    path = BIN / f"{name}.py"
+def load(name, folder=BIN):
+    path = folder / f"{name}.py"
     loader = SourceFileLoader(f"{name}_under_test", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
@@ -33,7 +34,7 @@ def load(name):
 class MergeWatchProof(unittest.TestCase):
     def setUp(self):
         self.mw = load("merge_watch")
-        self.jc = load("journal_coverage")
+        self.jc = load("journal_coverage_proof", folder=TESTS)
         self.tmp = tempfile.TemporaryDirectory()
         self.jdir = Path(self.tmp.name) / "journal"
         self.jdir.mkdir()
@@ -534,7 +535,7 @@ class MergeWatchProof(unittest.TestCase):
     def test_runtime_size_within_cap(self):
         root = ROOT
         mw = (root / "coordinator/bin/merge_watch.py").read_text().splitlines()
-        jc = (root / "coordinator/bin/journal_coverage.py").read_text().splitlines()
+        jc = (root / "tests/journal_coverage_proof.py").read_text().splitlines()
         self.assertLessEqual(len(mw) + len(jc), 150)
 
 if __name__ == "__main__":

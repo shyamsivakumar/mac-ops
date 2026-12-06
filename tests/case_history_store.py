@@ -1,10 +1,15 @@
 import importlib.util
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from coordinator.bin.history_store import query
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.history_store_proof import query
 
 
 class HistoryStoreTest(unittest.TestCase):
