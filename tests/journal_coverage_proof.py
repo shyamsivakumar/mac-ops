@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 import argparse, json, subprocess, sys, time
-import journal
-from merge_watch import LIMIT, watched_repos, gh_merged
+from pathlib import Path
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from coordinator.bin import journal
+from coordinator.bin.merge_watch import LIMIT, watched_repos, gh_merged
 MERGE_EV = frozenset(("merged", "merged_outside_lane", "partial_merged"))
 END_EV = frozenset(("thread_ended", "attempt_ended", "ticket_closed"))
 CLAIM_EV = frozenset(("assigned", "ticket_started"))

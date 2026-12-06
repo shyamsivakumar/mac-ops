@@ -1,16 +1,17 @@
 import json
 import os
 import sqlite3
+import sys
 import warnings
 from contextlib import closing
 from itertools import islice
 from pathlib import Path
 
-if __package__:
-    from . import journal, tickets_config
-else:
-    import journal
-    import tickets_config
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from coordinator.bin import journal, tickets_config
 
 VERSION = 1
 _JOURNAL_FIELDS = ("v", "ts", "event", "actor", *journal.COMMON, "job")
