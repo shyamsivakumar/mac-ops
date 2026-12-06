@@ -5,6 +5,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -344,3 +345,87 @@ def alarm_is_paged(state: Mapping[str, Any], alarm_id: Any, cause: Any) -> bool:
     if not paged or alarm_id != "factory-watchdog":
         return bool(paged)
     return not (alarm_causes({"cause": cause}) - set().union(*(alarm_causes(r) for r in paged)))
+
+
+PROMOTION_DAYS, HOLDBACK_PERCENT, SETTLE_DAYS = 14, 20, 7
+_REQ_REPO = r"(?P<repo>[^#:\s]+)#(?P<n>\d+)"
+_REQ_HEAD = r"(?P<head>[0-9a-f]{40})"
+_REQ_TICKET: re.Pattern[str] = re.compile(rf"^ticket:{_REQ_REPO}:a(?P<attempt>\d+)$")
+_REQ_HEADED: re.Pattern[str] = re.compile(rf"^(?P<kind>gate|fix|continue):{_REQ_REPO}:{_REQ_HEAD}(?::(?P<rest>.+))?$")
+_REQ_ATTEMPT: re.Pattern[str] = re.compile(r"^(?P<work>.+):a(?P<attempt>\d+)$")
+_REQ_WORK_REF: re.Pattern[str] = re.compile(_REQ_REPO)
+_JOB_REPO = r"[\w-]+/[\w.-]+#[1-9]\d*"
+JOB_KEY: re.Pattern[str] = re.compile(
+    rf"(?:ticket:{_JOB_REPO}:a[1-9]\d*|gate:{_JOB_REPO}:(?P<head>[0-9a-f]{{40}}))(?::(?P<runner>[a-z0-9-]+))?", re.ASCII
+)
+
+def experiment_factors(entry: Mapping[str, Any]) -> list[Any]:
+    names = entry.get("names")
+    return list(names) if isinstance(names, list) else [entry["name"]]
+
+def valid_experiments(entries: Any) -> tuple[list[dict[str, Any]], list[str]]:
+    kept: dict[str, dict[str, Any]] = {}
+    notes: list[str] = []
+    for entry in entries if isinstance(entries, list) else []:
+        ok = (isinstance(entry, dict) and isinstance(entry.get("name"), str)
+              and entry.get("side") in ("builder", "gate")
+              and isinstance(entry.get("split"), (int, float)) and not isinstance(entry["split"], bool))
+        if not ok:
+            notes.append(f"experiment skipped, needs a name, a side of builder or gate and a numeric split: {entry!r}")
+            continue
+        factors = experiment_factors(entry)
+        if len(factors) > 1:
+            listed = ", ".join(str(factor) for factor in factors)
+            notes.append(f"experiment {entry['name']} refused, it turns on {len(factors)} factors ({listed}); split it into one run per factor")
+            continue
+        if entry["side"] in kept:
+            notes.append(f"experiment {entry['name']} refused, {kept[entry['side']]['name']} is already active on side {entry['side']}")
+            continue
+        kept[entry["side"]] = entry
+    builder, gate = kept.get("builder"), kept.get("gate")
+    if builder and gate:
+        together: list[Any] = []
+        for factor in experiment_factors(builder) + experiment_factors(gate):
+            if factor not in together:
+                together.append(factor)
+        if len(together) > 1:
+            listed = ", ".join(str(factor) for factor in together)
+            kept.pop("gate")
+            notes.append(f"experiment {gate['name']} refused, {builder['name']} and {gate['name']} turn on {len(together)} factors ({listed}); one factor per run")
+    return list(kept.values()), notes
+
+def has_promotion(entry: Any) -> bool:
+    return (isinstance(entry, dict) and entry.get("state") == "promoted"
+            and isinstance(entry.get("promoted_at"), (int, float)) and not isinstance(entry["promoted_at"], bool))
+
+def promotion_open(entry: Any, now: float) -> bool:
+    return bool(has_promotion(entry) and now < entry["promoted_at"] + PROMOTION_DAYS * 86400)
+
+def experiment_bucket(salt: str, cluster_root: str) -> int:
+    return int(hashlib.sha256((salt + cluster_root).encode()).hexdigest(), 16) % 100
+
+def resolve_arm(cluster_root: str, experiment: Mapping[str, Any] | None, state: Mapping[str, Any] | None, now: float) -> str:
+    if not experiment:
+        return "control"
+    name = str(experiment["name"])
+    entry = (state or {}).get(name)
+    if isinstance(entry, dict) and entry.get("state") == "undone":
+        return "control"
+    if has_promotion(entry):
+        held_back = promotion_open(entry, now) and experiment_bucket("holdback:" + name, cluster_root) < HOLDBACK_PERCENT
+        return "control" if held_back else "treatment"
+    return "treatment" if experiment_bucket(name, cluster_root) < float(experiment["split"]) else "control"
+
+def parse_request_id(cid: Any) -> dict[str, Any]:
+    text = str(cid or "")
+    out: dict[str, Any] = {"repo": None, "ticket": None, "pr": None, "head": None, "attempt": None, "kind": "other", "data": {}}
+    if m := _REQ_TICKET.match(text):
+        return {**out, "kind": "build", "repo": m["repo"], "ticket": int(m["n"]), "attempt": int(m["attempt"])}
+    if m := _REQ_HEADED.match(text):
+        data = {"suffix": m["rest"]} if m["rest"] else {}
+        return {**out, "kind": m["kind"], "repo": m["repo"], "head": m["head"], "pr": int(m["n"]), "data": data}
+    if m := _REQ_ATTEMPT.match(text):
+        ref = _REQ_WORK_REF.search(m["work"])
+        return {**out, **({"repo": ref["repo"], "ticket": int(ref["n"])} if ref else {}),
+                "attempt": int(m["attempt"]), "kind": "build", "data": {"request": text}}
+    return {**out, "data": {"request": text}} if text else out

@@ -273,6 +273,7 @@ class ScheduledPostMergeHeal(unittest.TestCase):
         self.commit_script("PASS seeded-regression", 0)
         writer = self.fixture.checkout / "coordinator/bin/journal.py"
         writer.parent.mkdir(parents=True)
+        self.fixture.commit("coordinator/bin/core_store.py", (BIN / "core_store.py").read_text())
         source = (BIN / "journal.py").read_text()
         self.fixture.commit(str(writer.relative_to(self.fixture.checkout)), source)
         good = self.git("rev-parse", "HEAD")
@@ -302,6 +303,7 @@ class ScheduledPostMergeHeal(unittest.TestCase):
         self.commit_script("PASS seeded-regression", 0)
         writer = self.fixture.checkout / "coordinator/bin/journal.py"
         writer.parent.mkdir(parents=True)
+        self.fixture.commit("coordinator/bin/core_store.py", (BIN / "core_store.py").read_text())
         source = (BIN / "journal.py").read_text()
         path = str(writer.relative_to(self.fixture.checkout))
         self.fixture.commit(path, source)

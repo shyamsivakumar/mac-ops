@@ -16,13 +16,24 @@ import calendar
 import fcntl
 import functools
 import glob
-import hashlib
 import json
 import math
 import os
 import re
 import sys
 import time
+
+from typing import TYPE_CHECKING
+
+_BIN_DIR = os.path.dirname(os.path.realpath(__file__))
+if TYPE_CHECKING:
+    import core_store
+elif __package__:
+    from . import core_store
+else:
+    if _BIN_DIR not in sys.path:
+        sys.path.insert(0, _BIN_DIR)
+    import core_store
 
 VERSION = 1
 INBOX_WAIT = 2
@@ -42,20 +53,10 @@ COMMON = (
     "arm",
 )
 
-_REPO = r"(?P<repo>[^#:\s]+)#(?P<n>\d+)"
-_HEAD = r"(?P<head>[0-9a-f]{40})"
-_TICKET = re.compile(rf"^ticket:{_REPO}:a(?P<attempt>\d+)$")
-_HEADED = re.compile(
-    rf"^(?P<kind>gate|fix|continue):{_REPO}:{_HEAD}(?::(?P<rest>.+))?$"
-)
-_ATTEMPT = re.compile(r"^(?P<work>.+):a(?P<attempt>\d+)$")
-_WORK_REF = re.compile(_REPO)
-
-_JOB_REPO = r"[\w-]+/[\w.-]+#[1-9]\d*"
-JOB_KEY = re.compile(
-    rf"(?:ticket:{_JOB_REPO}:a[1-9]\d*|gate:{_JOB_REPO}:(?P<head>[0-9a-f]{{40}}))"
-    r"(?::(?P<runner>[a-z0-9-]+))?", re.ASCII
-)
+JOB_KEY = core_store.JOB_KEY
+PROMOTION_DAYS, HOLDBACK_PERCENT, SETTLE_DAYS = core_store.PROMOTION_DAYS, core_store.HOLDBACK_PERCENT, core_store.SETTLE_DAYS
+_factors, has_promotion, promotion_open = core_store.experiment_factors, core_store.has_promotion, core_store.promotion_open
+_bucket, parse_request_id = core_store.experiment_bucket, core_store.parse_request_id
 
 
 def runner_port_enabled():
@@ -135,42 +136,11 @@ def _note(message):
         print(f"journal: {message}", file=sys.stderr)
 
 
-def _factors(entry):
-    names = entry.get("names")
-    if isinstance(names, list):
-        return list(names)
-    return [entry["name"]]
-
-
 def _valid_experiments(entries):
-    kept = {}
-    for entry in entries if isinstance(entries, list) else []:
-        ok = (isinstance(entry, dict) and isinstance(entry.get("name"), str)
-              and entry.get("side") in ("builder", "gate")
-              and isinstance(entry.get("split"), (int, float)) and not isinstance(entry["split"], bool))
-        if not ok:
-            _note(f"experiment skipped, needs a name, a side of builder or gate and a numeric split: {entry!r}")
-            continue
-        factors = _factors(entry)
-        if len(factors) > 1:
-            listed = ", ".join(str(factor) for factor in factors)
-            _note(f"experiment {entry['name']} refused, it turns on {len(factors)} factors ({listed}); split it into one run per factor")
-            continue
-        if entry["side"] in kept:
-            _note(f"experiment {entry['name']} refused, {kept[entry['side']]['name']} is already active on side {entry['side']}")
-            continue
-        kept[entry["side"]] = entry
-    builder, gate = kept.get("builder"), kept.get("gate")
-    if builder and gate:
-        together = []
-        for factor in _factors(builder) + _factors(gate):
-            if factor not in together:
-                together.append(factor)
-        if len(together) > 1:
-            listed = ", ".join(str(factor) for factor in together)
-            kept.pop("gate")
-            _note(f"experiment {gate['name']} refused, {builder['name']} and {gate['name']} turn on {len(together)} factors ({listed}); one factor per run")
-    return list(kept.values())
+    kept, notes = core_store.valid_experiments(entries)
+    for message in notes:
+        _note(message)
+    return kept
 
 
 def factory_experiments():
@@ -184,11 +154,6 @@ def factory_experiments():
                 _note(f"{candidate} unreadable, no experiment registered: {exc}")
                 return []
     return []
-
-
-PROMOTION_DAYS = 14
-HOLDBACK_PERCENT = 20
-SETTLE_DAYS = 7
 
 
 def factory_state_dir():
@@ -211,30 +176,10 @@ def factory_state(state_dir=None):
     return state
 
 
-def has_promotion(entry):
-    return (isinstance(entry, dict) and entry.get("state") == "promoted"
-            and isinstance(entry.get("promoted_at"), (int, float)) and not isinstance(entry["promoted_at"], bool))
-
-
-def promotion_open(entry, now):
-    return has_promotion(entry) and now < entry["promoted_at"] + PROMOTION_DAYS * 86400
-
-
-def _bucket(salt, cluster_root):
-    return int(hashlib.sha256((salt + cluster_root).encode()).hexdigest(), 16) % 100
-
-
 def arm_for(cluster_root, experiment, state_dir=None, now=None):
     if not experiment:
         return "control"
-    name = experiment["name"]
-    entry = (factory_state(state_dir) or {}).get(name)
-    if isinstance(entry, dict) and entry.get("state") == "undone":
-        return "control"
-    if has_promotion(entry):
-        held_back = promotion_open(entry, now or time.time()) and _bucket("holdback:" + name, cluster_root) < HOLDBACK_PERCENT
-        return "control" if held_back else "treatment"
-    return "treatment" if _bucket(name, cluster_root) < experiment["split"] else "control"
+    return core_store.resolve_arm(cluster_root, experiment, factory_state(state_dir), now or time.time())
 
 
 def treatment_names(arm, side, name):
@@ -472,43 +417,3 @@ def _record_inbox(row):
         inbox.record_journal(row, wait=INBOX_WAIT)
     except Exception as exc:
         print(f"journal: {row['event']} not queued: {exc}", file=sys.stderr)
-
-
-def parse_request_id(cid):
-    cid = str(cid or "")
-    out = {
-        "repo": None,
-        "ticket": None,
-        "pr": None,
-        "head": None,
-        "attempt": None,
-        "kind": "other",
-        "data": {},
-    }
-    match = _TICKET.match(cid)
-    if match:
-        out.update(
-            kind="build",
-            repo=match["repo"],
-            ticket=int(match["n"]),
-            attempt=int(match["attempt"]),
-        )
-        return out
-    match = _HEADED.match(cid)
-    if match:
-        out.update(kind=match["kind"], repo=match["repo"], head=match["head"])
-        out["pr"] = int(match["n"])
-        if match["rest"]:
-            out["data"]["suffix"] = match["rest"]
-        return out
-    match = _ATTEMPT.match(cid)
-    if match:
-        ref = _WORK_REF.search(match["work"])
-        if ref:
-            out.update(repo=ref["repo"], ticket=int(ref["n"]))
-        out.update(attempt=int(match["attempt"]), kind="build")
-        out["data"]["request"] = cid
-        return out
-    if cid:
-        out["data"]["request"] = cid
-    return out
