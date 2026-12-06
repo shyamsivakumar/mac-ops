@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, MutableMapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
+import glob
 import json
+import math
 import random
 import re
+import shlex
 import time
 from typing import Any, NamedTuple
 
@@ -246,3 +249,107 @@ def merge_reports(reports: Sequence[str], head: str, *, check_names: Collection[
     lines += [f"{tag}: {mechanical[tag]} {head}" for tag in ("PROVIDES", "CHECK")]
     lines.append(f"VERDICT: {'FAIL' if failed else 'PASS'}")
     return "\n".join(lines)
+
+FIXED, NOT_FIXED, TOO_EARLY = "fixed", "not fixed", "too early"
+REPO_RE, EVENT_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"), re.compile(r"^[A-Za-z0-9_.:-]+$")
+SIG_RE = re.compile(r"(?im)^\s*fault\s+signature\s*:\s*(.+?)\s*$")
+
+def parse_ts(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"invalid timestamp: {value!r}")
+    try:
+        ts = float(value)
+    except (TypeError, ValueError, OverflowError):
+        p = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        ts = (p if p.tzinfo else p.replace(tzinfo=timezone.utc)).timestamp()
+    if not math.isfinite(ts):
+        raise ValueError(f"non-finite timestamp: {value!r}")
+    return ts
+def parse_ticket(value: Any) -> int | None:
+    if value is not None and (isinstance(value, bool) or not (isinstance(value, int) or (isinstance(value, str) and value.isdigit())) or int(value) <= 0):
+        raise ValueError(f"invalid ticket number: {value!r}")
+    return None if value is None else int(value)
+def parse_signature(spec: str | None) -> tuple[str, list[tuple[str, str, str]]]:
+    event: str | None = None
+    fields: list[tuple[str, str, str]] = []
+    for tok in shlex.split((spec or "").strip()):
+        op = "~=" if "~=" in tok else ("=" if "=" in tok else None)
+        if not op and event is None:
+            event = tok
+        elif op and (parts := tok.split(op, 1))[0]:
+            if parts[0] == "event" and op == "=" and event is None:
+                event = parts[1]
+            else:
+                fields.append((parts[0], op, parts[1]))
+        else:
+            raise ValueError(f"invalid signature token: {tok!r}")
+    if not event or not EVENT_RE.match(event):
+        raise ValueError(f"invalid event name in signature: {spec!r}")
+    return event, fields
+def extract_signature(body: str | None) -> tuple[str, list[tuple[str, str, str]]]:
+    if not (m := SIG_RE.search(body or "")):
+        raise ValueError("ticket body has no 'Fault signature:' line")
+    return parse_signature(m.group(1))
+def _lookup(row: Mapping[str, Any], key: str) -> Any:
+    if "." not in key:
+        return row[key] if row.get(key) is not None else (row["data"].get(key) if isinstance(row.get("data"), Mapping) else None)
+    cur: Any = row
+    for part in key.split("."):
+        cur = cur.get(part) if isinstance(cur, Mapping) else None
+    return cur
+def matches(row: Mapping[str, Any], event: str, fields: Sequence[tuple[str, str, str]]) -> bool:
+    return bool((row.get("event") or row.get("cls")) == event) and all(
+        (a := _lookup(row, k)) is not None and (v in str(a) if op == "~=" else str(a) == str(v)) for k, op, v in fields)
+
+def read_sources(sources: Sequence[str]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    bad = 0
+    for src in sources:
+        norm = glob.escape(src.rstrip("/"))
+        files = sorted(glob.glob(f"{norm}/events-*.jsonl")) if src and glob.glob(f"{norm}/") else ([src] if src and glob.glob(glob.escape(src)) else [])
+        if not files:
+            errors.append(f"unreadable or empty source: {src}")
+        for path in files:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    for raw in fh:
+                        if raw.strip():
+                            try:
+                                obj = json.loads(raw)
+                                if not isinstance(obj, dict) or isinstance(obj.get("ts"), bool) or not math.isfinite(ts := float(obj["ts"])):
+                                    raise ValueError
+                                rows.append({**obj, "ts": ts})
+                            except (ValueError, KeyError, TypeError, OverflowError):
+                                bad += 1
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(f"{path}: {exc}")
+    return rows, bad, errors
+
+def verify_fix(event: str, fields: Sequence[tuple[str, str, str]], merged_at: Any, sources: Sequence[str] | None = None, now: Any = None, window_hours: float = 72.0,
+               min_window_hours: float = 12.0, max_ratio: float = 0.25, loaded: tuple[Sequence[Mapping[str, Any]], int, Sequence[str]] | None = None) -> dict[str, Any]:
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in (window_hours, min_window_hours, max_ratio)) or window_hours <= 0 or min_window_hours < 0 or window_hours < min_window_hours or not (0.0 <= max_ratio <= 1.0):
+        raise ValueError("invalid window or ratio parameters")
+    m_ts, now_ts = parse_ts(merged_at), (time.time() if now is None else parse_ts(now))
+    rows, bad, errors = (loaded[0], loaded[1], list(loaded[2])) if loaded is not None else read_sources(sources or ())
+    elapsed_h, win_s = (now_ts - m_ts) / 3600.0, window_hours * 3600.0
+    after_end = min(now_ts, m_ts + win_s)
+    after_h = max(0.0, (after_end - m_ts) / 3600.0)
+    bc = sum(1 for r in rows if m_ts - win_s <= r["ts"] < m_ts and matches(r, event, fields))
+    ac = sum(1 for r in rows if m_ts <= r["ts"] <= after_end and matches(r, event, fields))
+    br, ar = round(bc / (window_hours / 24.0), 3), (round(ac / (after_h / 24.0), 3) if after_h > 0 else 0.0)
+    verdict_val, reason = (
+        (TOO_EARLY, f"read error: {errors[0]}") if errors else
+        (TOO_EARLY, f"observed {after_h:.1f}h < min {min_window_hours:.1f}h") if after_h < min_window_hours else
+        (TOO_EARLY, "no baseline events in before/after windows") if bc == 0 and ac == 0 else
+        (NOT_FIXED, "fault rate did not drop") if bc == 0 or ac * window_hours > bc * after_h * max_ratio else (FIXED, "fault rate dropped"))
+    return {"verdict": verdict_val, "reason": reason, "event": event, "fields": [f"{k}{op}{v}" for k, op, v in fields], "merged_at": m_ts, "elapsed_hours": round(elapsed_h, 2),
+            "after_hours": round(after_h, 2), "window_hours": window_hours, "before_count": bc, "before_rate": br, "after_count": ac, "after_rate": ar, "bad_lines": bad, "read_errors": errors}
+
+def format_reopen_comment(res: Mapping[str, Any]) -> str:
+    if res.get("verdict") != NOT_FIXED:
+        raise ValueError(f"refusing to reopen on verdict {res.get('verdict')!r}")
+    if any(isinstance(res.get(k), bool) or not isinstance(res.get(k), (int, float)) for k in ("before_count", "before_rate", "after_count", "after_rate")):
+        raise ValueError("cannot reopen without numeric before/after counts and rates")
+    return (f"Post-merge fix verification: **{res['verdict']}** for `{' '.join([str(res['event']), *(str(f) for f in res.get('fields', ()))])}`.\n"
+            f"- Before ({res['window_hours']:.1f}h): {res['before_count']} ({res['before_rate']:.2f}/d)\n- After ({res.get('after_hours', res['elapsed_hours']):.1f}h): {res['after_count']} ({res['after_rate']:.2f}/d)\n- Reason: {res['reason']} (unreadable lines skipped: {res['bad_lines']})")
