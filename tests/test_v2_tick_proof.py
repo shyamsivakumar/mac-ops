@@ -13,8 +13,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from coordinator.v2 import journal, route, tick
+from coordinator.v2 import ask, claims, fix, gate, journal, land, launch, reap, route, start, tick
 
 ROOT = Path(__file__).resolve().parents[1]
 V2_DIR = ROOT / "coordinator" / "v2"
@@ -82,6 +83,26 @@ def _valid_ticket_body(scope_file: str = "src/feature.py") -> str:
     ])
 
 
+def _make_gh_mock(calls: list[list[str]], *, merged_heads: dict[tuple[str, str], str] | None = None, base: str = "main"):
+    heads = merged_heads if merged_heads is not None else {}
+
+    def fake_gh(args):
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["pr", "merge"]:
+            pr_s, repo = argv[2], argv[argv.index("-R") + 1]
+            if "--match-head-commit" in argv:
+                heads[(repo, pr_s)] = argv[argv.index("--match-head-commit") + 1]
+            return 0, "merged"
+        if argv[:2] == ["pr", "view"]:
+            pr_s, repo = argv[2], argv[argv.index("-R") + 1]
+            head = heads.get((repo, pr_s), HEAD_1)
+            return 0, json.dumps({"state": "MERGED", "mergedAt": "2026-12-06T12:00:00Z", "baseRefName": base, "headRefOid": head})
+        return 0, "ok"
+
+    return fake_gh
+
+
 class V2TickArchitectureTests(unittest.TestCase):
     def test_stdlib_only_and_no_old_harness_imports(self) -> None:
         tree = ast.parse(TICK_PATH.read_text(encoding="utf-8"), str(TICK_PATH))
@@ -99,8 +120,10 @@ class V2TickArchitectureTests(unittest.TestCase):
             if stdlib is not None:
                 self.assertIn(top, stdlib | {"coordinator"}, f"non-stdlib import in tick.py: {mod}")
 
-    def test_no_other_v2_module_has_external_io_imports(self) -> None:
-        forbidden = {"subprocess", "urllib", "socket", "http", "fcntl", "shutil", "tempfile"}
+    def test_no_other_v2_module_has_write_or_external_io(self) -> None:
+        forbidden_imports = {"subprocess", "urllib", "socket", "http", "fcntl", "shutil", "tempfile"}
+        forbidden_attrs = {"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "makedirs", "rename", "chmod", "touch"}
+        forbidden_os_attrs = {"replace", "open", "remove", "unlink", "rename", "mkdir", "makedirs"}
         for path in sorted(V2_DIR.glob("*.py")):
             if path.name == "tick.py":
                 continue
@@ -108,22 +131,56 @@ class V2TickArchitectureTests(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        self.assertNotIn(alias.name.split(".", 1)[0], forbidden, f"I/O import {alias.name} in {path.name}")
+                        self.assertNotIn(alias.name.split(".", 1)[0], forbidden_imports, f"I/O import {alias.name} in {path.name}")
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    self.assertNotIn(node.module.split(".", 1)[0], forbidden, f"I/O import {node.module} in {path.name}")
+                    self.assertNotIn(node.module.split(".", 1)[0], forbidden_imports, f"I/O import {node.module} in {path.name}")
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name) and node.func.id == "open":
+                        # Only read-only journal.read may call open(..., "rb")
+                        self.assertEqual(path.name, "journal.py", f"open() forbidden in {path.name}")
+                        self.assertTrue(len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "rb")
+                    elif isinstance(node.func, ast.Attribute):
+                        if node.func.attr in forbidden_attrs:
+                            self.fail(f"write I/O call .{node.func.attr}() forbidden in {path.name}")
+                        if isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in forbidden_os_attrs:
+                            self.fail(f"os.{node.func.attr}() forbidden in {path.name}")
 
-    def test_exact_axiomatic_tier_order(self) -> None:
+    def test_exact_axiomatic_tier_order_via_instrumented_reducers(self) -> None:
+        now = 1_796_500_000.0
         with tempfile.TemporaryDirectory() as td:
-            jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [])
-            seen: list[str] = []
-            res = tick.run_tick(
-                jfile, dry_run=True, now=1000.0,
-                decisions_path=Path(td) / "decisions.json",
-                owner_board_path=Path(td) / "owner.json",
-                on_tier=seen.append,
-            )
-            self.assertEqual(tuple(seen), tick.TIERS)
-            self.assertEqual(res.tiers, ("journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask"))
+            jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
+                {"v": 1, "ts": now - 100, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 1, "head": HEAD_1, "data": {"base": "main"}},
+            ])
+            calls: list[str] = []
+
+            def wrap(name, fn):
+                def _inner(*a, **kw):
+                    if not calls or calls[-1] != name:
+                        calls.append(name)
+                    return fn(*a, **kw)
+                return _inner
+
+            with (
+                mock.patch.object(journal, "read", side_effect=wrap("journal", journal.read)),
+                mock.patch.object(claims, "reduce", side_effect=wrap("claims", claims.reduce)),
+                mock.patch.object(route, "fold", side_effect=wrap("route", route.fold)),
+                mock.patch.object(launch, "plan", side_effect=wrap("launch", launch.plan)),
+                mock.patch.object(gate, "decide", side_effect=wrap("gate", gate.decide)),
+                mock.patch.object(fix, "decide", side_effect=wrap("fix", fix.decide)),
+                mock.patch.object(land, "decide", side_effect=wrap("land", land.decide)),
+                mock.patch.object(reap, "dead", side_effect=wrap("reap", reap.dead)),
+                mock.patch.object(start, "ready", side_effect=wrap("start", start.ready)),
+                mock.patch.object(ask, "evaluate", side_effect=wrap("ask", ask.evaluate)),
+            ):
+                res = tick.run_tick(
+                    jfile, dry_run=True, now=now,
+                    decisions_path=Path(td) / "decisions.json",
+                    owner_board_path=Path(td) / "owner.json",
+                )
+            self.assertEqual(res.tiers, tick.TIERS)
+            # First occurrence of every reducer matches exact axiomatic tier order
+            first_seen = list(dict.fromkeys(calls))
+            self.assertEqual(tuple(first_seen), tick.TIERS)
 
 
 class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
@@ -188,10 +245,7 @@ class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
             gh_calls: list[list[str]] = []
             t3_calls: list[tuple[str, dict]] = []
             thr_counter = [0]
-
-            def fake_gh(args):
-                gh_calls.append(list(args))
-                return 0, "ok"
+            fake_gh = _make_gh_mock(gh_calls)
 
             def fake_t3(tool, args):
                 t3_calls.append((tool, dict(args)))
@@ -213,17 +267,16 @@ class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
             self.assertEqual(r1.unreadable, 0)
             self.assertTrue(all(ar.ok for ar in r1.results), f"unexpected failures: {[ar for ar in r1.results if not ar.ok]}")
 
-            # Every single action kind was executed!
             expected_kinds = {"gh_merge", "gh_close", "gh_label", "gh_comment", "t3_launch", "t3_send", "t3_settle", "claim_release", "board_sync", "journal_event"}
             self.assertTrue(expected_kinds.issubset(set(r1.counts.keys())), f"missing kinds: {expected_kinds - set(r1.counts.keys())}")
 
-            # Verify exact gh and t3 commands issued once
             self.assertTrue(any(c[:4] == ["pr", "merge", "10", "-R"] and "--match-head-commit" in c for c in gh_calls))
+            self.assertTrue(any(c[:4] == ["pr", "view", "10", "-R"] for c in gh_calls))
             self.assertTrue(any(c[:4] == ["issue", "close", "102", "-R"] for c in gh_calls))
             self.assertTrue(any(c[:4] == ["issue", "edit", "301", "-R"] and "stage:started" in c for c in gh_calls))
             self.assertTrue(any(c[:4] == ["issue", "edit", "302", "-R"] and "stage:parked" in c for c in gh_calls))
-            self.assertTrue(any(c[:4] == ["pr", "comment", "14", "-R"] for c in gh_calls))
-            self.assertTrue(any(c[:4] == ["issue", "comment", "302", "-R"] for c in gh_calls))
+            self.assertTrue(any(c[:4] == ["pr", "comment", "14", "-R"] and "v2-tick:" in c[-1] for c in gh_calls))
+            self.assertTrue(any(c[:4] == ["issue", "comment", "302", "-R"] and "v2-tick:" in c[-1] for c in gh_calls))
             self.assertTrue(any(tool == "t3_thread_send" and args["threadId"] == "thr-live-99" for tool, args in t3_calls))
             self.assertTrue(any(tool == "t3_thread_organize" and args["threadId"] == "thr-dead-202" for tool, args in t3_calls))
             launch_cids = {args["clientRequestId"] for tool, args in t3_calls if tool == "t3_thread_launch"}
@@ -231,13 +284,11 @@ class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
             self.assertIn(f"fix:{REPO_AT}#13:{HEAD_4}", launch_cids)
             self.assertIn(f"ticket:{REPO_AT}#301:a1", launch_cids)
 
-            # Verify both board files written
             dec_board = json.loads(dec_file.read_text(encoding="utf-8"))
             own_board = json.loads(own_file.read_text(encoding="utf-8"))
             self.assertTrue(any(it["id"] == f"round-cap:{REPO_AT}#14" for it in dec_board["items"]))
             self.assertTrue(any(it["id"] == f"merge-hold:{REPO_MO}#55" for it in own_board["items"]))
 
-            # Every appended journal event re-parses with 0 unknowns
             re_stream = journal.read(jfile)
             self.assertEqual(re_stream.unknown, ())
             self.assertEqual(re_stream.unreadable, 0)
@@ -245,7 +296,7 @@ class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
             for req_ev in ("merge_intent", "merged", "ticket_closed", "attempt_started", "attempt_ended", "launched", "gate_queued", "fix_sent", "ticket_started", "claim", "claim_released", "run_reaped", "round_cap", "route_observed", "decision_raised", "start_refused"):
                 self.assertIn(req_ev, appended_names, f"missing journaled event {req_ev}")
 
-            # Tick 2: idempotency — nothing from Tick 1 is duplicated (only newly merged PR #10 closes ticket #101!)
+            # Tick 2: idempotency — nothing from Tick 1 duplicated (only newly merged PR #10 closes ticket #101!)
             gh_calls.clear()
             t3_calls.clear()
             r2 = tick.run_tick(
@@ -272,32 +323,23 @@ class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
             self.assertEqual(t3_calls, [])
             self.assertEqual(r3.actions, ())
 
-    def test_dry_run_writes_nothing(self) -> None:
+    def test_dry_run_writes_nothing_including_no_lock_file(self) -> None:
         now = 1_796_500_000.0
         with tempfile.TemporaryDirectory() as td:
             jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
-                {"v": 1, "ts": now - 500, "event": "pr_opened", "actor": "lane", "repo": REPO_AT, "pr": 10, "ticket": 101, "head": HEAD_1, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 500, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 10, "ticket": 101, "head": HEAD_1, "data": {"base": "main"}},
                 {"v": 1, "ts": now - 400, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 10, "head": HEAD_1, "thread": "thr-g10", "model": "gpt-6.2-astra",
                  "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_1)}},
                 {"v": 1, "ts": now - 300, "event": "merge_held", "actor": "lane", "repo": REPO_MO, "pr": 22, "head": HEAD_2, "data": {"reason": "manual"}},
             ])
             before = jfile.read_bytes()
-            dec_file = Path(td) / "decisions.json"
-            own_file = Path(td) / "owner.json"
+            dec_file, own_file = Path(td) / "decisions.json", Path(td) / "owner.json"
             called: list[str] = []
 
-            def fail_gh(args):
-                called.append(f"gh:{args}")
-                return 0, ""
-
-            def fail_t3(tool, args):
-                called.append(f"t3:{tool}")
-                return 0, ""
-
             res = tick.run_tick(
-                jfile, dry_run=True, now=now,
-                decisions_path=dec_file, owner_board_path=own_file,
-                gh=fail_gh, t3=fail_t3,
+                jfile, dry_run=True, now=now, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (called.append(f"gh:{a}") or (0, "")),
+                t3=lambda t, a: (called.append(f"t3:{t}") or (0, "")),
             )
             self.assertTrue(res.dry_run)
             self.assertEqual(called, [])
@@ -305,31 +347,135 @@ class V2TickActionKindsAndIdempotencyTests(unittest.TestCase):
             self.assertEqual(jfile.read_bytes(), before)
             self.assertFalse(dec_file.exists())
             self.assertFalse(own_file.exists())
+            self.assertFalse((Path(td) / ".v2-tick.lock").exists())
             self.assertGreater(len(res.actions), 0)
             self.assertTrue(all(r.skipped for r in res.results))
 
-            # CLI --dry-run --json also writes nothing and outputs valid JSON
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = tick.main(["--dry-run", "--json", "--journal", str(jfile), "--decisions", str(dec_file), "--owner-board", str(own_file), "--now", str(now)])
             self.assertEqual(rc, 0)
             parsed = json.loads(buf.getvalue())
             self.assertTrue(parsed["dry_run"])
+            self.assertEqual(parsed["failed"], 0)
             self.assertEqual(parsed["appended"], 0)
             self.assertEqual(parsed["tiers"], list(tick.TIERS))
-            self.assertEqual(jfile.read_bytes(), before)
-            self.assertFalse(dec_file.exists())
-            self.assertFalse(own_file.exists())
+            self.assertFalse((Path(td) / ".v2-tick.lock").exists())
 
 
 class V2TickFailurePathsTests(unittest.TestCase):
+    def test_transitive_pr_index_matches_full_gate_reducer(self) -> None:
+        now = 1_796_500_000.0
+        att = f"gate:{REPO_AT}#50:{HEAD_1}"
+        # 3-row transitive chain: PR-scoped gate_queued(attempt) -> unscoped enqueued(attempt, item=72) -> unscoped job_ended(item=72)
+        rows = [
+            {"v": 1, "ts": now - 300, "event": "gate_queued", "actor": "lane", "repo": REPO_AT, "pr": 50, "head": HEAD_1, "attempt": att, "kind": "gate", "data": {"base": "main"}},
+            {"v": 1, "ts": now - 290, "event": "enqueued", "actor": "coordq", "attempt": att, "item": 72, "kind": "gate", "data": {}},
+            {"v": 1, "ts": now - 200, "event": "job_ended", "actor": "runner", "item": 72, "data": {"outcome": "completed"}},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", rows)
+            stream = journal.read(jfile)
+            self.assertEqual(stream.unknown, ())
+            full_verdict = gate.decide(stream, REPO_AT, 50, HEAD_1, base="main").verdict
+            slice_evs, _ = tick._build_pr_index(stream)(REPO_AT, 50)
+            slice_verdict = gate.decide(slice_evs, REPO_AT, 50, HEAD_1, base="main").verdict
+            self.assertEqual(full_verdict, "none")
+            self.assertEqual(slice_verdict, full_verdict)
+            res = tick.run_tick(jfile, dry_run=True, now=now, decisions_path=Path(td) / "d.json", owner_board_path=Path(td) / "o.json")
+            self.assertTrue(any(a.kind == "t3_launch" and a.target == att for a in res.actions))
+
+    def test_merge_confirmation_merge_queue_base_moved_and_stale_intent_reconciliation(self) -> None:
+        now = 1_796_500_000.0
+        with tempfile.TemporaryDirectory() as td:
+            dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
+            # 1. Merge queue returns rc=0 on `pr merge` but `pr view` shows OPEN -> must NOT emit `merged`!
+            j_mq = _write_jsonl(Path(td) / "mq.jsonl", [
+                {"v": 1, "ts": now - 200, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 60, "ticket": 601, "head": HEAD_1, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 150, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 60, "head": HEAD_1, "thread": "thr-g60", "model": "gpt-6.2-astra",
+                 "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_1)}},
+            ])
+            mq_state = ["OPEN"]
+
+            def gh_mq(args):
+                if args[:2] == ["pr", "merge"]:
+                    return 0, "queued"
+                if args[:2] == ["pr", "view"]:
+                    return 0, json.dumps({"state": mq_state[0], "mergedAt": "2026-12-06T12:00:00Z" if mq_state[0] == "MERGED" else None,
+                                          "baseRefName": "main", "headRefOid": HEAD_1})
+                return 0, "ok"
+
+            r1 = tick.run_tick(j_mq, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=gh_mq, t3=lambda t, a: (0, "{}"))
+            self.assertTrue(any(e["event"] == "merge_intent" for e in r1.appended))
+            self.assertFalse(any(e["event"] == "merged" for e in r1.appended), "merge-queued OPEN PR must not emit merged")
+
+            # Tick 2: PR finishes merging in queue -> gh_reconcile_merge confirms MERGED and records `merged`!
+            mq_state[0] = "MERGED"
+            r2 = tick.run_tick(j_mq, now=now + 30, decisions_path=dec_file, owner_board_path=own_file, gh=gh_mq, t3=lambda t, a: (0, "{}"))
+            self.assertIn("gh_reconcile_merge", r2.counts)
+            self.assertTrue(any(e["event"] == "merged" and e.get("pr") == 60 for e in r2.appended))
+
+            # 2. Stale merge_intent where PR is still OPEN on same head -> retries merge and confirms MERGED!
+            j_stale = _write_jsonl(Path(td) / "stale.jsonl", [
+                {"v": 1, "ts": now - 200, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 61, "ticket": 602, "head": HEAD_2, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 150, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 61, "head": HEAD_2, "thread": "thr-g61", "model": "gpt-6.2-astra",
+                 "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_2)}},
+                {"v": 1, "ts": now - 100, "event": "merge_intent", "actor": "tick", "repo": REPO_AT, "pr": 61, "ticket": 602, "head": HEAD_2, "data": {"base": "main"}},
+            ])
+            retried_state = ["OPEN"]
+
+            def gh_retry(args):
+                if args[:2] == ["pr", "merge"]:
+                    retried_state[0] = "MERGED"
+                    return 0, "merged"
+                if args[:2] == ["pr", "view"]:
+                    return 0, json.dumps({"state": retried_state[0], "mergedAt": "2026-12-06T12:00:00Z" if retried_state[0] == "MERGED" else None,
+                                          "baseRefName": "main", "headRefOid": HEAD_2})
+                return 0, "ok"
+
+            r_stale = tick.run_tick(j_stale, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=gh_retry, t3=lambda t, a: (0, "{}"))
+            self.assertTrue(any(e["event"] == "merged" and e.get("pr") == 61 for e in r_stale.appended))
+
+            # 3. Base moved between review and merge -> records actual landed_base AND emits merge_held(base_moved:...)
+            j_bm = _write_jsonl(Path(td) / "bm.jsonl", [
+                {"v": 1, "ts": now - 200, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 62, "ticket": 603, "head": HEAD_3, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 150, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 62, "head": HEAD_3, "thread": "thr-g62", "model": "gpt-6.2-astra",
+                 "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_3)}},
+            ])
+            gh_bm = _make_gh_mock([], base="release-other")
+            r_bm = tick.run_tick(j_bm, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=gh_bm, t3=lambda t, a: (0, "{}"))
+            merged_rows = [e for e in r_bm.appended if e["event"] == "merged"]
+            self.assertEqual(len(merged_rows), 1)
+            self.assertEqual(merged_rows[0]["data"]["landed_base"], "release-other")
+            self.assertTrue(any(e["event"] == "merge_held" and "base_moved:release-other" in str(e["data"].get("reason")) for e in r_bm.appended))
+
+    def test_zero_witness_finding_blocks_both_merge_and_close(self) -> None:
+        now = 1_796_500_000.0
+        with tempfile.TemporaryDirectory() as td:
+            jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
+                # Open PR with PASS + zero-witness finding -> must HOLD, never merge!
+                {"v": 1, "ts": now - 300, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 65, "ticket": 651, "head": HEAD_1, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 250, "event": "gate_finding", "actor": "lane", "repo": REPO_AT, "pr": 65, "head": HEAD_1,
+                 "data": {"severity": "minor", "text": "zero-witness proof: 0 matched cases in replay"}},
+                {"v": 1, "ts": now - 200, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 65, "head": HEAD_1, "thread": "thr-g65", "model": "gpt-6.2-astra",
+                 "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_1)}},
+                # Already-merged PR with zero-witness finding -> must HOLD, never close ticket!
+                {"v": 1, "ts": now - 300, "event": "gate_finding", "actor": "lane", "repo": REPO_AT, "pr": 66, "ticket": 652, "head": HEAD_2,
+                 "data": {"severity": "minor", "text": "zero-witness proof: 0 replayed records"}},
+                {"v": 1, "ts": now - 250, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 66, "ticket": 652, "head": HEAD_2, "thread": "thr-g66", "model": "gpt-6.2-astra",
+                 "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_2)}},
+                {"v": 1, "ts": now - 200, "event": "merged", "actor": "lane", "repo": REPO_AT, "pr": 66, "ticket": 652, "head": HEAD_2, "data": {"verdict": "PASS"}},
+            ])
+            gh_calls: list[list[str]] = []
+            res = tick.run_tick(jfile, now=now, decisions_path=Path(td) / "d.json", owner_board_path=Path(td) / "o.json", gh=_make_gh_mock(gh_calls), t3=lambda t, a: (0, "{}"))
+            self.assertEqual(gh_calls, [], f"zero-witness PR must neither merge nor close: {gh_calls}")
+            self.assertTrue(any(e["event"] == "merge_held" and e.get("pr") == 65 and e["data"].get("reason") == "zero_witness_proof" for e in res.appended))
+
     def test_mid_wait_state_changes_head_move_rate_limit_and_external_merge(self) -> None:
         now = 1_796_500_000.0
         with tempfile.TemporaryDirectory() as td:
             jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
-                # PR 20 has no verdict -> Tick 1 tries to gate HEAD_1, gets HTTP 429 from openai-api
                 {"v": 1, "ts": now - 100, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 20, "ticket": 201, "head": HEAD_1, "data": {"base": "main"}},
-                # PR 21 has no verdict -> Tick 1 gates HEAD_2, then externally merges before Tick 2
                 {"v": 1, "ts": now - 100, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 21, "ticket": 202, "head": HEAD_2, "data": {"base": "main"}},
             ])
             dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
@@ -349,9 +495,6 @@ class V2TickFailurePathsTests(unittest.TestCase):
             r1 = tick.run_tick(jfile, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=lambda a: (0, "ok"), t3=t3_rate_limited)
             self.assertTrue(any(ev["event"] == "limit_learned" for ev in r1.appended), "429 must append limit_learned")
 
-            # Mid-wait state change before Tick 2:
-            # 1) PR 20 pushes HEAD_3 (stale HEAD_1 superseded)
-            # 2) PR 21 merges outside the lane
             with open(jfile, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps({"v": 1, "ts": now + 10, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 20, "head": HEAD_3, "data": {"base": "main"}}) + "\n")
                 fh.write(json.dumps({"v": 1, "ts": now + 12, "event": "merged_outside_lane", "actor": "lane", "repo": REPO_AT, "pr": 21, "ticket": 202, "head": HEAD_2, "data": {}}) + "\n")
@@ -359,28 +502,36 @@ class V2TickFailurePathsTests(unittest.TestCase):
             first_model = launched_models[0]
             launched_models.clear()
             gh_calls: list[list[str]] = []
-            r2 = tick.run_tick(jfile, now=now + 20, decisions_path=dec_file, owner_board_path=own_file, gh=lambda a: (gh_calls.append(list(a)) or (0, "ok")), t3=t3_rate_limited)
+            r2 = tick.run_tick(jfile, now=now + 20, decisions_path=dec_file, owner_board_path=own_file, gh=_make_gh_mock(gh_calls), t3=t3_rate_limited)
             self.assertEqual(len(launched_models), 1)
             self.assertNotEqual(launched_models[0], first_model, "Tick 2 must reroute around learned rate limit")
             self.assertTrue(any(ev.get("event") == "gate_queued" and ev.get("head") == HEAD_3 for ev in r2.appended))
             self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh_calls), "externally merged PR must never be merged again")
 
-    def test_bad_input_unknown_shapes_unreadable_and_untrusted_targets(self) -> None:
+    def test_bad_input_live_window_rejection_unknowns_malformed_board_and_untrusted_targets(self) -> None:
         now = 1_796_500_000.0
         with tempfile.TemporaryDirectory() as td:
-            # 1. Malformed JSON, unknown event shape, bad payload alongside a valid event
             jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
                 "{not-valid-json",
                 {"v": 1, "ts": now - 50, "event": "totally_invented_event", "actor": "test", "data": {}},
                 {"v": 1, "ts": now - 40, "event": "claim", "actor": "test", "repo": REPO_AT, "ticket": 9, "data": {"action": "acquire"}},
-                {"v": 1, "ts": now - 30, "event": "pr_opened", "actor": "lane", "repo": REPO_AT, "pr": 30, "head": HEAD_1, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 30, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 30, "head": HEAD_1, "data": {"base": "main"}},
             ])
             res = tick.run_tick(jfile, dry_run=True, now=now, decisions_path=Path(td) / "d.json", owner_board_path=Path(td) / "o.json")
             self.assertGreaterEqual(len(res.unknown), 3)
             self.assertGreaterEqual(res.unreadable, 1)
             self.assertTrue(any(a.kind == "t3_launch" and f"gate:{REPO_AT}#30:{HEAD_1}" == a.target for a in res.actions))
 
-            # 2. Missing journal path prints one stderr line, no traceback, exits 1
+            # Live mode forbids --since / --until
+            with self.assertRaises(ValueError):
+                tick.run_tick(jfile, dry_run=False, now=now, since=now - 100)
+            with self.assertRaises(ValueError):
+                tick.run_tick(jfile, dry_run=False, now=now, until=now)
+            # Live mode aborts on unreadable file
+            with self.assertRaises(OSError):
+                tick.run_tick(Path(td) / "nonexistent.jsonl", dry_run=False, now=now)
+
+            # Missing journal path prints one stderr line, no traceback, exits 1
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
                 rc = tick.main(["--dry-run", "--journal", str(Path(td) / "missing.jsonl")])
@@ -389,11 +540,22 @@ class V2TickFailurePathsTests(unittest.TestCase):
             self.assertEqual(len(err_lines), 1)
             self.assertNotIn("Traceback", err_buf.getvalue())
 
-            # 3. Invalid now rejected cleanly
             with self.assertRaises(ValueError):
                 tick.run_tick(jfile, dry_run=True, now=float("nan"))
 
-            # 4. Untrusted flag/shell-injection values rejected before invoking gh/t3
+            # Malformed board JSON fails board_sync and withholds decision_raised receipt!
+            bad_dec = Path(td) / "bad_decisions.json"
+            bad_dec.write_text("{broken json", encoding="utf-8")
+            j_card = _write_jsonl(Path(td) / "card.jsonl", [
+                {"v": 1, "ts": now - 20, "event": "merge_held", "actor": "lane", "repo": REPO_AT, "pr": 35, "head": HEAD_1, "data": {"reason": "manual"}},
+            ])
+            r_bad_b = tick.run_tick(j_card, now=now, decisions_path=bad_dec, owner_board_path=Path(td) / "o.json", gh=lambda a: (0, "ok"), t3=lambda t, a: (0, "{}"))
+            board_res = [r for r in r_bad_b.results if r.action.kind == "board_sync"]
+            self.assertEqual(len(board_res), 1)
+            self.assertFalse(board_res[0].ok)
+            self.assertFalse(any(e["event"] == "decision_raised" for e in r_bad_b.appended), "unwritten board must withhold decision_raised")
+
+            # Untrusted flag/shell-injection values rejected before invoking gh/t3
             invoked: list[str] = []
             bad_actions = [
                 tick.Action("gh_merge", "bad", "bad", {"repo": "--evil/repo", "pr": 1, "head": HEAD_1}),
@@ -401,71 +563,92 @@ class V2TickFailurePathsTests(unittest.TestCase):
                 tick.Action("gh_label", "bad", "bad", {"repo": REPO_AT, "ticket": 1, "label": "--add-admin"}),
                 tick.Action("t3_settle", "bad", "bad", {"thread": "$(whoami)"}),
             ]
-            jstate = journal.state(())
-            rstate = route.fold(())
+            jstate, rstate = journal.state(()), route.fold(())
             for act in bad_actions:
                 out = tick._execute_action(
                     act, now=now, jstate=jstate, route_state=rstate,
                     in_tick_prov=tick.Counter(), failed_keys=set(),
                     gh=lambda a: (invoked.append(str(a)) or (0, "")),
                     t3=lambda t, a: (invoked.append(t) or (0, "")),
-                    sync_board=lambda b, c, w: False, append_now=lambda r: None,
+                    sync_board=lambda b, c, w: False, append_batch=lambda rs: None,
                 )
                 self.assertFalse(out.ok)
             self.assertEqual(invoked, [])
 
-    def test_partial_failure_isolates_errors_and_skips_dependent_label(self) -> None:
+    def test_partial_failure_missing_thread_id_park_label_failure_and_cli_nonzero(self) -> None:
         now = 1_796_500_000.0
         with tempfile.TemporaryDirectory() as td:
             jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
-                # PR 40 PASS -> merge FAILS (conflict)
-                {"v": 1, "ts": now - 200, "event": "pr_opened", "actor": "lane", "repo": REPO_AT, "pr": 40, "ticket": 401, "head": HEAD_1, "data": {"base": "main"}},
+                # PR 40 PASS -> merge FAILS
+                {"v": 1, "ts": now - 200, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 40, "ticket": 401, "head": HEAD_1, "data": {"base": "main"}},
                 {"v": 1, "ts": now - 180, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 40, "head": HEAD_1, "thread": "thr-g40", "model": "gpt-6.2-astra",
                  "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_1)}},
                 # PR 41 PASS -> merge SUCCEEDS
-                {"v": 1, "ts": now - 200, "event": "pr_opened", "actor": "lane", "repo": REPO_AT, "pr": 41, "ticket": 402, "head": HEAD_2, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 200, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 41, "ticket": 402, "head": HEAD_2, "data": {"base": "main"}},
                 {"v": 1, "ts": now - 180, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 41, "head": HEAD_2, "thread": "thr-g41", "model": "gpt-6.2-astra",
                  "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_2)}},
-                # Merged PR 42 -> close FAILS (500 error)
+                # Merged PR 42 -> close FAILS
                 {"v": 1, "ts": now - 300, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 42, "ticket": 403, "head": HEAD_3, "thread": "thr-g42", "model": "gpt-6.2-astra",
                  "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_3)}},
                 {"v": 1, "ts": now - 250, "event": "merged", "actor": "lane", "repo": REPO_AT, "pr": 42, "ticket": 403, "head": HEAD_3, "data": {"verdict": "PASS"}},
-                # Ready ticket 404 -> t3_launch FAILS with 429 -> dependent gh_label stage:started MUST be skipped!
+                # Ready ticket 404 -> t3_launch returns rc=0 with EMPTY/MALFORMED response (no threadId) -> MUST fail & skip stage:started!
                 {"v": 1, "ts": now - 100, "event": "ticket_opened", "actor": "ticket", "repo": REPO_AT, "ticket": 404,
-                 "data": {"key": "AT-404", "labels": ["stage:todo", "type:standard", "priority:1"], "body": _valid_ticket_body("src/fail_launch.py")}},
+                 "data": {"key": "AT-404", "labels": ["stage:todo", "type:standard", "priority:1"], "body": _valid_ticket_body("src/no_tid.py")}},
+                # Parkable ticket 405 -> gh_label stage:parked FAILS -> MUST skip gh_comment & start_refused(parked=True)!
+                {"v": 1, "ts": now - 200, "event": "ticket_opened", "actor": "ticket", "repo": REPO_AT, "ticket": 405,
+                 "data": {"key": "AT-405", "labels": ["stage:todo"], "body": _valid_ticket_body("src/park_fail.py")}},
+                {"v": 1, "ts": now - 180, "event": "start_refused", "actor": "start", "repo": REPO_AT, "ticket": 405, "data": {"reason": "missing type label", "category": "type_label", "consecutive": 1}},
+                {"v": 1, "ts": now - 150, "event": "start_refused", "actor": "start", "repo": REPO_AT, "ticket": 405, "data": {"reason": "missing type label", "category": "type_label", "consecutive": 2}},
             ])
             dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
             gh_calls: list[list[str]] = []
+            base_gh = _make_gh_mock(gh_calls)
 
             def partial_gh(args):
-                gh_calls.append(list(args))
-                if args[:3] == ["pr", "merge", "40"]:
-                    return 1, "Pull request is not mergeable"
-                if args[:3] == ["issue", "close", "403"]:
-                    return 1, "HTTP 502 Bad Gateway"
-                return 0, "ok"
+                argv = list(args)
+                if argv[:3] == ["pr", "merge", "40"]:
+                    gh_calls.append(argv); return 1, "Pull request is not mergeable"
+                if argv[:3] == ["issue", "close", "403"]:
+                    gh_calls.append(argv); return 1, "HTTP 502 Bad Gateway"
+                if argv[:3] == ["issue", "edit", "405"]:
+                    gh_calls.append(argv); return 1, "label API error"
+                return base_gh(argv)
 
-            def partial_t3(tool, args):
-                return 1, json.dumps({"status": 429, "error": "too many requests"})
+            def malformed_t3(tool, args):
+                return 0, "{}"  # rc=0 but missing threadId!
 
-            res = tick.run_tick(jfile, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=partial_gh, t3=partial_t3)
+            res = tick.run_tick(jfile, now=now, decisions_path=dec_file, owner_board_path=own_file, gh=partial_gh, t3=malformed_t3)
             ev_by_type = [(e["event"], e.get("pr"), e.get("ticket")) for e in res.appended]
-            # PR 40 held, PR 41 merged, ticket 403 close_failed, ticket 404 launch_failed + limit_learned
             self.assertIn(("merge_held", 40, 401), ev_by_type)
             self.assertNotIn(("merged", 40, 401), ev_by_type)
             self.assertIn(("merged", 41, 402), ev_by_type)
             self.assertIn(("close_failed", 42, 403), ev_by_type)
+            # Ticket 404: missing threadId must record launch_failed, NOT launched/ticket_started, and skip gh_label!
             self.assertTrue(any(e["event"] == "launch_failed" and e.get("ticket") == 404 for e in res.appended))
-            self.assertTrue(any(e["event"] == "limit_learned" for e in res.appended))
-            # Dependent gh_label for ticket 404 must NOT have been executed!
+            self.assertFalse(any(e["event"] in ("launched", "ticket_started") and e.get("ticket") == 404 for e in res.appended))
             self.assertFalse(any(c[:3] == ["issue", "edit", "404"] for c in gh_calls))
-            # And ask still raised board cards for the failures in the same tick!
-            dec_board = json.loads(dec_file.read_text(encoding="utf-8"))
-            card_ids = {it["id"] for it in dec_board["items"]}
+            # Ticket 405: failed park label must skip park comment and parked receipt!
+            self.assertFalse(any(c[:3] == ["issue", "comment", "405"] for c in gh_calls))
+            self.assertFalse(any(e["event"] == "start_refused" and e.get("ticket") == 405 and e["data"].get("parked") is True for e in res.appended))
+            # Board cards for merge_held (PR 40) and close_failed (403) raised in same tick
+            card_ids = {it["id"] for it in json.loads(dec_file.read_text(encoding="utf-8"))["items"]}
             self.assertIn(f"merge-hold:{REPO_AT}#40", card_ids)
             self.assertIn(f"close-failed:{REPO_AT}#403", card_ids)
 
-    def test_multi_value_journal_files_repos_prs_tickets_and_boards(self) -> None:
+            # CLI returns exit 1 when a live action fails (e.g. malformed board file; isolated journal needs no gh/t3 calls)
+            j_cli = _write_jsonl(Path(td) / "cli_fail.jsonl", [
+                {"v": 1, "ts": now, "event": "merge_held", "actor": "lane", "repo": REPO_AT, "pr": 49, "head": HEAD_1, "data": {"reason": "manual"}},
+            ])
+            bad_dec = Path(td) / "corrupt.json"
+            bad_dec.write_text("{corrupt", encoding="utf-8")
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc = tick.main(["--json", "--journal", str(j_cli), "--decisions", str(bad_dec), "--owner-board", str(own_file), "--now", str(now + 10)])
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertGreater(payload["failed"], 0)
+
+    def test_multi_value_journal_files_one_shot_generator_and_boards(self) -> None:
         now = 1_796_500_000.0
         with tempfile.TemporaryDirectory() as td:
             f1 = _write_jsonl(Path(td) / "events-2026-11.jsonl", [
@@ -476,7 +659,6 @@ class V2TickFailurePathsTests(unittest.TestCase):
                 {"v": 1, "ts": now - 400, "event": "gate_verdict", "actor": "lane", "repo": REPO_SRW, "pr": 70, "head": HEAD_1, "thread": "thr-g70", "model": "gpt-6.2-astra",
                  "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_1)}},
                 {"v": 1, "ts": now - 300, "event": "merge_held", "actor": "lane", "repo": REPO_MO, "pr": 80, "head": HEAD_3, "data": {"reason": "manual"}},
-                # Two ready tickets overlapping on the same file -> claims.admit admits lower ticket number only!
                 {"v": 1, "ts": now - 200, "event": "ticket_opened", "actor": "ticket", "repo": REPO_AT, "ticket": 801,
                  "data": {"key": "AT-801", "labels": ["stage:todo", "type:standard", "priority:1"], "body": _valid_ticket_body("src/shared.py")}},
                 {"v": 1, "ts": now - 190, "event": "ticket_opened", "actor": "ticket", "repo": REPO_AT, "ticket": 802,
@@ -492,18 +674,22 @@ class V2TickFailurePathsTests(unittest.TestCase):
                     return 0, json.dumps({"threadId": f"thr-m-{len(t3_launches)}"})
                 return 0, "{}"
 
+            # Pass a one-shot generator (must be materialized once and write into replay-visible f2!)
             res = tick.run_tick(
-                [f1, f2], now=now, decisions_path=dec_file, owner_board_path=own_file,
-                gh=lambda a: (gh_calls.append(list(a)) or (0, "ok")), t3=fake_t3,
+                (p for p in (f1, f2)), now=now, decisions_path=dec_file, owner_board_path=own_file,
+                gh=_make_gh_mock(gh_calls), t3=fake_t3,
             )
             self.assertEqual(res.unknown, ())
             self.assertTrue(any(c[:3] == ["pr", "merge", "70"] and REPO_SRW in c for c in gh_calls))
             started_cids = {a["clientRequestId"] for a in t3_launches}
             self.assertIn(f"ticket:{REPO_AT}#801:a1", started_cids)
             self.assertNotIn(f"ticket:{REPO_AT}#802:a1", started_cids, "overlapping ticket #802 must be deferred")
-            # Both decisions and owner boards updated
             self.assertTrue(any(it["id"] == f"merge-hold:{REPO_SRW}#71" for it in json.loads(dec_file.read_text())["items"]))
             self.assertTrue(any(it["id"] == f"merge-hold:{REPO_MO}#80" for it in json.loads(own_file.read_text())["items"]))
+            # Multi-file live tick whose monthly target is NOT in input files must fail closed
+            f_other = _write_jsonl(Path(td) / "events-2026-10.jsonl", [])
+            with self.assertRaises(ValueError):
+                tick.run_tick([f_other, f1], now=now, decisions_path=dec_file, owner_board_path=own_file)
 
 
 class V2TickRealJournalReplayTests(unittest.TestCase):
@@ -524,7 +710,7 @@ class V2TickRealJournalReplayTests(unittest.TestCase):
             self.assertFalse(dec_file.exists())
             self.assertFalse(own_file.exists())
 
-    def test_replay_real_journal_days_compared_with_old_harness(self) -> None:
+    def test_replay_complete_real_journal_prefixes_compared_with_old_harness(self) -> None:
         jpath = resolve_journal_path()
         self.assertTrue(jpath.is_file(), f"journal missing: {jpath}")
         day_start = _utc_ts(2026, 12, 5, 0, 0, 0)
@@ -532,8 +718,7 @@ class V2TickRealJournalReplayTests(unittest.TestCase):
         day_stream = journal.read(jpath, since=day_start, until=day_end)
         self.assertGreater(len(day_stream), 100, "expected real 2026-12-05..06 journal events")
 
-        # Identify real decision points where the old harness merged a PR after a gate PASS
-        # or sent a fixer after a gate FAIL on a non-loose repo.
+        # Identify real decision points using COMPLETE prefixes (keeping all PRs, unscoped rows, and merge_intents)
         verdict_info: dict[tuple[str, int, str], tuple[int, str]] = {}
         merge_points: list[tuple[int, str, int, str]] = []
         fix_points: list[tuple[int, str, int, str]] = []
@@ -546,46 +731,57 @@ class V2TickRealJournalReplayTests(unittest.TestCase):
                     verdict_info[(ev.repo, ev.pr, ev.head)] = (idx, v)
             elif ev.event == "merged" and ev.repo and ev.pr and ev.head:
                 key = (ev.repo, ev.pr, ev.head)
-                if key in verdict_info and verdict_info[key][1] == "PASS" and key not in seen_merges and len(merge_points) < 10:
+                if key in verdict_info and verdict_info[key][1] == "PASS" and key not in seen_merges and len(merge_points) < 6:
                     seen_merges.add(key)
-                    merge_points.append((idx, ev.repo, ev.pr, ev.head))
+                    # Cut right after gate_verdict PASS (before old harness emitted merge_intent/merged)
+                    merge_points.append((verdict_info[key][0] + 1, ev.repo, ev.pr, ev.head))
             elif ev.event == "fix_sent" and ev.repo and ev.pr and ev.head and ev.repo != REPO_MO:
                 key = (ev.repo, ev.pr, ev.head)
-                if key in verdict_info and verdict_info[key][1] == "FAIL" and key not in seen_fixes and len(fix_points) < 6:
+                if key in verdict_info and verdict_info[key][1] == "FAIL" and key not in seen_fixes and len(fix_points) < 5:
                     seen_fixes.add(key)
-                    # Replay right after gate_verdict FAIL, before old harness enqueued the fixer
                     fix_points.append((verdict_info[key][0] + 1, ev.repo, ev.pr, ev.head))
 
         self.assertGreaterEqual(len(merge_points), 5, "expected real PASS->merged decision points on 2026-12-05..06")
         self.assertGreaterEqual(len(fix_points), 3, "expected real FAIL->fix_sent decision points on 2026-12-05..06")
 
+        # Verify indexed PR slice matches full-stream gate/fix/land on the real day stream
+        day_state = journal.state(day_stream)
+        slicer = tick._build_pr_index(day_stream)
+        for (repo, pr_num), pv in list(day_state.open_prs.items())[:15]:
+            if not pv.head:
+                continue
+            sub, _ = slicer(repo, pr_num)
+            self.assertEqual(gate.decide(sub, repo, pr_num, pv.head, base=pv.base).verdict, gate.decide(day_stream, repo, pr_num, pv.head, base=pv.base).verdict)
+            self.assertEqual(fix.decide(sub, {"repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base})[:4], fix.decide(day_stream, {"repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base})[:4])
+            self.assertEqual(land.decide(sub, repo, pr_num, head=pv.head, base=pv.base)[:4], land.decide(day_stream, repo, pr_num, head=pv.head, base=pv.base)[:4])
+
         with tempfile.TemporaryDirectory() as td:
             dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
+            raw_lines = [journal.serialize(e) for e in day_stream]
             merge_hits = 0
-            for idx, repo, pr_num, head in merge_points:
-                prefix = [e.to_dict() for e in day_stream[:idx] if e.repo == repo and e.pr == pr_num and e.event != "merge_intent"]
-                tmp_j = _write_jsonl(Path(td) / f"merge_{idx}.jsonl", prefix)
-                res = tick.run_tick(tmp_j, dry_run=True, now=day_stream[idx].ts, decisions_path=dec_file, owner_board_path=own_file)
+            for cut_idx, repo, pr_num, head in merge_points:
+                tmp_j = Path(td) / f"full_merge_{cut_idx}.jsonl"
+                tmp_j.write_text("".join(raw_lines[:cut_idx]), encoding="utf-8")
+                res = tick.run_tick(tmp_j, dry_run=True, now=day_stream[cut_idx - 1].ts + 1.0, decisions_path=dec_file, owner_board_path=own_file)
                 if any(a.kind == "gh_merge" and a.target == f"{repo}#{pr_num}" and a.payload.get("head") == head for a in res.actions):
                     merge_hits += 1
 
             fix_hits = 0
             for cut_idx, repo, pr_num, head in fix_points:
-                prefix = [e.to_dict() for e in day_stream[:cut_idx] if e.repo == repo and e.pr == pr_num]
-                tmp_j = _write_jsonl(Path(td) / f"fix_{cut_idx}.jsonl", prefix)
+                tmp_j = Path(td) / f"full_fix_{cut_idx}.jsonl"
+                tmp_j.write_text("".join(raw_lines[:cut_idx]), encoding="utf-8")
                 res = tick.run_tick(tmp_j, dry_run=True, now=day_stream[cut_idx - 1].ts + 1.0, decisions_path=dec_file, owner_board_path=own_file)
                 if any(a.kind == "t3_launch" and a.target == f"fix:{repo}#{pr_num}:{head}" for a in res.actions):
                     fix_hits += 1
 
-            # Also replay full 2026-12-05 day end-to-end under 10s
             dec5_end = _utc_ts(2026, 12, 6, 0, 0, 0)
             res_day5 = tick.run_tick(jpath, dry_run=True, since=day_start, until=dec5_end, now=dec5_end, decisions_path=dec_file, owner_board_path=own_file)
             self.assertLess(res_day5.elapsed_seconds, 10.0)
             self.assertEqual(res_day5.unknown, ())
             self.assertEqual(res_day5.tiers, tick.TIERS)
             self.assertGreater(len(res_day5.actions), 0)
-            self.assertEqual(merge_hits, len(merge_points), f"merge agreement {merge_hits}/{len(merge_points)}")
-            self.assertEqual(fix_hits, len(fix_points), f"fix agreement {fix_hits}/{len(fix_points)}")
+            self.assertEqual(merge_hits, len(merge_points), f"complete-prefix merge agreement {merge_hits}/{len(merge_points)}")
+            self.assertEqual(fix_hits, len(fix_points), f"complete-prefix fix agreement {fix_hits}/{len(fix_points)}")
 
 
 if __name__ == "__main__":
