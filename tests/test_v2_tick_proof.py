@@ -781,6 +781,41 @@ class V2TickFailurePathsTests(unittest.TestCase):
             self.assertEqual(e2e_calls, [])
             self.assertEqual(r2.actions, ())
 
+        # 5. Missing/unrecognized state on retry_eligible reconcile fails closed with zero merge calls
+        calls.clear()
+        appended.clear()
+
+        def gh_unknown_state(args):
+            calls.append(list(args[:2]))
+            if args[:2] == ["pr", "view"]:
+                return 0, json.dumps({"state": "", "mergedAt": None, "baseRefName": "main", "headRefOid": HEAD_2})
+            return 1, "unexpected merge"
+
+        res_us = tick._execute_action(
+            action, now=now, jstate=journal.state(()), route_state=route.fold(()),
+            in_tick_prov=tick.Counter(), failed_keys=set(), gh=gh_unknown_state, t3=lambda t, a: (0, "{}"),
+            sync_board=lambda b, c, w: False, append_batch=lambda rows: appended.extend(dict(r) for r in rows),
+        )
+        self.assertNotIn(["pr", "merge"], calls)
+        self.assertFalse(res_us.ok)
+        self.assertEqual(appended, [])
+
+        # 6. MERGED view missing baseRefName or headRefOid must NOT fabricate a merged receipt
+        for missing_view in (
+            {"state": "MERGED", "mergedAt": "2026-12-06T12:00:00Z", "baseRefName": "", "headRefOid": HEAD_2},
+            {"state": "MERGED", "mergedAt": "2026-12-06T12:00:00Z", "baseRefName": "main", "headRefOid": None},
+        ):
+            appended.clear()
+            res_mv = tick._execute_action(
+                action, now=now, jstate=journal.state(()), route_state=route.fold(()),
+                in_tick_prov=tick.Counter(), failed_keys=set(),
+                gh=lambda a, mv=missing_view: (0, json.dumps(mv)),
+                t3=lambda t, a: (0, "{}"), sync_board=lambda b, c, w: False,
+                append_batch=lambda rows: appended.extend(dict(r) for r in rows),
+            )
+            self.assertFalse(res_mv.ok)
+            self.assertEqual(appended, [])
+
 
 class V2TickRealJournalReplayTests(unittest.TestCase):
     def test_live_journal_dry_run_under_10_seconds_and_zero_unknowns(self) -> None:

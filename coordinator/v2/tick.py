@@ -378,15 +378,17 @@ def _confirm_merge(
             return ActionResult(action, False, f"merge state unverified: {v_out}", prior_events)
     state_s = str(view.get("state") or "").upper()
     actual_head = _valid_head(view.get("headRefOid"))
-    landed_base = str(view.get("baseRefName") or base)
+    raw_base = view.get("baseRefName")
+    landed_base = raw_base.strip() if isinstance(raw_base, str) and raw_base.strip() else None
     if state_s == "MERGED" or bool(view.get("mergedAt")):
-        eff_head = actual_head or head
-        merged_ev = journal.record_merge(jstate, repo, pr, eff_head, ticket=ticket, base=base, landed_base=landed_base, actor="tick", ts=now)
+        if not actual_head or not landed_base:
+            return ActionResult(action, False, "merge state unverified: missing baseRefName or headRefOid", prior_events)
+        merged_ev = journal.record_merge(jstate, repo, pr, actual_head, ticket=ticket, base=base, landed_base=landed_base, actor="tick", ts=now)
         batch: list[dict[str, Any]] = [merged_ev.to_dict()] if merged_ev is not None else []
         ok = True
         if landed_base != base:
             ok = False
-            batch.append(_norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": eff_head, "ticket": ticket,
+            batch.append(_norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": actual_head, "ticket": ticket,
                                     "data": {"reason": f"base_moved:{landed_base}"}}, now=now))
         append_batch(batch)
         return ActionResult(action, ok, f"merged into {landed_base}", prior_events + tuple(batch))
@@ -517,8 +519,8 @@ def _execute_action(
             ev = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket, "data": {"reason": f"base_moved:{actual_base}"}}, now=now)
             append_batch((ev,)); return ActionResult(action, True, f"base moved to {actual_base}", (ev,))
         if p.get("retry_eligible"):
-            if not actual_base or not actual_head:
-                return ActionResult(action, False, "reconcile missing baseRefName or headRefOid")
+            if state_s != "OPEN" or not actual_base or not actual_head:
+                return ActionResult(action, False, f"reconcile not open/verified (state={state_s or 'missing'})")
             rc, out = gh(["pr", "merge", str(pr), "-R", repo, "--squash", "--match-head-commit", head])
             if rc != 0:
                 held = _norm_row({"event": "merge_held", "repo": repo, "pr": pr, "head": head, "ticket": ticket,
