@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
 import fnmatch
 import glob
@@ -835,3 +835,110 @@ def build_gate_brief(settings: Mapping[str, Any], repo: str, issue: int | str | 
     acceptance_ask = "" if issue is None else ("\n" + ACCEPTANCE_ASK.format(head=head) + (PARTIAL_MARKER_ASK if partial is False else "") + " " + ("The ticket's Acceptance items:\n" + "\n".join(f"{n}. {item}" for n, item in enumerate(acceptance, 1)) if acceptance else "Number the items in the order the ticket lists them."))
     tail = f"{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}\nTask: {task}\nRead the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.\n{check}\n{proof_text}\nReconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.\n{manual_gate_ending() if mode == 'manual' else merge + fast_forward + close} {provides_ask}{acceptance_ask}"
     return prefix + "\n\n" + ("Merge owner: trusted launcher\n" if mode == "reviewer" else "") + tail
+
+FINDING_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("scope", re.compile(r"(?i)\bedits?\b[^.\n]{0,30}\b(?:proofs?|tests?)\b|\boutside (?:the |this )?(?:ticket|scope)|\bscope drift\b|\bbelongs? in (?:its own|another|a separate)\b")),
+    ("size", re.compile(r"(?i)\b\d+[- ](?:counted[- ]|changed[- ]|code[- ])*lines?\b[^.\n]{0,60}\b(?:cap|limit|aggregate)\b|\b(?:size|line|file) cap\b|\bover the cap\b|\b150[- ]line\b|\bcode files? (?:against|over)\b")),
+    ("proof", re.compile(r"(?i)\bunproved\b|\bnot proved\b|\bproofs? (?:does not|doesn't|never|only|starts|hashes|calls)\b|\bnever exercised\b|\bis (?:still )?missing\b|\bno (?:owed|demonstrated|valid)\b|\bcase is missing\b|\breceipt\b")),
+)
+FINDING = re.compile(r"^\s*(?:[-*>] +|\d+[.)] +)?(?:#{1,6} +)?\**\[?(critical|major|minor)\b"
+                     r"(?:\]|\*+|[ \t]*(?:\d+[.:)]|[:.,—–·-]|(?=\()))[ \t]*\**[ \t]*", re.I | re.M)
+END = re.compile(r"\n[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|VERDICT):|```json\b)", re.I)
+LOCATION, LINK = re.compile(r"[\w./-]+:\d+(?::\d+)?(?:[,–-]\d+)*"), re.compile(r"\[([^\]\n]+)\]\(([^)\n]+)\)")
+FINDING_PATH = re.compile(
+    r"(?<![\w./:@-])(?:[.~]?/)?(?:(?:[\w.-]+/){2,}[\w-]+|"
+    r"(?:[\w.-]+/)*(?:[\w.-]*\.[A-Za-z][\w-]*|[\w-]+(?=:\d)|Makefile|Dockerfile|README|LICENSE))(?![\w/-]|\.[\w-])"
+)
+REFUSALS: dict[str, str] = {
+    "SIZE_CAP": r"\bover (?:the )?(?:size|line|file) cap\b|\b(?:exceeds?|against) (?:the )?(?:strict )?(?:\d+[- ](?:runtime |code )?(?:lines?|files?)|size) (?:cap|limit)\b",
+    "ROUND_CAP": r"\breached the (?:gate )?round cap\b|\bround cap (?:reached|exhausted)\b",
+    "PROOF_RECEIPT": r"\b(?:missing|invalid) (?:check )?proof receipt\b|\bproof receipt (?:is (?:missing|invalid|stale)|names the wrong head)\b",
+    "POLICY_SCOPE": r"\bout-of-scope (?:edits?|runtime changes?)\b|\boutside (?:the |this )?(?:ticket(?:'s)? |declared |allowed )scope\b|\bscope check refused\b",
+}
+MODES: frozenset[str] = frozenset({*REFUSALS, "LOGIC_STATE", "LOGIC_WRONG_RESULT", "CLAIM_UNMET", "PROOF_GAP", "unlabeled"})
+FINDING_EVENT, LABEL_EVENT = "gate_finding", "gate_finding_label"
+def scope_refused_in_queue(repo: str | None, number: int | str, head: str | None, queue: Any) -> bool:
+    if not repo or not head or not isinstance(queue, Mapping):
+        return False
+    heads = queue.get("scopeHeads")
+    state = heads.get(f"gate:{repo}#{number}:{head}") if isinstance(heads, Mapping) else None
+    refused = state.get("refused") if isinstance(state, Mapping) else None
+    return isinstance(refused, list) and len(refused) > 0
+def gatekeep_gave_up_in_queue(repo: str, number: int | str, head: str, queue: Any) -> bool:
+    heads = queue.get("gatedHeads") if isinstance(queue, Mapping) else None
+    state = heads.get(f"gate:{repo}#{number}:{head}") if isinstance(heads, Mapping) else None
+    return isinstance(state, Mapping) and bool(state.get("givenUp"))
+def classify_failure(report: str, size: str, prev_lines: Mapping[str, Collection[Any]]) -> str:
+    if size == "recut":
+        return "size"
+    if "fails the same on origin/main" in report.lower():
+        return "environment"
+    findings = read_verdict(report)[1]
+    if not findings:
+        return "logic"
+    blocking = [(f["path"], f.get("line")) for f in findings if f["severity"] in ("critical", "major")]
+    if not blocking:
+        return "minor_only"
+    return "moved_bar" if all(line in prev_lines.get(path, ()) for path, line in blocking) else "logic"
+def finding_class(report: str, *, finding_classes: Sequence[tuple[str, re.Pattern[str]]] = FINDING_CLASSES) -> str | None:
+    findings = read_verdict(report)[1]
+    texts = [str(f["text"]) for f in findings if f["severity"] in ("critical", "major")]
+    if not findings:
+        texts = [part for part in report.split("\n\n") if re.search(r"(?i)\b(?:critical|major)\b", part)]
+    return next((name for name, pattern in finding_classes if pattern.search(texts[0].split(". ")[0])), "logic") if texts else None
+def route_for(cls: str | None) -> str:
+    return "recut" if cls == "size" else "today"
+def failure_class(report: str, size: str, prev_lines: Mapping[str, Collection[Any]],
+                  *, finding_classes: Sequence[tuple[str, re.Pattern[str]]] = FINDING_CLASSES) -> str:
+    cls = classify_failure(report, size, prev_lines)
+    return (finding_class(report, finding_classes=finding_classes) or cls) if cls == "logic" else cls
+def builder_models_from_receipts(receipts: Any, handle: str) -> tuple[str | None, list[str] | None]:
+    if not isinstance(receipts, Mapping):
+        return None, None
+    raw_models = receipts.get(f"builder_models:{handle}")
+    cleaned = [m.strip() for m in raw_models if isinstance(m, str) and m.strip()] if isinstance(raw_models, list) else []
+    raw_primary = receipts.get(f"builder_model:{handle}")
+    primary = raw_primary.strip() if isinstance(raw_primary, str) and raw_primary.strip() else (cleaned[0] if cleaned else None)
+    return primary, cleaned or None
+def extract_findings(source: Mapping[str, Any], report: str, *, at_verdict: bool = False,
+                     test_runner: Callable[[Any, Any], Any] | None = None) -> Iterator[dict[str, Any]]:
+    block, outcome = parse_verdict(report), gate_verdict(report)
+    failed_report = (block or {}).get("verdict", outcome) == "FAIL" and outcome != "PASS"
+    if not (failed_report or at_verdict):
+        return
+    structured = block is not None and failed_report
+    if structured and block is not None:
+        records = [(str(entry["severity"]), str(entry["path"]).strip(), str(entry["text"])) for entry in block["findings"]]
+    elif block is None and outcome != "PASS":
+        parts = FINDING.split(report)
+        records = [(parts[i], "", END.split(parts[i + 1], maxsplit=1)[0].strip()) for i in range(1, len(parts), 2)]
+    else:
+        records = []
+    parsed: list[tuple[int, str | None, str, str]] = [
+        (i, severity.lower(), path, text) for i, (severity, path, text) in enumerate(records, 1)
+        if severity.lower() in {"critical", "major", "minor"} and text.strip()]
+    if at_verdict and (not parsed or (structured and len(parsed) != len(records))):
+        parsed = [(1, None, "", report)]
+    for index, severity, path, text in parsed:
+        lead = re.split(r"\n[ \t]*\n", text, maxsplit=1)[0] if severity and not structured else text
+        plain = LOCATION.sub(" ", LINK.sub(r"\1", lead))
+        fingerprint = " ".join(re.findall(r"\w+", plain.casefold()))
+        mode = next((name for name, pattern in REFUSALS.items() if re.search(pattern, plain, re.I)), "unlabeled") if severity else "unparsed"
+        refs = LINK.sub(lambda match: match[1] if FINDING_PATH.search(match[1]) else match[2], text)
+        paths = [path] if path and path.casefold() != "n/a" else []
+        paths.extend(FINDING_PATH.findall(re.sub(r"https?://\S+", "", refs)))
+        row: dict[str, Any] = {
+            **{k: source.get(k) for k in ("repo", "pr", "head", "thread", "ticket")}, "finding_index": index,
+            "severity": severity, "text": text, "fingerprint": fingerprint, "paths": list(dict.fromkeys(paths)),
+            "builder_model": source["data"].get("builder_model"), "mode": mode, "reason": source["data"].get("class"),
+            "observed_at": source["ts"]}
+        if test_runner is not None and severity == "major":
+            attachment = block["findings"][index - 1].get("failing_test") if (structured and block is not None) else None
+            row["failing_test"] = attachment
+            row["test_result"] = ({"state": "none", "output": attachment}
+                                  if isinstance(attachment, str) and re.fullmatch(r"none \(.+\)", attachment)
+                                  else test_runner(source["head"], attachment))
+        yield row
+def finding_key(row: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
+    return (row["repo"], row["pr"], row["head"], row.get("data", row)["finding_index"])
+
