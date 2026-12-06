@@ -2047,6 +2047,23 @@ def _rollback_v2_handoff(
         if not released or job_loaded(V2_TICK_JOB):
             errors.append(f"could not unload {V2_TICK_JOB}")
             v2_still_loaded = True
+    if backups is not None:
+        try:
+            restore_files(backups)
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append(str(exc))
+    if live and ("reload_attempted" in muts or "reloaded" in muts):
+        plist_path = v2_plist or (home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")
+        if not plist_path.is_file():
+            errors.append(f"restore {V2_TICK_JOB}: missing plist {plist_path}")
+        elif not job_loaded(V2_TICK_JOB):
+            code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
+            if code != 0 and not job_loaded(V2_TICK_JOB):
+                errors.append(f"re-bootstrap {V2_TICK_JOB}: {err}")
+        elif "reloaded" in muts:
+            note = reload_job(V2_TICK_JOB, plist_path, uid)
+            if note.startswith("Refused to reload"):
+                errors.append(note)
     for label, plist, plist_bytes, was_loaded in reversed(retired_records):
         if plist_bytes is not None:
             existing = None
@@ -2070,26 +2087,12 @@ def _rollback_v2_handoff(
             if job_loaded(label) and not job_released(label, uid, timeout):
                 errors.append(f"re-bootstrap {label}: bootout release still pending")
                 continue
+            if job_loaded(V2_TICK_JOB):
+                errors.append(f"skipped re-bootstrap {label}: {V2_TICK_JOB} still loaded")
+                continue
             code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist)])
             if code != 0 and not job_loaded(label):
                 errors.append(f"re-bootstrap {label}: {err}")
-    if backups is not None:
-        try:
-            restore_files(backups)
-        except (OSError, ValueError, RuntimeError) as exc:
-            errors.append(str(exc))
-    if live and ("reload_attempted" in muts or "reloaded" in muts):
-        plist_path = v2_plist or (home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")
-        if not plist_path.is_file():
-            errors.append(f"restore {V2_TICK_JOB}: missing plist {plist_path}")
-        elif not job_loaded(V2_TICK_JOB):
-            code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
-            if code != 0 and not job_loaded(V2_TICK_JOB):
-                errors.append(f"re-bootstrap {V2_TICK_JOB}: {err}")
-        elif "reloaded" in muts:
-            note = reload_job(V2_TICK_JOB, plist_path, uid)
-            if note.startswith("Refused to reload"):
-                errors.append(note)
     if live and "enabled" in muts:
         code, err = run_status_text(["launchctl", "disable", f"gui/{uid}/{V2_TICK_JOB}"])
         if code != 0:
