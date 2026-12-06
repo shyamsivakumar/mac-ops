@@ -29,68 +29,34 @@ import learner
 import tickets_config
 from status_line import learner_notice, read_journal
 
-TICK_JOB = "dev.coordinator.tick"
-HEAL_REPO = "shyamsivakumar/mac-ops"
-JOURNAL_PROBE = f"""import json
-from pathlib import Path
-import sys
-import time
-sys.path.insert(0, "coordinator/bin")
-import journal
-head = sys.argv[1]
-receipt = Path.home() / ".local/state/mac-ops/coordinator-installation.json"
-receipt.parent.mkdir(parents=True)
-receipt.write_text(json.dumps({{"source_sha": head, "checkout": str(Path.cwd()),
-                               "installed_at": time.time(), "manifest": {{}}}}))
-row = journal.emit("merge_health_probe", "tick_health", repo={HEAL_REPO!r}, head=head)
-durable = isinstance(row, dict) and not row.get("spooled") and row in journal.recent_rows()
-reason = ("missing receipt" if row is None
-          else "spooled receipt" if isinstance(row, dict) and row.get("spooled") else "unreadable receipt")
-print("PASS journal-write" if durable else "FAIL journal-write: " + reason)
-raise SystemExit(0 if durable else 1)
-"""
-HOLD_REASONS = core_status.HOLD_REASONS
-MERGED = core_status.MERGED
-STOP_DAYS = core_status.STOP_DAYS
-TICK_RUN_S = core_status.TICK_RUN_S
-READ_LIMIT = core_stall.READ_LIMIT
-READ_TIMEOUT = core_stall.READ_TIMEOUT
-READ_DEADLINE = core_stall.READ_DEADLINE
-TICK_LINE = core_status.TICK_LINE
-
-job_exit_alarms = core_status.job_exit_alarms
-limit = core_status.limit
-rows_by_pr = core_status.rows_by_pr
-held_alarm = core_status.held_alarm
-idle_alarm = core_status.idle_alarm
-finished_ticks = core_status.finished_ticks
-merge_health_signals = core_status.merge_health_signals
-redact = core_status.redact
+TICK_JOB, HEAL_REPO, JOURNAL_PROBE, DRIVE_LOG = core_stall.TICK_JOB, core_stall.HEAL_REPO, core_stall.JOURNAL_PROBE, core_stall.DRIVE_LOG
+READ_LIMIT, READ_TIMEOUT, READ_DEADLINE = core_stall.READ_LIMIT, core_stall.READ_TIMEOUT, core_stall.READ_DEADLINE
+HOLD_REASONS, MERGED, STOP_DAYS, TICK_RUN_S, TICK_LINE = core_status.HOLD_REASONS, core_status.MERGED, core_status.STOP_DAYS, core_status.TICK_RUN_S, core_status.TICK_LINE
+job_exit_alarms, limit, rows_by_pr, held_alarm, idle_alarm, finished_ticks, merge_health_signals, redact = core_status.job_exit_alarms, core_status.limit, core_status.rows_by_pr, core_status.held_alarm, core_status.idle_alarm, core_status.finished_ticks, core_status.merge_health_signals, core_status.redact
+REFUSAL_WINDOW, REFUSAL_HISTORY, DRIVE_HEADER, DRIVE_START, DRIVE_LOAD, DRIVE_PR, DISPATCH_REFUSAL, REFUSAL_REF, REFUSAL_EVENTS = core_status.REFUSAL_WINDOW, core_status.REFUSAL_HISTORY, core_status.DRIVE_HEADER, core_status.DRIVE_START, core_status.DRIVE_LOAD, core_status.DRIVE_PR, core_status.DISPATCH_REFUSAL, core_status.REFUSAL_REF, core_status.REFUSAL_EVENTS
+drive_refusals, dispatch_refusals, refusal_spikes = core_status.drive_refusals, core_status.dispatch_refusals, core_status.refusal_spikes
 
 
 def tick_hold_reason():
     try:
-        holds = json.loads((Path.home() / ".coordinator/job-holds.json").read_text())
+        holds = json.loads(core_stall.health_path(Path.home(), "holds").read_text())
     except (OSError, ValueError):
         return None
     return core_stall.extract_hold_reason(holds, TICK_JOB)
 
 
 def stale_log_alarm():
-    log = Path.home() / "Library/Logs/coordinator/tick.log"
     try:
-        age = max(0, time.time() - log.stat().st_mtime)
+        age = max(0, time.time() - core_stall.health_path(Path.home(), "tick_log").stat().st_mtime)
     except OSError:
         age = None
     reason = tick_hold_reason()
-    if reason is not None or (age is not None and age <= core_stall.STALE_LOG_WINDOW_S):
+    cmd = core_stall.stale_log_probe_cmd(age, reason, os.getuid(), job=TICK_JOB)
+    if cmd is None:
         return core_status.format_stale_log_alarm(age, hold_reason=reason, job=TICK_JOB)
     launchctl = None
     try:
-        result = subprocess.run(
-            ["launchctl", "print", f"gui/{os.getuid()}/{TICK_JOB}"],
-            capture_output=True, text=True, errors="replace", timeout=5,
-        )
+        result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=5)
         launchctl = (result.returncode, result.stdout, result.stderr)
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -98,25 +64,21 @@ def stale_log_alarm():
 
 
 def drift_alarm():
-    receipt = Path.home() / ".local/state/mac-ops/coordinator-installation.json"
-    marker = Path.home() / "Library/Logs/coordinator/install-drift.first-seen"
-    cache = marker.with_name("install-drift.status.json")
+    home = Path.home()
+    receipt, marker, cache = (core_stall.health_path(home, key) for key in ("receipt", "drift_marker", "drift_cache"))
     try:
-        checkout = Path(json.loads(receipt.read_text())["checkout"])
-        now = time.time()
+        checkout, now = Path(json.loads(receipt.read_text())["checkout"]), time.time()
         try:
-            report = json.loads(cache.read_text())
-        except (OSError, ValueError):
-            report = {"checked": 0}
-        if now - report["checked"] >= core_stall.DRIFT_CACHE_TTL_S:
-            result = subprocess.run(
-                [sys.executable, str(checkout / "install_coordinator.py"), "status", "--no-smoke"],
-                cwd=checkout, capture_output=True, text=True, timeout=30,
-            )
+            raw_cache = cache.read_text()
+        except OSError:
+            raw_cache = None
+        report, cmd = core_stall.drift_status_plan(raw_cache, sys.executable, checkout, now)
+        if cmd is not None:
+            result = subprocess.run(cmd, cwd=checkout, capture_output=True, text=True, timeout=30)
             report = core_stall.build_drift_report(json.loads(result.stdout), now)
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(report))
-        if report["in_sync"] and not report.get("config_key_drift", []):
+        if core_stall.drift_report_in_sync(report):
             marker.unlink(missing_ok=True)
             return ""
         if not marker.exists():
@@ -132,30 +94,17 @@ def pr_state_reader():
         import gh_gateway
     except (ImportError, OSError, ValueError):
         return lambda repo, pr, head: "unknown"
-    answers = {}
-    started = time.monotonic()
-    refused = object()
+    answers, started, refused = {}, time.monotonic(), object()
+    errors = (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError, AttributeError, gh_gateway.ApiBudgetExhausted)
 
     def read(repo, pr):
         timeout = core_stall.pr_read_timeout(len(answers), time.monotonic() - started, read_limit=READ_LIMIT, read_timeout=READ_TIMEOUT, read_deadline=READ_DEADLINE)
         if timeout is None:
             return refused
         try:
-            result = gh_gateway.run(
-                ["gh", "api", f"repos/{repo}/pulls/{pr}"],
-                timeout=timeout,
-                limit=gh_gateway.floor(),
-            )
+            result = gh_gateway.run(["gh", "api", f"repos/{repo}/pulls/{pr}"], timeout=timeout, limit=gh_gateway.floor())
             return core_status.parse_pr_state_response(result.stdout) if result.returncode == 0 else None
-        except (
-            subprocess.TimeoutExpired,
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            AttributeError,
-            gh_gateway.ApiBudgetExhausted,
-        ):
+        except errors:
             return None
 
     def asked(repo, pr, head):
@@ -163,8 +112,7 @@ def pr_state_reader():
             return "unknown"
         key = (repo, pr)
         if key not in answers:
-            answer = read(repo, pr)
-            if answer is refused:
+            if (answer := read(repo, pr)) is refused:
                 return "unknown"
             answers[key] = answer
         return core_status.classify_pr_state(answers[key], head)
@@ -173,17 +121,11 @@ def pr_state_reader():
 
 
 def journal_rows(now):
-    paths = {journal.journal_path(moment) for moment in (now, now - STOP_DAYS - 86400)}
+    paths = {journal.journal_path(moment) for moment in core_stall.stop_rules_journal_moments(now, STOP_DAYS)}
     for path in sorted(paths):
         try:
             with open(path) as handle:
-                for line in handle:
-                    if '"pr":null' in line and '"via_tick"' not in line:
-                        continue
-                    try:
-                        yield json.loads(line)
-                    except ValueError:
-                        continue
+                yield from core_stall.parse_stop_rules_journal_lines(handle)
         except OSError:
             continue
 
@@ -192,45 +134,15 @@ def stop_rules_alarm():
     if os.environ.get("COORD_STOP_RULES") != "on":
         return ""
     now = time.time()
-    log = Path.home() / "Library/Logs/coordinator/tick.log"
     try:
-        with open(log, "rb") as handle:
+        with open(core_stall.health_path(Path.home(), "tick_log"), "rb") as handle:
             handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, handle.tell() - 262144))
+            handle.seek(core_stall.tail_offset(handle.tell(), core_stall.TICK_LOG_TAIL_BYTES))
             ticks = finished_ticks(handle.read().decode("utf-8", "replace"))
     except OSError:
         ticks = []
-    rows = list(journal_rows(now))
-    state = pr_state_reader()
-    return "\n".join(
-        part
-        for part in (
-            held_alarm(
-                rows, now=now, hours=os.environ.get("COORD_HELD_HOURS"), state=state
-            ),
-            idle_alarm(
-                rows, ticks, now=now,
-                count=os.environ.get("COORD_IDLE_TICKS"), state=state,
-            ),
-        )
-        if part
-    )
-
-
-REFUSAL_WINDOW = core_status.REFUSAL_WINDOW
-REFUSAL_HISTORY = core_status.REFUSAL_HISTORY
-DRIVE_LOG = Path(".local/state/harness-loop/drive.log")
-DRIVE_HEADER = core_status.DRIVE_HEADER
-DRIVE_START = core_status.DRIVE_START
-DRIVE_LOAD = core_status.DRIVE_LOAD
-DRIVE_PR = core_status.DRIVE_PR
-DISPATCH_REFUSAL = core_status.DISPATCH_REFUSAL
-REFUSAL_REF = core_status.REFUSAL_REF
-REFUSAL_EVENTS = core_status.REFUSAL_EVENTS
-
-drive_refusals = core_status.drive_refusals
-dispatch_refusals = core_status.dispatch_refusals
-refusal_spikes = core_status.refusal_spikes
+    rows, state = list(journal_rows(now)), pr_state_reader()
+    return core_stall.join_alarms((held_alarm(rows, now=now, hours=os.environ.get("COORD_HELD_HOURS"), state=state), idle_alarm(rows, ticks, now=now, count=os.environ.get("COORD_IDLE_TICKS"), state=state)))
 
 
 def learner_record(rows, now, directory):
@@ -250,35 +162,29 @@ def learner_record(rows, now, directory):
 
 def learner_notification(findings):
     notice = learner_notice({"learner_lever": core_stall.top_unchecked_lever(findings)})
-    args = [sys.executable, str(Path(__file__).with_name("board.py")), *core_stall.learner_board_args(notice)]
+    args = core_stall.board_command(sys.executable, __file__, core_stall.learner_board_args(notice))
     try:
         if subprocess.run(args, capture_output=True, timeout=5).returncode == 0:
             return ""
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return "ALARM: learner notification could not be written"
+    return core_stall.LEARNER_NOTIFY_ALARM
 
 
 def refusal_alarm(now=None, *, scheduled=False):
-    enabled = os.environ.get("COORD_REFUSAL_SPIKES") != "off"
-    record = scheduled and os.environ.get("COORD_LEARNER") != "off"
+    enabled, record = core_stall.refusal_alarm_modes(os.environ, scheduled=scheduled)
     if not (enabled or record):
         return ""
     now = time.time() if now is None else now
     warnings, log_rows = [], []
-    queue_dir = Path(os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue")))
-    for kind, path in (("drive", Path.home() / DRIVE_LOG), ("dispatch", queue_dir / "dispatch.log")):
+    for kind, path in core_stall.refusal_log_sources(Path.home(), os.environ, drive_log=DRIVE_LOG):
         try:
             with path.open("rb") as log:
                 source = os.fstat(log.fileno())
-                offset = max(0, source.st_size - (2 << 20))
+                offset = core_stall.tail_offset(source.st_size, core_stall.REFUSAL_LOG_TAIL_BYTES)
                 log.seek(offset)
-                lines = log.read(source.st_size - offset).decode("utf-8", "replace").split("\n")
-                lines = lines[bool(offset):-1]
-            if kind == "drive":
-                log_rows.extend(drive_refusals(lines, captured_at=source.st_mtime, cutoff=now - REFUSAL_HISTORY))
-            else:
-                log_rows.extend(dispatch_refusals(lines))
+                lines = core_stall.decode_tail_lines(log.read(source.st_size - offset), offset=offset)
+            log_rows.extend(drive_refusals(lines, captured_at=source.st_mtime, cutoff=now - REFUSAL_HISTORY) if kind == "drive" else dispatch_refusals(lines))
         except FileNotFoundError:
             continue
         except OSError:
@@ -286,7 +192,7 @@ def refusal_alarm(now=None, *, scheduled=False):
     directory = os.environ.get("COORD_JOURNAL_DIR") or os.path.expanduser(journal.DEFAULT_DIR)
     rows, unreadable = read_journal(directory, now - REFUSAL_HISTORY, now)
     if unreadable and enabled:
-        warnings.append("ALARM: refusal journal unreadable")
+        warnings.append(core_stall.REFUSAL_JOURNAL_ALARM)
     if record:
         try:
             findings = learner_record([*rows, *log_rows], now, directory)
@@ -294,9 +200,9 @@ def refusal_alarm(now=None, *, scheduled=False):
                 if notification := learner_notification(findings):
                     warnings.append(notification)
         except OSError:
-            warnings.append("ALARM: learner tick could not be recorded")
+            warnings.append(core_stall.LEARNER_RECORD_ALARM)
     alerts = core_status.format_refusal_alerts(refusal_spikes(chain(log_rows, rows), now=now)) if enabled else []
-    return "\n".join(warnings + alerts)
+    return core_stall.join_alarms(warnings + alerts)
 
 
 def incident_pass(*, scheduled=True, **kwargs):
@@ -315,32 +221,18 @@ def tick_alarm():
         incident_pass(scheduled=True)
     listing = ""
     try:
-        listing = subprocess.run(
-            ["launchctl", "list"], capture_output=True, text=True, timeout=5,
-        ).stdout
+        listing = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return "\n".join(
-        part
-        for part in (
-            stale_log_alarm(),
-            job_exit_alarms(listing),
-            drift_alarm(),
-            stop_rules_alarm(),
-            refusal_alarm(scheduled=scheduled),
-        )
-        if part
-    )
+    return core_stall.join_alarms((stale_log_alarm(), job_exit_alarms(listing), drift_alarm(), stop_rules_alarm(), refusal_alarm(scheduled=scheduled)))
 
 
 def merge_health_tick(rows, *, head, selftest, journal_write, pending, load, reported=()):
     """Build a tick receipt from one window of journal rows and measured health."""
     signals = merge_health_signals(rows, selftest=selftest, journal_write=journal_write, pending=pending, load=load, cpu_count=os.cpu_count() or 1)
-    unreadable = [signal for signal, value in signals.items() if value is None and signal not in reported]
-    if unreadable:
-        row = journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable)
-        if row and isinstance(reported, list):
-            reported.extend(unreadable)
+    unreadable = core_stall.unreadable_health_signals(signals, reported)
+    if unreadable and journal.emit("merge_health_unreadable", "tick_health", head=head, signals=unreadable) and isinstance(reported, list):
+        reported.extend(unreadable)
     return {"event": "merge_health_tick", "ts": time.time(), "head": head, "data": signals}
 
 
@@ -358,42 +250,31 @@ def attribute_selftest_failure(checkout, baseline, head, failure, *, run_journal
         deadline = time.monotonic() + core_stall.SELFTEST_REPLAY_BUDGET_S
 
         def git(*args, cwd=source):
-            return subprocess.check_output(["git", *args], cwd=cwd, env=env, stderr=subprocess.PIPE,
-                                           text=True, timeout=20).splitlines()
+            return subprocess.check_output(["git", *args], cwd=cwd, env=env, stderr=subprocess.PIPE, text=True, timeout=20).splitlines()
 
         try:
-            chain = git("rev-list", "--first-parent", "--max-count=5", head, cwd=checkout)
-            if baseline not in chain:
+            revisions = core_stall.replay_revision_window(git("rev-list", "--first-parent", f"--max-count={core_stall.SELFTEST_REPLAY_MAX_COMMITS}", head, cwd=checkout), baseline)
+            if revisions is None:
                 return None
-            git("clone", "--quiet", "--local", "--no-checkout", "--no-hardlinks", "--no-tags",
-                "--", str(checkout), str(source), cwd=scratch)
+            git("clone", "--quiet", "--local", "--no-checkout", "--no-hardlinks", "--no-tags", "--", str(checkout), str(source), cwd=scratch)
             culprit = None
-            for revision in chain[:chain.index(baseline) + 1]:
+            for revision in revisions:
                 git("checkout", "--quiet", "--detach", revision)
                 home = scratch / revision
                 home.mkdir()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                timeout = core_stall.selftest_replay_step_timeout(deadline, time.monotonic())
+                if timeout is None:
                     return None
-                command = ([sys.executable, "-B", "-c", JOURNAL_PROBE, revision] if run_journal_probe
-                           else [sys.executable, str(source / "coordinator/overnight/overnight"), "selftest"])
-                with subprocess.Popen(
-                    ["/usr/bin/sandbox-exec", "-p", profile, *command],
-                    cwd=source, env={**env, "HOME": str(home), "TMPDIR": str(home),
-                                     "COORDINATOR_TEST_ISOLATION_DIR": str(home / "isolation")},
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True,
-                ) as replay:
+                argv, step_env = core_stall.selftest_replay_step_spec(sys.executable, source, revision, profile, env, home, run_journal_probe=run_journal_probe, journal_probe=JOURNAL_PROBE)
+                with subprocess.Popen(argv, cwd=source, env=step_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True) as replay:
                     try:
-                        output, _ = replay.communicate(timeout=min(remaining, core_stall.SELFTEST_REPLAY_STEP_S))
+                        output, _ = replay.communicate(timeout=timeout)
                     except subprocess.TimeoutExpired:
                         os.killpg(replay.pid, SIGKILL)
                         raise
-                verdict = core_stall.classify_selftest_replay(output, replay.returncode, check_name, failure)
-                if verdict == "pass":
+                done, culprit = core_stall.step_selftest_attribution(core_stall.classify_selftest_replay(output, replay.returncode, check_name, failure), revision, culprit)
+                if done:
                     return culprit
-                if verdict != "fail":
-                    return None
-                culprit = revision
         except (OSError, subprocess.SubprocessError, UnicodeError):
             return None
     return None
@@ -417,8 +298,7 @@ def scheduled_merge_health(post_merge_watch, revert_merge, publish_card):
     try:
         if not core_stall.heal_merges_enabled(tickets_config.load(), HEAL_REPO):
             return
-        path = Path.home() / ".local/state/mac-ops/merge-health.json"
-        _scheduled_merge_health(path, time.time(), post_merge_watch, revert_merge, publish_card)
+        _scheduled_merge_health(core_stall.health_path(Path.home(), "merge_health"), time.time(), post_merge_watch, revert_merge, publish_card)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         print(f"ALARM: merge health observation unavailable ({type(exc).__name__})", file=sys.stderr)
 
@@ -446,12 +326,10 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
     except OSError:
         load = None
     sample = merge_health_tick([row for row in rows if row["ts"] >= ctx["cutoff"]], head=head, selftest=selftest,
-                               journal_write=bool(probe) and not probe.get("spooled"),
-                               pending=pending, load=load, reported=ctx["reported"])
+                               journal_write=core_stall.probe_journal_durable(probe), pending=pending, load=load, reported=ctx["reported"])
     sample["ts"] = now
     step = core_stall.advance_merge_health(ctx, sample, head=head, selftest=selftest, failure=failure)
-    updated, reconciling, regressions = step["updated"], step["reconciling"], []
-    repair = updated["repair"]
+    updated, reconciling, regressions, repair = step["updated"], step["reconciling"], [], step["updated"]["repair"]
     if step["watch"] is not None:
         before, window = step["watch"]
         regressions = post_merge_watch([before, *ctx["samples"]], window)
@@ -464,13 +342,14 @@ def _scheduled_merge_health(path, now, post_merge_watch, revert_merge, publish_c
     if repair:
         if not reconciling:
             hourly_selftest.save(path, updated)
-        reverted = bool(revert_merge(HEAL_REPO, repair["merge"], signal=repair.get("signal", "selftest"), before=True, after=False, observed_head=repair["observed_head"]))
+        reverted = bool(revert_merge(HEAL_REPO, repair["merge"], **core_stall.merge_health_revert_kwargs(repair)))
         remove_id, regressions = core_stall.apply_merge_health_repair(updated, repair, head=head, reconciling=reconciling, reverted=reverted, regressions=regressions)
         if remove_id and publish_card(remove_id, "remove") == "wrote" and repair["observed_head"] == head:
             updated["alarm"] = False
-    if regressions and updated["healed"] != head and not updated["alarm"]:
+    if core_stall.should_raise_merge_health_review(updated, regressions, head):
         ident, signals, item = core_stall.merge_health_review_card(head, regressions)
         if publish_card(ident, "raise", item) == "wrote":
             updated["alarm"] = True
             journal.emit("merge_health_needs_review", "tick_health", repo=HEAL_REPO, head=head, signals=signals)
     hourly_selftest.save(path, updated)
+
