@@ -44,9 +44,10 @@ test_installed_layout_post_nothing_to_ask_exits_zero_without_filing (tests.test_
 test_missing_module_in_both_bin_dirs_reports_paths_tried (tests.test_daily3_installed_bin_proof.Daily3InstalledBinProofTests) ... ok
 test_partial_and_multi_dir_layouts_and_missing_dependency (tests.test_daily3_installed_bin_proof.Daily3InstalledBinProofTests) ... ok
 test_repo_layout_still_works_without_local_bin (tests.test_daily3_installed_bin_proof.Daily3InstalledBinProofTests) ... ok
+test_sys_modules_and_sys_path_shadowing_load_selected_origin (tests.test_daily3_installed_bin_proof.Daily3InstalledBinProofTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 2.618s
+Ran 7 tests in 3.366s
 
 OK
 ```

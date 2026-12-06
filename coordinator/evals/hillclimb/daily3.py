@@ -23,6 +23,7 @@ Nothing here changes a harness prompt or a rule. It only records decisions.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
@@ -382,23 +383,54 @@ def cmd_record(args):
     return 0
 
 
+class _BinModuleError(ModuleNotFoundError):
+    pass
+
+
 def _cmod(name):
     if not isinstance(name, str) or not name.isidentifier():
         raise ValueError(f"daily3: invalid module name {name!r}")
     tried = []
     for folder in _bin_dirs():
         tried.append(str(folder))
-        if (folder / f"{name}.py").is_file() or (folder / name / "__init__.py").is_file():
-            if str(folder) not in sys.path:
-                sys.path.insert(0, str(folder))
-            try:
-                return __import__(name)
-            except ModuleNotFoundError as exc:
-                raise ModuleNotFoundError(
-                    f"daily3: failed importing {name} from {folder}: {exc} (tried: {', '.join(tried)})",
-                    name=exc.name or name,
-                ) from exc
-    raise ModuleNotFoundError(f"daily3: module {name!r} not found; tried: {', '.join(tried)}", name=name)
+        target = (folder / f"{name}.py") if (folder / f"{name}.py").is_file() else (folder / name / "__init__.py")
+        if not target.is_file():
+            continue
+        target_resolved = target.resolve()
+        cached = sys.modules.get(name)
+        cached_file = getattr(cached, "__file__", None)
+        if cached is not None and cached_file and Path(cached_file).resolve() == target_resolved:
+            return cached
+        folder_s = str(folder)
+        if sys.path[:1] != [folder_s]:
+            if folder_s in sys.path:
+                sys.path.remove(folder_s)
+            sys.path.insert(0, folder_s)
+        locs = [str(target.parent)] if target.name == "__init__.py" else None
+        spec = importlib.util.spec_from_file_location(name, target, submodule_search_locations=locs)
+        if spec is None or spec.loader is None:
+            raise _BinModuleError(f"daily3: failed loading {name} from {target} (tried: {', '.join(tried)})", name=name)
+        mod, prev = importlib.util.module_from_spec(spec), sys.modules.get(name)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except ModuleNotFoundError as exc:
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+            raise _BinModuleError(
+                f"daily3: failed importing {name} from {folder}: {exc} (tried: {', '.join(tried)})",
+                name=exc.name or name,
+            ) from exc
+        except BaseException:
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+            raise
+        return mod
+    raise _BinModuleError(f"daily3: module {name!r} not found; tried: {', '.join(tried)}", name=name)
 def _scrub(c): return B.PRIVATE.sub("[redacted]", " ".join(str(x.get("text") or x.get("command") or "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or ""))
 def collect_day_traces(day, *, sources=None):
     home, prev = Path.home(), (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -534,7 +566,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except ModuleNotFoundError as exc:
+    except _BinModuleError as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

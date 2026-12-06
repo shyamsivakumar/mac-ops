@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import os
 import shutil
@@ -7,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 HILLCLIMB_SRC = ROOT / "coordinator/evals/hillclimb"
@@ -53,13 +51,6 @@ def _setup_installed_tree(base: Path, *, copy_modules=INSTALLED_BIN_MODULES, cop
         shutil.copy2(BIN_SRC / "journal.py", local_bin / "journal.py")
 
     return home, evals_dir / "daily3.py", local_bin
-
-
-def _load_daily3_from(path: Path, mod_name: str):
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class Daily3InstalledBinProofTests(unittest.TestCase):
@@ -134,7 +125,7 @@ class Daily3InstalledBinProofTests(unittest.TestCase):
 
     def test_repo_layout_still_works_without_local_bin(self):
         with tempfile.TemporaryDirectory() as tmp:
-            empty_home = Path(tmp) / "empty_home"
+            empty_home = Path(tmp).resolve() / "empty_home"
             empty_home.mkdir()
             repo_daily3 = HILLCLIMB_SRC / "daily3.py"
             res = subprocess.run(
@@ -267,6 +258,68 @@ class Daily3InstalledBinProofTests(unittest.TestCase):
             self.assertIn("core_store", res4.stderr)
             self.assertIn(str(local_bin4.resolve()), res4.stderr)
 
+            # Unrelated ModuleNotFoundError in post (alarms missing journal) keeps its traceback
+            home5, daily3_5, local_bin5 = _setup_installed_tree(base / "case_alarms_missing_journal")
+            shutil.copy2(OVERNIGHT_SRC / "alarms.py", local_bin5 / "alarms.py")
+            (home5 / "Code/coordinator/decisions.json").write_text(json.dumps({"items": []}), encoding="utf-8")
+            res5 = subprocess.run(
+                [sys.executable, str(daily3_5), "post"],
+                cwd=str(base),
+                env=_clean_env(home5),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res5.returncode, 0)
+            self.assertIn("Traceback", res5.stderr)
+            self.assertIn("journal", res5.stderr)
+
+    def test_sys_modules_and_sys_path_shadowing_load_selected_origin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home, daily3_copy, local_bin = _setup_installed_tree(base)
+            shadow_dir = base / "shadow"
+            shadow_dir.mkdir()
+            (shadow_dir / "learner.py").write_text("SHADOW = True\n", encoding="utf-8")
+            (shadow_dir / "tickets_config.py").write_text("SHADOW = True\n", encoding="utf-8")
+
+            script = (
+                "import sys, types\n"
+                "from pathlib import Path\n"
+                f"shadow_dir = {str(shadow_dir)!r}\n"
+                f"local_bin = {str(local_bin)!r}\n"
+                f"sys.path.insert(0, {str(daily3_copy.parent)!r})\n"
+                "import daily3\n"
+                "# Collision 1: preloaded unrelated learner in sys.modules\n"
+                "fake = types.ModuleType('learner')\n"
+                "fake.__file__ = str(Path(shadow_dir) / 'learner.py')\n"
+                "sys.modules['learner'] = fake\n"
+                "lr = daily3._cmod('learner')\n"
+                "assert lr is not fake, 'returned preloaded fake module'\n"
+                "assert Path(lr.__file__).resolve() == (Path(local_bin) / 'learner.py').resolve()\n"
+                "assert hasattr(lr, 'daily_lessons')\n"
+                "# Collision 2: earlier sys.path entry shadows bin dir already later on sys.path\n"
+                "sys.modules.pop('tickets_config', None)\n"
+                "sys.modules.pop('learner', None)\n"
+                "sys.path = [shadow_dir, str(daily3.HERE), local_bin] + [p for p in sys.path if p not in (shadow_dir, local_bin)]\n"
+                "tc = daily3._cmod('tickets_config')\n"
+                "lr2 = daily3._cmod('learner')\n"
+                "assert Path(tc.__file__).resolve() == (Path(local_bin) / 'tickets_config.py').resolve()\n"
+                "assert Path(lr2.__file__).resolve() == (Path(local_bin) / 'learner.py').resolve()\n"
+                "assert not getattr(tc, 'SHADOW', False) and not getattr(lr2, 'SHADOW', False)\n"
+                "print('SHADOW_OK')\n"
+            )
+            probe = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(base),
+                env=_clean_env(home),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(probe.returncode, 0, msg=f"stdout={probe.stdout!r}\nstderr={probe.stderr!r}")
+            self.assertIn("SHADOW_OK", probe.stdout)
+
     def test_bad_input_and_mid_wait_state_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -284,44 +337,49 @@ class Daily3InstalledBinProofTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
 
-            # Bad module names rejected cleanly; mid-wait removal of repo_bin falls back or fails clearly
+            # Bad module names + mid-wait removal in an isolated subprocess (no parent sys.path pollution)
             repo_bin.unlink()
             repo_bin.mkdir(parents=True)
             for mod in ("tickets_config.py", "core_store.py"):
                 shutil.copy2(BIN_SRC / mod, repo_bin / mod)
 
-            with mock.patch.dict(os.environ, {"HOME": str(home)}):
-                mod = _load_daily3_from(daily3_copy, "daily3_installed_proof_mod")
-                for bad in ("", None, "../escape", "bad.name"):
-                    with self.assertRaises(ValueError):
-                        mod._cmod(bad)
-
-                # Mid-wait state change: repo_bin disappears after module load before learner import
-                shutil.rmtree(repo_bin)
-                saved_sys_path = list(sys.path)
-                saved_learner = sys.modules.pop("learner", None)
-                saved_core_status = sys.modules.pop("core_status", None)
-                try:
-                    loaded = mod._cmod("learner")
-                    self.assertEqual(Path(loaded.__file__).resolve(), (local_bin / "learner.py").resolve())
-
-                    # Mid-wait removal of ~/.local/bin as well reports both tried paths
-                    shutil.rmtree(local_bin)
-                    sys.modules.pop("learner", None)
-                    with self.assertRaises(ModuleNotFoundError) as ctx:
-                        mod._cmod("learner")
-                    self.assertIn(str(repo_bin.resolve()), str(ctx.exception))
-                    self.assertIn(str(local_bin.resolve()), str(ctx.exception))
-                finally:
-                    sys.path[:] = saved_sys_path
-                    if saved_learner is not None:
-                        sys.modules["learner"] = saved_learner
-                    else:
-                        sys.modules.pop("learner", None)
-                    if saved_core_status is not None:
-                        sys.modules["core_status"] = saved_core_status
-                    else:
-                        sys.modules.pop("core_status", None)
+            script = (
+                "import shutil, sys\n"
+                "from pathlib import Path\n"
+                f"repo_bin = Path({str(repo_bin)!r})\n"
+                f"local_bin = Path({str(local_bin)!r})\n"
+                f"sys.path.insert(0, {str(daily3_copy.parent)!r})\n"
+                "import daily3\n"
+                "for bad in ('', None, '../escape', 'bad.name'):\n"
+                "    try:\n"
+                "        daily3._cmod(bad)\n"
+                "        raise AssertionError(f'accepted bad name {bad!r}')\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "shutil.rmtree(repo_bin)\n"
+                "loaded = daily3._cmod('learner')\n"
+                "assert Path(loaded.__file__).resolve() == (local_bin / 'learner.py').resolve()\n"
+                "shutil.rmtree(local_bin)\n"
+                "sys.modules.pop('learner', None)\n"
+                "try:\n"
+                "    daily3._cmod('learner')\n"
+                "    raise AssertionError('expected ModuleNotFoundError')\n"
+                "except ModuleNotFoundError as exc:\n"
+                "    msg = str(exc)\n"
+                "    assert str(repo_bin.resolve()) in msg, msg\n"
+                "    assert str(local_bin.resolve()) in msg, msg\n"
+                "print('MID_WAIT_OK')\n"
+            )
+            probe = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(base),
+                env=_clean_env(home),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(probe.returncode, 0, msg=f"stdout={probe.stdout!r}\nstderr={probe.stderr!r}")
+            self.assertIn("MID_WAIT_OK", probe.stdout)
 
 
 if __name__ == "__main__":
