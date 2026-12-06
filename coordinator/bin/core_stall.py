@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json, re
-from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -226,3 +226,80 @@ def apply_merge_health_repair(updated: dict[str, Any], repair: Mapping[str, Any]
         updated["repair"] = None
         if observed == head and not regressions: return (None, [{"signal": signal}])
     return (None, regressions)
+
+
+TICK_JOB, HEAL_REPO, DRIVE_LOG = "dev.coordinator.tick", "shyamsivakumar/mac-ops", Path(".local/state/harness-loop/drive.log")
+TICK_LOG_TAIL_BYTES, REFUSAL_LOG_TAIL_BYTES, SELFTEST_REPLAY_MAX_COMMITS = 262144, 2 << 20, 5
+LEARNER_NOTIFY_ALARM = "ALARM: learner notification could not be written"
+REFUSAL_JOURNAL_ALARM, LEARNER_RECORD_ALARM = "ALARM: refusal journal unreadable", "ALARM: learner tick could not be recorded"
+HEALTH_REL_PATHS: dict[str, str] = {
+    "holds": ".coordinator/job-holds.json", "tick_log": "Library/Logs/coordinator/tick.log", "receipt": ".local/state/mac-ops/coordinator-installation.json",
+    "drift_marker": "Library/Logs/coordinator/install-drift.first-seen", "drift_cache": "Library/Logs/coordinator/install-drift.status.json",
+    "merge_health": ".local/state/mac-ops/merge-health.json", "queue_dir": "Code/coordinator/queue",
+}
+def health_path(home: str | Path, key: str) -> Path:
+    return Path(home) / HEALTH_REL_PATHS[key]
+def build_journal_probe(repo: str = HEAL_REPO) -> str:
+    return (
+        "import json, sys, time\nfrom pathlib import Path\nsys.path.insert(0, 'coordinator/bin')\nimport journal\nhead = sys.argv[1]\n"
+        "receipt = Path.home() / '.local/state/mac-ops/coordinator-installation.json'\nreceipt.parent.mkdir(parents=True)\n"
+        'receipt.write_text(json.dumps({"source_sha": head, "checkout": str(Path.cwd()), "installed_at": time.time(), "manifest": {}}))\n'
+        f"row = journal.emit('merge_health_probe', 'tick_health', repo={repo!r}, head=head)\n"
+        'durable = isinstance(row, dict) and not row.get("spooled") and row in journal.recent_rows()\n'
+        'reason = "missing receipt" if row is None else "spooled receipt" if isinstance(row, dict) and row.get("spooled") else "unreadable receipt"\n'
+        'print("PASS journal-write" if durable else "FAIL journal-write: " + reason)\nraise SystemExit(0 if durable else 1)\n'
+    )
+JOURNAL_PROBE: str = build_journal_probe()
+def stale_log_probe_cmd(age: float | None, hold_reason: str | None, uid: int, *, job: str = TICK_JOB, window_s: float = STALE_LOG_WINDOW_S) -> list[str] | None:
+    return None if hold_reason is not None or (age is not None and age <= window_s) else ["launchctl", "print", f"gui/{uid}/{job}"]
+def drift_status_plan(raw_cache: str | None, python_exe: str, checkout: str | Path, now: float, *, ttl_s: float = DRIFT_CACHE_TTL_S) -> tuple[dict[str, Any], list[str] | None]:
+    try:
+        loaded: Any = json.loads(raw_cache) if raw_cache is not None else {}
+    except ValueError:
+        loaded = {}
+    report: dict[str, Any] = loaded if isinstance(loaded, dict) and "checked" in loaded else {"checked": 0}
+    cmd = [python_exe, str(Path(checkout) / "install_coordinator.py"), "status", "--no-smoke"] if now - report["checked"] >= ttl_s else None
+    return report, cmd
+def drift_report_in_sync(report: Mapping[str, Any]) -> bool:
+    return bool(report["in_sync"] and not report.get("config_key_drift", []))
+def stop_rules_journal_moments(now: float, stop_days_s: float) -> tuple[float, float]:
+    return (now, now - stop_days_s - 86400)
+def parse_stop_rules_journal_lines(lines: Iterable[str]) -> Iterator[Any]:
+    for line in lines:
+        if '"pr":null' in line and '"via_tick"' not in line:
+            continue
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+def tail_offset(file_size: int, max_bytes: int) -> int:
+    return max(0, file_size - max_bytes)
+def decode_tail_lines(raw: bytes, *, offset: int = 0) -> list[str]:
+    return raw.decode("utf-8", "replace").split("\n")[bool(offset):-1]
+def refusal_alarm_modes(env: Mapping[str, str], *, scheduled: bool) -> tuple[bool, bool]:
+    return (env.get("COORD_REFUSAL_SPIKES") != "off", scheduled and env.get("COORD_LEARNER") != "off")
+def refusal_log_sources(home: str | Path, env: Mapping[str, str], *, drive_log: Path = DRIVE_LOG) -> tuple[tuple[str, Path], tuple[str, Path]]:
+    queue_dir = Path(env["COORDQ_DIR"]) if "COORDQ_DIR" in env else health_path(home, "queue_dir")
+    return (("drive", Path(home) / drive_log), ("dispatch", queue_dir / "dispatch.log"))
+def board_command(python_exe: str, module_file: str | Path, board_args: Sequence[str]) -> list[str]:
+    return [python_exe, str(Path(module_file).with_name("board.py")), *board_args]
+def join_alarms(parts: Iterable[str | None]) -> str:
+    return "\n".join(part for part in parts if part)
+def unreadable_health_signals(signals: Mapping[str, Any], reported: Collection[str] = ()) -> list[str]:
+    return [signal for signal, value in signals.items() if value is None and signal not in reported]
+def replay_revision_window(chain: Sequence[str], baseline: str) -> list[str] | None:
+    return list(chain[:chain.index(baseline) + 1]) if baseline in chain else None
+def selftest_replay_step_spec(python_exe: str, source: str | Path, revision: str, profile: str, base_env: Mapping[str, str], home: str | Path, *, run_journal_probe: bool = False, journal_probe: str = JOURNAL_PROBE) -> tuple[list[str], dict[str, str]]:
+    cmd = [python_exe, "-B", "-c", journal_probe, revision] if run_journal_probe else [python_exe, str(Path(source) / "coordinator/overnight/overnight"), "selftest"]
+    return ["/usr/bin/sandbox-exec", "-p", profile, *cmd], {**base_env, "HOME": str(home), "TMPDIR": str(home), "COORDINATOR_TEST_ISOLATION_DIR": str(Path(home) / "isolation")}
+def selftest_replay_step_timeout(deadline: float, now: float, *, step_s: float = SELFTEST_REPLAY_STEP_S) -> float | None:
+    return None if (remaining := deadline - now) <= 0 else min(remaining, step_s)
+def step_selftest_attribution(verdict: str, revision: str, culprit: str | None) -> tuple[bool, str | None]:
+    return (True, culprit) if verdict == "pass" else (False, revision) if verdict == "fail" else (True, None)
+def probe_journal_durable(probe: object) -> bool:
+    return bool(probe) and not (isinstance(probe, Mapping) and probe.get("spooled"))
+def merge_health_revert_kwargs(repair: Mapping[str, Any]) -> dict[str, Any]:
+    return {"signal": repair.get("signal", "selftest"), "before": True, "after": False, "observed_head": repair["observed_head"]}
+def should_raise_merge_health_review(updated: Mapping[str, Any], regressions: Sequence[Any], head: str) -> bool:
+    return bool(regressions) and updated["healed"] != head and not updated["alarm"]
+
