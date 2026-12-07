@@ -92,11 +92,13 @@ class DecisionsBoardTests(unittest.TestCase):
                     patch.object(lane, "DRY", False):
                 lane.gate_round_decision(repo, 715, head, ledger, gate={"threadId": "t-gate-3"})
                 lane.gate_round_decision(repo, 715, head, ledger, gate={"threadId": "t-gate-3"})
-                items = json.loads(board.read_text())["items"]
+                # Design notes are Coordinator items: they land on the owner board, not Shyam's (2026-12-07).
+                owner = board.with_name("mac-ops-owner.json")
+                items = json.loads(owner.read_text())["items"]
                 self.assertEqual([item["id"] for item in items], ["design-note-shyamsivakumar-alpha-agent-715"])
                 self.assertEqual(items[0]["group"], "Coordinator")
                 self.assertIn("t-gate-3", items[0]["why"])
-                self.assertFalse(board.with_name("mac-ops-owner.json").exists())
+                self.assertFalse(board.exists() and json.loads(board.read_text())["items"])
                 with patch.object(lane, "pull_settled", return_value=True):
                     removed = lane.reconcile_prompt_items({"repos": {repo: {"prs": []}}})
                 self.assertEqual(removed, 1)
@@ -119,7 +121,7 @@ class DecisionsBoardTests(unittest.TestCase):
                 with patch.dict(os.environ, {"COORDINATOR_TEST_ISOLATION_DIR": str(iso)}, clear=False):
                     os.environ.pop("COORDINATOR_DECISIONS", None)
                     lane.gate_round_decision(repo, 716, head, {f"rounds:{repo}#716": {"count": 3, "head": head}})
-                    iso_board = iso / "decisions.json"
+                    iso_board = iso / "mac-ops-owner.json"
                     self.assertEqual([i["id"] for i in json.loads(iso_board.read_text())["items"]],
                                      ["design-note-shyamsivakumar-alpha-agent-716"])
                     with patch.object(lane, "pull_settled", return_value=True):
@@ -127,7 +129,7 @@ class DecisionsBoardTests(unittest.TestCase):
                     self.assertEqual(json.loads(iso_board.read_text())["items"], [])
                 with patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(env_board)}, clear=False):
                     lane.gate_round_decision(repo, 717, head, {f"rounds:{repo}#717": {"count": 3, "head": head}})
-                    self.assertEqual([i["id"] for i in json.loads(env_board.read_text())["items"]],
+                    self.assertEqual([i["id"] for i in json.loads(env_board.with_name("mac-ops-owner.json").read_text())["items"]],
                                      ["design-note-shyamsivakumar-alpha-agent-717"])
                     self.assertTrue(lane.clear_gate_round_decision(repo, 717, {}))
                     self.assertEqual(json.loads(env_board.read_text())["items"], [])
@@ -138,8 +140,9 @@ class DecisionsBoardTests(unittest.TestCase):
                         patch.dict(os.environ, {"COORDINATOR_DECISIONS": str(env_board),
                                                 "COORDINATOR_TEST_ISOLATION_DIR": str(iso)}, clear=False):
                     lane.gate_round_decision(repo, 718, head, {f"rounds:{repo}#718": {"count": 3, "head": head}})
-                    self.assertEqual([i["id"] for i in json.loads(patched.read_text())["items"]],
-                                     ["design-note-shyamsivakumar-alpha-agent-718"])
+                    self.assertIn("design-note-shyamsivakumar-alpha-agent-718",
+                                  [i["id"] for i in json.loads(patched.with_name("mac-ops-owner.json").read_text())["items"]])
+                    self.assertEqual(json.loads(patched.read_text())["items"], [])
                     self.assertEqual(json.loads(env_board.read_text())["items"], [])
 
 
