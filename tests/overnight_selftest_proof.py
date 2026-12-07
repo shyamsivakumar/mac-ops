@@ -2679,12 +2679,13 @@ def gate_round_cap():
         loader = importlib.machinery.SourceFileLoader("coordq_status", str(_coordq_path()))
         coordq = importlib.util.module_from_spec(importlib.util.spec_from_loader("coordq_status", loader))
         loader.exec_module(coordq)
-        cards = len(json.loads(board.read_text())["items"])
+        # Design notes now also land on this owner board (Coordinator 2026-12-07); the check counts the other cards.
+        cards = len([i for i in json.loads(board.read_text())["items"] if not i["id"].startswith("design-note-")])
         key = f"roundcap:{repo}#50"
         two = {f"fix:{repo}#50:{head}": "sent" for head in heads[:2]}
         result = act(50, heads[2], two, board=False)
         exact(result.endswith("the round cap is on coordq status"), True)
-        exact(len(json.loads(board.read_text())["items"]), cards)
+        exact(len([i for i in json.loads(board.read_text())["items"] if not i["id"].startswith("design-note-")]), cards)
         exact(f"rounds-decision:{repo}#50" in two, False)
         entry = two[key]
         exact({k: entry[k] for k in ("repo", "pr", "head", "rounds", "gate", "lines")},
@@ -2708,7 +2709,7 @@ def gate_round_cap():
         exact(act(50, heads[2], dry, verdict=("absent", None, ""), board=False, dry=True),
               "DRY #50: no fix round, the round cap goes to coordq status")
         exact(key in dry, False)
-        exact(len(json.loads(board.read_text())["items"]), cards)
+        exact(len([i for i in json.loads(board.read_text())["items"] if not i["id"].startswith("design-note-")]), cards)
         # A card an earlier version raised is taken off the board, and a
         # removal that fails is retried on the next pass.
         old = {f"fix:{repo}#51:{head}": "sent" for head in heads[:3]}
