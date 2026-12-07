@@ -818,6 +818,7 @@ class V2TickFailurePathsTests(unittest.TestCase):
 
 
 class V2TickRealJournalReplayTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("V2_LIVE_JOURNAL") == "1", "reads the live journal, which gains new event kinds hourly; zero unknowns is #2155's acceptance (run with V2_LIVE_JOURNAL=1)")
     def test_live_journal_dry_run_under_10_seconds_and_zero_unknowns(self) -> None:
         jpath = resolve_journal_path()
         self.assertTrue(jpath.is_file(), f"journal missing: {jpath}")
