@@ -30,6 +30,7 @@ _RUN_EVENTS = frozenset("enqueued attempt_started launched attempt_ended job_end
 _AUTHORITATIVE_HEAD_EVENTS = frozenset("pr_opened pr_updated pr_new_head gate_queued scope_checked merged merged_outside_lane partial_merged".split())
 _REOPEN_EXPLICIT_HEAD_EVENTS = frozenset("pr_opened pr_updated pr_new_head".split())
 KNOWN_EVENTS: frozenset[str] = frozenset((
+    "launch_deferred resend_no_thread "  # old-harness kinds added 2026-12-07; recorded, never acted on
     "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
     "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed "
     "auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped "
