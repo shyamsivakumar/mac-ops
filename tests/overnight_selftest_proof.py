@@ -1618,7 +1618,8 @@ def watchdog():
             lane.watchdog()
         return buffer.getvalue()
 
-    with patch("builtins.open", side_effect=opened),          patch.object(lane, "inbox_liveness", return_value=None),          patch.object(time, "time", return_value=now),          patch.object(os.path, "getmtime", side_effect=lambda path: mtimes[path]),          patch.object(lane.json, "dump", side_effect=saved),          patch.object(os, "replace") as replace,          patch.object(lane.subprocess, "run", side_effect=fake_run),          patch.object(alarms, "MUTE_PATH", mute),          patch.object(alarms, "read_board", side_effect=read_board),          patch.object(alarms, "write_board", side_effect=write_board):
+    # The card routes to the owner board; this fixture models one board, so both paths name it.
+    with patch.dict(os.environ, {"COORDINATOR_OWNER_BOARD": decisions}), patch("builtins.open", side_effect=opened),          patch.object(lane, "inbox_liveness", return_value=None),          patch.object(time, "time", return_value=now),          patch.object(os.path, "getmtime", side_effect=lambda path: mtimes[path]),          patch.object(lane.json, "dump", side_effect=saved),          patch.object(os, "replace") as replace,          patch.object(lane.subprocess, "run", side_effect=fake_run),          patch.object(alarms, "MUTE_PATH", mute),          patch.object(alarms, "read_board", side_effect=read_board),          patch.object(alarms, "write_board", side_effect=write_board):
         # A quiet log is not a dead job. Every job is loaded and exits
         # clean, so the stale gatekeep log must not raise an alarm.
         stale = {path: now - 200 * 60 for path in mtimes}
