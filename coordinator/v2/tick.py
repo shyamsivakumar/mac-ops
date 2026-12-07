@@ -470,7 +470,7 @@ def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
     for grp in groups:
         for item in grp:
             if isinstance(item, Mapping):
-                if item.get("reason") == "unknown_event" and item.get("event") in journal.KNOWN_EVENTS:
+                if item.get("reason") in ("unknown_event", "unknown_launch_event") and item.get("event") in journal.KNOWN_EVENTS:
                     continue
                 loc = item.get("source") if item.get("source") is not None else item.get("index")
                 key = (loc, item.get("line"), item.get("event"), item.get("reason"))

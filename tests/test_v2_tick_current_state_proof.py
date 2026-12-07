@@ -106,6 +106,7 @@ class V2TickCurrentStateProofTests(unittest.TestCase):
                 {"v": 1, "ts": now - 8000, "event": "ticket_abandoned", "actor": "ticket", "repo": REPO_AT, "ticket": 105, "data": {"reason": "superseded"}},
                 {"v": 1, "ts": now - 7900, "event": "board_refused", "actor": "board", "repo": REPO_AT, "data": {"reason": "duplicate"}},
                 {"v": 1, "ts": now - 7800, "event": "scope_read_failed", "actor": "lane", "repo": REPO_AT, "pr": 10, "data": {"error": "timeout"}},
+                {"v": 1, "ts": now - 7700, "event": "dispatch_overrun", "actor": "supervisor", "data": {"reason": "awake_limit"}},
                 # Genuinely open PR #20 with PASS verdict on current head -> MUST plan gh_merge
                 {"v": 1, "ts": now - 400, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 20, "ticket": 200, "head": HEAD_3, "data": {"base": "main"}},
                 {"v": 1, "ts": now - 300, "event": "gate_verdict", "actor": "lane", "repo": REPO_AT, "pr": 20, "head": HEAD_3, "thread": "thr-g20", "model": "gpt-6.2-astra",
