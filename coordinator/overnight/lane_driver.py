@@ -17,7 +17,6 @@ import re
 import signal  # noqa: F401
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime as local_datetime, timedelta  # noqa: F401
 from types import FunctionType
@@ -342,16 +341,6 @@ STALL_STATE = {}
 ApiBudgetExhausted = gh_gateway.ApiBudgetExhausted
 
 
-_ITEM_ERROR_LOCK = threading.Lock()
-
-
-def item_error_line(text):
-    """One whole ITEM ERROR line per call; worker threads print these concurrently (tick alert 2026-12-06)."""
-    with _ITEM_ERROR_LOCK:
-        print(text)
-        sys.stdout.flush()
-
-
 def api_remaining():
     return gh_gateway.api_remaining()
 
@@ -448,7 +437,7 @@ def item_boundary(repo, item, ledger):
         first = output.splitlines() + stderr.splitlines()
         code = getattr(exc, "returncode", "timeout")
         command = shlex.join(exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
-        item_error_line(f"ITEM ERROR repo={repo} item={item} command={command!r} exit={code} output={(first[0] if first else '')!r}")
+        print(f"ITEM ERROR repo={repo} item={item} command={command!r} exit={code} output={(first[0] if first else '')!r}")
 
 
 class _WorkerCancelled(Exception): pass
@@ -480,7 +469,7 @@ def run_repo_workers(repos, phase, worker, ledger, deadline=None):
     [t.start() for _, t in threads]; [t.join(max(0.0, end - time.monotonic())) for _, t in threads]
     for repo, t in threads:
         if t.is_alive():
-            cancels[repo].set(); ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1; item_error_line(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout output='worker exceeded {limit:g}s deadline; abandoned for this pass'"); (not DRY and journal.emit("worker_timeout", "lane", repo=repo, item=phase, deadline=limit))
+            cancels[repo].set(); ledger["_item_failures"] = ledger.get("_item_failures", 0) + 1; print(f"ITEM ERROR repo={repo} item={phase} command='worker' exit=timeout output='worker exceeded {limit:g}s deadline; abandoned for this pass'"); (not DRY and journal.emit("worker_timeout", "lane", repo=repo, item=phase, deadline=limit))
         else:
             wl = wls[repo]; ledger.update({k: v for k, v in wl.items() if k != "_item_failures" and (k not in base or (v is not base[k] and base[k] != v))}); [ledger.pop(k, None) for k in set(base) - set(wl)]
             if f := wl.get("_item_failures", 0): ledger["_item_failures"] = ledger.get("_item_failures", 0) + f
