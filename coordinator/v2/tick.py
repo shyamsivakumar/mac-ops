@@ -700,6 +700,15 @@ def _execute_action(
         if not tid:
             if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
             return ActionResult(action, False, "invalid thread id")
+        # Never settle a live thread (2026-12-07: reap tried to settle three running Fable design climbs as
+        # "looping"). Read the thread first; settle only when T3 says it is not running, waiting or mid-run.
+        rrc, rout = t3("t3_thread_read", {"threadId": tid, "limit": 1})
+        try:
+            th = json.loads(rout).get("thread", {}) if rrc == 0 else {}
+        except (ValueError, AttributeError):
+            th = {}
+        if rrc == 0 and isinstance(th, dict) and (th.get("activeRunId") or th.get("status") in ("running", "waiting", "starting", "queued", "preparing")):
+            return ActionResult(action, True, f"skipped: thread is live ({th.get('status')})")
         rc, out = t3("t3_thread_organize", {"threadId": tid, "action": "settle"})
         if rc != 0 and isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ())) if rc == 0 else ()
