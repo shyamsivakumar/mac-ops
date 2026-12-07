@@ -1,10 +1,10 @@
 """Pure launch planning and attempt tracking from journal events (Harness v2 FR2)."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict, namedtuple
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Set as AbstractSet
 import math, re
-from typing import Any
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 DEFAULT_BASE_REF, DEFAULT_CAP, DEFAULT_REVIEW_MAX, DEFAULT_LOCAL_SLOTS, DEFAULT_CPUS, MAX_ATTEMPTS = "origin/main", 999, 999, 4, 14, 3
 BUILD_TASK_TYPES = frozenset("standard risky design large ui research rca chore worker quick hard".split())
@@ -36,8 +36,8 @@ DEFAULT_REPOS: dict[str, dict[str, Any]] = {
         "strategy-replay-workbench SRW a187512a-ba4d-430a-826c-e305adc8f72e", "mac-ops MO a55b7217-1c6b-462c-806f-81c1b9604f33", "scrapers SCR 6c792995-7da6-49cf-88ac-53188fb1cfbd", "sams-llm-wiki LMW 53d72301-944e-470c-aced-9ecbca84bd8e", "scripture-scroll STS a064ca62-3006-4afd-af51-1061d21ab29b ios", "CineJar JAR 44f6ef91-82c0-4022-8f8a-ccccdbde2b67 ios",
         "fantasy-football-toolkit FFBT 81c77e25-64b1-48ee-a4ef-1b9ca2b50407", "openscan OPN 443142ae-f2b3-4c2e-8d12-8774042fd47c ios", "recoup RCP 7a64fb00-f498-43c2-a560-e792deb71715 ios", "catalouge CTL 5aa90db1-b09a-4637-903f-7057b9a4fea1 ios", "tunerise TNR de991f1e-33dc-4570-86d9-5a0a8a47a8f5 ios", "digitized/Concerning NING fd6cecd8-8494-41bb-9d42-63dac0ae1a8d"))
 }
-LaunchRequest = namedtuple("LaunchRequest", "attempt tool kind task_type model_selection workspace workspace_reason workspace_strategy brief title project_id repo ticket pr head thread_id runtime_mode")
-Plan = namedtuple("Plan", "requests attempts skipped unknown")
+LaunchRequest = NamedTuple("LaunchRequest", [("attempt", str), ("tool", str), ("kind", str), ("task_type", Optional[str]), ("model_selection", Optional[Dict[str, Any]]), ("workspace", str), ("workspace_reason", str), ("workspace_strategy", Optional[Dict[str, Any]]), ("brief", str), ("title", str), ("project_id", Optional[str]), ("repo", Optional[str]), ("ticket", Optional[int]), ("pr", Optional[int]), ("head", Optional[str]), ("thread_id", Optional[str]), ("runtime_mode", str)])
+Plan = NamedTuple("Plan", [("requests", Tuple[LaunchRequest, ...]), ("attempts", Tuple[Dict[str, Any], ...]), ("skipped", Tuple[Dict[str, Any], ...]), ("unknown", Tuple[Dict[str, Any], ...])])
 
 def _s(v: Any) -> str | None: return v if isinstance(v, str) and v else None
 def _gs(m: Mapping[str, Any], *keys: str) -> str | None: return next((v for k in keys if (v := _s(m.get(k)))), None)
@@ -91,7 +91,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
 
 def _fold_state(state: Any) -> dict[str, Any]:
     cfg: Mapping[str, Any] = state if isinstance(state, Mapping) else {}
-    raw_in = state.get("events", ()) if isinstance(state, Mapping) else getattr(state, "events", state)
+    raw_in = state.get("events", ()) if isinstance(state, Mapping) else (state.events if hasattr(state, "events") and _is_seq(state.events) else state)
     unk, raw_events = ([], raw_in) if _is_seq(raw_in) else ([{"index": -1, "event": None, "reason": "bad_events" if isinstance(state, Mapping) else "bad_state"}], ())
     overflow, max_ts, orb_reset_at = _s(cfg.get("overflow_provider")) or "amp", 0.0, 0.0
     open_att: dict[str, dict[str, Any]] = {}; term_sig: dict[str, dict[str, Any]] = {}; pr_builder_sel: dict[tuple[str, int], dict[str, Any]] = {}; item_att: dict[Any, str] = {}
@@ -135,7 +135,8 @@ def _fold_state(state: Any) -> dict[str, Any]:
         elif ev in _PROVIDER_EVENTS or ev == "limit_learned":
             if not (prov := _s(d.get("provider")) or _s(raw.get("provider"))) or is_retired(prov): continue
             if ev == "provider_unblocked": blocked_exp.pop(prov, None); continue
-            exp = _finite(d.get("reset_at")) or _finite(d.get("expires_at")) or (math.inf if ev == "provider_probe_failed" else (ts or 0.0) + 86400.0 if ev == "provider_exhausted" else (ts or 0.0) + secs if (secs := _finite(d.get("seconds"))) and secs > 0 else math.inf)
+            exp = _finite(d.get("reset_at")) or _finite(d.get("expires_at"))
+            if exp is None: exp = math.inf if ev == "provider_probe_failed" else (ts or 0.0) + 86400.0 if ev == "provider_exhausted" else (ts or 0.0) + secs if (secs := _finite(d.get("seconds"))) and secs > 0 else math.inf
             blocked_exp[prov] = max(blocked_exp.get(prov, 0.0), exp)
             if ev == "provider_exhausted" and prov == overflow: orb_reset_at = max(orb_reset_at, exp)
         elif ev == "route_observed" and (prov := _s(d.get("provider"))) and (dem := _finite(d.get("demand"))) and dem > 0:
@@ -226,7 +227,7 @@ def plan(state: Any, want: Any) -> Plan:
     build_lim, rev_lim = max(0, cap - (0 if (rr := _int(cfg.get("review_reserve"), 0)) is None else rr)), min(DEFAULT_REVIEW_MAX if (rm := _int(cfg.get("review_max"), 0)) is None else rm, cap)
     planned, live_total, live_review = set(), len(st["open_attempts"]), sum(1 for r in st["open_attempts"].values() if r["kind"] in REVIEW_KINDS or r["attempt"].startswith(REVIEW_PREFIXES))
     def skip(oi: int, reason: str, att: str | None = None, **extra: Any) -> None: skipped.append({"want_index": oi, "attempt": att, "reason": reason, **extra})
-    for oi, w in sorted(enumerate(items), key=lambda p: (-(_finite(p[1].get("priority")) or 0.0) if isinstance(p[1], Mapping) else 0.0, p[0])):
+    for oi, w in sorted(enumerate(items), key=lambda p: (-(float(v) if isinstance(p[1], Mapping) and isinstance(v := p[1].get("priority", 0), (int, float)) and not isinstance(v, bool) else 0.0), p[0])):
         if stopped or not isinstance(w, Mapping): skip(oi, "dispatch_stopped" if stopped else "bad_want"); continue
         raw_kind, raw_req = _s(w.get("kind")), _gs(w, "clientRequestId", "request", "attempt") or ""
         tool = _s(w.get("tool")) or ("t3_thread_send" if raw_kind == "send" else "t3_thread_launch")
@@ -245,13 +246,14 @@ def plan(state: Any, want: Any) -> Plan:
         if rt_mode not in RUNTIME_MODES: skip(oi, "bad_runtime_mode", attempt); continue
         if tool == "t3_thread_send":
             if lclass == "review" or not (tid := _gs(w, "threadId", "thread_id")): skip(oi, "gate_requires_new_thread" if lclass == "review" else "missing_thread_id", attempt); continue
-            task_type, sel, ws_reason, ws_strat = None, None, "existing thread", None; workspace: str | None = "local"; att_data: dict[str, Any] = {"provider": None, "taskType": None, "workspace": "local", "tool": tool}
+            task_type, sel, workspace, ws_reason, ws_strat = None, None, "local", "existing thread", None; att_data: dict[str, Any] = {"provider": None, "taskType": None, "workspace": "local", "tool": tool}
         else:
             tid, task_type = None, _gs(w, "taskType", "task_type") or ("review" if kind in REVIEW_KINDS else "fix" if kind in ("fix", "check") else "panel" if kind == "panel" else "standard")
             if task_type not in TASK_TYPES: skip(oi, "invalid_task_type", attempt); continue
             ws_strat, ws_err = _ws_strategy(w, kind, head, base, base_sha, scratch)
-            workspace, ws_reason = (None, ws_err) if ws_err else _place(repo, repo_cfg, scratch=scratch, st=st)
-            if workspace is None: skip(oi, ws_reason, attempt); continue
+            ws_loc, ws_reason = (None, ws_err) if ws_err else _place(repo, repo_cfg, scratch=scratch, st=st)
+            if ws_loc is None: skip(oi, ws_reason, attempt); continue
+            workspace = ws_loc
             sel, mod_err = _select_model(w, kind, task_type, repo, pr, head, attempt, require_amp=(workspace == "amp"), st=st)
             if mod_err or sel is None: skip(oi, mod_err or "all_models_blocked", attempt); continue
             att_data = {"provider": sel["instanceId"], "taskType": task_type, "workspace": workspace, "workspaceStrategy": ws_strat}
