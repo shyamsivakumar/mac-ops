@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, NamedTuple
 
-from coordinator.v2 import gate, journal
+from coordinator.v2 import gate
 
 GATE_ROUND_CAP, KEEP_FIXING_LABEL, BRIEF_LIMIT, OPEN_FINDINGS_NONE = 3, "gate:keep-fixing", 6000, "Open critical or major findings: none"
 
@@ -19,10 +19,26 @@ _TRANSIENT_NET = re.compile(r"\b(?:timed?\s+out|timeout|connection\s+(?:refused|
 
 _FIX_TARGET_EVS = frozenset("fix fix_sent fix_resent fix_idle fix_skipped_owned owner_grace_expired round_cap round_cap_extended gate_cap_waived repo_access_blocked recut".split())
 _KNOWN_FIX = _FIX_TARGET_EVS | frozenset(("repo_access_alert_failed", "conflict_sent", "resend", "background_wake_resend"))
-_FIX_WORDS, _VERDICT_EVS, _SEVS = ("fix", "round_cap", "repo_access", "recut", "owner_grace"), frozenset(("gate", "gate_verdict", "review")), frozenset(("critical", "major", "minor"))
+_FIX_WORDS, _VERDICT_EVS, _MERGED_EVS, _SEVS = ("fix", "round_cap", "repo_access", "recut", "owner_grace"), frozenset(("gate", "gate_verdict", "review")), frozenset(("merged", "merged_outside_lane", "partial_merged")), frozenset(("critical", "major", "minor"))
 _FLAG_EVS = frozenset(("gate_cap_waived", "round_cap_extended", "recut", "repo_access_blocked", "fix_skipped_owned", "fix_idle"))
-_HEAD_EVS = _KNOWN_FIX | _VERDICT_EVS | journal.MERGED_EVENTS | frozenset("gate_queued gate_finding gate_skipped enqueued attempt_started launched prereview_findings prereview_queued prereview_skipped scope_checked scope_to_builder proof_run merge_intent merge_held merge_hold".split())
-_KNOWN_JOURNAL_EVS = _HEAD_EVS | journal.KNOWN_EVENTS | frozenset(("auto_release",))
+_HEAD_EVS = _KNOWN_FIX | _VERDICT_EVS | _MERGED_EVS | frozenset("gate_queued gate_finding gate_skipped enqueued attempt_started launched prereview_findings prereview_queued prereview_skipped scope_checked scope_to_builder proof_run merge_intent merge_held merge_hold".split())
+_KNOWN_JOURNAL_EVS = _HEAD_EVS | frozenset((
+    "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned attempt_ended "
+    "auto_release auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled "
+    "auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified "
+    "auto_revert backstop_catch board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned "
+    "claim_released close_failed dead_run_reported decision decision_answered decision_cleared decision_expired "
+    "decision_queue_cleared decision_queue_fallback decision_queue_fallback_failed decision_queued decision_raised "
+    "decision_shown dispatch_overrun dropped experiment_needs_click experiment_promoted experiment_promotion_refused "
+    "experiment_undone floor_topup gate_score_dropped inbox_run_failed inbox_would_wake incident_poll_failed install_verified "
+    "issue_already_closed job_ended launch_failed learner_tick limit_learned main_refresh_fetch_timeout "
+    "merge_health_needs_review merge_health_probe merge_health_unreadable older_heads placement proof_fetch_failed "
+    "proof_rescoped provider_blocked provider_exhausted provider_probe_failed provider_rate_limited provider_unblocked "
+    "queue_fallback refused reviewer_token_missing route_observed run_early_end run_reaped scope_read_failed slots "
+    "stack_base_unreadable stack_prepared start_deferred start_refused thread_archived thread_ended ticket_abandoned "
+    "ticket_closed ticket_opened ticket_started verdict_block_missing verify_fix_result wait_cycle_broken "
+    "wait_source_unreadable worker_timeout"
+).split())
 
 
 class Decision(NamedTuple):
@@ -196,7 +212,7 @@ def decide(state: Any, pr: Any) -> Decision:
             mark_attempt("dropped" if ev == "dropped" else "ended", item, thr, att, r_head if same_pr and kind in ("fix", "continue") else None); continue
         if not same_pr: continue
 
-        if ev in journal.MERGED_EVENTS: pr_merged = True
+        if ev in _MERGED_EVS: pr_merged = True
         elif ev in _FLAG_EVS and r_head: flags.setdefault(ev, set()).add(r_head)
         elif ev == "owner_grace_expired" and r_head: flags.get("fix_skipped_owned", set()).discard(r_head)
         elif ev == "round_cap":
