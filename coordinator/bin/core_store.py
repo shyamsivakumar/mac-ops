@@ -738,7 +738,8 @@ ALARM_STATE_KEY, ALARM_OWNER_SESSION = "alarms", "t1j"
 ALARM_OWNER_IDS: re.Pattern[str] = re.compile(
     r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch|partial-mac-ops-\d+-\d+"
     r"|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest"
-    r"|learner-fast-speed|lane-fix-idle-.+|lane-repo-access-.+")
+    r"|learner-fast-speed|lane-fix-idle-.+|lane-repo-access-.+"
+    r"|partial-.+")  # Coordinator items, not Shyam's board (Coordinator 2026-12-07)
 ALARM_PRODUCER_OWNED: re.Pattern[str] = re.compile(
     r"lane-gate-rounds-.+|prompt-merge-.+|lane-close-failed-.+|lane-merged-unreviewed-.+"
     r"|merge-pass-stuck-.+|factory-watchdog|factory-zero-merge"

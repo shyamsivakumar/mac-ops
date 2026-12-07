@@ -14,7 +14,7 @@ class OwnerBoardRoutes(unittest.TestCase):
 
     def test_product_alarms_stay_on_the_decisions_board(self):
         self.assertEqual(alarms.board_for("/x/decisions.json", "approval-alpha-agent-700").name, "decisions.json")
-        self.assertEqual(alarms.board_for("/x/decisions.json", "partial-alpha-agent-433-670").name, "decisions.json")
+        self.assertEqual(alarms.board_for("/x/decisions.json", "partial-alpha-agent-433-670").name, "mac-ops-owner.json")  # Coordinator item (2026-12-07)
 
 
 if __name__ == "__main__":
