@@ -111,18 +111,17 @@ def _work_target_key(ev: Mapping[str, Any], rec: Mapping[str, Any] | None = None
     pr, ticket = (ev.get("pr") if ev.get("pr") is not None else (src.get("pr") or meta.get("pr"))), (ev.get("ticket") if ev.get("ticket") is not None else (src.get("ticket") or meta.get("ticket")))
     if repo and pr is not None and head: return ("pr", (kind or "run", repo.lower(), pr, head.lower()[:7]))
     if repo and ticket is not None: return ("ticket", (repo.lower(), ticket))
-    att = ev.get("attempt") or src.get("attempt") or (ev.get("data") or {}).get("request")
+    att = att if isinstance((att := ev.get("attempt") or src.get("attempt")), str) and att else (ev.get("data") or {}).get("request")
     return ("att", _RETRY_SUFFIX_RE.sub("", att)) if isinstance(att, str) and att else None
 
 def _make_dead(rrec: Mapping[str, Any], cat: str, rsn: str, act: str, *, age: float | None = None, sil: float | None = None, cids: tuple[str, ...] = ()) -> DeadRun:
     return DeadRun(str(rrec["run_id"]), cat, rsn, act, rrec.get("repo"), rrec.get("ticket"), rrec.get("pr"), rrec.get("head"), rrec.get("thread"), rrec.get("attempt"), rrec.get("kind"), None if age is None else round(age, 3), None if sil is None else round(sil, 3), cids)
 
 def _build_events(runs: Iterable[DeadRun], claims: Iterable[ClaimToFree], now: float) -> tuple[dict[str, Any], ...]:
-    base = {"v": 1, "ts": now, "actor": "reap", "item": None, "model": None, "arm": None}
     return tuple(
-        [{**base, "event": "run_reaped", "repo": dr.repo, "ticket": dr.ticket, "pr": dr.pr, "head": dr.head, "thread": dr.thread, "attempt": dr.attempt, "kind": dr.kind,
+        [{"v": 1, "ts": now, "event": "run_reaped", "actor": "reap", "repo": dr.repo, "ticket": dr.ticket, "pr": dr.pr, "head": dr.head, "thread": dr.thread, "item": None, "attempt": dr.attempt, "kind": dr.kind, "model": None, "arm": None,
           "data": {"run_id": dr.run_id, "category": dr.category, "reason": dr.reason, "action": dr.action, "claim_ids": list(dr.claim_ids), **({"age_seconds": round(dr.age_seconds, 3)} if dr.age_seconds is not None else {}), **({"silence_seconds": round(dr.silence_seconds, 3)} if dr.silence_seconds is not None else {})}} for dr in runs]
-        + [{**base, "event": "claim_released", "repo": cl.repo, "ticket": cl.ticket, "pr": cl.pr, "head": None, "thread": cl.thread, "attempt": None, "kind": None,
+        + [{"v": 1, "ts": now, "event": "claim_released", "actor": "reap", "repo": cl.repo, "ticket": cl.ticket, "pr": cl.pr, "head": None, "thread": cl.thread, "item": None, "attempt": None, "kind": None, "model": None, "arm": None,
             "data": {"claim_id": cl.claim_id, "owner": cl.owner, "reason": cl.reason, **({"run_id": cl.run_id} if cl.run_id is not None else {})}} for cl in claims]
     )
 
@@ -172,8 +171,8 @@ def _eval_runs(ctx: Mapping[str, Any], now: float, from_views: bool) -> tuple[li
                 if dr is not None: add_dead(dr, rrec["item"]); continue
             if repo_l and pr is not None and (head or not from_views):
                 pkey, grace = (repo_l, pr), (0.0 if kind in ("gate", "review") or status == "queued" else SUPERSEDED_GRACE_SECONDS)
-                if (pst := pr_status.get(pkey)) is not None and now - (pst[1] if pst[1] is not None else (started or 0.0)) >= grace: flag(rrec, "superseded", f"pr_{pst[0]}", "settle", age=age, c=cids); continue
-                if head and (lh := pr_head.get(pkey)) is not None and not _same_head(head, lh[0]) and now - (lh[1] if lh[1] is not None else (started or 0.0)) >= grace: flag(rrec, "superseded", "head_moved", "settle", age=age, c=cids); continue
+                if (pst := pr_status.get(pkey)) is not None and now - ((pst[1] or started or 0.0) if from_views else pst[1]) >= grace: flag(rrec, "superseded", f"pr_{pst[0]}", "settle", age=age, c=cids); continue
+                if head and (lh := pr_head.get(pkey)) is not None and not _same_head(head, lh[0]) and now - ((lh[1] or started or 0.0) if from_views else lh[1]) >= grace: flag(rrec, "superseded", "head_moved", "settle", age=age, c=cids); continue
                 if not from_views and status == "running" and started is not None and (rc := pr_cap.get(pkey)) is not None and kind in ("fix", "gate") and (rc[0] is None or _same_head(head, rc[0])) and started <= rc[1] and (kind != "gate" or not any(_same_head(head, vh) for vh in pr_verdicts.get(pkey, ()))): flag(rrec, "looping", "round_cap", "park", age=age, c=cids); continue
             if status == "running" and repo_l and ticket is not None and kind == "build" and (trec := tickets.get((repo_l, ticket))) is not None:
                 att_n = _att_num(rk, rrec["attempt"])
@@ -184,7 +183,7 @@ def _eval_runs(ctx: Mapping[str, Any], now: float, from_views: bool) -> tuple[li
             if not from_views and thr and len(ctx["early_ends"].get(thr, ())) >= EARLY_END_LOOP_CAP: flag(rrec, "looping", "early_end_loop", "park", c=cids); continue
             if kind == "build" and repo_l and ticket is not None:
                 tkey = (repo_l, ticket); trec, att_n = tickets.get(tkey), _att_num(rk, rrec["attempt"])
-                if (trec is not None and (trec["stage"] in ("closed", "abandoned", "merged") or (att_n is not None and trec["attempt"] > att_n) or (not from_views and trec["open_ts"] is None and not cids and out_s not in _FAILED_OUTCOMES) or (from_views and trec["merged"] is not None))) or (trec and trec["open_prs"]) or tkey in ctx.get("extra_open_prs", ()): continue
+                if (trec is not None and (trec["stage"] in ("closed", "abandoned", "merged") or (att_n is not None and trec["attempt"] > att_n) or (not from_views and trec["open_ts"] is None and not cids and out_s not in _FAILED_OUTCOMES) or (from_views and trec["merged"] is not None))) or ctx["tk_open"].get(tkey) or tkey in ctx.get("extra_open_prs", ()): continue
                 df = 0 if from_views else len(ctx["daily_fails"].get((repo_l, ticket, day_now), ()))
                 if out_s in _FAILED_OUTCOMES or status in ("dropped", "failed"): rsn_b, sil_v = f"run_{out_s or status}", None
                 elif rrec["ended_ts"] is not None:
@@ -212,13 +211,14 @@ def _dead_from_views(state: Any, now: float, opts: dict[str, Any]) -> ReapPlan:
     runs_map, claims_map = _attr(state, "runs") or {}, _attr(state, "claims") or {}
     if not isinstance(runs_map, Mapping) or not isinstance(claims_map, Mapping): raise ValueError("state views must expose mapping runs and claims")
     open_ci, merged_ci, closed_ci, tk_ci = ({(str(k[0]).lower(), k[1]): v for k, v in (_attr(state, n) or {}).items() if isinstance(k, tuple) and len(k) == 2} for n in ("open_prs", "merged_prs", "closed_prs", "tickets"))
-    pr_status = {**{k: ("closed", _finite(_attr(v, "last_ts"))) for k, v in closed_ci.items()}, **{k: ("merged", _finite(_attr(v, "last_ts"))) for k, v in merged_ci.items()}}
+    pr_status = {**{k: ("closed", _finite(_attr(open_ci.get(k) or v, "last_ts"))) for k, v in closed_ci.items()}, **{k: ("merged", _finite(_attr(open_ci.get(k) or v, "last_ts"))) for k, v in merged_ci.items()}}
     pr_head = {k: (h, _finite(_attr(v, "last_ts"))) for k, v in open_ci.items() if (h := _attr(v, "head"))}
     full_m = {(k[0], tk): _finite(_attr(v, "merged_ts")) or _finite(_attr(v, "last_ts")) or 0.0 for k, v in merged_ci.items() if isinstance((tk := _attr(v, "ticket")), int) and not isinstance(tk, bool) and not _attr(v, "partial")}
-    open_tk = [(k[0], tk, k[1]) for k, pv in open_ci.items() if isinstance((tk := _attr(pv, "ticket")), int) and not isinstance(tk, bool)]
-    tickets: dict[tuple[str, int], dict[str, Any]] = {k: {"stage": "started", "attempt": 0, "open_ts": 0.0, "prog_ts": 0.0, "closed_ts": None, "task_type": None, "open_prs": set(), "merged": full_m.get(k)} for k in set(tk_ci) | set(full_m) | {(r, t) for r, t, _ in open_tk}}
+    tk_open: dict[tuple[str, int], set[int]] = {}
+    for k, pv in open_ci.items():
+        if isinstance((tk := _attr(pv, "ticket")), int) and not isinstance(tk, bool): tk_open.setdefault((k[0], tk), set()).add(k[1])
+    tickets: dict[tuple[str, int], dict[str, Any]] = {k: {"stage": "started", "attempt": 0, "open_ts": 0.0, "prog_ts": 0.0, "closed_ts": None, "task_type": None, "merged": full_m.get(k)} for k in set(tk_ci) | set(full_m)}
     for tkey, tv in tk_ci.items(): tickets[tkey].update(stage=str(_attr(tv, "stage") or "started"), attempt=att if isinstance((att := _attr(tv, "attempt")), int) and not isinstance(att, bool) else 0)
-    for r, t, p in open_tk: tickets[(r, t)]["open_prs"].add(p)
     runs, reaped_keys, thr_latest = {}, set(), {}
     for rid, rv in runs_map.items():
         started = _finite(_attr(rv, "started_ts")) or _finite(_attr(rv, "last_ts"))
@@ -228,7 +228,7 @@ def _dead_from_views(state: Any, now: float, opts: dict[str, Any]) -> ReapPlan:
         if isinstance(th, str) and th and (th not in thr_latest or (started or 0.0) >= thr_latest[th][0]): thr_latest[th] = (started or 0.0, run_id)
         status, eff_end = ("running", None) if (status in ("ended", "dropped", "failed") and raw_end is not None and raw_end > now) else (status, raw_end if (raw_end is not None and raw_end <= now) else None)
         runs[run_id] = {**{f: _attr(rv, f) for f in ("repo", "ticket", "pr", "head", "kind", "attempt", "item")}, "run_id": run_id, "status": status, "thread": th, "started_ts": started, "ended_ts": eff_end, "outcome": str(_attr(rv, "outcome") or ""), "reaped": status == "reaped"}
-    dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, _ = _eval_runs({**opts, "runs": runs, "pr_status": pr_status, "pr_head": pr_head, "tickets": tickets, "reaped_keys": reaped_keys, "cur_thr_run": {k: v[1] for k, v in thr_latest.items()}}, now, True)
+    dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, _ = _eval_runs({**opts, "runs": runs, "pr_status": pr_status, "pr_head": pr_head, "tickets": tickets, "tk_open": tk_open, "reaped_keys": reaped_keys, "cur_thr_run": {k: v[1] for k, v in thr_latest.items()}}, now, True)
     claims_out, seen, by_cid = [], set(), {str(_attr(cv, "claim_id") or ""): cv for cv in claims_map.values() if _attr(cv, "claim_id")}
     for cid, rsn in (_attr(state, "stale_claims") or {}).items():
         if isinstance(cid, str) and cid and cid not in seen:
@@ -273,12 +273,12 @@ def dead(state: Any, now: float) -> ReapPlan:
         elif ev is not None and ev["ts"] <= now_f: ordered.append((ev["ts"], orig_idx, ev))
     ordered.sort(key=lambda row: (row[0], row[1]))
 
-    runs, run_aliases, cur_thr_run, tickets, claims, claim_cur = {}, {}, {}, {}, {}, {}
+    runs, run_aliases, cur_thr_run, tickets, tk_open, claims, claim_cur = {}, {}, {}, {}, {}, {}, {}
     pr_head, pr_seen, pr_verdicts, pr_status, pr_cap, pr_tk, pr_mseq = {}, {}, {}, {}, {}, {}, {}
     target_fails, early_ends, daily_fails, ended_seq, claim_limits = {}, {}, {}, {}, {}
     reaped_keys, archived_thrs, target_reaped, rel_claims = set(), set(), set(), set()
 
-    def ensure_tk(tkey: tuple[str, int]) -> dict[str, Any]: return tickets.setdefault(tkey, {"stage": "todo", "attempt": 0, "open_ts": None, "saved_open_ts": None, "merged_by": None, "task_type": None, "prog_ts": 0.0, "open_prs": set(), "merged": None, "closed_ts": None})
+    def ensure_tk(tkey: tuple[str, int]) -> dict[str, Any]: return tickets.setdefault(tkey, {"stage": "todo", "attempt": 0, "open_ts": None, "saved_open_ts": None, "merged_by": None, "task_type": None, "prog_ts": 0.0, "merged": None, "closed_ts": None})
     def rebind(old_k: str, new_k: str) -> None:
         for dm in (run_aliases, cur_thr_run): dm.update((k, new_k) for k, v in dm.items() if v == old_k)
 
@@ -304,7 +304,8 @@ def dead(state: Any, now: float) -> ReapPlan:
             if name in ("merged", "merged_outside_lane", "partial_merged"):
                 pr_status[pkey], pr_mseq[pkey] = ("merged", ts), idx; pr_cap.pop(pkey, None)
                 if eff_tk is not None:
-                    trec = ensure_tk((repo_l, eff_tk)); trec["open_prs"].discard(pr); trec["prog_ts"] = max(trec["prog_ts"], ts)
+                    tk_open.get((repo_l, eff_tk), set()).discard(pr)
+                    trec = ensure_tk((repo_l, eff_tk)); trec["prog_ts"] = max(trec["prog_ts"], ts)
                     if name == "partial_merged":
                         if trec["stage"] == "merged" and trec["merged_by"] == pr: trec.update(stage="started", open_ts=trec["saved_open_ts"], merged_by=None)
                         if trec["merged"] is not None and trec["merged"][2] == pr: trec["merged"] = None
@@ -314,7 +315,7 @@ def dead(state: Any, now: float) -> ReapPlan:
             elif name == "pr_closed":
                 if pr_status.get(pkey, ("",))[0] != "merged": pr_status[pkey] = ("closed", ts)
                 pr_cap.pop(pkey, None)
-                if eff_tk is not None and (trec := tickets.get((repo_l, eff_tk))): trec["open_prs"].discard(pr)
+                if eff_tk is not None: tk_open.get((repo_l, eff_tk), set()).discard(pr)
             elif name == "pr_opened" and pr_status.get(pkey, ("",))[0] == "closed": pr_status.pop(pkey, None)
             if (is_auth_head := bool(head) and name in ("pr_opened", "pr_updated", "pr_new_head", "gate_queued", "scope_checked", "merged", "merged_outside_lane", "partial_merged")):
                 seen_hs, cur_h = pr_seen.setdefault(pkey, []), pr_head.get(pkey)
@@ -324,7 +325,7 @@ def dead(state: Any, now: float) -> ReapPlan:
                     pr_head[pkey] = (head, ts); seen_hs.append(head)
                     if eff_tk is not None:
                         trec = ensure_tk((repo_l, eff_tk)); trec["prog_ts"] = max(trec["prog_ts"], ts); wt_tk = ("ticket", (repo_l, eff_tk)); target_fails.pop(wt_tk, None); target_reaped.discard(wt_tk)
-            if eff_tk is not None and pr_status.get(pkey, ("open",))[0] == "open" and (is_auth_head or name == "gate_finding"): ensure_tk((repo_l, eff_tk))["open_prs"].add(pr)
+            if eff_tk is not None and pr_status.get(pkey, ("open",))[0] == "open" and (is_auth_head or name == "gate_finding"): tk_open.setdefault((repo_l, eff_tk), set()).add(pr)
             if name == "round_cap": pr_cap[pkey] = (head, ts)
             elif name in ("gate_cap_waived", "recut") or (name == "round_cap_extended" and (rc := pr_cap.get(pkey)) is not None and (rc[0] is None or head is None or _same_head(head, rc[0]))): pr_cap.pop(pkey, None)
             elif name in ("gate_verdict", "gate", "review") and ev["kind"] != "prereview":
@@ -409,7 +410,7 @@ def dead(state: Any, now: float) -> ReapPlan:
     for cid, c in claims.items():
         cev = c["ev"]; cd, act = cev["data"], str(cev["data"]["action"])
         if cid not in rel_claims and act != "release" and not (act == "stuck" and "hint" in cd): (live_claims if cid in active_cids else sup_claims).append((cid, cev))
-    ctx = {**opts, "runs": runs, "pr_status": pr_status, "pr_head": pr_head, "pr_cap": pr_cap, "pr_verdicts": pr_verdicts, "tickets": tickets, "extra_open_prs": extra_open_prs, "reaped_keys": reaped_keys,
+    ctx = {**opts, "runs": runs, "pr_status": pr_status, "pr_head": pr_head, "pr_cap": pr_cap, "pr_verdicts": pr_verdicts, "tickets": tickets, "tk_open": tk_open, "extra_open_prs": extra_open_prs, "reaped_keys": reaped_keys,
            "archived_thrs": archived_thrs, "cur_thr_run": cur_thr_run, "early_ends": early_ends, "daily_fails": daily_fails, "target_fails": target_fails, "target_reaped": target_reaped, "claim_limits": claim_limits, "live_claims": live_claims}
     dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, claim_to_run = _eval_runs(ctx, now_f, False)
     all_reaped_l, claims_out, seen = {k.lower(): k for k in (flagged_ids | reaped_keys)}, [], set()
