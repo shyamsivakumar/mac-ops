@@ -2223,7 +2223,8 @@ def consolidation_guard():
          patch.object(ticket.alarms, "route_update", lambda *a, **k: "wrote"), patch.object(ticket.journal, "emit", lambda *a, **k: log.append([a[0]])), \
          contextlib.redirect_stdout(io.StringIO()):
         ticket.keep_open_partial("shyamsivakumar/mac-ops", 7, 8, "a" * 40, "m", "x")
-    exact([entry for entry in log if entry != ["label", "create"]], [["issue", "reopen"], ["issue", "edit"], ["issue", "comment"], ["partial_merged"]])
+    # A partial merge leaves a stage:todo ticket at stage:todo so its finish PR flows (Coordinator 2026-12-06): no label edit.
+    exact([entry for entry in log if entry != ["label", "create"]], [["issue", "reopen"], ["issue", "comment"], ["partial_merged"]])
     log.clear()
     closed.update(stateReason="NOT_PLANNED", comments=[])
     with patch.object(ticket, "gh_json", lambda args, **kw: closed), patch.object(ticket, "gh", lambda args, **kw: log.append(args[:2])), \
