@@ -84,8 +84,8 @@ class Card(Mapping[str, Any]):
     def __len__(self) -> int: return len(self._KEYS)
     def to_board_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {k: getattr(self, k) for k in ("id", "group", "kind", "title", "why")}
-        out.update({k: getattr(self, k) for k in ("default", "deadline") if getattr(self, k) is not None})
         if self.board == "owner": out["owner"] = self.owner
+        out.update({k: getattr(self, k) for k in ("default", "deadline") if getattr(self, k) is not None})
         if self.options: out["options"] = [{"label": o} for o in self.options]
         return out
 
@@ -204,7 +204,7 @@ class _Tracker:
 
     def _absorb(self, dst: dict[str, Any], src: Mapping[str, Any], why: str) -> None:
         self.deduped.append({"id": dst["id"], "legacy_id": src.get("legacy_id") or src.get("id"), "reason": why})
-        dst["prs"].extend(n for n in src["prs"] if n not in dst["prs"])
+        dst["prs"].extend(n for n in [*src["prs"], *([src["pr"]] if src.get("pr") is not None else [])] if n not in dst["prs"])
         if src.get("head"): dst["head"] = src["head"]
         dst["legacy_ids"].extend(l for l in src["legacy_ids"] if l != dst["id"] and l not in dst["legacy_ids"])
         dst["alarm_contributors"].update(src["alarm_contributors"])
@@ -226,11 +226,11 @@ class _Tracker:
         board, owner = _board_and_owner(cid, repo, kw.get("owner"), legacy_id)
         self.open_cards[cid] = {**fields, "id": cid, "category": _safe_cat(cat), "board": board, "owner": owner, "group": kw.get("group") or "Coordinator", "repo": repo, "ticket": tk, "since_ts": ts}
 
-    def open_subject(self, subj: str, ts: float, *, cat_hint: Any = None, fallback_cat: str = "action", require_hint: bool = False, **kw: Any) -> None:
+    def open_subject(self, subj: str, ts: float, *, cat_hint: Any = None, fallback_cat: str = "action", require_hint: bool = False, use_hint_reason: bool = False, **kw: Any) -> None:
         cid, h = _canonical_subject(subj, self.repos, self.pr_to_ticket)
         if require_hint and not h: return
         repo_v, tk_v, pr_v, def_v = kw.pop("repo", None), kw.pop("tk", None), kw.pop("pr", None), kw.pop("default", None)
-        self.open_or_dedup(cid, h.get("category") or _safe_cat(cat_hint, fallback_cat), ts, repo=repo_v or h.get("repo"), tk=tk_v if tk_v is not None else h.get("ticket"), pr=pr_v if pr_v is not None else h.get("pr"), default=def_v or h.get("default"), reason=h.get("reason"), legacy_id=subj, **kw)
+        self.open_or_dedup(cid, h.get("category") or _safe_cat(cat_hint, fallback_cat), ts, repo=repo_v or h.get("repo"), tk=tk_v if tk_v is not None else h.get("ticket"), pr=pr_v if pr_v is not None else h.get("pr"), default=def_v or h.get("default"), reason=h.get("reason") if use_hint_reason else None, legacy_id=subj, **kw)
 
     def withdraw(self, cid: str, reason: str, ts: float, *, answer: str | None = None, by: str | None = None, remember_settled: bool = False, clear_settled: bool = False, recorded_answer: bool = False) -> None:
         if clear_settled: self.settled.pop(cid, None); self.recorded_raises.discard(cid); self.recorded_answers.discard(cid)
@@ -312,13 +312,13 @@ def _apply_events(events: Iterable[Any], repos: _RepoIndex, now: float | None, b
         elif ev == "close_failed" and repo and tk is not None: tr.open_or_dedup(f"close-failed:{repo}#{tk}", "close_failed", ts, repo=repo, tk=tk, pr=pr, head=head, default="keep open", reason=_nonempty(d.get("check")))
         elif ev == "experiment_needs_click" and (exp := _nonempty(d.get("experiment"))): tr.open_or_dedup(f"promote-click:{exp}", "promote_click", ts, default="leave")
         elif ev in ("experiment_promoted", "experiment_undone") and (exp := _nonempty(d.get("experiment"))): tr.withdraw(f"promote-click:{exp}", "moot_experiment_settled", ts)
-        elif ev in ("decision_queued", "decision_raised") and _is_eligible_subject(subj): tr.open_subject(subj, ts, cat_hint=d.get("category") or kind, repo=repo, tk=tk, pr=pr, head=head, reopen=bool(d.get("reopen")), recorded_raise=(ev == "decision_raised"), **_card_kw(d))
+        elif ev in ("decision_queued", "decision_raised") and _is_eligible_subject(subj): tr.open_subject(subj, ts, cat_hint=d.get("category") or kind, use_hint_reason=True, repo=repo, tk=tk, pr=pr, head=head, reopen=bool(d.get("reopen")), recorded_raise=(ev == "decision_raised"), **_card_kw(d))
         elif ev in ("decision", "decision_answered", "decision_cleared", "decision_expired", "decision_queue_cleared"): tr.withdraw(_canonical_subject(subj, repos, tr.pr_to_ticket)[0], "answered" if ev in ("decision", "decision_answered") else ("expired" if ev == "decision_expired" else "cleared"), ts, answer=_nonempty(d.get("answer")), by=_nonempty(d.get("by")), remember_settled=True, recorded_answer=(ev in ("decision", "decision_answered")))
         elif ev == "approval_wait_started" and _is_eligible_subject(subj): tr.open_subject(subj, ts, fallback_cat="approval", title=_nonempty(d.get("title")) or f"Approval needed: {subj}", why=_nonempty(d.get("why")) or "Waiting for explicit approval.", default="hold", options=("approve", "hold", "close"), owner=_nonempty(d.get("owner")) or "shyam")
         elif ev == "approval_wait_ended": tr.withdraw(_canonical_subject(subj, repos, tr.pr_to_ticket)[0], "answered", ts, remember_settled=True, recorded_answer=True)
         elif ev in ("alarm_raised", "alarm_withdrawn") and _is_eligible_subject(subj):
             if ev == "alarm_withdrawn": cid, h = _canonical_subject(subj, repos, tr.pr_to_ticket); tr.withdraw_alarm(cid, subj, _nonempty(d.get("reason")) or "healed", ts, h.get("pr"))
-            else: tr.open_subject(subj, ts, require_hint=True, group=_nonempty(d.get("group")), alarm_contributor=subj)
+            else: tr.open_subject(subj, ts, require_hint=True, use_hint_reason=True, group=_nonempty(d.get("group")), alarm_contributor=subj)
         elif ev == "board_cli" and _is_eligible_subject(subj):
             verb, cd, cid = d["verb"], (d["card"] if isinstance(d.get("card"), Mapping) else {}), _canonical_subject(subj, repos, tr.pr_to_ticket)[0]
             if verb == "remove": tr.withdraw(cid, "cleared", ts, remember_settled=True)
