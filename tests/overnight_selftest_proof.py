@@ -77,14 +77,21 @@ def load_coordq():
     return module
 
 
+ROUTING_POOL = r'''{"build":[{"id":"neon","selection":{"instanceId":"antigravity","model":"gemini-4-neon"},"vendor":"google","leads":["rca","risky","design","hard"]},{"id":"cursor","selection":{"instanceId":"cursor","model":"default"},"vendor":"cursor"},{"id":"terra","selection":{"instanceId":"codex","model":"gpt-6.1-terra"},"vendor":"openai","only":["quick","chore","standard","ui","research"]},{"id":"sonnet","selection":{"instanceId":"claudeAgent","model":"claude-sonnet-5-5"},"vendor":"anthropic","only":["quick","chore","standard","ui","research"]},{"id":"carbon","selection":{"instanceId":"antigravity","model":"gemini-4-carbon"},"vendor":"google","only":["quick","chore","standard","ui","research"]},{"id":"sol","selection":{"instanceId":"codex","model":"gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"max"}]},"vendor":"openai","leads":["rca","risky","design","hard"],"only":["rca","risky","design","hard"]},{"id":"opus","selection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"},"vendor":"anthropic","leads":["rca","risky","design","hard"],"only":["rca","risky","design","hard"]}],"fix":[{"id":"neon","selection":{"instanceId":"antigravity","model":"gemini-4-neon"},"vendor":"google"},{"id":"sol-max","selection":{"instanceId":"codex","model":"gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"max"}]},"vendor":"openai"},{"id":"cursor","selection":{"instanceId":"cursor","model":"default"},"vendor":"cursor"},{"id":"sonnet","selection":{"instanceId":"claudeAgent","model":"claude-sonnet-5-5"},"vendor":"anthropic"},{"id":"carbon","selection":{"instanceId":"antigravity","model":"gemini-4-carbon"},"vendor":"google"}],"review":[{"id":"astra-api","selection":{"instanceId":"openai-api","model":"openai/gpt-6.2-astra"},"vendor":"openai"},{"id":"astra-sub","selection":{"instanceId":"codex","model":"gpt-6.2-astra"},"vendor":"openai"},{"id":"opus-api","selection":{"instanceId":"anthropic-api","model":"anthropic/claude-opus-5-5"},"vendor":"anthropic"},{"id":"opus-sub","selection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"},"vendor":"anthropic"},{"id":"neon","selection":{"instanceId":"antigravity","model":"gemini-4-neon"},"vendor":"google"},{"id":"sol","selection":{"instanceId":"codex","model":"gpt-6.2-sol"},"vendor":"openai"}],"panel":[{"id":"fable","selection":{"instanceId":"claudeAgent","model":"claude-fable-5-2"},"vendor":"anthropic"},{"id":"astra","selection":{"instanceId":"codex","model":"gpt-6.2-astra"},"vendor":"openai"},{"id":"grok","selection":{"instanceId":"cursor","model":"grok-4.7"},"vendor":"xai"},{"id":"sonnet","selection":{"instanceId":"claudeAgent","model":"claude-sonnet-5-5"},"vendor":"anthropic"}],"measured":{"floor":0.5,"noise":0.1,"stats":{}},"rules":{"every build type (standard, risky, design, large, ui, research, rca, chore)":"rank eligible build subscriptions by observed routing signals","fix and finish rounds":"rank eligible fix subscriptions by observed routing signals","reviewer vendor must differ from the builder's executed vendor":"rank independent reviewers by observed routing signals","a provider that fails with no credits, usage limit or auth":"is skipped for all callers until its hourly probe answers","builder:<id> label":"tries that entry first, then the list","panel":"runs only when Shyam asks for one (Fable on request); nothing starts a panel on its own","never":"OpenAI API models (instance openai-api) as builders"}}'''
+
+
 @contextlib.contextmanager
 def fixture_models():
     """The one model list from the checkout, with no blocked provider.
 
     The evals forbid live files, so the list and the blocked state are read
     once here and the module answers from them."""
-    seed = ROOT.parent / "models.json"
-    env = {"COORDINATOR_MODELS": str(seed)} if seed.is_file() else {}
+    # The evals test routing mechanics (fallback order, vendor split) against a fixed multi-model pool; production
+    # models.json is Neon builds and Opus reviews only (Shyam 2026-12-07). The pool is embedded so the installed
+    # selftest needs no fixture file.
+    seed = Path(tempfile.mkdtemp(prefix="selftest-models-")) / "models.json"
+    seed.write_text(ROUTING_POOL, encoding="utf-8")
+    env = {"COORDINATOR_MODELS": str(seed)}
     with patch.dict(os.environ, env):
         import lane_driver as lane
         lists = lane.model_list.load()
@@ -2223,7 +2230,8 @@ def consolidation_guard():
          patch.object(ticket.alarms, "route_update", lambda *a, **k: "wrote"), patch.object(ticket.journal, "emit", lambda *a, **k: log.append([a[0]])), \
          contextlib.redirect_stdout(io.StringIO()):
         ticket.keep_open_partial("shyamsivakumar/mac-ops", 7, 8, "a" * 40, "m", "x")
-    exact([entry for entry in log if entry != ["label", "create"]], [["issue", "reopen"], ["issue", "edit"], ["issue", "comment"], ["partial_merged"]])
+    # A partial merge leaves a stage:todo ticket at stage:todo so its finish PR flows (Coordinator 2026-12-06): no label edit.
+    exact([entry for entry in log if entry != ["label", "create"]], [["issue", "reopen"], ["issue", "comment"], ["partial_merged"]])
     log.clear()
     closed.update(stateReason="NOT_PLANNED", comments=[])
     with patch.object(ticket, "gh_json", lambda args, **kw: closed), patch.object(ticket, "gh", lambda args, **kw: log.append(args[:2])), \
