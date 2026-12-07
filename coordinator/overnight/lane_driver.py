@@ -17,7 +17,6 @@ import re
 import signal  # noqa: F401
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime as local_datetime, timedelta  # noqa: F401
 from types import FunctionType
