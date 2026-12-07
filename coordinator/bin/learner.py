@@ -260,6 +260,7 @@ _TEXT_RULES = (
     ("rule-shared-stash", "rule_broken", "Block shared-worktree stash mutation", "hook", "nonuser", re.compile(r"\bgit\s+st" r"ash\s+(?:push|save|pop|apply|drop|clear|-u)\b")),
     ("rule-coauthored", "rule_broken", "Strip Co-Authored-By trailers in commit-msg hook", "hook", "nonuser", re.compile(r"Co-Authored-By:\s*Claude", re.I)),
 )
+_NOT_REPORT_ROLES = ("tool", "toolCall", "tool_call", "tool_result", "toolResult")
 _AUTO_USER = ("Push on the rest", "Tick alert:", "Continue", "[", "Morning learner")
 _CORRECTION_RE = re.compile(r"\b(?:why (?:not|using|didn't|are we not|were there)|should be no|shouldn't|we're not|never |anytime i|default to|don't |havent traded|haven't traded)\b", re.I)
 _SHYAM_MISS_RE = re.compile(r"\b(?:havent traded|haven't traded|not trading|why didn't|broken|bug)\b", re.I)
@@ -328,7 +329,7 @@ def _daily_scan(rows, day):
             if role == "user" and not clean.startswith(_AUTO_USER):
                 users[tkey].append((ts, rid, clean, {m.lower() for m in _TOPIC_RE.findall(clean)}))
                 if in_day and _CORRECTION_RE.search(clean): add(f"correction:{sha256(clean[:120].lower().encode()).hexdigest()[:10]}", "correction", f"Shyam correction: {clean[:80]}", clean[:200], (rid,), ts, caught_by="shyam", enforceable=False, quote=clean[:200])
-            if in_day and role not in ("tool", "toolCall", "tool_call"):
+            if in_day and role not in _NOT_REPORT_ROLES:
                 topics = {m.lower() for m in _TOPIC_RE.findall(clean)}
                 for key, cat, title, enf, _, pat in _TEXT_RULES:
                     if cat == "incident" and pat.search(text):
