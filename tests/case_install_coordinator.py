@@ -834,7 +834,7 @@ class TestLocalBoardConfig(unittest.TestCase):
             installed = home / ".coordinator/tickets.json"
             installed.parent.mkdir(parents=True, exist_ok=True)
             config = json.loads((CHECKOUT / "coordinator/config/tickets.json").read_bytes())
-            config["repos"]["digitized/Concerning"]["key"] = "NING"
+            config["repos"]["shyamsivakumar/scrapers"]["key"] = "SCR-LOCAL"
             installed.write_text(json.dumps(config))
             differs = [str(t) for t, _, _ in install_coordinator.changes(CHECKOUT, home)]
             self.assertNotIn(str(installed), differs)
