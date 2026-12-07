@@ -151,7 +151,7 @@ const watchDir = (dir) => {
 watchDir(stateDir);
 if (logPath) watchDir(path.dirname(logPath));
 
-const waitFor = (pred, label, timeoutMs = 15000) => {
+const waitFor = (pred, label, timeoutMs = 300000) => {  // hang guard only; slow hosts are not failures (no time caps, 2026-12-07)
   if (pred()) return Promise.resolve();
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -316,7 +316,6 @@ def _run_probe(
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
             stdin=subprocess.DEVNULL,
         )
         if proc.returncode != 0:

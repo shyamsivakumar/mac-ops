@@ -147,8 +147,8 @@ class FastCoreHardeningTests(unittest.TestCase):
                 mock.patch.object(mod, "check_finding_rules", return_value=[]), \
                 mock.patch.object(mod.subprocess, "run", side_effect=guarded_run):
             mod.main()
-        self.assertTrue(any(kind == "entry" and e.get("MAC_OPS_FAST_CHECK_CORE") == "1" for kind, e in seen_envs), seen_envs)
-        self.assertTrue(any(kind == "run" and e.get("MAC_OPS_FAST_CHECK_CORE") == "1" for kind, e in seen_envs), seen_envs)
+        self.assertTrue(any(kind == "entry" and e.get("MAC_OPS_FAST_CHECK_CORE") == "1" for kind, e in seen_envs), [(kind, sorted(e)) for kind, e in seen_envs])
+        self.assertTrue(any(kind == "run" and e.get("MAC_OPS_FAST_CHECK_CORE") == "1" for kind, e in seen_envs), [(kind, sorted(e)) for kind, e in seen_envs])
         self.assertEqual({p: p.read_bytes() for p in ROOT.glob("evidence/**/check-proof.md")}, before)
 
         # Failing fallback propagates nonzero exit code and still writes no proof.

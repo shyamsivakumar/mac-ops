@@ -966,6 +966,9 @@ def main():
     def run(command, cwd=ROOT, timeout=None, check=True, capture=False, child_env=None):
         # `timeout` is ignored: no time caps; only a stall (no CPU, no output for STALL_SECONDS) stops a check.
         actual = [PINNED_PYTHON if part == "python3" else part for part in command]
+        if not capture:
+            return subprocess.run(actual, cwd=cwd, env=child_env or env, check=check, timeout=None,
+                                  stdin=subprocess.DEVNULL)
         res = _run_until_stalled(actual, cwd=cwd, env=child_env or env, capture=capture)
         if check and res.returncode != 0:
             raise subprocess.CalledProcessError(res.returncode, actual, res.stdout, res.stderr)
