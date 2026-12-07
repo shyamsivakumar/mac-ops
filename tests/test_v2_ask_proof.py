@@ -419,6 +419,7 @@ class V2AskPolicyTests(unittest.TestCase):
         self.assertEqual(res_jst.unknown, ({"reason": "upstream_err"},))
 
 
+@unittest.skipUnless(os.environ.get("V2_LIVE_JOURNAL") == "1", "reads the live journal, which gains new event kinds; run with V2_LIVE_JOURNAL=1")
 class V2AskReplayRealJournalTests(unittest.TestCase):
     def _classify_legacy_vs_v2(self, slice_rows: list[dict], cutoff: float) -> tuple[ask.CardList, dict[str, int]]:
         lb, lq, pr_to_tk = _reconstruct_legacy_board(slice_rows)

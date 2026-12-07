@@ -39,7 +39,7 @@
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/CineJar",
       "key": "JAR",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67"
     },
     "shyamsivakumar/fantasy-football-toolkit": {
@@ -67,7 +67,7 @@
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/catalouge",
       "key": "CTL",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1"
     },
     "shyamsivakumar/tunerise": {
@@ -75,7 +75,7 @@
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/tunerise",
       "key": "TNR",
-      "maxBuilders": 1,
+      "maxBuilders": 0,
       "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5"
     },
     "digitized/Concerning": {
