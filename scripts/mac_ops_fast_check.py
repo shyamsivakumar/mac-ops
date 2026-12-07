@@ -69,6 +69,55 @@ def uvx_command(tool, *args):
     return ["uvx", f"{tool}@{TOOL_VERSIONS[tool]}", *args]
 
 
+# No time caps (Shyam 2026-12-07): a check runs as long as it makes progress. It is stopped only when its whole
+# process group uses no CPU and writes no output for STALL_SECONDS (a real hang), never because the host is slow.
+STALL_SECONDS = int(os.environ.get("MAC_OPS_STALL_SECONDS", "900"))
+STALL_POLL = 15
+
+
+def _group_cpu_seconds(pgid):
+    pids = subprocess.run(["pgrep", "-g", str(pgid)], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split()
+    if not pids:
+        return 0.0
+    total = 0.0
+    for stamp in subprocess.run(["ps", "-o", "time=", "-p", ",".join(pids)], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.split():
+        parts = [float(x) for x in stamp.replace("-", ":").split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0.0)
+        total += parts[-3] * 3600 + parts[-2] * 60 + parts[-1]
+    return total
+
+
+def _run_until_stalled(command, *, cwd=ROOT, env=None, capture=False):
+    """Run until done; kill only after STALL_SECONDS with no CPU and no output. Raises TimeoutExpired on a stall."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=out if capture else None, stderr=err if capture else None,
+                                start_new_session=True)
+        last, idle = None, 0
+        while True:
+            try:
+                proc.wait(timeout=STALL_POLL)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            mark = (_group_cpu_seconds(proc.pid), os.fstat(out.fileno()).st_size, os.fstat(err.fileno()).st_size)
+            idle = idle + STALL_POLL if mark == last else 0
+            last = mark
+            if idle >= STALL_SECONDS:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise subprocess.TimeoutExpired(command, idle, output=f"stalled: no CPU or output for {idle} s")
+        texts = []
+        for handle in (out, err):
+            handle.seek(0)
+            texts.append(handle.read().decode("utf-8", "replace") if capture else None)
+    return subprocess.CompletedProcess(command, proc.returncode, texts[0], texts[1])
+
+
 def _remaining(deadline, cap=300):
     if deadline is None:
         return cap
@@ -914,10 +963,13 @@ def main():
     dirty = [line for line in git("status", "--porcelain", "--untracked-files=all").decode().splitlines()
              if line[3:].strip() != proof_target]
 
-    def run(command, cwd=ROOT, timeout=300, check=True, capture=False, child_env=None):
+    def run(command, cwd=ROOT, timeout=None, check=True, capture=False, child_env=None):
+        # `timeout` is ignored: no time caps; only a stall (no CPU, no output for STALL_SECONDS) stops a check.
         actual = [PINNED_PYTHON if part == "python3" else part for part in command]
-        return subprocess.run(actual, cwd=cwd, env=child_env or env, check=check, timeout=timeout,
-                              capture_output=capture, text=capture, stdin=subprocess.DEVNULL)
+        res = _run_until_stalled(actual, cwd=cwd, env=child_env or env, capture=capture)
+        if check and res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, actual, res.stdout, res.stderr)
+        return res
 
     ruff = ruff_command()
     if args.quick:
