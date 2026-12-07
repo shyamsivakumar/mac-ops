@@ -23,7 +23,7 @@ if str(BIN) not in sys.path:
 import orb_bridge as bridge  # noqa: E402
 import orb_dispatch as orb  # noqa: E402
 
-SEED_MODELS = ROOT / "coordinator" / "models.json"
+SEED_MODELS = ROOT / "tests" / "fixtures" / "models_routing.json"
 REPO = "shyamsivakumar/alpha-agent"
 PROJECT_ID = "mcp:92fa409f-f141-45d3-8306-1c79355025c8"
 EMPTY_LIST = "Title                 Last Updated  Visibility  Messages  Thread URL\n────────────────────  ────────────  ──────────  ────────  ──────────\n"

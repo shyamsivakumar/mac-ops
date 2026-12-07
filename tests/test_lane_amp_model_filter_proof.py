@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "coordinator/bin"))
 
 import lane_driver as lane  # noqa: E402
 
-SEED = ROOT / "coordinator/models.json"
+SEED = ROOT / "tests/fixtures/models_routing.json"
 REPO = "shyamsivakumar/alpha-agent"
 PROJECT_ID = "mcp:alpha"
 ALL_AMP_BUILD_MODELS = {

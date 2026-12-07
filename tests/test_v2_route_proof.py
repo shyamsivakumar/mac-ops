@@ -15,7 +15,7 @@ from coordinator.v2 import route
 
 ROOT = Path(__file__).resolve().parents[1]
 ROUTE_PATH = ROOT / "coordinator" / "v2" / "route.py"
-MODELS_PATH = ROOT / "coordinator" / "models.json"
+MODELS_PATH = ROOT / "tests" / "fixtures" / "models_routing.json"
 JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-2026-12.jsonl"
 DEFAULT_JOURNAL = Path.home() / JOURNAL_REL
 

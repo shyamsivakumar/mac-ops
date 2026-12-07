@@ -249,7 +249,7 @@ print(json.dumps({
     def test_explicit_gate_allows_the_shared_github_login(self):
         config = self.root / "gatekeep-config.json"
         config.write_text(json.dumps({"repos": {REPO: SETTINGS}}))
-        models_path = Path(__file__).resolve().parents[1] / "coordinator" / "models.json"
+        models_path = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "models_routing.json"
         options = argparse.Namespace(config=str(config), ref=f"{REPO}#{NUMBER}")
         pr = {**self.pr(), "number": NUMBER, "body": f"Refs #7\nBuilder check: PASS {self.head}"}
 

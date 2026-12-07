@@ -203,7 +203,7 @@ class IOSOneBuilderProof(unittest.TestCase):
         repos = json.loads((ROOT / "coordinator/config/tickets.json").read_text())["repos"]
         limits = {repo: settings["maxBuilders"] for repo, settings in repos.items() if "maxBuilders" in settings}
         ios = ("openscan", "tunerise", "CineJar", "scripture-scroll", "recoup", "catalouge")
-        self.assertEqual(limits, {f"shyamsivakumar/{name}": {"CineJar": 1, "tunerise": 1}.get(name, 0) for name in ios})  # Shyam 2026-12-06
+        self.assertEqual(limits, {f"shyamsivakumar/{name}": {"CineJar": 1, "tunerise": 1, "catalouge": 1}.get(name, 0) for name in ios})  # Shyam 2026-12-06
 
     def test_pending_and_reserved_continuations_count(self):
         self.issue(OPN, 31, "OPN-24")

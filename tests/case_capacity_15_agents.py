@@ -3,7 +3,7 @@ import importlib.machinery, importlib.util, json, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = json.loads((ROOT / "coordinator/models.json").read_text())
+MODELS = json.loads((ROOT / "tests/fixtures/models_routing.json").read_text())
 loader = importlib.machinery.SourceFileLoader("coordq_capacity", str(ROOT / "coordinator/bin/coordq"))
 spec = importlib.util.spec_from_loader("coordq_capacity", loader)
 coordq = importlib.util.module_from_spec(spec)

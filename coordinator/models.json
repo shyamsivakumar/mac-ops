@@ -23,12 +23,12 @@
       "vendor": "cursor"
     },
     {
-      "id": "terra",
+      "id": "sonnet",
       "selection": {
-        "instanceId": "codex",
-        "model": "gpt-6.1-terra"
+        "instanceId": "claudeAgent",
+        "model": "claude-sonnet-5-5"
       },
-      "vendor": "openai",
+      "vendor": "anthropic",
       "only": [
         "quick",
         "chore",
@@ -38,49 +38,19 @@
       ]
     },
     {
-      "id": "sonnet",
-      "selection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
-      "vendor": "anthropic",
-      "only": ["quick", "chore", "standard", "ui", "research"]
-    },
-    {
       "id": "carbon",
-      "selection": {"instanceId": "antigravity", "model": "gemini-4-carbon"},
-      "vendor": "google",
-      "only": ["quick", "chore", "standard", "ui", "research"]
-    },
-    {
-      "id": "sol",
       "selection": {
-        "instanceId": "codex",
-        "model": "gpt-6.2-sol",
-        "options": [
-          {
-            "id": "reasoningEffort",
-            "value": "max"
-          }
-        ]
+        "instanceId": "antigravity",
+        "model": "gemini-4-carbon"
       },
-      "vendor": "openai",
-      "leads": [
-        "rca",
-        "risky",
-        "design",
-        "hard"
-      ],
+      "vendor": "google",
       "only": [
-        "rca",
-        "risky",
-        "design",
-        "hard"
+        "quick",
+        "chore",
+        "standard",
+        "ui",
+        "research"
       ]
-    },
-    {
-      "id": "opus",
-      "selection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"},
-      "vendor": "anthropic",
-      "leads": ["rca", "risky", "design", "hard"],
-      "only": ["rca", "risky", "design", "hard"]
     }
   ],
   "fix": [
@@ -93,20 +63,6 @@
       "vendor": "google"
     },
     {
-      "id": "sol-max",
-      "selection": {
-        "instanceId": "codex",
-        "model": "gpt-6.2-sol",
-        "options": [
-          {
-            "id": "reasoningEffort",
-            "value": "max"
-          }
-        ]
-      },
-      "vendor": "openai"
-    },
-    {
       "id": "cursor",
       "selection": {
         "instanceId": "cursor",
@@ -116,40 +72,22 @@
     },
     {
       "id": "sonnet",
-      "selection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
+      "selection": {
+        "instanceId": "claudeAgent",
+        "model": "claude-sonnet-5-5"
+      },
       "vendor": "anthropic"
     },
     {
       "id": "carbon",
-      "selection": {"instanceId": "antigravity", "model": "gemini-4-carbon"},
+      "selection": {
+        "instanceId": "antigravity",
+        "model": "gemini-4-carbon"
+      },
       "vendor": "google"
     }
   ],
   "review": [
-    {
-      "id": "astra-api",
-      "selection": {
-        "instanceId": "openai-api",
-        "model": "openai/gpt-6.2-astra"
-      },
-      "vendor": "openai"
-    },
-    {
-      "id": "astra-sub",
-      "selection": {
-        "instanceId": "codex",
-        "model": "gpt-6.2-astra"
-      },
-      "vendor": "openai"
-    },
-    {
-      "id": "opus-api",
-      "selection": {
-        "instanceId": "anthropic-api",
-        "model": "anthropic/claude-opus-5-5"
-      },
-      "vendor": "anthropic"
-    },
     {
       "id": "opus-sub",
       "selection": {
@@ -158,8 +96,14 @@
       },
       "vendor": "anthropic"
     },
-    {"id": "neon", "selection": {"instanceId": "antigravity", "model": "gemini-4-neon"}, "vendor": "google"},
-    {"id": "sol", "selection": {"instanceId": "codex", "model": "gpt-6.2-sol"}, "vendor": "openai"}
+    {
+      "id": "opus-api",
+      "selection": {
+        "instanceId": "anthropic-api",
+        "model": "anthropic/claude-opus-5-5"
+      },
+      "vendor": "anthropic"
+    }
   ],
   "panel": [
     {
@@ -169,14 +113,6 @@
         "model": "claude-fable-5-2"
       },
       "vendor": "anthropic"
-    },
-    {
-      "id": "astra",
-      "selection": {
-        "instanceId": "codex",
-        "model": "gpt-6.2-astra"
-      },
-      "vendor": "openai"
     },
     {
       "id": "grok",

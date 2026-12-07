@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 
 
-MODELS = Path(__file__).resolve().parents[1] / "coordinator/models.json"
+MODELS = Path(__file__).resolve().parents[1] / "tests/fixtures/models_routing.json"
 
 
 class MorphModelCatalogTests(unittest.TestCase):

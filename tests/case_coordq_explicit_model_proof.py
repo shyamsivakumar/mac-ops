@@ -31,7 +31,7 @@ coordq = _load_coordq()
 
 class CoordqExplicitModelProofTest(unittest.TestCase):
     def setUp(self):
-        env = patch.dict("os.environ", {"COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")})
+        env = patch.dict("os.environ", {"COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json")})
         env.start()
         self.addCleanup(env.stop)
 

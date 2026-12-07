@@ -23,7 +23,7 @@ class SizeStatusTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         with patch.dict(os.environ, {"COORDQ_DIR": cls.tmp.name,
-                                     "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}):
+                                     "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json")}):
             cls.q = load_coordq()
         # These cases prove the strict-repo status; mac-ops is no longer strict (cap lifted 2026-12-06), so mark it strict here.
         import gate_policy
