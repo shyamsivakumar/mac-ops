@@ -44,7 +44,7 @@ ParkAction = NamedTuple("ParkAction", [("repo", str), ("ticket", int), ("reason"
 Ready = NamedTuple("Ready", [("start", tuple[StartCandidate, ...]), ("refused", tuple[Refusal, ...]), ("parked", tuple[ParkAction, ...]), ("events", tuple[dict[str, Any], ...]), ("unknown", tuple[dict[str, Any], ...])])
 
 def _s(v: Any) -> str | None: return v if isinstance(v, str) and v else None
-def _int(v: Any, lo: int = 1) -> int | None: return v if isinstance(v, int) and not isinstance(v, bool) and v >= lo else None
+def _int(v: Any, lo: float = 1) -> int | None: return v if isinstance(v, int) and not isinstance(v, bool) and v >= lo else None
 def _ascii_pos_int(s: str) -> int | None: return int(s) if s.isascii() and s.isdigit() and int(s) > 0 else None
 def _ticket_int(v: Any) -> int | None: return _int(v) if isinstance(v, int) else (_ascii_pos_int(v) if isinstance(v, str) else None)
 def _canon(text: str) -> str: return " ".join(w for w in re.split(r"[\s/,]+", text.lower()) if w and w != "and")
@@ -231,7 +231,7 @@ def _check_blockers(repo: str, num: int, rec: Mapping[str, Any], rcfg: Mapping[s
     if isinstance(body := rec.get("body"), str) and body:
         lines = _FENCED_RE.sub(" ", _DETAILS_RE.sub(" ", body)).splitlines()
         markers = _section_markers(lines, {_canon(s): s for s in (*DEFAULT_TEMPLATE, "Requires")})
-        if joined := "\n".join(t for w in ("Blocked by", "Requires") if (m := next((x for x in markers if x[1] == w), None)) and (t := _section_text(lines, markers, m, stop_unindented=True)) and t.splitlines()[0].strip().lower().rstrip(".:") not in ("none", "n/a", "nil", "-")):
+        if joined := "\n".join(t for w in ("Blocked by", "Requires") if (m := next((x for x in markers if x[1] == w), None)) and (t := _COMMENT_RE.sub("", _section_text(lines, markers, m, stop_unindented=True)).strip()) and t.splitlines()[0].strip().lower().rstrip(".:") not in ("none", "n/a", "nil", "-")):
             seen_refs: set[tuple[str, int]] = set()
             def _chk(tr: str, tn: int, lbl: str) -> None:
                 if (tr, tn) not in seen_refs and not seen_refs.add((tr, tn)) and (tr, tn) not in closed_tickets and (tr, tn) not in closed_prs and known_refs.get((tr, tn)) not in ("closed", "merged"): text_reasons.append(f"{lbl} is still open"); text_open.append((tr, tn))
@@ -316,7 +316,7 @@ def ready(state: Any) -> Ready:
                         if cp_pass is not None: h["last_pass"] = cp_pass
                         if cp_tick is not None: h["last_tick"] = cp_tick
             else: tick_count += 1
-        elif ev == "slots" and (ls := _int(d.get("live"), -10**9)) is not None and (cs := _int(d.get("cap"), -10**9)) is not None: latest_slots = {"live": ls, "cap": cs}
+        elif ev == "slots" and (ls := _int(d.get("live"), -math.inf)) is not None and (cs := _int(d.get("cap"), -math.inf)) is not None: latest_slots = {"live": ls, "cap": cs}
         elif ev == "claim_lease_learned" and isinstance(lims := d.get("limits"), Mapping): lease_limits.update({k: fv for k, v in lims.items() if isinstance(k, str) and (fv := _num(v)) is not None and fv > 0})
         elif ev == "claim":
             cid = d["claim_id"]
@@ -427,8 +427,9 @@ def ready(state: Any) -> Ready:
             else: max_builders_map[r] = mv; bad_cap_repos.discard(r)
 
     kill_switch, hold_starts, frozen = bool(meta.get("kill_switch") or meta.get("dispatch_stopped")), bool(meta.get("hold_starts")), bool(meta.get("frozen"))
-    plan_tickets = {x for x in (_iter_vals(meta.get("plan_tickets")) or ()) if isinstance(x, int) and not isinstance(x, bool)}
-    live_builders = lb if (lb := _int(meta.get("live_builders"), -10**9)) is not None else (len(meta["watch"]) if isinstance(meta.get("watch"), (list, tuple, set)) else len(active_runs))
+    raw_pt = meta.get("plan_tickets")
+    plan_tickets = {x for x in (raw_pt if isinstance(raw_pt, Iterable) and not isinstance(raw_pt, (str, bytes)) else ()) if isinstance(x, int) and not isinstance(x, bool)}
+    live_builders = lb if (lb := _int(meta.get("live_builders"), -math.inf)) is not None else (len(meta["watch"]) if isinstance(meta.get("watch"), (list, tuple, set)) else len(active_runs))
     used_slots, slot_cap = _int(meta.get("used_slots"), 0) if "used_slots" in meta else latest_slots.get("live"), next((v for cv in (meta.get("slot_cap"), meta.get("cap"), latest_slots.get("cap")) if (v := _int(cv, 0)) is not None), None)
     build_slots, build_cap = _int(meta.get("build_slots"), 0), next((v for cv in (meta.get("build_cap"), meta.get("build_limit")) if (v := _int(cv, 0)) is not None), None)
     starts, refusals, parked_actions, out_events, pass_seen, repo_started, batch_claims = [], [], [], [], [], {}, list(live_claims)
