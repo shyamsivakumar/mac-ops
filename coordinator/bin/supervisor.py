@@ -488,7 +488,7 @@ def pass_once(queue_path, recover, *, log, now=None, handle_claims=None, handle_
                 continue
         else:
             key, action = f"{ident}:a{row.get('attempt') or 0}", "relaunch" if event == "dropped" else "resend"
-        recorded_events = (action, "resend_no_thread") if row.get("pr") else ("resend", "relaunch", "issue_already_closed")
+        recorded_events = (action,) if row.get("pr") else ("resend", "relaunch", "issue_already_closed")
         recorded_events += ("run_early_end",) if action == "resend" else ()
         if any((kind, key) in acted for kind in recorded_events):
             continue
@@ -555,10 +555,6 @@ def _recover(q, pulls, action, key, row, snapshot):
                                            tool=retry["tool"], action_key=f"supervisor:{key}"), sync_drain=False)
             return action
     if not thread:
-        if pr and action == "resend":
-            # The PR's fixer thread is gone (archived or reaped). Retrying every pass changed nothing for hours
-            # (2026-12-06 CineJar #85, #88); record it once and leave the lane's idle card as the signal.
-            return "resend_no_thread"
         raise RuntimeError("no builder thread to resume")
     def enqueue(tool, args):
         q.cmd_start(argparse.Namespace(args=json.dumps(args), title=f"{action} {key}", priority=800, tool=tool,
