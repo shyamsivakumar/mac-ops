@@ -2857,8 +2857,10 @@ def keep_open_partial(repo, number, pr, head, merge, left):
     elif issue["state"] == "CLOSED":
         print(f"{repo}#{number} was closed as {issue.get('stateReason')}, not by a merge keyword; left closed")
     staged = [label["name"] for label in issue["labels"] if label["name"] in (STARTED_LABEL, "stage:todo")]
-    if staged:
-        swap_stage(repo, number, staged[0], "stage:backlog")
+    if staged and staged[0] != "stage:todo":
+        # The rest of the ticket still has to flow: back to stage:todo, not stage:backlog, so its finish PR is
+        # gated and merged (Coordinator 2026-12-06: six alpha-agent finish PRs held as "ticket is stage:backlog").
+        swap_stage(repo, number, staged[0], "stage:todo")
     item = {"id": f"partial-{repo.split('/')[1]}-{number}-{pr}", "group": "Coordinator", "kind": "action",
             "title": f"{repo}#{number} merged only a part in #{pr}: cut the rest into its own ticket",
             "why": f"The pull request says `Partial: yes`, so {repo}#{number} stays open. Left for later: {left[:500]}"}
@@ -2944,6 +2946,19 @@ def cmd_close(a):
                  thread=a.gate_thread, merge=merge)
     claims.release(ticket=f"{repo.lower()}#{number}")
     print(f"closed {repo}#{number} via {merge}")
+
+
+def cmd_set(a):
+    """Replace a ticket's stage labels with exactly one: `ticket set owner/repo#n --stage todo`."""
+    repo, n = parse_ref(a.ref)
+    new = f"stage:{a.stage}"
+    labels = [label["name"] for label in gh_json(["issue", "view", str(n), "-R", repo, "--json", "labels"])["labels"]]
+    old = [name for name in labels if name.startswith("stage:") and name != new]
+    if new in labels and not old:
+        print(f"{repo}#{n} is already {new}")
+        return
+    gh(["issue", "edit", str(n), "-R", repo, "--add-label", new, *sum((["--remove-label", name] for name in old), [])])
+    print(f"{repo}#{n}: {', '.join(old) or 'no stage'} -> {new}")
 
 
 def cmd_abandon(a):
@@ -3262,6 +3277,10 @@ def main():
     s.add_argument("--head", required=True)
     s.add_argument("--gate-thread", required=True)
     s.set_defaults(fn=cmd_close)
+    s = sub.add_parser("set", help="set a ticket's stage label (Coordinator)")
+    s.add_argument("ref")
+    s.add_argument("--stage", required=True, choices=["todo", "started", "backlog", "hold", "done"])
+    s.set_defaults(fn=cmd_set)
     s = sub.add_parser("abandon")
     s.add_argument("ref")
     s.add_argument("--reason", required=True)
