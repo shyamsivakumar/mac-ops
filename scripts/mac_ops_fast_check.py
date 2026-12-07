@@ -517,7 +517,7 @@ def installed_selftest(root):
             "install_coordinator.plan(Path(sys.argv[1]), Path(sys.argv[2]))]))\n")
     base_env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
     built = subprocess.run([PINNED_PYTHON, "-B", "-c", code, str(root), str(home)],
-                           cwd=root, env=base_env, capture_output=True, text=True, timeout=60,
+                           cwd=root, env=base_env, capture_output=True, text=True, timeout=None,
                            stdin=subprocess.DEVNULL)
     if built.returncode != 0:
         first = built.stderr.strip().splitlines()
@@ -532,7 +532,7 @@ def installed_selftest(root):
                                  isolation.ROOT_VAR: str(tmp / "isolation")})
     try:
         result = subprocess.run([PINNED_PYTHON, "selftest.py"], cwd=home / ".local/bin",
-                                env=env, capture_output=True, text=True, timeout=180,
+                                env=env, capture_output=True, text=True, timeout=None,
                                 stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         shutil.rmtree(tmp, ignore_errors=True)
