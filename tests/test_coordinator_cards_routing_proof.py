@@ -10,7 +10,7 @@ import core_store  # noqa: E402
 class CoordinatorCardsRouting(unittest.TestCase):
     def test_partial_cards_go_to_owner_board(self):
         decisions = Path("/tmp/x/decisions.json")
-        for card in ("partial-alpha-agent-749-776", "partial-CineJar-85-90"):
+        for card in ("partial-alpha-agent-749-776", "design-note-shyamsivakumar-CineJar-90"):
             self.assertEqual(core_store.alarm_board_for(decisions, card).name, "mac-ops-owner.json", card)
 
     def test_other_decisions_stay_on_shyams_board(self):
