@@ -4,12 +4,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
-from coordinator.v2 import journal, tick
+from coordinator.v2 import journal, route, tick
 
 REPO_AT = "shyamsivakumar/alpha-agent"
 REPO_MO = "shyamsivakumar/mac-ops"
@@ -18,6 +19,8 @@ HEAD_1 = "1" * 40
 HEAD_2 = "2" * 40
 HEAD_3 = "3" * 40
 HEAD_4 = "4" * 40
+LOW_LOAD = (1.5, 1.2, 1.0)
+TEST_MODELS = {k: [dict(e) for e in v] for k, v in route.DEFAULT_MODELS.items()}
 TEST_CONFIG = {
     "repos": {
         REPO_AT: {"key": "AT", "projectId": "mcp:proj-at"},
@@ -152,8 +155,17 @@ class V2TickCurrentStateProofTests(unittest.TestCase):
             self.assertEqual(rec_state.runs[f"ticket:{REPO_AT}#103:a1"].status, "ended")
 
             dec, own = Path(td) / "decisions.json", Path(td) / "owner.json"
-            r1 = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, current_state=current_state)
-            r2 = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, current_state=current_state)
+            with mock.patch.object(os, "getloadavg", side_effect=AssertionError("live getloadavg called")), \
+                 mock.patch.object(tick, "_default_config", side_effect=AssertionError("live tickets.json read")), \
+                 mock.patch.object(tick, "_load_json_optional", side_effect=AssertionError("live models.json read")):
+                r1 = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state=current_state, loadavg=LOW_LOAD)
+                r2 = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state=current_state, loadavg=LOW_LOAD)
+                r_hi = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state=current_state, loadavg=(50.0, 125.0, 120.0))
+
+            self.assertEqual([a.target for a in r_hi.actions if a.kind == "t3_launch"], [])
+            self.assertTrue(any(a.kind == "journal_event" and a.target == f"{REPO_AT}#202" and "load5" in a.detail for a in r_hi.actions))
+            with self.assertRaises(ValueError):
+                tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state=current_state, loadavg=(-1.0, 1.0))
 
             self.assertIsNone(r1.error)
             self.assertEqual(r1.unknown, (), f"expected 0 unknowns, got {r1.unknown}")
@@ -227,7 +239,8 @@ class V2TickCurrentStateProofTests(unittest.TestCase):
                 return 0, json.dumps({"threads": [{"threadId": "thr-page2", "status": "completed", "settled": False, "title": "p2", "projectId": "mcp:proj-at", "updatedAt": "2026-12-06T22:00:00Z"}], "nextCursor": None})
 
             dec, own = Path(td) / "d.json", Path(td) / "o.json"
-            r1 = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, gh=fake_gh, t3=fake_t3, fetch_current=True)
+            with mock.patch.object(os, "getloadavg", side_effect=AssertionError("live getloadavg called")):
+                r1 = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, gh=fake_gh, t3=fake_t3, fetch_current=True, loadavg=LOW_LOAD)
             self.assertIsNone(r1.error)
             self.assertEqual(t3_pages_seen, [None, 1])
             self.assertEqual(sorted(a.target for a in r1.actions if a.kind == "gh_merge"), [f"{REPO_CJ}#40", f"{REPO_AT}#30"])
@@ -239,7 +252,8 @@ class V2TickCurrentStateProofTests(unittest.TestCase):
             # Mid-wait state changes: PR #30 head moves to HEAD_3; PR #40 merges externally
             pr30_head[0] = HEAD_3
             pr40_open[0] = False
-            r2 = tick.run_tick(jfile, dry_run=True, now=now + 60, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, gh=fake_gh, t3=fake_t3, fetch_current=True)
+            with mock.patch.object(os, "getloadavg", side_effect=AssertionError("live getloadavg called")):
+                r2 = tick.run_tick(jfile, dry_run=True, now=now + 60, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, gh=fake_gh, t3=fake_t3, fetch_current=True, loadavg=LOW_LOAD)
             self.assertIsNone(r2.error)
             self.assertEqual([a for a in r2.actions if a.kind == "gh_merge"], [])
             self.assertIn(f"gate:{REPO_AT}#30:{HEAD_3}", [a.target for a in r2.actions if a.kind == "t3_launch"])
@@ -271,33 +285,40 @@ class V2TickCurrentStateProofTests(unittest.TestCase):
                 ("t3 truncated", ok_gh, lambda t, a: (0, json.dumps({"threads": [], "nextCursor": 99})), "truncated"),
             ]
             for label, gfn, tfn, needle in bad_cases:
-                res = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, gh=gfn, t3=tfn, fetch_current=True)
+                res = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, gh=gfn, t3=tfn, fetch_current=True, loadavg=LOW_LOAD)
                 self.assertEqual(res.actions, (), f"{label}: must plan nothing")
                 self.assertIsNotNone(res.error, f"{label}: must report error")
                 self.assertIn(needle, res.error or "", f"{label}: unexpected error {res.error!r}")
 
-            r_bad_cs = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, current_state={"open_prs": {}})
+            r_bad_cs = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state={"open_prs": {}}, loadavg=LOW_LOAD)
             self.assertEqual(r_bad_cs.actions, ())
             self.assertEqual(r_bad_cs.error, "invalid current_state")
 
             # Truly unknown event is STILL surfaced (only journal.KNOWN_EVENTS are classified)
-            r_ok = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, decisions_path=dec, owner_board_path=own, gh=ok_gh, t3=ok_t3, fetch_current=True)
+            with mock.patch.object(os, "getloadavg", side_effect=AssertionError("live getloadavg called")):
+                r_ok = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, gh=ok_gh, t3=ok_t3, fetch_current=True, loadavg=LOW_LOAD)
             self.assertIsNone(r_ok.error)
             self.assertEqual(r_ok.actions, ())
             self.assertEqual([u.get("event") for u in r_ok.unknown], ["totally_invented_event"])
 
+            cfg_file, mod_file = Path(td) / "tickets.json", Path(td) / "models.json"
+            cfg_file.write_text(json.dumps(TEST_CONFIG), encoding="utf-8")
+            mod_file.write_text(json.dumps(TEST_MODELS), encoding="utf-8")
+
             # CLI: --offline-replay forbidden without --dry-run
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
-                rc_off = tick.main(["--offline-replay", "--journal", str(jfile)])
+                rc_off = tick.main(["--offline-replay", "--journal", str(jfile), "--config", str(cfg_file), "--models", str(mod_file), "--now", str(now)])
             self.assertEqual(rc_off, 1)
             self.assertIn("--offline-replay requires --dry-run", err_buf.getvalue())
 
             # CLI: custom journal directory enforces current-state fetch and reports failure cleanly
             out_buf, err_buf = io.StringIO(), io.StringIO()
-            with mock.patch.object(tick, "_read_current_state", return_value=(None, "github unreachable")):
+            with mock.patch.object(tick, "_read_current_state", return_value=(None, "github unreachable")), \
+                 mock.patch.object(tick, "_default_config", side_effect=AssertionError("live tickets.json read")), \
+                 mock.patch.object(tick, "_load_json_optional", side_effect=AssertionError("live models.json read")):
                 with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                    rc = tick.main(["--dry-run", "--json", "--journal", td, "--decisions", str(dec), "--owner-board", str(own)])
+                    rc = tick.main(["--dry-run", "--json", "--journal", td, "--decisions", str(dec), "--owner-board", str(own), "--config", str(cfg_file), "--models", str(mod_file), "--now", str(now)])
             self.assertEqual(rc, 1)
             self.assertEqual([ln for ln in err_buf.getvalue().splitlines() if ln.strip()], ["tick: github unreachable"])
             self.assertNotIn("Traceback", err_buf.getvalue())

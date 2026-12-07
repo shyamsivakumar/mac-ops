@@ -748,6 +748,7 @@ def run_tick(
     gh: GhFn | None = None, t3: T3Fn | None = None, append_event: AppendFn | None = None, sync_board: BoardSyncFn | None = None,
     extra_state: Mapping[str, Any] | None = None, on_tier: Callable[[str], None] | None = None,
     current_state: Mapping[str, Any] | None = None, fetch_current: bool = False,
+    loadavg: Sequence[float] | None = None,
 ) -> TickResult:
     """Run all Harness v2 modules in axiomatic tier order, perform I/O, and journal every action."""
     t0 = time.monotonic()
@@ -768,7 +769,7 @@ def run_tick(
             jpaths=jpaths, jbase=jbase, t0=t0, eff_now=eff_now, dry_run=dry_run, since=since, until=until,
             wants=wants, models=models, config=config, decisions_path=decisions_path, owner_board_path=owner_board_path,
             gh=gh, t3=t3, append_event=append_event, sync_board=sync_board, extra_state=extra_state, on_tier=on_tier,
-            current_state=current_state, fetch_current=fetch_current,
+            current_state=current_state, fetch_current=fetch_current, loadavg=loadavg,
         )
     finally:
         if lock_fd is not None:
@@ -785,7 +786,7 @@ def _run_tick_locked(
     decisions_path: str | os.PathLike[str], owner_board_path: str | os.PathLike[str] | None,
     gh: GhFn | None, t3: T3Fn | None, append_event: AppendFn | None, sync_board: BoardSyncFn | None,
     extra_state: Mapping[str, Any] | None, on_tier: Callable[[str], None] | None,
-    current_state: Mapping[str, Any] | None, fetch_current: bool,
+    current_state: Mapping[str, Any] | None, fetch_current: bool, loadavg: Sequence[float] | None,
 ) -> TickResult:
     cfg_raw = _default_config() if config is None else config
     cfg: Mapping[str, Any] = cfg_raw if isinstance(cfg_raw, Mapping) else {}
@@ -978,7 +979,15 @@ def _run_tick_locked(
                 if (ti := _valid_pos_int(t)) is not None: tk_pulls.setdefault((r, ti), []).append({"repo": r, "number": n, **dict(p), "ticket": ti})
         start_kw.setdefault("tickets", [{"repo": r, "number": n, **dict(i), **({"pulls": tk_pulls[(r, n)]} if (r, n) in tk_pulls else {})} for (r, n), i in sorted(cur["open_issues"].items()) if isinstance(i, Mapping) and "stage:todo" in (i.get("labels") or ()) and not ({"stage:started", "stage:backlog"} & set(i.get("labels") or ()))])
         start_kw.setdefault("open_prs", [{"repo": r, "number": n, **dict(p)} for (r, n), p in cur["open_prs"].items() if isinstance(p, Mapping)])
-        if not ({"load", "load1", "load5"} & set(start_kw)): start_kw["load1"], start_kw["load5"], _ = os.getloadavg()
+        if not ({"load", "load1", "load5"} & set(start_kw)):
+            la = loadavg if loadavg is not None else (cur.get("loadavg") if isinstance(cur.get("loadavg"), (list, tuple)) else None)
+            if la is None:
+                start_kw["load1"], start_kw["load5"], _ = os.getloadavg()
+            else:
+                l1, l5 = (_finite(la[0]), _finite(la[1])) if len(la) >= 2 else (None, None)
+                if l1 is None or l5 is None or l1 < 0 or l5 < 0:
+                    raise ValueError(f"loadavg must contain finite non-negative (load1, load5), got {la!r}")
+                start_kw["load1"], start_kw["load5"] = l1, l5
         start_kw.setdefault("live_builders", len(live_thrs))
     start_res = start.ready(start_kw)
     rel_scopes = {(c.repo, c.ticket): tuple(p for p in c.scope if not p.startswith("/") and ".." not in p.split("/")) for c in start_res.start}
@@ -1113,6 +1122,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--journal", action="append", default=None, help="Journal file or directory (repeatable).")
     p.add_argument("--decisions", default=str(DEFAULT_DECISIONS_PATH), help="Path to decisions.json board file.")
     p.add_argument("--owner-board", default=None, help="Path to mac-ops-owner.json board file.")
+    p.add_argument("--config", default=None, help="Path to tickets config JSON file.")
+    p.add_argument("--models", default=None, help="Path to models JSON file.")
     p.add_argument("--since", type=float, default=None, help="Only read events at or after this Unix timestamp (--dry-run only).")
     p.add_argument("--until", type=float, default=None, help="Only read events at or before this Unix timestamp (--dry-run only).")
     p.add_argument("--now", type=float, default=None, help="Override current Unix timestamp.")
@@ -1121,6 +1132,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(list(argv) if argv is not None else None)
     if args.offline_replay and not args.dry_run:
         print("tick: --offline-replay requires --dry-run", file=sys.stderr); return 1
+    cfg_arg = mod_arg = None
+    for flag, raw_p in (("--config", args.config), ("--models", args.models)):
+        if raw_p is None: continue
+        try:
+            loaded = json.loads(Path(raw_p).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"tick: failed reading {flag} {raw_p}: {exc}", file=sys.stderr); return 1
+        if not isinstance(loaded, Mapping):
+            print(f"tick: {flag} {raw_p} must be a JSON object", file=sys.stderr); return 1
+        if flag == "--config": cfg_arg = loaded
+        else: mod_arg = loaded
     jpaths = [Path(x).expanduser() for x in (args.journal or [str(DEFAULT_JOURNAL_DIR)])]
     for jp in jpaths:
         if not jp.exists():
@@ -1132,7 +1154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     fetch_cur = (not args.offline_replay) and args.since is None and args.until is None and (args.journal is None or any(jp.is_dir() or jp.resolve() == DEFAULT_JOURNAL_DIR.resolve() for jp in jpaths))
     try:
         res = run_tick(jpaths[0] if len(jpaths) == 1 else jpaths, dry_run=args.dry_run, now=args.now, since=args.since,
-                       until=args.until, decisions_path=args.decisions, owner_board_path=args.owner_board, fetch_current=fetch_cur)
+                       until=args.until, config=cfg_arg, models=mod_arg, decisions_path=args.decisions,
+                       owner_board_path=args.owner_board, fetch_current=fetch_cur)
     except (OSError, ValueError) as exc:
         print(f"tick: {exc}", file=sys.stderr); return 1
     failed = sum(1 for r in res.results if not r.ok)
