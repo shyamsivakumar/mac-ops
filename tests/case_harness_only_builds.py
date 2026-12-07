@@ -24,7 +24,7 @@ class HarnessOnlyBuilds(unittest.TestCase):
 
     def start(self, project, task_type, harness=False):
         env = {**os.environ, "COORDQ_DIR": self.tmp.name, "COORDQ_TICKETS_CONFIG": str(self.config),
-               "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+               "COORDINATOR_MODELS": str(ROOT / "tests" / "fixtures" / "models_routing.json"),
                "COORDQ_RULES": str(ROOT / "coordinator" / "config" / "AGENT-RULES.md"),
                "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal"), "COORDQ_T3MCP": "/usr/bin/false"}
         env.pop("COORD_HARNESS", None)
@@ -45,7 +45,7 @@ class HarnessOnlyBuilds(unittest.TestCase):
     def test_a_direct_coordq_launch_into_mac_ops_is_refused_too(self):
         # `coordq t3 t3_thread_launch` and dispatch reach t3_call without `coordq start`.
         env = {**os.environ, "COORDQ_DIR": self.tmp.name, "COORDQ_TICKETS_CONFIG": str(self.config),
-               "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+               "COORDINATOR_MODELS": str(ROOT / "tests" / "fixtures" / "models_routing.json"),
                "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal"), "COORDQ_T3MCP": "/usr/bin/false"}
         env.pop("COORD_HARNESS", None)
         env.pop("ORB_DISPATCH", None)
@@ -60,7 +60,7 @@ class HarnessOnlyBuilds(unittest.TestCase):
         from importlib.machinery import SourceFileLoader
         from unittest.mock import patch
         env = {"COORDQ_DIR": self.tmp.name, "COORDQ_TICKETS_CONFIG": str(self.config),
-               "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+               "COORDINATOR_MODELS": str(ROOT / "tests" / "fixtures" / "models_routing.json"),
                "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal")}
         with patch.dict(os.environ, env):
             os.environ.pop("COORD_HARNESS", None)

@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "coordinator/bin"))
 
 import models  # noqa: E402
 
-SEED = ROOT / "coordinator/models.json"
+SEED = ROOT / "tests/fixtures/models_routing.json"
 
 
 def _catalog_with_caps():

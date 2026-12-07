@@ -22,7 +22,7 @@ if BIN not in sys.path:
 
 import models  # noqa: E402
 
-SEED = ROOT / "coordinator/models.json"
+SEED = ROOT / "tests/fixtures/models_routing.json"
 
 
 def _load_coordq():

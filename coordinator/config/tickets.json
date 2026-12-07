@@ -67,7 +67,7 @@
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/catalouge",
       "key": "CTL",
-      "maxBuilders": 0,
+      "maxBuilders": 1,
       "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1"
     },
     "shyamsivakumar/tunerise": {

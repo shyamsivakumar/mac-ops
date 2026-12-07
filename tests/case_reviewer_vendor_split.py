@@ -8,7 +8,7 @@ from tests.test_gatekeep_backstop_reviewer import load_coordq
 def setUpModule():
     queue = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(queue.cleanup)
-    models_seed = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "coordinator", "models.json")
+    models_seed = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "fixtures", "models_routing.json")
     environment = patch.dict(os.environ, {"COORDQ_DIR": queue.name, "COORDINATOR_MODELS": models_seed})
     environment.start()
     unittest.addModuleCleanup(environment.stop)

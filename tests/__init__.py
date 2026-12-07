@@ -16,6 +16,12 @@ from pathlib import Path
 TESTS_DIR = Path(__file__).resolve().parent
 BIN = TESTS_DIR.parent / "coordinator" / "bin"
 
+# Routing mechanics (fallback order, vendor split, quota re-routing) are tested against a fixed multi-model pool.
+# Production coordinator/models.json is Neon builds and Opus 5.5 reviews only (Shyam 2026-12-07); its own pools
+# are pinned by tests/test_models_neon_opus_proof.py. A test that wants production sets COORDINATOR_MODELS itself.
+import os as _os
+_os.environ.setdefault("COORDINATOR_MODELS", str(TESTS_DIR / "fixtures" / "models_routing.json"))
+
 _loader = SourceFileLoader("gh_isolation", str(BIN / "gh_isolation.py"))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 _isolation = importlib.util.module_from_spec(_spec)

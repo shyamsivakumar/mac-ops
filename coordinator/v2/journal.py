@@ -42,6 +42,7 @@ _RUN_EVENTS = frozenset(
     "enqueued attempt_started launched attempt_ended job_ended thread_ended thread_archived dropped launch_failed run_reaped".split()
 )
 KNOWN_EVENTS: frozenset[str] = frozenset((
+    "auto_revert launch_deferred resend_no_thread "  # old-harness kinds added 2026-12-06/07; v2 records, never acts
     "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
     "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch "
     "board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned close_failed "

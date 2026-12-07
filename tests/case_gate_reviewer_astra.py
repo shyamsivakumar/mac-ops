@@ -30,7 +30,7 @@ class GateReviewerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         env = {"COORDQ_DIR": self.tmp.name, "COORD_JOURNAL_DIR": str(Path(self.tmp.name) / "journal"),
-               "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}
+               "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json")}
         self.patches = [patch.dict(os.environ, env), patch("sys.stderr")]
         for p in self.patches:
             p.start()

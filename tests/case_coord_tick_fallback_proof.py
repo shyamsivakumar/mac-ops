@@ -72,7 +72,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             env = {
                 "COORDQ_DIR": td,
-                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
                 "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             with patch.dict(os.environ, env):
@@ -103,7 +103,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             log_path = Path(td) / "tick.log"
             env = {
                 "COORDQ_DIR": td,
-                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
                 "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5,cursor-acp/default",
             }
             called_models = []
@@ -139,7 +139,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             log_path = Path(td) / "tick.log"
             env = {
                 "COORDQ_DIR": td,
-                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
                 "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5",
             }
             called_models = []
@@ -167,7 +167,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             blocked_file.write_text("{corrupt")
             env = {
                 "COORDQ_DIR": td,
-                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
                 "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,claude-team/claude-sonnet-5-5",
             }
             called_models = []
@@ -195,7 +195,7 @@ class CoordTickFallbackProofTests(unittest.TestCase):
             log_path = Path(td) / "tick.log"
             env = {
                 "COORDQ_DIR": td,
-                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
                 "COORD_TICK_MODELS": "antigravity-acp/gemini-4-neon,antigravity-acp/gemini-4-neon-exp,claude-team/claude-sonnet-5-5",
             }
             with patch.dict(os.environ, env), \
