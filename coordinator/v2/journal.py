@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -63,7 +63,8 @@ KNOWN_EVENTS: frozenset[str] = frozenset((
     "ticket_closed ticket_opened ticket_started verdict_block_missing verify_fix_result wait_cycle_broken "
     "wait_source_unreadable worker_timeout "
     "claim_released gate review fix merge_hold pr_opened pr_updated pr_closed ticket_stage run_reaped "
-    "decision_raised limit_learned start_refused"
+    "decision_raised limit_learned start_refused job_started pr_head pr_new_head start_pass tick "
+    "ticket_parked ticket_unparked ticket_updated launch_deferred route_result"
 ).split())
 
 
@@ -577,3 +578,28 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
         decisions=MappingProxyType({k: DecisionView(**rec) for k, rec in decisions.items()}),
         findings=tuple(findings), unknown=tuple(unk), unreadable=unreadable,
     )
+
+
+def reconcile(jstate: JournalState, current: Mapping[str, Any]) -> JournalState:
+    """Project historical JournalState onto current open PRs, open issues, and unsettled T3 threads."""
+    cur_prs, cur_issues, unsettled = current.get("open_prs") or {}, current.get("open_issues") or {}, current.get("unsettled_threads") or {}
+    open_prs: dict[tuple[str, int], PRView] = {}
+    for key, info in cur_prs.items():
+        if not isinstance(info, Mapping) or info.get("draft"): continue
+        head, base = _nonempty_str(info.get("head")), _nonempty_str(info.get("base")) or "main"
+        tnum, _ = _opt_pos_int(info.get("ticket"), allow_digits=True)
+        prev = jstate.open_prs.get(key)
+        if prev is not None and head and prev.head == head and (not prev.base or prev.base == base):
+            open_prs[key] = replace(prev, status="open", base=base, ticket=tnum if tnum is not None else prev.ticket)
+        elif head:
+            heads = (prev.heads if prev else ()) + ((head,) if not prev or head not in prev.heads else ())
+            open_prs[key] = PRView(key[0], key[1], "open", head=head, heads=heads, base=base, ticket=tnum if tnum is not None else (prev.ticket if prev else None), round_cap=prev.round_cap if prev else False, last_ts=prev.last_ts if prev else 0.0)
+    tickets: dict[tuple[str, int], TicketView] = {k: (tv if tv.stage in ("closed", "abandoned") else replace(tv, stage="closed", open_attempt_ts=None, stalled=False)) for k, tv in jstate.tickets.items() if k not in cur_issues}
+    for key, info in cur_issues.items():
+        if not isinstance(info, Mapping): continue
+        lbls = tuple(x for x in (info.get("labels") or ()) if isinstance(x, str))
+        prev_t = jstate.tickets.get(key)
+        tkey, stg = _nonempty_str(info.get("key")) or (prev_t.key if prev_t else None), _stage_from_labels(list(lbls))
+        tickets[key] = replace(prev_t, stage=stg, key=tkey, labels=lbls) if prev_t is not None else TicketView(key[0], key[1], stg, key=tkey, labels=lbls)
+    runs = {rk: (rv if not rv.thread or rv.thread in unsettled or rv.status not in ("queued", "running") else replace(rv, status="ended", outcome=rv.outcome or "settled")) for rk, rv in jstate.runs.items()}
+    return replace(jstate, open_prs=MappingProxyType(open_prs), tickets=MappingProxyType(tickets), runs=MappingProxyType(runs))
