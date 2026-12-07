@@ -28,7 +28,7 @@ class OrbParallelDispatchTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.env = patch.dict(os.environ, {"COORDQ_DIR": self.temp.name, "ORB_DISPATCH": "1",
                                             "ORB_REPOS": "strategy-replay-workbench,mac-ops,CineJar",
-                                            "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json")})
+                                            "COORDINATOR_MODELS": str(ROOT / "tests" / "fixtures" / "models_routing.json")})
         self.env.start()
         self.q = load_coordq()
         # Placement is dynamic since #1496 (slots and load); these cases test Amp behaviour, so pin it to Amp.

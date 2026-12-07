@@ -61,7 +61,7 @@ def setUpModule():
     QUEUE_DIR = tempfile.mkdtemp(prefix="coordq-unlock-proof-")
     JOURNAL_DIR = tempfile.mkdtemp(prefix="coordq-unlock-journal-")
     os.environ["COORDQ_DIR"] = QUEUE_DIR
-    os.environ["COORDINATOR_MODELS"] = str(ROOT / "coordinator" / "models.json")
+    os.environ["COORDINATOR_MODELS"] = str(ROOT / "tests" / "fixtures" / "models_routing.json")
     os.environ["COORD_JOURNAL_DIR"] = JOURNAL_DIR
     coordq = load_coordq()
 
@@ -722,7 +722,7 @@ print(json.dumps({{"ok": True}}))
             **os.environ,
             "COORDQ_DIR": self.tmp,
             "COORDQ_T3MCP": str(fake_t3),
-            "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json"),
+            "COORDINATOR_MODELS": str(ROOT / "tests" / "fixtures" / "models_routing.json"),
             "COORD_JOURNAL_DIR": JOURNAL_DIR,
             "ORB_DISPATCH": "0",
         }

@@ -24,7 +24,7 @@ class RateLimitCooldownTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         environment = patch.dict(os.environ, {"COORDQ_DIR": tmp.name,
                                               "COORD_JOURNAL_DIR": os.path.join(tmp.name, "journal"),
-                                              "COORDINATOR_MODELS": str(ROOT / "coordinator" / "models.json")})
+                                              "COORDINATOR_MODELS": str(ROOT / "tests" / "fixtures" / "models_routing.json")})
         environment.start()
         self.addCleanup(environment.stop)
         self.selection = MODELS.entries("review")[0]["selection"]

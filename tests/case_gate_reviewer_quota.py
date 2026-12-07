@@ -15,7 +15,7 @@ class ReviewerQuotaTests(unittest.TestCase):
     def setUp(self):
         queue = tempfile.TemporaryDirectory()
         self.addCleanup(queue.cleanup)
-        models_seed = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "coordinator", "models.json")
+        models_seed = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "fixtures", "models_routing.json")
         environment = patch.dict(os.environ, {"COORDQ_DIR": queue.name, "COORDINATOR_MODELS": models_seed})
         environment.start()
         self.addCleanup(environment.stop)

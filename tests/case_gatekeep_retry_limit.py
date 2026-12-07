@@ -63,7 +63,7 @@ def setUpModule():
     SAVED_MODELS = os.environ.get("COORDINATOR_MODELS")
     QUEUE_DIR = tempfile.mkdtemp(prefix="coordq-retry-limit-")
     os.environ["COORDQ_DIR"] = QUEUE_DIR
-    os.environ["COORDINATOR_MODELS"] = str(ROOT / "coordinator" / "models.json")
+    os.environ["COORDINATOR_MODELS"] = str(ROOT / "tests" / "fixtures" / "models_routing.json")
     coordq = load_coordq()
     launched = {"instanceId": ASTRA_GATE["providerInstanceId"], "model": ASTRA_GATE["model"]}
     first_review = coordq.model_list.entries("review")[0]["selection"]

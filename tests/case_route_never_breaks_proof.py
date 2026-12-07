@@ -25,7 +25,7 @@ class LaunchRefusalProof(unittest.TestCase):
         self.enter(patch.dict(os.environ, {
             "COORDQ_DIR": scratch,
             "COORD_JOURNAL_DIR": scratch,
-            "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+            "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
             "ORB_DISPATCH": "0",
         }))
         self.enter(patch.object(coordq, "DIR", scratch))
@@ -319,7 +319,7 @@ class LaunchRefusalProof(unittest.TestCase):
 
 class LearnedRouteProof(unittest.TestCase):
     def setUp(self):
-        patcher = patch.dict(os.environ, {"COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")})
+        patcher = patch.dict(os.environ, {"COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json")})
         patcher.start()
         self.addCleanup(patcher.stop)
 

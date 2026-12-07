@@ -85,7 +85,7 @@ class CoordTickBudgetEnvProofTests(unittest.TestCase):
             log_path = Path(td) / "tick.log"
             env = {
                 "COORDQ_DIR": td,
-                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
                 "COORD_TICK_MODELS": "morph/morph-dsv41flash",
             }
             with patch.dict(os.environ, env), \

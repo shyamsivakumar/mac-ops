@@ -28,7 +28,7 @@ class SnapshotToleranceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.patches = [patch.dict(os.environ, {"COORDQ_DIR": self.tmp.name, "OVERNIGHT_LOOP_DIR": self.tmp.name,
-                                                "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json")}), patch("sys.stderr")]
+                                                "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json")}), patch("sys.stderr")]
         for p in self.patches:
             p.start()
         self.lane = load_lane()

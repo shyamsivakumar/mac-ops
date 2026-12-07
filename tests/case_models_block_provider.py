@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "coordinator" / "bin"))
 import models  # noqa: E402
 
-SEED = Path(__file__).resolve().parent.parent / "coordinator" / "models.json"
+SEED = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "models_routing.json"
 
 
 def pick(name, model="m"):

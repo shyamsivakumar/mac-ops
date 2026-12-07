@@ -40,7 +40,7 @@ def replay_launch_args():
     with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
         "COORDQ_DIR": scratch,
         "COORD_JOURNAL_DIR": scratch,
-        "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+        "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
     }):
         coordq = load_coordq()
         with (

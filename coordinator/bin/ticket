@@ -2084,7 +2084,9 @@ SELF_GATE_RULE = (
     "or waiting on self-review, so passing work is never only local. Print the real gate brief "
     "(`ticket gate <owner/repo>#<issue> --pre-pr --print-brief`, or `ticket gate <owner/repo>#<pr> --print-brief` "
     "after pushing), answer every item as the gate would with quoted proof on your exact head, and fix your own "
-    "Majors (pushing updates and refreshing `Builder check: PASS <full sha>`). If self-review cannot finish before "
+    "Majors. Any self-review or critique model call uses Opus 5.5 "
+    "(`{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-5\"}`), never Codex; keep fixing your "
+    "own Majors (pushing updates and refreshing `Builder check: PASS <full sha>`). If self-review cannot finish before "
     "the turn limit or quota, record `Self-review: UNVERIFIED` in the PR body; the gate still runs. "
     "Fixers change only the lines a finding names.")
 EMPIRICAL_BRIEF_RULE = (

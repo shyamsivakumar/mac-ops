@@ -30,7 +30,7 @@ class RouterShadowDefaultProof(unittest.TestCase):
         environment = patch.dict(os.environ, {
             "COORDQ_TICKETS_CONFIG": str(self.config), "COORDQ_DIR": str(self.home),
             "COORD_JOURNAL_DIR": str(self.shadow.parent / "journal"),
-            "COORDINATOR_MODELS": str(ROOT / "coordinator/models.json"),
+            "COORDINATOR_MODELS": str(ROOT / "tests/fixtures/models_routing.json"),
         })
         environment.start()
         self.addCleanup(environment.stop)
