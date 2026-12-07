@@ -16,824 +16,418 @@ STALL_CAP, LOOP_FAILURE_CAP, DAILY_RELAUNCH_CAP, EARLY_END_LOOP_CAP = 3, 3, 2, 2
 _TICKET_ATT_RE = re.compile(r"^ticket:([^#:\s]+)#(\d+):a(\d+)$")
 _HEADED_ATT_RE = re.compile(r"^(gate|review|prereview|vote|fix|prereview-fix|check|continue):([^#:\s]+)#(\d+):([0-9a-f]{7,40})(?::.*)?$")
 _CLAIM_OWNER_PR_RE = re.compile(r"^(?:check|fix|continue|prereview-fix|review|prereview|vote):([^#:\s]+)#(\d+)(?::|\s|$)")
-_HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
-_RETRY_SUFFIX_RE = re.compile(r"(?::(?:[a-z0-9._-]+:)?retry\d*)+$", re.I)
-_COORDQ_ITEM_RE = re.compile(r"\(coordq #(\d+)\)\s*$")
-_EXEMPT_TITLE_RE = re.compile(r"ascend|herdr|coordinator|staging test and promote", re.I)
-
-_CLAIM_ACTIONS = frozenset("acquire handover stuck release".split())
-_MERGED_EVENTS = frozenset("merged merged_outside_lane partial_merged".split())
-_CLOSED_EVENTS = frozenset("ticket_closed issue_already_closed ticket_abandoned".split())
-_TERMINAL_OUTCOMES = frozenset("completed finished interrupted failed stopped cancelled rolled_back archived cut".split())
+_HEX_SHA_RE, _RETRY_SUFFIX_RE = re.compile(r"^[0-9a-f]{7,40}$"), re.compile(r"(?::(?:[a-z0-9._-]+:)?retry\d*)+$", re.I)
+_COORDQ_ITEM_RE, _EXEMPT_TITLE_RE = re.compile(r"\(coordq #(\d+)\)\s*$"), re.compile(r"ascend|herdr|coordinator|staging test and promote", re.I)
 _FAILED_OUTCOMES = frozenset("failed interrupted stopped cut".split())
 _RUN_EVENTS = frozenset("enqueued attempt_started launched attempt_ended job_ended thread_ended thread_archived dropped launch_failed run_reaped".split())
-_AUTHORITATIVE_HEAD_EVENTS = frozenset("pr_opened pr_updated pr_new_head gate_queued scope_checked merged merged_outside_lane partial_merged".split())
-_REOPEN_EXPLICIT_HEAD_EVENTS = frozenset("pr_opened pr_updated pr_new_head".split())
 KNOWN_EVENTS: frozenset[str] = frozenset((
-    "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
-    "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed "
-    "auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped "
-    "auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch "
-    "board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned close_failed "
-    "conflict_sent dead_run_reported decision decision_answered decision_cleared decision_expired "
-    "decision_queue_cleared decision_queue_fallback decision_queue_fallback_failed decision_queued decision_shown "
-    "dispatch_overrun dropped enqueued experiment_needs_click experiment_promoted experiment_promotion_refused "
-    "experiment_undone fix_idle fix_resent fix_sent fix_skipped_owned floor_topup gap gate_cap_waived gate_finding "
-    "gate_finding_label gate_queued gate_score_dropped gate_skipped gate_verdict inbox_run_failed inbox_would_wake "
-    "incident_filed incident_invalid incident_open_failed incident_oversize incident_poll_failed "
-    "incident_reconcile_failed incident_reconciled incident_start_failed incident_started incident_state_unreadable "
-    "install_verified issue_already_closed job_ended launch_failed launched learner_tick main_refresh_fetch_timeout "
-    "merge_health_needs_review merge_health_probe merge_health_unreadable merge_held merge_intent merged "
-    "merged_outside_lane older_heads partial_merged placement prereview_findings prereview_queued prereview_skipped "
-    "proof_fetch_failed proof_rescoped proof_run provider_blocked provider_exhausted provider_probe_failed "
-    "provider_rate_limited provider_unblocked queue_fallback recut refused resend reviewer_token_missing round_cap "
-    "round_cap_extended route_observed rule_proposed run_early_end scope_checked scope_read_failed scope_to_builder "
-    "slots stack_base_unreadable stack_prepared start_deferred thread_archived thread_ended ticket_abandoned "
-    "ticket_closed ticket_opened ticket_started verdict_block_missing verify_fix_result wait_cycle_broken "
-    "wait_source_unreadable worker_timeout claim_released gate review fix merge_hold pr_opened pr_updated pr_new_head "
-    "pr_closed ticket_stage run_reaped decision_raised limit_learned start_refused"
+    "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned claim_released close_failed conflict_sent dead_run_reported decision decision_answered decision_cleared decision_expired decision_queue_cleared decision_queue_fallback decision_queue_fallback_failed decision_queued decision_raised decision_shown dispatch_overrun dropped enqueued experiment_needs_click experiment_promoted experiment_promotion_refused experiment_undone fix fix_idle fix_resent fix_sent fix_skipped_owned floor_topup gap "
+    "gate gate_cap_waived gate_finding gate_finding_label gate_queued gate_score_dropped gate_skipped gate_verdict inbox_run_failed inbox_would_wake incident_filed incident_invalid incident_open_failed incident_oversize incident_poll_failed incident_reconcile_failed incident_reconciled incident_start_failed incident_started incident_state_unreadable install_verified issue_already_closed job_ended launch_deferred launch_failed launched learner_tick limit_learned main_refresh_fetch_timeout merge_health_needs_review merge_health_probe merge_health_unreadable merge_held merge_hold merge_intent merged merged_outside_lane older_heads partial_merged placement pr_closed pr_new_head pr_opened pr_updated prereview_findings prereview_queued prereview_skipped proof_fetch_failed proof_rescoped proof_run provider_blocked provider_exhausted provider_probe_failed provider_rate_limited provider_unblocked queue_fallback recut refused resend resend_no_thread review reviewer_token_missing round_cap round_cap_extended route_observed rule_proposed run_early_end run_reaped scope_checked scope_read_failed scope_to_builder slots stack_base_unreadable stack_prepared start_deferred start_refused thread_archived thread_ended ticket_abandoned ticket_closed ticket_opened ticket_stage ticket_started verdict_block_missing verify_fix_result wait_cycle_broken wait_source_unreadable worker_timeout"
 ).split())
-
 
 @dataclass(frozen=True)
 class DeadRun:
     run_id: str; category: str; reason: str; action: str
     repo: str | None = None; ticket: int | None = None; pr: int | None = None; head: str | None = None
     thread: str | None = None; attempt: Any = None; kind: str | None = None
-    age_seconds: float | None = None; silence_seconds: float | None = None
-    claim_ids: tuple[str, ...] = ()
-
+    age_seconds: float | None = None; silence_seconds: float | None = None; claim_ids: tuple[str, ...] = ()
 
 @dataclass(frozen=True)
 class ClaimToFree:
     claim_id: str; repo: str | None; ticket: int | None; owner: str; reason: str
     thread: str | None = None; pr: int | None = None; run_id: str | None = None
 
-
 @dataclass(frozen=True)
 class ReapPlan:
     runs: tuple[DeadRun, ...]; claims: tuple[ClaimToFree, ...]; events: tuple[dict[str, Any], ...]
     unknown: tuple[dict[str, Any], ...]; warnings: tuple[dict[str, Any], ...] = ()
-
-    @property
-    def unknown_count(self) -> int: return len(self.unknown)
-    @property
-    def run_ids(self) -> tuple[str, ...]: return tuple(r.run_id for r in self.runs)
-    @property
-    def claim_ids(self) -> tuple[str, ...]: return tuple(c.claim_id for c in self.claims)
+    unknown_count, run_ids, claim_ids = property(lambda s: len(s.unknown)), property(lambda s: tuple(r.run_id for r in s.runs)), property(lambda s: tuple(c.claim_id for c in s.claims))
 
 
 def _finite(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)): return None
-    try: f = float(val)
+    try: f = float(val); return f if math.isfinite(f) else None
     except OverflowError: return None
-    return f if math.isfinite(f) else None
 
-def _pos_int(val: Any, *, allow_digits: bool = False) -> tuple[int | None, bool]:
+def _pos_int(val: Any, digits: bool = False) -> tuple[int | None, bool]:
     if val is None: return None, True
-    if isinstance(val, bool): return None, False
-    if isinstance(val, int): return (val, True) if val > 0 else (None, False)
-    if allow_digits and isinstance(val, str) and val.isascii() and val.isdigit():
-        num = int(val)
-        return (num, True) if num > 0 else (None, False)
-    return None, False
-
-def _opt_str(val: Any) -> tuple[str | None, bool]:
-    return (None, True) if val is None else ((val, True) if isinstance(val, str) else (None, False))
+    if not isinstance(val, bool) and isinstance(val, int): return (val, True) if val > 0 else (None, False)
+    return (int(val), True) if digits and isinstance(val, str) and val.isascii() and val.isdigit() and int(val) > 0 else (None, False)
 
 def _nonempty(val: Any) -> str | None: return val if isinstance(val, str) and val.strip() else None
 def _attr(obj: Any, name: str, default: Any = None) -> Any: return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
-
+def _owner_coordq_item(owner: str) -> int | None: return int(m.group(1)) if (m := _COORDQ_ITEM_RE.search(owner)) else None
+def _claim_owner_pr(owner: str, repo_l: str) -> int | None: return int(m.group(2)) if (m := _CLAIM_OWNER_PR_RE.match(owner.partition(" (coordq #")[0])) and m.group(1).lower() == repo_l else None
+def _att_num(rk: str, att: Any) -> int | None: return _parse_attempt_meta(rk).get("attempt_num") or (att if isinstance(att, int) and not isinstance(att, bool) else None)
 def _same_head(a: str | None, b: str | None) -> bool:
     if not a or not b: return False
     al, bl = a.lower(), b.lower()
-    if al == bl: return True
-    if _HEX_SHA_RE.fullmatch(al) and _HEX_SHA_RE.fullmatch(bl):
-        return al.startswith(bl) or bl.startswith(al)
-    return False
+    return al == bl or (bool(_HEX_SHA_RE.fullmatch(al) and _HEX_SHA_RE.fullmatch(bl)) and (al.startswith(bl) or bl.startswith(al)))
 
 def _parse_attempt_meta(att: Any) -> dict[str, Any]:
     if not isinstance(att, str) or not att: return {}
-    if m := _TICKET_ATT_RE.match(att):
-        return {"kind": "build", "repo": m.group(1), "ticket": int(m.group(2)), "attempt_num": int(m.group(3))}
-    if m := _HEADED_ATT_RE.match(att):
-        k = {"prereview-fix": "fix", "prereview": "review", "vote": "gate"}.get(m.group(1), m.group(1))
-        return {"kind": k, "repo": m.group(2), "pr": int(m.group(3)), "head": m.group(4)}
+    if m := _TICKET_ATT_RE.match(att): return {"kind": "build", "repo": m.group(1), "ticket": int(m.group(2)), "attempt_num": int(m.group(3))}
+    if m := _HEADED_ATT_RE.match(att): return {"kind": {"prereview-fix": "fix", "prereview": "review", "vote": "gate"}.get(m.group(1), m.group(1)), "repo": m.group(2), "pr": int(m.group(3)), "head": m.group(4)}
     return {}
 
-def _claim_owner_pr(owner: str, repo_l: str) -> int | None:
-    m = _CLAIM_OWNER_PR_RE.match(owner.partition(" (coordq #")[0])
-    return int(m.group(2)) if m and m.group(1).lower() == repo_l else None
-
-def _owner_coordq_item(owner: str) -> int | None:
-    m = _COORDQ_ITEM_RE.search(owner)
-    return int(m.group(1)) if m else None
-
-def _valid_claim(repo: str | None, ticket: int | None, data: Mapping[str, Any]) -> bool:
-    exp, files, act = _finite(data.get("expires_at")), data.get("files"), data.get("action")
-    return (
-        bool(repo) and ticket is not None and isinstance(data.get("claim_id"), str) and bool(data["claim_id"])
-        and isinstance(act, str) and act in _CLAIM_ACTIONS and isinstance(data.get("owner"), str)
-        and isinstance(files, list) and all(isinstance(p, str) for p in files) and exp is not None and exp > 0
-        and ("hint" not in data or (isinstance(data["hint"], str) and isinstance(data.get("reason"), str)))
-    )
-
-def _valid_claim_released(repo: str | None, ticket: int | None, data: Mapping[str, Any]) -> bool:
-    raw_cid = data.get("claim_id")
-    if raw_cid is not None: return isinstance(raw_cid, str) and bool(raw_cid.strip())
-    return bool(repo) and ticket is not None
-
 def _exempt_run(title: str | None, obs: Mapping[str, Any], repo: str | None, excluded: frozenset[str]) -> bool:
-    branch = obs.get("branch")
-    return bool(
-        (repo and repo.lower() in excluded) or (title and _EXEMPT_TITLE_RE.search(title))
-        or (isinstance(branch, str) and branch.startswith("herdr/"))
-        or obs.get("pinned") or obs.get("blockedOnThreadWait") or obs.get("pendingBackgroundTasks") or obs.get("waiting_heavy")
-    )
+    br = obs.get("branch")
+    return bool((repo and repo.lower() in excluded) or (title and _EXEMPT_TITLE_RE.search(title)) or (isinstance(br, str) and br.startswith("herdr/")) or any(obs.get(k) for k in ("pinned", "blockedOnThreadWait", "pendingBackgroundTasks", "waiting_heavy")))
 
-def cut_decision(
-    age: float, silence: float | None, tool_in_progress: bool = False,
-    *, kind: str | None = None, limits: Mapping[str, float] | None = None,
-) -> tuple[bool, str, float, float]:
+def cut_decision(age: float, silence: float | None, tool_in_progress: bool = False, *, kind: str | None = None, limits: Mapping[str, float] | None = None) -> tuple[bool, str, float, float]:
     """Pure turn-cap cut rule preserved from turn_cap.py."""
     if silence is None:
         cap = float(limits["wall_cap_seconds"]) if limits and _finite(limits.get("wall_cap_seconds")) else BACKSTOP_SECONDS
         return age > cap, "backstop_timeout", cap, age
     if limits and kind and _finite(limits.get(kind)):
-        lim = float(limits[kind])
-        return silence > lim, f"learned_{kind}", lim, silence
-    key, default_lim, rsn = ("tool_silence_seconds", TOOL_SILENCE_SECONDS, "tool_silence") if tool_in_progress else ("model_silence_seconds", MODEL_SILENCE_SECONDS, "model_silence")
-    lim = float(limits[key]) if limits and _finite(limits.get(key)) else default_lim
+        lim = float(limits[kind]); return silence > lim, f"learned_{kind}", lim, silence
+    key, dflt, rsn = ("tool_silence_seconds", TOOL_SILENCE_SECONDS, "tool_silence") if tool_in_progress else ("model_silence_seconds", MODEL_SILENCE_SECONDS, "model_silence")
+    lim = float(limits[key]) if limits and _finite(limits.get(key)) else dflt
     return silence > lim, rsn, lim, silence
 
 def _coerce_event(raw: Any, idx: int) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    def err(reason: str, ev_name: Any = None) -> tuple[None, dict[str, Any]]:
-        return None, {"index": idx, "event": ev_name, "reason": reason}
-    if not isinstance(raw, Mapping): return err("not_a_mapping")
-    if (ev := _nonempty(raw.get("event"))) is None: return err("missing_event")
-    if (ts := _finite(raw.get("ts"))) is None: return err("bad_ts", ev)
-    if ev not in KNOWN_EVENTS: return err("unknown_event", ev)
-    raw_data = raw.get("data")
-    if raw_data is not None and not isinstance(raw_data, Mapping): return err("bad_data", ev)
+    if not isinstance(raw, Mapping): return None, {"index": idx, "event": None, "reason": "not_a_mapping"}
+    if (ev := _nonempty(raw.get("event"))) is None: return None, {"index": idx, "event": None, "reason": "missing_event"}
+    def err(r: str) -> tuple[None, dict[str, Any]]: return None, {"index": idx, "event": ev, "reason": r}
+    if (ts := _finite(raw.get("ts"))) is None: return err("bad_ts")
+    if ev not in KNOWN_EVENTS: return err("unknown_event")
+    if (raw_data := raw.get("data")) is not None and not isinstance(raw_data, Mapping): return err("bad_data")
     data: Mapping[str, Any] = raw_data or MappingProxyType({})
-    pr, pr_ok = _pos_int(raw.get("pr"))
-    ticket, tk_ok = _pos_int(raw.get("ticket"), allow_digits=True)
-    if not pr_ok or not tk_ok: return err("bad_target_id", ev)
-    strs: dict[str, str | None] = {}
-    for fld in ("actor", "repo", "head", "thread", "kind", "model"):
-        val, ok = _opt_str(raw.get(fld))
-        if not ok: return err("bad_field_type", ev)
-        strs[fld] = val
+    (pr, pr_ok), (ticket, tk_ok) = _pos_int(raw.get("pr")), _pos_int(raw.get("ticket"), True)
+    if not (pr_ok and tk_ok): return err("bad_target_id")
+    strs = {f: raw.get(f) for f in ("actor", "repo", "head", "thread", "kind", "model")}
+    if any(v is not None and not isinstance(v, str) for v in strs.values()): return err("bad_field_type")
     item, attempt = raw.get("item"), raw.get("attempt")
-    if isinstance(item, bool) or (item is not None and not isinstance(item, (int, str))): return err("bad_identity", ev)
-    if isinstance(attempt, bool) or (attempt is not None and not isinstance(attempt, (int, str))): return err("bad_identity", ev)
-    if ev in ("attempt_ended", "job_ended", "thread_ended"):
-        sv, ov = data.get("status"), data.get("outcome")
-        if (sv is not None and not isinstance(sv, str)) or (ov is not None and not isinstance(ov, str)):
-            return err("bad_status", ev)
-        if not (_nonempty(sv) or _nonempty(ov)):
-            return err("bad_status", ev)
-    if ev == "claim" and not _valid_claim(strs["repo"], ticket, data): return err("bad_claim_payload", ev)
-    if ev == "claim_released" and not _valid_claim_released(strs["repo"], ticket, data): return err("bad_claim_payload", ev)
-    if ev == "run_reaped" and not (_nonempty(data.get("run_id")) or _nonempty(attempt) or _nonempty(strs["thread"])):
-        return err("bad_reap_payload", ev)
-    return {"ts": ts, "event": ev, "actor": strs["actor"], "repo": strs["repo"], "ticket": ticket, "pr": pr,
-            "head": strs["head"], "thread": strs["thread"], "item": item, "attempt": attempt,
-            "kind": strs["kind"], "model": strs["model"], "data": data}, None
-
-def _explicit_attempt_id(ev: Mapping[str, Any], repo: str | None, ticket: int | None) -> str | None:
-    att = ev["attempt"]
-    if isinstance(att, str) and att: return att
-    if isinstance(att, int) and repo and ticket is not None: return f"ticket:{repo}#{ticket}:a{att}"
-    return None
+    if any(isinstance(x, bool) or (x is not None and not isinstance(x, (int, str))) for x in (item, attempt)): return err("bad_identity")
+    if ev in ("attempt_ended", "job_ended", "thread_ended") and (any((v := data.get(k)) is not None and not isinstance(v, str) for k in ("status", "outcome")) or not (_nonempty(data.get("status")) or _nonempty(data.get("outcome")))): return err("bad_status")
+    if ev == "claim" and not (strs["repo"] and ticket is not None and isinstance(data.get("claim_id"), str) and data["claim_id"] and data.get("action") in ("acquire", "handover", "stuck", "release") and isinstance(data.get("owner"), str) and isinstance((fls := data.get("files")), list) and all(isinstance(p, str) for p in fls) and (exp := _finite(data.get("expires_at"))) is not None and exp > 0 and ("hint" not in data or (isinstance(data["hint"], str) and isinstance(data.get("reason"), str)))): return err("bad_claim_payload")
+    if ev == "claim_released" and not ((isinstance((rc := data.get("claim_id")), str) and rc.strip()) if data.get("claim_id") is not None else (bool(strs["repo"]) and ticket is not None)): return err("bad_claim_payload")
+    if ev == "run_reaped" and not (_nonempty(data.get("run_id")) or _nonempty(attempt) or _nonempty(strs["thread"])): return err("bad_reap_payload")
+    return {"ts": ts, "event": ev, "ticket": ticket, "pr": pr, "item": item, "attempt": attempt, "data": data, **strs}, None
 
 def _work_target_key(ev: Mapping[str, Any], rec: Mapping[str, Any] | None = None) -> tuple[str, Any] | None:
-    src = rec or ev
-    meta = _parse_attempt_meta(ev.get("attempt") or src.get("attempt"))
-    kind, repo = ev.get("kind") or src.get("kind") or meta.get("kind"), ev.get("repo") or src.get("repo") or meta.get("repo")
-    pr = ev.get("pr") if ev.get("pr") is not None else (src.get("pr") or meta.get("pr"))
-    head = ev.get("head") or src.get("head") or meta.get("head")
-    ticket = ev.get("ticket") if ev.get("ticket") is not None else (src.get("ticket") or meta.get("ticket"))
+    src, meta = rec or ev, _parse_attempt_meta(ev.get("attempt") or (rec or ev).get("attempt"))
+    kind, repo, head = ev.get("kind") or src.get("kind") or meta.get("kind"), ev.get("repo") or src.get("repo") or meta.get("repo"), ev.get("head") or src.get("head") or meta.get("head")
+    pr, ticket = (ev.get("pr") if ev.get("pr") is not None else (src.get("pr") or meta.get("pr"))), (ev.get("ticket") if ev.get("ticket") is not None else (src.get("ticket") or meta.get("ticket")))
     if repo and pr is not None and head: return ("pr", (kind or "run", repo.lower(), pr, head.lower()[:7]))
     if repo and ticket is not None: return ("ticket", (repo.lower(), ticket))
-    att = ev.get("attempt") or src.get("attempt")
-    if isinstance(att, str) and att: return ("att", _RETRY_SUFFIX_RE.sub("", att))
-    req = (ev.get("data") or {}).get("request")
-    return ("att", _RETRY_SUFFIX_RE.sub("", req)) if isinstance(req, str) and req else None
+    att = ev.get("attempt") or src.get("attempt") or (ev.get("data") or {}).get("request")
+    return ("att", _RETRY_SUFFIX_RE.sub("", att)) if isinstance(att, str) and att else None
 
-def _make_dead(rrec: Mapping[str, Any], category: str, reason: str, action: str, *,
-               age: float | None = None, silence: float | None = None, claim_ids: tuple[str, ...] = ()) -> DeadRun:
-    return DeadRun(
-        run_id=str(rrec["run_id"]), category=category, reason=reason, action=action,
-        repo=rrec.get("repo"), ticket=rrec.get("ticket"), pr=rrec.get("pr"), head=rrec.get("head"),
-        thread=rrec.get("thread"), attempt=rrec.get("attempt"), kind=rrec.get("kind"),
-        age_seconds=None if age is None else round(age, 3),
-        silence_seconds=None if silence is None else round(silence, 3), claim_ids=claim_ids,
-    )
+def _make_dead(rrec: Mapping[str, Any], cat: str, rsn: str, act: str, *, age: float | None = None, sil: float | None = None, cids: tuple[str, ...] = ()) -> DeadRun:
+    return DeadRun(str(rrec["run_id"]), cat, rsn, act, rrec.get("repo"), rrec.get("ticket"), rrec.get("pr"), rrec.get("head"), rrec.get("thread"), rrec.get("attempt"), rrec.get("kind"), None if age is None else round(age, 3), None if sil is None else round(sil, 3), cids)
 
 def _build_events(runs: Iterable[DeadRun], claims: Iterable[ClaimToFree], now: float) -> tuple[dict[str, Any], ...]:
-    out: list[dict[str, Any]] = []
-    for dr in runs:
-        data: dict[str, Any] = {"run_id": dr.run_id, "category": dr.category, "reason": dr.reason, "action": dr.action, "claim_ids": list(dr.claim_ids)}
-        if dr.age_seconds is not None: data["age_seconds"] = round(dr.age_seconds, 3)
-        if dr.silence_seconds is not None: data["silence_seconds"] = round(dr.silence_seconds, 3)
-        out.append({"v": 1, "ts": now, "event": "run_reaped", "actor": "reap", "repo": dr.repo, "ticket": dr.ticket,
-                    "pr": dr.pr, "head": dr.head, "thread": dr.thread, "item": None, "attempt": dr.attempt,
-                    "kind": dr.kind, "model": None, "arm": None, "data": data})
-    for cl in claims:
-        cdata: dict[str, Any] = {"claim_id": cl.claim_id, "owner": cl.owner, "reason": cl.reason}
-        if cl.run_id is not None: cdata["run_id"] = cl.run_id
-        out.append({"v": 1, "ts": now, "event": "claim_released", "actor": "reap", "repo": cl.repo, "ticket": cl.ticket,
-                    "pr": cl.pr, "head": None, "thread": cl.thread, "item": None, "attempt": None,
-                    "kind": None, "model": None, "arm": None, "data": cdata})
-    return tuple(out)
+    base = {"v": 1, "ts": now, "actor": "reap", "item": None, "model": None, "arm": None}
+    return tuple(
+        [{**base, "event": "run_reaped", "repo": dr.repo, "ticket": dr.ticket, "pr": dr.pr, "head": dr.head, "thread": dr.thread, "attempt": dr.attempt, "kind": dr.kind,
+          "data": {"run_id": dr.run_id, "category": dr.category, "reason": dr.reason, "action": dr.action, "claim_ids": list(dr.claim_ids), **({"age_seconds": round(dr.age_seconds, 3)} if dr.age_seconds is not None else {}), **({"silence_seconds": round(dr.silence_seconds, 3)} if dr.silence_seconds is not None else {})}} for dr in runs]
+        + [{**base, "event": "claim_released", "repo": cl.repo, "ticket": cl.ticket, "pr": cl.pr, "head": None, "thread": cl.thread, "attempt": None, "kind": None,
+            "data": {"claim_id": cl.claim_id, "owner": cl.owner, "reason": cl.reason, **({"run_id": cl.run_id} if cl.run_id is not None else {})}} for cl in claims]
+    )
 
-def _eval_running(rrec: Mapping[str, Any], now: float, obs: Mapping[str, Any], limits: Mapping[str, float],
-                  cids: tuple[str, ...], warnings: list[dict[str, Any]]) -> tuple[DeadRun | None, float]:
-    obs_run = _nonempty(obs.get("run_id"))
-    eff_obs: Mapping[str, Any] = obs if obs_run is None or obs_run == str(rrec["run_id"]) else MappingProxyType({})
-    age = max(0.0, now - float(rrec["started_ts"]) - max(0.0, _finite(eff_obs.get("paused_seconds")) or 0.0))
+def _eval_running(rrec: Mapping[str, Any], now: float, obs: Mapping[str, Any], limits: Mapping[str, float], cids: tuple[str, ...], warnings: list[dict[str, Any]]) -> tuple[DeadRun | None, float]:
+    eo: Mapping[str, Any] = obs if (obs_run := _nonempty(obs.get("run_id"))) is None or obs_run == str(rrec["run_id"]) else MappingProxyType({})
+    age = max(0.0, now - float(rrec["started_ts"]) - max(0.0, _finite(eo.get("paused_seconds")) or 0.0))
     if age > WARN_SECONDS: warnings.append({"run_id": str(rrec["run_id"]), "reason": "mis_sized", "age_seconds": round(age, 1)})
-    eff_sil = _finite(eff_obs.get("effective_silence_seconds"))
-    if eff_sil is not None:
-        silence: float | None = max(0.0, eff_sil)
-    else:
-        last_act = _finite(eff_obs.get("last_activity_ts"))
-        silence = None if last_act is None else max(0.0, now - last_act - max(0.0, _finite(eff_obs.get("item_paused_seconds")) or 0.0))
-    can_use_learned = eff_obs.get("progress_verified") is True and eff_obs.get("workspace_observable", True) is not False
-    cmd_kind = _nonempty(eff_obs.get("command_kind")) if can_use_learned else None
-    should_cut, cut_reason, _, _ = cut_decision(age, silence, bool(eff_obs.get("tool_in_progress")), kind=cmd_kind, limits=limits)
-    return (_make_dead(rrec, "no_progress", cut_reason, "release", age=age, silence=silence, claim_ids=cids) if should_cut else None), age
+    eff_sil, la = _finite(eo.get("effective_silence_seconds")), _finite(eo.get("last_activity_ts"))
+    sil = max(0.0, eff_sil) if eff_sil is not None else (None if la is None else max(0.0, now - la - max(0.0, _finite(eo.get("item_paused_seconds")) or 0.0)))
+    cmd = _nonempty(eo.get("command_kind")) if (eo.get("progress_verified") is True and eo.get("workspace_observable", True) is not False) else None
+    cut, rsn, _, _ = cut_decision(age, sil, bool(eo.get("tool_in_progress")), kind=cmd, limits=limits)
+    return (_make_dead(rrec, "no_progress", rsn, "release", age=age, sil=sil, cids=cids) if cut else None), age
 
-def _dead_from_views(
-    state: Any, now: float, *, limits: Mapping[str, float], activity: Mapping[str, Mapping[str, Any]],
-    stall_ticks: Mapping[str, int], excluded: frozenset[str], harness_only: frozenset[str], no_pr_grace: float | None,
-) -> ReapPlan:
+def _eval_runs(ctx: Mapping[str, Any], now: float, from_views: bool) -> tuple[list[DeadRun], list[dict[str, Any]], set[str], dict[str, str], dict[int, str], dict[str, str]]:
+    pr_status, pr_head, tickets, reaped_keys, cur_thr_run = ctx["pr_status"], ctx["pr_head"], ctx["tickets"], ctx["reaped_keys"], ctx["cur_thr_run"]
+    live_claims, limits, activity, excluded, harness_only, no_pr_grace = ctx.get("live_claims", ()), ctx["limits"], ctx["activity"], ctx["excluded"], ctx["harness_only"], ctx["no_pr_grace"]
+    dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, claim_to_run = [], [], set(), {}, {}, {}
+
+    def match_claims(rrec: Mapping[str, Any]) -> tuple[str, ...]:
+        if from_views: return ()
+        r_thr, r_id, r_item = rrec.get("thread"), str(rrec.get("run_id") or ""), rrec.get("item")
+        r_id_l, owns = r_id.lower(), isinstance(r_thr, str) and bool(r_thr) and cur_thr_run.get(r_thr) in (None, r_id)
+        return tuple(cid for cid, cev in live_claims if (r_id_l and str(cev["data"]["owner"]).partition(" (coordq #")[0].lower() == r_id_l) or (owns and cev["data"].get("thread") == r_thr) or (isinstance(r_item, int) and _owner_coordq_item(str(cev["data"]["owner"])) == r_item))
+
+    def add_dead(dr: DeadRun, item_id: Any = None) -> None:
+        if dr.run_id in flagged_ids: return
+        flagged_ids.add(dr.run_id); dead_runs.append(dr)
+        if dr.thread and cur_thr_run.get(dr.thread) in (None, dr.run_id): flagged_thrs[dr.thread] = dr.run_id
+        if isinstance(item_id, int): flagged_items[item_id] = dr.run_id
+        claim_to_run.update((cid, dr.run_id) for cid in dr.claim_ids)
+    def flag(r: Mapping[str, Any], cat: str, rsn: str, act: str, *, age: float | None = None, sil: float | None = None, c: tuple[str, ...] = ()) -> None: add_dead(_make_dead(r, cat, rsn, act, age=age, sil=sil, cids=c), r.get("item"))
+
+    day_now, pr_cap, pr_verdicts, archived_thrs = int(now // 86400), ctx.get("pr_cap", {}), ctx.get("pr_verdicts", {}), ctx.get("archived_thrs", ())
+    for rk, rrec in ctx["runs"].items():
+        thr = rrec["thread"]
+        if rrec.get("reaped") or rk in reaped_keys or (thr and thr in archived_thrs): continue
+        obs = activity.get(rk) or (activity.get(thr) if thr and (from_views or cur_thr_run.get(thr) in (None, rk)) else None) or {}
+        if _exempt_run(rrec.get("title") or _nonempty(obs.get("title")), obs, rrec["repo"], excluded): continue
+        status, repo, ticket, pr, head, kind = rrec["status"], rrec["repo"], rrec["ticket"], rrec["pr"], rrec["head"], rrec["kind"]
+        repo_l, cids = (repo.lower() if isinstance(repo, str) and repo else None), match_claims(rrec)
+        if status in ("running", "queued"):
+            started = rrec["started_ts"]
+            if from_views and started is None: continue
+            age: float | None = max(0.0, now - started - max(0.0, _finite(obs.get("paused_seconds")) or 0.0)) if from_views and started is not None else None
+            if status == "running" and started is not None:
+                dr, age = _eval_running(rrec, now, obs, limits, cids, warnings)
+                if dr is not None: add_dead(dr, rrec["item"]); continue
+            if repo_l and pr is not None and (head or not from_views):
+                pkey, grace = (repo_l, pr), (0.0 if kind in ("gate", "review") or status == "queued" else SUPERSEDED_GRACE_SECONDS)
+                if (pst := pr_status.get(pkey)) is not None and now - (pst[1] if pst[1] is not None else (started or 0.0)) >= grace: flag(rrec, "superseded", f"pr_{pst[0]}", "settle", age=age, c=cids); continue
+                if head and (lh := pr_head.get(pkey)) is not None and not _same_head(head, lh[0]) and now - (lh[1] if lh[1] is not None else (started or 0.0)) >= grace: flag(rrec, "superseded", "head_moved", "settle", age=age, c=cids); continue
+                if not from_views and status == "running" and started is not None and (rc := pr_cap.get(pkey)) is not None and kind in ("fix", "gate") and (rc[0] is None or _same_head(head, rc[0])) and started <= rc[1] and (kind != "gate" or not any(_same_head(head, vh) for vh in pr_verdicts.get(pkey, ()))): flag(rrec, "looping", "round_cap", "park", age=age, c=cids); continue
+            if status == "running" and repo_l and ticket is not None and kind == "build" and (trec := tickets.get((repo_l, ticket))) is not None:
+                att_n = _att_num(rk, rrec["attempt"])
+                if not from_views and trec["stage"] in ("closed", "abandoned", "merged") and now - (trec["closed_ts"] if trec["closed_ts"] is not None else trec["prog_ts"]) >= SUPERSEDED_GRACE_SECONDS: flag(rrec, "superseded", "ticket_closed", "settle", age=age, c=cids)
+                elif att_n is not None and trec["attempt"] > att_n: flag(rrec, "superseded", "newer_attempt", "settle", age=age, c=cids)
+        elif status == "ended" or (not from_views and status in ("dropped", "failed")):
+            out_s = str(rrec["outcome"] or "")
+            if not from_views and thr and len(ctx["early_ends"].get(thr, ())) >= EARLY_END_LOOP_CAP: flag(rrec, "looping", "early_end_loop", "park", c=cids); continue
+            if kind == "build" and repo_l and ticket is not None:
+                tkey = (repo_l, ticket); trec, att_n = tickets.get(tkey), _att_num(rk, rrec["attempt"])
+                if (trec is not None and (trec["stage"] in ("closed", "abandoned", "merged") or (att_n is not None and trec["attempt"] > att_n) or (not from_views and trec["open_ts"] is None and not cids and out_s not in _FAILED_OUTCOMES) or (from_views and trec["merged"] is not None))) or (trec and trec["open_prs"]) or tkey in ctx.get("extra_open_prs", ()): continue
+                df = 0 if from_views else len(ctx["daily_fails"].get((repo_l, ticket, day_now), ()))
+                if out_s in _FAILED_OUTCOMES or status in ("dropped", "failed"): rsn_b, sil_v = f"run_{out_s or status}", None
+                elif rrec["ended_ts"] is not None:
+                    cl = ctx.get("claim_limits", {})
+                    raw_g = no_pr_grace if no_pr_grace is not None else cl.get((trec["task_type"] if trec else None) or "", cl.get("", DEFAULT_NO_PR_GRACE))
+                    grace = raw_g if (no_pr_grace is not None or from_views) else min(MAX_NO_PR_GRACE, max(MIN_NO_PR_GRACE, raw_g))
+                    ref_ts = max(rrec["ended_ts"], trec["prog_ts"] if trec else 0.0)
+                    if now - ref_ts <= grace: continue
+                    rsn_b, sil_v = "finished_without_pr", (None if from_views else now - ref_ts)
+                else: continue
+                flag(rrec, "looping" if df >= DAILY_RELAUNCH_CAP else "finished_no_pr", "relaunch_cap" if df >= DAILY_RELAUNCH_CAP else rsn_b, "park" if (df >= DAILY_RELAUNCH_CAP or repo_l in harness_only) else "relaunch", sil=sil_v, c=cids)
+            elif not from_views and out_s in ("interrupted", "stopped"): flag(rrec, "terminal_dead", f"run_{out_s}", "release", c=cids)
+
+    for wt, fails in ctx.get("target_fails", {}).items():
+        if wt in ctx["target_reaped"] or len(fails) < LOOP_FAILURE_CAP: continue
+        last = next(reversed(fails.values()))
+        if wt[0] == "pr" and ((pk := (wt[1][1], wt[1][2])) in pr_status or (pk in pr_head and not _same_head(last.get("head"), pr_head[pk][0]))): continue
+        if wt[0] == "ticket" and (trec := tickets.get(wt[1])) is not None and trec["stage"] in ("closed", "abandoned", "merged"): continue
+        if str(last["run_id"]) not in reaped_keys and str(last["run_id"]) not in flagged_ids: flag(last, "looping", "retry_loop", "park", c=match_claims(last))
+    for skey, ticks in ctx["stall_ticks"].items():
+        if ticks >= STALL_CAP and skey not in reaped_keys and skey not in flagged_ids: add_dead(DeadRun(skey, "looping", "stall_cap", "park"))
+    return dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, claim_to_run
+
+def _dead_from_views(state: Any, now: float, opts: dict[str, Any]) -> ReapPlan:
     runs_map, claims_map = _attr(state, "runs") or {}, _attr(state, "claims") or {}
-    stale_map, tickets_map = _attr(state, "stale_claims") or {}, _attr(state, "tickets") or {}
-    open_prs, merged_prs, closed_prs = _attr(state, "open_prs") or {}, _attr(state, "merged_prs") or {}, _attr(state, "closed_prs") or {}
-    unk = tuple(_attr(state, "unknown") or ())
-    if not isinstance(runs_map, Mapping) or not isinstance(claims_map, Mapping):
-        raise ValueError("state views must expose mapping runs and claims")
-
-    open_pr_ci = {(str(k[0]).lower(), k[1]): v for k, v in open_prs.items() if isinstance(k, tuple) and len(k) == 2}
-    merged_pr_ci = {(str(k[0]).lower(), k[1]): v for k, v in merged_prs.items() if isinstance(k, tuple) and len(k) == 2}
-    closed_pr_ci = {(str(k[0]).lower(), k[1]): v for k, v in closed_prs.items() if isinstance(k, tuple) and len(k) == 2}
-    tickets_ci = {(str(k[0]).lower(), k[1]): v for k, v in tickets_map.items() if isinstance(k, tuple) and len(k) == 2}
-    open_tk_prs = {(k[0], tk) for k, pv in open_pr_ci.items() if isinstance((tk := _attr(pv, "ticket")), int) and not isinstance(tk, bool)}
-    full_merged_tks = {(k[0], tk): _finite(_attr(pv, "merged_ts")) or _finite(_attr(pv, "last_ts")) or 0.0
-                       for k, pv in merged_pr_ci.items() if isinstance((tk := _attr(pv, "ticket")), int) and not isinstance(tk, bool) and not _attr(pv, "partial")}
-
-    # Track already-reaped runs & newest thread owner so stale views never re-emit or steal claims
-    already_reaped: set[str] = set()
-    thread_latest_run: dict[str, tuple[float, str]] = {}
-    for rid, rv in runs_map.items():
-        run_id = str(_attr(rv, "run_id") or rid)
-        started_v = _finite(_attr(rv, "started_ts")) or _finite(_attr(rv, "last_ts")) or 0.0
-        if started_v > now: continue
-        if str(_attr(rv, "status") or "") == "reaped": already_reaped.add(run_id)
-        if isinstance((th := _attr(rv, "thread")), str) and th:
-            if th not in thread_latest_run or started_v >= thread_latest_run[th][0]: thread_latest_run[th] = (started_v, run_id)
-
-    dead_runs: list[DeadRun] = []; warnings: list[dict[str, Any]] = []
-    reaped_ids: set[str] = set(already_reaped); flagged_ids: set[str] = set()
-    flagged_threads: dict[str, str] = {}; flagged_items: dict[int, str] = {}
-
+    if not isinstance(runs_map, Mapping) or not isinstance(claims_map, Mapping): raise ValueError("state views must expose mapping runs and claims")
+    open_ci, merged_ci, closed_ci, tk_ci = ({(str(k[0]).lower(), k[1]): v for k, v in (_attr(state, n) or {}).items() if isinstance(k, tuple) and len(k) == 2} for n in ("open_prs", "merged_prs", "closed_prs", "tickets"))
+    pr_status = {**{k: ("closed", _finite(_attr(v, "last_ts"))) for k, v in closed_ci.items()}, **{k: ("merged", _finite(_attr(v, "last_ts"))) for k, v in merged_ci.items()}}
+    pr_head = {k: (h, _finite(_attr(v, "last_ts"))) for k, v in open_ci.items() if (h := _attr(v, "head"))}
+    full_m = {(k[0], tk): _finite(_attr(v, "merged_ts")) or _finite(_attr(v, "last_ts")) or 0.0 for k, v in merged_ci.items() if isinstance((tk := _attr(v, "ticket")), int) and not isinstance(tk, bool) and not _attr(v, "partial")}
+    open_tk = [(k[0], tk, k[1]) for k, pv in open_ci.items() if isinstance((tk := _attr(pv, "ticket")), int) and not isinstance(tk, bool)]
+    tickets: dict[tuple[str, int], dict[str, Any]] = {k: {"stage": "started", "attempt": 0, "open_ts": 0.0, "prog_ts": 0.0, "closed_ts": None, "task_type": None, "open_prs": set(), "merged": full_m.get(k)} for k in set(tk_ci) | set(full_m) | {(r, t) for r, t, _ in open_tk}}
+    for tkey, tv in tk_ci.items(): tickets[tkey].update(stage=str(_attr(tv, "stage") or "started"), attempt=att if isinstance((att := _attr(tv, "attempt")), int) and not isinstance(att, bool) else 0)
+    for r, t, p in open_tk: tickets[(r, t)]["open_prs"].add(p)
+    runs, reaped_keys, thr_latest = {}, set(), {}
     for rid, rv in runs_map.items():
         started = _finite(_attr(rv, "started_ts")) or _finite(_attr(rv, "last_ts"))
         if started is not None and started > now: continue
-        raw_ended = _finite(_attr(rv, "ended_ts"))
-        eff_ended = raw_ended if (raw_ended is not None and raw_ended <= now) else None
-        status = str(_attr(rv, "status") or "")
-        if status in ("ended", "dropped", "failed") and raw_ended is not None and raw_ended > now:
-            status = "running"
-        rrec = {
-            "run_id": str(_attr(rv, "run_id") or rid), "status": status, "repo": _attr(rv, "repo"),
-            "ticket": _attr(rv, "ticket"), "pr": _attr(rv, "pr"), "head": _attr(rv, "head"),
-            "thread": _attr(rv, "thread"), "kind": _attr(rv, "kind"), "attempt": _attr(rv, "attempt"),
-            "item": _attr(rv, "item"), "started_ts": started, "ended_ts": eff_ended,
-            "outcome": str(_attr(rv, "outcome") or ""),
-        }
-        run_id, repo, ticket, pr, head, thread, kind = (
-            rrec["run_id"], rrec["repo"], rrec["ticket"], rrec["pr"], rrec["head"], rrec["thread"], rrec["kind"],
-        )
-        repo_l = repo.lower() if isinstance(repo, str) and repo else None
-        obs = activity.get(run_id) or (activity.get(thread) if thread else None) or {}
-        if status == "reaped" or _exempt_run(_nonempty(obs.get("title")), obs, repo, excluded): continue
-        dr: DeadRun | None = None
-        if status in ("running", "queued") and started is not None:
-            age_v = max(0.0, now - started - max(0.0, _finite(obs.get("paused_seconds")) or 0.0))
-            if status == "running": dr, age_v = _eval_running(rrec, now, obs, limits, (), warnings)
-            if dr is None and repo_l and pr is not None and head:
-                pkey = (repo_l, pr)
-                pv = open_pr_ci.get(pkey)
-                cur_h = _attr(pv, "head") if pv is not None else None
-                if pkey in merged_pr_ci or pkey in closed_pr_ci or (cur_h and not _same_head(head, cur_h)):
-                    grace = 0.0 if kind in ("gate", "review") or status == "queued" else SUPERSEDED_GRACE_SECONDS
-                    moved_at = _finite(_attr(pv or merged_pr_ci.get(pkey) or closed_pr_ci.get(pkey), "last_ts")) or started
-                    if now - moved_at >= grace:
-                        rsn = "pr_merged" if pkey in merged_pr_ci else ("pr_closed" if pkey in closed_pr_ci else "head_moved")
-                        dr = _make_dead(rrec, "superseded", rsn, "settle", age=age_v)
-            if dr is None and status == "running" and repo_l and ticket is not None and kind == "build":
-                tv = tickets_ci.get((repo_l, ticket))
-                t_att = _attr(tv, "attempt")
-                att_num = _parse_attempt_meta(run_id).get("attempt_num") or (rrec["attempt"] if isinstance(rrec["attempt"], int) else None)
-                if isinstance(t_att, int) and att_num is not None and t_att > att_num:
-                    dr = _make_dead(rrec, "superseded", "newer_attempt", "settle", age=age_v)
-        elif status == "ended" and kind == "build" and repo_l and ticket is not None:
-            tv = tickets_ci.get((repo_l, ticket))
-            tstage = str(_attr(tv, "stage") or "started")
-            t_att = _attr(tv, "attempt")
-            att_num = _parse_attempt_meta(run_id).get("attempt_num") or (rrec["attempt"] if isinstance(rrec["attempt"], int) else None)
-            is_done = tstage in ("closed", "abandoned", "merged") or (repo_l, ticket) in full_merged_tks or (isinstance(t_att, int) and att_num is not None and t_att > att_num)
-            if not is_done and (repo_l, ticket) not in open_tk_prs:
-                grace = no_pr_grace if no_pr_grace is not None else DEFAULT_NO_PR_GRACE
-                if rrec["outcome"] in _FAILED_OUTCOMES or (eff_ended is not None and now - eff_ended > grace):
-                    dr = _make_dead(rrec, "finished_no_pr", f"run_{rrec['outcome']}" if rrec["outcome"] in _FAILED_OUTCOMES else "finished_without_pr",
-                                    "park" if repo_l in harness_only else "relaunch")
-        if dr is not None:
-            dead_runs.append(dr); reaped_ids.add(run_id); flagged_ids.add(run_id)
-            if thread and thread_latest_run.get(thread, (0.0, run_id))[1] == run_id: flagged_threads[thread] = run_id
-            if isinstance(rrec["item"], int): flagged_items[rrec["item"]] = run_id
-
-    for skey, ticks in stall_ticks.items():
-        if ticks >= STALL_CAP and skey not in reaped_ids:
-            dead_runs.append(DeadRun(skey, "looping", "stall_cap", "park")); reaped_ids.add(skey); flagged_ids.add(skey)
-
-    claims_to_free: list[ClaimToFree] = []; seen_cids: set[str] = set()
-    claims_by_cid = {str(_attr(cv, "claim_id") or ""): cv for cv in claims_map.values() if _attr(cv, "claim_id")}
-    for cid, reason in stale_map.items():
-        if isinstance(cid, str) and cid and cid not in seen_cids:
-            seen_cids.add(cid)
-            cv = claims_by_cid.get(cid)
-            claims_to_free.append(ClaimToFree(
-                cid, _nonempty(_attr(cv, "repo")) if cv is not None else None,
-                _attr(cv, "ticket") if cv is not None and type(_attr(cv, "ticket")) is int else None,
-                str(_attr(cv, "owner") or "") if cv is not None else "", str(reason),
-                _attr(cv, "thread") if cv is not None else None, _attr(cv, "pr") if cv is not None else None,
-            ))
+        run_id, status, raw_end, th = str(_attr(rv, "run_id") or rid), str(_attr(rv, "status") or ""), _finite(_attr(rv, "ended_ts")), _attr(rv, "thread")
+        if status == "reaped": reaped_keys.add(run_id)
+        if isinstance(th, str) and th and (th not in thr_latest or (started or 0.0) >= thr_latest[th][0]): thr_latest[th] = (started or 0.0, run_id)
+        status, eff_end = ("running", None) if (status in ("ended", "dropped", "failed") and raw_end is not None and raw_end > now) else (status, raw_end if (raw_end is not None and raw_end <= now) else None)
+        runs[run_id] = {**{f: _attr(rv, f) for f in ("repo", "ticket", "pr", "head", "kind", "attempt", "item")}, "run_id": run_id, "status": status, "thread": th, "started_ts": started, "ended_ts": eff_end, "outcome": str(_attr(rv, "outcome") or ""), "reaped": status == "reaped"}
+    dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, _ = _eval_runs({**opts, "runs": runs, "pr_status": pr_status, "pr_head": pr_head, "tickets": tickets, "reaped_keys": reaped_keys, "cur_thr_run": {k: v[1] for k, v in thr_latest.items()}}, now, True)
+    claims_out, seen, by_cid = [], set(), {str(_attr(cv, "claim_id") or ""): cv for cv in claims_map.values() if _attr(cv, "claim_id")}
+    for cid, rsn in (_attr(state, "stale_claims") or {}).items():
+        if isinstance(cid, str) and cid and cid not in seen:
+            seen.add(cid); cv = by_cid.get(cid); tk = _attr(cv, "ticket") if cv is not None else None
+            claims_out.append(ClaimToFree(cid, _nonempty(_attr(cv, "repo")) if cv is not None else None, tk if type(tk) is int else None, str(_attr(cv, "owner") or "") if cv is not None else "", str(rsn), _attr(cv, "thread") if cv is not None else None, _attr(cv, "pr") if cv is not None else None))
     for cv in claims_map.values():
-        cid = str(_attr(cv, "claim_id") or "")
-        if not cid or cid in seen_cids: continue
-        crepo, cticket = _nonempty(_attr(cv, "repo")), _attr(cv, "ticket") if type(_attr(cv, "ticket")) is int else None
-        crepo_l, owner, cthr, cpr = (crepo.lower() if crepo else ""), str(_attr(cv, "owner") or ""), _attr(cv, "thread"), _attr(cv, "pr")
-        own_base, item_id, is_tk = owner.partition(" (coordq #")[0], _owner_coordq_item(owner), owner.lower().startswith("ticket:")
-        exp = _finite(_attr(cv, "expires_at"))
-        fm_ts = full_merged_tks.get((crepo_l, cticket)) if (crepo_l and cticket is not None) else None
-        linked_run: str | None = (
-            own_base if own_base in flagged_ids else flagged_threads.get(cthr) if isinstance(cthr, str) else flagged_items.get(item_id) if item_id is not None else None
-        )
-        claim_rsn: str | None = (
-            "lease_expired" if exp is not None and exp <= now
-            else "pr_merged" if (cpr is not None and (crepo_l, cpr) in merged_pr_ci) or (not is_tk and cpr is None and cticket is not None and (crepo_l, cticket) in merged_pr_ci) or (is_tk and fm_ts is not None and now - fm_ts >= PARTIAL_MERGE_GRACE)
-            else "ticket_closed" if (crepo_l and cticket is not None and str(_attr(tickets_ci.get((crepo_l, cticket)), "stage") or "") in ("closed", "abandoned"))
-            else "run_reaped" if linked_run is not None else None
-        )
-        if claim_rsn is not None:
-            seen_cids.add(cid); claims_to_free.append(ClaimToFree(cid, crepo, cticket, owner, claim_rsn, cthr, cpr, linked_run))
-    return ReapPlan(tuple(dead_runs), tuple(claims_to_free), _build_events(dead_runs, claims_to_free, now), unk, tuple(warnings))
+        if not (cid := str(_attr(cv, "claim_id") or "")) or cid in seen: continue
+        crepo, tk_r, owner, cthr, cpr, exp = _nonempty(_attr(cv, "repo")), _attr(cv, "ticket"), str(_attr(cv, "owner") or ""), _attr(cv, "thread"), _attr(cv, "pr"), _finite(_attr(cv, "expires_at"))
+        cticket, crepo_l, own_base, item_id, is_tk = (tk_r if type(tk_r) is int else None), (crepo.lower() if crepo else ""), owner.partition(" (coordq #")[0], _owner_coordq_item(owner), owner.lower().startswith("ticket:")
+        fm_ts = full_m.get((crepo_l, cticket)) if (crepo_l and cticket is not None) else None
+        linked = own_base if own_base in flagged_ids else (flagged_thrs.get(cthr) if isinstance(cthr, str) else (flagged_items.get(item_id) if item_id is not None else None))
+        rsn = ("lease_expired" if exp is not None and exp <= now else "pr_merged" if (cpr is not None and (crepo_l, cpr) in merged_ci) or (not is_tk and cpr is None and cticket is not None and (crepo_l, cticket) in merged_ci) or (is_tk and fm_ts is not None and now - fm_ts >= PARTIAL_MERGE_GRACE) else "ticket_closed" if (crepo_l and cticket is not None and str(_attr(tk_ci.get((crepo_l, cticket)), "stage") or "") in ("closed", "abandoned")) else "run_reaped" if linked is not None else None)
+        if rsn is not None: seen.add(cid); claims_out.append(ClaimToFree(cid, crepo, cticket, owner, rsn, cthr, cpr, linked))
+    return ReapPlan(tuple(dead_runs), tuple(claims_out), _build_events(dead_runs, claims_out, now), tuple(_attr(state, "unknown") or ()), tuple(warnings))
 
 
 def dead(state: Any, now: float) -> ReapPlan:
     """FR7: find dead, silent, looping, or finished-without-PR runs and claims to free from state alone."""
-    now_f = _finite(now)
-    if now_f is None or now_f < 0: raise ValueError(f"now must be a non-negative finite number, got {now!r}")
-    limits: dict[str, float] = {}; activity: dict[str, Mapping[str, Any]] = {}; stall_ticks: dict[str, int] = {}
-    extra_open_prs: set[tuple[str, int]] = set(); excluded: frozenset[str] = frozenset(); harness_only: frozenset[str] = frozenset()
-    no_pr_grace: float | None = None; raw_events: Iterable[Any] | None = None
-
+    if (now_f := _finite(now)) is None or now_f < 0: raise ValueError(f"now must be a non-negative finite number, got {now!r}")
+    opts: dict[str, Any] = {"limits": {}, "activity": {}, "stall_ticks": {}, "excluded": frozenset(), "harness_only": frozenset(), "no_pr_grace": None}
+    extra_open_prs: set[tuple[str, int]] = set(); raw_events: Iterable[Any] | None = None
     if isinstance(state, Mapping):
         if "events" in state:
-            if not isinstance(state["events"], Iterable) or isinstance(state["events"], (str, bytes, Mapping)):
-                raise ValueError("state['events'] must be an iterable of events")
-            raw_events = state["events"]
-        elif not ("runs" in state and "claims" in state):
-            raise ValueError("state mapping must contain 'events' or ('runs' and 'claims')")
-        if isinstance(raw_lim := state.get("limits"), Mapping):
-            limits = {str(k): float(v) for k, v in raw_lim.items() if _finite(v) is not None and float(v) > 0}
-        if isinstance(raw_act := state.get("activity"), Mapping):
-            activity = {str(k): v for k, v in raw_act.items() if isinstance(v, Mapping)}
-        if isinstance(raw_st := state.get("stall_ticks"), Mapping):
-            stall_ticks = {str(k): v for k, v in raw_st.items() if isinstance(v, int) and not isinstance(v, bool)}
-        if isinstance(raw_ex := state.get("excluded_repos"), Iterable) and not isinstance(raw_ex, (str, bytes)):
-            excluded = frozenset(str(r).lower() for r in raw_ex if isinstance(r, str))
-        if isinstance(raw_ho := state.get("harness_only_repos"), Iterable) and not isinstance(raw_ho, (str, bytes)):
-            harness_only = frozenset(str(r).lower() for r in raw_ho if isinstance(r, str))
-        if (g := _finite(state.get("no_pr_grace"))) is not None and g >= 0: no_pr_grace = g
-        if isinstance(raw_op := state.get("open_prs"), Iterable) and not isinstance(raw_op, (str, bytes)):
-            extra_open_prs = {(it[0].lower(), it[1]) for it in raw_op if isinstance(it, tuple) and len(it) == 2 and isinstance(it[0], str) and type(it[1]) is int}
-        if raw_events is None:
-            return _dead_from_views(state, now_f, limits=limits, activity=activity, stall_ticks=stall_ticks,
-                                    excluded=excluded, harness_only=harness_only, no_pr_grace=no_pr_grace)
-    elif hasattr(state, "runs") and hasattr(state, "claims"):
-        return _dead_from_views(state, now_f, limits=limits, activity=activity, stall_ticks=stall_ticks,
-                                excluded=excluded, harness_only=harness_only, no_pr_grace=no_pr_grace)
-    elif isinstance(state, Iterable) and not isinstance(state, (str, bytes)):
-        raw_events = state
-    else:
-        raise ValueError(f"unsupported state type: {type(state).__name__}")
+            if not isinstance((raw_events := state["events"]), Iterable) or isinstance(raw_events, (str, bytes, Mapping)): raise ValueError("state['events'] must be an iterable of events")
+        elif not ("runs" in state and "claims" in state): raise ValueError("state mapping must contain 'events' or ('runs' and 'claims')")
+        if isinstance(m := state.get("limits"), Mapping): opts["limits"] = {str(k): float(v) for k, v in m.items() if _finite(v) is not None and float(v) > 0}
+        if isinstance(m := state.get("activity"), Mapping): opts["activity"] = {str(k): v for k, v in m.items() if isinstance(v, Mapping)}
+        if isinstance(m := state.get("stall_ticks"), Mapping): opts["stall_ticks"] = {str(k): v for k, v in m.items() if isinstance(v, int) and not isinstance(v, bool)}
+        for sk, ok in (("excluded_repos", "excluded"), ("harness_only_repos", "harness_only")):
+            if isinstance(xs := state.get(sk), Iterable) and not isinstance(xs, (str, bytes)): opts[ok] = frozenset(r.lower() for r in xs if isinstance(r, str))
+        if (g := _finite(state.get("no_pr_grace"))) is not None and g >= 0: opts["no_pr_grace"] = g
+        if isinstance(xs := state.get("open_prs"), Iterable) and not isinstance(xs, (str, bytes)): extra_open_prs = {(it[0].lower(), it[1]) for it in xs if isinstance(it, tuple) and len(it) == 2 and isinstance(it[0], str) and type(it[1]) is int}
+    elif not (hasattr(state, "runs") and hasattr(state, "claims")):
+        if isinstance(state, Iterable) and not isinstance(state, (str, bytes)): raw_events = state
+        else: raise ValueError(f"unsupported state type: {type(state).__name__}")
+    if raw_events is None: return _dead_from_views(state, now_f, opts)
 
-    # Coerce, preserve unknowns, filter to <= now, and stable-sort chronologically by (ts, input_index)
-    unk: list[dict[str, Any]] = list(getattr(raw_events, "unknown", ()))
-    ordered: list[tuple[float, int, dict[str, Any]]] = []
+    unk, ordered = list(getattr(raw_events, "unknown", ())), []
     for orig_idx, raw in enumerate(raw_events):
         ev, issue = _coerce_event(raw, orig_idx)
-        if issue is not None or ev is None:
-            if issue is not None: unk.append(issue)
-            continue
-        if ev["ts"] <= now_f:
-            ordered.append((ev["ts"], orig_idx, ev))
+        if issue is not None: unk.append(issue)
+        elif ev is not None and ev["ts"] <= now_f: ordered.append((ev["ts"], orig_idx, ev))
     ordered.sort(key=lambda row: (row[0], row[1]))
 
-    runs: dict[str, dict[str, Any]] = {}; run_aliases: dict[tuple[str, Any], str] = {}
-    current_thread_run: dict[str, str] = {}; reaped_keys: set[str] = set(); archived_threads: set[str] = set()
-    pr_latest_head: dict[tuple[str, int], tuple[str, float]] = {}; pr_seen_heads: dict[tuple[str, int], list[str]] = {}
-    pr_verdict_heads: dict[tuple[str, int], list[str]] = {}
-    pr_status: dict[tuple[str, int], tuple[str, float]] = {}; pr_round_cap: dict[tuple[str, int], tuple[str | None, float]] = {}
-    ticket_state: dict[tuple[str, int], dict[str, Any]] = {}; ticket_open_prs: dict[tuple[str, int], set[int]] = {}
-    pr_to_ticket: dict[tuple[str, int], int] = {}; target_failures: dict[tuple[str, Any], list[dict[str, Any]]] = {}
-    counted_target_runs: dict[tuple[str, Any], set[str]] = {}; target_reaped: set[tuple[str, Any]] = set()
-    early_end_incidents: dict[str, list[tuple[float, str]]] = {}
-    ticket_daily_fail_runs: dict[tuple[str, int, int], set[str]] = {}
-    claim_latest: dict[str, tuple[dict[str, Any], int]] = {}; claim_current: dict[tuple[str, int], str] = {}
-    claim_acq_seq: dict[str, int] = {}; claim_th_seq: dict[str, int] = {}; claim_th_val: dict[str, Any] = {}
-    claim_held_since: dict[str, float] = {}; released_claims: set[str] = set()
-    pr_merged_seq: dict[tuple[str, int], int] = {}; ticket_merged: dict[tuple[str, int], tuple[int, float, int | None, bool]] = {}
-    closed_ts: dict[tuple[str, int], float] = {}; ended_threads: dict[str, int] = {}
-    ended_attempts: dict[str, int] = {}; ended_items: dict[int, int] = {}; learned_claim_limits: dict[str, float] = {}
+    runs, run_aliases, cur_thr_run, tickets, claims, claim_cur = {}, {}, {}, {}, {}, {}
+    pr_head, pr_seen, pr_verdicts, pr_status, pr_cap, pr_tk, pr_mseq = {}, {}, {}, {}, {}, {}, {}
+    target_fails, early_ends, daily_fails, ended_seq, claim_limits = {}, {}, {}, {}, {}
+    reaped_keys, archived_thrs, target_reaped, rel_claims = set(), set(), set(), set()
 
-    def ensure_ticket(repo_s: str, tk: int) -> dict[str, Any]:
-        return ticket_state.setdefault((repo_s.lower(), tk), {
-            "repo": repo_s, "ticket": tk, "stage": "todo", "attempt": 0, "open_attempt_ts": None,
-            "saved_open_attempt_ts": None, "merged_by_pr": None, "task_type": None, "last_progress_ts": 0.0,
-        })
-
-    def record_target_fail(wt: tuple[str, Any], rrec: Mapping[str, Any], ts_v: float, out_s: str) -> None:
-        rid = str(rrec["run_id"])
-        seen = counted_target_runs.setdefault(wt, set())
-        if rid in seen: return
-        seen.add(rid)
-        target_failures.setdefault(wt, []).append({**rrec, "ts": ts_v, "outcome": out_s})
+    def ensure_tk(tkey: tuple[str, int]) -> dict[str, Any]: return tickets.setdefault(tkey, {"stage": "todo", "attempt": 0, "open_ts": None, "saved_open_ts": None, "merged_by": None, "task_type": None, "prog_ts": 0.0, "open_prs": set(), "merged": None, "closed_ts": None})
+    def rebind(old_k: str, new_k: str) -> None:
+        for dm in (run_aliases, cur_thr_run): dm.update((k, new_k) for k, v in dm.items() if v == old_k)
 
     for idx, (ts, _, ev) in enumerate(ordered):
         name, d, meta = ev["event"], ev["data"], _parse_attempt_meta(ev["attempt"])
-        repo = ev["repo"] or meta.get("repo")
-        repo_l = repo.lower() if repo else None
-        ticket = ev["ticket"] if ev["ticket"] is not None else meta.get("ticket")
-        pr = ev["pr"] if ev["pr"] is not None else meta.get("pr")
-        head, kind = ev["head"] or meta.get("head"), ev["kind"] or meta.get("kind")
+        repo, head, kind = ev["repo"] or meta.get("repo"), ev["head"] or meta.get("head"), ev["kind"] or meta.get("kind")
+        repo_l, ticket, pr = (repo.lower() if repo else None), (ev["ticket"] if ev["ticket"] is not None else meta.get("ticket")), (ev["pr"] if ev["pr"] is not None else meta.get("pr"))
 
-        if name == "claim_lease_learned" and isinstance(lim := d.get("limits"), Mapping):
-            learned_claim_limits = {str(k): float(v) for k, v in lim.items() if _finite(v) is not None and float(v) > 0}
-        if name == "thread_archived" and ev["thread"]: archived_threads.add(ev["thread"])
+        if name == "claim_lease_learned" and isinstance(lim := d.get("limits"), Mapping): claim_limits = {str(k): float(v) for k, v in lim.items() if _finite(v) is not None and float(v) > 0}
+        if name == "thread_archived" and ev["thread"]: archived_thrs.add(ev["thread"])
         if name == "run_reaped":
-            for rk_val in (d.get("run_id"), ev["attempt"]):
-                if isinstance(rk_val, str) and rk_val: reaped_keys.add(rk_val)
-            if ev["thread"] and not (_nonempty(d.get("run_id")) or _nonempty(ev["attempt"])):
-                reaped_keys.add(f"thread:{ev['thread']}")
-            if repo_l and ticket is not None and (trec := ticket_state.get((repo_l, ticket))):
+            reaped_keys.update(v for v in (d.get("run_id"), ev["attempt"]) if isinstance(v, str) and v)
+            if ev["thread"] and not (_nonempty(d.get("run_id")) or _nonempty(ev["attempt"])): reaped_keys.add(f"thread:{ev['thread']}")
+            if repo_l and ticket is not None and (trec := tickets.get((repo_l, ticket))):
                 ev_att = ev["attempt"] if isinstance(ev["attempt"], int) else _parse_attempt_meta(d.get("run_id") or ev["attempt"]).get("attempt_num")
-                if ev_att is None or trec["attempt"] == 0 or ev_att == trec["attempt"]:
-                    trec["open_attempt_ts"] = None
+                if ev_att is None or trec["attempt"] == 0 or ev_att == trec["attempt"]: trec["open_ts"] = None
             if wt := _work_target_key(ev): target_reaped.add(wt)
 
         if repo_l and pr is not None:
             pkey = (repo_l, pr)
-            if ticket is not None: pr_to_ticket[pkey] = ticket
-            eff_tk = ticket if ticket is not None else pr_to_ticket.get(pkey)
-            if name in _MERGED_EVENTS:
-                pr_status[pkey], pr_merged_seq[pkey] = ("merged", ts), idx
-                pr_round_cap.pop(pkey, None)
+            if ticket is not None: pr_tk[pkey] = ticket
+            eff_tk = ticket if ticket is not None else pr_tk.get(pkey)
+            if name in ("merged", "merged_outside_lane", "partial_merged"):
+                pr_status[pkey], pr_mseq[pkey] = ("merged", ts), idx; pr_cap.pop(pkey, None)
                 if eff_tk is not None:
-                    ticket_open_prs.get((repo_l, eff_tk), set()).discard(pr)
-                    trec = ensure_ticket(repo or repo_l, eff_tk)
-                    trec["last_progress_ts"] = max(trec["last_progress_ts"], ts)
+                    trec = ensure_tk((repo_l, eff_tk)); trec["open_prs"].discard(pr); trec["prog_ts"] = max(trec["prog_ts"], ts)
                     if name == "partial_merged":
-                        if trec["stage"] == "merged" and trec.get("merged_by_pr") == pr:
-                            trec.update(stage="started", open_attempt_ts=trec.get("saved_open_attempt_ts"), merged_by_pr=None)
-                        if (tm := ticket_merged.get((repo_l, eff_tk))) is not None and tm[2] == pr:
-                            ticket_merged.pop((repo_l, eff_tk), None)
-                    else:
-                        ticket_merged[(repo_l, eff_tk)] = (idx, ts, pr, d.get("partial") is False)
-                        trec.update(saved_open_attempt_ts=trec["open_attempt_ts"], open_attempt_ts=None, stage="merged", merged_by_pr=pr)
+                        if trec["stage"] == "merged" and trec["merged_by"] == pr: trec.update(stage="started", open_ts=trec["saved_open_ts"], merged_by=None)
+                        if trec["merged"] is not None and trec["merged"][2] == pr: trec["merged"] = None
+                    else: trec.update(saved_open_ts=trec["open_ts"], open_ts=None, stage="merged", merged_by=pr, merged=(idx, ts, pr, d.get("partial") is False))
                 if head:
-                    for k_clr in ("gate", "fix", "check"):
-                        wt_clr = ("pr", (k_clr, repo_l, pr, head.lower()[:7]))
-                        target_failures.pop(wt_clr, None); counted_target_runs.pop(wt_clr, None)
+                    for kc in ("gate", "fix", "check"): target_fails.pop(("pr", (kc, repo_l, pr, head.lower()[:7])), None)
             elif name == "pr_closed":
-                if pr_status.get(pkey, ("", 0.0))[0] != "merged": pr_status[pkey] = ("closed", ts)
-                pr_round_cap.pop(pkey, None)
-                if eff_tk is not None: ticket_open_prs.get((repo_l, eff_tk), set()).discard(pr)
-            elif name == "pr_opened" and pr_status.get(pkey, ("", 0.0))[0] == "closed":
-                pr_status.pop(pkey, None)
-            if name in _AUTHORITATIVE_HEAD_EVENTS and head:
-                seen_hs = pr_seen_heads.setdefault(pkey, [])
-                cur_h = pr_latest_head.get(pkey)
+                if pr_status.get(pkey, ("",))[0] != "merged": pr_status[pkey] = ("closed", ts)
+                pr_cap.pop(pkey, None)
+                if eff_tk is not None and (trec := tickets.get((repo_l, eff_tk))): trec["open_prs"].discard(pr)
+            elif name == "pr_opened" and pr_status.get(pkey, ("",))[0] == "closed": pr_status.pop(pkey, None)
+            if (is_auth_head := bool(head) and name in ("pr_opened", "pr_updated", "pr_new_head", "gate_queued", "scope_checked", "merged", "merged_outside_lane", "partial_merged")):
+                seen_hs, cur_h = pr_seen.setdefault(pkey, []), pr_head.get(pkey)
                 if cur_h is not None and _same_head(cur_h[0], head):
-                    if len(head) > len(cur_h[0]): pr_latest_head[pkey] = (head, cur_h[1])
-                elif name in _REOPEN_EXPLICIT_HEAD_EVENTS or not any(_same_head(old_h, head) for old_h in seen_hs):
-                    pr_latest_head[pkey] = (head, ts)
-                    seen_hs.append(head)
+                    if len(head) > len(cur_h[0]): pr_head[pkey] = (head, cur_h[1])
+                elif name in ("pr_opened", "pr_updated", "pr_new_head") or not any(_same_head(oh, head) for oh in seen_hs):
+                    pr_head[pkey] = (head, ts); seen_hs.append(head)
                     if eff_tk is not None:
-                        trec = ensure_ticket(repo or repo_l, eff_tk)
-                        trec["last_progress_ts"] = max(trec["last_progress_ts"], ts)
-                        wt_tk = ("ticket", (repo_l, eff_tk))
-                        target_failures.pop(wt_tk, None); counted_target_runs.pop(wt_tk, None); target_reaped.discard(wt_tk)
-                if eff_tk is not None and pr_status.get(pkey, ("open", 0.0))[0] == "open":
-                    ticket_open_prs.setdefault((repo_l, eff_tk), set()).add(pr)
-            if name == "gate_finding" and eff_tk is not None and pr_status.get(pkey, ("open", 0.0))[0] == "open":
-                ticket_open_prs.setdefault((repo_l, eff_tk), set()).add(pr)
-            if name == "round_cap": pr_round_cap[pkey] = (head, ts)
-            elif name in ("gate_cap_waived", "recut"): pr_round_cap.pop(pkey, None)
-            elif name == "round_cap_extended":
-                rc = pr_round_cap.get(pkey)
-                if rc is not None and (rc[0] is None or head is None or _same_head(head, rc[0])): pr_round_cap.pop(pkey, None)
+                        trec = ensure_tk((repo_l, eff_tk)); trec["prog_ts"] = max(trec["prog_ts"], ts); wt_tk = ("ticket", (repo_l, eff_tk)); target_fails.pop(wt_tk, None); target_reaped.discard(wt_tk)
+            if eff_tk is not None and pr_status.get(pkey, ("open",))[0] == "open" and (is_auth_head or name == "gate_finding"): ensure_tk((repo_l, eff_tk))["open_prs"].add(pr)
+            if name == "round_cap": pr_cap[pkey] = (head, ts)
+            elif name in ("gate_cap_waived", "recut") or (name == "round_cap_extended" and (rc := pr_cap.get(pkey)) is not None and (rc[0] is None or head is None or _same_head(head, rc[0]))): pr_cap.pop(pkey, None)
             elif name in ("gate_verdict", "gate", "review") and ev["kind"] != "prereview":
-                if head: pr_verdict_heads.setdefault(pkey, []).append(head)
+                if head: pr_verdicts.setdefault(pkey, []).append(head)
                 if str(d.get("verdict") or "").upper() == "PASS":
-                    rc = pr_round_cap.get(pkey)
-                    cur_h = pr_latest_head.get(pkey)
-                    if rc is not None and (rc[0] is None or _same_head(head, rc[0]) or (cur_h is not None and _same_head(head, cur_h[0]))):
-                        pr_round_cap.pop(pkey, None)
-                    if head:
-                        wt_g = ("pr", ("gate", repo_l, pr, head.lower()[:7]))
-                        target_failures.pop(wt_g, None); counted_target_runs.pop(wt_g, None); target_reaped.discard(wt_g)
+                    rc, cur_h = pr_cap.get(pkey), pr_head.get(pkey)
+                    if rc is not None and (rc[0] is None or _same_head(head, rc[0]) or (cur_h is not None and _same_head(head, cur_h[0]))): pr_cap.pop(pkey, None)
+                    if head: wt_g = ("pr", ("gate", repo_l, pr, head.lower()[:7])); target_fails.pop(wt_g, None); target_reaped.discard(wt_g)
 
         if repo_l and ticket is not None:
             tkey = (repo_l, ticket)
             if name == "ticket_started":
-                trec = ensure_ticket(repo or repo_l, ticket)
-                att_num = ev["attempt"] if isinstance(ev["attempt"], int) else meta.get("attempt_num") or (trec["attempt"] + 1)
-                trec.update(stage="started", attempt=max(trec["attempt"], att_num), open_attempt_ts=ts, last_progress_ts=max(trec["last_progress_ts"], ts))
-                if isinstance(d.get("taskType"), str) and d["taskType"]: trec["task_type"] = d["taskType"]
+                trec = ensure_tk(tkey); att_n = ev["attempt"] if isinstance(ev["attempt"], int) else meta.get("attempt_num") or (trec["attempt"] + 1)
+                trec.update(stage="started", attempt=max(trec["attempt"], att_n), open_ts=ts, prog_ts=max(trec["prog_ts"], ts), **({"task_type": d["taskType"]} if isinstance(d.get("taskType"), str) and d["taskType"] else {}))
                 target_reaped.discard(("ticket", tkey))
-            elif name in _CLOSED_EVENTS:
-                ensure_ticket(repo or repo_l, ticket).update(stage="abandoned" if name == "ticket_abandoned" else "closed", open_attempt_ts=None)
-                closed_ts[tkey] = ts
+            elif name in ("ticket_closed", "issue_already_closed", "ticket_abandoned"): ensure_tk(tkey).update(stage="abandoned" if name == "ticket_abandoned" else "closed", open_ts=None, closed_ts=ts)
             elif name == "attempt_ended" and ev["actor"] == "ticket":
-                trec = ensure_ticket(repo or repo_l, ticket)
-                ev_att = ev["attempt"] if isinstance(ev["attempt"], int) else meta.get("attempt_num")
-                st_str = str(d.get("status") or d.get("outcome") or "").lower()
-                att_id = f"ticket:{repo or repo_l}#{ticket}:a{ev_att}" if ev_att is not None else f"ticket:{repo or repo_l}#{ticket}:a{trec['attempt']}"
+                trec, ev_att = ensure_tk(tkey), (ev["attempt"] if isinstance(ev["attempt"], int) else meta.get("attempt_num"))
+                st_s, att_id = str(d.get("status") or d.get("outcome") or "").lower(), f"ticket:{repo or repo_l}#{ticket}:a{ev_att if ev_att is not None else trec['attempt']}"
                 if ev_att is None or trec["attempt"] == 0 or ev_att == trec["attempt"]:
-                    trec["open_attempt_ts"] = None
-                    if st_str in ("failed", "cut", "stalled"):
-                        trec["stage"] = "todo"
-                        ticket_daily_fail_runs.setdefault((repo_l, ticket, int(ts // 86400)), set()).add(att_id)
-                if ev_att is not None and st_str in ("failed", "cut", "superseded", "completed"):
-                    reaped_keys.add(att_id)
+                    trec["open_ts"] = None
+                    if st_s in ("failed", "cut", "stalled"): trec["stage"] = "todo"; daily_fails.setdefault((repo_l, ticket, int(ts // 86400)), set()).add(att_id)
+                if ev_att is not None and st_s in ("failed", "cut", "superseded", "completed"): reaped_keys.add(att_id)
 
         if name in ("run_early_end", "resend") and (ek := ev["thread"] or _nonempty(d.get("key")) or _nonempty(ev["attempt"])):
-            inc_key = _nonempty(d.get("run")) or _nonempty(d.get("key")) or f"ts:{int(ts)}"
-            hist = early_end_incidents.setdefault(ek, [])
-            if not any(prev_k == inc_key or (name == "resend" and abs(ts - prev_ts) <= 60.0) for prev_ts, prev_k in hist):
-                hist.append((ts, inc_key))
+            inc_k, hist = _nonempty(d.get("run")) or _nonempty(d.get("key")) or f"ts:{int(ts)}", early_ends.setdefault(ek, [])
+            if not any(pk == inc_k or (name == "resend" and abs(ts - pts) <= 60.0) for pts, pk in hist): hist.append((ts, inc_k))
 
         if name in _RUN_EVENTS:
-            ev_explicit = _explicit_attempt_id(ev, repo, ticket)
-            rk: str | None = None
-            merge_candidates: list[str] = []
-            if ev_explicit is not None:
-                rk = ev_explicit
-                if ("a", ev_explicit) in run_aliases:
-                    merge_candidates.append(run_aliases[("a", ev_explicit)])
-                if ev["item"] not in (None, "") and ("i", ev["item"]) in run_aliases:
-                    cand = run_aliases[("i", ev["item"])]
-                    if cand not in merge_candidates and (runs.get(cand, {}).get("explicit_attempt") in (None, ev_explicit)):
-                        merge_candidates.append(cand)
-                if ev["thread"] and ("t", ev["thread"]) in run_aliases:
-                    cand = run_aliases[("t", ev["thread"])]
-                    if cand not in merge_candidates and (runs.get(cand, {}).get("explicit_attempt") in (None, ev_explicit)):
-                        merge_candidates.append(cand)
-            else:
-                for tag, val in (("i", ev["item"]), ("t", ev["thread"])):
-                    if val not in (None, "") and (tag, val) in run_aliases:
-                        cand = run_aliases[(tag, val)]
-                        if cand not in merge_candidates: merge_candidates.append(cand)
-                if merge_candidates:
-                    rk = next((k for k in merge_candidates if not k.startswith(("item:", "thread:"))), merge_candidates[0])
-                elif ev["thread"]: rk = f"thread:{ev['thread']}"
-                elif ev["item"] not in (None, ""): rk = f"item:{ev['item']}"
-
+            ev_exp = ev["attempt"] if isinstance(ev["attempt"], str) and ev["attempt"] else (f"ticket:{repo}#{ticket}:a{ev['attempt']}" if isinstance(ev["attempt"], int) and repo and ticket is not None else None)
+            cands: list[str] = []
+            for tag, val in ((("a", ev_exp), ("i", ev["item"]), ("t", ev["thread"])) if ev_exp is not None else (("i", ev["item"]), ("t", ev["thread"]))):
+                if val not in (None, "") and (tag, val) in run_aliases and (cand := run_aliases[(tag, val)]) not in cands and (ev_exp is None or tag == "a" or runs.get(cand, {}).get("explicit_attempt") in (None, ev_exp)): cands.append(cand)
+            rk = ev_exp if ev_exp is not None else (next((k for k in cands if not k.startswith(("item:", "thread:"))), cands[0]) if cands else (f"thread:{ev['thread']}" if ev["thread"] else (f"item:{ev['item']}" if ev["item"] not in (None, "") else None)))
             if rk is not None:
-                if rk not in runs and merge_candidates and merge_candidates[0].startswith(("item:", "thread:")) and merge_candidates[0] in runs:
-                    src_k = merge_candidates.pop(0)
-                    moved = runs.pop(src_k); moved["run_id"] = rk; moved["explicit_attempt"] = ev_explicit or moved.get("explicit_attempt"); runs[rk] = moved
-                    for ak, av in list(run_aliases.items()):
-                        if av == src_k: run_aliases[ak] = rk
-                    for tk_th, tv_rk in list(current_thread_run.items()):
-                        if tv_rk == src_k: current_thread_run[tk_th] = rk
-                rrec = runs.setdefault(rk, {
-                    "run_id": rk, "explicit_attempt": ev_explicit, "status": "queued", "kind": None, "repo": None,
-                    "ticket": None, "pr": None, "head": None, "thread": None, "item": None, "attempt": None,
-                    "title": None, "started_ts": None, "ended_ts": None, "outcome": None, "last_ts": ts, "reaped": False,
-                })
-                if ev_explicit is not None: rrec["explicit_attempt"] = ev_explicit
-                for other in merge_candidates:
-                    if other == rk or other not in runs: continue
-                    orec = runs[other]
-                    if orec.get("explicit_attempt") is not None and rrec.get("explicit_attempt") is not None and orec["explicit_attempt"] != rrec["explicit_attempt"]:
-                        continue
-                    runs.pop(other)
-                    rrec["last_ts"] = max(rrec["last_ts"], orec["last_ts"])
-                    if orec.get("started_ts") is not None and (rrec.get("started_ts") is None or orec["started_ts"] < rrec["started_ts"]): rrec["started_ts"] = orec["started_ts"]
-                    if orec.get("ended_ts") is not None and (rrec.get("ended_ts") is None or orec["ended_ts"] > rrec["ended_ts"]): rrec["ended_ts"] = orec["ended_ts"]
-                    if orec["status"] in ("ended", "dropped", "failed", "reaped") and rrec["status"] in ("queued", "running"):
-                        rrec["status"] = orec["status"]
-                        if orec.get("outcome"): rrec["outcome"] = orec["outcome"]
-                    for fld in ("kind", "repo", "ticket", "pr", "head", "thread", "item", "attempt", "title", "outcome"):
-                        if rrec.get(fld) is None and orec.get(fld) is not None: rrec[fld] = orec[fld]
-                    for ak, av in list(run_aliases.items()):
-                        if av == other: run_aliases[ak] = rk
-                    for tk_th, tv_rk in list(current_thread_run.items()):
-                        if tv_rk == other: current_thread_run[tk_th] = rk
-
-                if ev_explicit is not None: run_aliases[("a", ev_explicit)] = rk
-                if ev["item"] not in (None, ""): run_aliases[("i", ev["item"])] = rk
-                if ev["thread"]:
-                    run_aliases[("t", ev["thread"])] = rk
-                    if name in ("enqueued", "attempt_started", "launched") or ev["thread"] not in current_thread_run:
-                        current_thread_run[ev["thread"]] = rk
-                rrec["last_ts"] = max(rrec["last_ts"], ts)
-                for fld, val in (("kind", kind), ("repo", repo), ("ticket", ticket), ("pr", pr), ("head", head),
-                                 ("thread", ev["thread"]), ("item", ev["item"]), ("attempt", ev["attempt"])):
-                    if val is not None: rrec[fld] = val
-                if isinstance(d.get("title"), str) and d["title"]: rrec["title"] = d["title"]
+                if rk not in runs and cands and cands[0].startswith(("item:", "thread:")) and cands[0] in runs:
+                    src_k = cands.pop(0); moved = runs.pop(src_k); moved["run_id"], moved["explicit_attempt"] = rk, ev_exp or moved.get("explicit_attempt"); runs[rk] = moved; rebind(src_k, rk)
+                rrec = runs.setdefault(rk, {**dict.fromkeys(("kind", "repo", "ticket", "pr", "head", "thread", "item", "attempt", "title", "started_ts", "ended_ts", "outcome")), "run_id": rk, "explicit_attempt": ev_exp, "status": "queued", "reaped": False})
+                if ev_exp is not None: rrec["explicit_attempt"] = ev_exp
+                for other in cands:
+                    if other == rk or other not in runs or ((orec := runs[other])["explicit_attempt"] is not None and rrec["explicit_attempt"] is not None and orec["explicit_attempt"] != rrec["explicit_attempt"]): continue
+                    runs.pop(other); rebind(other, rk)
+                    if orec["started_ts"] is not None and (rrec["started_ts"] is None or orec["started_ts"] < rrec["started_ts"]): rrec["started_ts"] = orec["started_ts"]
+                    if orec["ended_ts"] is not None and (rrec["ended_ts"] is None or orec["ended_ts"] > rrec["ended_ts"]): rrec["ended_ts"] = orec["ended_ts"]
+                    if orec["status"] in ("ended", "dropped", "failed", "reaped") and rrec["status"] in ("queued", "running"): rrec["status"], rrec["outcome"] = orec["status"], orec["outcome"] or rrec["outcome"]
+                    rrec.update({f: orec[f] for f in ("kind", "repo", "ticket", "pr", "head", "thread", "item", "attempt", "title", "outcome") if rrec[f] is None and orec[f] is not None})
+                run_aliases.update(((t, v), rk) for t, v in (("a", ev_exp), ("i", ev["item"]), ("t", ev["thread"])) if v not in (None, ""))
+                if ev["thread"] and (name in ("enqueued", "attempt_started", "launched") or ev["thread"] not in cur_thr_run): cur_thr_run[ev["thread"]] = rk
+                rrec.update({f: v for f, v in (("kind", kind), ("repo", repo), ("ticket", ticket), ("pr", pr), ("head", head), ("thread", ev["thread"]), ("item", ev["item"]), ("attempt", ev["attempt"]), ("title", d.get("title") if isinstance(d.get("title"), str) and d["title"] else None)) if v is not None})
                 if name == "enqueued" and rrec["status"] not in ("running", "ended", "reaped"): rrec["status"] = "queued"
                 elif name in ("attempt_started", "launched"):
                     if rrec["status"] not in ("ended", "dropped", "failed", "reaped"): rrec["status"] = "running"
-                    start_cand = st_ts if (st_ts := _finite(d.get("started"))) is not None and st_ts <= ts else ts
-                    if rrec["started_ts"] is None or start_cand < rrec["started_ts"]: rrec["started_ts"] = start_cand
-                elif name in ("attempt_ended", "job_ended", "thread_ended", "thread_archived"):
-                    out_str = str(d.get("status") or d.get("outcome") or ("archived" if name == "thread_archived" else "")).lower()
-                    rrec["status"], rrec["ended_ts"] = "ended", ts if rrec["ended_ts"] is None else max(rrec["ended_ts"], ts)
-                    if out_str and not (name == "job_ended" and rrec.get("outcome") in _FAILED_OUTCOMES): rrec["outcome"] = out_str
-                    if out_str in _TERMINAL_OUTCOMES:
-                        if rrec["thread"]: ended_threads[rrec["thread"]] = idx
-                        if isinstance(rrec["attempt"], str): ended_attempts[rrec["attempt"]] = idx
-                        if isinstance(rrec["item"], int): ended_items[rrec["item"]] = idx
-                    if out_str in _FAILED_OUTCOMES and ev["actor"] != "ticket":
-                        if wt := _work_target_key(ev, rrec): record_target_fail(wt, rrec, ts, out_str)
-                        if rrec["repo"] and rrec["ticket"] is not None and rrec["kind"] == "build":
-                            ticket_daily_fail_runs.setdefault((rrec["repo"].lower(), rrec["ticket"], int(ts // 86400)), set()).add(rk)
-                elif name in ("dropped", "launch_failed"):
-                    rrec.update(status="dropped" if name == "dropped" else "failed", ended_ts=ts, outcome=name)
-                    if isinstance(rrec["attempt"], str): ended_attempts[rrec["attempt"]] = idx
-                    if isinstance(rrec["item"], int): ended_items[rrec["item"]] = idx
-                    if wt := _work_target_key(ev, rrec): record_target_fail(wt, rrec, ts, name)
-                elif name == "run_reaped":
-                    rrec.update(status="reaped", reaped=True, ended_ts=ts)
+                    st_c = st_ts if (st_ts := _finite(d.get("started"))) is not None and st_ts <= ts else ts
+                    if rrec["started_ts"] is None or st_c < rrec["started_ts"]: rrec["started_ts"] = st_c
+                elif name in ("attempt_ended", "job_ended", "thread_ended", "thread_archived", "dropped", "launch_failed"):
+                    is_drop = name in ("dropped", "launch_failed")
+                    out_s = name if is_drop else str(d.get("status") or d.get("outcome") or ("archived" if name == "thread_archived" else "")).lower()
+                    rrec["status"], rrec["ended_ts"] = ("dropped" if name == "dropped" else ("failed" if name == "launch_failed" else "ended")), (ts if is_drop or rrec["ended_ts"] is None else max(rrec["ended_ts"], ts))
+                    if is_drop or (out_s and not (name == "job_ended" and rrec["outcome"] in _FAILED_OUTCOMES)): rrec["outcome"] = out_s
+                    if is_drop or out_s in ("completed", "finished", "interrupted", "failed", "stopped", "cancelled", "rolled_back", "archived", "cut"):
+                        if not is_drop and rrec["thread"]: ended_seq[("t", rrec["thread"])] = idx
+                        if isinstance(rrec["attempt"], str): ended_seq[("a", rrec["attempt"])] = idx
+                        if isinstance(rrec["item"], int): ended_seq[("i", rrec["item"])] = idx
+                    if is_drop or (out_s in _FAILED_OUTCOMES and ev["actor"] != "ticket"):
+                        if wt := _work_target_key(ev, rrec): target_fails.setdefault(wt, {}).setdefault(rk, dict(rrec))
+                        if not is_drop and rrec["repo"] and rrec["ticket"] is not None and rrec["kind"] == "build": daily_fails.setdefault((rrec["repo"].lower(), rrec["ticket"], int(ts // 86400)), set()).add(rk)
+                elif name == "run_reaped": rrec.update(status="reaped", reaped=True, ended_ts=ts)
 
         if name == "claim":
-            cid, act = str(d["claim_id"]), str(d["action"])
-            claim_latest[cid] = (ev, idx)
-            if act == "acquire" and repo_l and ticket is not None:
-                claim_current[(repo_l, ticket)] = cid
-                claim_acq_seq[cid] = claim_th_seq[cid] = idx; claim_th_val[cid] = d.get("thread")
-                claim_held_since[cid] = hs if (hs := _finite(d.get("held_since"))) is not None else ts
-                released_claims.discard(cid)
+            cid, act, hs = str(d["claim_id"]), str(d["action"]), _finite(d.get("held_since"))
+            c = claims.setdefault(cid, {"ev": ev, "acq": -1, "th_seq": None, "th": None, "held": None}); c["ev"] = ev
+            if act == "acquire" and repo_l and ticket is not None: claim_cur[(repo_l, ticket)] = cid; c.update(acq=idx, th_seq=idx, th=d.get("thread"), held=hs if hs is not None else ts); rel_claims.discard(cid)
             elif act == "handover":
-                if d.get("thread") != claim_th_val.get(cid): claim_th_seq[cid], claim_th_val[cid] = idx, d.get("thread")
-                if cid not in claim_held_since: claim_held_since[cid] = hs if (hs := _finite(d.get("held_since"))) is not None else ts
-            elif act == "release": released_claims.add(cid)
+                if d.get("thread") != c["th"]: c["th_seq"], c["th"] = idx, d.get("thread")
+                if c["held"] is None: c["held"] = hs if hs is not None else ts
+            elif act == "release": rel_claims.add(cid)
         elif name == "claim_released":
-            if isinstance(rel_cid := d.get("claim_id"), str) and rel_cid: released_claims.add(rel_cid)
-            elif repo_l and ticket is not None and (prev_cid := claim_current.get((repo_l, ticket))): released_claims.add(prev_cid)
+            if isinstance(rcid := d.get("claim_id"), str) and rcid: rel_claims.add(rcid)
+            elif repo_l and ticket is not None and (prev := claim_cur.get((repo_l, ticket))): rel_claims.add(prev)
 
-    dead_runs: list[DeadRun] = []; warnings: list[dict[str, Any]] = []
-    flagged_ids: set[str] = set(); flagged_threads: dict[str, str] = {}; flagged_items: dict[int, str] = {}
-    claim_to_run: dict[str, str] = {}
-    live_claims: list[tuple[str, dict[str, Any]]] = []; superseded_claims: list[tuple[str, dict[str, Any]]] = []
-    active_cids = set(claim_current.values())
-    for cid, (cev, _) in claim_latest.items():
-        cd, act = cev["data"], str(cev["data"]["action"])
-        if cid in released_claims or act == "release" or (act == "stuck" and "hint" in cd): continue
-        (live_claims if cid in active_cids else superseded_claims).append((cid, cev))
-
-    def matching_claims(rrec: Mapping[str, Any]) -> tuple[str, ...]:
-        r_thr = rrec.get("thread")
-        r_id, r_item = str(rrec.get("run_id") or ""), rrec.get("item")
-        r_id_l = r_id.lower()
-        owns_thr = isinstance(r_thr, str) and bool(r_thr) and current_thread_run.get(r_thr) in (None, r_id)
-        return tuple(
-            cid for cid, cev in live_claims
-            if (r_id_l and str(cev["data"]["owner"]).partition(" (coordq #")[0].lower() == r_id_l)
-            or (owns_thr and cev["data"].get("thread") == r_thr)
-            or (isinstance(r_item, int) and _owner_coordq_item(str(cev["data"]["owner"])) == r_item)
-        )
-
-    def add_dead(dr: DeadRun, *, item_id: Any = None) -> None:
-        if dr.run_id in flagged_ids: return
-        flagged_ids.add(dr.run_id)
-        if dr.thread and current_thread_run.get(dr.thread) in (None, dr.run_id): flagged_threads[dr.thread] = dr.run_id
-        if isinstance(item_id, int): flagged_items[item_id] = dr.run_id
-        for cid in dr.claim_ids: claim_to_run[cid] = dr.run_id
-        dead_runs.append(dr)
-
-    day_now = int(now_f // 86400)
-    for rk, rrec in runs.items():
-        if rrec["reaped"] or rk in reaped_keys or (rrec["thread"] and rrec["thread"] in archived_threads): continue
-        obs = activity.get(rk) or (activity.get(rrec["thread"]) if rrec["thread"] and current_thread_run.get(rrec["thread"]) in (None, rk) else None) or {}
-        if _exempt_run(rrec["title"] or _nonempty(obs.get("title")), obs, rrec["repo"], excluded): continue
-        status, repo, ticket, pr, head, kind = rrec["status"], rrec["repo"], rrec["ticket"], rrec["pr"], rrec["head"], rrec["kind"]
-        repo_l, cids = (repo.lower() if repo else None), matching_claims(rrec)
-
-        if status in ("running", "queued"):
-            age: float | None = None
-            if status == "running" and rrec["started_ts"] is not None:
-                dr, age = _eval_running(rrec, now_f, obs, limits, cids, warnings)
-                if dr is not None: add_dead(dr, item_id=rrec["item"]); continue
-            if repo_l and pr is not None:
-                pkey, grace = (repo_l, pr), (0.0 if kind in ("gate", "review") or status == "queued" else SUPERSEDED_GRACE_SECONDS)
-                if (pst := pr_status.get(pkey)) is not None and now_f - pst[1] >= grace:
-                    add_dead(_make_dead(rrec, "superseded", f"pr_{pst[0]}", "settle", age=age, claim_ids=cids), item_id=rrec["item"]); continue
-                if head and (lh := pr_latest_head.get(pkey)) is not None and not _same_head(head, lh[0]) and now_f - lh[1] >= grace:
-                    add_dead(_make_dead(rrec, "superseded", "head_moved", "settle", age=age, claim_ids=cids), item_id=rrec["item"]); continue
-                if status == "running" and rrec["started_ts"] is not None and (rc := pr_round_cap.get(pkey)) is not None and kind in ("fix", "gate") and (rc[0] is None or _same_head(head, rc[0])) and rrec["started_ts"] <= rc[1]:
-                    if kind != "gate" or not any(_same_head(head, vh) for vh in pr_verdict_heads.get(pkey, ())):
-                        add_dead(_make_dead(rrec, "looping", "round_cap", "park", age=age, claim_ids=cids), item_id=rrec["item"]); continue
-            if status == "running" and repo_l and ticket is not None and kind == "build" and (trec := ticket_state.get((repo_l, ticket))) is not None:
-                att_num = _parse_attempt_meta(rk).get("attempt_num") or (rrec["attempt"] if isinstance(rrec["attempt"], int) else None)
-                if trec["stage"] in ("closed", "abandoned", "merged") and now_f - closed_ts.get((repo_l, ticket), trec["last_progress_ts"]) >= SUPERSEDED_GRACE_SECONDS:
-                    add_dead(_make_dead(rrec, "superseded", "ticket_closed", "settle", age=age, claim_ids=cids), item_id=rrec["item"])
-                elif att_num is not None and trec["attempt"] > att_num:
-                    add_dead(_make_dead(rrec, "superseded", "newer_attempt", "settle", age=age, claim_ids=cids), item_id=rrec["item"])
-        elif status in ("ended", "dropped", "failed"):
-            out_str = str(rrec["outcome"] or "")
-            if rrec["thread"] and len(early_end_incidents.get(rrec["thread"], ())) >= EARLY_END_LOOP_CAP:
-                add_dead(_make_dead(rrec, "looping", "early_end_loop", "park", claim_ids=cids), item_id=rrec["item"]); continue
-            if kind == "build" and repo_l and ticket is not None:
-                tkey = (repo_l, ticket); trec = ticket_state.get(tkey)
-                att_num = _parse_attempt_meta(rk).get("attempt_num") or (rrec["attempt"] if isinstance(rrec["attempt"], int) else None)
-                if trec is not None and (trec["stage"] in ("closed", "abandoned", "merged") or (att_num is not None and trec["attempt"] > att_num)
-                                         or (trec["open_attempt_ts"] is None and not cids and out_str not in _FAILED_OUTCOMES)): continue
-                if ticket_open_prs.get(tkey) or tkey in extra_open_prs: continue
-                daily_fails = len(ticket_daily_fail_runs.get((repo_l, ticket, day_now), ()))
-                if out_str in _FAILED_OUTCOMES or status in ("dropped", "failed"):
-                    cat, rsn = ("looping", "relaunch_cap") if daily_fails >= DAILY_RELAUNCH_CAP else ("finished_no_pr", f"run_{out_str or status}")
-                    add_dead(_make_dead(rrec, cat, rsn, "park" if (daily_fails >= DAILY_RELAUNCH_CAP or repo_l in harness_only) else "relaunch", claim_ids=cids), item_id=rrec["item"])
-                elif rrec["ended_ts"] is not None:
-                    tt = trec["task_type"] if trec else None
-                    raw_g = no_pr_grace if no_pr_grace is not None else learned_claim_limits.get(tt or "", learned_claim_limits.get("", DEFAULT_NO_PR_GRACE))
-                    grace = raw_g if no_pr_grace is not None else min(MAX_NO_PR_GRACE, max(MIN_NO_PR_GRACE, raw_g))
-                    ref_ts = max(rrec["ended_ts"], trec["last_progress_ts"] if trec else 0.0)
-                    if now_f - ref_ts > grace:
-                        cat, rsn = ("looping", "relaunch_cap") if daily_fails >= DAILY_RELAUNCH_CAP else ("finished_no_pr", "finished_without_pr")
-                        add_dead(_make_dead(rrec, cat, rsn, "park" if (daily_fails >= DAILY_RELAUNCH_CAP or repo_l in harness_only) else "relaunch",
-                                            silence=now_f - ref_ts, claim_ids=cids), item_id=rrec["item"])
-            elif out_str in ("interrupted", "stopped"):
-                add_dead(_make_dead(rrec, "terminal_dead", f"run_{out_str}", "release", claim_ids=cids), item_id=rrec["item"])
-
-    for wt, fails in target_failures.items():
-        if wt in target_reaped or len(fails) < LOOP_FAILURE_CAP: continue
-        last = fails[-1]
-        if wt[0] == "pr":
-            pkey_w = (wt[1][1], wt[1][2])
-            if pkey_w in pr_status or (pkey_w in pr_latest_head and not _same_head(last.get("head"), pr_latest_head[pkey_w][0])): continue
-        if wt[0] == "ticket" and (trec := ticket_state.get(wt[1])) is not None and trec["stage"] in ("closed", "abandoned", "merged"): continue
-        if str(last["run_id"]) not in reaped_keys and str(last["run_id"]) not in flagged_ids:
-            add_dead(_make_dead(last, "looping", "retry_loop", "park", claim_ids=matching_claims(last)), item_id=last.get("item"))
-    for skey, ticks in stall_ticks.items():
-        if ticks >= STALL_CAP and skey not in reaped_keys and skey not in flagged_ids:
-            add_dead(DeadRun(skey, "looping", "stall_cap", "park"))
-
-    # Any run already reaped in the journal whose claim still lacks a claim_released receipt
-    all_reaped_lower = {k.lower(): k for k in (flagged_ids | reaped_keys)}
-    claims_to_free: list[ClaimToFree] = []; seen_cids: set[str] = set()
-    for cid, cev in superseded_claims:
-        cd, crepo = cev["data"], cev["repo"] or ""
-        cpr = cd.get("pr") if type(cd.get("pr")) is int else _claim_owner_pr(str(cd["owner"]), crepo.lower())
-        seen_cids.add(cid); claims_to_free.append(ClaimToFree(cid, crepo, cev["ticket"] or 0, str(cd["owner"]), "superseded",
-                                                              cd.get("thread") if isinstance(cd.get("thread"), str) else None, cpr))
+    active_cids, live_claims, sup_claims = set(claim_cur.values()), [], []
+    for cid, c in claims.items():
+        cev = c["ev"]; cd, act = cev["data"], str(cev["data"]["action"])
+        if cid not in rel_claims and act != "release" and not (act == "stuck" and "hint" in cd): (live_claims if cid in active_cids else sup_claims).append((cid, cev))
+    ctx = {**opts, "runs": runs, "pr_status": pr_status, "pr_head": pr_head, "pr_cap": pr_cap, "pr_verdicts": pr_verdicts, "tickets": tickets, "extra_open_prs": extra_open_prs, "reaped_keys": reaped_keys,
+           "archived_thrs": archived_thrs, "cur_thr_run": cur_thr_run, "early_ends": early_ends, "daily_fails": daily_fails, "target_fails": target_fails, "target_reaped": target_reaped, "claim_limits": claim_limits, "live_claims": live_claims}
+    dead_runs, warnings, flagged_ids, flagged_thrs, flagged_items, claim_to_run = _eval_runs(ctx, now_f, False)
+    all_reaped_l, claims_out, seen = {k.lower(): k for k in (flagged_ids | reaped_keys)}, [], set()
+    for cid, cev in sup_claims:
+        cd, crepo = cev["data"], cev["repo"] or ""; seen.add(cid)
+        claims_out.append(ClaimToFree(cid, crepo, cev["ticket"] or 0, str(cd["owner"]), "superseded", cd.get("thread") if isinstance(cd.get("thread"), str) else None, cd.get("pr") if type(cd.get("pr")) is int else _claim_owner_pr(str(cd["owner"]), crepo.lower())))
     for cid, cev in live_claims:
-        if cid in seen_cids: continue
-        cd, crepo, cticket = cev["data"], cev["repo"] or "", cev["ticket"] or 0
-        crepo_l, owner = crepo.lower(), str(cd["owner"])
-        own_base = owner.partition(" (coordq #")[0]
-        cthr = cd.get("thread") if isinstance(cd.get("thread"), str) and cd["thread"] else None
-        cpr = cd.get("pr") if type(cd.get("pr")) is int else _claim_owner_pr(owner, crepo_l)
-        acq, th_seq = claim_acq_seq.get(cid, -1), claim_th_seq.get(cid, claim_acq_seq.get(cid, -1))
-        held_since, exp = claim_held_since.get(cid, cev["ts"]), float(cd["expires_at"])
-        is_tk_claim, item_id = owner.lower().startswith("ticket:"), _owner_coordq_item(owner)
-        tm = ticket_merged.get((crepo_l, cticket))
-        tk_merge_ready = tm is not None and tm[0] > acq and (tm[3] or now_f - tm[1] >= PARTIAL_MERGE_GRACE)
-        pr_merge_ready = (cpr is not None and pr_merged_seq.get((crepo_l, cpr), -1) > acq) or (not is_tk_claim and cpr is None and pr_merged_seq.get((crepo_l, cticket), -1) > acq)
-        linked_run: str | None = (
-            claim_to_run.get(cid)
-            or all_reaped_lower.get(own_base.lower())
-            or (flagged_threads.get(cthr) if cthr is not None else None)
-            or (flagged_items.get(item_id) if item_id is not None else None)
-        )
-        reason: str | None = (
-            "pr_merged" if (pr_merge_ready or (is_tk_claim and tk_merge_ready))
-            else "ticket_closed" if closed_ts.get((crepo_l, cticket), -math.inf) >= held_since
-            else "thread_completed" if not is_tk_claim and (
-                (cthr is not None and ended_threads.get(cthr, -1) > th_seq)
-                or ended_attempts.get(own_base, -1) > acq or (item_id is not None and ended_items.get(item_id, -1) > acq))
-            else "lease_expired" if exp <= now_f
-            else "run_reaped" if linked_run is not None
-            else None
-        )
-        if reason is not None:
-            seen_cids.add(cid); claims_to_free.append(ClaimToFree(cid, crepo, cticket, owner, reason, cthr, cpr, linked_run))
-    return ReapPlan(tuple(dead_runs), tuple(claims_to_free), _build_events(dead_runs, claims_to_free, now_f), tuple(unk), tuple(warnings))
+        if cid in seen: continue
+        c, cd, crepo, cticket = claims[cid], cev["data"], cev["repo"] or "", cev["ticket"] or 0
+        crepo_l, owner, own_base = crepo.lower(), str(cd["owner"]), str(cd["owner"]).partition(" (coordq #")[0]
+        cthr, cpr = (cd.get("thread") if isinstance(cd.get("thread"), str) and cd["thread"] else None), (cd.get("pr") if type(cd.get("pr")) is int else _claim_owner_pr(owner, crepo_l))
+        acq, th_seq, held = c["acq"], (c["th_seq"] if c["th_seq"] is not None else c["acq"]), (c["held"] if c["held"] is not None else cev["ts"])
+        is_tk, item_id, trec = owner.lower().startswith("ticket:"), _owner_coordq_item(owner), tickets.get((crepo_l, cticket))
+        tm = trec["merged"] if trec else None
+        pr_ok = (cpr is not None and pr_mseq.get((crepo_l, cpr), -1) > acq) or (not is_tk and cpr is None and pr_mseq.get((crepo_l, cticket), -1) > acq) or (is_tk and tm is not None and tm[0] > acq and (tm[3] or now_f - tm[1] >= PARTIAL_MERGE_GRACE))
+        linked = claim_to_run.get(cid) or all_reaped_l.get(own_base.lower()) or (flagged_thrs.get(cthr) if cthr is not None else None) or (flagged_items.get(item_id) if item_id is not None else None)
+        rsn = ("pr_merged" if pr_ok else "ticket_closed" if (trec is not None and trec["closed_ts"] is not None and trec["closed_ts"] >= held)
+               else "thread_completed" if not is_tk and ((cthr is not None and ended_seq.get(("t", cthr), -1) > th_seq) or ended_seq.get(("a", own_base), -1) > acq or (item_id is not None and ended_seq.get(("i", item_id), -1) > acq))
+               else "lease_expired" if float(cd["expires_at"]) <= now_f else "run_reaped" if linked is not None else None)
+        if rsn is not None: seen.add(cid); claims_out.append(ClaimToFree(cid, crepo, cticket, owner, rsn, cthr, cpr, linked))
+    return ReapPlan(tuple(dead_runs), tuple(claims_out), _build_events(dead_runs, claims_out, now_f), tuple(unk), tuple(warnings))
