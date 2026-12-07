@@ -50,6 +50,7 @@ _VERDICT_EVS = frozenset(("gate_verdict", "gate", "review"))
 _HEAD_AUTHORITATIVE_EVS = frozenset(("pr_opened", "pr_updated"))
 _HEAD_TRACK_EVS = frozenset(("pr_opened", "pr_updated", "gate_queued", "gate_verdict", "gate", "review", "merge_held", "merge_hold", "round_cap"))
 _KNOWN_EVENTS: frozenset[str] = frozenset((
+    "launch_deferred resend_no_thread "  # old-harness kinds added 2026-12-07; recorded, never acted on
     "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
     "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed "
     "auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped "
