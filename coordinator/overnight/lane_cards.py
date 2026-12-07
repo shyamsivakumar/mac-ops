@@ -538,7 +538,8 @@ def watchdog():
                         "title": "Factory job stopped or failing: " + cause,
                         "cause": alarms.cause_of(cause),
                         "why": "A coordinator job is stopped or failing. The coordinator is routing a fix; nothing for you unless this stays up."}
-            if alarms.board_update(p, "factory-watchdog",
+            # route_update: factory-watchdog is a Coordinator item (owner board), not Shyam's (Coordinator 2026-12-07).
+            if alarms.route_update(p, "factory-watchdog",
                                    "raise" if item else "remove", item) != "wrote":
                 return "failed"
             if action == "quiet":
@@ -569,7 +570,7 @@ def watchdog():
         The board lock is taken first, and a lock that cannot be taken
         falls back to a compare-and-swap, so a stale alarm does not stay
         on the board because a lock file cannot be opened."""
-        if alarms.board_update(p, "factory-watchdog", "remove") != "wrote":
+        if alarms.route_update(p, "factory-watchdog", "remove") != "wrote":
             print("WATCHDOG could not take the alarm off the board; the board file could not be written")
 
     # The alarm is not true any more, so the same cause can alarm again
