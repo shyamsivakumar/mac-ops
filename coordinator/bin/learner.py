@@ -4,8 +4,8 @@ from hashlib import sha256
 import json, os, re, sys, time
 
 if (_BIN_DIR := os.path.dirname(os.path.abspath(__file__))) not in sys.path: sys.path.insert(0, _BIN_DIR)
-try: from . import core_status
-except ImportError: import core_status
+try: from . import core_status, core_policy
+except ImportError: import core_status; import core_policy
 
 VERSION, DAY, SLOW, TICK, LEVER_NAMES = core_status.VERSION, core_status.DAY, core_status.SLOW, core_status.TICK, core_status.LEVER_NAMES
 _dated, _signals, idle_while_blocked, liveness = core_status._dated, core_status._signals, core_status.idle_while_blocked, core_status.liveness
@@ -340,7 +340,7 @@ def _daily_scan(rows, day):
                     add(key, cat, title, " ".join(cmd.split())[:200], (rid,), ts, caught_by="check", enforcement=enf, repo=repo)
     pr_rounds = {k: max(caps.get(k, (0,))[0], len(verdicts.get(k, ()))) for k in day_prs}
     for (repo, pr), cnt in pr_rounds.items():
-        if cnt > 3:
+        if cnt > core_policy.GATE_ROUND_CAP:
             rids = (caps[(repo, pr)][1] if (repo, pr) in caps else set()) | {r for r, _ in verdicts.get((repo, pr), {}).values()}
             ts = min([*([caps[(repo, pr)][2]] if (repo, pr) in caps else []), *(t for _, t in verdicts.get((repo, pr), {}).values())])
             add(f"review-over-3:{repo}#{pr}", "review_over_3_rounds", f"Enforce 3-round gate cap escalation ({repo}#{pr} ran {cnt} rounds)", f"{repo}#{pr} hit {cnt} gate rounds", rids, ts, caught_by="check", enforcement="gate_rule", rounds=cnt, repo=repo, fix_ts=merged.get((repo, pr)))
