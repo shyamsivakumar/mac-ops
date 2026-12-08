@@ -1,6 +1,6 @@
 # MO-2185 (`MO-2124`) Empirical Runs — `rule-gh-pr-cli`
 
-## 1. Red Proof on `origin/main` (`985e48ad7f4914227f5b6b70a8cb72059c47be5a`)
+## 1. Red Proof on `origin/main` (`ae7c6ad33d8294163435c78666c919b6ca61cfbd` and `985e48ad7f4914227f5b6b70a8cb72059c47be5a`)
 
 Command:
 ```sh
@@ -58,6 +58,18 @@ Output (exit `0`):
 Ran 4 tests in 0.476s
 
 OK
+```
+
+Quick CI check (`python3 scripts/mac_ops_fast_check.py --quick`, exit `0`):
+```text
+fast-check quick: passed     0.2s ruff F,B 24 findings, all in the baseline
+fast-check quick: passed     0.0s python syntax: runtime/agents/deny-merge-guard.py
+fast-check quick: passed     0.0s python syntax: tests/case_enforce_rule_gh_pr_cli_proof.py
+fast-check quick: passed     0.0s python syntax: tests/test_enforce_rule_gh_pr_cli.py
+fast-check quick: passed     4.6s tests: tests/test_deny_ios_on_m4_proof.py
+fast-check quick: passed     1.1s tests: tests/test_enforce_rule_gh_pr_cli.py
+fast-check quick: passed    15.2s tests: tests/test_install_deny_rules.py
+fast-check quick: passed in 15s; not a proof run
 ```
 
 ## 3. Witness & Failure-Path Coverage

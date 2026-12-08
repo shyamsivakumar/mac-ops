@@ -128,7 +128,8 @@ PR_MCP_ENV = "MAC_OPS_PR_MCP_TOOLS"
 T3_MCP_ENVS = ("T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_NODE", "T3_ACP_MCP_ENTRYPOINT", "T3_MCP_ENDPOINT")
 PR_MCP_TOOL_RE = re.compile(r"(?:^|__|_|-)(?:pull_request_(?:read|list|create|update|respond|review|merge)|ci_(?:logs|rerun))$", re.I)
 EXEC_TOOL_RE = re.compile(r"^(?:exec|mcp__.*executor.*)$", re.I)
-EXEC_CMD_RE = re.compile(r"`([^`]+)`|\"((?:\\.|[^\"\\])+)\"|'((?:\\.|[^'\\])+)'")
+EXEC_CALL_RE = re.compile(r"\b(?:exec_command|bash|shell|spawn|spawnSync|execFile|execFileSync|execSync|exec)\b")
+EXEC_LEX_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|`([^`]*)`|\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'")
 EXEC_GH_PR_RE = re.compile(r"\bgh\s+(?:-[^\n;|&`'\"()]*\s+)*(?:pr|run|co)\b")
 JS_ESCAPES = {"n": "\n", "r": "\n", "t": "\t", '"': '"', "'": "'", "`": "`", "\\": "\\"}
 XCRUN_FLAG_1 = {"-v", "--verbose", "-l", "--log", "-r", "--run", "-n", "--no-cache", "-k", "--kill-cache"}
@@ -830,11 +831,13 @@ def exec_commands(tool_input):
     for script in (tool_input.get("input"), tool_input.get("code"), tool_input.get("script")):
         if script is not None and not isinstance(script, str):
             fail_closed = True
-        elif script and re.search(r"\b(?:exec_command|bash|shell|spawn|execSync|exec)\b", script):
-            for m in EXEC_CMD_RE.finditer(script):
-                raw = next(g for g in m.groups() if g is not None)
-                cmds.append((re.sub(r'\\(["\'`\\nrt])', lambda x: JS_ESCAPES[x.group(1)], raw), False))
-            fail_closed = fail_closed or bool(EXEC_GH_PR_RE.search(EXEC_CMD_RE.sub(" ", script)))
+        elif script and EXEC_CALL_RE.search(script):
+            raws = [next((g for g in m.groups() if g is not None), None) for m in EXEC_LEX_RE.finditer(script)]
+            lits = [re.sub(r"\$\{\s*[\"']([\w-]+)[\"']\s*\}", r"\1", re.sub(r'\\(["\'`\\nrt])', lambda x: JS_ESCAPES[x.group(1)], r)) for r in raws if r is not None]
+            cmds.extend((lit, False) for lit in lits if lit)
+            toks = [t.strip() for t in lits if t.strip()]
+            split_gh = any(os.path.basename(toks[i]) == "gh" and gh_action(["gh"] + [w for t in toks[i + 1 : i + 6] for w in t.split()])[:1] in (["pr"], ["run"], ["co"]) for i in range(len(toks)))
+            fail_closed = fail_closed or split_gh or bool(EXEC_GH_PR_RE.search(EXEC_LEX_RE.sub(" ", script)))
     return cmds, fail_closed
 
 

@@ -81,6 +81,10 @@ SESHI_EXEC_WITNESSES = (
     },
     {"input": 'await tools.exec_command({cmd: "echo ok\\ngh run view 99 --log-failed"})'},
     {"command": ["gh", "pr", "view", "1944", "-R", "shyamsivakumar/mac-ops"]},
+    {"input": 'await tools.exec_command({cmd: "gh " + "pr view 1938"})'},
+    {"input": "await tools.exec_command({cmd: `gh ${'pr'} view 1938`})"},
+    {"input": 'execFile("gh", ["-R", "shyamsivakumar/mac-ops", "run", "list"])'},
+    {"input": 'await tools.exec_command({cmd: ["gh", "pr", "view", "1"].join(" ")})'},
 )
 PI_HARNESS = """
 const guard = await import(process.argv[2]);
@@ -229,11 +233,23 @@ class EnforceRuleGhPrCliTest(unittest.TestCase):
         benign_exec = {
             "tool_name": "exec",
             "tool_input": {
-                "input": 'await tools.exec_command({cmd: "git commit -m \'block gh pr view\' && gh issue view 2185"})'
+                "input": (
+                    '// avoid gh pr view here\n'
+                    'await tools.exec_command({cmd: "git commit -m \'block gh pr view\' && gh issue view 2185"})'
+                )
             },
             "cwd": str(self.wt),
         }
         self.assertIsNone(self.run_hook(benign_exec))
+        self.assertIsNone(
+            self.run_hook(
+                {
+                    "tool_name": "exec",
+                    "tool_input": {"input": 'execFile("gh", ["issue", "view", "2185"])'},
+                    "cwd": str(self.wt),
+                }
+            )
+        )
         shutil.rmtree(self.home / ".t3")
         for cmd in ("gh pr view 1938", "gh run view 99"):
             self.assertIsNone(
