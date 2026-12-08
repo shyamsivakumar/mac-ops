@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+import urllib.parse
 
 _SHA_RE, _HEX64_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$")
+_VIEWPORT_RE = re.compile(r"^([1-9]\d*)x([1-9]\d*)$")
 
 
 def is_valid_image_bytes(data: bytes) -> bool:
@@ -96,6 +98,102 @@ def verify_manifest(ui_dir: str | Path, *, expected_head: str, expected_repo: st
     return (not errors), errors
 
 
+
+def _parse_viewports(viewports: Iterable[str]) -> list[tuple[int, int]]:
+    if isinstance(viewports, (str, bytes)):
+        raise ValueError("viewports must be a sequence of WxH strings")
+    parsed: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for raw in viewports:
+        if not isinstance(raw, str):
+            raise ValueError(f"invalid viewport: {raw!r}")
+        m = _VIEWPORT_RE.fullmatch(raw.strip())
+        if not m:
+            raise ValueError(f"invalid viewport: {raw!r}")
+        pair = (int(m.group(1)), int(m.group(2)))
+        if pair not in seen:
+            seen.add(pair)
+            parsed.append(pair)
+    if not parsed:
+        raise ValueError("at least one viewport is required")
+    return parsed
+
+
+def capture_screenshots(
+    ui_dir: str | Path,
+    *,
+    url: str,
+    repo: str,
+    head: str,
+    viewports: Iterable[str] = ("1280x800", "390x844"),
+    route: str = "/",
+    wait_ms: int = 250,
+) -> dict[str, Any]:
+    if not isinstance(ui_dir, (str, Path)) or (isinstance(ui_dir, str) and not ui_dir.strip()):
+        raise ValueError("invalid ui_dir")
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("invalid url")
+    parsed_url = urllib.parse.urlsplit(url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError(f"url must be http:// or https://: {url!r}")
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError("invalid repo")
+    if not isinstance(head, str) or not _SHA_RE.fullmatch(head):
+        raise ValueError("invalid head sha")
+    if not isinstance(route, str) or not route.strip():
+        raise ValueError("invalid route")
+    if not isinstance(wait_ms, int) or isinstance(wait_ms, bool) or wait_ms < 0:
+        raise ValueError("invalid wait_ms")
+    parsed_vps = _parse_viewports(viewports)
+    root = Path(ui_dir).resolve()
+    if root.exists() and not root.is_dir():
+        raise ValueError(f"ui_dir is not a directory: {ui_dir}")
+
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError as exc:
+        raise RuntimeError(f"playwright unavailable: {exc}") from exc
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    entries: list[tuple[str, str, str]] = []
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except (PlaywrightError, OSError) as exc:
+            raise RuntimeError(f"chromium launch unavailable: {exc}") from exc
+        try:
+            for w, h in parsed_vps:
+                context = browser.new_context(viewport={"width": w, "height": h})
+                try:
+                    page = context.new_page()
+                    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+                    page.on("pageerror", lambda err: page_errors.append(str(err)))
+                    try:
+                        response = page.goto(url, wait_until="load")
+                    except PlaywrightError as exc:
+                        raise RuntimeError(f"navigation failed for {url}: {exc}") from exc
+                    if response is None or response.status >= 400:
+                        status = "none" if response is None else str(response.status)
+                        raise RuntimeError(f"HTTP {status} for {url}")
+                    if wait_ms > 0:
+                        page.wait_for_timeout(wait_ms)
+                    root.mkdir(parents=True, exist_ok=True)
+                    rel = f"viewport-{w}x{h}.png"
+                    page.screenshot(path=str(root / rel), full_page=True, type="png")
+                    entries.append((rel, f"{w}x{h}", route))
+                finally:
+                    context.close()
+        finally:
+            browser.close()
+
+    manifest = record_manifest(root, repo=repo, head=head, entries=entries)
+    manifest["console_errors"] = console_errors
+    manifest["page_errors"] = page_errors
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Record and verify UI screenshot evidence.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -106,7 +204,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     for flag in ("--dir", "--head"): ver.add_argument(flag, required=True)
     ver.add_argument("--repo")
     ver.add_argument("--min-screenshots", type=int, default=1)
+    cap = sub.add_parser("capture")
+    for flag in ("--url", "--dir", "--repo", "--head"): cap.add_argument(flag, required=True)
+    cap.add_argument("--viewports", default="1280x800,390x844")
+    cap.add_argument("--route", default="/")
+    cap.add_argument("--wait-ms", type=int, default=250)
     args = p.parse_args(argv)
+    if args.cmd == "capture":
+        try:
+            vps = [v.strip() for v in args.viewports.split(",")] if args.viewports.strip() else []
+            manifest = capture_screenshots(
+                args.dir, url=args.url, repo=args.repo, head=args.head,
+                viewports=vps, route=args.route, wait_ms=args.wait_ms,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"UI_EVIDENCE: FAIL {str(exc).splitlines()[0]}", file=sys.stderr); return 1
+        print(
+            f"UI_EVIDENCE: CAPTURED {manifest['head']} "
+            f"({len(manifest['screenshots'])} screenshots, "
+            f"console_errors={len(manifest['console_errors'])}, "
+            f"page_errors={len(manifest['page_errors'])})"
+        )
+        return 0
     if args.cmd == "record":
         try:
             entries = [tuple(s.split(":", 2)) for s in args.shot]

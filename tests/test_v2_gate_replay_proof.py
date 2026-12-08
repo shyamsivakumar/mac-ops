@@ -5,6 +5,9 @@ import ast
 import collections
 from contextlib import closing
 import datetime
+import http.client
+import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -15,7 +18,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
+import urllib.parse
 import zlib
 
 from coordinator.v2 import gate, tick
@@ -803,6 +810,160 @@ class V2UiVisualGateTests(unittest.TestCase):
         ])
         self.assertTrue(any(a.kind == "gh_merge" and a.target == f"{srw}#21" for a in std_ok.actions))
 
+
+    def test_ui_evidence_capture_contract_and_cli(self) -> None:
+        tree = ast.parse((ROOT / "scripts" / "ui_evidence.py").read_text(encoding="utf-8"))
+        top_imports = {
+            a.name.split(".")[0]
+            for node in tree.body
+            if isinstance(node, ast.Import)
+            for a in node.names
+        } | {
+            node.module.split(".")[0]
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        self.assertNotIn("playwright", top_imports)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_dir = Path(tmp) / "ui"
+            for bad_kwargs in (
+                {"url": "ftp://127.0.0.1/", "repo": REPO, "head": HEAD_A},
+                {"url": "http://127.0.0.1/", "repo": REPO, "head": "bad"},
+                {"url": "http://127.0.0.1/", "repo": REPO, "head": HEAD_A, "viewports": ("0x800",)},
+                {"url": "http://127.0.0.1/", "repo": REPO, "head": HEAD_A, "wait_ms": -1},
+            ):
+                with self.assertRaises(ValueError):
+                    ui_evidence.capture_screenshots(ui_dir, **bad_kwargs)
+
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc = ui_evidence.main(["capture", "--url", "ftp://bad", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A])
+            self.assertEqual(rc, 1)
+            self.assertTrue(err_buf.getvalue().startswith("UI_EVIDENCE: FAIL "))
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    self.send_response(500 if self.path == "/err" else 200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            port = server.server_address[1]
+            try:
+                class FakeError(Exception):
+                    pass
+
+                class FakePage:
+                    def __init__(self) -> None:
+                        self._handlers: dict[str, list] = {"console": [], "pageerror": []}
+
+                    def on(self, event: str, fn) -> None:
+                        self._handlers.setdefault(event, []).append(fn)
+
+                    def goto(self, target_url: str, wait_until: str = "load"):
+                        parsed = urllib.parse.urlsplit(target_url)
+                        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+                        conn.request("GET", parsed.path or "/")
+                        status = conn.getresponse().status
+                        conn.close()
+                        for fn in self._handlers["console"]:
+                            fn(types.SimpleNamespace(type="error", text="boom-console"))
+                            fn(types.SimpleNamespace(type="info", text="ignored"))
+                        for fn in self._handlers["pageerror"]:
+                            fn(RuntimeError("boom-page"))
+                        return types.SimpleNamespace(status=status)
+
+                    def wait_for_timeout(self, ms: int) -> None:
+                        return None
+
+                    def screenshot(self, *, path: str, full_page: bool, type: str) -> None:
+                        Path(path).write_bytes(_minimal_png())
+
+                class FakeBrowser:
+                    def new_context(self, viewport: dict):
+                        return types.SimpleNamespace(new_page=FakePage, close=lambda: None)
+
+                    def close(self) -> None:
+                        return None
+
+                class FakeCM:
+                    def __enter__(self):
+                        return types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda headless=True: FakeBrowser()))
+
+                    def __exit__(self, *args) -> None:
+                        return None
+
+                fake_pw = types.ModuleType("playwright")
+                fake_sync = types.ModuleType("playwright.sync_api")
+                fake_sync.Error = FakeError
+                fake_sync.sync_playwright = lambda: FakeCM()
+                with mock.patch.dict(sys.modules, {"playwright": fake_pw, "playwright.sync_api": fake_sync}):
+                    out_buf = io.StringIO()
+                    with mock.patch("sys.stdout", out_buf):
+                        rc_ok = ui_evidence.main([
+                            "capture", "--url", f"http://127.0.0.1:{port}/", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A,
+                        ])
+                    self.assertEqual(rc_ok, 0)
+                    self.assertIn(f"UI_EVIDENCE: CAPTURED {HEAD_A} (2 screenshots, console_errors=2, page_errors=2)", out_buf.getvalue())
+                    self.assertEqual(ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO), (True, []))
+                    with self.assertRaises(RuntimeError):
+                        ui_evidence.capture_screenshots(ui_dir, url=f"http://127.0.0.1:{port}/err", repo=REPO, head=HEAD_A)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_ui_evidence_playwright_capture_e2e(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/err":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"server error")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"<!doctype html><html><body><h1>UI Gate</h1></body></html>")
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ui_dir = Path(tmp) / "ui"
+                try:
+                    manifest = ui_evidence.capture_screenshots(
+                        ui_dir, url=f"http://127.0.0.1:{port}/", repo=REPO, head=HEAD_A,
+                    )
+                except RuntimeError as exc:
+                    if "playwright unavailable" in str(exc) or "chromium launch unavailable" in str(exc):
+                        self.skipTest(str(exc))
+                    raise
+                self.assertEqual(manifest["console_errors"], [])
+                self.assertEqual(manifest["page_errors"], [])
+                self.assertEqual(ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO), (True, []))
+                for vp in ("1280x800", "390x844"):
+                    self.assertTrue((ui_dir / f"viewport-{vp}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(gate.parse_reply(f"UI_VISUAL: PASS {HEAD_A}\n{_pass_reply(HEAD_A)}", HEAD_A, ui_visual=True), "PASS")
+                shot_path = ui_dir / "viewport-1280x800.png"
+                orig = shot_path.read_bytes()
+                shot_path.write_bytes(orig[:-1] + bytes([orig[-1] ^ 0x01]))
+                ok, errs = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO)
+                self.assertFalse(ok)
+                self.assertTrue(any("sha256 mismatch" in e for e in errs))
+                with self.assertRaises(RuntimeError):
+                    ui_evidence.capture_screenshots(ui_dir, url=f"http://127.0.0.1:{port}/err", repo=REPO, head=HEAD_A)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 if __name__ == "__main__":
     unittest.main()
