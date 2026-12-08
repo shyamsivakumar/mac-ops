@@ -1618,7 +1618,8 @@ def watchdog():
             lane.watchdog()
         return buffer.getvalue()
 
-    with patch("builtins.open", side_effect=opened),          patch.object(lane, "inbox_liveness", return_value=None),          patch.object(time, "time", return_value=now),          patch.object(os.path, "getmtime", side_effect=lambda path: mtimes[path]),          patch.object(lane.json, "dump", side_effect=saved),          patch.object(os, "replace") as replace,          patch.object(lane.subprocess, "run", side_effect=fake_run),          patch.object(alarms, "MUTE_PATH", mute),          patch.object(alarms, "read_board", side_effect=read_board),          patch.object(alarms, "write_board", side_effect=write_board):
+    # The card routes to the owner board; this fixture models one board, so both paths name it.
+    with patch.dict(os.environ, {"COORDINATOR_OWNER_BOARD": decisions}), patch("builtins.open", side_effect=opened),          patch.object(lane, "inbox_liveness", return_value=None),          patch.object(time, "time", return_value=now),          patch.object(os.path, "getmtime", side_effect=lambda path: mtimes[path]),          patch.object(lane.json, "dump", side_effect=saved),          patch.object(os, "replace") as replace,          patch.object(lane.subprocess, "run", side_effect=fake_run),          patch.object(alarms, "MUTE_PATH", mute),          patch.object(alarms, "read_board", side_effect=read_board),          patch.object(alarms, "write_board", side_effect=write_board):
         # A quiet log is not a dead job. Every job is loaded and exits
         # clean, so the stale gatekeep log must not raise an alarm.
         stale = {path: now - 200 * 60 for path in mtimes}
@@ -2678,12 +2679,13 @@ def gate_round_cap():
         loader = importlib.machinery.SourceFileLoader("coordq_status", str(_coordq_path()))
         coordq = importlib.util.module_from_spec(importlib.util.spec_from_loader("coordq_status", loader))
         loader.exec_module(coordq)
-        cards = len(json.loads(board.read_text())["items"])
+        # Design notes now also land on this owner board (Coordinator 2026-12-07); the check counts the other cards.
+        cards = len([i for i in json.loads(board.read_text())["items"] if not i["id"].startswith("design-note-")])
         key = f"roundcap:{repo}#50"
         two = {f"fix:{repo}#50:{head}": "sent" for head in heads[:2]}
         result = act(50, heads[2], two, board=False)
         exact(result.endswith("the round cap is on coordq status"), True)
-        exact(len(json.loads(board.read_text())["items"]), cards)
+        exact(len([i for i in json.loads(board.read_text())["items"] if not i["id"].startswith("design-note-")]), cards)
         exact(f"rounds-decision:{repo}#50" in two, False)
         entry = two[key]
         exact({k: entry[k] for k in ("repo", "pr", "head", "rounds", "gate", "lines")},
@@ -2707,7 +2709,7 @@ def gate_round_cap():
         exact(act(50, heads[2], dry, verdict=("absent", None, ""), board=False, dry=True),
               "DRY #50: no fix round, the round cap goes to coordq status")
         exact(key in dry, False)
-        exact(len(json.loads(board.read_text())["items"]), cards)
+        exact(len([i for i in json.loads(board.read_text())["items"] if not i["id"].startswith("design-note-")]), cards)
         # A card an earlier version raised is taken off the board, and a
         # removal that fails is retried on the next pass.
         old = {f"fix:{repo}#51:{head}": "sent" for head in heads[:3]}
