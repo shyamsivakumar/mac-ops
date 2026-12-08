@@ -11,9 +11,15 @@ from pathlib import Path
 import pwd
 import re
 import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
 import unittest
+import zlib
 
 from coordinator.v2 import gate
+from scripts import ui_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE_PATH = ROOT / "coordinator" / "v2" / "gate.py"
@@ -636,6 +642,117 @@ class V2GateReplay20261205Tests(unittest.TestCase):
         self.assertEqual(summary["unknown_shapes"], 0)
         for m in summary["raw_mismatches"]:
             self.assertEqual(m["class"], "leaked_selftest_fixture", f"unexpected raw mismatch: {m}")
+
+
+def _minimal_png() -> bytes:
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    idat = zlib.compress(b"\x00\xff\x00\x00\xff")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+class V2UiVisualGateTests(unittest.TestCase):
+    def test_parse_reply_ui_visual_pinning(self) -> None:
+        base = f"CHECK RECORD: {HEAD_A} unittest | passed\nPROVIDES: PASS {HEAD_A}\nCHECK: PASS {HEAD_A}\n"
+        self.assertEqual(gate.parse_reply(f"{base}UI_VISUAL: PASS {HEAD_A}\nVERDICT: PASS", HEAD_A, ui_visual=True), "PASS")
+        self.assertIsNone(gate.parse_reply(_pass_reply(HEAD_A), HEAD_A, ui_visual=True))
+        self.assertIsNone(gate.parse_reply(f"{base}UI_VISUAL: PASS {HEAD_B}\nVERDICT: PASS", HEAD_A, ui_visual=True))
+        spoofed = f"{base}```text\nUI_VISUAL: PASS {HEAD_A}\n```\nVERDICT: PASS"
+        self.assertIsNone(gate.parse_reply(spoofed, HEAD_A, ui_visual=True))
+        minor_json = json.dumps({"verdict": "FAIL", "findings": [{"severity": "minor", "path": "a.tsx", "line": 1, "text": "nit"}]})
+        minor_head = f"```json\n{minor_json}\n```\n{base}"
+        self.assertEqual(gate.parse_reply(f"{minor_head}UI_VISUAL: PASS {HEAD_A}\nVERDICT: FAIL", HEAD_A, ui_visual=True), "PASS")
+        self.assertEqual(gate.parse_reply(f"{minor_head}VERDICT: FAIL", HEAD_A, ui_visual=True), "FAIL")
+        self.assertEqual(gate.parse_reply(f"{base}UI_VISUAL: FAIL {HEAD_A}\nVERDICT: PASS", HEAD_A, ui_visual=False), "CONFLICT")
+        self.assertEqual(gate.parse_reply(f"{base}UI_VISUAL: FAIL {HEAD_A}\nVERDICT: FAIL", HEAD_A, ui_visual=True), "FAIL")
+
+    def test_decide_ui_visual_opt_in_and_fail(self) -> None:
+        ev_plain = {"event": "gate", "repo": REPO, "pr": 30, "head": HEAD_A, "thread": "T-r",
+                    "data": {"reply": _pass_reply(HEAD_A), "base": "main"}}
+        self.assertEqual(gate.decide([ev_plain], REPO, 30, HEAD_A, base="main").verdict, "PASS")
+        self.assertEqual(gate.decide([ev_plain], REPO, 30, HEAD_A, base="main", ui_visual=True).verdict, "none")
+        ev_uiv = {"event": "gate", "repo": REPO, "pr": 30, "head": HEAD_A, "thread": "T-r",
+                  "data": {"reply": f"UI_VISUAL: PASS {HEAD_A}\n{_pass_reply(HEAD_A)}", "base": "main"}}
+        self.assertEqual(gate.decide([ev_uiv], REPO, 30, HEAD_A, base="main", ui_visual=True).verdict, "PASS")
+        ev_fail = {"event": "gate", "repo": REPO, "pr": 30, "head": HEAD_A, "thread": "T-r",
+                   "data": {"reply": f"UI_VISUAL: FAIL {HEAD_A}\n{_pass_reply(HEAD_A)}", "base": "main"}}
+        self.assertEqual(gate.decide([ev_fail], REPO, 30, HEAD_A, base="main", ui_visual=False).verdict, "SPLIT")
+        self.assertEqual(gate.decide([ev_fail], REPO, 30, HEAD_A, base="main", ui_visual=True).verdict, "SPLIT")
+
+    def test_ui_evidence_record_verify_and_tamper_guards(self) -> None:
+        png = _minimal_png()
+        self.assertTrue(ui_evidence.is_valid_image_bytes(png))
+        self.assertTrue(ui_evidence.is_valid_image_bytes(b"\xff\xd8\xff\xe0jpeg"))
+        self.assertTrue(ui_evidence.is_valid_image_bytes(b"RIFF\x00\x00\x00\x00WEBP"))
+        self.assertFalse(ui_evidence.is_valid_image_bytes(b""))
+        self.assertFalse(ui_evidence.is_valid_image_bytes(b"not-an-image"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            shot = ui_dir / "home.png"
+            shot.write_bytes(png)
+            outside = root / "escape.png"
+            outside.write_bytes(png)
+            bad = ui_dir / "bad.png"
+            bad.write_bytes(b"plain text")
+            link = ui_dir / "link.png"
+            link.symlink_to(outside)
+
+            with self.assertRaises(ValueError):
+                ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("bad.png", "1280x800", "/")])
+            with self.assertRaises(ValueError):
+                ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("../escape.png", "1280x800", "/")])
+            with self.assertRaises(ValueError):
+                ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("link.png", "1280x800", "/")])
+
+            manifest = ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("home.png", "1280x800", "/")])
+            self.assertEqual(manifest["head"], HEAD_A)
+            self.assertEqual(ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO), (True, []))
+
+            ok_head, errs_head = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_B)
+            self.assertFalse(ok_head)
+            self.assertTrue(any("head mismatch" in e for e in errs_head))
+
+            ok_repo, errs_repo = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo="other/repo")
+            self.assertFalse(ok_repo)
+            self.assertTrue(any("repo mismatch" in e for e in errs_repo))
+
+            shot.write_bytes(png[:-1] + bytes([png[-1] ^ 0x01]))
+            ok_tamper, errs_tamper = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A)
+            self.assertFalse(ok_tamper)
+            self.assertTrue(any("sha256 mismatch" in e for e in errs_tamper))
+
+            shot.write_bytes(b"not-image")
+            ok_hdr, errs_hdr = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A)
+            self.assertFalse(ok_hdr)
+            self.assertTrue(any("invalid image header" in e for e in errs_hdr))
+
+            shot.write_bytes(png)
+            mpath = ui_dir / "manifest.json"
+            saved = json.loads(mpath.read_text(encoding="utf-8"))
+            for bad_rel in ("../escape.png", "link.png"):
+                tampered = dict(saved, screenshots=[{**saved["screenshots"][0], "path": bad_rel}])
+                mpath.write_text(json.dumps(tampered), encoding="utf-8")
+                ok_esc, errs_esc = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A)
+                self.assertFalse(ok_esc)
+                self.assertTrue(any("path escapes ui_dir" in e for e in errs_esc))
+
+            cli = [sys.executable, str(ROOT / "scripts" / "ui_evidence.py")]
+            rec = subprocess.run([*cli, "record", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A, "--shot", "home.png:1280x800:/"],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(rec.returncode, 0, rec.stderr)
+            ver_ok = subprocess.run([*cli, "verify", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(ver_ok.returncode, 0, ver_ok.stderr)
+            self.assertIn(f"UI_EVIDENCE: PASS {HEAD_A} (1 screenshots)", ver_ok.stdout)
+            shot.write_bytes(png[:-1] + bytes([png[-1] ^ 0x01]))
+            ver_fail = subprocess.run([*cli, "verify", "--dir", str(ui_dir), "--head", HEAD_A],
+                                      capture_output=True, text=True, check=False)
+            self.assertEqual(ver_fail.returncode, 1)
+            self.assertIn("UI_EVIDENCE: FAIL", ver_fail.stderr)
 
 
 if __name__ == "__main__":

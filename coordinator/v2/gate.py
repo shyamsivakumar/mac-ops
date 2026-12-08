@@ -7,7 +7,7 @@ import re
 from typing import Any, NamedTuple
 
 _FENCE, _JSON_BLOCK = re.compile(r"(?s)```.*?```"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
-_EVIDENCE = re.compile(r"(?m)^[ \t]*(CHECK|PROVIDES):[ \t]+(PASS|FAIL)\b(?:[ \t]+([0-9a-f]{40})\b)?")
+_EVIDENCE = re.compile(r"(?m)^[ \t]*(CHECK|PROVIDES|UI_VISUAL):[ \t]+(PASS|FAIL)\b(?:[ \t]+([0-9a-f]{40})\b)?")
 _VERDICT_LINE, _SHA_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)\b"), re.compile(r"^[0-9a-f]{40}$")
 _VENDORS = (("claude", "anthropic"), ("gpt", "openai"), ("o3", "openai"), ("o4", "openai"), ("kimi", "moonshot"), ("gemini", "google"), ("grok", "xai"), ("deepseek", "deepseek"), ("glm", "zai"), ("qwen", "qwen"), ("minimax", "minimax"), ("cursor", "cursor"))
 _KNOWN_GATE = frozenset({"gate", "gate_verdict", "gate_finding", "gate_queued", "gate_skipped", "gate_cap_waived", "gate_score_dropped", "review", "prereview_findings", "prereview_queued", "prereview_skipped", "canary_verdict", "reviewer_token_missing", "verdict_block_missing"})
@@ -34,7 +34,7 @@ def _valid_finding(e: Any) -> bool:
     return (isinstance(e, Mapping) and all(isinstance(e.get(k), str) for k in ("severity", "path", "text"))
             and "line" in e and (e["line"] is None or (isinstance(e["line"], int) and not isinstance(e["line"], bool))))
 
-def parse_reply(reply: str, head: str, *, provides: bool = True) -> str | None:
+def parse_reply(reply: str, head: str, *, provides: bool = True, ui_visual: bool = False) -> str | None:
     if not isinstance(reply, str) or not head: return None
     nonempty = [ln for ln in reply.splitlines() if ln.strip()]
     m = _VERDICT_LINE.match(re.sub(r"[*`_]", "", nonempty[-1])) if nonempty else None
@@ -45,16 +45,16 @@ def parse_reply(reply: str, head: str, *, provides: bool = True) -> str | None:
         if isinstance(p, Mapping) and p.get("verdict") in ("PASS", "FAIL") and isinstance(p.get("findings"), list) and all(_valid_finding(f) for f in p["findings"]):
             block = p; break
     lines = [ln.rstrip() for ln in _FENCE.sub("\n", reply).splitlines()]
-    plain = [re.sub(r"[*`_]", "", ln) for ln in lines]
+    plain = [re.sub(r"[*`]|(?<!\w)_|_(?!\w)", "", ln) for ln in lines]
     statuses = {(t, s) for t, s, sha in _EVIDENCE.findall("\n".join(plain)) if not sha or sha == head}
     findings = list(block["findings"]) if block is not None else []
     outcome = (str(block["verdict"]) if terminal in (None, str(block["verdict"])) else "CONFLICT") if block is not None else terminal
     if outcome == "CONFLICT" or (outcome in ("PASS", "FAIL") and any(s == "FAIL" and (outcome == "PASS" or (t, "PASS") in statuses) for t, s in statuses)):
         return "CONFLICT"
-    chk, prv = f"CHECK: PASS {head}", f"PROVIDES: PASS {head}"
+    chk, prv, uiv = f"CHECK: PASS {head}", f"PROVIDES: PASS {head}", f"UI_VISUAL: PASS {head}"
     only_minor = (terminal == "FAIL" and block is not None and bool(findings) and all(f["severity"] == "minor" for f in findings)
-                  and chk in plain and (not provides or prv in plain) and not any(s == "FAIL" for _, s in statuses))
-    return "PASS" if (only_minor or (terminal == "PASS" and chk in lines and (not provides or prv in lines))) else ("FAIL" if terminal == "FAIL" else None)
+                  and chk in plain and (not provides or prv in plain) and (not ui_visual or uiv in plain) and not any(s == "FAIL" for _, s in statuses))
+    return "PASS" if (only_minor or (terminal == "PASS" and chk in lines and (not provides or prv in lines) and (not ui_visual or uiv in lines))) else ("FAIL" if terminal == "FAIL" else None)
 
 def _base_ok(want: str | None, out: str, d: Mapping[str, Any], tb: tuple[str | None, str | None]) -> bool:
     if not want: return True
@@ -74,7 +74,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     return ev, d, err
 
 def decide(events: Iterable[Any], repo: str, pr: int, head: str, *, base: str | None = None,
-           builder_thread: str | None = None, builder_models: Iterable[str] = ()) -> Decision:
+           builder_thread: str | None = None, builder_models: Iterable[str] = (), ui_visual: bool = False) -> Decision:
     if not _s(repo) or _pr_int(pr) is None or not _s(head): return Decision("none", (), (), ())
     att_pre, unk, rej, outs, thrs = f"gate:{repo}#{pr}:{head}", [], [], [], []
     bt, bm = ({builder_thread} if _s(builder_thread) else set()), {m for m in builder_models if _s(m)}
@@ -117,13 +117,13 @@ def decide(events: Iterable[Any], repo: str, pr: int, head: str, *, base: str | 
             if not same: continue
             if ev == "gate_finding":
                 sev, txt = d.get("severity"), d.get("text")
-                parsed = parse_reply(txt, head) if sev is None and isinstance(txt, str) else None
+                parsed = parse_reply(txt, head, ui_visual=ui_visual) if sev is None and isinstance(txt, str) else None
                 out = "FAIL" if sev in ("critical", "major") else ("SPLIT" if parsed == "CONFLICT" else ("FAIL" if parsed == "FAIL" else None))
             else:
                 reply, decl = next((d[f] for f in ("reply", "text", "lines") if f in d and d[f] is not None), None), d.get("verdict")
                 if (reply is not None and not isinstance(reply, str)) or (decl is not None and decl not in _VERDICTS) or (reply is None and decl is None):
                     unk.append({"index": idx, "event": ev, "reason": "bad_verdict_payload"}); continue
-                parsed = parse_reply(reply, head) if reply is not None else None
+                parsed = parse_reply(reply, head, ui_visual=ui_visual) if reply is not None else None
                 out = "SPLIT" if parsed == "CONFLICT" else parsed
             if out is None: continue
             if not _base_ok(base, out, d, tb.get(thr, (None, None)) if thr else (None, None)): rej.append("base_mismatch"); continue
@@ -144,7 +144,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, head: str, *, base: str | 
 
 def verdict(events: Iterable[Any], repo: str, pr: int, head: str, *, base: str | None = None,
             builder_thread: str | None = None, builder_models: Iterable[str] = (),
-            unknown: list[dict[str, Any]] | None = None) -> str:
-    res = decide(events, repo, pr, head, base=base, builder_thread=builder_thread, builder_models=builder_models)
+            unknown: list[dict[str, Any]] | None = None, ui_visual: bool = False) -> str:
+    res = decide(events, repo, pr, head, base=base, builder_thread=builder_thread, builder_models=builder_models, ui_visual=ui_visual)
     if unknown is not None: unknown.extend(res.unknown)
     return res.verdict
