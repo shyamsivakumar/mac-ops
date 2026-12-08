@@ -100,6 +100,9 @@
     },
     "ios_on_m4": {
       "mode": "deny"
+    },
+    "sleep_loop": {
+      "mode": "deny"
     }
   },
   "ascend_bash_reason": "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval",
