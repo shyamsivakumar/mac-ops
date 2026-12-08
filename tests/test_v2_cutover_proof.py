@@ -1400,5 +1400,58 @@ class V2ToolsAndRetiredLinksTests(unittest.TestCase):
             checks = install_coordinator.v2_smoke_checks(home)
             self.assertFalse(all(c["healthy"] for c in checks), checks)
 
+
+
+class V2StatusLineTests(unittest.TestCase):
+    def test_status_line_json_text_invalid_args_and_tools_plan(self) -> None:
+        script = ROOT / "coordinator" / "tools" / "status_line.py"
+        self.assertTrue(script.is_file())
+        with tempfile.TemporaryDirectory(prefix="mac-ops-status-line-") as td:
+            root = Path(td)
+            jdir = root / "journal"
+            jdir.mkdir()
+            now = 1_800_000_000.0
+            rows = [
+                json.dumps({"ts": now - 600, "event": "merged", "repo": "o/r", "pr": 1}),
+                json.dumps({"ts": now - 500, "event": "gate_queued", "repo": "o/r", "pr": 2}),
+                json.dumps({"ts": now - 400, "event": "round_cap", "repo": "o/r", "pr": 3}),
+                json.dumps({"ts": now - 9000, "event": "attempt_started", "attempt": "ticket:o/r#4:a1"}),
+                json.dumps({"ts": now - 9000, "event": "attempt_started", "attempt": "ticket:o/r#5:a1"}),
+                json.dumps({"ts": now - 100, "event": "attempt_ended", "attempt": "ticket:o/r#5:a1"}),
+                json.dumps({"ts": now - 8000, "event": "decision_raised", "data": {"subject": "card-1"}}),
+                "{bad-json",
+            ]
+            (jdir / "events-2026-12.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+            blocked = root / "blocked.json"
+            blocked.write_text(json.dumps({"blocked": {"openai-api:gpt": {"expires_at": now + 3600}}}), encoding="utf-8")
+            decisions = root / "decisions.json"
+            decisions.write_text(json.dumps({"updated": now - 300, "items": [{"id": "card-1", "kind": "action"}]}), encoding="utf-8")
+
+            base = ["/usr/bin/python3", str(script), "--journal-dir", str(jdir), "--blocked-file", str(blocked), "--decisions-file", str(decisions), "--now", str(now)]
+            res_json = subprocess.run([*base, "--json"], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_json.returncode, 0, res_json.stderr)
+            snap = json.loads(res_json.stdout)
+            self.assertEqual(snap, {
+                "blocked_providers": 1,
+                "merges": 1,
+                "oldest_waiting_on_shyam": {"age_minutes": 133, "id": "card-1"},
+                "open_prs_at_gate": 1,
+                "round_cap_prs": 1,
+                "stalled_attempts": 1,
+                "unreadable_lines": 1,
+            })
+            res_txt = subprocess.run(base, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_txt.returncode, 0, res_txt.stderr)
+            self.assertEqual(res_txt.stdout.strip(), "merges=1 gate=1 round_cap=1 stalled=1 blocked=1 waiting_shyam=card-1(2h13m) unreadable=1")
+
+            bad = subprocess.run(["/usr/bin/python3", str(script), "--hours", "0"], capture_output=True, text=True, timeout=15)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("invalid numeric option", bad.stderr)
+
+        plan = install_coordinator.tools_plan(ROOT, Path("/tmp/home"))
+        hits = [mode for src, dst, mode in plan if src.name == "status_line.py" and dst.name == "status_line.py"]
+        self.assertEqual(hits, [0o755])
+
+
 if __name__ == "__main__":
     unittest.main()
