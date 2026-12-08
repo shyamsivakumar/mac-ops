@@ -1781,8 +1781,8 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
         raise RuntimeError(f"Missing Harness v2 tick entrypoint: {v2_root / 'tick.py'}")
     lib_root = home / V2_LIB_DIR / "coordinator"
     items: list[tuple[Path, Path, int]] = [
-        (src, lib_root / "v2" / src.name, 0o755 if src.name == "tick.py" else 0o644)
-        for src in sorted(v2_root.glob("*.py"))
+        (src, lib_root / "v2" / src.relative_to(v2_root), 0o755 if src == v2_root / "tick.py" else 0o644)
+        for src in sorted(v2_root.rglob("*.py"))
         if src.is_file() and "__pycache__" not in src.parts
     ]
     models = root / "models.json"

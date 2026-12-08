@@ -201,7 +201,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
         planned = install_coordinator.v2_plan(ROOT, home)
         sources = {src.relative_to(ROOT).as_posix() for src, _, _ in planned}
         targets = {dst: mode for _, dst, mode in planned}
-        expected_v2 = {f"coordinator/v2/{p.name}" for p in V2_DIR.glob("*.py")}
+        expected_v2 = {f"coordinator/v2/{p.relative_to(V2_DIR).as_posix()}" for p in V2_DIR.rglob("*.py")}
         self.assertTrue(expected_v2.issubset(sources))
         for src in sources:
             self.assertFalse(src.startswith("coordinator/bin/"), f"old bin leaked into v2 plan: {src}")
@@ -278,7 +278,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
         v2_files, v2_raw, v2_code = _count_python_lines(V2_DIR)
         bin_files, _, bin_code = _count_python_lines(ROOT / "coordinator/bin")
         ov_files, _, ov_code = _count_python_lines(ROOT / "coordinator/overnight")
-        self.assertEqual(v2_files, 11)
+        self.assertEqual(v2_files, 13)
         self.assertGreater(v2_raw, 0)
         self.assertLess(v2_code, bin_code + ov_code)
         self.assertGreater(bin_files + ov_files, 0)
