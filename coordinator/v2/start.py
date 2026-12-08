@@ -266,8 +266,7 @@ def ready(state: Any) -> Ready:
     cfg_map: Mapping[str, Any] = cfg if isinstance(cfg := (meta.get("config") or meta.get("cfg")), Mapping) else {}
     repos_cfg: dict[str, dict[str, Any]] = {k: dict(v) for k, v in DEFAULT_REPOS.items()}
     if isinstance(cfg_map.get("repos"), Mapping): repos_cfg.update({rn: {**repos_cfg.get(rn, {}), **dict(rv)} for rn, rv in cfg_map["repos"].items() if isinstance(rn, str) and isinstance(rv, Mapping)})
-    tmpl_ok = isinstance(raw_tmpl := cfg_map.get("template"), (list, tuple)) and all(isinstance(x, str) for x in raw_tmpl)
-    template_secs = tuple(raw_tmpl) if tmpl_ok else DEFAULT_TEMPLATE
+    template_secs = tuple(raw_tmpl) if (tmpl_ok := isinstance(raw_tmpl := cfg_map.get("template"), (list, tuple)) and all(isinstance(x, str) for x in raw_tmpl)) else DEFAULT_TEMPLATE
     if raw_tmpl is not None and not tmpl_ok: unknown.append({"index": -1, "event": "config", "reason": "bad_template"})
     open_only_secs = _str_set(cfg_map.get("openOnlySections"), DEFAULT_OPEN_ONLY, "openOnlySections", unknown) or DEFAULT_OPEN_ONLY
     lbl_cfg: Mapping[str, Any] = raw_lbl if isinstance(raw_lbl := cfg_map.get("labels"), Mapping) else {}
@@ -276,7 +275,7 @@ def ready(state: Any) -> Ready:
     valid_builders = (vb_raw | frozenset(LEGACY_BUILDERS)) if vb_raw is not None else None
 
     tickets, key_map, known_refs, pr_state, pr_verdict = {}, {}, {}, {}, {}
-    claims_active, lease_limits, active_runs, run_idx, refusal_hist = {}, {}, {}, {}, {}
+    claims_active, lease_limits, active_runs, run_idx, refusal_hist, wasted_runs = {}, {}, {}, {}, {}, {}
     closed_tickets, closed_prs, corrupt_repos, tick_count, last_ts, latest_slots = set(), set(), set(), 0, 0.0, {}
 
     def _register_run(tk: tuple[str, int], rid: str, ts_val: float, att_s: str | None, item_v: Any, thr_v: str | None) -> None:
@@ -340,7 +339,7 @@ def ready(state: Any) -> Ready:
                 rec["state"], changed = ns, True
                 if ns == "OPEN": closed_tickets.discard((repo, tnum))
             if changed: refusal_hist.pop((repo, tnum), None)
-        elif ev == "ticket_unparked" and repo and tnum is not None: refusal_hist.pop((repo, tnum), None)
+        elif ev == "ticket_unparked" and repo and tnum is not None: refusal_hist.pop((repo, tnum), None); wasted_runs.pop((repo.lower(), tnum), None)
         elif ev == "ticket_closed":
             closed_tickets.add((repo, tnum)); known_refs[(repo, tnum)] = "closed"; _clear_runs((repo, tnum)); refusal_hist.pop((repo, tnum), None); _drop_claims(repo, tnum)
             if (repo, tnum) in tickets: tickets[(repo, tnum)]["state"] = "CLOSED"
@@ -355,11 +354,14 @@ def ready(state: Any) -> Ready:
                 att_s = att if isinstance(att, str) else (f"ticket:{tk[0]}#{tk[1]}:a{att}" if _int(att) else None)
                 hit = next((run_idx[k] for k in (("a", att_s), ("i", item), ("t", thr)) if k in run_idx), None)
                 _register_run(tk, hit[1] if hit and hit[0] == tk else (att_s or (f"item:{item}" if item is not None else (f"thr:{thr}" if thr else f"seq:{idx}"))), ts or 0.0, att_s, item, thr)
-        elif ev in ("attempt_ended", "job_ended", "thread_ended", "dropped", "launch_failed", "run_reaped"):
-            att_k = att if isinstance(att, str) else (f"ticket:{repo}#{tnum}:a{att}" if repo and tnum is not None and _int(att) else None)
+        elif ev in ("attempt_ended", "job_ended", "thread_ended", "dropped", "launch_failed", "run_reaped", "dead_run_reported"):
+            att_k = att if isinstance(att, str) else (f"ticket:{repo}#{tnum}:a{att}" if repo and tnum is not None and _int(att) else (_s(d.get("run_id")) if ev in ("run_reaped", "dead_run_reported") else None))
             hit = next((run_idx[k] for k in (("a", att_k), ("i", item), ("t", thr)) if k in run_idx), None)
-            if hit is None and repo and tnum is not None and att is None and item is None and thr is None and len(active_runs.get((repo, tnum), ())) == 1: hit = ((repo, tnum), next(iter(active_runs[(repo, tnum)])))
-            if hit is not None: _retire_run(hit[0], hit[1])
+            if hit is None and ev != "dead_run_reported" and repo and tnum is not None and att is None and item is None and thr is None and len(active_runs.get((repo, tnum), ())) == 1: hit = ((repo, tnum), next(iter(active_runs[(repo, tnum)])))
+            if hit is not None and ev != "dead_run_reported": _retire_run(hit[0], hit[1])
+            wtk = (hit[0][0].lower(), hit[0][1]) if hit else ((repo.lower(), tnum) if repo and tnum is not None else ((m.group(1).lower(), int(m.group(2))) if isinstance(att_k, str) and (m := _REQ_TICKET_RE.match(att_k)) else None))
+            if wtk and raw.get("kind") in (None, "build") and not (isinstance(att_k, str) and att_k.startswith(("gate:", "fix:", "review:", "prereview:", "prereview-fix:", "vote:", "check:"))) and ((ev == "attempt_ended" and (_s(d.get("status")) or _s(d.get("outcome")) or "").lower() in ("failed", "cut")) or (ev == "run_reaped" and d.get("category") != "superseded" and d.get("reason") not in ("pr_merged", "ticket_closed", "newer_attempt", "head_moved")) or ev == "dead_run_reported"):
+                wasted_runs.setdefault(wtk, set()).add((hit[1] if hit else (att_k or thr or f"{ev}:{idx}")).lower())
             if ev == "thread_ended" and thr:
                 for k in [k for k, c in claims_active.items() if c.get("thread") == thr]: claims_active.pop(k, None)
         elif ev == "gate_verdict" and repo and pnum is not None and (v := _s(d.get("verdict"))): pr_verdict[(repo, pnum)] = v
@@ -457,16 +459,14 @@ def ready(state: Any) -> Ready:
         if has_park_label: _refuse(repo, num, refusal_hist.get((repo, num), {}).get("parked_reason") or "labeled stage:parked", "parked", labeled_parked=True); continue
 
         comments, t_pulls = rec.get("comments") or (), list(pulls_by_ticket.get((repo, num), ())) + [p for p in (rec.get("pulls") or ()) if isinstance(p, Mapping)]
-        if open_prs_t := [p for p in t_pulls if p.get("state") == "open"]:
-            _refuse(repo, num, f"open pull request #{max(open_prs_t, key=lambda p: (_parse_iso(p.get('createdAt')) or 0.0, _ticket_int(p.get('number')) or 0))['number']} already references this issue", "open_pr"); continue
+        if open_prs_t := [p for p in t_pulls if p.get("state") == "open"]: _refuse(repo, num, f"open pull request #{max(open_prs_t, key=lambda p: (_parse_iso(p.get('createdAt')) or 0.0, _ticket_int(p.get('number')) or 0))['number']} already references this issue", "open_pr"); continue
         restart_ts, closed_via = _restart_ts(comments), {int(m.group(1)) for c in comments if isinstance(c, Mapping) for m in _CLOSE_PASS_RE.finditer(str(c.get("body") or ""))}
         if blocking_merged := [p for p in t_pulls if p.get("merged") and not p.get("partial") and not (restart_ts is not None and (m_at := _parse_iso(p.get("mergedAt"))) is not None and m_at <= restart_ts) and not (p.get("loose_fail") and rec.get("loose_requeues", 0) <= MAX_LOOSE_REQUEUES) and not (isinstance(p.get("files"), list) and p["files"] and not any(_delivers(f) for f in p["files"] if isinstance(f, str)) and (_ticket_int(p.get("number")) or -1) not in closed_via)]:
             _refuse(repo, num, f"already merged via #{max(blocking_merged, key=lambda p: (_parse_iso(p.get('mergedAt')) or 0.0, _ticket_int(p.get('number')) or 0))['number']}; close the issue", "already_merged"); continue
         if groups["hold"]: _refuse(repo, num, f"on hold ({HOLD_LABEL}); only Shyam clears it", "hold"); continue
         if rec.get("state") != "OPEN": _refuse(repo, num, f"issue is {str(rec.get('state', 'closed')).lower()}", "closed"); continue
 
-        rcfg = repos_cfg.get(repo)
-        if rcfg is None and meta.get("strict_repos"): _refuse(repo, num, f"repo {repo} is not configured", "repo_unconfigured"); continue
+        if (rcfg := repos_cfg.get(repo)) is None and meta.get("strict_repos"): _refuse(repo, num, f"repo {repo} is not configured", "repo_unconfigured"); continue
         rcfg = rcfg or {}
         if "key" in rcfg and rcfg["key"] is None: _refuse(repo, num, f"repo {repo} has no key configured", "key"); continue
         if (title := _s(rec.get("title"))) and (rkey := _s(rcfg.get("key"))):
@@ -490,9 +490,9 @@ def ready(state: Any) -> Ready:
         b_reason, b_cat, stack = _check_blockers(repo, num, rec, rcfg, closed_tickets, closed_prs, known_refs, key_map, pulls_by_ticket)
         if b_reason and b_cat: _refuse(repo, num, b_reason, b_cat); continue
         if "*" in corrupt_repos or repo in corrupt_repos: _refuse(repo, num, "claim or run state unreadable", "unreadable_state"); continue
-        if (runs_t := active_runs.get((repo, num))) and any(eff_now is None or r["ts"] <= 0 or (eff_now - r["ts"]) < SIDE_EFFECT_WINDOW or r.get("att") for r in runs_t.values()):
-            _refuse(repo, num, f"already active ({next((r.get('att') for r in runs_t.values() if r.get('att')), 'in flight')})", "active"); continue
-        if meta.get("enforce_attempt_cap") and rec.get("attempts", 0) >= MAX_ATTEMPTS_WITHOUT_PR and not rec.get("fresh") and not t_pulls: _refuse(repo, num, f"{rec['attempts']} attempts ended without a pull request", "attempts_cap"); continue
+        if (runs_t := active_runs.get((repo, num))) and any(eff_now is None or r["ts"] <= 0 or (eff_now - r["ts"]) < SIDE_EFFECT_WINDOW or r.get("att") for r in runs_t.values()): _refuse(repo, num, f"already active ({next((r.get('att') for r in runs_t.values() if r.get('att')), 'in flight')})", "active"); continue
+        wc = len(wasted_runs.get((repo.lower(), num), ()))
+        if not rec.get("fresh") and not t_pulls and ((meta.get("enforce_attempt_cap") and rec.get("attempts", 0) >= MAX_ATTEMPTS_WITHOUT_PR) or wc >= MAX_ATTEMPTS_WITHOUT_PR): _refuse(repo, num, f"{wc} wasted runs ended without a pull request" if wc >= MAX_ATTEMPTS_WITHOUT_PR else f"{rec['attempts']} attempts ended without a pull request", "attempts_cap"); continue
 
         scope = _narrowed(rec.get("scope") or (_extract_scope(rec["body"]) if isinstance(rec.get("body"), str) else ()))
         if ov := next(((c["ticket"], sf) for c in batch_claims if c["repo"] == repo and c["ticket"] != num for sf in scope for cf in c["files"] if _overlaps(sf, cf)), None): _refuse(repo, num, f"overlaps #{ov[0]} on {ov[1]}", "claim_overlap"); continue
@@ -510,8 +510,7 @@ def ready(state: Any) -> Ready:
             else (f"{repo} maxBuilders={mb} reached ({ra})", "load") if mb is not None and mb > 0 and ra >= mb else None
         ): _refuse(repo, num, cap_err[0], cap_err[1]); continue
 
-        po = rec.get("priority_override")
-        starts.append(StartCandidate(repo, num, _s(rec.get("key")), rec.get("attempts", 0) + 1, po if isinstance(po, int) and not isinstance(po, bool) else (_ascii_pos_int(gp[0]) if gp else None), gt[0], scope, stack[1] if stack else None, stack[0] if stack else None))
+        starts.append(StartCandidate(repo, num, _s(rec.get("key")), rec.get("attempts", 0) + 1, po if isinstance(po := rec.get("priority_override"), int) and not isinstance(po, bool) else (_ascii_pos_int(gp[0]) if gp else None), gt[0], scope, stack[1] if stack else None, stack[0] if stack else None))
         repo_started[repo] = repo_started.get(repo, 0) + 1
         if scope: batch_claims.append({"repo": repo, "ticket": num, "files": scope})
 
