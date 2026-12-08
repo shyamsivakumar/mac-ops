@@ -24,21 +24,21 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from coordinator.v2 import ask, claims, fix, gate, journal, land, launch, reap, route, start  # noqa: E402
+from coordinator.v2 import ask, claims, fix, gate, journal, land, launch, reap, route, runner as runner_port, start  # noqa: E402
+from coordinator.v2.runners import t3 as t3_adapter  # noqa: E402
 
 TIERS: tuple[str, ...] = ("journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask")
 DEFAULT_JOURNAL_DIR = Path(os.environ.get("COORD_JOURNAL_DIR", "~/.local/state/coordinator/journal")).expanduser()
 DEFAULT_DECISIONS_PATH = Path(os.environ.get("COORDINATOR_DECISIONS", "~/Code/coordinator/decisions.json")).expanduser()
-DEFAULT_T3MCP, DEFAULT_GH, CMD_TIMEOUT = os.environ.get("COORDQ_T3MCP", "t3mcp"), os.environ.get("COORD_GH_BIN", "gh"), 60
+DEFAULT_GH, CMD_TIMEOUT = os.environ.get("COORD_GH_BIN", "gh"), 60
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HEAD_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
-_THREAD_RE = re.compile(r"^[A-Za-z0-9_.:%-]{1,256}$")
 _ATT_PR_RE = re.compile(r"^(?:gate|review|prereview|vote|fix|prereview-fix|check|continue):([^#:\s]+/[^#:\s]+)#(\d+):")
 _TITLE_TK_RE = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
 _PR_REF_RE = re.compile(r"(?i)\b(?:refs?|fixes|fixed|closes?|closed|resolves?|resolved)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
-_LIVE_T3_STATUSES = frozenset(("running", "starting", "queued", "preparing", "waiting"))
+_LIVE_T3_STATUSES = runner_port.LIVE_STATUSES
 
 _LAUNCH_EXTRA_KEYS = ("stopped", "kill_switch", "m1_available", "cap", "review_max", "review_reserve", "local_slots", "load", "cpus", "blocked")
 _REAP_EXTRA_KEYS = ("limits", "activity", "stall_ticks", "excluded_repos", "harness_only_repos", "no_pr_grace", "open_prs")
@@ -50,7 +50,7 @@ _START_EXTRA_KEYS = (
 )
 
 GhFn = Callable[[Sequence[str]], tuple[int, str]]
-T3Fn = Callable[[str, Mapping[str, Any]], tuple[int, str]]
+T3Fn = t3_adapter.T3Fn
 AppendFn = Callable[[Mapping[str, Any]], None]
 BoardSyncFn = Callable[[str, Sequence[ask.Card], Sequence[ask.Withdrawal]], bool]
 
@@ -91,7 +91,7 @@ def _valid_repo(v: Any) -> str | None: return v if isinstance(v, str) and not v.
 def _valid_head(v: Any) -> str | None: return v if isinstance(v, str) and _HEAD_RE.fullmatch(v) else None
 def _valid_pos_int(v: Any) -> int | None: return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
 def _valid_label(v: Any) -> str | None: return v if isinstance(v, str) and not v.startswith("-") and _LABEL_RE.fullmatch(v) else None
-def _valid_thread(v: Any) -> str | None: return v if isinstance(v, str) and not v.startswith("-") and _THREAD_RE.fullmatch(v) else None
+def _valid_thread(v: Any) -> str | None: return runner_port.valid_session_id(v)
 
 
 def _finite(v: Any) -> float | None:
@@ -114,13 +114,23 @@ def _default_config() -> Any:
         if p is not None and p.is_file(): return _load_json_optional(p)
     return None
 
-def _iso_ts(val: Any) -> float | None:
-    if (f := _finite(val)) is not None: return f
-    if not isinstance(val, str) or not val.strip(): return None
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
-        try: return datetime.strptime(val.strip(), fmt).replace(tzinfo=timezone.utc).timestamp()
-        except ValueError: continue
-    return None
+def _resolve_runners(
+    runner: runner_port.Runner | None = None,
+    runners: Mapping[str, runner_port.Runner] | None = None,
+    t3: T3Fn | None = None,
+) -> dict[str, runner_port.Runner]:
+    if runners is not None:
+        reg = dict(runners)
+        if t3 is not None and runner_port.DEFAULT_RUNNER not in reg:
+            reg[runner_port.DEFAULT_RUNNER] = t3_adapter.T3Runner(t3=t3)
+        return reg
+    if runner is not None:
+        reg = {runner_port.DEFAULT_RUNNER: runner}
+        r_name = getattr(runner, "name", None)
+        if isinstance(r_name, str) and r_name.strip():
+            reg[r_name.strip()] = runner
+        return reg
+    return {runner_port.DEFAULT_RUNNER: t3_adapter.T3Runner(t3=t3)}
 
 def _conn_nodes(conn: Any, label: str) -> tuple[list[Any] | None, str | None]:
     if not isinstance(conn, Mapping): return None, f"{label} missing mapping"
@@ -140,7 +150,7 @@ def _extract_labels(raw: Any, label: str) -> tuple[tuple[str, ...] | None, str |
         out.append(n["name"])
     return tuple(out), None
 
-def _read_current_state(repos_cfg: Mapping[str, Any], *, gh: GhFn, t3: T3Fn) -> tuple[dict[str, Any] | None, str | None]:
+def _read_current_state(repos_cfg: Mapping[str, Any], *, gh: GhFn, runners: Mapping[str, runner_port.Runner] | None = None, t3: T3Fn | None = None) -> tuple[dict[str, Any] | None, str | None]:
     repos = [r for r in repos_cfg if _valid_repo(r)]
     if not repos: return None, "no valid configured repositories for current state"
     q_body = " ".join(
@@ -188,21 +198,20 @@ def _read_current_state(repos_cfg: Mapping[str, Any], *, gh: GhFn, t3: T3Fn) -> 
             lbls, lerr = _extract_labels(iss.get("labels"), f"github {r}#{inum} labels")
             if lerr is not None or lbls is None: return None, lerr
             open_issues[(r, inum)] = {"repo": r, "number": inum, "state": str(iss.get("state") or "OPEN").upper(), "title": str(iss.get("title") or ""), "body": str(iss.get("body") or ""), "labels": lbls, "blockedBy": iss.get("blockedBy")}
+    eff_runners = runners if runners is not None else _resolve_runners(t3=t3)
     unsettled: dict[str, dict[str, Any]] = {}
-    cursor: Any = None
-    for _ in range(10):
-        trc, tout = t3("t3_thread_list", {"allProjects": True, "settled": False, "limit": 200, **({"cursor": cursor} if cursor is not None else {})})
-        if trc != 0: return None, f"t3 current state read failed: {tout[:200] or f'exit {trc}'}"
-        try: td = json.loads(tout)
-        except ValueError: return None, "t3 current state returned malformed JSON"
-        if not isinstance(td, Mapping) or not isinstance(td.get("threads"), list): return None, "t3 current state missing threads list"
-        for thr in td["threads"]:
-            if not isinstance(thr, Mapping) or not (tid := _valid_thread(thr.get("threadId"))) or not isinstance(thr.get("settled"), bool) or not isinstance(thr.get("status"), str) or not thr["status"]:
-                return None, "t3 current state malformed thread row"
-            if not thr["settled"]:
-                unsettled[tid] = {"status": thr["status"], "title": str(thr.get("title") or ""), "projectId": thr.get("projectId"), "updatedAt": _iso_ts(thr.get("updatedAt"))}
-        if (cursor := td.get("nextCursor")) is None: break
-    else: return None, "t3 current state truncated (>10 pages)"
+    seen_runners: set[int] = set()
+    for adapter in eff_runners.values():
+        if id(adapter) in seen_runners: continue
+        seen_runners.add(id(adapter))
+        try: sessions = adapter.list()
+        except Exception as exc: return None, str(exc)
+        if not isinstance(sessions, Mapping): return None, f"{adapter.name} current state missing sessions map"
+        for sid, st in sessions.items():
+            if not (tid := _valid_thread(sid)) or not isinstance(st, runner_port.SessionStatus) or not st.status:
+                return None, f"{adapter.name} current state malformed session row"
+            if not st.settled:
+                unsettled[tid] = {"status": st.status, "title": st.title, "projectId": st.project_id, "updatedAt": st.updated_at, "runner": st.runner or adapter.name}
     return {"open_prs": open_prs, "open_issues": open_issues, "unsettled_threads": unsettled}, None
 
 def _can_park(cur: Mapping[str, Any] | None, repo: str, ticket: int, label: str, live_tks: set[tuple[str, int]], open_pr_tks: set[tuple[str, int]]) -> bool:
@@ -240,17 +249,6 @@ def _run_gh(args: Sequence[str], *, gh_bin: str = DEFAULT_GH, timeout: int = CMD
     except subprocess.TimeoutExpired:
         return 1, f"gh timed out after {timeout}s"
     except OSError as exc:
-        return 1, str(exc)
-    return proc.returncode, (proc.stdout if proc.returncode == 0 else (proc.stderr or proc.stdout)).strip()
-
-
-def _run_t3(tool: str, args: Mapping[str, Any], *, t3_bin: str = DEFAULT_T3MCP, timeout: int = CMD_TIMEOUT) -> tuple[int, str]:
-    try:
-        payload = json.dumps(dict(args), separators=(",", ":"))
-        proc = subprocess.run([t3_bin, "call", tool, "-"], input=payload, capture_output=True, text=True, timeout=timeout, shell=False)
-    except subprocess.TimeoutExpired:
-        return 1, f"t3mcp {tool} timed out after {timeout}s"
-    except (OSError, TypeError, ValueError) as exc:
         return 1, str(exc)
     return proc.returncode, (proc.stdout if proc.returncode == 0 else (proc.stderr or proc.stdout)).strip()
 
@@ -366,20 +364,6 @@ def _norm_row(row: Mapping[str, Any], *, now: float, actor: str = "tick") -> dic
     return out
 
 
-def _extract_thread_id(raw: str) -> str | None:
-    try:
-        obj = json.loads(raw) if raw else None
-    except ValueError:
-        return None
-    if not isinstance(obj, Mapping):
-        return None
-    thr = obj.get("thread")
-    for cand in (obj.get("threadId"), thr.get("threadId") if isinstance(thr, Mapping) else None, obj.get("id")):
-        if (tid := _valid_thread(cand)) is not None:
-            return tid
-    return None
-
-
 def _build_pr_index(events: Sequence[journal.Event]) -> Callable[[str, int], tuple[list[journal.Event], list[int]]]:
     pr_idx: dict[tuple[str, int], list[int]] = {}
     tk_idx: dict[tuple[str, int], list[int]] = {}
@@ -479,12 +463,12 @@ def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
     return tuple(out)
 
 
-def _plan_t3_action(req: launch.LaunchRequest, att_row: Mapping[str, Any] | None, extra: Mapping[str, Any]) -> Action:
-    kind = "t3_send" if req.tool == "t3_thread_send" else "t3_launch"
+def _plan_runner_action(req: launch.LaunchRequest, att_row: Mapping[str, Any] | None, extra: Mapping[str, Any], *, runner_name: str = runner_port.DEFAULT_RUNNER) -> Action:
+    kind = "t3_send" if runner_port.is_send_request(req) else "t3_launch"
     target = str(req.thread_id) if kind == "t3_send" else req.attempt
     mod = req.model_selection["model"] if req.model_selection else "default"
     detail = f"send {req.attempt} -> thread {req.thread_id}" if kind == "t3_send" else f"launch {req.kind} {req.attempt} on {req.workspace} ({mod})"
-    return Action(kind, target, detail, MappingProxyType({"req": req, "attempt_row": dict(att_row) if att_row else None, "extra": dict(extra)}))
+    return Action(kind, target, detail, MappingProxyType({"req": req, "attempt_row": dict(att_row) if att_row else None, "extra": dict(extra), "runner": runner_name}))
 
 
 def _verify_pr_state(gh: GhFn, repo: str, pr: int) -> tuple[bool, Mapping[str, Any] | None, str]:
@@ -530,44 +514,56 @@ def _confirm_merge(
     return ActionResult(action, True, f"merge pending (state={state_s or 'OPEN'})", prior_events)
 
 
-def _exec_t3_launch_or_send(
+def _exec_runner_launch_or_send(
     action: Action, *, now: float, route_state: route.RouteState, in_tick_prov: Counter[str],
-    failed_keys: set[str], t3: T3Fn, append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
+    failed_keys: set[str], runners: Mapping[str, runner_port.Runner], session_runners: dict[str, str],
+    append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
 ) -> ActionResult:
     p = action.payload
     req: launch.LaunchRequest = p["req"]
     extra: Mapping[str, Any] = p.get("extra") or {}
     att_row: Mapping[str, Any] | None = p.get("attempt_row")
+    r_name = str(p.get("runner") or runner_port.DEFAULT_RUNNER)
+    sel = req.model_selection
+    mod, prov = (sel["model"], sel["instanceId"]) if isinstance(sel, Mapping) else (None, None)
+    evs: list[dict[str, Any]] = []
     if action.kind == "t3_send":
         tid = _valid_thread(req.thread_id)
         if not tid:
             failed_keys.add(req.attempt); return ActionResult(action, False, "invalid thread id")
-        rc, out = t3("t3_thread_send", {"threadId": tid, "message": req.brief, "clientRequestId": req.attempt})
+    adapter = runners.get(r_name)
+    err_code: str | None = None
+    out = ""
+    tid_out: str | None = None
+    if adapter is None:
+        err_code, out = "unknown_runner", f"unknown runner: {r_name}"
     else:
-        args: dict[str, Any] = {"title": req.title, "message": req.brief, "runtimeMode": req.runtime_mode, "clientRequestId": req.attempt}
-        if req.project_id: args["projectId"] = req.project_id
-        if req.model_selection: args["modelSelection"] = dict(req.model_selection)
-        if req.workspace_strategy: args["workspaceStrategy"] = dict(req.workspace_strategy)
-        rc, out = t3("t3_thread_launch", args)
-    sel = req.model_selection
-    mod, prov = (sel["model"], sel["instanceId"]) if isinstance(sel, Mapping) else (None, None)
-    evs: list[dict[str, Any]] = []
-    if rc == 0:
-        tid_out = req.thread_id if action.kind == "t3_send" else _extract_thread_id(out)
-        if tid_out is None:
-            failed_keys.add(req.attempt)
-            err_ev = _norm_row({"event": "launch_failed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
-                                "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
-                                "data": {"error": "missing_thread_id_in_launch_response", "request": req.attempt}}, now=now)
-            append_batch((err_ev,))
-            return ActionResult(action, False, "missing threadId in t3_thread_launch response", (err_ev,))
+        try:
+            if action.kind == "t3_send":
+                tid = str(req.thread_id)
+                res = adapter.send(tid, req.brief, request_id=req.attempt)
+                out = res if isinstance(res, str) else "sent"
+                tid_out = tid
+            else:
+                job = runner_port.job_from_request(req, runner=r_name, extra=extra)
+                raw_sid = adapter.start(job)
+                tid_out = _valid_thread(raw_sid)
+                if tid_out is None:
+                    raise runner_port.RunnerError("missing session id in runner start response", code="missing_thread_id_in_launch_response", output=str(raw_sid or ""))
+                out = tid_out
+        except runner_port.RunnerError as exc:
+            err_code, out = exc.code, exc.output or str(exc)
+        except Exception as exc:
+            err_code, out = "adapter_error", str(exc)
+    if err_code is None and tid_out is not None:
+        session_runners[tid_out] = r_name
         if att_row is not None:
             ar = _norm_row(att_row, now=now)
             ar["thread"] = tid_out
             evs.append(ar)
         evs.append(_norm_row({"event": "launched", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
                               "ticket": req.ticket, "pr": req.pr, "head": req.head, "thread": tid_out, "model": mod,
-                              "data": {"request": req.attempt, "provider": prov, "workspace": req.workspace, "title": req.title}}, now=now))
+                              "data": {"request": req.attempt, "provider": prov, "workspace": req.workspace, "title": req.title, "runner": r_name}}, now=now))
         if isinstance(sel, Mapping) and prov and mod:
             in_tick_prov[prov] += 1
             dem = max(1, sum(v for k, v in route_state.active_counts.items() if k.partition(":")[0] == prov) + in_tick_prov[prov])
@@ -590,23 +586,25 @@ def _exec_t3_launch_or_send(
         append_batch(evs)
         return ActionResult(action, True, out, tuple(evs))
     failed_keys.add(req.attempt)
+    err_reason = "missing_thread_id_in_launch_response" if err_code == "missing_thread_id_in_launch_response" else (out[:300] or err_code or "adapter_error")
     evs.append(_norm_row({"event": "launch_failed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
                           "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
-                          "data": {"error": out[:300] or f"exit {rc}", "request": req.attempt}}, now=now))
-    if isinstance(sel, Mapping) and prov and mod:
+                          "data": {"error": err_reason, "request": req.attempt, "runner": r_name}}, now=now))
+    if err_code != "missing_thread_id_in_launch_response" and isinstance(sel, Mapping) and prov and mod:
         dem = max(1, sum(v for k, v in route_state.active_counts.items() if k.partition(":")[0] == prov) + in_tick_prov[prov] + 1)
         evs.append(_norm_row(route.observe_event(sel, demand=dem, success=False, ts=now, actor="tick"), now=now))
         prev_lim = route_state.limits.get(route.identity(sel)) or route_state.limits.get(prov)
         if (refusal := route.learn_refusal(sel, out, now=now, prev_strikes=(prev_lim.strikes if prev_lim else 0), actor="tick")) is not None:
             evs.append(_norm_row(refusal, now=now))
     append_batch(evs)
-    return ActionResult(action, False, out, tuple(evs))
+    return ActionResult(action, False, out or err_reason, tuple(evs))
 
 
 def _execute_action(
     action: Action, *, now: float, jstate: journal.JournalState, route_state: route.RouteState,
-    in_tick_prov: Counter[str], failed_keys: set[str], gh: GhFn, t3: T3Fn, sync_board: BoardSyncFn,
-    append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
+    in_tick_prov: Counter[str], failed_keys: set[str], gh: GhFn, t3: T3Fn | None = None,
+    runners: Mapping[str, runner_port.Runner] | None = None, session_runners: dict[str, str] | None = None,
+    sync_board: BoardSyncFn, append_batch: Callable[[Sequence[Mapping[str, Any]]], None],
 ) -> ActionResult:
     p = action.payload
     if isinstance(rk := p.get("require_key"), str) and rk in failed_keys:
@@ -700,22 +698,32 @@ def _execute_action(
         if not tid:
             if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
             return ActionResult(action, False, "invalid thread id")
-        # Never settle a live thread (2026-12-07: reap tried to settle three running Fable design climbs as
-        # "looping"). Read the thread first; settle only when T3 says it is not running, waiting or mid-run.
-        rrc, rout = t3("t3_thread_read", {"threadId": tid, "limit": 1})
+        eff_runners = runners if runners is not None else _resolve_runners(t3=t3)
+        smap = session_runners if session_runners is not None else {}
+        r_name = str(p.get("runner") or smap.get(tid) or runner_port.DEFAULT_RUNNER)
+        adapter = eff_runners.get(r_name)
+        if adapter is None:
+            if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
+            return ActionResult(action, False, f"unknown runner: {r_name}")
         try:
-            th = json.loads(rout).get("thread", {}) if rrc == 0 else {}
-        except (ValueError, AttributeError):
-            th = {}
-        if rrc == 0 and isinstance(th, dict) and (th.get("activeRunId") or th.get("status") in ("running", "waiting", "starting", "queued", "preparing")):
-            return ActionResult(action, True, f"skipped: thread is live ({th.get('status')})")
-        rc, out = t3("t3_thread_organize", {"threadId": tid, "action": "settle"})
-        if rc != 0 and isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
-        evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ())) if rc == 0 else ()
+            st = adapter.status(tid)
+        except Exception:
+            st = None
+        if isinstance(st, runner_port.SessionStatus) and st.is_live:
+            return ActionResult(action, True, f"skipped: thread is live ({st.status})")
+        try:
+            res_out = adapter.stop(tid)
+        except Exception as exc:
+            err_out = exc.output if isinstance(exc, runner_port.RunnerError) and exc.output else str(exc)
+            if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
+            return ActionResult(action, False, err_out)
+        evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ()))
         append_batch(evs)
-        return ActionResult(action, rc == 0, out, evs)
+        return ActionResult(action, True, res_out if isinstance(res_out, str) else "stopped", evs)
     if action.kind in ("t3_launch", "t3_send"):
-        return _exec_t3_launch_or_send(action, now=now, route_state=route_state, in_tick_prov=in_tick_prov, failed_keys=failed_keys, t3=t3, append_batch=append_batch)
+        eff_runners = runners if runners is not None else _resolve_runners(t3=t3)
+        smap = session_runners if session_runners is not None else {}
+        return _exec_runner_launch_or_send(action, now=now, route_state=route_state, in_tick_prov=in_tick_prov, failed_keys=failed_keys, runners=eff_runners, session_runners=smap, append_batch=append_batch)
     if action.kind == "board_sync":
         try:
             wrote = sync_board(str(p["board"]), p["cards"], p["withdrawals"])
@@ -754,7 +762,8 @@ def run_tick(
     *, dry_run: bool = False, now: float | None = None, since: float | None = None, until: float | None = None,
     wants: Sequence[Mapping[str, Any]] = (), models: Mapping[str, Any] | None = None, config: Mapping[str, Any] | None = None,
     decisions_path: str | os.PathLike[str] = DEFAULT_DECISIONS_PATH, owner_board_path: str | os.PathLike[str] | None = None,
-    gh: GhFn | None = None, t3: T3Fn | None = None, append_event: AppendFn | None = None, sync_board: BoardSyncFn | None = None,
+    gh: GhFn | None = None, t3: T3Fn | None = None, runner: runner_port.Runner | None = None,
+    runners: Mapping[str, runner_port.Runner] | None = None, append_event: AppendFn | None = None, sync_board: BoardSyncFn | None = None,
     extra_state: Mapping[str, Any] | None = None, on_tier: Callable[[str], None] | None = None,
     current_state: Mapping[str, Any] | None = None, fetch_current: bool = False,
     loadavg: Sequence[float] | None = None,
@@ -777,7 +786,7 @@ def run_tick(
         return _run_tick_locked(
             jpaths=jpaths, jbase=jbase, t0=t0, eff_now=eff_now, dry_run=dry_run, since=since, until=until,
             wants=wants, models=models, config=config, decisions_path=decisions_path, owner_board_path=owner_board_path,
-            gh=gh, t3=t3, append_event=append_event, sync_board=sync_board, extra_state=extra_state, on_tier=on_tier,
+            gh=gh, t3=t3, runner=runner, runners=runners, append_event=append_event, sync_board=sync_board, extra_state=extra_state, on_tier=on_tier,
             current_state=current_state, fetch_current=fetch_current, loadavg=loadavg,
         )
     finally:
@@ -793,7 +802,7 @@ def _run_tick_locked(
     *, jpaths: tuple[Path, ...], jbase: Path, t0: float, eff_now: float, dry_run: bool, since: float | None, until: float | None,
     wants: Sequence[Mapping[str, Any]], models: Mapping[str, Any] | None, config: Mapping[str, Any] | None,
     decisions_path: str | os.PathLike[str], owner_board_path: str | os.PathLike[str] | None,
-    gh: GhFn | None, t3: T3Fn | None, append_event: AppendFn | None, sync_board: BoardSyncFn | None,
+    gh: GhFn | None, t3: T3Fn | None, runner: runner_port.Runner | None, runners: Mapping[str, runner_port.Runner] | None, append_event: AppendFn | None, sync_board: BoardSyncFn | None,
     extra_state: Mapping[str, Any] | None, on_tier: Callable[[str], None] | None,
     current_state: Mapping[str, Any] | None, fetch_current: bool, loadavg: Sequence[float] | None,
 ) -> TickResult:
@@ -802,7 +811,7 @@ def _run_tick_locked(
     mod_raw = _load_json_optional(_ROOT / "coordinator" / "models.json") if models is None else models
     eff_models: Mapping[str, Any] = mod_raw if isinstance(mod_raw, Mapping) else route.DEFAULT_MODELS
     repos_cfg = cfg.get("repos") if isinstance(cfg.get("repos"), Mapping) else launch.DEFAULT_REPOS
-    gh_fn, t3_fn = (gh if gh is not None else _run_gh), (t3 if t3 is not None else _run_t3)
+    gh_fn, eff_runners = (gh if gh is not None else _run_gh), _resolve_runners(runner=runner, runners=runners, t3=t3)
     extra, tiers_ran = extra_state or {}, []
 
     cur: Mapping[str, Any] | None = None
@@ -812,7 +821,7 @@ def _run_tick_locked(
             cur_err = str(current_state["error"]) if isinstance(current_state, Mapping) and current_state.get("error") else "invalid current_state"
         else: cur = current_state
     elif fetch_current:
-        cur, cur_err = _read_current_state(repos_cfg, gh=gh_fn, t3=t3_fn)
+        cur, cur_err = _read_current_state(repos_cfg, gh=gh_fn, runners=eff_runners)
     if cur_err is not None:
         return TickResult(eff_now, round(time.monotonic() - t0, 4), dry_run, (), (), (), (), (), 0, MappingProxyType({}), error=cur_err)
 
@@ -829,6 +838,21 @@ def _run_tick_locked(
     raw_closed_tks = {k for k, tv in raw_jstate.tickets.items() if tv.stage in ("closed", "abandoned")}
     jstate = journal.reconcile(raw_jstate, cur) if cur is not None else raw_jstate
     live_thrs, live_tks, live_prs, open_pr_tks = _live_targets(cur, jstate, repos_cfg) if cur is not None else ({}, set(), set(), set())
+    session_runners: dict[str, str] = {ev.thread: str(ev.data["runner"]).strip() for ev in stream if ev.thread and isinstance(ev.data.get("runner"), str) and ev.data["runner"].strip()}
+    if cur is not None:
+        for tid, info in cur["unsettled_threads"].items():
+            if isinstance(info, Mapping) and isinstance(info.get("runner"), str) and info["runner"].strip():
+                session_runners[tid] = info["runner"].strip()
+    want_runners: dict[str, str] = {}
+    for w in wants:
+        if isinstance(w, Mapping) and isinstance(w.get("runner"), str) and w["runner"].strip():
+            wk = w.get("clientRequestId") or w.get("request") or w.get("attempt")
+            if isinstance(wk, str) and wk: want_runners[wk] = w["runner"].strip()
+    def _runner_name_for(req: launch.LaunchRequest) -> str:
+        if req.attempt in want_runners: return want_runners[req.attempt]
+        if runner_port.is_send_request(req):
+            return session_runners.get(str(req.thread_id), runner_port.DEFAULT_RUNNER) if req.thread_id else runner_port.DEFAULT_RUNNER
+        return runner_port.runner_for_selection(eff_models, req.model_selection, kind=req.kind, task_type=req.task_type)
     slice_for_pr = _build_pr_index(stream)
 
     # Tier 2: claims, route
@@ -848,7 +872,7 @@ def _run_tick_locked(
         and (cur is None or ev.get("thread") in cur["unsettled_threads"])
     ]
     t3_atts = {ev.get("attempt"): ev for ev in tier3_plan.attempts if ev.get("event") == "attempt_started" and ev.get("attempt")}
-    actions.extend(_plan_t3_action(req, t3_atts.get(req.attempt), {}) for req in tier3_plan.requests)
+    actions.extend(_plan_runner_action(req, t3_atts.get(req.attempt), {}, runner_name=_runner_name_for(req)) for req in tier3_plan.requests)
 
     # Tier 4: gate
     mark_tier("gate")
@@ -955,7 +979,7 @@ def _run_tick_locked(
         if has_thr and dr.thread not in settled_thrs:
             settled_thrs.add(str(dr.thread))
             actions.append(Action("t3_settle", str(dr.thread), f"settle dead run {dr.run_id} ({dr.category}:{dr.reason})",
-                                  MappingProxyType({"thread": dr.thread, "run_id": dr.run_id, "events": (rev,) if rev else ()})))
+                                  MappingProxyType({"thread": dr.thread, "run_id": dr.run_id, "runner": session_runners.get(str(dr.thread), runner_port.DEFAULT_RUNNER), "events": (rev,) if rev else ()})))
         elif not has_thr and rev is not None:
             actions.append(Action("journal_event", dr.run_id, f"reap {dr.run_id} ({dr.category}:{dr.reason})", MappingProxyType({"event": rev})))
         if dr.action == "park" and dr.repo and dr.ticket is not None and _can_park(cur, dr.repo, dr.ticket, start.PARK_LABEL, live_tks, open_pr_tks):
@@ -1042,7 +1066,7 @@ def _run_tick_locked(
         gen_unk = gen_plan.unknown
         gen_atts = {ev.get("attempt"): ev for ev in gen_plan.attempts if ev.get("event") == "attempt_started" and ev.get("attempt")}
         for req in gen_plan.requests:
-            actions.append(_plan_t3_action(req, gen_atts.get(req.attempt), want_extras.get(req.attempt, {})))
+            actions.append(_plan_runner_action(req, gen_atts.get(req.attempt), want_extras.get(req.attempt, {}), runner_name=_runner_name_for(req)))
             if req.attempt in start_labels:
                 actions.append(start_labels[req.attempt])
 
@@ -1069,10 +1093,27 @@ def _run_tick_locked(
         for act in batch:
             results.append(ActionResult(act, True, "dry-run", (), skipped=True) if dry_run else _execute_action(
                 act, now=eff_now, jstate=jstate, route_state=route_state, in_tick_prov=in_tick_prov,
-                failed_keys=failed_keys, gh=gh_fn, t3=t3_fn, sync_board=board_fn, append_batch=record_batch,
+                failed_keys=failed_keys, gh=gh_fn, runners=eff_runners, session_runners=session_runners,
+                sync_board=board_fn, append_batch=record_batch,
             ))
 
     run_batch(actions)
+    if not dry_run:
+        seen_drain: set[int] = set()
+        for adapter in eff_runners.values():
+            if id(adapter) in seen_drain: continue
+            seen_drain.add(id(adapter))
+            drain = getattr(adapter, "drain_ended", None)
+            if not callable(drain): continue
+            try: ended_items = list(drain() or ())
+            except Exception as exc:
+                record_batch((_norm_row(runner_port.job_ended_event(None, "failed", reason=f"drain_ended: {exc}", runner=adapter.name, ts=eff_now, actor="tick"), now=eff_now),))
+                continue
+            ended_rows: list[dict[str, Any]] = []
+            for item in ended_items:
+                try: ended_rows.append(_norm_row(runner_port.normalize_job_ended(item, default_runner=adapter.name, ts=eff_now, actor="tick"), now=eff_now))
+                except Exception as exc: ended_rows.append(_norm_row(runner_port.job_ended_event(None, "failed", reason=f"bad_job_ended: {exc}", runner=adapter.name, ts=eff_now, actor="tick"), now=eff_now))
+            record_batch(ended_rows)
 
     # Tier 8: ask
     mark_tier("ask")
