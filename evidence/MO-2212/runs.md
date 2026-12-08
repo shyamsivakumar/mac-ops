@@ -14,7 +14,7 @@ old harness present: ['coordinator/overnight', 'coordinator/bin/coordq', 'coordi
 
 Matches expected red signature `old harness present: \['coordinator/overnight'`.
 
-## 2. Green run on branch `mo2212-delete-old-harness` (`58388b7f041849a3557b55255f303a1e956c627e`)
+## 2. Green run on branch `mo2212-delete-old-harness` (`1385601abb78faff63221d452f46fbfeeb6fd682`)
 
 Command:
 ```sh
@@ -28,9 +28,9 @@ old harness present: []
 
 ## 3. Full check receipt (`evidence/MO-2212/check-proof.md`)
 
-- Checked commit: `58388b7f041849a3557b55255f303a1e956c627e` (`Working tree clean when the checks ran: yes`)
-- Run result: `passed` (wall time `107s`, down from `230s` before old-harness deletion)
-- `test isolation`: `207 tests ran (unittest exited 0)`, `gh-usage rows for mac-ops-test 0`, `skips.log lines 0`, isolation tests passed
+- Checked commit: `1385601abb78faff63221d452f46fbfeeb6fd682` (`Working tree clean when the checks ran: yes`)
+- Run result: `passed` (wall time `76s`, down from `230s` before old-harness deletion)
+- `test isolation`: `208 tests ran (unittest exited 0)`, `gh-usage rows for mac-ops-test 0`, `skips.log lines 0`, isolation tests passed
 - `lane selection`: `passed` (`PASS v2-lane-selection`)
 - `installed v2 smoke`: `passed` (`exit 0, 5 v2 smoke checks PASS`)
 - `ruff F,B`: `passed` (`24 findings, all in the baseline`, down from `43`)
@@ -86,8 +86,8 @@ actions=9 failed=0 appended=10 unknown=1 unreadable=0
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `coordinator/bin` | 65 | 26,015 | 23,072 | 0 | 0 | 0 |
 | `coordinator/overnight` (all / code) | 12 (11) | 14,998 (13,433) | 11,825 | 0 | 0 | 0 |
-| `coordinator/v2` | 11 | 5,487 | 4,944 | 11 | 5,487 | 4,944 |
-| `coordinator/tools` (kept tools) | 0 (30 in old tree) | 0 (13,499) | 0 (11,890) | 30 | 13,498 | 11,889 |
-| `tests/` (all `.py`) | 370 | 96,363 | 84,331 | 53 | 16,120 | 13,944 |
-| `tests/` (`test*.py`) | 133 | 45,614 | 39,857 | 26 | 11,536 | 9,955 |
+| `coordinator/v2` | 11 | 5,487 | 4,944 | 11 | 5,491 | 4,946 |
+| `coordinator/tools` (kept tools) | 0 (31 in old tree) | 0 (13,667) | 0 (12,045) | 31 | 13,664 | 12,044 |
+| `tests/` (all `.py`) | 370 | 96,363 | 84,331 | 53 | 16,159 | 13,976 |
+| `tests/` (`test*.py`) | 133 | 45,614 | 39,857 | 26 | 11,575 | 9,987 |
 | `evidence/` (`*.py`, `*.sh`) | 136 | 17,229 | 14,682 | 34 | 4,379 | 3,824 |
