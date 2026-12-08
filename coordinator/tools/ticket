@@ -2260,8 +2260,7 @@ def start_ticket(a, locks):
         refusal = None
         try:
             preview = a.dry_run or a.print_brief
-            check_cells = partial(cell_overlaps, None if preview else locks)
-            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=check_cells,
+            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=None,
                                check_live=partial(live_ticket_thread, locks=locks, preview=preview))
         except (Refuse, claims.Refused) as e:
             refusal = e
