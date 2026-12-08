@@ -624,7 +624,7 @@ def check_lane_selection():
             "body": body + ("\n" + extra_body if extra_body else ""),
         }
 
-    cfg = {"repos": {"a/b": {"key": "AB", "lanes": 1}, "a/c": {"key": "AC", "lanes": 1}}}
+    cfg = {"repos": {"a/b": {"key": "AB"}, "a/c": {"key": "AC"}}}
     res = v2_start.ready({
         "config": cfg,
         "candidates": [

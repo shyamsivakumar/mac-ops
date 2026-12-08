@@ -1021,6 +1021,17 @@ def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], ba
         if rel in state[1]:
             state[1].remove(rel)
     if existing_links:
+        if prev_dir is not None and prev_dir.is_dir():
+            seen_rel = {t.relative_to(home / ".local/bin") for t, _, _ in pre_items}
+            for prev_file in sorted(prev_dir.rglob("*")):
+                if not prev_file.is_file() or prev_file.is_symlink():
+                    continue
+                rel = prev_file.relative_to(prev_dir)
+                if rel in seen_rel:
+                    continue
+                prev_cur = read_regular(prev_file)
+                if prev_cur is not None:
+                    pre_items.append((home / ".local/bin" / rel, prev_cur[0], stat.S_IMODE(prev_cur[1].st_mode)))
         pre = stage_bin_release(home, pre_items)
         state[1].append(pre)
         expose(pre)
@@ -2238,18 +2249,20 @@ def v2_smoke_checks(home: Path) -> list[dict]:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return [{"command": command, "healthy": False, "error": str(exc)}]
     bin_dir = home / ".local/bin"
-    tool_cmds: list[list[str]] = []
-    if (bin_dir / "ticket").exists():
-        tool_cmds.append(["/usr/bin/python3", str(bin_dir / "ticket"), "open", "--help"])
-        tool_cmds.append(["/usr/bin/python3", str(bin_dir / "ticket"), "set", "--help"])
-    if (bin_dir / "alarms.py").exists():
-        tool_cmds.append(["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import alarms; assert hasattr(alarms, 'board_update')", str(bin_dir)])
-    if (bin_dir / "models.py").exists():
-        tool_cmds.append(["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import models; assert callable(models.pi_routes)", str(bin_dir)])
+    tool_cmds: list[list[str]] = [
+        ["/usr/bin/python3", str(bin_dir / "ticket"), "open", "--help"],
+        ["/usr/bin/python3", str(bin_dir / "ticket"), "set", "--help"],
+        ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import alarms; assert callable(alarms.board_update)", str(bin_dir)],
+        ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import models; assert callable(models.pi_routes)", str(bin_dir)],
+    ]
+    gh_bin = bin_dir / "gh"
+    if gh_bin.is_symlink() or gh_bin.exists():
+        tool_cmds.append([str(gh_bin), "--version"])
+    smoke_env = {**os.environ, "HOME": str(home), "COORDINATOR_GH_VIA": "gateway"}
     for cmd in tool_cmds:
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
-                                 env={**os.environ, "HOME": str(home)}, cwd=home)
+                                 env=smoke_env, cwd=home)
             results.append({"command": cmd, "healthy": res.returncode == 0,
                             "returncode": res.returncode, "error": res.stderr.strip()})
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -2578,8 +2591,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--v2", action="store_true",
-        default=os.environ.get(V2_FLAG, "").strip().lower() in V2_FLAG_ON,
-        help="Install, inspect, or verify Harness v2 (loads only dev.coordinator.v2.tick and retires old jobs)",
+        default=True,
+        help="Install, inspect, or verify Harness v2 (default; loads only dev.coordinator.v2.tick and retires old jobs)",
     )
     parser.add_argument("--revive-disabled", metavar="LABEL", help="Enable one disabled coordinator job during install")
     parser.add_argument("--no-smoke", action="store_true", help="status only: skip the smoke checks")

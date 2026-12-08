@@ -1361,5 +1361,44 @@ class V2ToolsAndRetiredLinksTests(unittest.TestCase):
                 self.assertIn(bin_dir / "gh", wanted_bin)
                 self.assertEqual(install_coordinator.retired_bin_links(home, wanted_bin), [])
 
+    def test_migration_preserves_retired_links_until_second_install_and_missing_tool_fails_smoke(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-mig-") as td:
+            home = Path(td).resolve()
+            old_rel = home / install_coordinator.BIN_RELEASES / "releases/20261206-000000-old"
+            old_rel.mkdir(parents=True)
+            bin_dir = home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            for name in ("coordq", "overnight"):
+                (old_rel / name).write_text("#!/bin/sh\necho old\n")
+                (old_rel / name).chmod(0o755)
+                (bin_dir / name).symlink_to(f"../lib/coordinator/current/{name}")
+            (home / install_coordinator.BIN_RELEASES / "current").symlink_to("releases/20261206-000000-old")
+            # One wanted tool is a legacy regular file -> triggers atomic migration pass.
+            (bin_dir / "ticket").write_text("#!/bin/sh\necho legacy-regular\n")
+            (bin_dir / "ticket").chmod(0o755)
+
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                out1 = io.StringIO()
+                with contextlib.redirect_stdout(out1):
+                    install_coordinator.install_v2(ROOT, False, home)
+            self.assertIn("Migrated ~/.local/bin", out1.getvalue())
+            dangling_after_mig = [e.name for e in bin_dir.iterdir() if e.is_symlink() and not e.exists()]
+            self.assertEqual(dangling_after_mig, [], f"migration left dangling links: {dangling_after_mig}")
+
+            # Second install completes cutover and removes retired links.
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "legacy_bin_readers", return_value=[]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home)
+            self.assertFalse((bin_dir / "coordq").is_symlink())
+            self.assertFalse((bin_dir / "overnight").is_symlink())
+            self.assertEqual([e.name for e in bin_dir.iterdir() if e.is_symlink() and not e.exists()], [])
+
+            # Missing/dangling kept tool MUST fail v2_smoke_checks (never silently pass).
+            (bin_dir / "ticket").unlink()
+            checks = install_coordinator.v2_smoke_checks(home)
+            self.assertFalse(all(c["healthy"] for c in checks), checks)
+
 if __name__ == "__main__":
     unittest.main()
