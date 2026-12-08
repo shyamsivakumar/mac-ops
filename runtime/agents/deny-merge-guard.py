@@ -39,6 +39,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -103,7 +104,7 @@ MAX_NESTING = 4
 ASCEND_ROOTS = ["~/Code/slash-eureka"]
 SECRET_DIRS = ["~/.ssh"]
 SECRET_FILE_RE = "(?:^|/)\\.(?:env(?:\\.[\\w.-]+)?|netrc|npmrc|pypirc)$|(?:^|/)auth\\.json$|(?:^|/)id_(?:rsa|dsa|ed25519|ecdsa)(?:\\.[\\w-]+)*$|(?:^|/)[\\w.-]+\\.(?:pem|key)$|(?:^|/)credentials(?:\\.json)?$|(?:^|/)(?:[\\w.-]*[._-])?tokens?(?:\\.[\\w-]+)*\\.(?:json|txt|ya?ml)$|(?:^|/)\\.ssh(?:/|$)"
-FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny"}
+FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny", "gh_pr_cli": "deny"}
 ASCEND_REASON = "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval"
 SECRET_REASON = "commands on secret files (.env, auth.json, keys, tokens, ~/.ssh) are denied"
 CLOUD_REASON = "printing secret values with gcloud or heroku needs the owner's approval"
@@ -130,6 +131,15 @@ SYSCTL_BIN = "/usr/sbin/sysctl"
 M1_CHIP_RE = re.compile(r"Apple M1(?: (?:Pro|Max|Ultra))?")
 IOS_DEST_RE = re.compile(r"\bios\b|iphone", re.I)
 IOS_MCP_TOOL_RE = re.compile(r"xcodebuildmcp", re.I)
+GH_PR_CLI_REASON = "PR MCP tools are active in this session; use pull_request_read, pull_request_list, pull_request_create, pull_request_update, pull_request_respond, pull_request_review, pull_request_merge, ci_logs, or ci_rerun instead of gh pr or gh run"
+PR_MCP_ENV = "MAC_OPS_PR_MCP_TOOLS"
+T3_MCP_ENVS = ("T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_NODE", "T3_ACP_MCP_ENTRYPOINT", "T3_MCP_ENDPOINT")
+PR_MCP_TOOL_RE = re.compile(r"(?:^|__|_|-)(?:pull_request_(?:read|list|create|update|respond|review|merge)|ci_(?:logs|rerun))$", re.I)
+EXEC_TOOL_RE = re.compile(r"^(?:exec|mcp__.*executor.*)$", re.I)
+EXEC_CALL_RE = re.compile(r"\b(?:exec_command|bash|shell|spawn|spawnSync|execFile|execFileSync|execSync|exec)\b")
+EXEC_LEX_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|`([^`]*)`|\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'")
+EXEC_GH_PR_RE = re.compile(r"\bgh\s+(?:-[^\n;|&`'\"()]*\s+)*(?:pr|run|co)\b")
+JS_ESCAPES = {"n": "\n", "r": "\n", "t": "\t", '"': '"', "'": "'", "`": "`", "\\": "\\"}
 XCRUN_FLAG_1 = {"-v", "--verbose", "-l", "--log", "-r", "--run", "-n", "--no-cache", "-k", "--kill-cache"}
 XCRUN_FLAG_2 = {"--sdk", "--toolchain"}
 JS_RUNNERS = {"npx", "bunx", "pnpm", "yarn", "npm"}
@@ -353,13 +363,48 @@ def gh_repo_personal(words, here):
     return personal_url("https://" + ("github.com/" if owner_first else "") + value) is True
 
 
-def gh_findings(words, here):
+def in_t3_worktree(path):
+    expanded = os.path.expanduser(str(path)) if path else ""
+    return bool(expanded) and any("/.t3/worktrees/" in p.replace("\\", "/").rstrip("/") + "/" for p in (os.path.abspath(expanded), os.path.realpath(expanded)))
+
+
+def _names(items):
+    return [x.get("name") if isinstance(x, dict) else x for x in items] if isinstance(items, list) else None
+
+
+def pr_mcp_active(payload, cwd, project_dir):
+    raw_env = os.environ.get(PR_MCP_ENV)
+    if raw_env:
+        return False if raw_env.strip().lower() in {"0", "false", "no", "off"} else True
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("pr_mcp_active") is not None:
+        return payload["pr_mcp_active"] if isinstance(payload["pr_mcp_active"], bool) else True
+    for key in ("mcp_tools", "available_tools", "tools"):
+        if payload.get(key) is not None:
+            names = _names(payload[key])
+            if names is None or any(not isinstance(n, str) for n in names) or any(PR_MCP_TOOL_RE.search(n) for n in names):
+                return True
+    if payload.get("mcp_servers") is not None:
+        srv = payload["mcp_servers"]
+        names = list(srv.keys()) if isinstance(srv, dict) else _names(srv)
+        if names is None or any(not isinstance(n, str) for n in names) or any(re.sub(r"[_-]", "", n).lower() == "t3code" for n in names):
+            return True
+    is_pi = os.environ.get("MAC_OPS_DENY_RUNTIME") == "pi"
+    if any(in_t3_worktree(d) for d in [cwd or os.getcwd()] + ([project_dir] if project_dir and not is_pi else [])):
+        return True
+    return True if (not is_pi and not os.environ.get("COORDINATOR_TEST_ISOLATION_DIR") and any(os.environ.get(k) for k in T3_MCP_ENVS) and os.path.isdir(os.path.expanduser("~/.t3"))) else None
+
+
+def gh_findings(words, here, pr_mcp=False):
     action = gh_action(words)
+    active = pr_mcp if isinstance(pr_mcp, bool) else in_t3_worktree(here)
+    found = [("gh_pr_cli", GH_PR_CLI_REASON)] if active and action[:1] in (["pr"], ["run"], ["co"]) else []
     if action == ["pr", "merge"]:
-        return [] if gh_repo_personal(words, here) else [("merge", MERGE_REASON)]
+        return found + ([] if gh_repo_personal(words, here) else [("merge", MERGE_REASON)])
     if action in (["repo", "delete"], ["release", "delete"]):
-        return [("remote_delete", DELETE_REASON)]
-    return []
+        return found + [("remote_delete", DELETE_REASON)]
+    return found
 
 
 def delete_method(words):
@@ -767,7 +812,7 @@ def ios_findings(words):
     return [("ios_on_m4", IOS_ON_M4_REASON)] if is_ios_command(words) and not is_m1_host() else []
 
 
-def command_findings(commands, cwd, ascend_session):
+def command_findings(commands, cwd, ascend_session, pr_mcp=False):
     """Every (family, reason) the commands trigger; a `cd` moves the directory later commands run in."""
     here = cwd or os.getcwd()
     found = []
@@ -780,7 +825,7 @@ def command_findings(commands, cwd, ascend_session):
         found += ios_findings(words)
         found += sleep_findings(words)
         if name == "gh":
-            found += gh_findings(words, here)
+            found += gh_findings(words, here, pr_mcp=pr_mcp)
         elif name in CLOUD_CLIS:
             found += cloud_findings(name, words)
         elif name == "git":
@@ -797,10 +842,52 @@ def command_findings(commands, cwd, ascend_session):
     return found
 
 
-def decide(command, cwd, project_dir, permission_mode):
+def decide(command, cwd, project_dir, permission_mode, pr_mcp=False):
     ascend_session = bool(project_dir) and in_ascend(project_dir)
-    found = command_findings(list(real_commands(command)), cwd, ascend_session)
+    found = command_findings(list(real_commands(command)), cwd, ascend_session, pr_mcp=pr_mcp)
     return conclude(found, command, cwd, permission_mode)
+
+
+def exec_commands(tool_input):
+    direct = []
+    for val in (tool_input.get("command"), tool_input.get("cmd")):
+        if isinstance(val, str):
+            direct.append((val, True))
+        elif isinstance(val, list) and all(isinstance(x, str) for x in val):
+            direct.append((" ".join(shlex.quote(x) for x in val), True))
+        elif val is not None:
+            return [], True
+    if direct:
+        return direct, False
+    cmds, fail_closed = [], False
+    for script in (tool_input.get("input"), tool_input.get("code"), tool_input.get("script")):
+        if script is not None and not isinstance(script, str):
+            fail_closed = True
+        elif script and EXEC_CALL_RE.search(script):
+            raws = [next((g for g in m.groups() if g is not None), None) for m in EXEC_LEX_RE.finditer(script)]
+            lits = [re.sub(r"\$\{\s*[\"']([\w-]+)[\"']\s*\}", r"\1", re.sub(r'\\(["\'`\\nrt])', lambda x: JS_ESCAPES[x.group(1)], r)) for r in raws if r is not None]
+            cmds.extend((lit, False) for lit in lits if lit)
+            toks = [t.strip() for t in lits if t.strip()]
+            split_gh = any(os.path.basename(toks[i]) == "gh" and gh_action(["gh"] + [w for t in toks[i + 1 : i + 6] for w in t.split()])[:1] in (["pr"], ["run"], ["co"]) for i in range(len(toks)))
+            fail_closed = fail_closed or split_gh or bool(EXEC_GH_PR_RE.search(EXEC_LEX_RE.sub(" ", script)))
+    return cmds, fail_closed
+
+
+def decide_exec(tool_name, tool_input, cwd, project_dir, permission_mode, pr_mcp):
+    cmds, fail_closed = exec_commands(tool_input)
+    ascend_session = bool(project_dir) and in_ascend(project_dir)
+    guarded = COMMAND_NAMES | CLOUD_CLIS | DELETE_TOOLS | DIRECTORY_CHANGERS
+    found = [("gh_pr_cli", GH_PR_CLI_REASON)] if pr_mcp and fail_closed else []
+    for text, is_direct in cmds:
+        parsed = list(real_commands(text))
+        if not is_direct:
+            parsed = [w for w in parsed if os.path.basename(w[0]) in guarded]
+        if parsed:
+            found += command_findings(parsed, cwd, ascend_session, pr_mcp=pr_mcp)
+    outcome = conclude(found, cmds[0][0] if cmds else tool_name, cwd, permission_mode)
+    if outcome:
+        outcome["target"] = tool_name
+    return outcome
 
 
 def glob_base(pattern):
@@ -911,14 +998,18 @@ def main():
     if tool_name == "ProgramName":
         print(program(str(tool_input.get("command") or "")))
         return 0
-    if tool_name != "Bash" and tool_name not in PATH_TOOLS and not IOS_MCP_TOOL_RE.search(tool_name):
+    is_exec = bool(EXEC_TOOL_RE.search(tool_name))
+    if tool_name != "Bash" and not is_exec and tool_name not in PATH_TOOLS and not IOS_MCP_TOOL_RE.search(tool_name):
         return 0
-    command = str(tool_input.get("command") or "") if tool_name == "Bash" else tool_label(tool_name, tool_input)
+    command = str(tool_input.get("command") or "") if tool_name == "Bash" else (json.dumps(tool_input) if is_exec else tool_label(tool_name, tool_input))
     try:
         project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
         mode = payload.get("permission_mode")
+        pr_mcp = pr_mcp_active(payload, payload.get("cwd"), project_dir) if (tool_name == "Bash" or is_exec) else False
         if tool_name == "Bash":
-            outcome = decide(command, payload.get("cwd"), project_dir, mode)
+            outcome = decide(command, payload.get("cwd"), project_dir, mode, pr_mcp=pr_mcp)
+        elif is_exec:
+            outcome = decide_exec(tool_name, tool_input, payload.get("cwd"), project_dir, mode, pr_mcp)
         else:
             outcome = decide_tool(tool_name, tool_input, payload.get("cwd"), project_dir, mode)
     except Exception:
