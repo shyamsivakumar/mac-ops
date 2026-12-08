@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import install_coordinator  # noqa: E402
-from coordinator.v2 import gate, journal, land  # noqa: E402
+from coordinator.v2 import gate, journal, land, replay  # noqa: E402
 
 V2_DIR = ROOT / "coordinator" / "v2"
 JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-2026-12.jsonl"
@@ -277,7 +277,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
     def test_runtime_tree_line_count_is_measured(self) -> None:
         v2_files, v2_raw, v2_code = _count_python_lines(V2_DIR)
         tools_files, _, tools_code = _count_python_lines(ROOT / "coordinator/tools")
-        self.assertEqual(v2_files, 13)
+        self.assertEqual(v2_files, 14)
         self.assertGreater(v2_raw, 0)
         self.assertFalse((ROOT / "coordinator/bin").exists())
         self.assertFalse((ROOT / "coordinator/overnight").exists())
@@ -1451,6 +1451,85 @@ class V2StatusLineTests(unittest.TestCase):
         plan = install_coordinator.tools_plan(ROOT, Path("/tmp/home"))
         hits = [mode for src, dst, mode in plan if src.name == "status_line.py" and dst.name == "status_line.py"]
         self.assertEqual(hits, [0o755])
+
+
+class V2ReplayGateTests(unittest.TestCase):
+    SCENARIO_DIR = ROOT / "coordinator" / "replay" / "scenarios" / "gate-pass-flip"
+    SCRIPT = ROOT / "scripts" / "replay_gate"
+
+    def test_replay_gate_passes_and_catches_mutation_and_repeatability(self) -> None:
+        ok_proc = subprocess.run(
+            ["/usr/bin/python3", str(self.SCRIPT), "--scenario", str(self.SCENARIO_DIR), "--repeat-check", "--json"],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+        ok_payload = json.loads(ok_proc.stdout)
+        self.assertTrue(ok_payload["ok"])
+        self.assertEqual(len(ok_payload["results"]), 1)
+        res0 = ok_payload["results"][0]
+        self.assertTrue(res0["ok"])
+        self.assertTrue(res0["repeat_ok"])
+        pr_key = "shyamsivakumar/mac-ops#2196@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        self.assertEqual(res0["pr_decisions"][pr_key]["gate"], "PASS")
+        self.assertEqual(res0["pr_decisions"][pr_key]["land"], "merge")
+
+        mut_proc = subprocess.run(
+            ["/usr/bin/python3", str(self.SCRIPT), "--scenario", str(self.SCENARIO_DIR), "--mutate", "gate-pass-flip", "--json"],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(mut_proc.returncode, 1, mut_proc.stdout)
+        mut_payload = json.loads(mut_proc.stdout)
+        self.assertFalse(mut_payload["ok"])
+        self.assertFalse(mut_payload["results"][0]["ok"])
+        self.assertEqual(mut_payload["results"][0]["diffs"][0]["field"], "gate")
+        self.assertEqual(mut_payload["results"][0]["diffs"][0]["actual"], "FAIL")
+
+        lines = (self.SCENARIO_DIR / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(replay.check_repeatability(lines))
+        dump1 = json.dumps(replay.replay_events(lines), sort_keys=True)
+        dump2 = json.dumps(replay.replay_events(lines), sort_keys=True)
+        self.assertEqual(dump1, dump2)
+
+        with self.assertRaises(ValueError):
+            replay.replay_events(lines, mutate="nonexistent-mutation")
+        bad_mut = subprocess.run(
+            ["/usr/bin/python3", str(self.SCRIPT), "--mutate", "nonexistent-mutation"],
+            cwd=ROOT, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(bad_mut.returncode, 1)
+
+    def test_replay_gate_fails_closed_on_unlisted_diff_and_must_not_in_temp_scenario(self) -> None:
+        journal_lines = (self.SCENARIO_DIR / "journal.jsonl").read_text(encoding="utf-8")
+        pr_key = "shyamsivakumar/mac-ops#2196@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory(prefix="mac-ops-replay-diff-") as td:
+            sc = Path(td) / "unlisted-diff"
+            sc.mkdir()
+            (sc / "journal.jsonl").write_text(journal_lines, encoding="utf-8")
+            (sc / "expect.json").write_text(
+                json.dumps({"expected_decisions": {pr_key: {"gate": "FAIL", "land": "merge"}}}),
+                encoding="utf-8",
+            )
+            checked = replay.check_scenario(sc)
+            self.assertFalse(checked["ok"])
+            self.assertEqual(len(checked["diffs"]), 1)
+            proc = subprocess.run(
+                ["/usr/bin/python3", str(self.SCRIPT), "--scenario", str(sc)],
+                cwd=ROOT, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 1)
+
+            (sc / "expect.json").write_text(
+                json.dumps({
+                    "expected_decisions": {pr_key: {"gate": "FAIL", "land": "merge"}},
+                    "allowed_diffs": [f"{pr_key}.gate"],
+                    "must_not": {pr_key: {"land": "merge"}},
+                }),
+                encoding="utf-8",
+            )
+            must_not_res = replay.check_scenario(sc)
+            self.assertFalse(must_not_res["ok"])
+            self.assertEqual(must_not_res["diffs"], [])
+            self.assertEqual(len(must_not_res["must_not_hits"]), 1)
 
 
 if __name__ == "__main__":
