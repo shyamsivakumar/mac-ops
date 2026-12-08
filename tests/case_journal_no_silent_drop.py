@@ -7,7 +7,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from coordinator.bin import journal
+from coordinator.tools import journal
 
 
 class JournalSpoolTest(unittest.TestCase):

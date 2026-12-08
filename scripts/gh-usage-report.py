@@ -2,7 +2,7 @@
 """Report the GitHub core calls per caller per hour.
 
 Every coordinator caller writes one JSON line per GitHub call to the shared
-usage log through `coordinator/bin/gh_gateway.py`. This reads that log and
+usage log through `coordinator/tools/gh_gateway.py`. This reads that log and
 prints the count per caller per hour, so the measurement in
 `evidence/MO-1088/api-usage.md` can be repeated after a change.
 

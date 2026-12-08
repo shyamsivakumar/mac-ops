@@ -33,7 +33,7 @@ BOOTSTRAP_FILES = {".agents/legacy-instructions.md"}
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
 # The GitHub call path is the coordinator's, so a commit lookup is counted
 # in the same usage log as every other caller's.
-_GATEWAY = Path(__file__).resolve().parents[2] / "coordinator" / "bin"
+_GATEWAY = Path(__file__).resolve().parents[2] / "coordinator" / "tools"
 if str(_GATEWAY) not in sys.path:
     sys.path.insert(0, str(_GATEWAY))
 import gh_gateway  # noqa: E402

@@ -213,7 +213,7 @@ def cmd_pick(args):
 
 
 def alarms_module():
-    for folder in (HERE.parent.parent / "overnight", Path.home() / ".local/bin"):
+    for folder in (HERE.parent.parent / "tools", Path.home() / ".local/bin"):
         if (folder / "alarms.py").is_file():
             sys.path.insert(0, str(folder))
             import alarms
@@ -462,7 +462,7 @@ def file_lessons(lessons, *, ledger_path=None, opener=None, dry_run=False, repo_
             title = f"{' '.join(_scrub(item.get('title') or lid).split())[:110]} [{lid}]"
             ev_s = ", ".join(" ".join(str(x).split()) for x in (item.get("evidence") or ())[:5]) or "none"
             enf, cat = " ".join(str(item.get("enforcement") or "test").split()), " ".join(str(item.get("category") or "incident").split())
-            body = f"## Goal and why\nDaily trace lesson ({item.get('day') or ''}): {' '.join(_scrub(item.get('summary') or lid).split())}\n\n## Context\n`{lid}` ({cat}, {enf}); evidence: {ev_s}\n\n## Scope and non-goals\nIn: `coordinator/bin/`, `tests/test_enforce_{slug}.py`. Out: AGENT-RULES.md, secrets.\n\n## Design fit\nDeterministic {enf} check.\n\n## Blocked by\nNone.\n\n## Acceptance and proof\n- Regression check catches `{lid}`.\n\n## Empirical proof\nBe empirical. Prove it empirically.\n- `python3 -m unittest tests.test_enforce_{slug}` is red on origin/main and green on head.\n\nProof command:\n```\npython3 -m unittest tests.test_enforce_{slug}\n```\nExpected red signature: (No module named|ModuleNotFoundError|AssertionError)\n\n## CI\n`python3 scripts/mac_ops_fast_check.py --quick`\n\n## Must not cause\n- Duplicate tickets\n\n## Data/secrets and stop conditions\nNo secrets.\n\n## Failure behavior\nFail closed.\n\n## Rollback\nRevert PR.\n\n## Gate\nSol.\n\n## Finish\nRefs #ISSUE, Builder check: PASS <head>.\n"
+            body = f"## Goal and why\nDaily trace lesson ({item.get('day') or ''}): {' '.join(_scrub(item.get('summary') or lid).split())}\n\n## Context\n`{lid}` ({cat}, {enf}); evidence: {ev_s}\n\n## Scope and non-goals\nIn: `coordinator/v2/`, `tests/test_enforce_{slug}.py`. Out: AGENT-RULES.md, secrets.\n\n## Design fit\nDeterministic {enf} check.\n\n## Blocked by\nNone.\n\n## Acceptance and proof\n- Regression check catches `{lid}`.\n\n## Empirical proof\nBe empirical. Prove it empirically.\n- `python3 -m unittest tests.test_enforce_{slug}` is red on origin/main and green on head.\n\nProof command:\n```\npython3 -m unittest tests.test_enforce_{slug}\n```\nExpected red signature: (No module named|ModuleNotFoundError|AssertionError)\n\n## CI\n`python3 scripts/mac_ops_fast_check.py --quick`\n\n## Must not cause\n- Duplicate tickets\n\n## Data/secrets and stop conditions\nNo secrets.\n\n## Failure behavior\nFail closed.\n\n## Rollback\nRevert PR.\n\n## Gate\nSol.\n\n## Finish\nRefs #ISSUE, Builder check: PASS <head>.\n"
             if dry_run: filed.append(f"dry-run:{lid}"); seen.add(lid); continue
             existing = None
             if opener is None:

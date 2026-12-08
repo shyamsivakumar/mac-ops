@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_journal():
-    loader = SourceFileLoader("journal_under_test", str(ROOT / "coordinator/bin/journal.py"))
+    loader = SourceFileLoader("journal_under_test", str(ROOT / "coordinator/tools/journal.py"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
@@ -108,7 +108,7 @@ class ValidExperimentsTest(unittest.TestCase):
         import sys
         with tempfile.TemporaryDirectory() as tmp:
             jpath = Path(tmp) / "journal.jsonl"
-            with mock.patch.object(sys, "path", [str(ROOT / "coordinator/bin"), *sys.path]), \
+            with mock.patch.object(sys, "path", [str(ROOT / "coordinator/tools"), *sys.path]), \
                     mock.patch.dict(os.environ, {"COORD_JOURNAL_PATH": str(jpath), "COORD_JOURNAL_DIR": tmp}):
                 self.journal.emit("job_ended", "legacy", job_id="job-1", head="a" * 40, outcome="finished")
                 rows = [row for row in self.journal.recent_rows() if row["event"] == "job_ended"]

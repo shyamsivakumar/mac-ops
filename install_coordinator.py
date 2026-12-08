@@ -168,7 +168,8 @@ ARCHIVE_README = (
 )
 # The pi coordinator's own files: guard extension, sandbox profile, settings,
 # phone relay note and launchers.
-PI_BIN_FILES = ("coord-pi", "coord-ask", "coord-phone", "coord-tick", "kpane", "kshow")
+PI_BIN_FILES = ("coord-pi", "coord-ask", "coord-phone", "kpane", "kshow")
+TOOLS_DIR = "coordinator/tools"
 PI_FILES = (
     ("extensions/coordinator.ts", ".pi/agent-coordinator/extensions/coordinator.ts"),
     ("coordinator.sb", ".pi/agent-coordinator/coordinator.sb"),
@@ -235,15 +236,52 @@ V2_RETIRED_JOBS: tuple[str, ...] = (
 )
 
 
+def tools_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
+    """Return the kept CLI tools, worktree scanner, and pi helpers installed into ~/.local/bin."""
+    root = checkout / "coordinator"
+    tools_root = checkout / TOOLS_DIR
+    items: list[tuple[Path, Path, int]] = []
+    if tools_root.is_dir():
+        items += [
+            (source, home / ".local/bin" / source.relative_to(tools_root),
+             0o755 if os.access(source, os.X_OK) else 0o644)
+            for source in sorted(tools_root.rglob("*"))
+            if source.is_file() and "__pycache__" not in source.parts
+            and source.suffix != ".pyc"
+        ]
+    scan = checkout / WORKTREE_SCAN_DIR / "scan.sh"
+    if scan.is_file():
+        items.append((scan, home / ".local/bin/worktree-scan", 0o755))
+    pi_bin = root / "pi/bin"
+    for name in PI_BIN_FILES:
+        src = pi_bin / name
+        if src.is_file():
+            items.append((src, home / ".local/bin" / name, 0o755))
+    return items
+
+
+def retired_bin_links(home: Path, wanted_bin: set[Path]) -> list[Path]:
+    """Return ~/.local/bin symlinks into the coordinator release that are no longer wanted."""
+    bin_root = home / ".local/bin"
+    if not bin_root.is_dir():
+        return []
+    prefix = "../lib/coordinator/current/"
+    retired: list[Path] = []
+    for entry in sorted(bin_root.iterdir()):
+        if not entry.is_symlink() or entry in wanted_bin:
+            continue
+        try:
+            raw = os.readlink(entry)
+        except OSError:
+            continue
+        if raw.startswith(prefix):
+            retired.append(entry)
+    return retired
+
+
 def plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
     root = checkout / "coordinator"
-    items = [
-        (source, home / ".local/bin" / source.relative_to(root / "bin"),
-         0o755 if os.access(source, os.X_OK) else 0o644)
-        for source in sorted((root / "bin").rglob("*"))
-        if source.is_file() and "__pycache__" not in source.parts
-        and source.suffix != ".pyc"
-    ]
+    items = tools_plan(checkout, home)
     items += [
         (root / "config" / name, home / ".coordinator" / name, 0o644)
         for name in CONFIG_FILES
@@ -251,26 +289,7 @@ def plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
         or not (home / ".coordinator" / name).exists()
     ]
     items.append((root / "models.json", home / ".coordinator/models.json", 0o644))
-    overnight = root / "overnight"
-    items.append((overnight / "overnight", home / ".local/bin/overnight", 0o755))
-    items += [
-        (source, home / ".local/bin" / source.name, 0o755)
-        for source in sorted(overnight.glob("*.py"))
-        if source.is_file()
-    ]
-    selftest_proof = checkout / SELFTEST_PROOF_PATH
-    if not (overnight / "selftest.py").is_file() and selftest_proof.is_file():
-        items.append((selftest_proof, home / ".local/bin/selftest.py", 0o755))
-    for legacy_name, proof_rel in SELFTEST_HELPER_PROOFS:
-        proof_path = checkout / proof_rel
-        if not (overnight / legacy_name).is_file() and proof_path.is_file():
-            items.append((proof_path, home / ".local/bin" / proof_path.name, 0o755))
-    items.append((checkout / WORKTREE_SCAN_DIR / "scan.sh", home / ".local/bin/worktree-scan", 0o755))
     pi_root = root / "pi"
-    items += [
-        (pi_root / "bin" / name, home / ".local/bin" / name, 0o755)
-        for name in PI_BIN_FILES
-    ]
     items += [
         (pi_root / relative, home / live, 0o644) for relative, live in PI_FILES
     ]
@@ -409,7 +428,7 @@ def archive_model_lists(home: Path) -> list[Path]:
 
 
 def checkout_pi_models(checkout: Path) -> tuple[dict[str, list[str]], dict[str, str]]:
-    source = checkout / "coordinator/bin/models.py"
+    source = checkout / "coordinator/tools/models.py"
     spec = importlib.util.spec_from_file_location("checkout_models", source)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot load coordinator models from {source}")
@@ -1002,6 +1021,17 @@ def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], ba
         if rel in state[1]:
             state[1].remove(rel)
     if existing_links:
+        if prev_dir is not None and prev_dir.is_dir():
+            seen_rel = {t.relative_to(home / ".local/bin") for t, _, _ in pre_items}
+            for prev_file in sorted(prev_dir.rglob("*")):
+                if not prev_file.is_file() or prev_file.is_symlink():
+                    continue
+                rel = prev_file.relative_to(prev_dir)
+                if rel in seen_rel:
+                    continue
+                prev_cur = read_regular(prev_file)
+                if prev_cur is not None:
+                    pre_items.append((home / ".local/bin" / rel, prev_cur[0], stat.S_IMODE(prev_cur[1].st_mode)))
         pre = stage_bin_release(home, pre_items)
         state[1].append(pre)
         expose(pre)
@@ -1147,8 +1177,7 @@ def smoke_checks(home: Path) -> list[dict]:
     results = []
     # `alarms.py` is the command the coordinator panel runs when Shyam
     # answers an alarm, so the install checks that it runs.
-    for name, argument in (("coordq", "status"), ("ticket", "--help"),
-                           ("overnight", "--help"), ("alarms.py", "--help")):
+    for name, argument in (("ticket", "--help"), ("alarms.py", "--help")):
         command = ["/opt/homebrew/bin/python3", str(home / ".local/bin" / name), argument]
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=30,
@@ -1658,7 +1687,7 @@ def verify(checkout: Path, home: Path | None = None, coordinator: Path | None = 
               "jobs_bad": jobs_bad, "jobs_error": jobs_error,
               "differ": differ, "kept_local": sorted(str(t) for t in kept), "coordinator_session": live}
     try:
-        sys.path.insert(0, str(checkout / "coordinator/bin"))
+        sys.path.insert(0, str(checkout / "coordinator/tools"))
         import journal
         journal.emit("install_verified", "install_coordinator", main_sha=main_sha, installed_sha=installed,
                      match=matched, differ=len(differ), session_behind=live["behind"],
@@ -1797,6 +1826,7 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
     rules = root / "config/AGENT-RULES.md"
     if rules.is_file():
         items.append((rules, home / ".coordinator/AGENT-RULES.md", 0o644))
+    items += tools_plan(checkout, home)
     return items
 
 
@@ -1822,9 +1852,37 @@ def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL) -> list[tu
     return [(plistlib.dumps(payload, fmt=plistlib.FMT_XML), home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")]
 
 
-def v2_changes(checkout: Path, home: Path, *, interval: int = V2_TICK_INTERVAL) -> list[tuple[Path, bytes, int]]:
+def _gh_shim_or_existing(checkout: Path, home: Path) -> tuple[Path, bytes, int] | None:
+    shim = shim_item(checkout, home, os.environ.get("PATH", ""))
+    if shim is not None:
+        return shim
+    target = home / ".local/bin/gh"
+    if target.is_symlink():
+        try:
+            raw = os.readlink(target)
+        except OSError:
+            return None
+        if raw == bin_link_target(target, home):
+            cur = read_regular(target, home)
+            if cur is not None:
+                return target, cur[0], stat.S_IMODE(cur[1].st_mode)
+    return None
+
+
+def v2_changes(
+    checkout: Path,
+    home: Path,
+    *,
+    interval: int = V2_TICK_INTERVAL,
+    out_wanted: list[tuple[Path, bytes, int]] | None = None,
+) -> list[tuple[Path, bytes, int]]:
     wanted = [(target, src.read_bytes(), mode) for src, target, mode in v2_plan(checkout, home)]
     wanted += [(target, data, 0o644) for data, target in render_v2_plists(home, interval=interval)]
+    shim = _gh_shim_or_existing(checkout, home)
+    if shim is not None:
+        wanted.append(shim)
+    if out_wanted is not None:
+        out_wanted.extend(wanted)
     pending = []
     for target, data, mode in wanted:
         current = read_regular(target, home)
@@ -2044,6 +2102,8 @@ def _rollback_v2_handoff(
     *,
     v2_mutations: set[str] | None = None,
     v2_plist: Path | None = None,
+    bin_state: list | None = None,
+    removed_bin_links: list[tuple[Path, str]] | None = None,
     timeout: float = 5.0,
 ) -> list[str]:
     errors: list[str] = []
@@ -2057,11 +2117,30 @@ def _rollback_v2_handoff(
         if not released or _job_loaded_state(V2_TICK_JOB) is not False:
             errors.append(f"could not unload {V2_TICK_JOB}")
             v2_still_loaded = True
+    if bin_state and bin_state[0] and bin_state[2]:
+        try:
+            atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
+        except (OSError, ValueError) as exc:
+            errors.append(f"current restore: {exc}")
+    for link_path, raw_dest in reversed(removed_bin_links or ()):
+        try:
+            atomic_symlink(link_path, raw_dest, allow_link="*")
+        except (OSError, ValueError) as exc:
+            errors.append(f"restore {link_path}: {exc}")
     if backups is not None:
         try:
-            restore_files(backups)
+            restore_files(backups, home)
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(str(exc))
+    if bin_state and not bin_state[0] and bin_state[2]:
+        try:
+            with safe_parent(home / BIN_RELEASES / "current", allow_link="*") as p:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink("current", dir_fd=p)
+        except (OSError, ValueError) as exc:
+            errors.append(f"current unlink: {exc}")
+    for rel_path in (bin_state[1] if bin_state else ()):
+        shutil.rmtree(rel_path, ignore_errors=True)
     if live and ("reload_attempted" in muts or "reloaded" in muts):
         plist_path = v2_plist or (home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")
         if not plist_path.is_file():
@@ -2166,9 +2245,29 @@ def v2_smoke_checks(home: Path) -> list[dict]:
                     healthy = False
                 if not healthy:
                     error = "v2 tick --dry-run --json must report all 10 tiers"
-            return [{"command": command, "healthy": healthy, "returncode": result.returncode, "error": error}]
+            results = [{"command": command, "healthy": healthy, "returncode": result.returncode, "error": error}]
         except (OSError, subprocess.TimeoutExpired) as exc:
             return [{"command": command, "healthy": False, "error": str(exc)}]
+    bin_dir = home / ".local/bin"
+    tool_cmds: list[list[str]] = [
+        ["/usr/bin/python3", str(bin_dir / "ticket"), "open", "--help"],
+        ["/usr/bin/python3", str(bin_dir / "ticket"), "set", "--help"],
+        ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import alarms; assert callable(alarms.board_update)", str(bin_dir)],
+        ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import models; assert callable(models.pi_routes)", str(bin_dir)],
+    ]
+    gh_bin = bin_dir / "gh"
+    if gh_bin.is_symlink() or gh_bin.exists():
+        tool_cmds.append([str(gh_bin), "--version"])
+    smoke_env = {**os.environ, "HOME": str(home), "COORDINATOR_GH_VIA": "gateway"}
+    for cmd in tool_cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                                 env=smoke_env, cwd=home)
+            results.append({"command": cmd, "healthy": res.returncode == 0,
+                            "returncode": res.returncode, "error": res.stderr.strip()})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            results.append({"command": cmd, "healthy": False, "error": str(exc)})
+    return results
 
 
 def require_v2_healthy(home: Path) -> None:
@@ -2204,7 +2303,10 @@ def install_v2(
     home = home or Path.home()
     coordinator = coordinator or coordinator_dir(home)
     tickets = home / ".coordinator/tickets.json"
-    pending = v2_changes(checkout, home, interval=interval)
+    wanted: list[tuple[Path, bytes, int]] = []
+    pending = v2_changes(checkout, home, interval=interval, out_wanted=wanted)
+    wanted_bin = [i for i in wanted if bin_link_target(i[0], home) is not None]
+    retired_links = retired_bin_links(home, {t for t, _, _ in wanted_bin})
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
     read_regular(receipt_target)
@@ -2224,6 +2326,7 @@ def install_v2(
             "action": "coordinator-v2",
             "v2_job": V2_TICK_JOB,
             "would_write": [str(t) for t, _, _ in pending],
+            "would_retire_bin_links": [str(p) for p in retired_links],
             "would_retire": would_retire,
             "retired_jobs": list(retired),
             "would_stop_drive": drive_pids(home, coordinator) if is_real_home(home) else [],
@@ -2245,23 +2348,43 @@ def install_v2(
     retired_records: list[tuple[str, Path, bytes | None, bool]] = []
     written: list[str] = []
     v2_mutations: dict[str, set[str]] = {}
+    bin_state: list | None = None
+    migrated = False
+    removed_bin_links: list[tuple[Path, str]] = []
     v2_plist = jobs[V2_TICK_JOB]
     if is_real_home(home) and job_loaded(V2_TICK_JOB) and v2_plist in changed_plists and not v2_plist.is_file():
         raise RuntimeError(f"Cannot replace loaded {V2_TICK_JOB}: missing plist {v2_plist} for rollback")
     try:
-        if pending:
+        if pending or retired_links:
             transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
             backups = state / "coordinator-backups" / transaction
             with safe_parent(backups / "manifest.json", create=True):
                 pass
             print(f"Backup transaction: {backups}", flush=True)
-            for target, data, mode in pending:
-                if target == tickets:
-                    if _seed_if_missing(target, data, mode, backups):
+            use_atomic = os.environ.get(ATOMIC_FLAG, "1").strip().lower() not in FLAG_OFF
+            pending_bin = [i for i in pending if bin_link_target(i[0], home) is not None]
+            pending_other = [i for i in pending if bin_link_target(i[0], home) is None]
+            if use_atomic and wanted_bin and (pending_bin or retired_links):
+                bin_state = [None, [], False]
+                migrated = install_bin_atomic(home, wanted_bin, backups, bin_state)
+                if not migrated:
+                    written.extend(str(t) for t, _, _ in pending_bin)
+            if not migrated:
+                for link_path in retired_links:
+                    raw_dest = os.readlink(link_path)
+                    with safe_parent(link_path, allow_link=raw_dest) as parent:
+                        os.unlink(link_path.name, dir_fd=parent)
+                    removed_bin_links.append((link_path, raw_dest))
+                for target, data, mode in (pending_other if use_atomic else pending):
+                    if target == tickets:
+                        if _seed_if_missing(target, data, mode, backups):
+                            written.append(str(target))
+                    else:
+                        write(target, data, mode, backups, home)
                         written.append(str(target))
-                else:
-                    write(target, data, mode, backups)
-                    written.append(str(target))
+        if migrated:
+            print(f"Migrated ~/.local/bin to atomic release links; re-run install to apply the new revision. Backups: {backups}")
+            return
         require_v2_healthy(home)
         retire_notes, still_loaded, _ = retire_v2_legacy_jobs(home, retired, records=retired_records)
         for note in retire_notes:
@@ -2304,10 +2427,15 @@ def install_v2(
             retired_records,
             v2_mutations=v2_mutations.get(V2_TICK_JOB),
             v2_plist=v2_plist,
+            bin_state=bin_state,
+            removed_bin_links=removed_bin_links,
         )
         if rb_errors:
             raise RuntimeError(f"{exc}; rollback incomplete: {'; '.join(rb_errors)}") from exc
         raise RuntimeError(f"{exc}; replaced files rolled back") from exc
+    if bin_state is not None:
+        with contextlib.suppress(FileNotFoundError), safe_parent(home / BIN_RELEASES / ".migrated-at") as p:
+            os.unlink(".migrated-at", dir_fd=p)
     if backups is not None:
         print(f"Wrote {len(written)} v2 coordinator files. Backups: {backups}")
     else:
@@ -2349,14 +2477,19 @@ def verify_v2(
         with tempfile.TemporaryDirectory(prefix="mac-ops-verify-v2-") as directory:
             snapshot = Path(directory)
             archive = snapshot / "main.tar"
-            git("archive", "--format=tar", "--output", str(archive), main_sha, "--", "coordinator")
+            archive_paths = ["coordinator"]
+            if git("ls-tree", "-r", "--name-only", main_sha, "--", WORKTREE_SCAN_DIR):
+                archive_paths.append(WORKTREE_SCAN_DIR)
+            git("archive", "--format=tar", "--output", str(archive), main_sha, "--", *archive_paths)
             subprocess.run(["tar", "-xf", str(archive), "-C", directory], capture_output=True, check=True, timeout=60)
-            pending = v2_changes(snapshot, home, interval=interval)
+            wanted_v2: list[tuple[Path, bytes, int]] = []
+            pending = v2_changes(snapshot, home, interval=interval, out_wanted=wanted_v2)
+            retired_links = retired_bin_links(home, {t for t, _, _ in wanted_v2 if bin_link_target(t, home) is not None})
             retired = v2_retired_jobs(snapshot, home)
     except subprocess.SubprocessError as exc:
         raise RuntimeError("Cannot render v2 installer files from origin/main") from exc
 
-    differ = sorted(str(t) for t, _, _ in pending)
+    differ = sorted([str(t) for t, _, _ in pending] + [str(p) for p in retired_links])
     retired_set = set(retired)
     labels = sorted(retired_set | {V2_TICK_JOB})
     loaded_jobs = disabled_jobs = held_jobs = None
@@ -2414,6 +2547,7 @@ def verify_v2(
         "jobs_bad": {"count": len(bad_labels), "labels": bad_labels},
         "jobs_error": jobs_error,
         "retired_plists": leftover_plists,
+        "retired_bin_links": [str(p) for p in retired_links],
         "drive_pids": running_drive,
         "differ": differ,
     }
@@ -2429,17 +2563,20 @@ def status_v2(
 ) -> None:
     home = home or Path.home()
     coordinator = coordinator or coordinator_dir(home)
-    pending = v2_changes(checkout, home, interval=interval)
+    wanted_v2: list[tuple[Path, bytes, int]] = []
+    pending = v2_changes(checkout, home, interval=interval, out_wanted=wanted_v2)
+    retired_links = retired_bin_links(home, {t for t, _, _ in wanted_v2 if bin_link_target(t, home) is not None})
     retired = v2_retired_jobs(checkout, home)
     leftovers = [str(p) for label in retired if (p := retired_plist(label, home)).is_file()]
     checks = v2_smoke_checks(home) if smoke else []
     print(json.dumps({
         "harness": "v2",
         "v2_job": V2_TICK_JOB,
-        "in_sync": not pending and not leftovers,
+        "in_sync": not pending and not leftovers and not retired_links,
         "healthy": all(check["healthy"] for check in checks),
         "smoke_checks": checks,
         "differs": [str(t) for t, _, _ in pending],
+        "retired_bin_links": [str(p) for p in retired_links],
         "retired_jobs": list(retired),
         "retired_leftovers": leftovers,
         "drive_pids": drive_pids(home, coordinator),
@@ -2454,8 +2591,8 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--v2", action="store_true",
-        default=os.environ.get(V2_FLAG, "").strip().lower() in V2_FLAG_ON,
-        help="Install, inspect, or verify Harness v2 (loads only dev.coordinator.v2.tick and retires old jobs)",
+        default=True,
+        help="Install, inspect, or verify Harness v2 (default; loads only dev.coordinator.v2.tick and retires old jobs)",
     )
     parser.add_argument("--revive-disabled", metavar="LABEL", help="Enable one disabled coordinator job during install")
     parser.add_argument("--no-smoke", action="store_true", help="status only: skip the smoke checks")
