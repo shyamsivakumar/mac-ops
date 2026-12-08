@@ -16,7 +16,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>ORB_DISPATCH</key><string>1</string>
-        <key>ORB_REPOS</key><string>strategy-replay-workbench,fantasy-football-toolkit,scripture-scroll,scrapers,sams-llm-wiki,alpha-agent</string>
+        <key>ORB_REPOS</key><string>strategy-replay-workbench,fantasy-football-toolkit,scripture-scroll,scrapers,sams-llm-wiki</string>
         <key>COORD_INBOX_POLL_EVERY</key>
         <string>300</string>
         <key>COORD_INBOX_REPOS</key>

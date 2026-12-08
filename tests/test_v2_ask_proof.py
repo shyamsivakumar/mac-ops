@@ -20,7 +20,7 @@ JOURNAL_REL = Path(".local") / "state" / "coordinator" / "journal" / "events-202
 DEFAULT_JOURNAL = Path.home() / JOURNAL_REL
 
 REPO_MO = "shyamsivakumar/mac-ops"
-REPO_AT = "shyamsivakumar/alpha-agent"
+REPO_AT = "shyamsivakumar/scrapers"
 REPO_TR = "shyamsivakumar/tunerise"
 REPO_SRW = "shyamsivakumar/strategy-replay-workbench"
 HEAD_A = "1" * 40
@@ -133,9 +133,9 @@ class V2AskPolicyTests(unittest.TestCase):
             _ev(103.0, "approval_wait_started", data={"wait_id": "prompt-merge-MO-10", "owner": "shyam"}),
             _ev(104.0, "decision_queued", item=f"merge_hold:{REPO_MO}#10", kind="merge_hold", data={"default": "hold"}),
             _ev(105.0, "merge_held", repo=REPO_AT, pr=11, head=HEAD_A, data={"reason": "head moved"}),
-            _ev(110.0, "decision_queued", item="lane-close-failed-AT-538", kind="merge_hold", data={"default": "keep open"}),
+            _ev(110.0, "decision_queued", item="lane-close-failed-SCR-538", kind="merge_hold", data={"default": "keep open"}),
             _ev(111.0, "close_failed", repo=REPO_AT, ticket=528, pr=538, head=HEAD_A, data={"check": "proof file"}),
-            _ev(112.0, "alarm_raised", data={"alarm": "close-check-alpha-agent-528-538", "group": "Coordinator"}),
+            _ev(112.0, "alarm_raised", data={"alarm": "close-check-scrapers-528-538", "group": "Coordinator"}),
             _ev(120.0, "partial_merged", repo=REPO_MO, ticket=1911, pr=1922, head=HEAD_A),
             _ev(121.0, "alarm_raised", data={"alarm": "partial-mac-ops-1911-1922", "group": "Coordinator"}),
             _ev(122.0, "partial_merged", repo=REPO_MO, ticket=1911, pr=1924, head=HEAD_B),
@@ -200,7 +200,7 @@ class V2AskPolicyTests(unittest.TestCase):
             # 3. Late PR->ticket mapping must NOT resurrect an already-answered ticket decision
             _ev(30.0, "close_failed", repo=REPO_AT, ticket=528, pr=538, head=HEAD_A, data={"check": "scope"}),
             ask.answer_event(f"close-failed:{REPO_AT}#528", "keep open", ts=31.0),
-            _ev(32.0, "decision_queued", item="lane-close-failed-AT-539", kind="merge_hold", data={"default": "keep open"}),
+            _ev(32.0, "decision_queued", item="lane-close-failed-SCR-539", kind="merge_hold", data={"default": "keep open"}),
             _ev(33.0, "merged", repo=REPO_AT, pr=539, ticket=528, head=HEAD_A, data={"verdict": "PASS"}),
             # 4. Event-time deadline expiry: human answer AT or AFTER deadline loses to default at deadline
             _ev(40.0, "decision_raised", item="exp-at-deadline", data={

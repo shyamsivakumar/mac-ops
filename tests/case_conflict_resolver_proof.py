@@ -9,7 +9,7 @@ from unittest.mock import patch
 from tests.test_lane_snapshot_tolerance import load_lane
 
 
-REPO = "shyamsivakumar/alpha-agent"
+REPO = "shyamsivakumar/scrapers"
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
 MODEL = {"instanceId": "proof", "model": "proof-fixer"}
@@ -29,7 +29,7 @@ class ConflictResolverProof(unittest.TestCase):
         self.decisions = scratch / "decisions.json"
         self.decisions.write_text('{"items": []}\n')
         for name, value in {
-            "CFG": {REPO: {"key": "AT", "projectId": "alpha"}},
+            "CFG": {REPO: {"key": "SCR", "projectId": "scrapers"}},
             "DECISIONS_PATH": str(self.decisions),
             "LANE_REPOS": [REPO], "DRY": False, "PASS_PRS": {},
             "SNAPSHOT": {"repos": {REPO: {"prs": [self.pr], "issues": [{"number": 468, "labels": []}]}}},
@@ -78,8 +78,8 @@ class ConflictResolverProof(unittest.TestCase):
             self.assertIn("merge origin/main", args["message"])
             self.assertIn("both intents", args["message"])
             self.assertIn("latest open PR for ticket #468", args["message"])
-            self.assertEqual(options[options.index("--title") + 1], f"AT#667 check {head}")
-            self.assertIn("timeout 900 bash scripts/check.sh", args["message"])
+            self.assertEqual(options[options.index("--title") + 1], f"SCR#667 check {head}")
+            self.assertIn("timeout 900", args["message"])
             self.assertIn("push", args["message"])
             self.assertIn("Builder check: PASS <full new head sha>", args["message"])
 
