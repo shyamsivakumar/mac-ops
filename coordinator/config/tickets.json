@@ -1,4 +1,5 @@
 {
+  "maxLiveThreads": 12,
   "RUNNER_PORT": true,
   "routerShadow": "on",
   "repos": {

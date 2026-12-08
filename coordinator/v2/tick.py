@@ -998,6 +998,10 @@ def _run_tick_locked(
                     raise ValueError(f"loadavg must contain finite non-negative (load1, load5), got {la!r}")
                 start_kw["load1"], start_kw["load5"] = l1, l5
         start_kw.setdefault("live_builders", len(live_thrs))
+        # Total live T3 threads on this laptop, all projects (design climbs included). T3 crashed 4 times on
+        # 2026-12-07 with swap nearly full; `maxLiveThreads` in tickets.json caps new builds against that total.
+        if (cap := _valid_pos_int(cfg.get("maxLiveThreads"))) is not None:
+            start_kw.setdefault("used_slots", len(live_thrs)); start_kw.setdefault("slot_cap", cap)
     start_res = start.ready(start_kw)
     rel_scopes = {(c.repo, c.ticket): tuple(p for p in c.scope if not p.startswith("/") and ".." not in p.split("/")) for c in start_res.start}
     claim_reqs = [claims.Request(c.repo, c.ticket, rel_scopes[(c.repo, c.ticket)], f"ticket:{c.repo}#{c.ticket}:a{c.attempt}", eff_now, c.ticket_type) for c in start_res.start if rel_scopes[(c.repo, c.ticket)]]
