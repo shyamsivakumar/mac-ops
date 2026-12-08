@@ -2,6 +2,7 @@
   "build": [
     {
       "id": "neon",
+      "runner": "t3",
       "selection": {
         "instanceId": "antigravity",
         "model": "gemini-4-neon"
@@ -16,6 +17,7 @@
     },
     {
       "id": "cursor",
+      "runner": "t3",
       "selection": {
         "instanceId": "cursor",
         "model": "default"
@@ -24,6 +26,7 @@
     },
     {
       "id": "sonnet",
+      "runner": "t3",
       "selection": {
         "instanceId": "claudeAgent",
         "model": "claude-sonnet-5-5"
@@ -39,6 +42,7 @@
     },
     {
       "id": "carbon",
+      "runner": "t3",
       "selection": {
         "instanceId": "antigravity",
         "model": "gemini-4-carbon"
@@ -56,6 +60,7 @@
   "fix": [
     {
       "id": "neon",
+      "runner": "t3",
       "selection": {
         "instanceId": "antigravity",
         "model": "gemini-4-neon"
@@ -64,6 +69,7 @@
     },
     {
       "id": "cursor",
+      "runner": "t3",
       "selection": {
         "instanceId": "cursor",
         "model": "default"
@@ -72,6 +78,7 @@
     },
     {
       "id": "sonnet",
+      "runner": "t3",
       "selection": {
         "instanceId": "claudeAgent",
         "model": "claude-sonnet-5-5"
@@ -80,6 +87,7 @@
     },
     {
       "id": "carbon",
+      "runner": "t3",
       "selection": {
         "instanceId": "antigravity",
         "model": "gemini-4-carbon"
@@ -90,6 +98,7 @@
   "review": [
     {
       "id": "opus-sub",
+      "runner": "t3",
       "selection": {
         "instanceId": "claudeAgent",
         "model": "claude-opus-5-5"
@@ -98,6 +107,7 @@
     },
     {
       "id": "opus-api",
+      "runner": "t3",
       "selection": {
         "instanceId": "anthropic-api",
         "model": "anthropic/claude-opus-5-5"
@@ -108,6 +118,7 @@
   "panel": [
     {
       "id": "fable",
+      "runner": "t3",
       "selection": {
         "instanceId": "claudeAgent",
         "model": "claude-fable-5-2"
@@ -116,6 +127,7 @@
     },
     {
       "id": "grok",
+      "runner": "t3",
       "selection": {
         "instanceId": "cursor",
         "model": "grok-4.7"
@@ -124,6 +136,7 @@
     },
     {
       "id": "sonnet",
+      "runner": "t3",
       "selection": {
         "instanceId": "claudeAgent",
         "model": "claude-sonnet-5-5"
