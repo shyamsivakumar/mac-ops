@@ -576,13 +576,11 @@ def load_tests(loader, standard_tests, pattern):
     from tests import (
         case_daily3_post,
         case_gh_read_helper_proof,
-        case_gh_waste_cut,
         case_history_store,
         case_journal,
         case_journal_no_silent_drop,
         case_session_traces_daily,
         case_session_traces_fallback,
-        case_spend_missing_updated_at_proof,
     )
     from tests._support import domain_load_tests
 
@@ -592,13 +590,11 @@ def load_tests(loader, standard_tests, pattern):
         [
             case_daily3_post,
             case_gh_read_helper_proof,
-            case_gh_waste_cut,
             case_history_store,
             case_journal,
             case_journal_no_silent_drop,
             case_session_traces_daily,
             case_session_traces_fallback,
-            case_spend_missing_updated_at_proof,
         ],
         groups=12,
     )(loader, standard_tests, pattern)

@@ -11,7 +11,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from coordinator.bin import journal, tickets_config
+from coordinator.tools import journal, tickets_config
 
 VERSION = 1
 _JOURNAL_FIELDS = ("v", "ts", "event", "actor", *journal.COMMON, "job")

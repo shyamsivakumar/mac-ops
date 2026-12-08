@@ -12,11 +12,11 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "coordinator" / "bin"))
+sys.path.insert(0, str(ROOT / "coordinator" / "tools"))
 
 
 def load_ticket():
-    path = ROOT / "coordinator" / "bin" / "ticket"
+    path = ROOT / "coordinator" / "tools" / "ticket"
     loader = SourceFileLoader("ticket_cli", str(path))
     spec = importlib.util.spec_from_loader("ticket_cli", loader)
     module = importlib.util.module_from_spec(spec)

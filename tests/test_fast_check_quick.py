@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-FIXTURE_FILES = ("scripts/mac_ops_fast_check.py", "coordinator/bin/gh_isolation.py", "scripts/ruff-baseline.txt",
+FIXTURE_FILES = ("scripts/mac_ops_fast_check.py", "coordinator/tools/gh_isolation.py", "scripts/ruff-baseline.txt",
                  "tests/__init__.py")
 
 
