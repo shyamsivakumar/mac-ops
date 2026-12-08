@@ -3706,7 +3706,20 @@ def _require_ios_build_host(argv: Sequence[str]) -> None:
         return
     tool, args = Path(argv[0]).name, argv[1:]
     simctl_args = args[2:] if args[:1] == ["--set"] else args
-    if tool not in ("xcodebuild", "altool") and not (tool == "simctl" and simctl_args[:1] == ["boot"]):
+    # Shyam 2026-12-07: iOS simulators and iOS builds run only on the M1, never on the M4. These are refused on
+    # any non-M1 host whatever the folder: a simulator boot, an xcodebuild aimed at an iOS SDK or simulator,
+    # `expo run:ios`, and Detox or Maestro e2e runs.
+    words = [Path(a).name if i == 0 else a for i, a in enumerate(argv)]
+    joined = " ".join(words)
+    always_ios = ((tool == "simctl" and simctl_args[:1] == ["boot"])
+                  or (tool == "xcodebuild" and re.search(r"(?i)-sdk\s+iphone|-destination\s+\S*(?:ios|iphone)", joined) is not None)
+                  or re.search(r"(?:^|\s)expo\s+run:ios\b", joined) is not None
+                  or tool in ("detox", "maestro")
+                  or re.search(r"(?:^|\s)(?:npx|bunx|pnpm|yarn)\s+(?:exec\s+)?(?:detox|maestro)\b", joined) is not None)
+    if always_ios:
+        _refuse_unless_m1()
+        return
+    if tool not in ("xcodebuild", "altool"):
         return
     checkouts = [Path.cwd()]
     if tool == "xcodebuild":
@@ -3715,6 +3728,10 @@ def _require_ios_build_host(argv: Sequence[str]) -> None:
     ios = _ios_repositories()
     if not any(_github_repo_at(path) in ios for path in dict.fromkeys(checkouts)):
         return
+    _refuse_unless_m1()
+
+
+def _refuse_unless_m1() -> None:
     try:
         chip = _run_native(("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string")).strip()
     except TelemetryError:

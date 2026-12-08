@@ -432,6 +432,7 @@ class V2ReapReplayTests(unittest.TestCase):
             pl_no_loop = reap.dead(rows, now=_utc_ts(2026, 12, 5, 7, 3, 0))
             self.assertFalse(any(r.reason == "retry_loop" and r.pr == 761 for r in pl_no_loop.runs))
 
+    @unittest.skipUnless(os.environ.get("V2_LIVE_JOURNAL") == "1", "reads the live journal, which gains new event kinds; run with V2_LIVE_JOURNAL=1")
     def test_optional_full_private_december_journal_replay(self) -> None:
         jpath = resolve_optional_private_journal()
         if jpath is None:

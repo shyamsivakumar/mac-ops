@@ -34,9 +34,11 @@ DEFAULT_T3MCP, DEFAULT_GH, CMD_TIMEOUT = os.environ.get("COORDQ_T3MCP", "t3mcp")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HEAD_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
-_THREAD_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_THREAD_RE = re.compile(r"^[A-Za-z0-9_.:%-]{1,256}$")
 _ATT_PR_RE = re.compile(r"^(?:gate|review|prereview|vote|fix|prereview-fix|check|continue):([^#:\s]+/[^#:\s]+)#(\d+):")
 _TITLE_TK_RE = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
+_PR_REF_RE = re.compile(r"(?i)\b(?:refs?|fixes|fixed|closes?|closed|resolves?|resolved)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
+_LIVE_T3_STATUSES = frozenset(("running", "starting", "queued", "preparing", "waiting"))
 
 _LAUNCH_EXTRA_KEYS = ("stopped", "kill_switch", "m1_available", "cap", "review_max", "review_reserve", "local_slots", "load", "cpus", "blocked")
 _REAP_EXTRA_KEYS = ("limits", "activity", "stall_ticks", "excluded_repos", "harness_only_repos", "no_pr_grace", "open_prs")
@@ -82,6 +84,7 @@ class TickResult:
     unknown: tuple[dict[str, Any], ...]
     unreadable: int
     counts: Mapping[str, int]
+    error: str | None = None
 
 
 def _valid_repo(v: Any) -> str | None: return v if isinstance(v, str) and not v.startswith("-") and _REPO_RE.fullmatch(v) else None
@@ -103,6 +106,132 @@ def _load_json_optional(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _default_config() -> Any:
+    env_p = os.environ.get("COORDQ_TICKETS_CONFIG")
+    for p in (Path(env_p).expanduser() if env_p else None, Path.home() / ".coordinator" / "tickets.json", _ROOT / "coordinator" / "config" / "tickets.json"):
+        if p is not None and p.is_file(): return _load_json_optional(p)
+    return None
+
+def _iso_ts(val: Any) -> float | None:
+    if (f := _finite(val)) is not None: return f
+    if not isinstance(val, str) or not val.strip(): return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try: return datetime.strptime(val.strip(), fmt).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError: continue
+    return None
+
+def _conn_nodes(conn: Any, label: str) -> tuple[list[Any] | None, str | None]:
+    if not isinstance(conn, Mapping): return None, f"{label} missing mapping"
+    pi, nodes = conn.get("pageInfo"), conn.get("nodes")
+    if not isinstance(pi, Mapping) or not isinstance(pi.get("hasNextPage"), bool) or not isinstance(nodes, list):
+        return None, f"{label} malformed connection"
+    if pi["hasNextPage"]: return None, f"{label} truncated"
+    return nodes, None
+
+def _extract_labels(raw: Any, label: str) -> tuple[tuple[str, ...] | None, str | None]:
+    nodes, err = _conn_nodes(raw, label)
+    if err is not None or nodes is None: return None, err
+    out: list[str] = []
+    for n in nodes:
+        if not isinstance(n, Mapping) or not isinstance(n.get("name"), str) or not n["name"]:
+            return None, f"{label} malformed label row"
+        out.append(n["name"])
+    return tuple(out), None
+
+def _read_current_state(repos_cfg: Mapping[str, Any], *, gh: GhFn, t3: T3Fn) -> tuple[dict[str, Any] | None, str | None]:
+    repos = [r for r in repos_cfg if _valid_repo(r)]
+    if not repos: return None, "no valid configured repositories for current state"
+    q_body = " ".join(
+        f'r{i}: repository(owner:"{r.split("/", 1)[0]}",name:"{r.split("/", 1)[1]}"){{'
+        'pullRequests(states:OPEN,first:100){pageInfo{hasNextPage}nodes{number headRefOid baseRefName headRefName isDraft title body createdAt labels(first:100){pageInfo{hasNextPage}nodes{name}}closingIssuesReferences(first:50){pageInfo{hasNextPage}nodes{number repository{nameWithOwner}}}}}'
+        'issues(states:OPEN,first:100){pageInfo{hasNextPage}nodes{number title body state labels(first:100){pageInfo{hasNextPage}nodes{name}}blockedBy(first:20){totalCount nodes{number state repository{nameWithOwner}}}}}}'
+        for i, r in enumerate(repos)
+    )
+    rc, out = gh(["api", "graphql", "-f", f"query=query{{{q_body}}}"])
+    if rc != 0: return None, f"github current state read failed: {out[:200] or f'exit {rc}'}"
+    try: gql = json.loads(out)
+    except ValueError: return None, "github current state returned malformed JSON"
+    if not isinstance(gql, Mapping) or gql.get("errors") or not isinstance(gql.get("data"), Mapping):
+        return None, f"github current state error: {str((gql or {}).get('errors') if isinstance(gql, Mapping) else 'bad response')[:200]}"
+    open_prs: dict[tuple[str, int], dict[str, Any]] = {}
+    open_issues: dict[tuple[str, int], dict[str, Any]] = {}
+    for i, r in enumerate(repos):
+        rd = gql["data"].get(f"r{i}")
+        if not isinstance(rd, Mapping): return None, f"github current state malformed for {r}"
+        pr_nodes, err = _conn_nodes(rd.get("pullRequests"), f"github {r} pullRequests")
+        if err is not None or pr_nodes is None: return None, err
+        iss_nodes, err = _conn_nodes(rd.get("issues"), f"github {r} issues")
+        if err is not None or iss_nodes is None: return None, err
+        for pr in pr_nodes:
+            if not isinstance(pr, Mapping) or (pn := _valid_pos_int(pr.get("number"))) is None:
+                return None, f"github current state malformed PR row in {r}"
+            if not pr.get("isDraft") and not _valid_head(pr.get("headRefOid")):
+                return None, f"github current state missing headRefOid for {r}#{pn}"
+            lbls, lerr = _extract_labels(pr.get("labels"), f"github {r}#{pn} labels")
+            if lerr is not None or lbls is None: return None, lerr
+            c_nodes, cerr = _conn_nodes(pr.get("closingIssuesReferences"), f"github {r}#{pn} closingIssuesReferences")
+            if cerr is not None or c_nodes is None: return None, cerr
+            body, title = str(pr.get("body") or ""), str(pr.get("title") or "")
+            tks = [int(m.group(2)) for m in _PR_REF_RE.finditer(re.sub(r"```.*?```", " ", f"{title}\n{body}", flags=re.S)) if (not m.group(1) or m.group(1).lower() == r.lower()) and int(m.group(2)) > 0]
+            for cn in c_nodes:
+                if not isinstance(cn, Mapping) or (cnum := _valid_pos_int(cn.get("number"))) is None:
+                    return None, f"github current state malformed closing issue ref in {r}#{pn}"
+                crepo = (cn.get("repository") or {}).get("nameWithOwner") if isinstance(cn.get("repository"), Mapping) else None
+                if not crepo or str(crepo).lower() == r.lower(): tks.append(cnum)
+            uniq_tks = tuple(dict.fromkeys(tks))
+            open_prs[(r, pn)] = {"repo": r, "number": pn, "state": "open", "head": pr.get("headRefOid"), "base": pr.get("baseRefName") or "main", "branch": pr.get("headRefName"), "draft": bool(pr.get("isDraft")), "title": title, "body": body, "createdAt": pr.get("createdAt"), "labels": lbls, "ticket": uniq_tks[0] if uniq_tks else None, "tickets": uniq_tks}
+        for iss in iss_nodes:
+            if not isinstance(iss, Mapping) or (inum := _valid_pos_int(iss.get("number"))) is None:
+                return None, f"github current state malformed issue row in {r}"
+            lbls, lerr = _extract_labels(iss.get("labels"), f"github {r}#{inum} labels")
+            if lerr is not None or lbls is None: return None, lerr
+            open_issues[(r, inum)] = {"repo": r, "number": inum, "state": str(iss.get("state") or "OPEN").upper(), "title": str(iss.get("title") or ""), "body": str(iss.get("body") or ""), "labels": lbls, "blockedBy": iss.get("blockedBy")}
+    unsettled: dict[str, dict[str, Any]] = {}
+    cursor: Any = None
+    for _ in range(10):
+        trc, tout = t3("t3_thread_list", {"allProjects": True, "settled": False, "limit": 200, **({"cursor": cursor} if cursor is not None else {})})
+        if trc != 0: return None, f"t3 current state read failed: {tout[:200] or f'exit {trc}'}"
+        try: td = json.loads(tout)
+        except ValueError: return None, "t3 current state returned malformed JSON"
+        if not isinstance(td, Mapping) or not isinstance(td.get("threads"), list): return None, "t3 current state missing threads list"
+        for thr in td["threads"]:
+            if not isinstance(thr, Mapping) or not (tid := _valid_thread(thr.get("threadId"))) or not isinstance(thr.get("settled"), bool) or not isinstance(thr.get("status"), str) or not thr["status"]:
+                return None, "t3 current state malformed thread row"
+            if not thr["settled"]:
+                unsettled[tid] = {"status": thr["status"], "title": str(thr.get("title") or ""), "projectId": thr.get("projectId"), "updatedAt": _iso_ts(thr.get("updatedAt"))}
+        if (cursor := td.get("nextCursor")) is None: break
+    else: return None, "t3 current state truncated (>10 pages)"
+    return {"open_prs": open_prs, "open_issues": open_issues, "unsettled_threads": unsettled}, None
+
+def _can_park(cur: Mapping[str, Any] | None, repo: str, ticket: int, label: str, live_tks: set[tuple[str, int]], open_pr_tks: set[tuple[str, int]]) -> bool:
+    if cur is None: return True
+    info = cur["open_issues"].get((repo, ticket))
+    if not isinstance(info, Mapping) or (repo, ticket) in live_tks or (repo, ticket) in open_pr_tks: return False
+    lbls = set(info.get("labels") or ())
+    return label not in lbls and "stage:started" not in lbls
+
+def _live_targets(cur: Mapping[str, Any], jstate: journal.JournalState, repos_cfg: Mapping[str, Any]) -> tuple[dict[str, Mapping[str, Any]], set[tuple[str, int]], set[tuple[str, int]], set[tuple[str, int]]]:
+    live_thrs = {tid: t for tid, t in cur["unsettled_threads"].items() if isinstance(t, Mapping) and t.get("status") in _LIVE_T3_STATUSES}
+    pid_repo = {v["projectId"]: r for r, v in repos_cfg.items() if isinstance(v, Mapping) and isinstance(v.get("projectId"), str)}
+    live_tks = {(rv.repo, rv.ticket) for rv in jstate.runs.values() if rv.thread in live_thrs and rv.repo and rv.ticket is not None}
+    live_prs = {(rv.repo, rv.pr) for rv in jstate.runs.values() if rv.thread in live_thrs and rv.repo and rv.pr is not None}
+    for t in live_thrs.values():
+        repo, title = pid_repo.get(t.get("projectId")), str(t.get("title") or "")
+        if not repo or not title: continue
+        for m in re.finditer(r"#(\d+)", title):
+            if (repo, int(m.group(1))) in cur["open_prs"]: live_prs.add((repo, int(m.group(1))))
+            if (repo, int(m.group(1))) in cur["open_issues"]: live_tks.add((repo, int(m.group(1))))
+        if km := re.match(r"^([A-Za-z][A-Za-z0-9]*-\d+)\b", title):
+            kpat = re.compile(rf"^{re.escape(km.group(1))}\b")
+            live_tks.update((ir, inum) for (ir, inum), info in cur["open_issues"].items() if ir == repo and isinstance(info, Mapping) and kpat.match(str(info.get("title") or "")))
+    open_pr_tks: set[tuple[str, int]] = set()
+    for (r, _), p in cur["open_prs"].items():
+        if not isinstance(p, Mapping): continue
+        for tn in (p.get("tickets") or ()) or ((p.get("ticket"),) if p.get("ticket") is not None else ()):
+            if (ti := _valid_pos_int(tn)) is not None: open_pr_tks.add((r, ti))
+    return live_thrs, live_tks, live_prs, open_pr_tks
 
 
 def _run_gh(args: Sequence[str], *, gh_bin: str = DEFAULT_GH, timeout: int = CMD_TIMEOUT) -> tuple[int, str]:
@@ -341,6 +470,8 @@ def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
     for grp in groups:
         for item in grp:
             if isinstance(item, Mapping):
+                if item.get("reason") in ("unknown_event", "unknown_launch_event") and item.get("event") in journal.KNOWN_EVENTS:
+                    continue
                 loc = item.get("source") if item.get("source") is not None else item.get("index")
                 key = (loc, item.get("line"), item.get("event"), item.get("reason"))
                 if key not in seen:
@@ -569,6 +700,15 @@ def _execute_action(
         if not tid:
             if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
             return ActionResult(action, False, "invalid thread id")
+        # Never settle a live thread (2026-12-07: reap tried to settle three running Fable design climbs as
+        # "looping"). Read the thread first; settle only when T3 says it is not running, waiting or mid-run.
+        rrc, rout = t3("t3_thread_read", {"threadId": tid, "limit": 1})
+        try:
+            th = json.loads(rout).get("thread", {}) if rrc == 0 else {}
+        except (ValueError, AttributeError):
+            th = {}
+        if rrc == 0 and isinstance(th, dict) and (th.get("activeRunId") or th.get("status") in ("running", "waiting", "starting", "queued", "preparing")):
+            return ActionResult(action, True, f"skipped: thread is live ({th.get('status')})")
         rc, out = t3("t3_thread_organize", {"threadId": tid, "action": "settle"})
         if rc != 0 and isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ())) if rc == 0 else ()
@@ -616,6 +756,8 @@ def run_tick(
     decisions_path: str | os.PathLike[str] = DEFAULT_DECISIONS_PATH, owner_board_path: str | os.PathLike[str] | None = None,
     gh: GhFn | None = None, t3: T3Fn | None = None, append_event: AppendFn | None = None, sync_board: BoardSyncFn | None = None,
     extra_state: Mapping[str, Any] | None = None, on_tier: Callable[[str], None] | None = None,
+    current_state: Mapping[str, Any] | None = None, fetch_current: bool = False,
+    loadavg: Sequence[float] | None = None,
 ) -> TickResult:
     """Run all Harness v2 modules in axiomatic tier order, perform I/O, and journal every action."""
     t0 = time.monotonic()
@@ -636,6 +778,7 @@ def run_tick(
             jpaths=jpaths, jbase=jbase, t0=t0, eff_now=eff_now, dry_run=dry_run, since=since, until=until,
             wants=wants, models=models, config=config, decisions_path=decisions_path, owner_board_path=owner_board_path,
             gh=gh, t3=t3, append_event=append_event, sync_board=sync_board, extra_state=extra_state, on_tier=on_tier,
+            current_state=current_state, fetch_current=fetch_current, loadavg=loadavg,
         )
     finally:
         if lock_fd is not None:
@@ -652,13 +795,26 @@ def _run_tick_locked(
     decisions_path: str | os.PathLike[str], owner_board_path: str | os.PathLike[str] | None,
     gh: GhFn | None, t3: T3Fn | None, append_event: AppendFn | None, sync_board: BoardSyncFn | None,
     extra_state: Mapping[str, Any] | None, on_tier: Callable[[str], None] | None,
+    current_state: Mapping[str, Any] | None, fetch_current: bool, loadavg: Sequence[float] | None,
 ) -> TickResult:
-    cfg_raw = _load_json_optional(_ROOT / "coordinator" / "config" / "tickets.json") if config is None else config
+    cfg_raw = _default_config() if config is None else config
     cfg: Mapping[str, Any] = cfg_raw if isinstance(cfg_raw, Mapping) else {}
     mod_raw = _load_json_optional(_ROOT / "coordinator" / "models.json") if models is None else models
     eff_models: Mapping[str, Any] = mod_raw if isinstance(mod_raw, Mapping) else route.DEFAULT_MODELS
     repos_cfg = cfg.get("repos") if isinstance(cfg.get("repos"), Mapping) else launch.DEFAULT_REPOS
+    gh_fn, t3_fn = (gh if gh is not None else _run_gh), (t3 if t3 is not None else _run_t3)
     extra, tiers_ran = extra_state or {}, []
+
+    cur: Mapping[str, Any] | None = None
+    cur_err: str | None = None
+    if current_state is not None:
+        if not isinstance(current_state, Mapping) or current_state.get("error") or not all(isinstance(current_state.get(k), Mapping) for k in ("open_prs", "open_issues", "unsettled_threads")):
+            cur_err = str(current_state["error"]) if isinstance(current_state, Mapping) and current_state.get("error") else "invalid current_state"
+        else: cur = current_state
+    elif fetch_current:
+        cur, cur_err = _read_current_state(repos_cfg, gh=gh_fn, t3=t3_fn)
+    if cur_err is not None:
+        return TickResult(eff_now, round(time.monotonic() - t0, 4), dry_run, (), (), (), (), (), 0, MappingProxyType({}), error=cur_err)
 
     def mark_tier(name: str) -> None:
         tiers_ran.append(name)
@@ -669,7 +825,10 @@ def _run_tick_locked(
     stream = journal.read(jpaths[0] if len(jpaths) == 1 else jpaths, since=since, until=until)
     if not dry_run and any(u.get("reason") == "unreadable_file" for u in stream.unknown):
         raise OSError("live tick aborted: unreadable journal file")
-    jstate = journal.state(stream, now=eff_now)
+    raw_jstate = journal.state(stream, now=eff_now)
+    raw_closed_tks = {k for k, tv in raw_jstate.tickets.items() if tv.stage in ("closed", "abandoned")}
+    jstate = journal.reconcile(raw_jstate, cur) if cur is not None else raw_jstate
+    live_thrs, live_tks, live_prs, open_pr_tks = _live_targets(cur, jstate, repos_cfg) if cur is not None else ({}, set(), set(), set())
     slice_for_pr = _build_pr_index(stream)
 
     # Tier 2: claims, route
@@ -686,6 +845,7 @@ def _run_tick_locked(
     actions: list[Action] = [
         Action("journal_event", str(ev.get("attempt") or "attempt"), f"reconcile attempt_ended {ev.get('attempt')}", MappingProxyType({"event": ev}))
         for ev in tier3_plan.attempts if ev.get("event") == "attempt_ended"
+        and (cur is None or ev.get("thread") in cur["unsettled_threads"])
     ]
     t3_atts = {ev.get("attempt"): ev for ev in tier3_plan.attempts if ev.get("event") == "attempt_started" and ev.get("attempt")}
     actions.extend(_plan_t3_action(req, t3_atts.get(req.attempt), {}) for req in tier3_plan.requests)
@@ -730,7 +890,7 @@ def _run_tick_locked(
         if ld.action == "merge" and ld.head:
             actions.append(Action("gh_merge", f"{repo}#{pr_num}", f"merge {repo}#{pr_num} at {ld.head[:8]} ({ld.reason})",
                                   MappingProxyType({"repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "base": pv.base or "main", "reason": ld.reason})))
-        elif fd.action == "send-fix" and fd.head and fd.brief:
+        elif fd.action == "send-fix" and fd.head and fd.brief and (repo, pr_num) not in live_prs:
             rd, att_id = route.pick(route_state, {"kind": "fix", "now": eff_now}), f"fix:{repo}#{pr_num}:{fd.head}"
             gen_wants.append({"kind": "fix", "taskType": "fix", "repo": repo, "pr": pr_num, "head": fd.head, "base": pv.base or "main",
                               "clientRequestId": att_id, "title": f"Fix {repo}#{pr_num}", "brief": fd.brief, "priority": 2,
@@ -739,7 +899,7 @@ def _run_tick_locked(
         elif ld.action == "hold" and ld.head and pv.held_reason != ld.reason:
             actions.append(Action("journal_event", f"{repo}#{pr_num}", f"hold {repo}#{pr_num} ({ld.reason})",
                                   MappingProxyType({"event": {"event": "merge_held", "repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "data": {"reason": ld.reason}}})))
-        elif gd.verdict == "none" and not pv.held_reason:
+        elif gd.verdict == "none" and not pv.held_reason and (repo, pr_num) not in live_prs:
             rd, att_id = route.pick(route_state, {"kind": "gate", "now": eff_now}), f"gate:{repo}#{pr_num}:{pv.head}"
             gen_wants.append({"kind": "gate", "taskType": "review", "repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base or "main",
                               "clientRequestId": att_id, "title": f"Gate {repo}#{pr_num}", "brief": f"Gate review {repo}#{pr_num} head {pv.head} against {pv.base or 'main'}.",
@@ -765,6 +925,12 @@ def _run_tick_locked(
     for (repo, pr_num), pv in sorted(jstate.merged_prs.items()):
         if pv.partial or pv.ticket is None or ((tv := jstate.tickets.get((repo, pv.ticket))) is not None and tv.stage in ("closed", "abandoned")):
             continue
+        if cur is not None:
+            tk_key = (repo, pv.ticket)
+            if tk_key not in cur["open_issues"] or tk_key in open_pr_tks or tk_key in live_tks or tk_key in raw_closed_tks:
+                continue
+            if pv.merged_ts is not None and any(e.repo == repo and e.ticket == pv.ticket and e.event in ("ticket_started", "ticket_opened") and e.ts > pv.merged_ts for e in stream):
+                continue
         sub, orig_idxs = slice_for_pr(repo, pr_num)
         ld = land.decide(sub, repo, pr_num, head=pv.head, base=pv.base)
         pr_unk.extend(_remap_unknowns(ld.unknown, orig_idxs, stream))
@@ -775,21 +941,29 @@ def _run_tick_locked(
 
     # Tier 6: reap
     mark_tier("reap")
-    reap_plan = reap.dead({"events": stream, **{k: extra[k] for k in _REAP_EXTRA_KEYS if k in extra}} if extra else stream, eff_now)
+    reap_kw: dict[str, Any] = {"events": stream, **{k: extra[k] for k in _REAP_EXTRA_KEYS if k in extra}} if (extra or cur is not None) else {}
+    if cur is not None:
+        reap_kw["activity"] = {**{tid: {"title": str(t.get("title") or ""), **({"last_activity_ts": t["updatedAt"]} if _finite(t.get("updatedAt")) is not None else {})} for tid, t in cur["unsettled_threads"].items() if isinstance(t, Mapping)}, **(extra.get("activity") if isinstance(extra.get("activity"), Mapping) else {})}
+        reap_kw["open_prs"] = set(reap_kw.get("open_prs") or ()) | open_pr_tks
+    reap_plan = reap.dead(reap_kw if reap_kw else stream, eff_now)
     reap_evs = {ev["data"].get("run_id"): ev for ev in reap_plan.events if ev.get("event") == "run_reaped"}
+    settled_thrs: set[str] = set()
     for dr in reap_plan.runs:
+        if cur is not None and (not dr.thread or dr.thread not in cur["unsettled_threads"]): continue
         rev = reap_evs.get(dr.run_id)
         has_thr = bool(dr.thread and _valid_thread(dr.thread) and dr.action in ("settle", "release", "park"))
-        if has_thr:
+        if has_thr and dr.thread not in settled_thrs:
+            settled_thrs.add(str(dr.thread))
             actions.append(Action("t3_settle", str(dr.thread), f"settle dead run {dr.run_id} ({dr.category}:{dr.reason})",
                                   MappingProxyType({"thread": dr.thread, "run_id": dr.run_id, "events": (rev,) if rev else ()})))
-        elif rev is not None:
+        elif not has_thr and rev is not None:
             actions.append(Action("journal_event", dr.run_id, f"reap {dr.run_id} ({dr.category}:{dr.reason})", MappingProxyType({"event": rev})))
-        if dr.action == "park" and dr.repo and dr.ticket is not None:
+        if dr.action == "park" and dr.repo and dr.ticket is not None and _can_park(cur, dr.repo, dr.ticket, start.PARK_LABEL, live_tks, open_pr_tks):
             actions.append(Action("gh_label", f"{dr.repo}#{dr.ticket}", f"label {dr.repo}#{dr.ticket} {start.PARK_LABEL} ({dr.reason})",
                                   MappingProxyType({"repo": dr.repo, "ticket": dr.ticket, "label": start.PARK_LABEL, **({"require_key": dr.run_id} if has_thr else {})})))
 
     seen_cids: set[str] = set()
+    active_cids = {c.claim_id for c in jstate.claims.values()} if cur is not None else None
     for cev in expired_claims:
         cid = str((cev.get("data") or {}).get("claim_id") or "")
         if cid and cid not in seen_cids:
@@ -797,7 +971,7 @@ def _run_tick_locked(
             actions.append(Action("claim_release", f"claim:{cid}", f"release claim {cid} ({cev['data'].get('reason')})", MappingProxyType({"claim_id": cid, "event": cev})))
     reap_c_evs = {ev["data"].get("claim_id"): ev for ev in reap_plan.events if ev.get("event") == "claim_released"}
     for cl in reap_plan.claims:
-        if cl.claim_id not in seen_cids:
+        if cl.claim_id not in seen_cids and (active_cids is None or cl.claim_id in active_cids):
             seen_cids.add(cl.claim_id)
             cev = reap_c_evs.get(cl.claim_id) or {"event": "claim_released", "repo": cl.repo, "ticket": cl.ticket, "pr": cl.pr, "thread": cl.thread,
                                                   "data": {"claim_id": cl.claim_id, "owner": cl.owner, "reason": cl.reason}}
@@ -805,11 +979,36 @@ def _run_tick_locked(
 
     # Tier 7: start
     mark_tier("start")
-    start_res = start.ready({"events": stream, "now": eff_now, "config": cfg, **{k: extra[k] for k in _START_EXTRA_KEYS if k in extra}})
-    claim_reqs = [claims.Request(c.repo, c.ticket, c.scope, f"ticket:{c.repo}#{c.ticket}:a{c.attempt}", eff_now, c.ticket_type) for c in start_res.start if c.scope]
+    start_kw: dict[str, Any] = {"events": stream, "now": eff_now, "config": cfg, **{k: extra[k] for k in _START_EXTRA_KEYS if k in extra}}
+    if cur is not None:
+        tk_pulls: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for (r, n), p in cur["open_prs"].items():
+            if not isinstance(p, Mapping): continue
+            for t in (p.get("tickets") or ()) or ((p.get("ticket"),) if p.get("ticket") is not None else ()):
+                if (ti := _valid_pos_int(t)) is not None: tk_pulls.setdefault((r, ti), []).append({"repo": r, "number": n, **dict(p), "ticket": ti})
+        start_kw.setdefault("tickets", [{"repo": r, "number": n, **dict(i), **({"pulls": tk_pulls[(r, n)]} if (r, n) in tk_pulls else {})} for (r, n), i in sorted(cur["open_issues"].items()) if isinstance(i, Mapping) and "stage:todo" in (i.get("labels") or ()) and not ({"stage:started", "stage:backlog"} & set(i.get("labels") or ()))])
+        start_kw.setdefault("open_prs", [{"repo": r, "number": n, **dict(p)} for (r, n), p in cur["open_prs"].items() if isinstance(p, Mapping)])
+        if not ({"load", "load1", "load5"} & set(start_kw)):
+            la = loadavg if loadavg is not None else (cur.get("loadavg") if isinstance(cur.get("loadavg"), (list, tuple)) else None)
+            if la is None:
+                start_kw["load1"], start_kw["load5"], _ = os.getloadavg()
+            else:
+                l1, l5 = (_finite(la[0]), _finite(la[1])) if len(la) >= 2 else (None, None)
+                if l1 is None or l5 is None or l1 < 0 or l5 < 0:
+                    raise ValueError(f"loadavg must contain finite non-negative (load1, load5), got {la!r}")
+                start_kw["load1"], start_kw["load5"] = l1, l5
+        start_kw.setdefault("live_builders", len(live_thrs))
+        # Total live T3 threads on this laptop, all projects (design climbs included). T3 crashed 4 times on
+        # 2026-12-07 with swap nearly full; `maxLiveThreads` in tickets.json caps new builds against that total.
+        if (cap := _valid_pos_int(cfg.get("maxLiveThreads"))) is not None:
+            start_kw.setdefault("used_slots", len(live_thrs)); start_kw.setdefault("slot_cap", cap)
+    start_res = start.ready(start_kw)
+    rel_scopes = {(c.repo, c.ticket): tuple(p for p in c.scope if not p.startswith("/") and ".." not in p.split("/")) for c in start_res.start}
+    claim_reqs = [claims.Request(c.repo, c.ticket, rel_scopes[(c.repo, c.ticket)], f"ticket:{c.repo}#{c.ticket}:a{c.attempt}", eff_now, c.ticket_type) for c in start_res.start if rel_scopes[(c.repo, c.ticket)]]
     admitted = {(r.repo, r.ticket) for r in claims.admit(claims_state, claim_reqs, now=eff_now).admitted} if claim_reqs else set()
     for cand in start_res.start:
-        if cand.scope and (cand.repo.lower(), cand.ticket) not in admitted:
+        cscope = rel_scopes[(cand.repo, cand.ticket)]
+        if (cand.repo, cand.ticket) in live_tks or (cand.scope and not cscope) or (cscope and (cand.repo.lower(), cand.ticket) not in admitted):
             continue
         rd, att_id = route.pick(route_state, {"kind": "build", "task_type": cand.ticket_type or "standard", "now": eff_now}), f"ticket:{cand.repo}#{cand.ticket}:a{cand.attempt}"
         want: dict[str, Any] = {"kind": "build", "taskType": cand.ticket_type or "standard", "repo": cand.repo, "ticket": cand.ticket,
@@ -818,10 +1017,12 @@ def _run_tick_locked(
                                 **({"preferred": rd.entry_id} if not rd.fallback and rd.entry_id else {}),
                                 **({"workspaceStrategy": {"type": "worktree", "baseRef": cand.stack_ref, "startFromOrigin": True}} if cand.stack_ref else {})}
         gen_wants.append(want)
-        want_extras[att_id] = {"scope": cand.scope, "attempt_num": cand.attempt, "lease_seconds": claims.lease_seconds(claims_state, cand.ticket_type)}
-        start_labels[att_id] = Action("gh_label", f"{cand.repo}#{cand.ticket}", f"label {cand.repo}#{cand.ticket} stage:started",
-                                      MappingProxyType({"repo": cand.repo, "ticket": cand.ticket, "label": "stage:started", "remove_label": "stage:todo", "require_key": att_id}))
+        want_extras[att_id] = {"scope": cscope, "attempt_num": cand.attempt, "lease_seconds": claims.lease_seconds(claims_state, cand.ticket_type)}
+        if cur is None or "stage:started" not in ((cur["open_issues"].get((cand.repo, cand.ticket)) or {}).get("labels") or ()):
+            start_labels[att_id] = Action("gh_label", f"{cand.repo}#{cand.ticket}", f"label {cand.repo}#{cand.ticket} stage:started",
+                                          MappingProxyType({"repo": cand.repo, "ticket": cand.ticket, "label": "stage:started", "remove_label": "stage:todo", "require_key": att_id}))
     for park in start_res.parked:
+        if not _can_park(cur, park.repo, park.ticket, park.label, live_tks, open_pr_tks): continue
         pkey = f"park-label:{park.repo}#{park.ticket}"
         park_ev = {"event": "start_refused", "repo": park.repo, "ticket": park.ticket,
                    "data": {"reason": park.reason, "category": "parked", "consecutive": park.consecutive, "parked": True, "label": park.label}}
@@ -845,7 +1046,6 @@ def _run_tick_locked(
             if req.attempt in start_labels:
                 actions.append(start_labels[req.attempt])
 
-    gh_fn, t3_fn = (gh if gh is not None else _run_gh), (t3 if t3 is not None else _run_t3)
     dec_path, own_path = Path(decisions_path).expanduser(), (Path(owner_board_path).expanduser() if owner_board_path is not None else None)
     board_fn: BoardSyncFn = sync_board if sync_board is not None else (lambda b, cs, ws: _sync_board_file(_board_path_for(b, dec_path, own_path), cs, ws, now=eff_now))
     results: list[ActionResult] = []
@@ -878,16 +1078,20 @@ def _run_tick_locked(
     mark_tier("ask")
     ask_state = ask.evaluate(preview_events, now=eff_now)
     ask_actions: list[Action] = []
+    existing_by_board = {b: (_read_board_items(_board_path_for(b, dec_path, own_path)) if sync_board is None else None) for b in ("decisions", "owner")}
+    existing_ids = {it["id"] for items in existing_by_board.values() if items for it in items if isinstance(it.get("id"), str)}
+    kept_cards = tuple(c for c in ask_state.cards if (c.repo and c.pr is not None and (c.repo, c.pr) in cur["open_prs"]) or (c.repo and c.pr is None and c.ticket is not None and (c.repo, c.ticket) in cur["open_issues"]) or (c.repo is None and (c.id in jstate.pending_decisions or c.id in existing_ids))) if cur is not None else ask_state.cards
+    kept_ids = {c.id for c in kept_cards}
     ask_ev_by_board: dict[str, list[dict[str, Any]]] = {"decisions": [], "owner": []}
-    card_board = {c.id: c.board for c in ask_state.cards}
+    card_board = {c.id: c.board for c in kept_cards}
     for aev in ask_state.events:
         subj = str((aev.get("data") or {}).get("subject") or aev.get("item") or "")
+        if cur is not None and aev.get("event") == "decision_raised" and subj not in kept_ids: continue
         bname = (aev.get("data") or {}).get("board") or card_board.get(subj) or "decisions"
         ask_ev_by_board["owner" if bname == "owner" else "decisions"].append(aev)
     synced_boards: set[str] = set()
     for bname in ("decisions", "owner"):
-        bcards = ask_state.by_board.get(bname, ())
-        existing = _read_board_items(_board_path_for(bname, dec_path, own_path)) if sync_board is None else None
+        bcards, existing = tuple(c for c in kept_cards if c.board == bname), existing_by_board[bname]
         needs_sync = bool(bcards or ask_state.withdrawn) if (sync_board is not None or existing is None) else _reconcile_board(existing, bcards, ask_state.withdrawn)[1]
         if needs_sync:
             synced_boards.add(bname)
@@ -911,6 +1115,8 @@ def _format_summary(res: TickResult) -> str:
         f"tick [{'DRY-RUN' if res.dry_run else 'LIVE'}] elapsed={res.elapsed_seconds:.3f}s tiers={' -> '.join(res.tiers)}",
         f"actions={len(res.actions)} failed={failed} appended={len(res.appended)} unknown={len(res.unknown)} unreadable={res.unreadable}",
     ]
+    if res.error:
+        lines.append(f"error: {res.error}")
     if res.counts:
         lines.append("by_kind: " + ", ".join(f"{k}={v}" for k, v in sorted(res.counts.items())))
     for r in res.results:
@@ -929,11 +1135,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--journal", action="append", default=None, help="Journal file or directory (repeatable).")
     p.add_argument("--decisions", default=str(DEFAULT_DECISIONS_PATH), help="Path to decisions.json board file.")
     p.add_argument("--owner-board", default=None, help="Path to mac-ops-owner.json board file.")
+    p.add_argument("--config", default=None, help="Path to tickets config JSON file.")
+    p.add_argument("--models", default=None, help="Path to models JSON file.")
     p.add_argument("--since", type=float, default=None, help="Only read events at or after this Unix timestamp (--dry-run only).")
     p.add_argument("--until", type=float, default=None, help="Only read events at or before this Unix timestamp (--dry-run only).")
     p.add_argument("--now", type=float, default=None, help="Override current Unix timestamp.")
+    p.add_argument("--offline-replay", action="store_true", help="Skip live current-state reads (--dry-run only).")
     p.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary.")
     args = p.parse_args(list(argv) if argv is not None else None)
+    if args.offline_replay and not args.dry_run:
+        print("tick: --offline-replay requires --dry-run", file=sys.stderr); return 1
+    cfg_arg = mod_arg = None
+    for flag, raw_p in (("--config", args.config), ("--models", args.models)):
+        if raw_p is None: continue
+        try:
+            loaded = json.loads(Path(raw_p).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"tick: failed reading {flag} {raw_p}: {exc}", file=sys.stderr); return 1
+        if not isinstance(loaded, Mapping):
+            print(f"tick: {flag} {raw_p} must be a JSON object", file=sys.stderr); return 1
+        if flag == "--config": cfg_arg = loaded
+        else: mod_arg = loaded
     jpaths = [Path(x).expanduser() for x in (args.journal or [str(DEFAULT_JOURNAL_DIR)])]
     for jp in jpaths:
         if not jp.exists():
@@ -942,24 +1164,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"tick: no events-*.jsonl files found in {jp}", file=sys.stderr); return 1
         if jp.is_file() and not os.access(jp, os.R_OK):
             print(f"tick: journal file not readable: {jp}", file=sys.stderr); return 1
+    fetch_cur = (not args.offline_replay) and args.since is None and args.until is None and (args.journal is None or any(jp.is_dir() or jp.resolve() == DEFAULT_JOURNAL_DIR.resolve() for jp in jpaths))
     try:
         res = run_tick(jpaths[0] if len(jpaths) == 1 else jpaths, dry_run=args.dry_run, now=args.now, since=args.since,
-                       until=args.until, decisions_path=args.decisions, owner_board_path=args.owner_board)
+                       until=args.until, config=cfg_arg, models=mod_arg, decisions_path=args.decisions,
+                       owner_board_path=args.owner_board, fetch_current=fetch_cur)
     except (OSError, ValueError) as exc:
         print(f"tick: {exc}", file=sys.stderr); return 1
     failed = sum(1 for r in res.results if not r.ok)
+    if res.error: print(f"tick: {res.error}", file=sys.stderr)
     try:
         if args.as_json:
             print(json.dumps({"ts": res.ts, "elapsed_seconds": res.elapsed_seconds, "dry_run": res.dry_run, "tiers": list(res.tiers),
                               "counts": dict(res.counts), "failed": failed, "appended": len(res.appended),
                               "unknown_count": len(res.unknown), "unknown": list(res.unknown[:50]), "unreadable": res.unreadable,
+                              **({"error": res.error} if res.error else {}),
                               "actions": [{"kind": r.action.kind, "target": r.action.target, "detail": r.action.detail,
                                            "ok": r.ok, "skipped": r.skipped, "output": r.output} for r in res.results]}, indent=2))
-        else:
+        elif not res.error:
             print(_format_summary(res))
     except BrokenPipeError:
-        return 0 if (res.dry_run or failed == 0) else 1
-    return 0 if (res.dry_run or failed == 0) else 1
+        return 0 if (not res.error and (res.dry_run or failed == 0)) else 1
+    return 0 if (not res.error and (res.dry_run or failed == 0)) else 1
 
 
 if __name__ == "__main__":
