@@ -376,7 +376,7 @@ class V2GateConstraintsTests(unittest.TestCase):
         lines = source.splitlines()
         self.assertLessEqual(len(lines), 150, f"gate.py has {len(lines)} lines (cap 150)")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections.abc", "json", "re", "typing"}
+        allowed = {"__future__", "collections.abc", "coordinator.v2", "json", "re", "typing"}
         imported: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

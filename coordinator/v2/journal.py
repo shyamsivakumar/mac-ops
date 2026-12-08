@@ -44,28 +44,47 @@ _RUN_EVENTS = frozenset(
 KNOWN_EVENTS: frozenset[str] = frozenset((
     "auto_revert launch_deferred resend_no_thread "  # old-harness kinds added 2026-12-06/07; v2 records, never acts
     "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned "
-    "attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch "
+    "attempt_ended attempt_started auto_release auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch "
     "board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned close_failed "
     "conflict_sent dead_run_reported decision decision_answered decision_cleared decision_expired "
     "decision_queue_cleared decision_queue_fallback decision_queue_fallback_failed decision_queued decision_shown "
     "dispatch_overrun dropped enqueued experiment_needs_click experiment_promoted experiment_promotion_refused "
     "experiment_undone fix_idle fix_resent fix_sent fix_skipped_owned floor_topup gap gate_cap_waived gate_finding "
-    "gate_finding_label gate_queued gate_score_dropped gate_skipped gate_verdict inbox_run_failed inbox_would_wake "
+    "gate_finding_label gate_queued gate_score_dropped gate_skipped gate_tampered gate_verdict inbox_run_failed inbox_would_wake "
     "incident_filed incident_invalid incident_open_failed incident_oversize incident_poll_failed "
     "incident_reconcile_failed incident_reconciled incident_start_failed incident_started incident_state_unreadable "
     "install_verified issue_already_closed job_ended launch_failed launched learner_tick main_refresh_fetch_timeout "
     "merge_health_needs_review merge_health_probe merge_health_unreadable merge_held merge_intent merged "
-    "merged_outside_lane older_heads partial_merged placement prereview_findings prereview_queued prereview_skipped "
+    "merged_outside_lane older_heads owner_grace_expired partial_merged placement prereview_findings prereview_queued prereview_skipped "
     "proof_fetch_failed proof_rescoped proof_run provider_blocked provider_exhausted provider_probe_failed "
-    "provider_rate_limited provider_unblocked queue_fallback recut refused resend reviewer_token_missing round_cap "
+    "provider_rate_limited provider_unblocked queue_fallback recut refused repo_access_alert_failed repo_access_blocked resend reviewer_token_missing round_cap "
     "round_cap_extended route_observed rule_proposed run_early_end scope_checked scope_read_failed scope_to_builder "
     "slots stack_base_unreadable stack_prepared start_deferred thread_archived thread_ended ticket_abandoned "
     "ticket_closed ticket_opened ticket_started verdict_block_missing verify_fix_result wait_cycle_broken "
     "wait_source_unreadable worker_timeout "
     "claim_released gate review fix merge_hold pr_opened pr_updated pr_closed ticket_stage run_reaped "
     "decision_raised limit_learned start_refused job_started pr_head pr_new_head start_pass tick "
-    "ticket_parked ticket_unparked ticket_updated launch_deferred route_result"
+    "ticket_parked ticket_unparked ticket_updated launch_deferred route_result "
+    "activity_scheduled activity_started activity_heartbeat activity_ended runner_health placed place_wait "
+    "observed action_planned tick_ended property_violated property_healed fix_ticket_opened main_checked scorecard_day"
 ).split())
+_EVENT_FIELDS: dict[str, tuple[str, ...]] = {
+    "attempt_started": ("ts", "event", "attempt"), "attempt_ended": ("ts", "event", "attempt"),
+    "gate": ("ts", "event", "repo", "pr", "head"), "gate_verdict": ("ts", "event", "repo", "pr", "head"),
+    "gate_finding": ("ts", "event", "repo", "pr", "head"), "merged": ("ts", "event", "repo", "pr", "head"),
+    "ticket_opened": ("ts", "event", "repo", "ticket"), "ticket_started": ("ts", "event", "repo", "ticket"),
+    "activity_scheduled": ("ts", "event", "attempt"), "activity_started": ("ts", "event", "attempt"),
+    "activity_heartbeat": ("ts", "event", "attempt"), "activity_ended": ("ts", "event", "attempt"),
+    "runner_health": ("ts", "event"), "placed": ("ts", "event", "attempt"), "place_wait": ("ts", "event"),
+    "observed": ("ts", "event"), "action_planned": ("ts", "event"), "tick_ended": ("ts", "event"),
+    "property_violated": ("ts", "event"), "property_healed": ("ts", "event"),
+    "fix_ticket_opened": ("ts", "event", "repo", "ticket"), "main_checked": ("ts", "event"), "scorecard_day": ("ts", "event"),
+}
+EVENT_REGISTRY: Mapping[str, tuple[str, ...]] = MappingProxyType({ev: _EVENT_FIELDS.get(ev, ("ts", "event")) for ev in sorted(KNOWN_EVENTS)})
+
+
+def dump_registry() -> dict[str, Any]:
+    return {"version": JOURNAL_VERSION, "events": {ev: list(fields) for ev, fields in EVENT_REGISTRY.items()}}
 
 
 def _reject_constant(token: str) -> Any:
@@ -603,3 +622,7 @@ def reconcile(jstate: JournalState, current: Mapping[str, Any]) -> JournalState:
         tickets[key] = replace(prev_t, stage=stg, key=tkey, labels=lbls) if prev_t is not None else TicketView(key[0], key[1], stg, key=tkey, labels=lbls)
     runs = {rk: (rv if not rv.thread or rv.thread in unsettled or rv.status not in ("queued", "running") else replace(rv, status="ended", outcome=rv.outcome or "settled")) for rk, rv in jstate.runs.items()}
     return replace(jstate, open_prs=MappingProxyType(open_prs), tickets=MappingProxyType(tickets), runs=MappingProxyType(runs))
+
+
+if __name__ == "__main__":
+    print(json.dumps(dump_registry(), indent=2, sort_keys=True))

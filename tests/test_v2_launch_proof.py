@@ -310,7 +310,7 @@ class V2LaunchConstraintsTests(unittest.TestCase):
         lines = source.splitlines()
         self.assertLessEqual(len(lines), 420, f"launch.py has {len(lines)} lines (target <= 420)")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections", "collections.abc", "math", "re", "typing"}
+        allowed = {"__future__", "collections", "collections.abc", "coordinator.v2", "math", "re", "typing"}
         imported: set[str] = set()
         forbidden_calls = {"open", "eval", "exec", "__import__"}
         for node in ast.walk(tree):

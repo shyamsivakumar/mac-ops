@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Set as AbstractSet
 import math, re
 from typing import Any, Dict, NamedTuple, Optional, Tuple
+from coordinator.v2 import journal
 
 DEFAULT_BASE_REF, DEFAULT_CAP, DEFAULT_REVIEW_MAX, DEFAULT_LOCAL_SLOTS, DEFAULT_CPUS, MAX_ATTEMPTS, EARLY_END_LOOP_CAP = "origin/main", 999, 999, 4, 14, 3, 2
 BUILD_TASK_TYPES = frozenset("standard risky design large ui research rca chore worker quick hard".split())
@@ -16,7 +17,6 @@ _AMP_PREFIXES, _DOMAIN_TOKENS = {"gpt": "openai", "claude": "anthropic", "gemini
 _VENDORS = tuple(p.split(":") for p in "claude:anthropic gpt:openai o3:openai o4:openai kimi:moonshot gemini:google grok:xai deepseek:deepseek glm:zai qwen:qwen minimax:minimax cursor:cursor".split())
 _PROVIDER_EVENTS = frozenset("provider_blocked provider_exhausted provider_rate_limited provider_probe_failed provider_unblocked".split())
 _STATE_EVENTS = _PROVIDER_EVENTS | frozenset("attempt_started launched attempt_ended job_ended thread_ended dropped launch_failed limit_learned route_observed run_early_end run_reaped".split())
-_KNOWN_LAUNCH_EVENTS = _STATE_EVENTS | frozenset("after_launch_failed conflict_sent enqueued fix_sent gate_queued launch_deferred placement prereview_queued refused resend route_result slots thread_archived ticket_started".split())
 _SHA_RE, _BASE_REF_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[A-Za-z0-9._/-]+$")
 _REQ_TICKET, _REQ_HEADED = re.compile(r"^ticket:([^#:\s]+/[^#:\s]+)#(\d+):a(\d+)$"), re.compile(r"^(gate|fix|review|prereview|prereview-fix|vote|check):([^#:\s]+/[^#:\s]+)#(\d+):([0-9a-f]{7,40})(?::(.+))?$")
 _SOL_OPT, _LIGHT, _HARD = [{"id": "reasoningEffort", "value": "max"}], ("quick", "chore", "standard", "ui", "research"), ("rca", "risky", "design", "hard")
@@ -80,7 +80,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if data is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
     if it is not None and (not isinstance(it, (int, str)) or isinstance(it, bool)): return ev, {}, "bad_item"
     d: Mapping[str, Any] = data or {}
-    if ev not in _KNOWN_LAUNCH_EVENTS: return ev, d, ("unknown_launch_event" if any(t in ev for t in _DOMAIN_TOKENS) else None)
+    if ev not in journal.KNOWN_EVENTS: return ev, d, ("unknown_launch_event" if any(t in ev for t in _DOMAIN_TOKENS) else None)
     return ev, d, (
         "bad_attempt_started" if ev == "attempt_started" and not _s(raw.get("attempt")) else
         "bad_attempt_ended" if ev == "attempt_ended" and not (_s(raw.get("attempt")) or _int(raw.get("attempt"))) else

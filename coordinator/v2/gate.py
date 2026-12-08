@@ -5,12 +5,12 @@ from collections.abc import Iterable, Mapping
 import json
 import re
 from typing import Any, NamedTuple
+from coordinator.v2 import journal
 
 _FENCE, _JSON_BLOCK = re.compile(r"(?s)```.*?```"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 _EVIDENCE = re.compile(r"(?m)^[ \t]*(CHECK|PROVIDES|UI_VISUAL):[ \t]+(PASS|FAIL)\b(?:[ \t]+([0-9a-f]{40})\b)?")
 _VERDICT_LINE, _SHA_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)\b"), re.compile(r"^[0-9a-f]{40}$")
 _VENDORS = (("claude", "anthropic"), ("gpt", "openai"), ("o3", "openai"), ("o4", "openai"), ("kimi", "moonshot"), ("gemini", "google"), ("grok", "xai"), ("deepseek", "deepseek"), ("glm", "zai"), ("qwen", "qwen"), ("minimax", "minimax"), ("cursor", "cursor"))
-_KNOWN_GATE = frozenset({"gate", "gate_verdict", "gate_finding", "gate_queued", "gate_skipped", "gate_cap_waived", "gate_score_dropped", "review", "prereview_findings", "prereview_queued", "prereview_skipped", "canary_verdict", "reviewer_token_missing", "verdict_block_missing"})
 _VERDICT_EVS, _VERDICTS = frozenset({"gate", "gate_verdict", "review"}), frozenset({"PASS", "FAIL", "SPLIT"})
 _SEVS = frozenset({"critical", "major", "minor", None})
 
@@ -68,7 +68,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if ev is None: return None, {}, "missing_event"
     if data is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
     d: Mapping[str, Any] = data or {}
-    err = ("unknown_gate_event" if any(w in ev for w in ("gate", "review", "verdict")) and ev not in _KNOWN_GATE else
+    err = ("unknown_gate_event" if any(w in ev for w in ("gate", "review", "verdict")) and ev not in journal.KNOWN_EVENTS else
            "bad_finding_severity" if ev == "gate_finding" and d.get("severity") not in _SEVS else
            "bad_prereview_findings" if ev == "prereview_findings" and "findings" in d and not isinstance(d["findings"], (str, list)) else None)
     return ev, d, err

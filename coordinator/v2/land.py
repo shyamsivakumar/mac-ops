@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, NamedTuple
 
-from coordinator.v2 import gate
+from coordinator.v2 import gate, journal
 
 _FENCE, _JSON_BLOCK = re.compile(r"(?s)(?:```.*?```|~~~.*?~~~)"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 _PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
@@ -16,7 +16,6 @@ _NON_FINDING_LINE = re.compile(r"(?i)^[ \t]*(?:#+[ \t]*|[-*][ \t]+)?\**[ \t]*(?:
 _FINDING_HEAD, _FINDING_LINE = re.compile(r"(?i)^[ \t]*#+[ \t]*findings?\b"), re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?\**[ \t]*(?:f\d+\b|(?:\d+\.[ \t]+)?\**(?:critical|major|minor|findings?|zero[- ]witness\s+proof)\b|acceptance\s+\d+\s*:\s*unmet\b)")
 _CANT_START_RE = re.compile(r"(?i)template\s+sections|missing\s+type\s+label|needs\s+exactly\s+one|more\s+than\s+one|unknown\s+(?:type|stage|priority)|already\s+merged|cannot\s+start|keyProblems|not\s+templated")
 _LAND_TARGET = frozenset({"merged", "merge_intent", "merge_held", "merge_hold", "merged_outside_lane", "partial_merged", "ticket_closed", "close_failed", "round_cap", "round_cap_extended"})
-_KNOWN_LAND = _LAND_TARGET | frozenset({"merge_health_probe", "issue_already_closed"})
 _OBS_HEAD_EVS = _LAND_TARGET | frozenset({"scope_checked", "proof_run", "gate_queued", "prereview_queued", "launched", "attempt_started", "enqueued", "gate_cap_waived", "pr_head"})
 _TICKET_EVS = frozenset({"merged", "merged_outside_lane", "partial_merged", "ticket_closed", "close_failed", "gate_finding", "launched", "enqueued", "attempt_started", "attempt_ended", "ticket_started", "claim", "pr_head"})
 _TK_STATE_EVS = _TICKET_EVS | frozenset({"ticket_opened", "start_refused", "refused", "issue_already_closed"})
@@ -59,7 +58,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if ev is None: return None, {}, "missing_event"
     if data is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
     d: Mapping[str, Any] = data or {}
-    if any(w in ev for w in ("merge", "close", "round_cap", "land")) and ev not in _KNOWN_LAND: return ev, d, "unknown_land_event"
+    if any(w in ev for w in ("merge", "close", "round_cap", "land")) and ev not in journal.KNOWN_EVENTS: return ev, d, "unknown_land_event"
     if ev in _LAND_TARGET and (not _s(raw.get("repo")) or _pos_int(raw.get("pr")) is None or not _s(raw.get("head"))): return ev, d, "bad_land_target"
     if ev in ("ticket_opened", "start_refused") and (not _s(raw.get("repo")) or _pos_int(raw.get("ticket")) is None): return ev, d, "bad_ticket_target"
     g_ev, _, g_err = gate._shape_error(raw)

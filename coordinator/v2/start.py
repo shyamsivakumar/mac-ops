@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import math, posixpath, re
 from typing import Any, NamedTuple
+from coordinator.v2 import journal
 
 DEFAULT_LEASE, SIDE_EFFECT_WINDOW, DEFAULT_PARK_AFTER, MAX_LOOSE_REQUEUES, MAX_ATTEMPTS_WITHOUT_PR = 720.0, 600.0, 3, 3, 3
 HOLD_LABEL, PARK_LABEL = "stage:hold", "stage:parked"
@@ -25,13 +26,6 @@ _CLOSE_PASS_RE, _PARTIAL_YES_RE = re.compile(r"VERDICT: PASS\.\s*Merged via #(\d
 _SHA_RE, _BRANCH_RE, _REQ_TICKET_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]*$"), re.compile(r"^ticket:([^/\s#]+/[^/\s#]+)#(\d+):a(\d+)$")
 _PARKABLE = frozenset("type_label stage_label label key template already_merged approval_required attempts_cap repo_unconfigured".split())
 _CRITICAL_STATE_EVS = frozenset("claim claim_released ticket_started attempt_started launched".split())
-_KNOWN_EVENTS = frozenset((
-    "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned attempt_ended attempt_started auto_release_preflight_failed background_wake_resend backstop_catch board_cli canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned claim_released close_failed conflict_sent "
-    "dead_run_reported decision decision_answered decision_cleared decision_expired decision_queued decision_raised decision_shown dropped enqueued fix fix_idle fix_resent fix_sent fix_skipped_owned floor_topup gate gate_cap_waived gate_finding gate_queued gate_score_dropped gate_skipped gate_verdict inbox_would_wake "
-    "incident_poll_failed install_verified issue_already_closed job_ended job_started launch_failed launched learner_tick limit_learned merge_health_probe merge_held merge_intent merged merged_outside_lane older_heads partial_merged placement pr_closed pr_head pr_opened prereview_findings prereview_queued prereview_skipped "
-    "proof_fetch_failed proof_rescoped proof_run provider_blocked provider_exhausted provider_probe_failed provider_rate_limited provider_unblocked recut refused resend review reviewer_token_missing round_cap round_cap_extended route_observed run_early_end run_reaped scope_checked scope_to_builder slots "
-    "stack_base_unreadable stack_prepared start_deferred start_pass start_refused thread_archived thread_ended tick ticket_closed ticket_opened ticket_parked ticket_started ticket_unparked ticket_updated verdict_block_missing worker_timeout"
-).split())
 
 
 class StartCandidate(NamedTuple):
@@ -167,7 +161,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if not isinstance(raw, Mapping): return None, {}, "not_a_mapping"
     if (ev := _s(raw.get("event"))) is None: return None, {}, "missing_event"
     if (data := raw.get("data")) is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
-    if ev not in _KNOWN_EVENTS: return ev, {}, "unknown_event"
+    if ev not in journal.KNOWN_EVENTS: return ev, {}, "unknown_event"
     for f in ("ticket", "pr"):
         if (v := raw.get(f)) is not None and (isinstance(v, bool) or not isinstance(v, (int, str)) or (isinstance(v, str) and _ascii_pos_int(v) is None)): return ev, {}, f"bad_{f}"
     if (item := raw.get("item")) is not None and (isinstance(item, bool) or not isinstance(item, (int, str))): return ev, {}, "bad_item"

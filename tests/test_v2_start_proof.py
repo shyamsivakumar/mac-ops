@@ -189,7 +189,7 @@ class V2StartConstraintsTests(unittest.TestCase):
     def test_stdlib_only_and_zero_io(self) -> None:
         source = START_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections.abc", "datetime", "math", "posixpath", "re", "typing"}
+        allowed = {"__future__", "collections.abc", "coordinator.v2", "datetime", "math", "posixpath", "re", "typing"}
         imported: set[str] = set()
         forbidden_calls = {"open", "exec", "eval", "__import__", "compile"}
         bad_calls: list[str] = []
