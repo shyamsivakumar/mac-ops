@@ -18,7 +18,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>ORB_DISPATCH</key><string>1</string>
-        <key>ORB_REPOS</key><string>strategy-replay-workbench,fantasy-football-toolkit,scripture-scroll,scrapers,sams-llm-wiki,alpha-agent</string>
+        <key>ORB_REPOS</key><string>strategy-replay-workbench,fantasy-football-toolkit,scripture-scroll,scrapers,sams-llm-wiki</string>
         <key>COORDQ_GATE_ACT</key>
         <string>@HOME@/.local/bin/overnight</string>
         <key>COORDINATOR_GH_CACHE</key>

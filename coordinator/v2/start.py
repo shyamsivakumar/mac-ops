@@ -12,8 +12,8 @@ DEFAULT_TEMPLATE: tuple[str, ...] = ("Goal and why", "Context", "Scope and non-g
 DEFAULT_OPEN_ONLY, VALID_STAGES, VALID_PRIORITIES = frozenset({"Failure behavior", "Empirical proof", "Standing instruction"}), frozenset({"backlog", "todo"}), frozenset({"1", "2", "3", "4"})
 VALID_TYPES, LEGACY_BUILDERS = frozenset("standard risky design large ui research rca chore".split()), {"deepseek": "neon", "kimi": "neon", "router": "neon"}
 DEFAULT_REPOS: dict[str, dict[str, Any]] = {
-    "shyamsivakumar/mac-ops": {"key": "MO", "hotFiles": ("coordinator/bin/coordq", "tests/overnight_selftest_proof.py")}, "digitized/Concerning": {"key": "NING"},
-    **{f"shyamsivakumar/{r}": {"key": k} for r, k in (("strategy-replay-workbench", "SRW"), ("alpha-agent", "AT"), ("scrapers", "SCR"), ("sams-llm-wiki", "LMW"), ("fantasy-football-toolkit", "FFBT"))},
+    "shyamsivakumar/mac-ops": {"key": "MO", "hotFiles": ("coordinator/v2/tick.py", "coordinator/tools/ticket")}, "digitized/Concerning": {"key": "NING"},
+    **{f"shyamsivakumar/{r}": {"key": k} for r, k in (("strategy-replay-workbench", "SRW"), ("scrapers", "SCR"), ("sams-llm-wiki", "LMW"), ("fantasy-football-toolkit", "FFBT"))},
     **{f"shyamsivakumar/{r}": {"key": k, "maxBuilders": 0} for r, k in (("scripture-scroll", "STS"), ("CineJar", "JAR"), ("openscan", "OPN"), ("recoup", "RCP"), ("catalouge", "CTL"), ("tunerise", "TNR"))},
 }
 _HEADING_RE, _TITLE_KEY_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$"), re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")

@@ -14,7 +14,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
-BIN = TESTS_DIR.parent / "coordinator" / "bin"
+BIN = TESTS_DIR.parent / "coordinator" / "tools"
 
 # Routing mechanics (fallback order, vendor split, quota re-routing) are tested against a fixed multi-model pool.
 # Production coordinator/models.json is Neon builds and Opus 5.5 reviews only (Shyam 2026-12-07); its own pools

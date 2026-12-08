@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = str(ROOT / "coordinator/bin")
+BIN = str(ROOT / "coordinator/tools")
 if BIN not in sys.path:
     sys.path.insert(0, BIN)
 
@@ -62,9 +62,9 @@ def _run_pr_check(repo, ticket_body, pr_files, *, pr_body=None, issue=1999):
 
 class CloseCheckRegistryProofTest(unittest.TestCase):
     def test_mac_ops_new_bin_module_allows_three_mandatory_registries(self):
-        ticket_body = "## Scope\nIn:\n- `coordinator/bin/foo_bar.py`\n"
+        ticket_body = "## Scope\nIn:\n- `coordinator/tools/foo_bar.py`\n"
         pr_files = [
-            {"filename": "coordinator/bin/foo_bar.py", "status": "added"},
+            {"filename": "coordinator/tools/foo_bar.py", "status": "added"},
             {"filename": "coordinator/PARTS.md", "status": "modified"},
             {"filename": "policy/fr_dp.json", "status": "modified"},
             {"filename": "scripts/design_matrix.py", "status": "modified"},
@@ -77,9 +77,9 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
         self.assertEqual(scope["status"], close_check.PASS)
 
     def test_modifying_existing_bin_module_does_not_allow_registries(self):
-        ticket_body = "## Scope\nIn:\n- `coordinator/bin/close_check.py`\n"
+        ticket_body = "## Scope\nIn:\n- `coordinator/tools/close_check.py`\n"
         pr_files = [
-            {"filename": "coordinator/bin/close_check.py", "status": "modified"},
+            {"filename": "coordinator/tools/close_check.py", "status": "modified"},
             {"filename": "coordinator/PARTS.md", "status": "modified"},
             {"filename": "policy/fr_dp.json", "status": "modified"},
             {"filename": "scripts/design_matrix.py", "status": "modified"},
@@ -105,9 +105,9 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
             ),
             (
                 "added_non_py_under_bin",
-                "In: `coordinator/bin/helper.sh`\n",
+                "In: `coordinator/tools/helper.sh`\n",
                 [
-                    {"filename": "coordinator/bin/helper.sh", "status": "added"},
+                    {"filename": "coordinator/tools/helper.sh", "status": "added"},
                     {"filename": "policy/fr_dp.json", "status": "modified"},
                     {"filename": PROOF_PATH, "status": "added"},
                 ],
@@ -115,11 +115,11 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
             ),
             (
                 "renamed_into_bin_py",
-                "In: `coordinator/bin/foo_bar.py`, `coordinator/bin/old_bar.py`\n",
+                "In: `coordinator/tools/foo_bar.py`, `coordinator/tools/old_bar.py`\n",
                 [
                     {
-                        "filename": "coordinator/bin/foo_bar.py",
-                        "previous_filename": "coordinator/bin/old_bar.py",
+                        "filename": "coordinator/tools/foo_bar.py",
+                        "previous_filename": "coordinator/tools/old_bar.py",
                         "status": "renamed",
                     },
                     {"filename": "scripts/design_matrix.py", "status": "modified"},
@@ -129,20 +129,20 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
             ),
             (
                 "added_bin_py_out_of_scope",
-                "In: `coordinator/bin/other.py`\n",
+                "In: `coordinator/tools/other.py`\n",
                 [
-                    {"filename": "coordinator/bin/other.py", "status": "modified"},
-                    {"filename": "coordinator/bin/sneaky.py", "status": "added"},
+                    {"filename": "coordinator/tools/other.py", "status": "modified"},
+                    {"filename": "coordinator/tools/sneaky.py", "status": "added"},
                     {"filename": "policy/fr_dp.json", "status": "modified"},
                     {"filename": PROOF_PATH, "status": "added"},
                 ],
-                ("coordinator/bin/sneaky.py", "policy/fr_dp.json"),
+                ("coordinator/tools/sneaky.py", "policy/fr_dp.json"),
             ),
             (
                 "added_in_scope_bin_py_does_not_allow_registry_test_or_unrelated_file",
-                "In: `coordinator/bin/foo_bar.py`\n",
+                "In: `coordinator/tools/foo_bar.py`\n",
                 [
-                    {"filename": "coordinator/bin/foo_bar.py", "status": "added"},
+                    {"filename": "coordinator/tools/foo_bar.py", "status": "added"},
                     {"filename": "scripts/design_matrix.py", "status": "modified"},
                     {"filename": "tests/test_design_matrix.py", "status": "modified"},
                     {"filename": "policy/fr_dp_baseline.json", "status": "modified"},
@@ -163,22 +163,22 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
         cases = [
             (
                 "out_inline",
-                "## Scope\nIn: `coordinator/bin/foo_bar.py`\nOut: `policy/fr_dp.json`\n",
+                "## Scope\nIn: `coordinator/tools/foo_bar.py`\nOut: `policy/fr_dp.json`\n",
                 "policy/fr_dp.json",
             ),
             (
                 "must_not_touch",
-                "In: `coordinator/bin/foo_bar.py`. Must not touch `scripts/design_matrix.py`.\n",
+                "In: `coordinator/tools/foo_bar.py`. Must not touch `scripts/design_matrix.py`.\n",
                 "scripts/design_matrix.py",
             ),
             (
                 "out_section",
-                "## Scope\nIn: `coordinator/bin/foo_bar.py`\n\n## Out of scope\n- `coordinator/PARTS.md`\n",
+                "## Scope\nIn: `coordinator/tools/foo_bar.py`\n\n## Out of scope\n- `coordinator/PARTS.md`\n",
                 "coordinator/PARTS.md",
             ),
         ]
         pr_files = [
-            {"filename": "coordinator/bin/foo_bar.py", "status": "added"},
+            {"filename": "coordinator/tools/foo_bar.py", "status": "added"},
             {"filename": "coordinator/PARTS.md", "status": "modified"},
             {"filename": "policy/fr_dp.json", "status": "modified"},
             {"filename": "scripts/design_matrix.py", "status": "modified"},
@@ -193,14 +193,14 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
                 self.assertIn(excluded_path, scope["detail"])
 
     def test_non_mac_ops_repos_are_unaffected(self):
-        ticket_body = "## Scope\nIn:\n- `coordinator/bin/foo_bar.py`\n"
+        ticket_body = "## Scope\nIn:\n- `coordinator/tools/foo_bar.py`\n"
         other_repo = "shyamsivakumar/alpha-agent"
         # 1. Direct strict item_scope with a non-mac-ops repo still refuses the 3 files.
         item = close_check.item_scope(
             ticket_body,
-            ["coordinator/bin/foo_bar.py", *REGISTRIES],
+            ["coordinator/tools/foo_bar.py", *REGISTRIES],
             strict=True,
-            added={"coordinator/bin/foo_bar.py"},
+            added={"coordinator/tools/foo_bar.py"},
             repo=other_repo,
         )
         self.assertEqual(item["status"], close_check.FAIL)
@@ -210,7 +210,7 @@ class CloseCheckRegistryProofTest(unittest.TestCase):
         # 2. run_check on a non-mac-ops repo still reports them as additional product-repo files,
         # never treating them as in-scope mac-ops registries.
         pr_files = [
-            {"filename": "coordinator/bin/foo_bar.py", "status": "added"},
+            {"filename": "coordinator/tools/foo_bar.py", "status": "added"},
             {"filename": "coordinator/PARTS.md", "status": "modified"},
             {"filename": "policy/fr_dp.json", "status": "modified"},
             {"filename": "scripts/design_matrix.py", "status": "modified"},

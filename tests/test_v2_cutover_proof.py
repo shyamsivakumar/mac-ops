@@ -276,12 +276,13 @@ class V2CutoverArchitectureTests(unittest.TestCase):
 
     def test_runtime_tree_line_count_is_measured(self) -> None:
         v2_files, v2_raw, v2_code = _count_python_lines(V2_DIR)
-        bin_files, _, bin_code = _count_python_lines(ROOT / "coordinator/bin")
-        ov_files, _, ov_code = _count_python_lines(ROOT / "coordinator/overnight")
+        tools_files, _, tools_code = _count_python_lines(ROOT / "coordinator/tools")
         self.assertEqual(v2_files, 13)
         self.assertGreater(v2_raw, 0)
-        self.assertLess(v2_code, bin_code + ov_code)
-        self.assertGreater(bin_files + ov_files, 0)
+        self.assertFalse((ROOT / "coordinator/bin").exists())
+        self.assertFalse((ROOT / "coordinator/overnight").exists())
+        self.assertGreater(tools_files, 0)
+        self.assertLess(v2_code, tools_code)
 
 
 class V2CutoverInstallAndVerifyTests(unittest.TestCase):
@@ -1282,6 +1283,122 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
             self.assertEqual(len(errors), 2, errors)
             self.assertTrue(all("could not verify dev.coordinator.v2.tick is unloaded" in e for e in errors), errors)
 
+
+
+class V2ToolsAndRetiredLinksTests(unittest.TestCase):
+    def test_install_v2_retires_old_bin_links_keeps_tools_and_gh_unbroken_and_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-tools-") as td:
+            root = Path(td).resolve()
+            home = root / "home"
+            real_bin = root / "real-bin"
+            real_bin.mkdir(parents=True)
+            real_gh = real_bin / "gh"
+            real_gh.write_text("#!/bin/sh\necho 'gh version 2.99.0 (fake-real)'\n")
+            real_gh.chmod(0o755)
+
+            # Seed an old release with retired + kept links plus an unrelated user link
+            old_rel = home / install_coordinator.BIN_RELEASES / "releases" / "20261206-000000-old"
+            old_rel.mkdir(parents=True)
+            bin_dir = home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            for name in ("coordq", "overnight", "lane_driver.py", "supervisor.py", "selftest.py", "gh", "ticket", "alarms.py"):
+                (old_rel / name).write_text("#!/bin/sh\necho old\n")
+                (old_rel / name).chmod(0o755)
+                (bin_dir / name).symlink_to(f"../lib/coordinator/current/{name}")
+            (home / install_coordinator.BIN_RELEASES / "current").symlink_to("releases/20261206-000000-old")
+            unrelated_target = root / "other-tool"
+            unrelated_target.write_text("#!/bin/sh\necho keep\n")
+            (bin_dir / "custom-user-tool").symlink_to(str(unrelated_target))
+
+            # 1. Smoke failure rolls back current release AND restores retired links.
+            fake_rb = FakeLaunchd()
+            path_with_shim = f"{bin_dir}:{real_bin}:/usr/bin:/bin"
+            with _fake_real_home_stack(home, fake_rb), \
+                    mock.patch.dict(os.environ, {"PATH": path_with_shim}), \
+                    mock.patch.object(
+                        install_coordinator, "v2_smoke_checks",
+                        return_value=[{"command": ["ticket"], "healthy": False, "error": "forced"}],
+                    ):
+                with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        install_coordinator.install_v2(ROOT, False, home)
+            self.assertEqual(os.readlink(home / install_coordinator.BIN_RELEASES / "current"), "releases/20261206-000000-old")
+            for retired_name in ("coordq", "overnight", "lane_driver.py", "supervisor.py", "selftest.py"):
+                self.assertTrue((bin_dir / retired_name).is_symlink(), f"rollback lost {retired_name}")
+
+            # 2. Successful install_v2 exposes new release, removes retired links, keeps gh & tools working.
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake), mock.patch.dict(os.environ, {"PATH": path_with_shim}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home)
+
+            for retired_name in ("coordq", "overnight", "lane_driver.py", "supervisor.py", "selftest.py"):
+                self.assertFalse((bin_dir / retired_name).exists() or (bin_dir / retired_name).is_symlink(),
+                                 f"retired link still present: {retired_name}")
+            self.assertTrue((bin_dir / "custom-user-tool").is_symlink())
+            dangling = [e.name for e in bin_dir.iterdir() if e.is_symlink() and not e.exists()]
+            self.assertEqual(dangling, [], f"dangling links in ~/.local/bin: {dangling}")
+
+            # Kept tools all work directly from installed ~/.local/bin
+            env = {**os.environ, "HOME": str(home), "PATH": path_with_shim, "COORDINATOR_GH_VIA": "gateway"}
+            gh_out = subprocess.run([str(bin_dir / "gh"), "--version"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(gh_out.returncode, 0, gh_out.stderr)
+            self.assertIn("fake-real", gh_out.stdout)
+            for sub in ("open", "set"):
+                tk_out = subprocess.run(["/usr/bin/python3", str(bin_dir / "ticket"), sub, "--help"], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(tk_out.returncode, 0, tk_out.stderr)
+            al_out = subprocess.run(
+                ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import alarms, models; assert callable(alarms.board_update) and callable(models.pi_routes)", str(bin_dir)],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(al_out.returncode, 0, al_out.stderr)
+
+            # 3. Stripped PATH omitting ~/.local/bin preserves existing gh symlink (never dangles).
+            with _fake_real_home_stack(home, fake), mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):
+                wanted: list = []
+                install_coordinator.v2_changes(ROOT, home, out_wanted=wanted)
+                wanted_bin = {t for t, _, _ in wanted if install_coordinator.bin_link_target(t, home) is not None}
+                self.assertIn(bin_dir / "gh", wanted_bin)
+                self.assertEqual(install_coordinator.retired_bin_links(home, wanted_bin), [])
+
+    def test_migration_preserves_retired_links_until_second_install_and_missing_tool_fails_smoke(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mac-ops-v2-mig-") as td:
+            home = Path(td).resolve()
+            old_rel = home / install_coordinator.BIN_RELEASES / "releases/20261206-000000-old"
+            old_rel.mkdir(parents=True)
+            bin_dir = home / ".local/bin"
+            bin_dir.mkdir(parents=True)
+            for name in ("coordq", "overnight"):
+                (old_rel / name).write_text("#!/bin/sh\necho old\n")
+                (old_rel / name).chmod(0o755)
+                (bin_dir / name).symlink_to(f"../lib/coordinator/current/{name}")
+            (home / install_coordinator.BIN_RELEASES / "current").symlink_to("releases/20261206-000000-old")
+            # One wanted tool is a legacy regular file -> triggers atomic migration pass.
+            (bin_dir / "ticket").write_text("#!/bin/sh\necho legacy-regular\n")
+            (bin_dir / "ticket").chmod(0o755)
+
+            fake = FakeLaunchd()
+            with _fake_real_home_stack(home, fake):
+                out1 = io.StringIO()
+                with contextlib.redirect_stdout(out1):
+                    install_coordinator.install_v2(ROOT, False, home)
+            self.assertIn("Migrated ~/.local/bin", out1.getvalue())
+            dangling_after_mig = [e.name for e in bin_dir.iterdir() if e.is_symlink() and not e.exists()]
+            self.assertEqual(dangling_after_mig, [], f"migration left dangling links: {dangling_after_mig}")
+
+            # Second install completes cutover and removes retired links.
+            with _fake_real_home_stack(home, fake), \
+                    mock.patch.object(install_coordinator, "legacy_bin_readers", return_value=[]):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    install_coordinator.install_v2(ROOT, False, home)
+            self.assertFalse((bin_dir / "coordq").is_symlink())
+            self.assertFalse((bin_dir / "overnight").is_symlink())
+            self.assertEqual([e.name for e in bin_dir.iterdir() if e.is_symlink() and not e.exists()], [])
+
+            # Missing/dangling kept tool MUST fail v2_smoke_checks (never silently pass).
+            (bin_dir / "ticket").unlink()
+            checks = install_coordinator.v2_smoke_checks(home)
+            self.assertFalse(all(c["healthy"] for c in checks), checks)
 
 if __name__ == "__main__":
     unittest.main()

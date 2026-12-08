@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coordinator.bin import tickets_config
+from coordinator.tools import tickets_config
 
 
 class TicketsConfigLoaderProof(unittest.TestCase):
