@@ -261,18 +261,20 @@ QUOTA, VERDICT_RE = re.compile(rb"quota|usage limit|rate.limit|billing|auth.requ
 PILOT_DOC_RE, PASS_SUFFIX = re.compile(r"docs/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.]md"), "\nVERDICT: PASS"
 
 def sandbox_profile(scratch: str | Path, home: str | Path, *, extra_read_paths: Sequence[str | Path] = (),
-                    extra_write_paths: Sequence[str | Path] = (), host: str | Path | None = None) -> list[str]:
+                    extra_write_paths: Sequence[str | Path] = (), host: str | Path | None = None,
+                    allow_checkout_write: bool = False, allow_git_exec: bool = False) -> list[str]:
     def _lit(p: str | Path) -> str: return json.dumps(str(Path(p).resolve()))
     host_path = Path.home() if host is None else Path(host)
     reads = " ".join(f"(subpath {_lit(p)})" for p in (home, scratch, *extra_read_paths))
     writes = " ".join(f"(subpath {_lit(p)})" for p in (scratch, *extra_write_paths))
+    exec_deny = "gh|ssh" if allow_git_exec else "git|gh|ssh"
+    checkout_deny = "" if allow_checkout_write else f'\n(deny file-write* (subpath {_lit(Path(scratch) / "checkout")}))'
     return ["/usr/bin/sandbox-exec", "-p", rf"""(version 1)(allow default)
-(deny process-exec (regex #"/(git|gh|ssh)(-[^/]*)?$"))
+(deny process-exec (regex #"/({exec_deny})(-[^/]*)?$"))
 (deny file-read-data (subpath {_lit(host_path)}) (subpath "/private/tmp") (subpath "/private/var/folders"))
 (allow file-read-data {reads})
 (deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))
-(deny file-write*)(allow file-write* {writes})
-(deny file-write* (subpath {_lit(Path(scratch) / "checkout")}))"""]
+(deny file-write*)(allow file-write* {writes}){checkout_deny}"""]
 
 def acp_frame(method: str, params: dict[str, Any], request_id: int | None = None) -> bytes:
     payload: dict[str, Any] = {"jsonrpc": "2.0", **({"id": request_id} if request_id is not None else {}), "method": method, "params": params}

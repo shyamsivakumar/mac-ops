@@ -1,5 +1,7 @@
 """--quick is the iteration check: fast, writes no proof, and never passes when a check could not run."""
+from __future__ import annotations
 import ast
+import json
 import importlib.util
 import os
 import shutil
@@ -9,6 +11,8 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+
+from coordinator.tools import core_runner
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,6 +126,116 @@ class StdinClosed(unittest.TestCase):
             stdin = {k.arg: ast.unparse(k.value) for k in call.keywords}.get("stdin")
             self.assertEqual(stdin, "subprocess.DEVNULL", f"line {call.lineno}")
 
+
+class FindingRulesSecrets(unittest.TestCase):
+    def test_catches_dynamically_constructed_secrets(self):
+        script = load_script()
+        with tempfile.TemporaryDirectory(prefix="finding-secrets-") as td:
+            tmp_root = Path(td)
+            (tmp_root / "scripts").mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/finding_rules.json", tmp_root / "scripts/finding_rules.json")
+            cases = [
+                ("pat.py", "token = " + repr("ghp_" + "A" * 36), "no-github-pat:"),
+                ("api.py", "key = " + repr("sk-" + "ant-" + "A" * 24), "no-api-key-literal:"),
+                ("pem.py", "pem = " + repr("-----BEGIN " + "RSA PRIVATE KEY-----"), "no-private-key-block:"),
+            ]
+            with mock.patch.object(script, "ROOT", tmp_root):
+                for name, source, expected_prefix in cases:
+                    (tmp_root / name).write_text(source + "\n")
+                    found = script.check_finding_rules([name])
+                    self.assertTrue(any(item.startswith(expected_prefix) for item in found), (name, found))
+                (tmp_root / "clean.py").write_text("value = 42\n")
+                self.assertEqual(script.check_finding_rules(["clean.py"]), [])
+
+
+class RuffSecurityRules(unittest.TestCase):
+    def test_ruff_catches_s602_and_s307(self):
+        script = load_script()
+        rules = set(script.RUFF_RULES.split(","))
+        self.assertTrue({"S602", "S307"} <= rules)
+        with tempfile.TemporaryDirectory(prefix="ruff-sec-") as td:
+            bad_py = Path(td) / "planted.py"
+            bad_py.write_text(
+                "import subprocess\n"
+                "subprocess.run('echo ok', shell=True, check=False)\n"
+                "eval('1 + 1')\n"
+            )
+            cmd = script.uvx_command("ruff", "check", "--select", script.RUFF_RULES,
+                                     "--output-format", "json", str(bad_py))
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            self.assertEqual(res.returncode, 1, res.stderr or res.stdout)
+            codes = {item["code"] for item in json.loads(res.stdout)}
+            self.assertTrue({"S602", "S307"} <= codes, codes)
+
+
+class SandboxProfile(unittest.TestCase):
+    def test_flags_toggle_checkout_write_and_git_exec(self):
+        with tempfile.TemporaryDirectory(prefix="sb-str-") as td:
+            base = Path(td).resolve()
+            scratch, home = base / "scratch", base / "home"
+            default_prof = core_runner.sandbox_profile(scratch, home, host=base)[2]
+            self.assertIn('(deny process-exec (regex #"/(git|gh|ssh)(-[^/]*)?$"))', default_prof)
+            self.assertIn('(deny file-write* (subpath ', default_prof)
+            self.assertIn(r'(deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))', default_prof)
+
+            builder_prof = core_runner.sandbox_profile(
+                scratch, home, host=base, allow_checkout_write=True, allow_git_exec=True
+            )[2]
+            self.assertIn('(deny process-exec (regex #"/(gh|ssh)(-[^/]*)?$"))', builder_prof)
+            self.assertNotIn("(deny file-write* (subpath ", builder_prof)
+            self.assertIn(r'(deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))', builder_prof)
+
+    def test_real_sandbox_exec_probe(self):
+        if not Path("/usr/bin/sandbox-exec").is_file():
+            self.skipTest("/usr/bin/sandbox-exec unavailable")
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0 and "sandbox" in (probe.stderr or "").lower():
+            self.skipTest(f"nested sandbox prevents sandbox-exec: {probe.stderr.strip()}")
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        with tempfile.TemporaryDirectory(prefix="sb-probe-") as td:
+            base = Path(td).resolve()
+            scratch = base / "scratch"
+            checkout = scratch / "checkout"
+            home = base / "home"
+            host_home = base / "host_home"
+            ssh_dir = host_home / ".ssh"
+            outside = base / "outside"
+            for directory in (checkout, home, ssh_dir, outside):
+                directory.mkdir(parents=True)
+            secret_file = ssh_dir / "id_test"
+            secret_file.write_text("fixture-key\n")
+
+            def run_sb(cmd_prefix, sh_body, target):
+                return subprocess.run(
+                    [*cmd_prefix, "/bin/sh", "-c", sh_body, "_", str(target)],
+                    capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                )
+
+            default_cmd = core_runner.sandbox_profile(scratch, home, host=host_home)
+            res_def_checkout = run_sb(default_cmd, 'printf ok > "$1"', checkout / "probe.txt")
+            self.assertNotEqual(res_def_checkout.returncode, 0)
+            self.assertFalse((checkout / "probe.txt").exists())
+
+            res_def_outside = run_sb(default_cmd, 'printf ok > "$1"', outside / "probe.txt")
+            self.assertNotEqual(res_def_outside.returncode, 0)
+            self.assertFalse((outside / "probe.txt").exists())
+
+            builder_cmd = core_runner.sandbox_profile(scratch, home, host=host_home, allow_checkout_write=True)
+            res_bld_checkout = run_sb(builder_cmd, 'printf ok > "$1"', checkout / "probe.txt")
+            self.assertEqual(res_bld_checkout.returncode, 0, res_bld_checkout.stderr)
+            self.assertEqual((checkout / "probe.txt").read_text(), "ok")
+
+            res_bld_outside = run_sb(builder_cmd, 'printf ok > "$1"', outside / "probe.txt")
+            self.assertNotEqual(res_bld_outside.returncode, 0)
+            self.assertFalse((outside / "probe.txt").exists())
+
+            res_bld_ssh = run_sb(builder_cmd, '/bin/cat "$1"', secret_file)
+            self.assertNotEqual(res_bld_ssh.returncode, 0)
+            self.assertNotIn("fixture-key", res_bld_ssh.stdout)
 
 if __name__ == "__main__":
     unittest.main()

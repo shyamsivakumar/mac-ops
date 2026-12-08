@@ -47,8 +47,8 @@ FAST_CORE_BUDGET = 120.0
 # never installs an unpinned tool. This table is the only place a version lives.
 TOOL_VERSIONS = {"ruff": "0.14.0", "mypy": "1.18.2"}
 RUFF_VERSION = TOOL_VERSIONS["ruff"]
-# Only the pyflakes and bugbear rule sets are on.
-RUFF_RULES = "F,B"
+# Pyflakes, bugbear, and selected Bandit (S) rules.
+RUFF_RULES = "F,B,S102,S105,S106,S107,S301,S307,S506,S602,S608"
 # mypy checks these modules only; each one is added once it is clean.
 MYPY_TARGETS = ("board_resources.py", "coordinator/tools/core_gh.py", "coordinator/tools/core_gh_cli.py", "coordinator/tools/core_policy.py", "coordinator/tools/core_runner.py", "coordinator/tools/core_scheduler.py", "coordinator/tools/core_store.py")
 RUFF_BASELINE = "scripts/ruff-baseline.txt"
@@ -235,7 +235,7 @@ def write_baseline(counts, path=None):
         "# Ruff baseline for mac-ops.",
         "#",
         "# The findings Ruff reports today, so the check fails only on findings",
-        "# that are not in this file. Rule sets: F and B.",
+        f"# that are not in this file. Rule sets: {RUFF_RULES}.",
         f"# Ruff version: {RUFF_VERSION}.",
         "# Regenerate with: python3 scripts/mac_ops_fast_check.py --write-ruff-baseline",
         "#",
