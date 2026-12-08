@@ -24,8 +24,9 @@ whether the family asks the owner or is denied outright:
 - deny, even with approval: a push to main or master of a personal repo (github.com/shyamsivakumar/*) or
   whose remote cannot be resolved, force-push in any form, remote and cloud deletes
   (including `gh api`, `curl` and `http` DELETE requests), removal commands
-  aimed at secret files or the Ascend tree, and `git stash` in any form
-  except `list` and `show`.
+  aimed at secret files or the Ascend tree, `git stash` in any form
+  except `list` and `show`, and `sleep` of 10 seconds or more (including
+  inside `for`/`while`/`until` polling loops).
 
 A session whose project dir (CLAUDE_PROJECT_DIR) is inside the Ascend tree gets
 no Ascend check. Every ask and deny is appended to the audit log.
@@ -103,7 +104,7 @@ MAX_NESTING = 4
 ASCEND_ROOTS = ["~/Code/slash-eureka"]
 SECRET_DIRS = ["~/.ssh"]
 SECRET_FILE_RE = "(?:^|/)\\.(?:env(?:\\.[\\w.-]+)?|netrc|npmrc|pypirc)$|(?:^|/)auth\\.json$|(?:^|/)id_(?:rsa|dsa|ed25519|ecdsa)(?:\\.[\\w-]+)*$|(?:^|/)[\\w.-]+\\.(?:pem|key)$|(?:^|/)credentials(?:\\.json)?$|(?:^|/)(?:[\\w.-]*[._-])?tokens?(?:\\.[\\w-]+)*\\.(?:json|txt|ya?ml)$|(?:^|/)\\.ssh(?:/|$)"
-FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "gh_pr_cli": "deny"}
+FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny", "gh_pr_cli": "deny"}
 ASCEND_REASON = "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval"
 SECRET_REASON = "commands on secret files (.env, auth.json, keys, tokens, ~/.ssh) are denied"
 CLOUD_REASON = "printing secret values with gcloud or heroku needs the owner's approval"
@@ -117,8 +118,15 @@ CLOUD_CLIS = {"gcloud", "bq", "heroku"}
 INTERACTIVE_MODES = {"default", "acceptEdits", "plan", "auto"}
 SECRET_FORMAT_RE = r"(?i)payload|secret|password|token|private_key|\bkey\b"
 DELETE_TOOLS = {"curl", "http", "https"}
-GUARDED_TEXT_RE = r"\b(?:gh|git|gcloud|bq|heroku|curl|http|rm|rmdir|unlink|trash|find|xcrun|simctl|xcodebuild|xcodebuildmcp|expo|detox|maestro)\b|slash-eureka|\.env|\.ssh|auth\.json"
+GUARDED_TEXT_RE = r"\b(?:gh|git|gcloud|bq|heroku|curl|http|rm|rmdir|unlink|trash|find|xcrun|simctl|xcodebuild|xcodebuildmcp|expo|detox|maestro|sleep)\b|slash-eureka|\.env|\.ssh|auth\.json"
 IOS_ON_M4_REASON = "iOS simulators, builds and e2e runs belong on the M1, not this host; route them to the M1 instead"
+SLEEP_LOOP_REASON = (
+    "sleep polling loops (>=10s) are denied; use Monitor with an until-loop, "
+    "or run_in_background and wait for the event"
+)
+SLEEP_MIN_SECONDS = 10
+SLEEP_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+SLEEP_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)([smhd])?$")
 SYSCTL_BIN = "/usr/sbin/sysctl"
 M1_CHIP_RE = re.compile(r"Apple M1(?: (?:Pro|Max|Ultra))?")
 IOS_DEST_RE = re.compile(r"\bios\b|iphone", re.I)
@@ -777,6 +785,29 @@ def is_ios_command(words):
     return tool == "expo" and next((a for a in args if not a.startswith("-")), "") == "run:ios"
 
 
+def sleep_duration_seconds(arg):
+    match = SLEEP_DURATION_RE.fullmatch(arg)
+    if not match:
+        return None
+    return float(match.group(1)) * SLEEP_UNIT_SECONDS[match.group(2) or "s"]
+
+
+def sleep_findings(words):
+    if os.path.basename(words[0]) != "sleep":
+        return []
+    total = 0.0
+    seen = False
+    for arg in words[1:]:
+        if arg.startswith("-"):
+            continue
+        secs = sleep_duration_seconds(arg)
+        if secs is None:
+            continue
+        total += secs
+        seen = True
+    return [("sleep_loop", SLEEP_LOOP_REASON)] if seen and total >= SLEEP_MIN_SECONDS else []
+
+
 def ios_findings(words):
     return [("ios_on_m4", IOS_ON_M4_REASON)] if is_ios_command(words) and not is_m1_host() else []
 
@@ -792,6 +823,7 @@ def command_findings(commands, cwd, ascend_session, pr_mcp=False):
         found += path_findings(words, here, ascend_session)
         found += api_findings(name, words)
         found += ios_findings(words)
+        found += sleep_findings(words)
         if name == "gh":
             found += gh_findings(words, here, pr_mcp=pr_mcp)
         elif name in CLOUD_CLIS:

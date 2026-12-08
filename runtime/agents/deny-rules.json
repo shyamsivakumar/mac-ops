@@ -101,6 +101,9 @@
     "ios_on_m4": {
       "mode": "deny"
     },
+    "sleep_loop": {
+      "mode": "deny"
+    },
     "gh_pr_cli": {
       "mode": "deny"
     }
