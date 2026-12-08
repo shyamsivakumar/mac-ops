@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 DEFAULT_REPOS: Mapping[str, str] = MappingProxyType(dict(p.split("=") for p in (
-    "shyamsivakumar/mac-ops=MO shyamsivakumar/alpha-agent=AT shyamsivakumar/strategy-replay-workbench=SRW shyamsivakumar/tunerise=TNR shyamsivakumar/sams-llm-wiki=LMW shyamsivakumar/scrapers=SCR shyamsivakumar/scripture-scroll=STS shyamsivakumar/CineJar=JAR shyamsivakumar/fantasy-football-toolkit=FFBT shyamsivakumar/openscan=OPN shyamsivakumar/recoup=RCP shyamsivakumar/catalouge=CTL digitized/Concerning=NING").split()))
+    "shyamsivakumar/mac-ops=MO shyamsivakumar/strategy-replay-workbench=SRW shyamsivakumar/tunerise=TNR shyamsivakumar/sams-llm-wiki=LMW shyamsivakumar/scrapers=SCR shyamsivakumar/scripture-scroll=STS shyamsivakumar/CineJar=JAR shyamsivakumar/fantasy-football-toolkit=FFBT shyamsivakumar/openscan=OPN shyamsivakumar/recoup=RCP shyamsivakumar/catalouge=CTL digitized/Concerning=NING").split()))
 OWNER_REPO, OWNER_SESSION = "shyamsivakumar/mac-ops", "t1j"
 _OWNER_ID_RE = re.compile(r"factory-zero-merge|factory-overnight-stall|factory-watchdog|harness-install-mismatch|partial-mac-ops-\d+-\d+|lane-gate-rounds-shyamsivakumar-mac-ops-\d+|close-check-mac-ops-\d+-\d+|.+-MO-\d+|overnight-selftest|learner-fast-speed|lane-fix-idle-.+|lane-repo-access-.+")
 _OP_ALARM_RE = re.compile(r"^(?:factory-overnight-stall|factory-zero-merge|factory-watchdog|tick-dead|harness-watchdog-stale|harness-install-mismatch|overnight-selftest|learner-fast-speed|herdr-build-.+|proof-.+|recut-.+|dead-run-.+|judge-canary-.+|dirty-primary-.+|lane-fix-idle-.+|merge-pass-stuck-.+|lane-repo-access-.+|promoted-.+)$")

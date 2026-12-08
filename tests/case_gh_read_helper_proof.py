@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-BIN = Path(__file__).resolve().parents[1] / "coordinator" / "bin"
+BIN = Path(__file__).resolve().parents[1] / "coordinator" / "tools"
 sys.path.insert(0, str(BIN))
 import close_check
 import gh_gateway

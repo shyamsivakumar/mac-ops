@@ -97,6 +97,9 @@
     },
     "stash": {
       "mode": "deny"
+    },
+    "ios_on_m4": {
+      "mode": "deny"
     }
   },
   "ascend_bash_reason": "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval",
@@ -106,7 +109,7 @@
     "hook": {
       "source": "runtime/agents/deny-merge-guard.py",
       "target": "~/.claude/hooks/deny-merge-guard.py",
-      "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob"
+      "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*[Xx]code[Bb]uild[Mm][Cc][Pp].*"
     }
   },
   "scope_files": {

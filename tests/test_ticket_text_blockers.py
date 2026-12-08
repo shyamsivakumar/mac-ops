@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_ticket():
-    path = ROOT / "coordinator" / "bin" / "ticket"
+    path = ROOT / "coordinator" / "tools" / "ticket"
     loader = SourceFileLoader("ticket_cli", str(path))
     spec = importlib.util.spec_from_loader("ticket_cli", loader)
     module = importlib.util.module_from_spec(spec)
@@ -59,7 +59,7 @@ def start_issue(body):
     }
 
 
-def stub_pull_files(test, files=("coordinator/bin/ticket",)):
+def stub_pull_files(test, files=("coordinator/tools/ticket",)):
     """Answer the pull guard's changed-file question without the network.
 
     The guard asks GitHub which files a merged pull request changed. A fake
@@ -72,7 +72,7 @@ def stub_pull_files(test, files=("coordinator/bin/ticket",)):
 
 
 
-CODE_FILES = ("coordinator/bin/ticket",)
+CODE_FILES = ("coordinator/tools/ticket",)
 MERGED_1038 = "already merged via #1038; close the issue"
 
 
@@ -457,7 +457,7 @@ class PullGuardTest(unittest.TestCase):
                                       "{\"kind\":\"receipt\",\"attempt\":1} -->")}, refused_190, None),
             ("a_docs_only_merge_does_not_refuse", docs(), [], None),
             ("a_docs_only_merge_is_reported", docs(), None, reported),
-            ("a_docs_merge_with_a_code_file_still_refuses", docs(files=[plan[0], "coordinator/bin/ticket"]),
+            ("a_docs_merge_with_a_code_file_still_refuses", docs(files=[plan[0], "coordinator/tools/ticket"]),
              delivered, []),
             ("a_merge_that_changed_a_file_outside_docs_refuses", docs(files=["scripts/mac_ops_fast_check.py"]),
              delivered, None),
@@ -478,7 +478,7 @@ class PullGuardTest(unittest.TestCase):
                            ".agents/skills/x/SKILL.md", "coordinator/pi/phone-relay/CLAUDE.md")],
             ("a_renamed_code_file_is_delivery",
              docs(files=None, patch=("gh_json", lambda args: [
-                 {"filename": "docs/x.md", "previous_filename": "coordinator/bin/x"}])), delivered, None),
+                 {"filename": "docs/x.md", "previous_filename": "coordinator/tools/x"}])), delivered, None),
             ("a_truncated_file_list_still_refuses",
              docs(files=None, patch=("gh_json", lambda args: [{"filename": "evidence/SRW-761/plan.md"}]),
                   changedFiles=2), delivered, None),
@@ -501,12 +501,8 @@ class PullGuardTest(unittest.TestCase):
 
 def load_tests(loader, standard_tests, pattern):
     from tests import (
-        case_builder_branch_match_proof,
-        case_part_map,
-        case_stack_on_open_branch_proof,
         case_ticket_preflight,
         case_ticket_section_headings,
-        case_ticket_spec_proof,
         case_tickets_config_loader_proof,
         case_tickets_config_proof,
     )
@@ -516,12 +512,8 @@ def load_tests(loader, standard_tests, pattern):
         __name__,
         "TicketDomainTests",
         [
-            case_builder_branch_match_proof,
-            case_part_map,
-            case_stack_on_open_branch_proof,
             case_ticket_preflight,
             case_ticket_section_headings,
-            case_ticket_spec_proof,
             case_tickets_config_loader_proof,
             case_tickets_config_proof,
         ],

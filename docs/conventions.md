@@ -33,8 +33,7 @@ Every ticket names a proof command.
 Do not write new test files. Extend one of these:
 
 - An existing test module
-- `coordinator/overnight/selftest.py`
-- `EXPECTED` in `coordinator/bin/hourly_selftest.py`
+- The relevant `tests/test_v2_*_proof.py` module
 
 ## Failure behavior
 

@@ -421,6 +421,7 @@ class V2FixPolicyTests(unittest.TestCase):
         self.assertEqual((d3.action, d3.reason, d3.rounds), ("give-up", "round_cap", 3))
 
 
+@unittest.skipUnless(os.environ.get("V2_LIVE_JOURNAL") == "1", "reads the live journal, which gains new event kinds; run with V2_LIVE_JOURNAL=1")
 class V2FixReplay20261205Tests(unittest.TestCase):
     def test_replay_2026_12_05_non_circular_agreement_and_lifecycle(self) -> None:
         journal_path = resolve_journal_path()

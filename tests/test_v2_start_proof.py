@@ -343,9 +343,9 @@ class V2StartRulesTests(unittest.TestCase):
             _cand(52, scope=["coordinator/bin/expired.py"]),
             _cand(53, labels=["stage:todo", "type:standard", "priority:1"], scope=["coordinator/v2/shared.py"]),
             _cand(54, labels=["stage:todo", "type:standard", "priority:2"], scope=["coordinator/v2/shared.py"]),
-            _cand(55, scope=["coordinator/bin/coordq"]),
+            _cand(55, scope=["coordinator/v2/tick.py"]),
         ]
-        hot_pr = {"repo": REPO, "number": 888, "ticket": 599, "state": "OPEN", "files": ["coordinator/bin/coordq"]}
+        hot_pr = {"repo": REPO, "number": 888, "ticket": 599, "state": "OPEN", "files": ["coordinator/v2/tick.py"]}
         res = start.ready({"events": evs, "candidates": cands, "prs": [hot_pr], "now": 200.0})
         self.assertEqual([c.ticket for c in res.start], [50, 52, 53])
         self.assertEqual({r.ticket: r.category for r in res.refused}, {51: "claim_overlap", 54: "claim_overlap", 55: "hot_file"})

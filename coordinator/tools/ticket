@@ -1,0 +1,3312 @@
+#!/usr/bin/env python3
+import argparse, fcntl, hashlib, json, os, re, runpy, shlex, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+from functools import partial
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import models as model_list
+from answer_format import ANSWER_FORMAT
+from close_check import STANDING_INSTRUCTION, markdown_section
+from gate_bar import GATE_BAR, SEVERITY_BAR
+from gate_policy import (STRICT_SIZE_REPOS, complete_pass, deletion_only_summary, diff_files,
+                         edited_proof_or_test, is_new_web_only, partial_claim, partial_state,
+                         recorded_pass, size_numbers, size_text, thread_is_gone)
+import claims
+import gh_gateway
+from gh_gateway import GhError
+import journal
+from pr_refs import FENCED_BLOCK, pr_ticket_refs, references_issue, same_repo
+import proof_run
+from queue_file import Queue, Unreadable, load as load_primary_queue, load_for_dispatch
+import tickets_config
+import alarms
+import prompt_paths
+
+T3MCP = os.environ.get("TICKET_T3MCP", "t3mcp")
+COORDQ = os.environ.get("TICKET_COORDQ", "coordq")
+QUEUE_DIR = os.environ.get("COORDQ_DIR", os.path.expanduser("~/Code/coordinator/queue"))
+CACHE_DIR = os.environ.get("TICKET_CACHE", os.path.expanduser("~/.cache/tickets"))
+# The board cache outlives the minute a board poller waits, so a poller
+# that reads the board every minute is served by the cache for most of its
+# reads. A caller that needs the list now asks for it with `--fresh`.
+CACHE_TTL = float(os.environ.get("TICKET_CACHE_TTL", "240"))
+GH_TIMEOUT = 40
+LIST_WORKERS = 6
+CALL_TIMEOUT = 30
+COORDQ_TIMEOUT = 120
+LIVE_STATUSES = ["preparing", "queued", "starting", "running", "waiting"]
+# The hold label is named `stage:hold` so it reads as a stage on the board, but
+# it is a family of its own: a hold says the ticket waits for Shyam, and it
+# never counts as the one stage label a ticket needs.
+HOLD_LABEL = "stage:hold"
+STARTED_LABEL = "stage:started"
+HOLD_FAMILY = "hold"
+FAMILIES = ("stage", HOLD_FAMILY, "priority", "type", "builder", "reviewer")
+FAMILY_COLORS = {"stage": "1d76db", HOLD_FAMILY: "b60205", "priority": "d93f0b", "type": "0e8a16", "builder": "5319e7", "reviewer": "fbca04"}
+COORDQ_PRIORITY = {1: 3, 2: 2, 3: 1, 4: 0}
+NO_PRIORITY = 0
+LEDGER_LINE = re.compile(r"<!-- coordinator-ticket (\{.*\}) -->")
+TITLE_KEY = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)\b")
+MAX_CODE_FILES = 3
+MAX_CODE_LINES = 150
+# The key and the title are joined the way a ticket reads: `MO-1017 · name`.
+KEY_SEPARATOR = " · "
+PARITY_TITLE = re.compile(r"^Parity P\d+[A-Za-z]*(\.\d+)?(?=\s|$)")
+# A page holds 100 issues. The cap keeps a broken page from looping forever.
+ISSUE_PAGE_SIZE = 100
+ISSUE_PAGES = 200
+BLOCKER_URL = re.compile(r"^https?://[^/]+/([^/\s#]+/[^/\s#]+)/issues/\d+")
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+DECISIONS_HEADING = "## Coordinator decisions (override the body)"
+SIZE_RULE = ("Size rule: count code lines as the gate does, added plus deleted, leaving out evidence, docs, Markdown, "
+             "fixtures, proof scripts and edits to existing tests. The cap counts runtime code lines only; proof scripts "
+             "and `evidence/**` have their own budget. Paste both counts in the PR body as `Runtime code lines: <n>` and "
+             "`Proof lines: <n>`. For product repositories, 150 lines / 3 files is guidance: you may exceed it when "
+             "splitting would only create a dependent chain of PRs, and new files under `web/` (no existing behavior "
+             "changed) are never re-cut for size. For `mac-ops`, the 150-line / 3-file cap remains strict (if work "
+             "would pass 300, stop before 300 at a point that works on its own and open the PR with `Refs #n`, "
+             "`Partial: yes` outside a code block, and the rest under `## Left for later`). Open no issue for it; the "
+             "Coordinator cuts the rest.\n\n"
+             "Failure rule: the ticket's Failure behavior section lists the failure cases (missing data, unreadable "
+             "input, a stalled dependency, a malformed reply; the default is fail-safe). Prove each listed case and "
+             "name that proof in the PR.")
+RUN_ID = re.compile(r"ticket:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+:a\d+")
+TEXT_TRIGGERS = ("only after", "build only after", "before building")
+TEXT_KEYWORDS = ("review", "approval", "verdict")
+VERDICT_PASS = "VERDICT: PASS"
+REPO_REF = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+BARE_REF = re.compile(r"(?<![\w/#])#(\d+)\b")
+COMMENT_URL = re.compile(r"https?://[^/\s]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/\d+#(issuecomment-\d+)")
+DETAILS_BLOCK = re.compile(r"(?is)<details\b.*?</details>")
+SECTION_NAME = "Blocked by"
+REQUIRES_NAME = "Requires"
+REF_STATE = {}
+KEY_ISSUE = {}
+COMMENT_TEXT = {}
+REFS_ISSUE = re.compile(r"(?i)\brefs?\s+#(\d+)")
+RESTART_PATTERN = re.compile(r"(?i)\b(restart|redo|again|reopen|rework|retry|fix|start over|another pass|not done|incomplete)\b")
+# A merged pull request delivers the ticket only when it changed a file outside
+# these paths. A plan or a document may name a ticket whose implementation is
+# still on an unmerged branch, and that reference must not read as delivery.
+DOC_PATH_PREFIXES = ("evidence/", "docs/")
+DOC_PATH_SUFFIXES = (".md",)
+# Some Markdown files are runtime inputs, not documentation: the agent rules,
+# the reviewer prompts and the skills. A merge that changed only one of those
+# delivered work, so it keeps refusing the start.
+RULE_PATH_PREFIXES = (".agents/", "coordinator/config/", "runtime/")
+RULE_FILE_NAMES = ("agents.md", "claude.md", "skill.md")
+CLOSE_VERDICT_PASS = re.compile(r"VERDICT: PASS\.\s*Merged via #(\d+)\b")
+RUN_ID_CUE = re.compile(r"run[\s-]?id", re.I)
+RUN_ID_GAP = re.compile(r"^[\s`'\"()\[\]:,-]*$")
+SHYAM = re.compile(r"\bshyam\b", re.I)
+QUOTE_SPANS = (
+    re.compile(r"\"[^\"\n]+\""),
+    re.compile(r"(?<![A-Za-z0-9])'[^'\n]{3,}'(?![A-Za-z0-9])"),
+    re.compile(r"(?m)^[ \t]*>[ \t]?[^\n]*$"),
+)
+ATTRIBUTED = re.compile(
+    r"\b(said|says|say|wrote|writes|writ|told|tells|tell|asked|asks|ask|confirmed|confirms|confirm|"
+    r"decided|decides|decide|approved|approves|approve|replied|replies|reply|answered|answers|answer|"
+    r"words|word|verbatim|quoted|quotes|quote)\b",
+    re.I,
+)
+QUOTE_WINDOW = 60
+# The review gate: the rules live in the coordinator CLAUDE.md sections
+# "Review gate" and "Ten minutes start to finish".
+GATE_PRIORITY = 400
+GATE_CHECK_CONTEXT = "srw/agent-check"
+GATE_PUBLISHER_REPO = "shyamsivakumar/strategy-replay-workbench"
+ASCEND_MARKERS = ("action-underwriting-hub", "ascend-mcp", "data-ops", "/dbt", "/omni")
+
+
+class Refuse(Exception):
+    pass
+
+
+class Overlap(Refuse):
+    def __init__(self, overlaps):
+        super().__init__(f"overlaps #{overlaps[0][0]} on {overlaps[0][1]}")
+        self.overlaps = overlaps
+
+
+def die(message, code=1):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return datetime.now(timezone.utc).strftime(TIME_FORMAT)[:-4] + "Z"
+
+
+def parse_time(text):
+    return datetime.strptime(text, TIME_FORMAT)
+
+
+def load_config():
+    try:
+        return tickets_config.load()
+    except (OSError, ValueError) as exc:
+        die(f"cannot read ticket config: {exc}")
+
+
+def label_names(cfg):
+    names = []
+    for stage in cfg["labels"]["stage"]:
+        names.append(("stage", f"stage:{stage}"))
+    names.append((HOLD_FAMILY, HOLD_LABEL))
+    for p in cfg["labels"]["priority"]:
+        names.append(("priority", f"priority:{p}"))
+    for t in cfg["labels"]["type"]:
+        names.append(("type", f"type:{t}"))
+    for alias in builder_ids():
+        names.append(("builder", f"builder:{alias}"))
+    for alias in reviewer_ids():
+        names.append(("reviewer", f"reviewer:{alias}"))
+    return names
+
+
+def builder_ids():
+    return [e["id"] for e in model_list.entries("build")]
+
+
+# A ticket labelled with a retired Morph or router builder still starts on the
+# default Neon entry instead of being refused.
+LEGACY_BUILDER_ALIASES = {"deepseek": "neon", "kimi": "neon", "router": "neon"}
+
+
+def builder_alias(name):
+    """The builder entry a label names, with retired Morph/router labels read as neon."""
+    return LEGACY_BUILDER_ALIASES.get(name, name)
+
+
+def reviewer_ids():
+    return [e["id"] for e in model_list.entries("review")]
+
+
+def run(cmd, timeout, stdin=None):
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def gh(args, stdin=None, fresh=False, optional=False):
+    return gh_gateway.run_text(args, timeout=GH_TIMEOUT, stdin=stdin, fresh=fresh, optional=optional)
+
+
+def gh_json(args, fresh=False, optional=False):
+    return gh_gateway.decode_json(gh(args, fresh=fresh, optional=optional))
+
+
+def t3_call(tool, args, *, runner_read=False):
+    job = tool == "t3_thread_read"
+    command = [T3MCP, "call", tool, "-"]
+    if runner_read:
+        command = [COORDQ, "runner", "read", "job" if job else "list", "-"]
+    try:
+        result = run(command, CALL_TIMEOUT, json.dumps(args))
+    except subprocess.TimeoutExpired:
+        raise Refuse(f"t3 call {tool} timed out after {CALL_TIMEOUT}s")
+    if result.returncode != 0:
+        if job:
+            try:
+                errors = json.loads(result.stderr)
+                missing = any(json.loads(e["text"]).get("code") == "thread_not_found"
+                              for e in errors if e.get("type") == "text")
+            except (ValueError, TypeError, KeyError, AttributeError):
+                missing = False
+            if missing:
+                return {"thread": {"threadId": args["threadId"], "status": "not running (thread not found)"}}
+        raise Refuse(f"t3 call {tool} failed: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def parse_ref(ref):
+    match = re.fullmatch(r"([^/\s#]+/[^/\s#]+)#(\d+)", ref)
+    if not match:
+        die(f"bad ticket reference {ref!r}, expected owner/repo#number", 2)
+    return match.group(1), int(match.group(2))
+
+
+def repo_config(cfg, repo):
+    if repo not in cfg["repos"]:
+        raise Refuse(f"repo {repo} is not configured in tickets.json")
+    return cfg["repos"][repo]
+
+
+def split_labels(cfg, names):
+    groups = {f: [] for f in FAMILIES}
+    other = []
+    for name in names:
+        if name.lower() == HOLD_LABEL:
+            groups[HOLD_FAMILY].append(HOLD_FAMILY)
+            continue
+        family, _, value = name.partition(":")
+        if family in groups and value:
+            groups[family].append(value)
+        else:
+            other.append(name)
+    return groups, other
+
+
+def label_problems(cfg, groups):
+    problems = []
+    valid = {
+        "stage": set(cfg["labels"]["stage"]),
+        HOLD_FAMILY: {HOLD_FAMILY},
+        "priority": set(cfg["labels"]["priority"]),
+        "type": set(cfg["labels"]["type"]),
+        "builder": set(builder_ids()) | set(LEGACY_BUILDER_ALIASES),
+        "reviewer": set(reviewer_ids()),
+    }
+    for family, values in groups.items():
+        if len(values) > 1:
+            problems.append(f"duplicate {family} labels: {', '.join(values)}")
+        for value in values:
+            if value not in valid[family]:
+                problems.append(f"unknown {family} label: {value}")
+    return problems
+
+
+def key_problems(rcfg, title):
+    match = TITLE_KEY.match(title)
+    if rcfg["key"] is None:
+        return (match.group(0) if match else None), []
+    if not match:
+        return None, ["missing key in title"]
+    key = match.group(0)
+    if match.group(1) != rcfg["key"]:
+        return key, [f"key prefix {match.group(1)} does not match repo key {rcfg['key']}"]
+    return key, []
+
+
+def one(values):
+    return values[0] if len(values) == 1 else None
+
+
+def normalize_issue(cfg, repo, raw):
+    rcfg = cfg["repos"][repo]
+    groups, _ = split_labels(cfg, [l["name"] for l in raw["labels"]])
+    key, problems = key_problems(rcfg, raw["title"])
+    problems = label_problems(cfg, groups) + problems
+    priority = one(groups["priority"])
+    return {
+        "repo": repo,
+        "number": raw["number"],
+        "url": raw["url"],
+        "key": key,
+        "title": raw["title"],
+        "stage": one(groups["stage"]),
+        "priority": int(priority) if priority and priority.isdigit() else None,
+        "type": one(groups["type"]),
+        "builder": builder_alias(one(groups["builder"])),
+        "reviewer": one(groups["reviewer"]),
+        "problems": problems,
+        "updatedAt": raw["updatedAt"],
+    }
+
+
+def read_repo_issues(cfg, repo, fresh, optional):
+    pages = gh_json(["api", "--paginate", "--slurp",
+                     f"repos/{repo}/issues?state=open&per_page=100"],
+                    fresh=fresh, optional=optional)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise GhError("invalid_response", f"invalid open issue pages for {repo}")
+    return [normalize_issue(cfg, repo, {**row, "url": row["html_url"], "updatedAt": row["updated_at"]})
+            for page in pages for row in page if "pull_request" not in row]
+
+
+def fetch_list(cfg, fresh=False, optional=True):
+    """Read every board list, one repo per worker.
+
+    A board refresh is optional work: it takes the shared floor, so below it
+    the caller keeps its stale cache instead of spending the last calls. A
+    required read passes `optional=False`. A repo that fails is named on
+    stderr and in the returned `failed` list; the others are kept. Only when
+    every repo failed is the first error raised."""
+    repos = list(cfg["repos"])
+
+    def read(repo):
+        try:
+            return read_repo_issues(cfg, repo, fresh, optional), None
+        except GhError as e:
+            return [], e
+
+    with ThreadPoolExecutor(max_workers=LIST_WORKERS) as pool:
+        results = list(pool.map(read, repos))
+    failed = [repo for repo, (_, error) in zip(repos, results) if error]
+    if len(failed) == len(repos):
+        raise results[0][1]
+    for repo, (_, error) in zip(repos, results):
+        if error:
+            print(f"list: {repo} failed ({error.kind}): {error}", file=sys.stderr)
+    seen = {(i["repo"], i["number"]): i for issues, _ in results for i in issues}
+    issues = sorted(seen.values(), key=lambda i: (i["priority"] is None, i["priority"] or 0, i["updatedAt"]))
+    return issues, failed
+
+
+def read_cache():
+    try:
+        with open(os.path.join(CACHE_DIR, "list.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def write_cache(data):
+    tmp = os.path.join(CACHE_DIR, "list.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, os.path.join(CACHE_DIR, "list.json"))
+
+
+def cache_age(cache):
+    return time.time() - parse_time(cache["fetchedAt"]).replace(tzinfo=timezone.utc).timestamp()
+
+
+def repo_issues(repo):
+    """Every issue of the repo, open and closed, with the titles that hold keys.
+
+    The pages are read one by one: a single truncated page would let a key
+    that is used by an older issue look free, and would let a mint land on
+    a number that is already taken. Pull requests come back from the same
+    endpoint and are dropped, because a PR title is not a ticket.
+    """
+    rows = []
+    complete = False
+    for page in range(1, ISSUE_PAGES + 1):
+        # The key is allocated from this list, so it is read fresh: a
+        # cached list from before the last create would mint the key again.
+        batch = gh_json(["api", f"repos/{repo}/issues?state=all&per_page=100&page={page}"],
+                        fresh=True)
+        if not batch:
+            complete = True
+            break
+        rows += [issue for issue in batch if "pull_request" not in issue]
+        if len(batch) < ISSUE_PAGE_SIZE:
+            complete = True
+            break
+    if not complete:
+        raise Refuse(f"the issue list of {repo} runs past {ISSUE_PAGES} pages, so its keys cannot be checked")
+    return [{"number": issue["number"], "title": issue["title"]} for issue in rows]
+
+
+def keys_in_use(rcfg, issues):
+    """The `<KEY>-<n>` numbers this repo already uses, mapped to their issue number."""
+    used = {}
+    for issue in issues:
+        match = TITLE_KEY.match(issue["title"])
+        if match and match.group(1) == rcfg["key"]:
+            used[int(match.group(2))] = issue["number"]
+    return used
+
+
+def mint_key(rcfg, issues, last=0):
+    """The next free key for the repo: one past the highest key it has given out.
+
+    The key prefix comes from tickets.json and the number from the repo's
+    own issues, so a minted key never collides with a ticket that exists.
+    The issue list can lag a create by a few seconds, so the number is also
+    read from the last key this repo gave out, which is written under the
+    open lock: a list that has not caught up cannot hand out a key twice.
+    """
+    used = keys_in_use(rcfg, issues)
+    number = max([last, *used]) + 1
+    while number in used:
+        number += 1
+    return f"{rcfg['key']}-{number}"
+
+
+# A create that failed with one of these is known not to have made an issue,
+# so its key is free again. Every other failure may have landed, so the key
+# stays pending and the next open refuses until a human checks the repo. A
+# generic `error` is in that second group: `gh` can fail locally after GitHub
+# has already made the issue, so it does not establish a rejection.
+REJECTED_FAILURES = ("auth", "budget", "rate_limit")
+
+
+def last_key_path(repo, prefix):
+    """Where the keys this repo gave out under one prefix are kept.
+
+    The prefix is part of the name, so a repo whose key in tickets.json
+    changes starts the new prefix at one instead of carrying the old
+    sequence over, and switching back finds the old sequence again."""
+    return os.path.join(CACHE_DIR, f"last-key-{repo.replace('/', '_')}-{prefix}.json")
+
+
+def read_last_key(repo, prefix):
+    """The key state of this repo under this prefix.
+
+    A missing file is a repo that has not opened a ticket under this prefix
+    yet. A file that cannot be read, or that does not hold a valid state, is
+    a refusal: minting from the list alone is what gave two opens the same
+    key, so a record that cannot be trusted must not be read as zero."""
+    path = last_key_path(repo, prefix)
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return {"number": 0, "unconfirmed": [], "pending": None}
+    except (OSError, ValueError) as e:
+        raise Refuse(f"the key record {path} cannot be read: {e}")
+    number = state.get("number") if isinstance(state, dict) else None
+    unconfirmed = state.get("unconfirmed", []) if isinstance(state, dict) else None
+    pending = state.get("pending") if isinstance(state, dict) else None
+    valid = (isinstance(number, int) and not isinstance(number, bool) and number >= 0
+             and isinstance(unconfirmed, list)
+             and all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in unconfirmed)
+             and (pending is None or (isinstance(pending, int) and not isinstance(pending, bool) and pending > 0)))
+    if not valid:
+        raise Refuse(f"the key record {path} is not a valid state")
+    return {"number": number, "unconfirmed": unconfirmed, "pending": pending}
+
+
+def write_last_key(repo, prefix, state, fatal=False):
+    """Write the key state of this repo under this prefix, atomically.
+
+    The write before a create is fatal: a create must never run without the
+    record that protects its key. A write after the create only warns, and
+    the pending key it leaves behind still stops the next open from reusing
+    the key."""
+    path = last_key_path(repo, prefix)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        if fatal:
+            raise Refuse(f"the key {prefix}-{state['pending']} could not be recorded before the create: {e}")
+        print(f"warning: the key state of {repo} was not recorded: {e}", file=sys.stderr)
+
+
+def with_open_lock(repo):
+    """One minter per repo: a second open for the same repo is refused."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    f = open(os.path.join(CACHE_DIR, f"open-{repo.replace('/', '_')}.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refuse("another ticket open for this repo is running")
+    return f
+
+
+SIGNATURE_HELP = ("a behavior ticket needs an `Expected red signature:` line under its proof command, "
+                  "a regex the proof's output must match on main, for example "
+                  "`Expected red signature: AttributeError: .*repo_dir`")
+
+
+def run_proof_on_main(rcfg, body, repo_dir):
+    """unchecked, prose or red; a proof that is not red on origin/main is refused."""
+    if not rcfg.get("proofOnOpen"):
+        return "unchecked"
+    repo_dir = repo_dir or (os.path.expanduser(rcfg["checkout"]) if rcfg.get("checkout") else None)
+    if repo_dir is None:
+        raise Refuse("proofOnOpen is set for this repo but it has no `checkout` path and no --repo-dir was given")
+    try:
+        spec = proof_run.parse_body(body)
+    except ValueError as e:
+        raise Refuse(str(e))
+    if spec["cmd"].lower().startswith("none (prose)"):
+        return "prose"
+    if not spec["signature"]:
+        raise Refuse(SIGNATURE_HELP)
+    try:
+        re.compile(spec["signature"])
+    except re.error as e:
+        raise Refuse(f"the expected red signature is not a valid regex: {e}")
+    try:
+        fetch = subprocess.run(["git", "-C", repo_dir, "fetch", "origin", "main"],
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refuse(f"cannot fetch origin/main in {repo_dir}: {e}") from e
+    if fetch.returncode:
+        raise Refuse(f"cannot fetch origin/main in {repo_dir}: {fetch.stderr.strip()[-200:]}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="proof-record-") as directory:
+            record = os.path.join(directory, "red.md")
+            result = proof_run.run("red", repo_dir, "origin/main", spec["cmd"], spec["signature"], record)
+            with open(record, encoding="utf-8") as handle:
+                tail = handle.read()[-600:]
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+        detail = getattr(e, "stderr", None) or str(e)
+        raise Refuse(f"cannot run proof on origin/main: {detail.strip()[-200:]}") from e
+    if result["state"] == "red":
+        return "red"
+    if result["exit"] == 0:
+        raise Refuse("proof passes on main: nothing to build")
+    raise Refuse(f"proof is unresolved on main (exit {result['exit']}, signature matched: {result['matched']}): {tail}")
+
+
+def parity_title_ok(title):
+    return not title.startswith("Parity ") or PARITY_TITLE.match(title) is not None
+
+
+def fill_standing_instruction(cfg, body):
+    text = cfg.get("templateDefaults", {}).get(STANDING_INSTRUCTION)
+    if not text:
+        return body
+    section = markdown_section(body, STANDING_INSTRUCTION)
+    if section is None:
+        return f"{body.rstrip()}\n\n## {STANDING_INSTRUCTION}\n\n{text}\n"
+    index, content = section
+    if text in content:
+        return body
+    lines = body.splitlines(keepends=True)
+    lines[index] = lines[index].rstrip("\r\n") + f"\n\n{text}\n\n"
+    return "".join(lines)
+
+
+def cmd_open(a):
+    """Open a ticket. The key is minted here, so a ticket is born startable."""
+    cfg = load_config()
+    repo = a.repo
+    try:
+        rcfg = repo_config(cfg, repo)
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    if rcfg.get("key") is None:
+        die(f"refused: repo {repo} has no key in tickets.json", 2)
+    title = " ".join(a.title.split())
+    if not title:
+        die("refused: the title is empty", 2)
+    if not parity_title_ok(title):
+        die("refused: a Parity title must read `Parity P<digits><letters>[.<digits>] · <title>`, for example `Parity P23b.1 · name`", 2)
+    body = a.body or ""
+    if a.body_file:
+        with open(a.body_file) as handle:
+            body = handle.read()
+    body = fill_standing_instruction(cfg, body)
+    open_labels = [n.strip() for n in (a.label or "").split(",")]
+    refusal = check_body(cfg, body, open_labels, repo=repo)
+    if refusal:
+        die(f"refused: {refusal}", 2)
+    note = size_guidance_note(cfg, body, open_labels, repo)
+    if note:
+        print(note, file=sys.stderr)
+    allowed = {name for _, name in label_names(cfg)}
+    labels = [name.strip() for name in (a.label or "").split(",") if name.strip()]
+    unknown = [name for name in labels if name not in allowed]
+    if unknown:
+        die(f"refused: unknown labels: {', '.join(unknown)}", 2)
+    try:
+        proof = run_proof_on_main(rcfg, body, a.repo_dir)
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    try:
+        lock = with_open_lock(repo)
+        state = read_last_key(repo, rcfg["key"])
+        if state["pending"] is not None:
+            raise Refuse(f"the last open of {repo} did not finish, so {rcfg['key']}-{state['pending']} may exist: "
+                         f"check the repo, then clear `pending` in {last_key_path(repo, rcfg['key'])} "
+                         f"(lower `number` too if {rcfg['key']}-{state['pending']} does not exist)")
+        issues = repo_issues(repo)
+        used = keys_in_use(rcfg, issues)
+        # A key this repo gave out that the list has not shown yet is still
+        # taken: the list can lag a create by a few seconds.
+        unconfirmed = [n for n in state["unconfirmed"] if n not in used]
+        match = TITLE_KEY.match(title)
+        if match:
+            if match.group(1) != rcfg["key"]:
+                die(f"refused: key prefix {match.group(1)} does not match repo key {rcfg['key']}", 2)
+            key = match.group(0)
+            number = int(match.group(2))
+            clash = used.get(number)
+            if clash is not None:
+                die(f"refused: {key} is already used by issue #{clash}", 2)
+            if number in unconfirmed:
+                die(f"refused: {key} was given out by an earlier open and the issue list has not shown it yet", 2)
+        else:
+            if a.require_key:
+                die(f"refused: missing key in title (the title must start with {rcfg['key']}-<n>)", 2)
+            key = mint_key(rcfg, issues, state["number"])
+            number = int(TITLE_KEY.match(key).group(2))
+            title = f"{key}{KEY_SEPARATOR}{title}"
+        duplicate = next((i for i in issues if i["title"].strip() == title), None)
+        if duplicate is not None:
+            die(f"refused: issue #{duplicate['number']} already has this title", 2)
+        if a.dry_run:
+            print(json.dumps({"repo": repo, "key": key, "title": title, "labels": labels, "proof": proof, "dryRun": True}))
+            return
+        # The key is recorded before the create, so a create that lands and
+        # then loses its answer is never handed out again: the record stays
+        # pending and the next open refuses until a human checks the repo.
+        after = {"number": max(state["number"], number),
+                 "unconfirmed": unconfirmed + ([number] if number not in used else []),
+                 "pending": number}
+        write_last_key(repo, rcfg["key"], after, fatal=True)
+        args = ["issue", "create", "-R", repo, "--title", title, "--body", body]
+        if labels:
+            args += ["--label", ",".join(labels)]
+        try:
+            url = gh(args).strip()
+        except GhError as e:
+            if e.kind in REJECTED_FAILURES:
+                # GitHub refused the create before it could make an issue, so
+                # the key is free again: the record goes back to what it was
+                # before this open.
+                write_last_key(repo, rcfg["key"], {**state, "unconfirmed": unconfirmed})
+            raise
+        write_last_key(repo, rcfg["key"], {**after, "pending": None})
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    except GhError as e:
+        die(f"gh failed ({e.kind}): {e}")
+    number = url.rsplit("/", 1)[-1]
+    proof_sha = (hashlib.sha256(proof_run.parse_body(body)["cmd"].encode()).hexdigest()
+                 if proof == "red" else None)
+    journal.emit("ticket_opened", "ticket", repo=repo, ticket=int(number) if number.isdigit() else None,
+                 key=key, labels=labels, proof=proof, proofSha=proof_sha)
+    print(json.dumps({"repo": repo, "key": key, "title": title, "labels": labels, "proof": proof, "url": url}))
+
+
+def cmd_rescope(a):
+    from orb_bridge import _coordq
+
+    repo, number = parse_ref(a.ref)
+    rcfg = repo_config(load_config(), repo)
+    if not rcfg.get("proofOnOpen"):
+        raise Refuse(f"{repo} does not check proofs on ticket open")
+    ref = f"{repo}#{number}"
+    with with_ticket_lock(repo, number):
+        try:
+            issue = gh_json(["api", f"repos/{repo}/issues/{number}"], fresh=True)
+        except (GhError, OSError, ValueError) as e:
+            raise Refuse(f"cannot read ticket {ref}: {e}") from e
+        if not isinstance(issue, dict) or "pull_request" in issue or not isinstance(issue.get("body"), str):
+            raise Refuse(f"{ref} must be a ticket with a readable body")
+        author = issue.get("user")
+        login = gh(["api", "user", "-q", ".login"], fresh=True).strip()
+        if not login or not isinstance(author, dict) or author.get("login") != login:
+            raise Refuse("the ticket must be by the signed-in account")
+        body = issue["body"]
+        if run_proof_on_main(rcfg, body, None) != "red":
+            raise Refuse("rescope needs a proof command that is red on origin/main")
+        proof_sha = hashlib.sha256(proof_run.parse_body(body)["cmd"].encode()).hexdigest()
+        try:
+            red, previous_sha = _coordq().opened_proof(repo, number)
+        except (OSError, UnicodeError) as e:
+            raise Refuse(f"cannot read the previous proof for {ref}: {e}") from e
+        if red and previous_sha == proof_sha:
+            print(f"the proof for {ref} is already recorded")
+            return
+        if journal.emit("proof_rescoped", "ticket", repo=repo, ticket=number,
+                        proofSha=proof_sha, previousSha=previous_sha) is None:
+            raise Refuse(f"cannot record the new proof for {ref}")
+    print(f"recorded the new proof for {ref} after it failed on origin/main")
+
+
+def cmd_list(a):
+    cfg = load_config()
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    with open(os.path.join(CACHE_DIR, "list.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = read_cache()
+        if cache and not a.fresh and cache_age(cache) < CACHE_TTL:
+            out = {**cache, "stale": False, "cached": True}
+        else:
+            try:
+                issues, failed = fetch_list(cfg, fresh=a.fresh)
+                data = {"fetchedAt": now(), "issues": issues, "failed": failed}
+            except GhError as e:
+                if cache is None:
+                    die(f"list failed ({e.kind}) and no cache exists: {e}")
+                out = {**cache, "stale": True, "cached": True, "error": {"kind": e.kind, "message": str(e)}}
+            else:
+                write_cache(data)
+                out = {**data, "stale": False, "cached": False}
+    out.setdefault("failed", [])
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return
+    if out["stale"]:
+        print(f"STALE ({out['error']['kind']}): {out['error']['message']}")
+    for i in out["issues"]:
+        flags = f" !{'; '.join(i['problems'])}" if i["problems"] else ""
+        print(f"{i['repo']}#{i['number']} {i['stage']} p{i['priority']} {i['type']} {i['builder'] or '-'}/{i['reviewer'] or '-'} {i['title']}{flags}")
+    if out["failed"]:
+        print(f"failed: {', '.join(out['failed'])}")
+    print(f"{len(out['issues'])} issues, fetched {out['fetchedAt']}")
+
+
+def fetch_issue(repo, n):
+    return gh_json(["issue", "view", str(n), "-R", repo, "--json", "id,number,title,body,state,labels,comments,url,blockedBy"])
+
+
+def template_markers(cfg, lines):
+    """The markers that carry the sections of a ticket body.
+
+    A section name is read by its words, not by its separator. Case, spacing,
+    the separators "/" and ",", and the word "and" between the words do not
+    change which section a heading names, so the configured "Data/secrets and
+    stop conditions" and the written "Data, secrets and stop conditions" are
+    one section. Only those separators are separators: every other character
+    is part of a word, so "Contexte" names another section than "Context".
+    """
+
+    def canonical(text):
+        words = [w for w in re.split(r"[\s/,]+", text.lower()) if w and w != "and"]
+        return " ".join(words)
+
+    # A label line: the section name, then a colon, then the section text. The
+    # name may be wrapped in bold, and it may name the section with a
+    # separator that differs from the configured one. The name starts the
+    # line, so a list item such as "- Context: ..." is not a label line.
+    label = re.compile(r"^\s*(?:\*\*)?\s*(?P<label>[0-9A-Za-z][^:]*?)\s*(?:\*\*)?\s*:\s*(?:\*\*)?(?P<rest>.*)$")
+
+    names = {}
+    for section in cfg["template"]:
+        # The first configured section wins when two names read the same.
+        names.setdefault(canonical(section), section)
+    markers = []
+    for i, line in enumerate(lines):
+        m = HEADING.match(line)
+        if m:
+            text = canonical(m.group(2).strip().strip("*").strip().rstrip(":").strip())
+            if text in names:
+                markers.append((i, names[text], len(m.group(1)), ""))
+            continue
+        m = label.match(line)
+        if m:
+            text = canonical(m.group("label"))
+            if text in names:
+                markers.append((i, names[text], 0, m.group("rest")))
+    return markers
+
+
+def section_texts(cfg, body):
+    """Each template section's text, or None when the section is missing."""
+    lines = body.splitlines()
+    markers = template_markers(cfg, lines)
+    texts = {}
+    for section in cfg["template"]:
+        found = next((m for m in markers if m[1] == section), None)
+        if found is None:
+            texts[section] = None
+            continue
+        start, _, level, rest = found
+        stops = [m[0] for m in markers if m[0] > start]
+        if level:
+            stops += [j for j in range(start + 1, len(lines)) if (h := HEADING.match(lines[j])) and len(h.group(1)) <= level]
+        end = min(stops, default=len(lines))
+        texts[section] = re.sub(r"<!--.*?-->", "", "\n".join([rest] + lines[start + 1:end]), flags=re.S).strip()
+    return texts
+
+
+def template_status(cfg, body):
+    texts = section_texts(cfg, body)
+    if STANDING_INSTRUCTION in cfg.get("templateDefaults", {}):
+        section = markdown_section(body, STANDING_INSTRUCTION)
+        texts[STANDING_INSTRUCTION] = None if section is None else section[1]
+    return {section: "missing" if text is None else "ok" if text else "empty"
+            for section, text in texts.items()}
+
+
+def blocker_repo(node):
+    # gh issue view --json blockedBy returns nodes without "repository", so the
+    # repo comes from the node url (owner/repo before /issues/).
+    repository = node.get("repository") or {}
+    name = repository.get("nameWithOwner")
+    if name:
+        return name
+    match = BLOCKER_URL.match(node.get("url") or "")
+    if not match:
+        raise Refuse(f"cannot tell which repo blocker #{node.get('number')} lives in")
+    return match.group(1)
+
+
+def blockers_of(issue):
+    blocked = issue["blockedBy"]
+    if blocked["totalCount"] > len(blocked["nodes"]):
+        raise Refuse(f"blocker list truncated ({len(blocked['nodes'])} of {blocked['totalCount']})")
+    return [{"repo": blocker_repo(n), "number": n["number"], "title": n["title"], "url": n["url"], "state": n["state"]} for n in blocked["nodes"]]
+
+
+def body_section(body, name):
+    """The text of a `## <name>` section, up to the next heading of the same level."""
+    lines = body.splitlines()
+    for i, line in enumerate(lines):
+        match = HEADING.match(line)
+        if not match or match.group(2).strip().rstrip(":").strip().lower() != name.lower():
+            continue
+        level = len(match.group(1))
+        end = len(lines)
+        for j in range(i + 1, len(lines)):
+            head = HEADING.match(lines[j])
+            if head and len(head.group(1)) <= level:
+                end = j
+                break
+        return "\n".join(lines[i + 1:end]).strip()
+    return None
+
+
+def _scope_in_lines(body, include_inline=False):
+    lines = body.splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.strip() == "In:" or line.strip().startswith("In: ")), None)
+    if start is None:
+        return []
+    out = []
+    if include_inline:
+        inline = lines[start].strip()[3:].strip()
+        if inline:
+            out.append(inline)
+    for line in lines[start + 1:]:
+        if line.startswith(("Out:", "Size:", "#")):
+            break
+        out.append(line)
+    return out
+
+
+def _clean_path_tokens(tokens, wide=False):
+    out = []
+    for token in tokens:
+        if wide:
+            token = token.removeprefix("./")
+            if token.startswith("-"):
+                continue
+        if not ("/" in token or re.search(r"\.\w+$", token)):
+            continue
+        if token not in out:
+            out.append(token)
+    return out
+
+
+def scope_files(body, wide=False):
+    files = []
+    for line in _scope_in_lines(body, include_inline=wide):
+        if wide:
+            found = re.findall(r"`([^`\s]+)`", line.split(": ", 1)[0] if line.startswith("- `") else line)
+        else:
+            found = re.findall(r"^- `([^`\s]+)`", line)
+        for token in _clean_path_tokens(found, wide=wide):
+            if token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md"):
+                continue
+            if not wide and ("fixtures" in token.split("/") or "proof" in token.rsplit("/", 1)[-1]):
+                continue
+            if token not in files:
+                files.append(token)
+    return files
+
+
+def is_evidence_or_docs_only(body):
+    """True when Scope In names only non-code docs/evidence/harbor-task paths (and no code files)."""
+    if scope_files(body, wide=True):
+        return False
+    tokens = []
+    for line in _scope_in_lines(body, include_inline=True):
+        tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line), wide=True))
+    return bool(tokens) and all(
+        (t.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or t.endswith(".md"))
+        and ".." not in t.split("/")
+        for t in tokens
+    )
+
+
+EMPIRICAL_LINE = "Be empirical. Prove it empirically."
+
+
+def empirical_gap(cfg, body):
+    """Why an Empirical proof section is prose only, or None when it holds.
+
+    The section must carry the line Shyam set (2026-11-30) and name at least
+    one command in backticks, with the output or number it should show.
+    """
+    text = section_texts(cfg, body).get("Empirical proof") or ""
+    if EMPIRICAL_LINE not in " ".join(text.split()):
+        return f"the Empirical proof section must say `{EMPIRICAL_LINE}`"
+    if not re.search(r"`[^`\n]+`", text):
+        return ("the Empirical proof section names no command in backticks; give the command per "
+                "acceptance check and the output or before/after number it must show")
+    return None
+
+
+def check_body(cfg, body, labels, repo=None):
+    for name, status in template_status(cfg, body).items():
+        if status != "ok":
+            return f"template section '{name}' is {status}"
+    if "Empirical proof" in cfg.get("template", ()):
+        gap = empirical_gap(cfg, body)
+        if gap:
+            return gap
+    lines = body.splitlines()
+    unscoped = FENCED_BLOCK.sub(" ", body)
+    size = next((line for line in lines if line.startswith("Size:")), None)
+    del_line = next((line for line in unscoped.splitlines() if re.match(r"^[ \t]*Deletion-only:", line, re.I)), None)
+    neg_del = bool(re.search(r"(?i)\b(?:not|non)[-\s]+deletion-only\b|^[ \t]*Deletion-only:[ \t]*no\b",
+                             "\n".join(x for x in (size, del_line) if x), re.M))
+    deletion_only = (not neg_del) and bool(
+        (del_line and re.match(r"^[ \t]*Deletion-only:[ \t]*yes\b", del_line, re.I))
+        or (size and re.search(r"\bdeletion-only\b", size, re.I))
+    )
+    strict_size = repo is None or repo in STRICT_SIZE_REPOS
+    files = scope_files(body)
+    cap = cfg.get("limits", {}).get("maxCodeFiles", MAX_CODE_FILES)
+    if strict_size and len(files) > cap and "type:large" not in labels and not deletion_only:
+        return f"Scope In names {len(files)} code files, the cap is {cap}"
+    cap = cfg.get("limits", {}).get("maxCodeLines", MAX_CODE_LINES)
+    if deletion_only:
+        unwire_src = " ".join(x for x in (size, del_line) if x)
+        unwire = re.search(r"\b(\d[\d,]*)\s+(?:kept|unwiring|edited)\s+(?:code\s+)?lines?\b", unwire_src, re.I)
+        if not unwire:
+            return "deletion-only Size must name an explicit kept/unwiring line count (e.g. `0 unwiring lines`)"
+        if int(unwire.group(1).replace(",", "")) > cap and "type:large" not in labels:
+            return f"Size names {unwire.group(1)} kept/unwiring lines, the cap is {cap}"
+    elif strict_size:
+        match = re.search(r"(\d[\d,]*) code lines", size or "")
+        if match:
+            value = match.group(1)
+            if int(value.replace(",", "")) > cap and "type:large" not in labels:
+                return f"Size names {value} code lines, the cap is {cap}"
+    proofs = proof_run.PROOF_LINE.findall(body)
+    if not proofs:
+        return ("a behavior ticket needs a `Proof command:` block "
+                "(docs and config tickets say `Proof command: none (prose)`)")
+    return None
+
+
+def size_guidance_note(cfg, body, labels, repo=None):
+    """Advisory guidance string when a product ticket exceeds the 150-line/3-file guidance."""
+    if not repo or repo in STRICT_SIZE_REPOS or "type:large" in labels:
+        return None
+    size = next((line for line in body.splitlines() if line.startswith("Size:")), None)
+    if size and re.search(r"\bdeletion-only\b", size, re.I) and not re.search(r"(?i)\b(?:not|non)[-\s]+deletion-only\b", size):
+        return None
+    cap_lines, cap_files = size_caps(cfg)
+    files = scope_files(body)
+    match = re.search(r"(\d[\d,]*) code lines", size or "")
+    code_lines = int(match.group(1).replace(",", "")) if match else 0
+    if len(files) > cap_files or code_lines > cap_lines:
+        return (f"size guidance ({repo}): {code_lines or '?'} code lines in {len(files)} scoped files "
+                f"(guidance {cap_lines}/{cap_files}; may exceed when splitting would only create a dependent chain of PRs)")
+    return None
+
+
+def body_sentences(body):
+    """The body as plain sentences, without headings or fenced code."""
+    text = re.sub(r"```.*?```", " ", body, flags=re.S)
+    text = re.sub(r"(?m)^\s*#{1,6}\s+.*$", " ", text)
+    parts = re.split(r"(?<=[.!?])\s+|\n\s*\n", text)
+    return [" ".join(part.split()) for part in parts if part.strip()]
+
+
+def requires_approval(sentence):
+    """True when a sentence asks for a review or an approval before the build."""
+    low = sentence.lower()
+    if not any(trigger in low for trigger in TEXT_TRIGGERS):
+        return False
+    return any(keyword in low for keyword in TEXT_KEYWORDS)
+
+
+def reference_state(repo, number):
+    """closed, merged or open for a referenced issue or pull request."""
+    key = (repo, number)
+    if key in REF_STATE:
+        return REF_STATE[key]
+    try:
+        item = gh_json(["api", f"repos/{repo}/issues/{number}"])
+    except GhError as error:
+        if "404" in str(error) or "Not Found" in str(error):
+            REF_STATE[key] = None
+            return None
+        raise
+    if "pull_request" in item:
+        pull = gh_json(["api", f"repos/{repo}/pulls/{number}"])
+        state = "merged" if pull.get("merged") else ("open" if pull.get("state") == "open" else "unmerged")
+    else:
+        state = item.get("state")
+    REF_STATE[key] = state
+    return state
+
+
+def iso_time(text):
+    """A GitHub timestamp as a comparable UTC datetime, or None."""
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def time_key(text):
+    """A sort key for a GitHub timestamp; a missing timestamp sorts first."""
+    return iso_time(text) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def referencing_pulls(repo, number):
+    """The pull requests in `repo` whose body references issue `number`.
+
+    The issue timeline names every pull request that mentions the issue, and
+    the pull request itself says whether the mention is a reference. A pull
+    request in another repository never counts.
+    """
+    events = gh_json(["api", "--paginate", f"repos/{repo}/issues/{number}/timeline?per_page=100"])
+    found = {}
+    for event in events:
+        if event.get("event") != "cross-referenced":
+            continue
+        source = (event.get("source") or {}).get("issue") or {}
+        if "pull_request" not in source:
+            continue
+        if not same_repo((source.get("repository") or {}).get("full_name"), repo):
+            continue
+        pull_number = source.get("number")
+        if pull_number in found:
+            continue
+        if not references_issue(_unquoted_body(source.get("body") if isinstance(source.get("body"), str) else ""), number, repo):
+            continue
+        pull = gh_json(["api", f"repos/{repo}/pulls/{pull_number}"])
+        body, title = _validated_pr_text(pull, pull_number, fallback_title=source.get("title") if isinstance(source.get("title"), str) else None)
+        if not references_issue(_unquoted_body(body), number, repo):
+            continue
+        found[pull_number] = {
+            "number": pull_number,
+            "state": pull.get("state"),
+            "merged": bool(pull.get("merged")),
+            "mergedAt": pull.get("merged_at"),
+            "createdAt": pull.get("created_at"),
+            "changedFiles": pull.get("changed_files"),
+            "partial": partial_close_left(body, title) is not None,
+        }
+    return sorted(found.values(), key=lambda pull: pull["number"])
+
+
+def is_restart_comment(body):
+    """True when a coordinator comment says the work starts again.
+
+    A restart is the coordinator's own decision, the comment that opens with
+    `Coordinator` and says the work is not done. The intent comment
+    `ticket start` posts is not a restart: it is the start itself, and
+    counting it would let a relaunch past the guard that stops it.
+    """
+    text = (body or "").strip()
+    if not text.lower().startswith("coordinator"):
+        return False
+    low = text.lower()
+    return bool(RESTART_PATTERN.search(low))
+
+
+def coordinator_restart_time(issue):
+    """When the coordinator last restarted the work on the issue."""
+    newest = None
+    for comment in issue.get("comments") or []:
+        if not is_restart_comment(comment.get("body") or ""):
+            continue
+        created = comment.get("createdAt") or ""
+        if newest is None or created > newest:
+            newest = created
+    return newest
+
+
+def pull_files(repo, number, changed_files=None):
+    """The paths a pull request changed, or None when GitHub cannot say.
+
+    None means the start cannot tell whether the merge delivered anything, so
+    the merge keeps counting as delivery. Only a known list of documentation
+    paths takes a merge out of the delivery count. A list shorter than the
+    pull request's own `changed_files` count is a truncated read, and a
+    truncated read is not a known list.
+    """
+    try:
+        pages = gh_json(["api", "--paginate", "--slurp",
+                         f"repos/{repo}/pulls/{number}/files?per_page=100"])
+    except (GhError, ValueError):
+        return None
+    entries = prompt_paths.page_entries(pages)
+    if entries is None:
+        return None
+    if not prompt_paths.list_is_complete(entries, changed_files):
+        return None
+    paths = []
+    for entry in entries:
+        paths.extend(prompt_paths.entry_paths(entry))
+    return paths
+
+
+def delivers_ticket(path):
+    """True when a changed path is outside the plan and documentation paths."""
+    lowered = path.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    if lowered.startswith(RULE_PATH_PREFIXES) or name in RULE_FILE_NAMES:
+        return True
+    return not (lowered.startswith(DOC_PATH_PREFIXES) or lowered.endswith(DOC_PATH_SUFFIXES))
+
+
+def gate_merge_comment(issue, number):
+    """True when a gate comment says the merge of `number` delivered the issue.
+
+    The coordinator writes `VERDICT: PASS. Merged via #N` when a pull request
+    closed the ticket, and that sentence is delivery even when the diff is
+    only documentation.
+    """
+    for comment in issue.get("comments") or []:
+        for match in CLOSE_VERDICT_PASS.finditer(comment.get("body") or ""):
+            if int(match.group(1)) == number:
+                return True
+    return False
+
+
+def pull_guard_reasons(repo, issue, notices=None):
+    """Why a start must be refused because a pull request already carries the issue.
+
+    An open pull request means the work is already in flight. A merged one
+    means the work landed, unless the coordinator restarted the issue after
+    that merge, or the merge only touched plans and documents and the gate did
+    not record it as the merge that closed the ticket. A merge that changed
+    nothing outside the documentation paths says so on `notices`, and the
+    start goes ahead.
+    """
+    if notices is None:
+        notices = []
+    pulls = referencing_pulls(repo, issue["number"])
+    if not pulls:
+        return []
+    open_pulls = [pull for pull in pulls if pull["state"] == "open"]
+    if open_pulls:
+        newest = max(open_pulls, key=lambda pull: time_key(pull["createdAt"]))
+        return [f"open pull request #{newest['number']} already references this issue"]
+    restart = iso_time(coordinator_restart_time(issue))
+    blocking = []
+    for pull in pulls:
+        if not pull["merged"]:
+            continue
+        merged_at = iso_time(pull["mergedAt"])
+        if restart is not None and merged_at is not None and merged_at <= restart:
+            continue
+        if pull.get("partial"):  # `Partial: yes` delivered only a part; the rest of the ticket still starts
+            notices.append(f"merged PR #{pull['number']} says Partial: yes; not treated as delivery")
+            continue
+        files = pull_files(repo, pull["number"], pull.get("changedFiles"))
+        if files and not any(delivers_ticket(name) for name in files) and not gate_merge_comment(issue, pull["number"]):
+            notices.append(f"merged PR #{pull['number']} changed only docs; not treated as delivery")
+            continue
+        blocking.append(pull)
+    if blocking:
+        newest = max(blocking, key=lambda pull: time_key(pull["mergedAt"]))
+        return [f"already merged via #{newest['number']}; close the issue"]
+    return []
+
+
+def own_body(body):
+    """The body without preserved contracts and code, which name other tickets."""
+    return FENCED_BLOCK.sub(" ", DETAILS_BLOCK.sub(" ", body))
+
+
+def blocked_by_section(cfg, body):
+    """The body text of the ticket's own `Blocked by` section, or None.
+
+    The section is read with the same markers the template check uses, so the
+    blocker check looks at the section the template check accepted: a
+    `## Blocked by` heading or a `Blocked by:` line, with any list under the
+    line. The one difference is `<details>`: the template check reads a
+    preserved contract inside one, the blocker check skips it, so a body
+    whose only `Blocked by` sits inside `<details>` passes the blocker check.
+    """
+    sections = blocker_sections(cfg, body)
+    return "\n".join(sections) if sections else None
+
+
+def blocker_sections(cfg, body, names=(SECTION_NAME, REQUIRES_NAME)):
+    """The text of the first `Blocked by` and the first `Requires` section."""
+    lines = own_body(body).splitlines()
+    markers = template_markers(dict(cfg, template=cfg["template"] + [REQUIRES_NAME]), lines)
+    found = []
+    for name in names:
+        marker = next((m for m in markers if m[1] == name), None)
+        if marker is None:
+            continue
+        start, _, level, rest = marker
+        if level:
+            stops = [m[0] for m in markers if m[0] > start]
+            stops += [j for j in range(start + 1, len(lines)) if (h := HEADING.match(lines[j])) and len(h.group(1)) <= level]
+            end = min(stops, default=len(lines))
+            found.append(re.sub(r"<!--.*?-->", "", "\n".join([rest] + lines[start + 1:end]), flags=re.S).strip())
+            continue
+        content = [rest]
+        pending = []
+        next_marker = min((m[0] for m in markers if m[0] > start), default=len(lines))
+        for follow in lines[start + 1:next_marker]:
+            text = follow.strip()
+            if not text:
+                pending.append(follow)
+                continue
+            if not (follow[:1].isspace() or text[0] in "-*+"):
+                break
+            content.extend(pending)
+            pending = []
+            content.append(follow)
+        found.append("\n".join(content).strip())
+    return found
+
+
+def resolve_key_issue(repo, key, number):
+    """The issue whose title starts with `<key>-<number>`, or None."""
+    cache = (repo, key, number)
+    if cache in KEY_ISSUE:
+        return KEY_ISSUE[cache]
+    prefix = f"{key}-{number}"
+    found = None
+    for page in range(1, 11):
+        query = gh_json(["api", "-X", "GET", "search/issues", "-f", f"q=repo:{repo} is:issue in:title \"{key}-{number}\"",
+                         "-f", "per_page=100", "-f", f"page={page}"])
+        items = query.get("items", [])
+        for item in items:
+            title = item["title"]
+            rest = title[len(prefix):]
+            if item.get("pull_request"):
+                continue
+            if title.startswith(prefix) and not rest[:1].isdigit():
+                found = item["number"]
+                break
+        if found is not None or len(items) < 100:
+            break
+    KEY_ISSUE[cache] = found
+    return found
+
+
+def comment_text(repo, comment_id):
+    """The body of a comment, or an empty string when it cannot be read."""
+    cache = (repo, comment_id)
+    if cache not in COMMENT_TEXT:
+        try:
+            COMMENT_TEXT[cache] = gh_json(["api", f"repos/{repo}/issues/comments/{comment_id}"]).get("body") or ""
+        except GhError:
+            COMMENT_TEXT[cache] = ""
+    return COMMENT_TEXT[cache]
+
+
+def verdict_recorded(repo, issue):
+    """True when a comment carrying `VERDICT: PASS` is linked or posted on the issue.
+
+    The body itself is not evidence: every ticket repeats the gate line
+    `Final line exactly VERDICT: PASS or VERDICT: FAIL`.
+    """
+    texts = [issue.get("body") or ""] + [(c.get("body") or "") for c in (issue.get("comments") or [])]
+    for text in texts:
+        for match in COMMENT_URL.finditer(text):
+            if VERDICT_PASS in comment_text(match.group(1), match.group(2)):
+                return True
+    for comment in issue.get("comments") or []:
+        if VERDICT_PASS in (comment.get("body") or ""):
+            return True
+    return False
+
+
+def section_blocker_reasons(cfg, repo, issue, *, names=(SECTION_NAME, REQUIRES_NAME), open_refs=None):
+    """Every reference in the `Blocked by` section that is not met yet."""
+    texts = []
+    for section in blocker_sections(cfg, issue.get("body") or "", names):
+        text = re.sub(r"<!--.*?-->", "", section, flags=re.S).strip()
+        if text and text.splitlines()[0].strip().lower().rstrip(".:") not in ("none", "n/a", "nil", "-"):
+            texts.append(text)
+    text = "\n".join(texts)
+    if not text:
+        return []
+    key = cfg["repos"][repo]["key"]
+    reasons = []
+    seen = set()
+
+    def check(target_repo, number, label):
+        if (target_repo, number) in seen:
+            return
+        seen.add((target_repo, number))
+        state = reference_state(target_repo, number)
+        if state in ("closed", "merged"):
+            return
+        if state is None:
+            reasons.append(f"{label} could not be read")
+        elif state == "open":
+            reasons.append(f"{label} is still open")
+            if open_refs is not None:
+                open_refs.append((target_repo, number))
+        else:
+            reasons.append(f"{label} is not merged")
+
+    masked = REPO_REF.sub(" ", text)
+    for match in REPO_REF.finditer(text):
+        check(match.group(1), int(match.group(2)), f"{match.group(1)}#{match.group(2)}")
+    if key:
+        for match in re.finditer(rf"\b{re.escape(key)}-(\d+)\b", masked):
+            number = resolve_key_issue(repo, key, match.group(1))
+            label = f"{key}-{match.group(1)}"
+            if number is None:
+                if label in seen:
+                    continue
+                seen.add(label)
+                reasons.append(f"{label} has no issue in {repo} whose title starts with '{label}'")
+            else:
+                check(repo, number, f"{label} (#{number})")
+    for match in BARE_REF.finditer(masked):
+        check(repo, int(match.group(1)), f"{repo}#{match.group(1)}")
+    return reasons
+
+
+def approval_reasons(cfg, repo, issue):
+    """Sentences that ask for an approval before the build and have no verdict."""
+    sentences = body_sentences(issue.get("body") or "")
+    hits = [sentence for sentence in sentences if requires_approval(sentence)]
+    if not hits or verdict_recorded(repo, issue):
+        return []
+    return [f'the body requires an approval before building: "{sentence}"' for sentence in hits]
+
+
+def text_blocker_reasons(cfg, repo, issue):
+    """Every prerequisite the body names that the ticket does not meet yet."""
+    return section_blocker_reasons(cfg, repo, issue) + approval_reasons(cfg, repo, issue)
+
+
+def resolve_models(cfg, ticket):
+    """The builder entry and the reviewer entry a ticket starts with.
+
+    A builder label puts that entry first in the build list. Blocked
+    providers are skipped. The builder's selection is resolved for the
+    ticket's type, so a router entry names the route that type runs. The
+    reviewer is the first review entry of a vendor other than the
+    builder's."""
+    blocked = model_list.blocked_identities()
+    builder = model_list.first_available("build", ticket["builder"], blocked, ticket["type"])
+    if builder is None:
+        raise Refuse("every builder is blocked")
+    builder = {**builder, "selection": model_list.selection_for(builder, ticket["type"])}
+    reviewers = model_list.reviewers([builder["selection"]], ticket["reviewer"], blocked)
+    if not reviewers:
+        raise Refuse(f"every reviewer of a vendor other than {builder['vendor']} is blocked")
+    return builder, reviewers[0]
+
+
+def parse_ticket(cfg, repo, issue):
+    rcfg = repo_config(cfg, repo)
+    groups, _ = split_labels(cfg, [l["name"] for l in issue["labels"]])
+    key, key_issues = key_problems(rcfg, issue["title"])
+    return {
+        "repo": repo,
+        "number": issue["number"],
+        "url": issue["url"],
+        "key": key,
+        "keyProblems": key_issues,
+        "title": issue["title"],
+        "state": issue["state"],
+        "body": issue["body"],
+        "groups": groups,
+        "problems": label_problems(cfg, groups) + key_issues,
+        "stage": one(groups["stage"]),
+        "type": one(groups["type"]),
+        "priority": one(groups["priority"]),
+        "builder": builder_alias(one(groups["builder"])),
+        "reviewer": one(groups["reviewer"]),
+    }
+
+
+def ledger_of(issue, login):
+    entries = []
+    for comment in issue["comments"]:
+        if comment["author"]["login"] != login:
+            continue
+        for match in LEDGER_LINE.finditer(comment["body"]):
+            try:
+                entry = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                raise Refuse(f"malformed ledger line in comment {comment['id']}")
+            entries.append({**entry, "commentId": comment["id"]})
+    return entries
+
+
+def ticket_scope(body):
+    scope = "\n".join(line.split(": ", 1)[0] for line in _scope_in_lines(body, True))
+    return close_check_module().scope_tokens(body) | set(re.findall(r"`([^`\n]+)`", scope))
+
+
+def ticket_claim(repo, issue, owner, *, preview=False):
+    files = ticket_scope(issue["body"])
+    lease = journal.SIDE_EFFECT_WINDOW + COORDQ_TIMEOUT
+    if not preview:
+        for row in journal.recent_rows():
+            if isinstance(row, dict) and row.get("event") == "claim_lease_learned":
+                limits = row["data"]["limits"]
+                lease = limits.get(issue.get("type"), limits.get("", lease))
+    return claims.claim(f"{repo}#{issue['number']}", files, owner, lease, None, preview=preview)
+
+def cell_scope(root):
+    try:
+        policy = json.loads((root / "policy/fr_dp.json").read_bytes())
+        if not isinstance(policy, dict) or not policy:
+            raise ValueError("policy/fr_dp.json must name the jobs")
+        matrix = runpy.run_path(str(root / "scripts/design_matrix.py"))
+        cells = matrix["frdp_cells"](root, policy)
+        order = [job for block in matrix["frdp_blocks"](sorted(policy), cells) for job in block]
+        coupled = {(job, target) for i, job in enumerate(order) for target in order[i + 1:] if (job, target) in cells}
+        _, modules, _ = matrix["source_index"](root, None)
+        owners = {}
+        for job, entry in policy.items():
+            for unit in entry["units"]:
+                module, _, member = unit.partition(":")
+                path = str(next(iter(modules[module])))
+                owners.setdefault(path, {})[member] = job
+    except (OSError, ValueError, SyntaxError, TypeError, AttributeError, KeyError, subprocess.SubprocessError) as exc:
+        raise Refuse(f"fr_dp: {exc}") from exc
+
+    def for_files(files):
+        parts = (file.partition("::") for file in files)
+        scope = claims._narrowed({os.path.normpath(path) + sep + members for path, sep, members in parts})
+        jobs = set()
+        for file in scope:
+            token, functions = claims._entry(file)
+            for path, members in owners.items():
+                if token == "." or close_check_module().token_matches(path, token, match_dir=True):
+                    jobs.update(members.get(name.split(".")[0], members.get("")) for name in functions)
+                    if not functions:
+                        jobs.update(members.values())
+        return {cell for cell in coupled if jobs.intersection(cell)}
+
+    return for_files
+
+
+def runner_enabled():
+    try:
+        return tickets_config.load().get("RUNNER_PORT") is True
+    except (OSError, ValueError):
+        return False
+
+
+def builder_reader():
+    return partial(t3_call, runner_read=True) if runner_enabled() else t3_call
+
+
+def active_builder_requests(project_id, scopes):
+    def data(name, default):
+        try:
+            return json.loads((Path(QUEUE_DIR) / name).read_bytes())
+        except FileNotFoundError:
+            return default
+
+    try:
+        queue = data("queue.json", {"items": []})
+        queued = {item["args"].get("clientRequestId") for item in queue["items"]}
+        queued.update(request for request, attempt in queue.get("launchAttempts", {}).items()
+                      if attempt.get("thread") and not attempt.get("outcome"))
+        receipts = data("dispatch-receipts.json", {})
+        if not queued and not receipts and not scopes:
+            return set()
+        if runner_enabled():
+            query = {"project": project_id, "receipts": receipts}
+            reply = run([COORDQ, "runner", "read", "requests", "-"], CALL_TIMEOUT, json.dumps(query))
+            if reply.returncode:
+                raise Refuse(f"coupled cell check: {reply.stderr.strip()}")
+            requests = json.loads(reply.stdout)
+            if not isinstance(requests, list) or any(not isinstance(key, str) for key in requests):
+                raise ValueError("invalid runner activity")
+            return queued | set(requests)
+        args = {"projectId": project_id, "statuses": LIVE_STATUSES, "limit": 100, "includeSubagents": False}
+        live = set()
+        while True:
+            result = t3_call("t3_thread_list", args)
+            for thread in result["threads"]:
+                live.add(thread["threadId"])
+                queued.add(thread.get("clientRequestId"))
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                break
+            if "cursor" in args and cursor <= args["cursor"]:
+                raise Refuse("coupled cell check: builder list pagination did not advance")
+            args["cursor"] = cursor
+        return queued | {request for request, thread in receipts.items() if isinstance(thread, str) and thread in live}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired) as exc:
+        raise Refuse(f"coupled cell check: cannot read builder activity ({exc})") from exc
+
+
+def cell_overlaps(locks, repo, issue, settings):
+    for_files = cell_scope(Path(settings["checkout"]).expanduser())
+    owned = for_files(ticket_scope(issue["body"]))
+    if not owned:
+        return []
+    if locks is not None:
+        for cell in sorted(owned):
+            key = hashlib.sha256(repr((repo, cell)).encode()).hexdigest()
+            lock = locks.enter_context(open(os.path.join(CACHE_DIR, f"cell-{key}.lock"), "a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    prefix = f"ticket:{repo}#"
+    scopes = {f"{prefix}{row['ticket']}:a{row['attempt']}": row["data"]["scope"]
+              for row in journal.recent_rows() if isinstance(row, dict) and row.get("repo") == repo
+              and row.get("event") == "ticket_started" and "scope" in (row.get("data") or {})}
+    hits = []
+    for request in active_builder_requests(settings["projectId"], scopes):
+        if not isinstance(request, str) or not request.startswith(prefix):
+            continue
+        number = journal.parse_request_id(request)["ticket"]
+        if number is None or number == issue["number"]:
+            continue
+        files = scopes.get(request)
+        if files is None:
+            files = ticket_scope(fetch_issue(repo, number)["body"])
+        shared = owned & for_files(files)
+        if not shared:
+            continue
+        mode = (settings.get("cellRule") or CONFIG_CELL_RULE())
+        functions = function_overlap(ticket_scope(issue["body"]), files)
+        if mode in ("shadow", "function"):
+            journal.emit("cell_rule_shadow", "ticket", repo=repo, ticket=issue["number"],
+                         data={"other": number, "cells": sorted(map(list, shared)), "old": "refuse",
+                               "new": "refuse" if functions is not False else "allow",
+                               "functions": sorted(functions) if isinstance(functions, set) else []})
+        if mode == "function" and functions is False:
+            continue
+        hits.extend((number, f"coupled cell {job} x {target}") for job, target in shared)
+    return sorted(set(hits))
+
+
+def CONFIG_CELL_RULE():
+    try:
+        return load_config().get("cellRule", "job")
+    except Exception:
+        return "job"
+
+
+def function_overlap(own, other):
+    """What two tickets inside one coupled cell share. True: either ticket claims no function at all (old rule:
+    refuse by the whole cell). Otherwise the shared `file::function` / `file` entries by the claims rule (same file
+    and a shared function, or the same file named whole); an empty result is False (allow)."""
+    def code(entries):
+        return [e for e in claims._narrowed(set(entries))
+                if not (claims._entry(e)[0].startswith(("evidence/", "tests/", "docs/")) or claims._entry(e)[0].endswith(".md"))]
+    mine, theirs = code(own), code(other)
+    if not any(claims._entry(e)[1] for e in mine) or not any(claims._entry(e)[1] for e in theirs):
+        return True
+    shared = set()
+    for a in mine:
+        for b in theirs:
+            if claims._overlap(a, b):
+                (pa, fa), (_, fb) = claims._entry(a), claims._entry(b)
+                both = (fa & fb) if fa and fb else (fa or fb)
+                shared |= {f"{pa}::{f}" for f in both} or {pa}
+    return shared or False
+
+
+def scope_overlap(repo, issue, alongside=False, hot_files=()):
+    def matches(name, other):
+        return name == other or alongside and (name.endswith("/") and other.startswith(name)
+                                               or other.endswith("/") and name.startswith(other))
+
+    def hot_match(path, token):
+        return path == token or (token.endswith("/") and path.startswith(token))
+
+    own = scope_files(issue["body"], alongside)
+    if not own:
+        if not alongside:
+            ticket_claim(repo, issue, "ticket", preview=True)
+            return []
+        if not is_evidence_or_docs_only(issue["body"]):
+            raise Refuse("--alongside needs a Scope In that names a readable file")
+    history = ticket_claim(repo, issue, "ticket", preview=True)
+    hot = {p.removeprefix("./") for p in (hot_files or ())}
+    own_hot = {h for h in hot if any(hot_match(h, o.removeprefix("./")) for o in own)}
+    try:
+        prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--json", "number,body,files",
+                       "--limit", "100"], fresh=alongside)
+    except GhError as exc:
+        if own_hot:
+            raise Refuse(f"open PR list was unreadable: {exc}") from exc
+        raise
+    if own_hot:
+        if not isinstance(prs, list) or len(prs) >= 100:
+            raise Refuse("open PR list was unreadable or truncated at 100 PRs")
+        for pull in sorted(prs, key=lambda p: p.get("number", 0) if isinstance(p, dict) and type(p.get("number")) is int else 0):
+            if not isinstance(pull, dict) or type(pull.get("number")) is not int or not isinstance(pull.get("files"), list):
+                raise Refuse("open PR list was unreadable (malformed PR entry)")
+            if references_issue(pull.get("body"), issue["number"], repo):
+                continue
+            paths = []
+            for entry in pull["files"]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                    raise Refuse("open PR list was unreadable (malformed file entry)")
+                paths.append(entry["path"].removeprefix("./"))
+            for path in sorted(paths):
+                if path in own_hot:
+                    raise Refuse(f"hot file {path} is changed by open PR #{pull['number']}")
+    started = gh_json(["issue", "list", "-R", repo, "--label", STARTED_LABEL, "--state", "open",
+                       "--json", "number,body", "--limit", "100"], fresh=alongside)
+    if max(len(started), len(prs)) >= 100:
+        raise Refuse(f"{repo} has 100 or more open started tickets or pull requests")
+    hits = set()
+    for other in started:
+        if other["number"] != issue["number"] and not any(r["ticket"] == other["number"] for r in history):
+            other_body = other.get("body") or ""
+            files = scope_files(other_body, alongside)
+            if (alongside and not files
+                    and not is_evidence_or_docs_only(other_body)
+                    and not any(references_issue(p.get("body"), other["number"], repo) for p in prs)):
+                raise Refuse(f"#{other['number']} is started and names no files and has no open pull request")
+            hits.update((other["number"], p) for p in files if any(matches(p, o) for o in own))
+    for pull in prs:
+        if references_issue(pull.get("body"), issue["number"], repo):
+            continue
+        paths = [f["path"] for f in pull.get("files") or []]
+        refs = pr_ticket_refs(None, pull.get("body"), repo)
+        covered = [p for r in history if refs == [str(r["ticket"])] for p in r["data"]["files"]]
+        hits.update((pull["number"], p) for p in paths
+                    if any(matches(p, o) for o in own) and not any(claims.matches(p, c) for c in covered))
+    return sorted(hits)
+
+
+def _admission_threads(call, project, ticket_prefix, maximum):
+    args = {"statuses": LIVE_STATUSES, "includeSubagents": False, "limit": 100}
+    args.update({"allProjects": True} if ticket_prefix else {"projectId": project})
+    if ticket_prefix and maximum is None:
+        args["titleContains"] = ticket_prefix
+    threads = {}
+    while True:
+        page = call("t3_thread_list", args.copy())
+        if not isinstance(page["threads"], list):
+            raise ValueError("invalid thread list")
+        for row in page["threads"]:
+            tid = row["threadId"]
+            if not isinstance(tid, str) or not tid or not isinstance(row.get("title", ""), str):
+                raise ValueError("invalid thread entry")
+            if ticket_prefix and maximum is not None and not isinstance(row.get("projectId"), str):
+                raise ValueError("thread has no project")
+            threads[tid] = row
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            if (total := page.get("total", len(threads))) != len(threads) or type(total) is not int:
+                raise ValueError("incomplete thread list")
+            return threads
+        if type(cursor) is not int or cursor <= args.get("cursor", 0) or not page["threads"]:
+            raise ValueError("thread list pagination did not advance")
+        args["cursor"] = cursor
+
+
+def _review_slot(payload):
+    task = str(payload.get("taskType") or "").lower()
+    return task in {"review", "gate", "prereview", "pre-review", "self-review", "panel", "vote", "audit"} or bool(
+        re.fullmatch(r"[\w-]+ (?:review|prereview) #\d+ [a-f0-9]{8}(?: vote \d+)?", payload.get("title", ""), re.I))
+
+
+def _queued_builders(repo, settings, queue):
+    pending = {}
+    for item in queue["items"]:
+        args = item["args"]
+        if (item.get("tool") == "t3_thread_launch" and args.get("projectId") == settings["projectId"]
+                and not _review_slot(args)):
+            pending[item["id"]] = f"queue #{item['id']}"
+        elif item.get("tool") == "t3_thread_send" and (item.get("claim") or [None])[0] == repo:
+            pending[item["id"]] = args["threadId"]
+    for attempt in queue.get("launchAttempts", {}).values():
+        if not attempt.get("thread") or attempt.get("outcome") or attempt.get("rejected"):
+            continue
+        fields = attempt["fields"]
+        if fields.get("repo") == repo and fields["kind"] not in {"review", "gate"}:
+            pending[fields["item"]] = attempt["thread"]
+    pending.update({row["id"]: row["thread"] for row in queue.get("started", [])
+                    if row.get("thread") and row.get("title", "").startswith(settings["key"] + "#")
+                    and str(row["id"]) in queue.get("reserved", {})})
+    return set(pending.values())
+
+
+@contextmanager
+def repo_builder_slot(repo, settings, queue_path, call, *, ticket_prefix="", preview=False):
+    maximum = settings.get("maxBuilders")
+    with ExitStack() as locks:
+        reason = None
+        try:
+            if maximum is not None:
+                # 0 is a pause: no builders for this repo on this Mac (gates and merges still run).
+                if type(maximum) is not int or maximum < 0:
+                    raise ValueError("maxBuilders must be a non-negative integer")
+                if not preview:
+                    queue_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock = locks.enter_context(queue_path.with_name(f"builders-{settings['key']}.lock").open("a"))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    queue = json.loads(queue_path.read_bytes())
+                except FileNotFoundError:
+                    queue = {"items": []}
+                pending = _queued_builders(repo, settings, queue)
+            threads = _admission_threads(call, settings["projectId"], ticket_prefix, maximum)
+            if duplicate := next((tid for tid, row in threads.items()
+                                  if ticket_prefix and row.get("title", "").startswith(ticket_prefix)), None):
+                reason = f"already started: thread {duplicate} ({threads[duplicate]['title']})"
+            elif maximum is not None:
+                active = {tid for tid, row in threads.items()
+                          if row.get("projectId", settings["projectId"]) == settings["projectId"]
+                          and not _review_slot(row)}
+                occupied = len(active | pending)
+                if maximum == 0:
+                    reason = f"{repo} builders are paused on this Mac (maxBuilders=0)"
+                elif occupied >= maximum:
+                    reason = f"{repo} maxBuilders={maximum} reached ({occupied} live or queued builders)"
+        except BlockingIOError:
+            reason = f"{repo} builder admission is busy"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
+            reason = f"cannot read live builder activity for {repo} ({exc})"
+        yield reason
+
+
+def live_ticket_thread(repo, settings, key, locks, preview):
+    reason = locks.enter_context(repo_builder_slot(
+        repo, settings, Path(QUEUE_DIR) / "queue.json", builder_reader(),
+        ticket_prefix=key + KEY_SEPARATOR.rstrip(), preview=preview,
+    ))
+    if reason:
+        raise Refuse(reason)
+
+
+def stack_base(cfg, repo, issue, open_blockers, reasons):
+    if len(reasons) != 1 or ascend_repo(repo, cfg["repos"][repo]):
+        return None
+    refs = []
+    if (section_blocker_reasons(cfg, repo, issue, names=(SECTION_NAME,), open_refs=refs) != reasons or len(refs) != 1
+            or section_blocker_reasons(cfg, repo, issue, names=(REQUIRES_NAME,))):
+        return None
+    owner, blocker = refs[0]
+    if (not same_repo(owner, repo) or blocker == issue["number"]
+            or any(not same_repo(b["repo"], repo) or b["number"] != blocker for b in open_blockers)):
+        return None
+    try:
+        item = gh_json(["api", f"repos/{repo}/issues/{blocker}"], fresh=True)
+        if item["state"] != "open" or "pull_request" in item:
+            return None
+        pulls = [p["number"] for p in referencing_pulls(repo, blocker) if p["state"] == "open"]
+        if len(pulls) != 1:
+            return None
+        pr = gh_json(["api", f"repos/{repo}/pulls/{pulls[0]}"], fresh=True)
+        head, branch = pr["head"]["sha"], pr["head"]["ref"]
+        body = {line.strip() for line in own_body(pr["body"]).splitlines()}
+        if (pr["state"] == "open" and pr["draft"] is False and pr["base"]["ref"] == "main"
+                and same_repo(pr["head"]["repo"]["full_name"], repo) and str(blocker) in pr_ticket_refs("", pr["body"], repo)
+                and re.fullmatch(r"[0-9a-f]{40}", head) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", branch)
+                and f"Builder check: PASS {head}" in body and f"Builder check: FAIL {head}" not in body):
+            return f"origin/{branch}", f"{pulls[0]}:{head}"
+    except (GhError, KeyError, TypeError, AttributeError):
+        return None
+    return None
+
+
+def validate_start(cfg, repo, issue, check_text=True, alongside=False, *, check_cells=None, check_live=None):
+    rcfg = repo_config(cfg, repo)
+    t = parse_ticket(cfg, repo, issue)
+    # The pull request guard comes before the other checks so the refusal
+    # names the pull request that already carries the issue.
+    pull_notices = []
+    pull_reasons = pull_guard_reasons(repo, issue, pull_notices)
+    if pull_reasons:
+        raise Refuse(pull_reasons[0])
+    for notice in pull_notices:
+        print(notice, file=sys.stderr)
+    # A hold is Shyam's own block. It is checked before the state, key and
+    # label rules, so a held ticket says that it waits for Shyam, whatever
+    # else it is missing.
+    if t["groups"][HOLD_FAMILY]:
+        raise Refuse(f"on hold ({HOLD_LABEL}); only Shyam clears it")
+    if t["state"] != "OPEN":
+        suffix = ""
+        if check_text:
+            reasons = text_blocker_reasons(cfg, repo, issue)
+            if reasons:
+                suffix = "; text blockers: " + "; ".join(reasons)
+        raise Refuse(f"issue is {t['state'].lower()}{suffix}")
+    if rcfg["key"] is None:
+        raise Refuse(f"repo {repo} has no key configured")
+    if t["keyProblems"]:
+        raise Refuse(t["keyProblems"][0])
+    groups = t["groups"]
+    if not groups["type"]:
+        raise Refuse("missing type label")
+    for family in ("stage", "type"):
+        if len(groups[family]) != 1:
+            raise Refuse(f"needs exactly one {family} label, found {len(groups[family])}")
+    for family in ("priority", "builder", "reviewer"):
+        if len(groups[family]) > 1:
+            raise Refuse(f"more than one {family} label: {', '.join(groups[family])}")
+    if t["type"] not in cfg["labels"]["type"]:
+        raise Refuse(f"unknown type label {t['type']}")
+    if t["stage"] not in cfg["labels"]["stage"]:
+        raise Refuse(f"unknown stage label {t['stage']}")
+    if t["priority"] and t["priority"] not in cfg["labels"]["priority"]:
+        raise Refuse(f"unknown priority label {t['priority']}")
+    for family, valid in (("builder", builder_ids()), ("reviewer", reviewer_ids())):
+        if t[family] and t[family] not in valid:
+            raise Refuse(f"unknown {family} alias {t[family]}")
+    open_only = cfg.get("openOnlySections", [])
+    bad = {s: v for s, v in template_status(cfg, t["body"]).items() if v != "ok" and s not in open_only}
+    if bad:
+        raise Refuse("template sections " + ", ".join(f"{s} ({v})" for s, v in bad.items()))
+    open_blockers = [b for b in blockers_of(issue) if b["state"] == "OPEN"]
+    reasons = text_blocker_reasons(cfg, repo, issue) if check_text else []
+    suffix = ("; text blockers: " + "; ".join(reasons)) if reasons else ""
+    stack = stack_base(cfg, repo, issue, open_blockers, reasons)
+    if open_blockers and not stack:
+        raise Refuse("blocked by open " + ", ".join(f"{b['repo']}#{b['number']}" for b in open_blockers) + suffix)
+    if reasons and not stack:
+        raise Refuse("text blockers: " + "; ".join(reasons))
+    if stack:
+        t["stackRef"], t["stackedOn"] = stack
+    if check_live is not None and rcfg.get("projectId"):
+        check_live(repo, rcfg, t["key"])
+    overlaps = scope_overlap(repo, issue, alongside, hot_files=rcfg.get("hotFiles", ()))
+    if overlaps:
+        raise Overlap(overlaps)
+    if check_cells is not None and rcfg["key"] == "MO" and rcfg.get("checkout"):
+        overlaps = check_cells(repo, issue, rcfg)
+        if overlaps:
+            raise Overlap(overlaps)
+    builder, reviewer = resolve_models(cfg, t)
+    t["builderAlias"], t["reviewerAlias"] = builder["id"], reviewer["id"]
+    t["builderSelection"] = builder["selection"]
+    return t
+
+
+def read_queue_snapshot(directory):
+    primary = load_primary_queue(directory)
+    if not isinstance(primary, Unreadable):
+        return primary
+
+    reading_backup = False
+
+    def record_backup(reason):
+        nonlocal reading_backup
+        reading_backup = reason == "queue.json is not valid JSON, read queue.json.prev"
+
+    try:
+        data = load_for_dispatch(directory, record_backup)
+    except (OSError, ValueError) as exc:
+        raise primary from exc
+    if not reading_backup or not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise primary
+    if any(not isinstance(item, dict) or type(item.get("id")) is not int
+           or not isinstance(item.get("args", {}), dict) for item in data["items"]):
+        raise primary
+    heads = data.get("gatedHeads")
+    if heads is not None and (not isinstance(heads, dict) or any(
+            type(record.get("id") if isinstance(record, dict) else record) not in (int, type(None))
+            for record in heads.values())):
+        raise primary
+    return Queue(Path(directory), data)
+
+
+def load_queue():
+    try:
+        return read_queue_snapshot(QUEUE_DIR)
+    except Unreadable as exc:
+        raise Refuse(str(exc)) from exc
+
+
+def queue_items(repo, n):
+    prefix = f"ticket:{repo}#{n}:a"
+    return [i for i in load_queue().items if str(i.get("args", {}).get("clientRequestId", "")).startswith(prefix)]
+
+
+def intents(ledger):
+    return [e for e in ledger if e.get("kind") == "intent"]
+
+
+def assert_not_active(cfg, t, ledger):
+    prior = intents(ledger)
+    queued = queue_items(t["repo"], t["number"])
+    if queued:
+        raise Refuse(f"already started: queued as coordq #{queued[0]['id']}")
+    for attempt in prior:
+        thread = thread_for_attempt(cfg, t, [attempt], admission=True)
+        if thread is None:
+            continue
+        if thread["status"] in LIVE_STATUSES:
+            raise Refuse(f"already started: thread {thread['threadId']} is {thread['status']}")
+
+
+def strip_machine_lines(body):
+    return re.sub(r"<!--.*?-->", "", body, flags=re.S).strip()
+
+
+def quotes_shyam(body):
+    """True when a quoted span is attributed to Shyam.
+
+    The name has to sit next to the quote and something has to attribute the
+    quote to it, so "Shyam, the builder reported \\"approval missing\\"" is not
+    a Shyam quote while "Shyam said \\"go\\"" is.
+    """
+    mentions = list(SHYAM.finditer(body))
+    if not mentions:
+        return False
+    quotes = []
+    for pattern in QUOTE_SPANS:
+        quotes.extend(pattern.finditer(body))
+    for mention in mentions:
+        m_start, m_end = mention.start(), mention.end()
+        before = body[max(0, m_start - QUOTE_WINDOW):m_start]
+        after = body[m_end:m_end + QUOTE_WINDOW]
+        for quote in quotes:
+            q_start, q_end = quote.start(), quote.end()
+            if q_start >= m_end and q_start - m_end <= QUOTE_WINDOW:
+                gap = after[:q_start - m_end]
+                if ATTRIBUTED.search(gap) or (":" in gap and len(gap) <= 40):
+                    return True
+            elif q_end <= m_start and m_start - q_end <= QUOTE_WINDOW:
+                gap = before[max(0, q_end - (m_start - QUOTE_WINDOW)):]
+                if ATTRIBUTED.search(gap) or (":" in gap and len(gap) <= 40):
+                    return True
+                if m_start - q_end <= 40 and ATTRIBUTED.search(after[:30]):
+                    return True
+    return False
+
+
+def is_coordinator_decision(comment):
+    body = (comment.get("body") or "").strip()
+    if not body:
+        return False
+    if body.lower().startswith("coordinator"):
+        return True
+    return quotes_shyam(body)
+
+
+def coordinator_decisions(issue):
+    picked = [c for c in (issue.get("comments") or []) if is_coordinator_decision(c)]
+    picked.sort(key=lambda c: (c.get("createdAt") or "", c.get("id") or ""))
+    blocks = []
+    for comment in picked:
+        text = strip_machine_lines(comment.get("body") or "")
+        if not text:
+            continue
+        day = (comment.get("createdAt") or "")[:10]
+        author = (comment.get("author") or {}).get("login") or "unknown"
+        block = f"### {day} · {author}\n\n{text}"
+        if comment.get("url"):
+            block += f"\n\nSource: {comment['url']}"
+        blocks.append(block)
+    return blocks
+
+
+def brief_reviewer(cfg, t):
+    return t["reviewerAlias"]
+
+
+def fill_run_ids(body, request_id):
+    """Replace the run id the body asks for with the concrete one.
+
+    Only a run id that the body introduces as the run instruction is filled,
+    so a historical or prerequisite run id stays as written.
+    """
+    def replace(match):
+        start = match.start()
+        gap = body[max(0, start - 40):start]
+        cue = RUN_ID_CUE.search(gap)
+        if cue and RUN_ID_GAP.match(gap[cue.end():]):
+            return request_id
+        return match.group(0)
+    return RUN_ID.sub(replace, body)
+
+
+def builder_bar_section():
+    return SEVERITY_BAR
+
+
+def arm(t):
+    return t.get("arm")
+
+
+def bar_visible(t):
+    return journal.treatment_names(arm(t), "builder", "severity_bar")
+
+
+def short_context_active(t):
+    return journal.treatment_names(arm(t), "builder", "short_context")
+
+
+BRIEF_HISTORY_SECTIONS = frozenset({
+    "context",
+    "ci",
+    "data/secrets and stop conditions",
+    "rollback",
+    "gate",
+    "finish",
+})
+
+
+def _split_top_sections(body):
+    sections, cur, fence = [], [], None
+    for line in body.splitlines(keepends=True):
+        m = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if m:
+            tok = m.group(1)
+            if fence is None:
+                fence = tok[0]
+            elif tok[0] == fence:
+                fence = None
+        if fence is None and line.startswith("## ") and cur:
+            sections.append("".join(cur))
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur:
+        sections.append("".join(cur))
+    return sections
+
+
+def _slice_short_context(body, decisions, request_id):
+    """Keep the actionable card slice inline and offload older context/decisions to a named file."""
+    kept, moved = [], []
+    for chunk in _split_top_sections(body):
+        first = chunk.splitlines()[0].strip() if chunk.strip() else ""
+        heading = re.match(r"^##\s+(.+)$", first)
+        if heading and heading.group(1).strip().lower() in BRIEF_HISTORY_SECTIONS:
+            moved.append(chunk.strip())
+        elif chunk.strip():
+            kept.append(chunk.strip())
+    if decisions:
+        moved.append(DECISIONS_HEADING + "\n\n" + "\n\n".join(decisions))
+    if not moved:
+        return body, None
+    hist_dir = os.environ.get("COORD_BRIEF_HISTORY_DIR") or os.path.join(CACHE_DIR, "brief-history")
+    os.makedirs(hist_dir, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", request_id).strip("._") or "brief"
+    hist_path = os.path.join(hist_dir, f"{slug}.md")
+    hist_text = "\n\n".join(moved) + "\n"
+    fd, tmp_path = tempfile.mkstemp(dir=hist_dir, prefix=f".{slug}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(hist_text)
+        os.replace(tmp_path, hist_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+    return ("\n\n".join(kept) if kept else "(See history file below.)"), hist_path
+
+
+PREGATE_RULE = ("Before you open the PR, run `ticket size --repo <owner/repo> --issue <n>` (or `ticket size --issue <n>` inside "
+                "the target checkout). It prints runtime lines, proof lines, code files and whether the proof file exists, and "
+                "exits non-zero on `mac-ops` cap violations or on an edit to an existing proof or test.")
+SELF_GATE_RULE = (
+    "Self-gate: once the repo check and proof pass on your local HEAD (never on a failing check), "
+    "push the branch and open the READY PR (`Refs #<n>`, `Builder check: PASS <full sha>`) before starting "
+    "or waiting on self-review, so passing work is never only local. Print the real gate brief "
+    "(`ticket gate <owner/repo>#<issue> --pre-pr --print-brief`, or `ticket gate <owner/repo>#<pr> --print-brief` "
+    "after pushing), answer every item as the gate would with quoted proof on your exact head, and fix your own "
+    "Majors. Any self-review or critique model call uses Opus 5.5 "
+    "(`{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-5\"}`), never Codex; keep fixing your "
+    "own Majors (pushing updates and refreshing `Builder check: PASS <full sha>`). If self-review cannot finish before "
+    "the turn limit or quota, record `Self-review: UNVERIFIED` in the PR body; the gate still runs. "
+    "Fixers change only the lines a finding names.")
+IOS_HOST_RULE = ("iOS simulators and iOS builds (`xcrun simctl boot`, `xcodebuild` for iOS, `expo run:ios`, Detox, Maestro) "
+                 "run only on the M1, never on this M4: run them through the M1 orb or `heavy`, which refuses them here.")
+EMPIRICAL_BRIEF_RULE = (
+    "Be empirical. Prove every claim by running it. The PR body quotes each proof command and its output lines "
+    "for the exact head. Anything you did not run is marked UNVERIFIED, never stated as done.")
+RESEARCH_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/research/SKILL.md"
+RESEARCH_SKILL_LINE = (
+    f"Research skill: read and follow `{RESEARCH_SKILL_PATH}` before investigating."
+)
+BEST_OF_25_SKILL_PATH = "/Users/shyamsivakumar/Code/llmwiki/runtime/codex/skills/best-of-25/SKILL.md"
+BEST_OF_25_SKILL_LINE = (
+    f"Planning skill: for this non-trivial ticket, read and follow `{BEST_OF_25_SKILL_PATH}` before building."
+)
+BEST_OF_25_TYPES = frozenset(("design", "large"))
+BUILDER_STANDING_INSTRUCTION = load_config().get("templateDefaults", {}).get(STANDING_INSTRUCTION)
+
+
+def brief_prefix(t=None):
+    parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE, IOS_HOST_RULE]
+    parts.append("If you are running through claudeAgent, run commands whose results you need in the foreground. "
+                 "Wait for the result before ending the turn.")
+    if BUILDER_STANDING_INSTRUCTION:
+        parts.insert(0, BUILDER_STANDING_INSTRUCTION)
+    if (t.get("repo") if isinstance(t, dict) else None) in (None, "shyamsivakumar/mac-ops"):
+        parts.append("Before pushing, add a 'Failure paths tested' section to the PR body. List each failure path "
+                     "and edge input you tested and name the test, selftest case or fixture that covers it. Include "
+                     "a state change during a wait, bad input, a partial failure and multiple inputs. Say when a "
+                     "case does not apply or lacks a test.")
+    if isinstance(t, dict):
+        if t.get("type") == "research":
+            parts.append(RESEARCH_SKILL_LINE)
+        if t.get("type") in BEST_OF_25_TYPES:
+            parts.append(BEST_OF_25_SKILL_LINE)
+    return "\n\n".join(parts)
+
+
+def brief_prefix_sha(t=None):
+    return hashlib.sha256(brief_prefix(t).encode()).hexdigest()
+
+
+def assemble_brief(cfg, t, request_id, issue):
+    """The brief the builder receives. Every stable section (rules, task-type
+    skills) comes first as `brief_prefix(t)` and is byte-identical across
+    tickets of the same repo and type, so prompt caches hit; the arm-dependent
+    severity bar follows it, then per-ticket metadata, body and decisions."""
+    body = fill_run_ids(t["body"], request_id)
+    filled = request_id in body
+    head = [f"Ticket: {t['url']}", f"Reviewer for the gate: {brief_reviewer(cfg, t)}"]
+    if t.get("repo") and t.get("number") is not None:
+        head.insert(1, f"Size check: `ticket size --repo {t['repo']} --issue {t['number']}`")
+    if not filled:
+        head.append(f"Run id: `{request_id}`")
+    if stack := t.get("stackedOn"):
+        head.extend([f"stackedOn: {stack}",
+                     "Verify the worktree starts at the recorded SHA before editing. If it differs, wait for the lane. "
+                     f"Use `--base {t['stackRef']}` for ticket size and preflight while stacked. Open any PR against the "
+                     "base PR's branch in draft. The stacked workflow overrides the READY PR step. Keep the PR in draft "
+                     "until the base merges into main and you rebase. Use a fresh branch if publishing would require a force push."])
+    parts = [brief_prefix(t)]
+    if bar_visible(t):
+        parts.append(builder_bar_section())
+    decisions = coordinator_decisions(issue)
+    if short_context_active(t):
+        sliced, hist_path = _slice_short_context(body, decisions, request_id)
+        parts += ["\n".join(head), sliced]
+        if hist_path:
+            parts.append(f"History file (read on demand): `{hist_path}`")
+        return "\n\n".join(parts)
+    parts += ["\n".join(head), body]
+    if decisions:
+        parts.append(DECISIONS_HEADING + "\n\n" + "\n\n".join(decisions))
+    return "\n\n".join(parts)
+
+
+def machine_line(entry):
+    return f"<!-- coordinator-ticket {json.dumps(entry, separators=(',', ':'))} -->"
+
+
+def post_comment(repo, n, text):
+    gh(["issue", "comment", str(n), "-R", repo, "--body", text])
+
+
+def default_branch(repo):
+    return gh(["repo", "view", repo, "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name"]).strip()
+
+
+def build_start(cfg, t, attempt, issue):
+    rcfg = cfg["repos"][t["repo"]]
+    request_id = f"ticket:{t['repo']}#{t['number']}:a{attempt}"
+    payload = {
+        "projectId": rcfg["projectId"],
+        "message": assemble_brief(cfg, t, request_id, issue),
+        "clientRequestId": request_id,
+        "workspaceStrategy": {"type": "worktree", "baseRef": t.get("stackRef") or f"origin/{default_branch(t['repo'])}",
+                              "startFromOrigin": True},
+        "taskType": t["type"],
+        "modelSelection": t["builderSelection"],
+    }
+    title_rest = t["title"][len(t["key"]):].lstrip(" ·-:·").strip()
+    title = f"{t['key']} · {title_rest}"
+    priority = COORDQ_PRIORITY[int(t["priority"])] if t["priority"] else NO_PRIORITY
+    start = ["runner", "start"] if cfg.get("RUNNER_PORT") is True else ["start"]
+    command = [COORDQ, *start, json.dumps(payload), "--title", title, "--priority", str(priority)]
+    return request_id, command, payload
+
+
+CLUSTER_DEPTH = 5
+
+
+def cluster_root(repo, n, issue):
+    chain = [f"{repo}#{n}"]
+    current = issue
+    for depth in range(CLUSTER_DEPTH + 1):
+        try:
+            blockers = blockers_of(current)
+        except Refuse:
+            return chain[-1], "unreadable"
+        if not blockers:
+            return chain[-1], None
+        if depth == CLUSTER_DEPTH:
+            return chain[-1], "depth"
+        ref = f"{blockers[0]['repo']}#{blockers[0]['number']}"
+        if ref in chain:
+            return min(chain[chain.index(ref):]), "cycle"
+        chain.append(ref)
+        try:
+            current = fetch_issue(blockers[0]["repo"], blockers[0]["number"])
+        except GhError:
+            return ref, "unreadable"
+
+
+def cluster_stamp(repo, n, issue):
+    if not journal.factory_experiments():
+        return {"arm": os.environ.get("COORD_ARM")}
+    root, note = cluster_root(repo, n, issue)
+    stamp = {"cluster": root, "cluster_note": note, **journal.arms_for(root)}
+    return {**stamp, "arm": os.environ.get("COORD_ARM") or stamp.get("arm")}
+
+
+def with_ticket_lock(repo, n):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    f = open(os.path.join(CACHE_DIR, f"start-{repo.replace('/', '_')}-{n}.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refuse("another ticket operation for this issue is running")
+    return f
+
+
+def authed_login():
+    return gh_gateway.cached_login(QUEUE_DIR, lambda: gh(["api", "user", "-q", ".login"]).strip())
+
+
+def cmd_start(a):
+    with ExitStack() as locks:
+        start_ticket(a, locks)
+
+
+def start_ticket(a, locks):
+    cfg = load_config()
+    repo, n = parse_ref(a.ref)
+    if getattr(a, "force_text_blockers", False):
+        print("text blocker checks skipped (--force-text-blockers)", flush=True)
+    try:
+        rcfg = repo_config(cfg, repo)
+        lock = with_ticket_lock(repo, n)
+        if lock is not None:
+            locks.enter_context(lock)
+        issue = fetch_issue(repo, n)
+        refusal = None
+        try:
+            preview = a.dry_run or a.print_brief
+            check_cells = partial(cell_overlaps, None if preview else locks)
+            t = validate_start(cfg, repo, issue, not a.force_text_blockers, a.alongside, check_cells=check_cells,
+                               check_live=partial(live_ticket_thread, locks=locks, preview=preview))
+        except (Refuse, claims.Refused) as e:
+            refusal = e
+            t = parse_ticket(cfg, repo, issue)
+        if isinstance(refusal, Overlap) and not a.dry_run:
+            journal.emit("start_deferred", "ticket", repo=repo, ticket=n,
+                         overlaps=[{"ref": r, "path": p} for r, p in refusal.overlaps])
+        if refusal is not None and not a.print_brief:
+            raise refusal
+        ledger = ledger_of(issue, authed_login())
+        attempt = max([e["attempt"] for e in intents(ledger)], default=0) + 1
+        request_id = f"ticket:{repo}#{n}:a{attempt}"
+        arms = cluster_stamp(repo, n, issue)
+        t["arm"] = arms["arm"]
+        brief = assemble_brief(cfg, t, request_id, issue)
+        if a.print_brief and (not a.dry_run or refusal is not None):
+            print(brief)
+            if refusal is not None:
+                print(f"\nnote: a start right now would be refused: {refusal}")
+            return
+        if refusal is not None:
+            raise refusal
+        def can_publish():
+            return runner_enabled() and not any(Path(QUEUE_DIR, name).exists() for name in ("kill.switch", "dispatch.stopped"))
+        builder = None
+        if getattr(a, "runner", None) is not None:
+            from importlib import import_module
+            if not can_publish():
+                raise Refuse("runner start requires RUNNER_PORT and active dispatch")
+            family, sep, name = a.runner.partition(":")
+            if not sep or not name or not re.fullmatch(r"[a-z][a-z0-9_]*", family):
+                raise Refuse("runner selector must be adapter:name")
+            try:
+                builder = import_module(f"{family}_runner").ticket_builder(a.runner, repo, rcfg, t)
+            except (ImportError, AttributeError, ValueError) as exc:
+                raise Refuse(str(exc)) from exc
+        assert_not_active(cfg, t, ledger)
+        prior = journal.open_attempt(repo, n)
+        if prior and time.time() - prior["ts"] < journal.SIDE_EFFECT_WINDOW:
+            raise Refuse(f"attempt {prior.get('attempt')} started "
+                         f"{int(time.time() - prior['ts'])}s ago and has not ended; a second start inside 10 minutes is a duplicate")
+        request_id, command, payload = build_start(cfg, t, attempt, issue)
+        stamp = now()
+        body_hash = hashlib.sha256(t["body"].encode()).hexdigest()[:16]
+        intent = {"kind": "intent", "attempt": attempt, "requestId": request_id, "bodyHash": body_hash,
+                  "builder": t["builderAlias"], "reviewer": t["reviewerAlias"], "at": stamp}
+        if stack := t.get("stackedOn"):
+            intent["stackedOn"] = stack
+        intent_text = f"Starting {t['key']} attempt {attempt}. Builder: {t['builderAlias']}, reviewer: {t['reviewerAlias']}.\n\n{machine_line(intent)}"
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    except GhError as e:
+        die(f"gh failed ({e.kind}): {e}")
+    if a.dry_run:
+        print("checks passed")
+        print("intent comment:\n" + intent_text + "\n")
+        strategy = payload["workspaceStrategy"]
+        print(f"workspace: {strategy['type']} from {strategy['baseRef']}")
+        print(f"runner: {a.runner}" if builder else "command:\n" + shlex.join(command) + "\n")
+        print(f"receipt comment (after coordq):\n<!-- coordinator-ticket {{\"kind\":\"receipt\",\"attempt\":{attempt},\"requestId\":\"{request_id}\",\"coordq\":\"<coordq output>\"}} -->\n")
+        print(f"then swap label stage:{t['stage']} for {STARTED_LABEL} in one edit")
+        print(f"brief prefix sha256: {brief_prefix_sha(t)}")
+        if a.print_brief:
+            print("brief:\n" + brief)
+        return
+    claim_id = ticket_claim(repo, t, request_id)["data"]["claim_id"]
+    if attempt == 1:
+        journal.emit("assigned", "ticket", repo=repo, ticket=n, attempt=attempt, **arms)
+    try:
+        post_comment(repo, n, intent_text)
+        if stack and not journal.emit("stack_prepared", "ticket", stackedOn=stack,
+                                      **journal.parse_request_id(request_id)):
+            claims.release(claim_id)
+            die("refused: the stack could not be recorded", 2)
+        result = builder(payload, partial(run_preflight, repo, n), can_publish) if builder else run(command, COORDQ_TIMEOUT)
+    except GhError:
+        claims.release(claim_id)
+        raise
+    except subprocess.TimeoutExpired:
+        die(f"coordq start timed out after {COORDQ_TIMEOUT}s; intent attempt {attempt} is on the issue, check coordq list before retrying")
+    dropped = result.stdout.strip().startswith("dropped #")
+    if dropped or result.stderr.lstrip().startswith("refused:"):
+        claims.release(claim_id)
+    if result.returncode != 0 or dropped:
+        die(f"coordq start failed: {result.stderr.strip() or result.stdout.strip()}; intent attempt {attempt} is on the issue, stage label kept")
+    output = result.stdout.strip()
+    print(output)
+    journal.end_attempt(repo, n, "superseded")
+    scope = {"scope": sorted(ticket_scope(t["body"]))} if rcfg.get("key") == "MO" and rcfg.get("checkout") else {}
+    journal.emit("ticket_started", "ticket", builder=t["builderAlias"], reviewer=t["reviewerAlias"],
+                 taskType=payload.get("taskType"), coordq=output, promptPrefixSha=brief_prefix_sha(t),
+                 **scope, **arms, **journal.parse_request_id(request_id))
+    receipt = {"kind": "receipt", "attempt": attempt, "requestId": request_id, "coordq": output}
+    receipt_text = f"{t['key']} attempt {attempt}: coordq says \"{output}\".\n\n{machine_line(receipt)}"
+    posted = False
+    for tries in range(3):
+        try:
+            post_comment(repo, n, receipt_text)
+            posted = True
+            break
+        except GhError as e:
+            print(f"receipt comment failed ({e.kind}): {e}", file=sys.stderr)
+            time.sleep(2)
+    swap_stage(repo, n, f"stage:{t['stage']}", STARTED_LABEL)
+    if not posted:
+        die(f"started, but the receipt comment could not be posted after 3 tries; coordq output was: {output}")
+
+
+STARTED_LABEL_READY = set()
+
+
+def ensure_started_label(repo):
+    if repo not in STARTED_LABEL_READY:
+        gh(["label", "create", STARTED_LABEL, "-R", repo, "--color", FAMILY_COLORS["stage"],
+            "--description", "A builder thread has the ticket", "--force"])
+        STARTED_LABEL_READY.add(repo)
+
+
+def swap_stage(repo, n, old, new):
+    """Replace the one stage label `old` with `new` in a single edit.
+
+    A failed edit changes no label, so the ticket keeps `old`. The restore
+    below re-asserts that and the message names the state that is left."""
+    edit = ["issue", "edit", str(n), "-R", repo]
+    try:
+        ensure_started_label(repo)
+        gh(edit + ["--add-label", new, "--remove-label", old])
+    except GhError as e:
+        try:
+            gh(edit + ["--add-label", old, "--remove-label", new])
+        except GhError as restore:
+            die(f"stage swap {old} -> {new} failed ({e.kind}): {e}; restoring {old} also failed ({restore.kind}): {restore}; "
+                f"{repo}#{n} may have no stage label, check it by hand")
+        die(f"stage swap {old} -> {new} failed ({e.kind}): {e}; {repo}#{n} has {old} and not {new}")
+
+
+def parse_pr_ref(ref):
+    """The repository and the pull request number in an `owner/repo#number` reference."""
+    match = re.fullmatch(r"([^/\s#]+/[^/\s#]+)#(\d+)", ref)
+    if not match:
+        die(f"bad pull request reference {ref!r}, expected owner/repo#number", 2)
+    return match.group(1), int(match.group(2))
+
+
+def fetch_pull(repo, number):
+    return gh_json(["pr", "view", str(number), "-R", repo, "--json",
+                    "number,state,isDraft,title,body,headRefOid,baseRefName,url,changedFiles"])
+
+
+def refs_issue(repo, body):
+    """The issue number a pull request body references with `Refs #n`, or None.
+
+    Only `Refs` and `Ref` count. A pull request body that mentions a number
+    in prose names no issue, and a reference to another repository never
+    counts.
+    """
+    for line in (body or "").splitlines():
+        match = REFS_ISSUE.search(line)
+        if not match:
+            continue
+        return int(match.group(1))
+    return None
+
+
+def check_ticket_key(repo, rcfg, title):
+    """Check the key in an issue title against the key of the repository.
+
+    An issue title that carries no key at all is not an error: the
+    repository key still names the ticket, and the gate title needs it.
+    """
+    if rcfg.get("key") is None:
+        raise Refuse(f"repo {repo} has no key configured")
+    match = TITLE_KEY.match(title or "")
+    if not match:
+        return
+    if match.group(1) != rcfg["key"]:
+        raise Refuse(f"key prefix {match.group(1)} does not match repo key {rcfg['key']}")
+
+
+def read_builder_evidence(issue, login):
+    try:
+        with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
+            receipts = json.load(f)
+    except (FileNotFoundError, ValueError):
+        receipts = {}
+    entries = sorted(intents(ledger_of(issue, login)), key=lambda e: e["attempt"])
+    for entry in reversed(entries):
+        thread_id = receipts.get(entry.get("requestId"))
+        if not thread_id:
+            continue
+        result = t3_call("t3_thread_read", {"threadId": thread_id, "limit": 5})
+        thread = result.get("thread") or {}
+        live = thread.get("status") in LIVE_STATUSES
+        return model_list.builder_evidence(thread, result.get("recentRuns")), live
+    return [], False
+
+
+builder_models = read_builder_evidence
+
+
+def gate_reviewer(builder_models):
+    """The first unblocked review entry of a vendor other than the builder's."""
+    reviewers = model_list.reviewers(builder_models)
+    if not reviewers:
+        raise Refuse("every gate reviewer of a vendor other than the builder's is blocked")
+    return reviewers[0]
+
+
+def gate_request_id(title, key, threads=None, receipts=None):
+    """The client request id of this gate launch.
+
+    A T3 launch is idempotent on its client request id, so launching the
+    plain head key again after the first gate finished returns that
+    finished thread and reviews nothing. A head that already has a
+    finished gate thread therefore takes the next attempt number, and a
+    head whose gate is still live keeps the id that gate was launched
+    with, so a second launch for it stays the same request.
+    """
+    if threads is None:
+        threads = t3_call("t3_thread_list", {"allProjects": True, "titleContains": title,
+                                             "limit": 100, "includeSubagents": False}).get("threads") or []
+    if receipts is None:
+        try:
+            with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
+                receipts = json.load(f)
+        except (FileNotFoundError, ValueError):
+            receipts = {}
+    def attempt_of(name):
+        match = re.fullmatch(r":a(\d+)", name[len(key):])
+        return int(match[1]) if match else 1
+
+    def for_head(name):
+        return name == key or name.startswith(key + ":")
+
+    attempts = set()
+    for thread in threads:
+        names = {str(thread.get("clientRequestId") or "")}
+        names.update(name for name, value in receipts.items() if value == thread.get("threadId"))
+        names = {name for name in names if for_head(name)}
+        if thread.get("title") != title and not names:
+            continue
+        if thread.get("status") in LIVE_STATUSES:
+            # A gate still running keeps the id it was launched with, so a
+            # second launch for the head is the same request.
+            return next((name for name in sorted(names) if name != key), key)
+        for name in names or {key}:
+            attempts.add(attempt_of(name))
+    # Count matching receipts and settled gatedHeads even if a finished
+    # thread was renamed or aged past the 100-row T3 list.
+    for name in receipts:
+        if for_head(name):
+            attempts.add(attempt_of(name))
+    try:
+        with open(os.path.join(QUEUE_DIR, "queue.json")) as f:
+            queue = json.load(f)
+    except (FileNotFoundError, ValueError):
+        queue = {}
+    live_ids = {i.get("id") for i in queue.get("items") or []}
+    for name, rec in (queue.get("gatedHeads") or {}).items():
+        if not for_head(name):
+            continue
+        rec_id = rec.get("id") if isinstance(rec, dict) else rec
+        if rec_id in live_ids:
+            return name
+        attempts.add(attempt_of(name))
+        if isinstance(rec, dict) and isinstance(rec.get("attempt"), int):
+            attempts.add(rec["attempt"])
+    return key if not attempts else f"{key}:a{max(attempts) + 1}"
+
+
+def gate_live(title, gate_id, threads=None):
+    """Why a gate thread for this pull request head is already on its way, or None.
+
+    A head is taken three ways: a queue item carries it, the queue's
+    gatedHeads map names it, or a gate thread already ran for it. The last
+    one matters because a gate that finished leaves nothing live, and a
+    second gate on the same head would try to merge it again.
+    """
+    queue = load_queue()
+    if item := queue.item_for(gate_id):
+        return f"queued as coordq #{item['id']}"
+    if gate_id in queue.gated_heads:
+        return f"a gate for this head is already recorded as coordq #{queue.gated_head(gate_id)}"
+    try:
+        with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
+            receipts = json.load(f)
+    except (FileNotFoundError, ValueError):
+        receipts = {}
+    if receipts.get(gate_id):
+        return f"a gate thread already ran for this head (thread {receipts[gate_id]})"
+    # The tool schema caps `limit` at 100, and a larger value is refused by the
+    # server, so the page size is the schema maximum.
+    if threads is None:
+        threads = t3_call("t3_thread_list", {"allProjects": True, "limit": 100,
+                                             "statuses": LIVE_STATUSES,
+                                             "includeSubagents": False}).get("threads")
+    for thread in threads or []:
+        if thread.get("title") == title and thread.get("status") in LIVE_STATUSES:
+            return f"thread {thread['threadId']} is {thread.get('status')}"
+    return None
+
+
+def check_publisher(repo, head, rcfg):
+    """True when the check of the pull request comes from the check publisher."""
+    statuses = gh_json(["api", f"repos/{repo}/commits/{head}/statuses?per_page=100"])
+    checks = [s for s in statuses if s.get("context") == GATE_CHECK_CONTEXT]
+    return bool(rcfg.get("macPublisher", repo == GATE_PUBLISHER_REPO)) or bool(checks)
+
+
+def ascend_repo(repo, rcfg):
+    """True when the repository stops at the verdict instead of merging."""
+    return (bool(rcfg.get("ascend"))
+            or repo.split("/")[0] != "shyamsivakumar"
+            or any(marker in repo for marker in ASCEND_MARKERS))
+
+
+def gate_brief(repo, rcfg, issue_number, pr, head, base, publisher, ascend, proof=None, proof_path=None, proof_state=None, prompt=False, partial=None, sizes=None):
+    """The brief the gate thread receives, with every value filled in."""
+    from gate_policy import build_gate_brief
+    return build_gate_brief(rcfg, repo, issue_number, pr, head, publisher, base,
+                            fast_forward_main=False, ascend_override=ascend,
+                            proof=proof, proof_path=proof_path, proof_state=proof_state,
+                            prompt=prompt, partial=partial, sizes=sizes)
+
+
+def pull_changed_count(repo, number):
+    """The pull request's own changed-file count, or None when unreadable.
+
+    The count is what tells a complete file list from a capped one, so a list
+    read without it is refused rather than trusted.
+    """
+    try:
+        pull = gh_json(["api", f"repos/{repo}/pulls/{number}"])
+    except (GhError, ValueError):
+        return None
+    count = pull.get("changed_files") if isinstance(pull, dict) else None
+    return count if isinstance(count, int) else None
+
+
+def prompt_pull(repo, number, changed_files=None, base=None, head=None, attempts=2):
+    """HOLD, CLEAR or UNKNOWN for the paths the pull request changed.
+
+    The merge base and the head are pinned by the caller, so their trees are
+    read first: a file list is read by pull-request number and describes
+    whatever head GitHub holds at that moment, which lets a code-only
+    revision clear a prompt-changing head that is restored before the merge.
+    An unreadable tree diff is retried, then UNKNOWN: `ticket gate` refuses
+    rather than building a brief that could order a prompt merge.
+
+    A caller with no pinned pair has only the file list, which is read and
+    must be complete before it decides anything.
+    """
+    if base and head:
+        return prompt_paths.scan_diff(
+            lambda endpoint: gh_json(["api", endpoint]), repo, base, head, attempts)
+    count = changed_files if isinstance(changed_files, int) else pull_changed_count(repo, number)
+    for _ in range(max(1, attempts)):
+        state = prompt_paths.prompt_scan(pull_files(repo, number, count))
+        if state != prompt_paths.UNKNOWN:
+            return state
+    return prompt_paths.UNKNOWN
+
+
+def prompt_hold(repo, number, changed_files=None, base=None, head=None):
+    """True when the gate brief must say the pull request never merges itself.
+
+    A list GitHub could not give refuses the gate instead of reading as code:
+    a brief built without it could order a merge of prompt text.
+    """
+    state = prompt_pull(repo, number, changed_files, base, head)
+    if state == prompt_paths.UNKNOWN:
+        raise Refuse(f"the changed files of {repo}#{number} could not be read, so a brief "
+                     "here could order a merge of prompt text; retry the gate")
+    return state == prompt_paths.HOLD
+
+
+def with_gate_lock(repo, pr):
+    """The lock that keeps two gates for one pull request head apart."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    f = open(os.path.join(CACHE_DIR, f"gate-{repo.replace('/', '_')}-{pr}.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refuse("another gate for this pull request is running")
+    return f
+
+
+def cmd_gate(a):
+    import proof_file
+    cfg = load_config()
+    repo, number = parse_pr_ref(a.ref)
+    if getattr(a, "pre_pr", False):
+        if not a.print_brief:
+            die("refused: --pre-pr requires --print-brief", 2)
+        try:
+            rcfg = repo_config(cfg, repo)
+            rev = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+            head = rev.stdout.strip()
+            if rev.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+                die("refused: --pre-pr requires a git checkout with a valid HEAD", 2)
+            proof_path = proof_file.path_for(rcfg.get("key"), number)
+            publisher = bool(rcfg.get("macPublisher", repo == GATE_PUBLISHER_REPO))
+            print(gate_brief(repo, rcfg, number, 0, head, rcfg.get("defaultBranch") or "main", publisher,
+                             ascend_repo(repo, rcfg), proof_path=proof_path))
+            return
+        except Refuse as e:
+            die(f"refused: {e}", 2)
+    try:
+        rcfg = repo_config(cfg, repo)
+        pull = fetch_pull(repo, number)
+        head = pull["headRefOid"]
+        if pull["state"] != "OPEN":
+            raise Refuse(f"pull request #{number} is {pull['state'].lower()}")
+        if pull.get("isDraft"):
+            raise Refuse(f"pull request #{number} is a draft")
+        issue_number = refs_issue(repo, pull.get("body"))
+        if issue_number is None:
+            raise Refuse(f"pull request #{number} references no issue")
+        issue = fetch_issue(repo, issue_number)
+        check_ticket_key(repo, rcfg, issue["title"])
+        models, live = builder_models(issue, authed_login())
+        if a.print_model:
+            print(json.dumps(model_list.reviewers(models)))
+            return
+        reviewer = gate_reviewer(models)
+        model = reviewer["selection"]
+        publisher = check_publisher(repo, head, rcfg)
+        ascend = ascend_repo(repo, rcfg)
+        base = pull.get("baseRefName") or "main"
+        title = f"{rcfg['key']}-{issue_number} review #{number} {head[:8]}"
+        proof_path = proof_file.path_for(rcfg.get("key"), issue_number)
+        proof_state, proof = proof_file.fetch(repo, proof_path, head)
+        raw_files = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/pulls/{number}/files?per_page=100"])
+        files = [f for page in raw_files for f in page] if raw_files and isinstance(raw_files[0], list) else (raw_files or [])
+        changed = pull.get("changedFiles")
+        incomplete = isinstance(changed, int) and len(files) < changed
+        brief = gate_brief(repo, rcfg, issue_number, number, head, base, publisher, ascend,
+                           proof=proof, proof_path=proof_path, proof_state=proof_state,
+                           prompt=prompt_hold(repo, number, changed, base, head),
+                           partial=gate_partial_state(pull.get("body"), lambda: files, pull.get("title") or ""),
+                           sizes=size_text(files, *size_caps(cfg),
+                                           guidance=(repo not in STRICT_SIZE_REPOS and not incomplete)))
+        gate_id = f"gate:{repo}#{number}:{head}"
+        payload = {"projectId": rcfg["projectId"], "title": title, "taskType": "review", "modelSelection": model,
+                   "runtimeMode": "full-access", "workspaceStrategy": {"type": "root"},
+                   "clientRequestId": gate_id, "message": brief}
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    except GhError as e:
+        die(f"gh failed ({e.kind}): {e}")
+    if a.print_brief:
+        print(brief)
+        return
+    try:
+        lock = with_gate_lock(repo, number)
+        threads = t3_call("t3_thread_list", {"allProjects": True, "titleContains": title,
+                                             "limit": 100, "includeSubagents": False}).get("threads") or []
+        gate_id = gate_request_id(title, gate_id, threads)
+        payload["clientRequestId"] = gate_id
+        command = [COORDQ, "start", json.dumps(payload), "--title", title, "--priority", str(GATE_PRIORITY)]
+        live = gate_live(title, gate_id, threads)
+        if live:
+            raise Refuse(f"a gate thread for this head is already on its way: {live}")
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    if a.dry_run:
+        print("checks passed")
+        print(f"title: {title}")
+        print(f"client request: {gate_id}")
+        print(f"reviewer: {reviewer['id']} ({model['instanceId']} {model['model']})")
+        print(f"builder model: {models[0] if models else ('unknown, builder is live' if live else 'unknown')}")
+        print("command:\n" + shlex.join(command) + "\n")
+        print("brief:\n" + brief)
+        return
+    try:
+        result = run(command, COORDQ_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        die(f"coordq start timed out after {COORDQ_TIMEOUT}s; check coordq list before retrying")
+    if result.returncode != 0:
+        die(f"coordq start failed: {result.stderr.strip()}")
+    print(result.stdout.strip())
+
+
+def thread_for_attempt(cfg, t, ledger, *, admission=False):
+    prior = sorted(intents(ledger), key=lambda e: e["attempt"])
+    if not prior:
+        return None
+    latest = prior[-1]
+    try:
+        with open(os.path.join(QUEUE_DIR, "dispatch-receipts.json")) as f:
+            receipts = json.load(f)
+    except FileNotFoundError:
+        receipts = {}
+    thread_id = receipts.get(f"ticket:{t['repo']}#{t['number']}:a{latest['attempt']}")
+    if not thread_id:
+        return None
+    read = builder_reader() if admission else t3_call
+    result = read("t3_thread_read", {"threadId": thread_id, "limit": 1})
+    thread = result["thread"]
+    if thread["threadId"] != thread_id:
+        raise Refuse("thread identity mismatch")
+    return thread
+
+
+def close_check_module():
+    """The close checklist module, loaded from the bin directory."""
+    bin_dir = os.path.dirname(os.path.abspath(__file__))
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    import close_check
+    return close_check
+
+
+DEFAULT_DECISIONS = "/Users/shyamsivakumar/Code/coordinator/decisions.json"
+
+
+def decisions_path():
+    if os.environ.get("COORDINATOR_DECISIONS"):
+        return os.environ["COORDINATOR_DECISIONS"]
+    if alarms.DECISIONS_PATH == DEFAULT_DECISIONS and os.environ.get("COORDINATOR_TEST_ISOLATION_DIR"):
+        path = os.path.join(os.environ["COORDINATOR_TEST_ISOLATION_DIR"], "decisions.json")
+        if not os.path.exists(path):
+            with open(path, "w") as handle:
+                handle.write('{"items": []}\n')
+        return path
+    return alarms.DECISIONS_PATH
+
+
+_EMPTY_LEFT = re.compile(r"(?i)^(?:[-*•]\s*)?(?:\(?none\)?|nothing|n/?a|no remaining(?: work)?|empty)\.?\s*$")
+_LEFT_SECTION_HEAD = re.compile(r"(?im)^(#{1,6})[ \t]+left for later[ \t]*:?[ \t]*$")
+_TILDE_BLOCK = re.compile(r"(?ms)^~{3,}.*?(?:^~{3,}\s*$|\Z)")
+_UNCLOSED_TICK = re.compile(r"(?ms)^`{3,}.*\Z")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{6,40}$")
+
+
+def _strip_fences(body):
+    text = FENCED_BLOCK.sub(" ", (body or "").replace("\r\n", "\n"))
+    return _UNCLOSED_TICK.sub(" ", _TILDE_BLOCK.sub(" ", text))
+
+
+def _unquoted_body(body):
+    return "\n".join(re.sub(r"`[^`\n]*`", " ", line) for line in _strip_fences(body).splitlines()
+                     if not line.lstrip().startswith(">"))
+
+
+def _validated_pr_text(pull, pr_number, *, fallback_title=None):
+    if not isinstance(pull, dict):
+        raise Refuse(f"PR #{pr_number} metadata is unreadable")
+    if "body" not in pull:
+        raise Refuse(f"PR #{pr_number} metadata is missing body")
+    body = pull["body"]
+    if body is not None and not isinstance(body, str):
+        raise Refuse(f"PR #{pr_number} metadata has non-string body")
+    title = pull["title"] if "title" in pull else (fallback_title if fallback_title is not None else "")
+    if not isinstance(title, str):
+        raise Refuse(f"PR #{pr_number} metadata has invalid title")
+    return body or "", title
+
+
+def partial_close_left(body, title=""):
+    """Remaining work text when a PR is partial (body/title marker or non-empty Left for later), else None."""
+    if body is not None and not isinstance(body, str):
+        raise Refuse("PR metadata has non-string body")
+    if title is not None and not isinstance(title, str):
+        raise Refuse("PR metadata has invalid title")
+    text = _strip_fences(body)
+    left = partial_claim(text, title or "")
+    if left is not None:
+        return left
+    for heading in _LEFT_SECTION_HEAD.finditer(text):
+        depth = len(heading.group(1))
+        section = re.split(rf"(?m)^#{{1,{depth}}}[ \t]+", text[heading.end():], maxsplit=1)[0].strip()
+        lines = [line.strip() for line in section.splitlines() if line.strip()]
+        if lines and not all(_EMPTY_LEFT.match(line) for line in lines):
+            return section
+    return None
+
+
+def gate_partial_state(body, read_files, title=""):
+    """Classify partial PRs identically to start/close before applying gate size rules."""
+    left = partial_close_left(body, title or "")
+    if left is None:
+        return None
+    marker_body = f"Partial: yes\n\n## Left for later\n{left}" if left else "Partial: yes"
+    return partial_state(marker_body, read_files, "")
+
+
+def keep_open_partial(repo, number, pr, head, merge, left):
+    issue = gh_json(["issue", "view", str(number), "-R", repo, "--json", "state,stateReason,labels,comments"])
+    marker = f"<!-- partial-merged #{pr} -->"
+    if any(marker in (c.get("body") or "") for c in issue["comments"]):
+        print(f"{repo}#{number} already has the partial record for #{pr}; nothing to do")
+        return
+    if issue["state"] == "CLOSED" and issue.get("stateReason") == "COMPLETED":
+        gh(["issue", "reopen", str(number), "-R", repo])
+    elif issue["state"] == "CLOSED":
+        print(f"{repo}#{number} was closed as {issue.get('stateReason')}, not by a merge keyword; left closed")
+    staged = [label["name"] for label in issue["labels"] if label["name"] in (STARTED_LABEL, "stage:todo")]
+    if staged and staged[0] != "stage:todo":
+        # The rest of the ticket still has to flow: back to stage:todo, not stage:backlog, so its finish PR is
+        # gated and merged (Coordinator 2026-12-06: six alpha-agent finish PRs held as "ticket is stage:backlog").
+        swap_stage(repo, number, staged[0], "stage:todo")
+    item = {"id": f"partial-{repo.split('/')[1]}-{number}-{pr}", "group": "Coordinator", "kind": "action",
+            "title": f"{repo}#{number} merged only a part in #{pr}: cut the rest into its own ticket",
+            "why": f"The pull request says `Partial: yes`, so {repo}#{number} stays open. Left for later: {left[:500]}"}
+    if alarms.route_update(decisions_path(), item["id"], "raise", item) != "wrote":
+        die(f"{repo}#{number} is partial but the decisions item could not be raised; run ticket close again")
+    claims.release(ticket=f"{repo.lower()}#{number}")
+    gh(["issue", "comment", str(number), "-R", repo, "--body",
+        f"Merged via #{pr} ({merge}) as a partial pull request, so this issue stays open.\n\n"
+        f"## Left for later\n\n{left or 'The pull request lists nothing.'}\n\n{marker}"])
+    journal.emit("partial_merged", "ticket", repo=repo, ticket=number, pr=pr, head=head, merge=merge)
+    print(f"recorded {repo}#{number}: #{pr} is partial")
+
+
+def cmd_close(a):
+    repo, number = parse_ref(a.ref)
+    if repo.split("/")[0] != "shyamsivakumar":
+        raise Refuse("issue completion is personal repositories only")
+    pull = gh_json(["pr", "view", str(a.pr), "-R", repo, "--json",
+                    "state,headRefOid,title,body,mergeCommit,baseRefName"])
+    body, title = _validated_pr_text(pull, a.pr)
+    left = partial_close_left(body, title)
+    clean_body = _unquoted_body(body)
+    linked = (refs_issue(repo, clean_body) == number
+              or (left is not None and references_issue(clean_body, number, repo)))
+    mc = pull.get("mergeCommit")
+    merge_oid = mc.get("oid") if isinstance(mc, dict) else None
+    if (pull.get("state") != "MERGED" or pull.get("headRefOid") != a.head
+            or not linked or not (isinstance(merge_oid, str) and _SHA_RE.match(merge_oid))):
+        raise Refuse("completion requires the referenced merged PR on the exact reviewed head")
+    _lock = with_ticket_lock(repo, number)
+    if left is not None:
+        keep_open_partial(repo, number, a.pr, a.head, merge_oid, left)
+        return
+    report = t3_call("t3_thread_read", {"threadId": a.gate_thread, "view": "messages",
+                                      "limit": 80, "maxCharsPerItem": 12000})
+    replies = [item.get("text", "").rstrip() for item in report.get("items", [])
+               if item.get("type") == "assistant_message"]
+    reply = replies[-1] if replies else ""
+
+    def accepted(text):
+        if complete_pass(text, a.head):
+            return True
+        return prompt_pull(repo, a.pr) == prompt_paths.HOLD and complete_pass(text, a.head, provides=False)
+
+    # The lane writes the lines it read to the journal, so a gone thread's
+    # exact-head PASS is still the verdict. A thread that answered stands.
+    from_journal = False
+    if not accepted(reply) and not replies and thread_is_gone(report):
+        record = recorded_pass(repo, a.pr, a.head, pull["baseRefName"])
+        if record and record.get("thread") == a.gate_thread:
+            reply = record["reply"]
+            from_journal = True
+            print(f"gate thread unreadable: verdict for {a.head} read from the journal record {a.gate_thread}")
+    if not (complete_pass(reply, a.head) if from_journal else accepted(reply)):
+        raise Refuse("completion requires exact-head gate verification of Provides, CHECK and VERDICT")
+    merge = pull["mergeCommit"]["oid"]
+    close_check = close_check_module()
+    items = close_check.run_check(repo, a.pr, number)["items"]
+    failed = close_check.blocking(items)
+    if failed:
+        if getattr(a, "dry_run", False):
+            raise Refuse("the close checklist failed; the ticket stays open")
+        if all(item.get("unknown") for item in failed):
+            die(f"{repo}#{number} close checklist could not be read; rerun ticket close")
+        body = close_check.report(items, f"{repo}#{number}")
+        item = {"id": f"close-check-{repo.split('/')[1]}-{number}-{a.pr}", "group": "Coordinator", "kind": "action",
+                "title": f"{repo}#{number} close checklist failed after #{a.pr} merged: review and follow up",
+                "why": f"Merged via #{a.pr} ({merge}), but close check failed:\n{body[:1500]}"}
+        raised = alarms.route_update(decisions_path(), item["id"], "raise", item) == "wrote"
+        status_note = ("an owner card was raised." if raised
+                       else "the owner card could not be raised; rerun ticket close.")
+        comment = f"The close checklist did not pass, so the ticket stays open and {status_note}\n\n```\n{body}\n```\n"
+        gh(["issue", "comment", str(number), "-R", repo, "--body", comment])
+        journal.emit("close_failed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
+                     check=failed[0]["item"])
+        if not raised:
+            die(f"{repo}#{number} close checklist failed and the owner card could not be raised; rerun ticket close")
+        raise Refuse("the close checklist failed; the ticket stays open")
+    gh(["issue", "close", str(number), "-R", repo, "--comment",
+        f"Provides verified by gate {a.gate_thread} on {a.head}; merged via #{a.pr} ({merge})."])
+    journal.end_attempt(repo, number, "completed", pr=a.pr, head=a.head)
+    journal.emit("ticket_closed", "ticket", repo=repo, ticket=number, pr=a.pr, head=a.head,
+                 thread=a.gate_thread, merge=merge)
+    claims.release(ticket=f"{repo.lower()}#{number}")
+    print(f"closed {repo}#{number} via {merge}")
+
+
+def cmd_set(a):
+    """Replace a ticket's stage labels with exactly one: `ticket set owner/repo#n --stage todo`."""
+    repo, n = parse_ref(a.ref)
+    new = f"stage:{a.stage}"
+    labels = [label["name"] for label in gh_json(["issue", "view", str(n), "-R", repo, "--json", "labels"])["labels"]]
+    old = [name for name in labels if name.startswith("stage:") and name != new]
+    if new in labels and not old:
+        print(f"{repo}#{n} is already {new}")
+        return
+    gh(["issue", "edit", str(n), "-R", repo, "--add-label", new, *sum((["--remove-label", name] for name in old), [])])
+    print(f"{repo}#{n}: {', '.join(old) or 'no stage'} -> {new}")
+
+
+def cmd_abandon(a):
+    cfg = load_config()
+    repo, n = parse_ref(a.ref)
+    try:
+        repo_config(cfg, repo)
+        _lock = with_ticket_lock(repo, n)
+        issue = fetch_issue(repo, n)
+        t = parse_ticket(cfg, repo, issue)
+        ledger = ledger_of(issue, authed_login())
+        if t["state"] != "OPEN" and not any(row.get("kind") == "abandon" for row in ledger):
+            raise Refuse(f"issue is {t['state'].lower()}")
+        queued = queue_items(repo, n)
+        threads = [thread_for_attempt(cfg, t, [attempt]) for attempt in intents(ledger)] if t["key"] else []
+        live_threads = {thread["threadId"]: thread for thread in threads
+                        if thread and thread["status"] in LIVE_STATUSES}
+        entry = {"kind": "abandon", "reason": a.reason, "at": now()}
+        if t["state"] == "OPEN":
+            gh(["issue", "close", str(n), "-R", repo, "--reason", "not planned",
+                "--comment", f"Abandoned: {a.reason}\n\n{machine_line(entry)}"])
+    except Refuse as e:
+        die(f"refused: {e}", 2)
+    except GhError as e:
+        die(f"gh failed ({e.kind}): {e}")
+    journal.end_attempt(repo, n, "cut")
+    journal.emit("ticket_abandoned", "ticket", repo=repo, ticket=n)
+    print(f"closed {repo}#{n} as not planned")
+    for thread in live_threads.values():
+        if t3_call("t3_thread_interrupt", {"threadId": thread["threadId"], "stop": True}).get("status") == "interrupt_requested":
+            raise Refuse("thread stop is pending; retry ticket abandon")
+        print(f"interrupted thread {thread['threadId']} (was {thread['status']})")
+    for item in queued:
+        result = run([COORDQ, "drop", str(item["id"])], CALL_TIMEOUT)
+        if result.returncode != 0:
+            die(f"coordq drop #{item['id']} failed: {result.stderr.strip()}")
+        print(result.stdout.strip())
+    claims.release(ticket=f"{repo.lower()}#{n}")
+    if not queued and not live_threads:
+        print("no live thread or queued item to stop")
+
+
+def size_caps(cfg):
+    limits = cfg.get("limits", {})
+    return limits.get("maxCodeLines", MAX_CODE_LINES), limits.get("maxCodeFiles", MAX_CODE_FILES)
+
+
+def _infer_size_repo(cfg):
+    try:
+        url = subprocess.check_output(["git", "remote", "get-url", "origin"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=5).strip()
+    except (subprocess.SubprocessError, OSError):
+        return "shyamsivakumar/mac-ops"
+    match = re.search(r"[:/]([^/:\s]+/[^/:\s]+?)(?:\.git)?$", url)
+    repo = match.group(1) if match else ""
+    return repo if repo in (cfg.get("repos") or {}) else "shyamsivakumar/mac-ops"
+
+
+def cmd_size(a):
+    import proof_file
+    cfg = load_config()
+    repo = a.repo or _infer_size_repo(cfg)
+    cap_lines, cap_files = size_caps(cfg)
+    try:
+        files = diff_files(a.base)
+    except subprocess.CalledProcessError as e:
+        err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        die(err.strip() or "git diff failed", 2)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        die(f"git diff unavailable: {e}", 2)
+    except ValueError as e:
+        die(f"unreadable diff line: {e}", 2)
+    numbers = size_numbers(files)
+    summary = deletion_only_summary(files, cap_lines)
+    strict = repo in STRICT_SIZE_REPOS
+    web_only = (not strict) and is_new_web_only(files)
+    proof_path = proof_file.path_for(cfg["repos"][repo]["key"], a.issue)
+    label = "cap" if strict else "guidance"
+    print(f"runtime lines: {numbers['runtime']} ({label} {cap_lines})")
+    print(f"proof lines: {numbers['proof']}")
+    print(f"code files: {numbers['files']} ({label} {cap_files})")
+    if summary is not None:
+        print(f"deletion-only exception: {summary['deleted_files']} deleted files ({summary['deleted_lines']} deleted lines), "
+              f"{summary['kept_lines']} changed lines in {summary['kept_files']} kept files (cap {cap_lines})")
+    elif web_only:
+        print("new-web-only exemption: new files under web/ (no existing behavior changed) are never re-cut for size")
+    elif not strict and (numbers["runtime"] > cap_lines or numbers["files"] > cap_files):
+        print(f"size guidance: {numbers['runtime']} runtime lines in {numbers['files']} code files "
+              f"(guidance {cap_lines}/{cap_files}; may exceed when splitting would only create a dependent chain of PRs)")
+    print(f"proof file: {proof_path} {'present' if os.path.exists(proof_path) else 'missing'}")
+    problems = []
+    if strict and summary is None:
+        if numbers["runtime"] > cap_lines:
+            problems.append(f"over the cap: {numbers['runtime']} runtime lines, cap {cap_lines}")
+        if numbers["files"] > cap_files:
+            problems.append(f"over the cap: {numbers['files']} code files, cap {cap_files}")
+    edited = [name for name in edited_proof_or_test(files, cap_lines) if name != proof_path]
+    named = ticket_scope_files(repo, a.issue) if edited else set()  # read the ticket only when a scoped edit could matter
+    problems += [f"edited an existing proof or test: {name}" for name in edited if name not in named]
+    if problems:
+        die("\n".join(problems), 1)
+
+
+def ticket_scope_files(repo, issue):
+    """Files the ticket's own Scope In names exactly. A ticket that names an existing test, selftest or receipt
+    may edit it (R4c #1661, 2026-12-04); any other existing proof or test stays refused. Unreadable: none."""
+    import close_check
+    try:
+        body = gh_json(["api", f"repos/{repo}/issues/{issue}"]).get("body") or ""
+        return {t.split("::", 1)[0] for t in close_check.scope_tokens(body)}
+    except (GhError, OSError, ValueError, AttributeError):
+        return set()
+
+
+def git_local_reader(repo_dir):
+    pf = close_check_module().proof_file
+
+    def read(path, ref):
+        try:
+            chk = subprocess.run(["git", "-C", repo_dir, "cat-file", "-e", f"{ref}:{path}"], capture_output=True, text=True, timeout=30)
+            if chk.returncode != 0:
+                ref_ok = subprocess.run(["git", "-C", repo_dir, "rev-parse", "--verify", f"{ref}^{{commit}}"], capture_output=True, text=True, timeout=30)
+                return (pf.MISSING, None) if ref_ok.returncode == 0 else (pf.ERROR, (chk.stderr or ref_ok.stderr).strip())
+            p = subprocess.run(["git", "-C", repo_dir, "show", f"{ref}:{path}"], capture_output=True, text=True, timeout=30)
+            return (pf.FOUND, p.stdout) if p.returncode == 0 else (pf.ERROR, p.stderr.strip())
+        except (OSError, subprocess.SubprocessError) as exc:
+            return pf.ERROR, str(exc)
+
+    return read
+
+
+def read_issue(repo, number):
+    """The issue record and its read error, so a caller names a missing input."""
+    try:
+        raw = fetch_issue(repo, number)
+    except (GhError, RuntimeError, OSError, ValueError) as exc:
+        return None, str(exc)
+    return (raw, "") if isinstance(raw, dict) and isinstance(raw.get("body"), str) else (None, "issue response missing string body")
+
+
+def ticket_of_ref(repo, number, pr):
+    """The pull request, ticket number and ticket a pre-flight ref names.
+
+    A ref can name the pull request the builder opened, which is the number
+    in the builder's hand. Gatekeep reads the ticket from that pull request's
+    `Refs` line, so the pre-flight reads the same line: a pull request body
+    names no scope file and carries no proof command, so reading one as the
+    ticket refuses a ticket that is fine.
+    """
+    issue, issue_err = read_issue(repo, number)
+    if issue is None or "/pull/" not in str(issue.get("url") or ""):
+        return pr, number, issue, issue_err
+    pr = number if pr is None else pr
+    refs = pr_ticket_refs(issue.get("title") or "", issue["body"], repo)
+    if not refs:
+        return pr, number, None, f"pull request #{number} names no ticket: its body has no `Refs #n` line"
+    return pr, int(refs[0]), *read_issue(repo, int(refs[0]))
+
+
+def run_preflight(repo, number, pr=None, repo_dir=None, base=None):
+    import shutil, signal, tempfile
+    repo_dir = os.path.abspath(repo_dir or os.getcwd())
+    grun = lambda args, cwd=repo_dir: subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=60)
+    cc = close_check_module()
+    pr, number, issue, issue_err = ticket_of_ref(repo, number, pr)
+    pr_body, pr_err, base_ref = None, "", base
+    if pr is not None:
+        try:
+            pull = cc.gh_json(["pr", "view", str(pr), "-R", repo, "--json", "baseRefName,body"])
+            if not isinstance(pull, dict):
+                raise RuntimeError("PR response is not an object")
+            pr_body = pull.get("body") or ""
+            if base_ref is None and pull.get("baseRefName"):
+                base_ref = f"origin/{pull['baseRefName']}"
+        except (RuntimeError, GhError, OSError, ValueError, TypeError) as exc:
+            pr_err = str(exc)
+    base_ref = base_ref or "origin/main"
+    try:
+        hp = grun(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
+        bp = grun(["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        hp = bp = subprocess.CompletedProcess([], 1, "", str(exc))
+    head_sha, base_sha = (hp.stdout.strip() if hp.returncode == 0 else ""), (bp.stdout.strip() if bp.returncode == 0 else "")
+
+    if pr_err:
+        scope_ok, scope_detail = False, f"PR #{pr} unreadable: {pr_err}"
+    elif issue is None or not head_sha or not base_sha:
+        scope_ok, scope_detail = False, (f"ticket unreadable: {issue_err}" if issue is None else f"cannot resolve {base_ref} or HEAD")
+    else:
+        try:
+            diff = grun(["diff", "--name-only", "--no-renames", "-z", f"{base_sha}...{head_sha}"])
+            if diff.returncode != 0:
+                scope_ok, scope_detail = False, f"git diff failed: {diff.stderr.strip()}"
+            else:
+                changed = [p for p in diff.stdout.split("\0") if p]
+                proof_path = cc.proof_file.path_for(cc.ticket_key(issue.get("title") or ""), number)
+                pstate, ptext = git_local_reader(repo_dir)(proof_path, head_sha)
+                items = cc.checklist(issue["body"], pr_body, changed, pstate, ptext, proof_path, "absent")
+                item = next(i for i in items if i["item"] == "scope")
+                scope_ok, scope_detail = item["status"] == cc.PASS, item["detail"]
+        except (OSError, subprocess.SubprocessError) as exc:
+            scope_ok, scope_detail = False, f"git diff failed: {exc}"
+
+    tmp = tempfile.mkdtemp(prefix="ticket-preflight-")
+    chk = os.path.join(tmp, "checkout")
+    chk_ok, chk_err = False, (hp.stderr or "HEAD could not be resolved").strip()
+    try:
+        if head_sha:
+            try:
+                c = subprocess.run(["git", "clone", "--shared", "--no-checkout", repo_dir, chk], capture_output=True, text=True, timeout=60)
+                if c.returncode == 0:
+                    c = grun(["checkout", "--detach", head_sha], cwd=chk)
+                chk_ok, chk_err = c.returncode == 0, (c.stderr or c.stdout or "").strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                chk_ok, chk_err = False, str(exc)
+
+        if issue is None:
+            proof_ok, proof_detail = False, f"ticket unreadable: {issue_err}"
+        else:
+            try:
+                cmd = proof_run.parse_body(issue["body"])["cmd"]
+            except ValueError as exc:
+                proof_ok, proof_detail = False, str(exc)
+            else:
+                if cmd.strip().lower() == "none (prose)":
+                    proof_ok, proof_detail = True, "prose ticket (no proof command)"
+                elif not chk_ok or not os.path.exists("/usr/bin/sandbox-exec"):
+                    proof_ok, proof_detail = False, (f"clean checkout failed: {chk_err}" if not chk_ok else "no-network sandbox (/usr/bin/sandbox-exec) unavailable")
+                else:
+                    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+                    for d, k in (("home", "HOME"), ("coordq", "COORDQ_DIR"), ("journal", "COORD_JOURNAL_DIR"), ("tmp", "TMPDIR")):
+                        env[k] = os.path.join(tmp, d); os.makedirs(env[k], exist_ok=True)
+                    argv = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", "/bin/sh", "-c", cmd]
+                    proc = subprocess.Popen(argv, cwd=chk, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+                    try:
+                        out, _ = proc.communicate(timeout=proof_run.TIMEOUT); rc, timed_out = proc.returncode, False
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        out, _ = proc.communicate(timeout=5); rc, timed_out = 124, True
+                    proof_ok = rc == 0 and not timed_out
+                    tail = next((l.strip() for l in reversed((out or "").splitlines()) if l.strip()), "")
+                    proof_detail = "exit 0" if proof_ok else (f"timed out after {proof_run.TIMEOUT}s" if timed_out else (f"exit {rc}: {tail[:160]}" if tail else f"exit {rc}"))
+
+        if not base_sha or not chk_ok:
+            merge_ok, merge_detail = False, (f"cannot resolve {base_ref}: {(bp.stderr or '').strip()}" if not base_sha else f"clean checkout failed: {chk_err}")
+        else:
+            try:
+                mt = grun(["merge-tree", "--write-tree", base_sha, head_sha], cwd=chk)
+                lines = [l.strip() for l in (mt.stdout + "\n" + mt.stderr).splitlines() if l.strip()]
+                merge_ok = mt.returncode == 0
+                summary = ("; ".join(l for l in lines if l.startswith("CONFLICT")) or (lines[0] if lines else "git merge-tree failed"))[:160]
+                merge_detail = f"clean merge with {base_ref} ({base_sha[:8]})" if merge_ok else (f"merge conflict with {base_ref}: {summary}" if mt.returncode == 1 else f"merge check error ({mt.returncode}): {summary}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                merge_ok, merge_detail = False, f"merge check error: {exc}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [("scope", scope_ok, scope_detail), ("proof", proof_ok, proof_detail), ("merge", merge_ok, merge_detail)]
+
+
+def cmd_preflight(a):
+    repo, number = parse_ref(a.ref)
+    results = run_preflight(repo, number, pr=a.pr, repo_dir=a.repo_dir, base=a.base)
+    for name, ok, detail in results:
+        print(f"{name}: {'PASS' if ok else 'FAIL'} - {detail}")
+    if not all(ok for _, ok, _ in results):
+        sys.exit(1)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ticket")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("open", help="open a ticket with a minted key")
+    s.add_argument("--repo", required=True, help="owner/repo")
+    s.add_argument("--title", required=True, help="the ticket title; the key is minted when it has none")
+    s.add_argument("--body", default="")
+    s.add_argument("--body-file")
+    s.add_argument("--label", default="", help="comma separated labels")
+    s.add_argument("--require-key", action="store_true", help="refuse a title without a key instead of minting one")
+    s.add_argument("--dry-run", action="store_true", help="print the title this would use and stop")
+    s.add_argument("--repo-dir", help="checkout that holds origin/main for the proof run (overrides the repo checkout in tickets.json)")
+    s.set_defaults(fn=cmd_open)
+    s = sub.add_parser("rescope", help="record a changed proof after it fails on origin/main")
+    s.add_argument("ref", help="the ticket to rescope, owner/repo#number")
+    s.set_defaults(fn=cmd_rescope)
+    s = sub.add_parser("list")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--fresh", action="store_true")
+    s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("start")
+    s.add_argument("ref")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force-text-blockers", action="store_true",
+                   help="skip the text blocker checks (native blockers still apply)")
+    s.add_argument("--alongside", action="store_true")
+    s.add_argument("--print-brief", action="store_true",
+                   help="print the brief this start would send, then stop without starting")
+    s.add_argument("--runner", help="select an explicit builder runner")
+    s.set_defaults(fn=cmd_start)
+    s = sub.add_parser("gate")
+    s.add_argument("ref", help="the pull request to gate, owner/repo#number")
+    s.add_argument("--dry-run", action="store_true",
+                   help="print the gate this would queue, then stop without queueing")
+    s.add_argument("--print-brief", action="store_true",
+                   help="print the gate brief this pull request would get, then stop without queueing")
+    s.add_argument("--pre-pr", action="store_true",
+                   help="print the gate brief for an issue ref before a PR exists (requires --print-brief)")
+    s.add_argument("--print-model", action="store_true",
+                   help="print the reviewers this pull request may use, in order, as JSON, then stop")
+    s.set_defaults(fn=cmd_gate)
+    s = sub.add_parser("close")
+    s.add_argument("ref")
+    s.add_argument("--pr", required=True, type=int)
+    s.add_argument("--head", required=True)
+    s.add_argument("--gate-thread", required=True)
+    s.set_defaults(fn=cmd_close)
+    s = sub.add_parser("set", help="set a ticket's stage label (Coordinator)")
+    s.add_argument("ref")
+    s.add_argument("--stage", required=True, choices=["todo", "started", "backlog", "hold", "done"])
+    s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("abandon")
+    s.add_argument("ref")
+    s.add_argument("--reason", required=True)
+    s.set_defaults(fn=cmd_abandon)
+    s = sub.add_parser("size", help="print the runtime and proof line counts of this branch against the caps")
+    s.add_argument("--issue", type=int)
+    s.add_argument("--repo", default=None)
+    s.add_argument("--base", default="origin/main")
+    s.set_defaults(fn=cmd_size)
+    s = sub.add_parser("preflight", help="run scope, proof and merge checks locally")
+    s.add_argument("ref")
+    s.add_argument("--pr", type=int)
+    s.add_argument("--repo-dir")
+    s.add_argument("--base", default=None)
+    s.set_defaults(fn=cmd_preflight)
+    a = p.parse_args()
+    try:
+        a.fn(a)
+    except (Refuse, claims.Refused) as e:
+        die(f"refused: {e}", 2)
+    except GhError as e:
+        die(f"gh failed ({e.kind}): {e}")
+
+
+if __name__ == "__main__":
+    main()
