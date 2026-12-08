@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import json
 from pathlib import Path
 import tempfile
+from types import MappingProxyType
 import unittest
 
 import install_coordinator
-from coordinator.v2 import journal, runner, tick
+from coordinator.v2 import journal, launch, route, runner, tick
 from coordinator.v2.runners import t3 as t3_adapter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -323,9 +325,13 @@ class V2RunnerPortProofTests(unittest.TestCase):
 
             reloaded = journal.read(jfile)
             self.assertEqual(reloaded.unknown, ())
-            failed_jobs = [e for e in reloaded if e.event == "job_ended" and e.data.get("outcome") == "failed"]
-            self.assertTrue(any(e.attempt == f"ticket:{REPO_AT}#40:a1" and "acp spawn refused" in str(e.data.get("reason")) for e in failed_jobs), failed_jobs)
-            self.assertTrue(any(e.thread == "fake-dead-err" and "stop rpc timeout" in str(e.data.get("reason")) for e in failed_jobs), failed_jobs)
+            self.assertFalse(any(e.event == "job_ended" and e.attempt == f"ticket:{REPO_AT}#40:a1" for e in reloaded))
+            self.assertFalse(any(e.event == "job_ended" and e.thread == "fake-dead-err" for e in reloaded))
+            launch_fails = [e for e in reloaded if e.event == "launch_failed"]
+            self.assertTrue(any(e.attempt == f"ticket:{REPO_AT}#40:a1" and "acp spawn refused" in str(e.data.get("error")) for e in launch_fails), launch_fails)
+            jstate = journal.state(reloaded, now=now)
+            self.assertEqual(jstate.runs[f"ticket:{REPO_AT}#40:a1"].status, "failed")
+            self.assertEqual(jstate.runs[f"ticket:{REPO_AT}#39:a1"].status, "running")
 
             # Unknown runner in models.json fails closed for that job and tick keeps running
             bad_models = {**models, "build": [{"id": "neon", "runner": "ghost", "selection": {"instanceId": "antigravity", "model": "gemini-4-neon"}, "vendor": "google"}]}
@@ -340,7 +346,8 @@ class V2RunnerPortProofTests(unittest.TestCase):
                 },
                 loadavg=LOW_LOAD,
             )
-            self.assertTrue(any(e["event"] == "job_ended" and e["data"].get("outcome") == "failed" and "unknown runner: ghost" in str(e["data"].get("reason")) for e in res2.appended))
+            self.assertFalse(any(e["event"] == "job_ended" for e in res2.appended))
+            self.assertTrue(any(e["event"] == "launch_failed" and "unknown runner: ghost" in str(e["data"].get("error")) for e in res2.appended))
 
             # Runner list() failure during fetch_current fails closed with 0 actions
             bad_list = FakeRunner("fake", fail_list=runner.RunnerError("fake list down"))
@@ -352,6 +359,53 @@ class V2RunnerPortProofTests(unittest.TestCase):
             )
             self.assertEqual(res_err.actions, ())
             self.assertIn("fake list down", res_err.error or "")
+
+    def test_t3_send_and_settle_failures_preserve_journal_parity(self) -> None:
+        now = 1_796_650_000.0
+        base_rows = [
+            {
+                "v": 1, "ts": now - 60, "event": "launched", "actor": "tick",
+                "attempt": f"ticket:{REPO_AT}#5:a1", "kind": "build", "repo": REPO_AT,
+                "ticket": 5, "thread": "T1", "model": "gpt-6-1", "data": {"runner": "t3"},
+            },
+        ]
+        # (a) Failed t3_send on live builder thread T1 emits launch_failed only (no job_ended) and keeps builder running.
+        send_req = launch.LaunchRequest(
+            attempt=f"fix:{REPO_AT}#9:abc", tool="t3_thread_send", kind="fix", task_type=None,
+            model_selection={"instanceId": "codex", "model": "gpt-6-1"}, workspace="work",
+            workspace_reason="existing", workspace_strategy=None, brief="fix gate", title="Fix #9",
+            project_id=None, repo=REPO_AT, ticket=9, pr=9, head=HEAD_1, thread_id="T1", runtime_mode="full-access",
+        )
+        send_action = tick._plan_runner_action(send_req, None, {}, runner_name="t3")
+        send_appended: list[dict] = []
+        send_res = tick._execute_action(
+            send_action, now=now, jstate=journal.state(base_rows, now=now), route_state=route.fold([]),
+            in_tick_prov=Counter(), failed_keys=set(), gh=lambda _: (0, "ok"),
+            t3=lambda tool, args: (1, "thread busy"), sync_board=lambda *_: False, append_batch=send_appended.extend,
+        )
+        self.assertFalse(send_res.ok)
+        self.assertTrue(any(e["event"] == "launch_failed" and e["attempt"] == f"fix:{REPO_AT}#9:abc" for e in send_appended), send_appended)
+        self.assertFalse(any(e["event"] == "job_ended" for e in send_appended), send_appended)
+        after_send = journal.state(base_rows + send_appended, now=now)
+        self.assertEqual(after_send.runs[f"ticket:{REPO_AT}#5:a1"].status, "running")
+        self.assertEqual(after_send.runs[f"ticket:{REPO_AT}#5:a1"].thread, "T1")
+        self.assertEqual(after_send.runs[f"fix:{REPO_AT}#9:abc"].status, "failed")
+
+        # (b) Failed t3_settle (t3_thread_organize exits 1) emits no job_ended and keeps run running.
+        settle_action = tick.Action("t3_settle", "T1", "settle T1", MappingProxyType({"thread": "T1", "run_id": f"ticket:{REPO_AT}#5:a1", "events": ()}))
+        settle_appended: list[dict] = []
+        settle_res = tick._execute_action(
+            settle_action, now=now, jstate=journal.state(base_rows, now=now), route_state=route.fold([]),
+            in_tick_prov=Counter(), failed_keys=set(), gh=lambda _: (0, "ok"),
+            t3=lambda tool, args: (0, json.dumps({"thread": {"status": "completed"}})) if tool == "t3_thread_read" else (1, "organize failed"),
+            sync_board=lambda *_: False, append_batch=settle_appended.extend,
+        )
+        self.assertFalse(settle_res.ok)
+        self.assertEqual(settle_res.events, ())
+        self.assertEqual(settle_appended, [])
+        after_settle = journal.state(base_rows + settle_appended, now=now)
+        self.assertEqual(after_settle.runs[f"ticket:{REPO_AT}#5:a1"].status, "running")
+        self.assertEqual(after_settle.runs[f"ticket:{REPO_AT}#5:a1"].thread, "T1")
 
 
 if __name__ == "__main__":

@@ -590,10 +590,6 @@ def _exec_runner_launch_or_send(
     evs.append(_norm_row({"event": "launch_failed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
                           "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
                           "data": {"error": err_reason, "request": req.attempt, "runner": r_name}}, now=now))
-    evs.append(_norm_row(runner_port.job_ended_event(
-        req.thread_id if action.kind == "t3_send" else None, "failed", head=req.head, reason=err_reason,
-        runner=r_name, attempt=req.attempt, kind=req.kind, repo=req.repo, ticket=req.ticket, pr=req.pr, model=mod, ts=now, actor="tick",
-    ), now=now))
     if err_code != "missing_thread_id_in_launch_response" and isinstance(sel, Mapping) and prov and mod:
         dem = max(1, sum(v for k, v in route_state.active_counts.items() if k.partition(":")[0] == prov) + in_tick_prov[prov] + 1)
         evs.append(_norm_row(route.observe_event(sel, demand=dem, success=False, ts=now, actor="tick"), now=now))
@@ -708,9 +704,7 @@ def _execute_action(
         adapter = eff_runners.get(r_name)
         if adapter is None:
             if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
-            err_ev = _norm_row(runner_port.job_ended_event(tid, "failed", reason=f"unknown runner: {r_name}", runner=r_name, attempt=p.get("run_id") if isinstance(p.get("run_id"), str) else None, ts=now, actor="tick"), now=now)
-            append_batch((err_ev,))
-            return ActionResult(action, False, f"unknown runner: {r_name}", (err_ev,))
+            return ActionResult(action, False, f"unknown runner: {r_name}")
         try:
             st = adapter.status(tid)
         except Exception:
@@ -722,9 +716,7 @@ def _execute_action(
         except Exception as exc:
             err_out = exc.output if isinstance(exc, runner_port.RunnerError) and exc.output else str(exc)
             if isinstance(p.get("run_id"), str): failed_keys.add(p["run_id"])
-            err_ev = _norm_row(runner_port.job_ended_event(tid, "failed", reason=err_out[:300] or "stop_failed", runner=r_name, attempt=p.get("run_id") if isinstance(p.get("run_id"), str) else None, ts=now, actor="tick"), now=now)
-            append_batch((err_ev,))
-            return ActionResult(action, False, err_out, (err_ev,))
+            return ActionResult(action, False, err_out)
         evs = tuple(_norm_row(e, now=now) for e in (p.get("events") or ()))
         append_batch(evs)
         return ActionResult(action, True, res_out if isinstance(res_out, str) else "stopped", evs)
