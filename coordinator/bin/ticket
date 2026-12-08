@@ -2089,6 +2089,8 @@ SELF_GATE_RULE = (
     "own Majors (pushing updates and refreshing `Builder check: PASS <full sha>`). If self-review cannot finish before "
     "the turn limit or quota, record `Self-review: UNVERIFIED` in the PR body; the gate still runs. "
     "Fixers change only the lines a finding names.")
+IOS_HOST_RULE = ("iOS simulators and iOS builds (`xcrun simctl boot`, `xcodebuild` for iOS, `expo run:ios`, Detox, Maestro) "
+                 "run only on the M1, never on this M4: run them through the M1 orb or `heavy`, which refuses them here.")
 EMPIRICAL_BRIEF_RULE = (
     "Be empirical. Prove every claim by running it. The PR body quotes each proof command and its output lines "
     "for the exact head. Anything you did not run is marked UNVERIFIED, never stated as done.")
@@ -2105,7 +2107,7 @@ BUILDER_STANDING_INSTRUCTION = load_config().get("templateDefaults", {}).get(STA
 
 
 def brief_prefix(t=None):
-    parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE]
+    parts = [ANSWER_FORMAT, SIZE_RULE, PREGATE_RULE, SELF_GATE_RULE, EMPIRICAL_BRIEF_RULE, IOS_HOST_RULE]
     parts.append("If you are running through claudeAgent, run commands whose results you need in the foreground. "
                  "Wait for the result before ending the turn.")
     if BUILDER_STANDING_INSTRUCTION:

@@ -1,4 +1,4 @@
-"""Proof tests for pr_pass / pr_passes on non-LANE MERGE_REPOS and alpha-agent PATHS (Refs #1358)."""
+"""Proof tests for pr_pass / pr_passes on non-LANE MERGE_REPOS and repo PATHS (Refs #1358)."""
 import sys
 import unittest
 from pathlib import Path
@@ -10,11 +10,11 @@ import lane_driver as lane  # noqa: E402
 
 
 class MergeRepoPrPassTests(unittest.TestCase):
-    def test_alpha_agent_maps_to_alpha_trader_checkout(self):
-        self.assertEqual(lane.PATHS.get("shyamsivakumar/alpha-agent"), "alpha-trader")
+    def test_sams_llm_wiki_maps_to_llmwiki_checkout(self):
+        self.assertEqual(lane.PATHS.get("shyamsivakumar/sams-llm-wiki"), "llmwiki")
 
     def test_pr_passes_launches_fresh_fixer_on_gate_fail_for_merge_repo(self):
-        repo = "shyamsivakumar/alpha-agent"
+        repo = "shyamsivakumar/scrapers"
         head = "a" * 40
         pr = {
             "number": 519, "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
@@ -93,7 +93,7 @@ class MergeRepoPrPassTests(unittest.TestCase):
 
     def test_pr_passes_skips_idle_repos_and_fails_closed_on_unreadable_issues(self):
         idle_repo = "shyamsivakumar/tunerise"
-        bad_repo = "shyamsivakumar/alpha-agent"
+        bad_repo = "shyamsivakumar/scrapers"
         calls = []
 
         def fake_read_json(cmd, **_):
@@ -121,7 +121,7 @@ class MergeRepoPrPassTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in calls if c[:3] == ["gh", "issue", "list"]), 1)
 
     def test_merge_pass_invalidates_pass_prs_before_pr_pass(self):
-        repo = "shyamsivakumar/alpha-agent"
+        repo = "shyamsivakumar/scrapers"
         head = "d" * 40
         pr = {
             "number": 520, "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
@@ -152,7 +152,7 @@ class MergeRepoPrPassTests(unittest.TestCase):
         self.assertEqual(len(pr_list_calls), 2)
 
     def test_pr_pass_rejects_malformed_pr_and_issue_rows(self):
-        repo = "shyamsivakumar/alpha-agent"
+        repo = "shyamsivakumar/scrapers"
         malformed_prs = [
             {"number": 1, "headRefOid": "e" * 40, "body": ""},  # missing isDraft
             {"number": 2, "isDraft": False, "headRefOid": "e" * 40},  # missing body

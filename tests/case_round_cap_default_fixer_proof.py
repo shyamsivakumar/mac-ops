@@ -142,11 +142,11 @@ class RoundCapDefaultFixerProof(unittest.TestCase):
         self.merge.assert_not_called()
         self.park.assert_not_called()
         self.assertEqual(self.candidates([new]), [(new, "skip")])
-        items = json.loads(self.decisions_path.read_text())["items"]
+        # Design notes are Coordinator items: owner board, not Shyam's (2026-12-07).
+        items = json.loads(self.decisions_path.with_name("mac-ops-owner.json").read_text())["items"]
         self.assertEqual([item["id"] for item in items], [f"design-note-shyamsivakumar-alpha-agent-{self.number}"])
         self.assertEqual(items[0]["group"], "Coordinator")
         self.assertIn("design note", items[0]["why"].lower())
-        self.assertFalse(self.decisions_path.with_name("mac-ops-owner.json").exists())
         self.assertTrue(lane.clear_gate_round_decision(self.repo, self.number, self.ledger))
         self.assertEqual(json.loads(self.decisions_path.read_text())["items"], [])
 

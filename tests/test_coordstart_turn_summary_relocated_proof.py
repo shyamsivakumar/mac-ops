@@ -170,7 +170,7 @@ class TestCoordstartAndTurnSummaryRelocated(unittest.TestCase):
             rc = part_map_check.main([])
         self.assertEqual(rc, 0)
         rendered = out.getvalue()
-        self.assertIn("77 files", rendered)
+        self.assertIn("75 files", rendered)
         self.assertIn("0 unowned", rendered)
 
         suite = unittest.TestSuite([
