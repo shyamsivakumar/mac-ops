@@ -23,7 +23,6 @@ else:
     import core_status
 
 import hourly_selftest
-import incident_filer
 import journal
 import learner
 import tickets_config
@@ -205,20 +204,8 @@ def refusal_alarm(now=None, *, scheduled=False):
     return core_stall.join_alarms(warnings + alerts)
 
 
-def incident_pass(*, scheduled=True, **kwargs):
-    if not scheduled:
-        return []
-    try:
-        return incident_filer.incident_pass(**kwargs)
-    except Exception as exc:
-        journal.emit("incident_poll_failed", "tick_health", repo=incident_filer.TARGET_REPO, reason=type(exc).__name__)
-        return []
-
-
 def tick_alarm():
     scheduled = Path(sys.argv[0]).name == "coord-tick"
-    if scheduled:
-        incident_pass(scheduled=True)
     listing = ""
     try:
         listing = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=5).stdout
