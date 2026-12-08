@@ -6,11 +6,11 @@ Measured via Python `ast` import-graph reachability and active entrypoint target
 
 | Category | Files | Lines |
 | --- | ---: | ---: |
-| `LIVE_V2` | 43 | 20902 |
-| `ACTIVE_TOOLING` | 24 | 12372 |
+| `LIVE_V2` | 44 | 21065 |
+| `ACTIVE_TOOLING` | 25 | 12446 |
 | `DEAD_V1_CANDIDATE` | 27 | 7736 |
-| `CORE_TS` | 0 | 0 |
-| **Python Total** | **94** | **41010** |
+| `CORE_TS` | 9 | 3105 |
+| **Python Total** | **96** | **41247** |
 
 ## Top Deletable v1 Candidates (Pending S2 `replay_gate --days 7` Sign-Off)
 
@@ -39,7 +39,7 @@ Measured via Python `ast` import-graph reachability and active entrypoint target
 
 ## Temporary Strangler Lines (`coordinator/core-ts/`)
 
-- Measured `coordinator/core-ts/` TypeScript source: **0 files / 0 lines** (excluding `node_modules/` and `dist/`).
+- Measured `coordinator/core-ts/` TypeScript source: **9 files / 3105 lines** (excluding `node_modules/` and `dist/`).
 - `coordinator/core-ts/` holds temporary strangler lines for the read-only Effect-TS `coord` CLI and schema-generated event types (`coordinator/v2/journal.py --dump-registry`); Python `coordinator/v2/` remains the sole live tick loop until cutover.
 
 ## `coordinator/tools/` Coupling Note
