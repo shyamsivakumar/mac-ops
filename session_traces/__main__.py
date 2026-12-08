@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     beh.add_argument("--baseline", type=Path, default=None, help="Baseline behavior JSON to diff against")
     beh.add_argument("--json", action="store_true", help="Output JSON instead of Markdown")
     beh.add_argument("--out", type=Path, default=None, help="Write report output to file")
+    beh.add_argument("--md-out", type=Path, default=None, help="Write Markdown report to file")
 
     sub.add_parser("status", help="Show store paths and PostHog key presence")
 
@@ -164,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(output, encoding="utf-8")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            md_output = output if not args.json else render_behavior_markdown(report, diff=diff)
+            args.md_out.write_text(md_output, encoding="utf-8")
         sys.stdout.write(output)
         return 0
 
