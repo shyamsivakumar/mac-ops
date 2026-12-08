@@ -4,7 +4,7 @@ Status: design proposal for [#505](https://github.com/shyamsivakumar/mac-ops/iss
 (MO-1069), written 2026-11-18. `evals/harbor/trial.py` implements the arm
 overlay, paired sign test, A/A control, Claim A/B rules, and `< 20` task
 validity guard (`INSUFFICIENT_TASKS`), and `evals/harbor/sets/ladder.json` now
-holds 20 verified tasks (meeting the Stage 1 task floor). Until a live Docker
+holds 20 verified tasks (meeting the Stage 1 task floor); `evals/harbor/trial.py verify-set` provides local red-then-green oracle verification across `evals/harbor/sets/ladder.json`. Until a live Docker
 trial confirms the thresholds and pi overlay wiring, loop, prompt and skill
 changes continue under the ship-and-score rule in [evals.md](evals.md).
 

@@ -2,9 +2,10 @@
 """Layer 4 Macro A/B Harbor trial runner and proof reporter."""
 from __future__ import annotations
 
-import argparse, contextlib, json, math, subprocess, sys, tempfile
+import argparse, contextlib, json, math, shlex, shutil, subprocess, sys, tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 DEFAULT_OVERLAY_PATHS = ("coordinator/config/AGENT-RULES.md", "coordinator/config/tickets.json")
 
@@ -157,6 +158,70 @@ def prepare_arm_overlay(repo_root: Path, rev: str, out_dir: Path, *, paths: tupl
     return {"rev": rev, "sha": sha, "out_dir": str(out_dir), "files": extracted}
 
 
+def verify_task_oracle(
+    repo_root: Path,
+    task: Mapping[str, Any],
+    tasks_dir: Path,
+    *,
+    repo_cfg: Mapping[str, Any] | None = None,
+    python_bin: str = sys.executable,
+) -> dict:
+    """Verify a Harbor task fails on parent and passes after applying fix.patch."""
+    task_id = str(task["id"])
+    src_repo = (repo_root if task.get("repo") == "mac-ops" else (Path(repo_cfg["local"]).expanduser() if repo_cfg and repo_cfg.get("local") else repo_root)).resolve()
+    if not src_repo.is_dir():
+        return {"id": task_id, "ok": False, "red_rc": None, "green_rc": None, "reason": "repo_not_found"}
+    task_dir = tasks_dir.resolve() / task_id
+    test_files = list(task.get("test_files") or ())
+    is_python = bool(test_files) and all(f.endswith(".py") for f in test_files) and (repo_cfg is None or repo_cfg.get("profile", "python") == "python")
+    cmd = [python_bin, "-m", "unittest", *(f[:-3].replace("/", ".") for f in test_files)] if is_python else shlex.split(str(task["test_command"]))
+    with tempfile.TemporaryDirectory() as td:
+        wt, added = Path(td) / "wt", False
+        try:
+            if subprocess.run(["git", "-C", str(src_repo), "worktree", "add", "--detach", str(wt), str(task["parent"])], capture_output=True, text=True, check=False).returncode != 0:
+                return {"id": task_id, "ok": False, "red_rc": None, "green_rc": None, "reason": "worktree_failed"}
+            added = True
+            if (files_dir := task_dir / "tests" / "files").is_dir():
+                shutil.copytree(files_dir, wt, dirs_exist_ok=True)
+            red_rc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, check=False).returncode
+            if red_rc == 0:
+                return {"id": task_id, "ok": False, "red_rc": 0, "green_rc": None, "reason": "vacuous_red_passed"}
+            if subprocess.run(["git", "-C", str(wt), "apply", "--whitespace=nowarn", str(task_dir / "solution" / "fix.patch")], capture_output=True, text=True, check=False).returncode != 0:
+                return {"id": task_id, "ok": False, "red_rc": red_rc, "green_rc": None, "reason": "patch_failed"}
+            green_rc = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, check=False).returncode
+            ok = green_rc == 0
+            return {"id": task_id, "ok": ok, "red_rc": red_rc, "green_rc": green_rc, "reason": "ok" if ok else "green_failed"}
+        finally:
+            if added:
+                subprocess.run(["git", "-C", str(src_repo), "worktree", "remove", "--force", str(wt)], capture_output=True, text=True, check=False)
+
+
+def verify_set(
+    set_path: Path,
+    *,
+    tasks_dir: Path | None = None,
+    task_ids: Sequence[str] | None = None,
+    limit: int | None = None,
+) -> dict:
+    """Run verify_task_oracle across tasks in a Harbor set file."""
+    data = json.loads(set_path.read_text(encoding="utf-8"))
+    repos, all_tasks = data.get("repos", {}), list(data.get("tasks", []))
+    by_id = {t["id"]: t for t in all_tasks}
+    selected = [by_id[tid] for tid in task_ids if tid in by_id] if task_ids else all_tasks
+    missing = [tid for tid in (task_ids or ()) if tid not in by_id]
+    if limit is not None:
+        selected = selected[:limit]
+    resolved_tasks_dir = tasks_dir if tasks_dir is not None else set_path.resolve().parent.parent / "tasks"
+    repo_root = Path(__file__).resolve().parents[2]
+    results = [verify_task_oracle(repo_root, t, resolved_tasks_dir, repo_cfg=repos.get(t.get("repo"))) for t in selected]
+    results.extend({"id": tid, "ok": False, "red_rc": None, "green_rc": None, "reason": "task_not_found"} for tid in missing)
+    if limit is not None:
+        results = results[:limit]
+    passed = sum(1 for r in results if r["ok"])
+    failed = len(results) - passed
+    return {"total": len(results), "passed": passed, "failed": failed, "ok": bool(results) and failed == 0, "results": results}
+
+
 def _fail(msg: str) -> int:
     print(f"error: {msg}", file=sys.stderr)
     return 1
@@ -165,10 +230,21 @@ def _fail(msg: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Harbor Layer 4 Macro A/B trial runner")
     sub = p.add_subparsers(dest="cmd", required=True)
-    cp, dp = sub.add_parser("compare"), sub.add_parser("dry-run")
+    cp, dp, vp = sub.add_parser("compare"), sub.add_parser("dry-run"), sub.add_parser("verify-set")
     for f, kw in (("--without", {"required": True, "type": Path}), ("--with", {"dest": "with_dir", "required": True, "type": Path}), ("--aa", {"type": Path}), ("--claim", {"choices": ("A", "B"), "default": "A"}), ("--stage", {"type": int, "choices": (1, 2), "default": 1}), ("--without-sha", {"default": ""}), ("--with-sha", {"default": ""}), ("--out", {"type": Path}), ("--json", {"action": "store_true"})): cp.add_argument(f, **kw)
     for f, kw in (("--without-rev", {"default": "HEAD"}), ("--with-rev", {"default": "HEAD"}), ("--set", {"dest": "task_set", "required": True, "type": Path}), ("--out-dir", {"type": Path})): dp.add_argument(f, **kw)
+    for f, kw in (("--set", {"dest": "task_set", "required": True, "type": Path}), ("--ids", {"nargs": "+"}), ("--limit", {"type": int}), ("--json", {"action": "store_true"})): vp.add_argument(f, **kw)
     args = p.parse_args(argv)
+    if args.cmd == "verify-set":
+        if not args.task_set.is_file(): return _fail(f"task set not found: {args.task_set}")
+        try: rep = verify_set(args.task_set, task_ids=args.ids, limit=args.limit)
+        except (OSError, ValueError) as exc: return _fail(f"invalid task set {args.task_set}: {exc}")
+        if args.json: print(json.dumps(rep, indent=2))
+        else:
+            for r in rep["results"]:
+                print(f"{'PASS' if r['ok'] else 'FAIL'} {r['id']} red_rc={r['red_rc']} green_rc={r['green_rc']} reason={r['reason']}")
+            print(f"verify-set: {rep['passed']}/{rep['total']} passed (ok={rep['ok']})")
+        return 0 if rep["ok"] else 1
     if args.cmd == "compare":
         for d in (args.without, args.with_dir) + ((args.aa,) if args.aa else ()):
             if not d.is_dir(): return _fail(f"run directory not found: {d}")

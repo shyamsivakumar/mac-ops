@@ -1,6 +1,7 @@
 import argparse
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -194,6 +195,71 @@ class HarborTrialTests(unittest.TestCase):
             self.assertTrue(md_out.is_file())
             self.assertEqual(json.loads(cmp_out.getvalue())["verdict"], "INSUFFICIENT_TASKS")
 
+
+    def test_verify_task_oracle_red_to_green_vacuous_and_broken_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            (repo / "app.py").write_text("def answer():\n    return 0\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py", "tests/__init__.py"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            parent = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            (repo / "app.py").write_text("def answer():\n    return 42\n", encoding="utf-8")
+            good_patch = subprocess.run(["git", "diff", "--binary"], cwd=repo, capture_output=True, text=True, check=True).stdout
+            (repo / "app.py").write_text("def answer():\n    return 1\n", encoding="utf-8")
+            broken_patch = subprocess.run(["git", "diff", "--binary"], cwd=repo, capture_output=True, text=True, check=True).stdout
+            subprocess.run(["git", "checkout", "--", "app.py"], cwd=repo, check=True)
+
+            tasks_dir = base / "tasks"
+            for tid, expected, patch_text in (
+                ("t-good", 42, good_patch),
+                ("t-vacuous", 0, good_patch),
+                ("t-broken", 42, broken_patch),
+            ):
+                tdir = tasks_dir / tid
+                (tdir / "tests" / "files" / "tests").mkdir(parents=True)
+                (tdir / "solution").mkdir(parents=True)
+                (tdir / "tests" / "files" / "tests" / "test_app.py").write_text(
+                    f"import unittest\nimport app\nclass T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(app.answer(), {expected})\n",
+                    encoding="utf-8",
+                )
+                (tdir / "solution" / "fix.patch").write_text(patch_text, encoding="utf-8")
+
+            base_task = {"repo": "mac-ops", "parent": parent, "test_files": ["tests/test_app.py"], "test_command": "python3 -m unittest tests.test_app"}
+            res_good = harbor_trial.verify_task_oracle(repo, {**base_task, "id": "t-good"}, tasks_dir)
+            self.assertTrue(res_good["ok"])
+            self.assertNotEqual(res_good["red_rc"], 0)
+            self.assertEqual(res_good["green_rc"], 0)
+            self.assertEqual(res_good["reason"], "ok")
+
+            res_vac = harbor_trial.verify_task_oracle(repo, {**base_task, "id": "t-vacuous"}, tasks_dir)
+            self.assertFalse(res_vac["ok"])
+            self.assertEqual(res_vac["red_rc"], 0)
+            self.assertIsNone(res_vac["green_rc"])
+            self.assertEqual(res_vac["reason"], "vacuous_red_passed")
+
+            res_brk = harbor_trial.verify_task_oracle(repo, {**base_task, "id": "t-broken"}, tasks_dir)
+            self.assertFalse(res_brk["ok"])
+            self.assertNotEqual(res_brk["red_rc"], 0)
+            self.assertNotEqual(res_brk["green_rc"], 0)
+            self.assertEqual(res_brk["reason"], "green_failed")
+
+    def test_verify_set_cli_on_ladder_subset(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = harbor_trial.main(["verify-set", "--set", str(HARBOR_DIR / "sets/ladder.json"), "--ids", "mac-ops-2226", "mac-ops-2223", "--json"])
+        self.assertEqual(rc, 0, msg=out.getvalue())
+        rep = json.loads(out.getvalue())
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["passed"], 2)
+        self.assertEqual(rep["failed"], 0)
 
 if __name__ == "__main__":
     unittest.main()
