@@ -1,0 +1,28 @@
+{"v":1,"ts":1796558400.0,"event":"ticket_opened","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3001,"data":{"key":"MO-3001","labels":["type:build","stage:todo"]}}
+{"v":1,"ts":1796558405.0,"event":"start_refused","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3001,"data":{"reason":"scope_missing"}}
+{"v":1,"ts":1796558410.0,"event":"ticket_opened","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3002,"data":{"key":"MO-3002","labels":["type:build","stage:todo"]}}
+{"v":1,"ts":1796558412.0,"event":"claim","actor":"claims","repo":"shyamsivakumar/mac-ops","ticket":3002,"data":{"claim_id":"c-3002","action":"acquire","owner":"ticket:shyamsivakumar/mac-ops#3002:a1","files":["coordinator/v2/a.py"],"expires_at":1796562000.0}}
+{"v":1,"ts":1796558420.0,"event":"ticket_opened","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3003,"data":{"key":"MO-3003","labels":["type:build","stage:todo"]}}
+{"v":1,"ts":1796558422.0,"event":"claim","actor":"claims","repo":"shyamsivakumar/mac-ops","ticket":3003,"data":{"claim_id":"c-3003","action":"acquire","owner":"ticket:shyamsivakumar/mac-ops#3003:a1","files":["coordinator/v2/b.py"],"expires_at":1796562000.0}}
+{"v":1,"ts":1796558430.0,"event":"place_wait","actor":"place","repo":"shyamsivakumar/mac-ops","ticket":3002,"data":{"reason":"claim_overlap","owner":"claims","deadline":1796562000.0,"blocked_by":"shyamsivakumar/mac-ops#3003"}}
+{"v":1,"ts":1796558440.0,"event":"place_wait","actor":"place","repo":"shyamsivakumar/mac-ops","ticket":3003,"data":{"reason":"claim_overlap","owner":"claims","deadline":1796562000.0,"blocked_by":"shyamsivakumar/mac-ops#3002"}}
+{"v":1,"ts":1796558450.0,"event":"ticket_opened","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3004,"data":{"key":"MO-3004","labels":["type:build","stage:todo"]}}
+{"v":1,"ts":1796558451.0,"event":"ticket_started","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3004,"attempt":1}
+{"v":1,"ts":1796558452.0,"event":"activity_scheduled","actor":"launch","repo":"shyamsivakumar/mac-ops","ticket":3004,"kind":"build","attempt":"ticket:shyamsivakumar/mac-ops#3004:a1"}
+{"v":1,"ts":1796558453.0,"event":"activity_started","actor":"launch","repo":"shyamsivakumar/mac-ops","ticket":3004,"kind":"build","thread":"thr-3004","attempt":"ticket:shyamsivakumar/mac-ops#3004:a1"}
+{"v":1,"ts":1796558460.0,"event":"ticket_opened","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3005,"data":{"key":"MO-3005","labels":["type:build","stage:todo"]}}
+{"v":1,"ts":1796558461.0,"event":"ticket_started","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3005,"attempt":1}
+{"v":1,"ts":1796558462.0,"event":"pr_opened","actor":"builder","repo":"shyamsivakumar/mac-ops","ticket":3005,"pr":3005,"head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","data":{"base":"main"}}
+{"v":1,"ts":1796558465.0,"event":"gate_queued","actor":"route","repo":"shyamsivakumar/mac-ops","ticket":3005,"pr":3005,"head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"gate","attempt":"gate:shyamsivakumar/mac-ops#3005:bbbbbbb:a1","data":{"base":"main"}}
+{"v":1,"ts":1796558470.0,"event":"gate_verdict","actor":"gate","repo":"shyamsivakumar/mac-ops","ticket":3005,"pr":3005,"head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","thread":"gate-3005-thr","kind":"gate","model":"gpt-6.2-astra","attempt":"gate:shyamsivakumar/mac-ops#3005:bbbbbbb:a1","data":{"base":"main","verdict":"FAIL","builder_model":"claude-opus-4-6","reply":"CHECK RECORD: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb unittest | failed\nCHECK: FAIL bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nVERDICT: FAIL"}}
+{"v":1,"ts":1796558472.0,"event":"activity_scheduled","actor":"launch","repo":"shyamsivakumar/mac-ops","ticket":3005,"pr":3005,"head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"fix","attempt":"fix:shyamsivakumar/mac-ops#3005:bbbbbbb:a1"}
+{"v":1,"ts":1796558473.0,"event":"activity_started","actor":"launch","repo":"shyamsivakumar/mac-ops","ticket":3005,"pr":3005,"head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"fix","thread":"fix-3005-thr","attempt":"fix:shyamsivakumar/mac-ops#3005:bbbbbbb:a1"}
+{"v":1,"ts":1796558500.0,"event":"ticket_opened","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3006,"data":{"key":"MO-3006","labels":["type:build","stage:todo"]}}
+{"v":1,"ts":1796558501.0,"event":"ticket_started","actor":"start","repo":"shyamsivakumar/mac-ops","ticket":3006,"attempt":1}
+{"v":1,"ts":1796558510.0,"event":"pr_opened","actor":"builder","repo":"shyamsivakumar/mac-ops","ticket":3006,"pr":3006,"head":"cccccccccccccccccccccccccccccccccccccccc","data":{"base":"main"}}
+{"v":1,"ts":1796558520.0,"event":"merged","actor":"land","repo":"shyamsivakumar/mac-ops","ticket":3006,"pr":3006,"head":"cccccccccccccccccccccccccccccccccccccccc","data":{"base":"main","landed_base":"main"}}
+{"v":1,"ts":1796558525.0,"event":"ticket_closed","actor":"land","repo":"shyamsivakumar/mac-ops","ticket":3006,"pr":3006}
+{"v":1,"ts":1796559190.0,"event":"activity_heartbeat","actor":"runner","repo":"shyamsivakumar/mac-ops","ticket":3005,"pr":3005,"head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"fix","thread":"fix-3005-thr","attempt":"fix:shyamsivakumar/mac-ops#3005:bbbbbbb:a1","data":{"progress":"running tests"}}
+{"v":1,"ts":1796559195.0,"event":"runner_health","actor":"m4","data":{"runner":"m4","load":8.5,"cpus":28}}
+{"v":1,"ts":1796559198.0,"event":"main_checked","actor":"land","repo":"shyamsivakumar/mac-ops","data":{"state":"green"}}
+{"v":1,"ts":1796559200.0,"event":"tick_ended","actor":"tick","data":{"ms":150.0,"unknown_kinds":0}}

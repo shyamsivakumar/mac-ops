@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping
+from contextlib import redirect_stderr, redirect_stdout
 import datetime
+import io
 import json
 import os
 from pathlib import Path
 import pwd
 import sys
 import tempfile
+import time
 import unittest
 
-from coordinator.v2 import gate, journal
+from coordinator.v2 import gate, journal, props, score
 
 ROOT = Path(__file__).resolve().parents[1]
 JOURNAL_MOD_PATH = ROOT / "coordinator" / "v2" / "journal.py"
@@ -438,6 +441,277 @@ class V2JournalReplayRealTests(unittest.TestCase):
             self.assertEqual(len(d_st.round_cap_prs), old["round_cap_prs"], f"{day} round_cap mismatch")
             self.assertEqual(len(d_st.stalled_tickets), old["stalled_attempts"], f"{day} stalled mismatch")
             self.assertEqual(d_st.unreadable, old["unreadable_lines"], f"{day} unreadable mismatch")
+
+
+class V2PropsAndScoreTests(unittest.TestCase):
+    def test_props_and_score_hermetic_constraints(self) -> None:
+        for mod_name in ("props.py", "score.py"):
+            src = (ROOT / "coordinator" / "v2" / mod_name).read_text(encoding="utf-8")
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    self.assertNotEqual(node.attr, "home", f"{mod_name} must not read Path.home()")
+                    self.assertNotIn(node.attr, {"write_text", "write_bytes", "unlink", "mkdir", "system", "popen"})
+
+    def test_props_l1_l2_l3_liveness_and_heals(self) -> None:
+        # L1: open ticket with live activity OR valid named wait -> ok; refused/missing owner/expired -> L1 + reschedule
+        ok_stream = [
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=1, data={"labels": ["stage:todo"]}),
+            _ev(101.0, "activity_scheduled", repo=REPO, ticket=1, attempt=f"ticket:{REPO}#1:a1"),
+            _ev(102.0, "activity_started", repo=REPO, ticket=1, thread="t1", attempt=f"ticket:{REPO}#1:a1"),
+            _ev(103.0, "activity_heartbeat", repo=REPO, ticket=1, thread="t1", attempt=f"ticket:{REPO}#1:a1"),
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=2, data={"labels": ["stage:todo"]}),
+            _ev(101.0, "place_wait", repo=REPO, ticket=2, data={"reason": "heavy", "owner": "place", "deadline": 500.0}),
+        ]
+        res_ok = props.check(ok_stream, now=200.0)
+        self.assertTrue(res_ok.ok, res_ok.violations)
+
+        l1_bad = [
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=10, data={"labels": ["stage:todo"]}),
+            _ev(105.0, "start_refused", repo=REPO, ticket=10, data={"reason": "scope_missing"}),
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=11, data={"labels": ["stage:todo"]}),
+            _ev(105.0, "place_wait", repo=REPO, ticket=11, data={"reason": "missing_dl", "owner": "place"}),
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=12, data={"labels": ["stage:todo"]}),
+            _ev(105.0, "place_wait", repo=REPO, ticket=12, data={"reason": "expired", "owner": "place", "deadline": 150.0}),
+        ]
+        res_l1 = props.check(l1_bad, now=200.0)
+        self.assertEqual(res_l1.counts["L1"], 3)
+        self.assertEqual(len(res_l1.heals), 3)
+        self.assertEqual([h["data"]["action"] for h in res_l1.heals], ["reschedule", "reschedule", "reschedule"])
+        self.assertEqual(
+            [v["data"]["signature"] for v in res_l1.by_property("L1")],
+            ["refused_without_wait", "wait_missing_owner_or_deadline", "wait_deadline_expired"],
+        )
+
+        # L2: wait cycle <= 300s is not violated; > 300s triggers L2 + break_cycle by claims.tie_key
+        cyc_stream = [
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=20, data={"labels": ["stage:todo"]}),
+            _ev(100.0, "claim", repo=REPO, ticket=20, data={"claim_id": "c20", "action": "acquire", "owner": f"ticket:{REPO}#20:a1", "files": ["a.py"], "expires_at": 2000.0}),
+            _ev(101.0, "ticket_opened", repo=REPO, ticket=21, data={"labels": ["stage:todo"]}),
+            _ev(101.0, "claim", repo=REPO, ticket=21, data={"claim_id": "c21", "action": "acquire", "owner": f"ticket:{REPO}#21:a1", "files": ["b.py"], "expires_at": 2000.0}),
+            _ev(110.0, "place_wait", repo=REPO, ticket=20, data={"reason": "claim_overlap", "owner": "claims", "deadline": 2000.0, "blocked_by": f"{REPO}#21"}),
+            _ev(120.0, "place_wait", repo=REPO, ticket=21, data={"reason": "claim_overlap", "owner": "claims", "deadline": 2000.0, "blocked_by": f"{REPO}#20"}),
+        ]
+        self.assertEqual(props.check(cyc_stream, now=400.0).counts["L2"], 0)  # 280s <= 300s
+        res_l2 = props.check(cyc_stream, now=500.0)  # 380s > 300s
+        self.assertEqual(res_l2.counts["L2"], 1)
+        self.assertEqual(res_l2.heals[0]["data"]["action"], "break_cycle")
+        self.assertEqual(res_l2.heals[0]["data"]["keep_node"], f"{REPO}#20")
+        self.assertEqual(res_l2.heals[0]["data"]["yield_node"], f"{REPO}#21")
+
+        # L3: missing first heartbeat (>120s), model silence (>600s), tool silence (>3000s), backstop (>8100s)
+        l3_missing_first = [
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=30, data={"labels": ["stage:todo"]}),
+            _ev(101.0, "activity_started", repo=REPO, ticket=30, thread="t30", attempt=f"ticket:{REPO}#30:a1"),
+        ]
+        res_l3a = props.check(l3_missing_first, now=230.0)
+        self.assertEqual(res_l3a.counts["L3"], 1)
+        self.assertEqual(res_l3a.by_property("L3")[0]["data"]["signature"], "missing_first_heartbeat")
+        self.assertEqual(res_l3a.heals[0]["data"]["action"], "reap_activity")
+
+        l3_tool = [
+            _ev(100.0, "ticket_opened", repo=REPO, ticket=31, data={"labels": ["stage:todo"]}),
+            _ev(101.0, "activity_started", repo=REPO, ticket=31, thread="t31", attempt=f"ticket:{REPO}#31:a1"),
+            _ev(150.0, "activity_heartbeat", repo=REPO, ticket=31, thread="t31", attempt=f"ticket:{REPO}#31:a1", data={"tool_in_progress": True}),
+        ]
+        self.assertEqual(props.check(l3_tool, now=1500.0).counts["L3"], 0)
+        res_l3b = props.check(l3_tool, now=3200.0)
+        self.assertEqual(res_l3b.counts["L3"], 1)
+        self.assertEqual(res_l3b.by_property("L3")[0]["data"]["signature"], "tool_heartbeat_timeout")
+
+    def test_props_s1_to_s6_safety_and_dedup_fix_tickets(self) -> None:
+        pass_reply = f"CHECK RECORD: {HEAD_A} unittest | passed\nPROVIDES: PASS {HEAD_A}\nCHECK: PASS {HEAD_A}\nVERDICT: PASS"
+        # S1: independent PASS passes; same-vendor or unreviewed head fails + fix ticket
+        s1_clean = [
+            _ev(100.0, "launched", repo=REPO, pr=1, head=HEAD_A, kind="build", thread="t-b", model="claude-opus-4-6"),
+            _ev(110.0, "gate_verdict", repo=REPO, pr=1, head=HEAD_A, kind="gate", thread="t-g", model="gpt-6.2-astra", data={"verdict": "PASS", "reply": pass_reply}),
+            _ev(120.0, "merged", repo=REPO, pr=1, head=HEAD_A, data={"base": "main", "landed_base": "main"}),
+        ]
+        self.assertEqual(props.check(s1_clean, now=125.0).counts["S1"], 0)
+
+        s1_bad = [
+            _ev(100.0, "launched", repo=REPO, pr=2, head=HEAD_A, kind="build", thread="t-b2", model="claude-opus-4-6"),
+            _ev(110.0, "gate_verdict", repo=REPO, pr=2, head=HEAD_A, kind="gate", thread="t-g2", model="claude-sonnet-4-6", data={"verdict": "PASS", "reply": pass_reply}),
+            _ev(120.0, "merged", repo=REPO, pr=2, head=HEAD_A),
+            _ev(125.0, "merged", repo=REPO, pr=3, head=HEAD_B),
+        ]
+        res_s1 = props.check(s1_bad, now=130.0)
+        self.assertEqual(res_s1.counts["S1"], 2)
+        self.assertEqual(len(res_s1.fix_tickets), 2)
+
+        # S2: overlapping live claims vs released claims
+        s2_bad = [
+            _ev(100.0, "claim", repo=REPO, ticket=40, data={"claim_id": "c40", "action": "acquire", "owner": f"ticket:{REPO}#40:a1", "files": ["coordinator/v2/"], "expires_at": 500.0}),
+            _ev(101.0, "claim", repo=REPO, ticket=41, data={"claim_id": "c41", "action": "acquire", "owner": f"ticket:{REPO}#41:a1", "files": ["coordinator/v2/props.py"], "expires_at": 500.0}),
+            _ev(102.0, "claim", repo=REPO, ticket=42, data={"claim_id": "c42", "action": "acquire", "owner": f"ticket:{REPO}#42:a1", "files": ["coordinator/v2/score.py"], "expires_at": 500.0}),
+        ]
+        res_s2 = props.check(s2_bad, now=200.0)
+        self.assertEqual(res_s2.counts["S2"], 2)  # c40<>c41 and c40<>c42
+        # Deduplicated to 1 fix ticket per (property="S2", signature)
+        self.assertEqual(len([f for f in res_s2.fix_tickets if f["data"]["property"] == "S2"]), 1)
+
+        # S3: concurrent live attempts on same logical activity
+        s3_bad = [
+            _ev(100.0, "activity_started", repo=REPO, pr=50, head=HEAD_A, kind="gate", thread="t50a", attempt=f"gate:{REPO}#50:{HEAD_A[:7]}:a1"),
+            _ev(105.0, "activity_started", repo=REPO, pr=50, head=HEAD_A, kind="gate", thread="t50b", attempt=f"gate:{REPO}#50:{HEAD_A[:7]}:a2"),
+        ]
+        res_s3 = props.check(s3_bad, now=110.0)
+        self.assertEqual(res_s3.counts["S3"], 1)
+
+        # S4: request ID reuse vs valid resend
+        s4_valid_resend = [
+            _ev(100.0, "activity_started", repo=REPO, pr=60, head=HEAD_A, kind="gate", thread="t60", attempt=f"gate:{REPO}#60:{HEAD_A[:7]}:a1", data={"clientRequestId": f"gate:{REPO}#60:{HEAD_A[:7]}:a1"}),
+            _ev(105.0, "resend", repo=REPO, pr=60, head=HEAD_A, kind="gate", thread="t60", attempt=f"gate:{REPO}#60:{HEAD_A[:7]}:a1", data={"clientRequestId": f"gate:{REPO}#60:{HEAD_A[:7]}:a1"}),
+            _ev(110.0, "activity_ended", repo=REPO, pr=60, head=HEAD_A, kind="gate", thread="t60", attempt=f"gate:{REPO}#60:{HEAD_A[:7]}:a1", data={"outcome": "ok"}),
+        ]
+        self.assertEqual(props.check(s4_valid_resend, now=120.0).counts["S4"], 0)
+
+        s4_reuse = [
+            _ev(100.0, "launched", repo=REPO, pr=61, head=HEAD_A, kind="gate", thread="t61a", attempt=f"gate:{REPO}#61:{HEAD_A[:7]}", data={"clientRequestId": f"gate:{REPO}#61:{HEAD_A[:7]}"}),
+            _ev(105.0, "attempt_ended", repo=REPO, pr=61, head=HEAD_A, kind="gate", thread="t61a", attempt=f"gate:{REPO}#61:{HEAD_A[:7]}", data={"status": "timed_out"}),
+            _ev(110.0, "launched", repo=REPO, pr=61, head=HEAD_A, kind="gate", thread="t61b", attempt=f"gate:{REPO}#61:{HEAD_A[:7]}", data={"clientRequestId": f"gate:{REPO}#61:{HEAD_A[:7]}"}),
+        ]
+        res_s4 = props.check(s4_reuse, now=120.0)
+        self.assertEqual(res_s4.counts["S4"], 1)
+
+        # S5: zero-witness PASS
+        zw_reply = f"CHECK RECORD: {HEAD_A} replay | 0 matched cases\nPROVIDES: PASS {HEAD_A}\nCHECK: PASS {HEAD_A}\nVERDICT: PASS"
+        s5_bad = [
+            _ev(100.0, "gate_verdict", repo=REPO, pr=70, head=HEAD_A, kind="gate", model="gpt-6.2-astra", data={"verdict": "PASS", "reply": zw_reply}),
+            _ev(101.0, "gate_verdict", repo=REPO, pr=71, head=HEAD_B, kind="gate", model="gpt-6.2-astra", data={"verdict": "PASS", "matched_cases": 0}),
+        ]
+        res_s5 = props.check(s5_bad, now=110.0)
+        self.assertEqual(res_s5.counts["S5"], 2)
+
+        # S6: non-irreversible category & duplicate raise
+        s6_bad = [
+            _ev(100.0, "alarm_raised", repo=REPO, ticket=80, data={"alarm": "stuck-80", "category": "operational"}),
+            _ev(101.0, "decision_raised", repo=REPO, ticket=81, item="dec-81", data={"subject": "dec-81", "category": "spend", "title": "Approve spend?"}),
+            _ev(102.0, "decision_raised", repo=REPO, ticket=81, item="dec-81", data={"subject": "dec-81", "category": "spend", "title": "Approve spend?"}),
+        ]
+        res_s6 = props.check(s6_bad, now=110.0)
+        self.assertEqual(res_s6.counts["S6"], 2)
+        sigs_s6 = [v["data"]["signature"] for v in res_s6.by_property("S6")]
+        self.assertEqual(sigs_s6, ["non_irreversible_alarm", "raised_multiple_times"])
+
+        # Existing open fix_ticket_opened suppresses duplicate emission
+        res_dedup = props.check(
+            s6_bad + [_ev(103.0, "fix_ticket_opened", repo=REPO, ticket=81, data={"property": "S6", "signature": "raised_multiple_times"})],
+            now=110.0,
+        )
+        emitted_s6_sigs = [f["data"]["signature"] for f in res_dedup.fix_tickets if f["data"]["property"] == "S6"]
+        self.assertEqual(emitted_s6_sigs, ["non_irreversible_alarm"])
+
+    def test_liveness_props_scenario_and_cli_smoke(self) -> None:
+        sc_dir = ROOT / "coordinator" / "replay" / "scenarios" / "liveness-props"
+        jpath = sc_dir / "journal.jsonl"
+        stream = journal.read(jpath)
+        self.assertEqual(stream.unknown, ())
+        res = props.check(stream)
+        self.assertEqual(res.counts, {"L1": 1, "L2": 1, "L3": 1, "S1": 1, "S2": 0, "S3": 0, "S4": 0, "S5": 0, "S6": 0})
+        self.assertEqual(len(res.heals), 3)
+        self.assertEqual(len(res.fix_tickets), 1)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = props.main([str(jpath), "--json"])
+        self.assertEqual(rc, 0)
+        cli_out = json.loads(buf.getvalue())
+        self.assertEqual(cli_out["counts"], res.counts)
+
+        # Missing file exits non-zero cleanly
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            self.assertEqual(props.main([str(sc_dir / "missing.jsonl")]), 1)
+
+    def test_score_missing_evidence_unknown_and_aplus_pass_fail(self) -> None:
+        # Empty day -> every metric must be "unknown", NEVER 0
+        empty_card = score.score_day([], "2026-12-06")
+        for name in score.METRIC_ORDER:
+            self.assertEqual(empty_card.metrics[name], score.UNKNOWN, f"{name} must be unknown on empty day")
+        aplus_empty = score.assert_aplus(empty_card)
+        self.assertFalse(aplus_empty.ok)
+        self.assertEqual(aplus_empty.failed_rows, tuple(range(1, 13)))
+
+        # Build a clean A++ day (2026-12-06) meeting all 12 targets
+        sod, _ = _utc_bounds("2026-12-06")
+        aplus_events: list[dict[str, object]] = []
+        pass_reply = f"CHECK RECORD: {HEAD_A} unittest | passed\nPROVIDES: PASS {HEAD_A}\nCHECK: PASS {HEAD_A}\nVERDICT: PASS"
+        for idx in range(1, 151):
+            t0 = sod + idx * 100.0
+            aplus_events.append(_ev(t0, "ticket_opened", repo=REPO, ticket=idx, data={"labels": ["stage:todo"]}))
+            aplus_events.append(_ev(t0 + 1.0, "ticket_started", repo=REPO, ticket=idx, attempt=1))
+            aplus_events.append(_ev(t0 + 2.0, "launched", repo=REPO, ticket=idx, pr=idx, head=HEAD_A, kind="build", thread=f"tb-{idx}", model="claude-opus-4-6", attempt=f"ticket:{REPO}#{idx}:a1"))
+            aplus_events.append(_ev(t0 + 10.0, "gate_verdict", repo=REPO, ticket=idx, pr=idx, head=HEAD_A, kind="gate", thread=f"tg-{idx}", model="gpt-6.2-astra", data={"verdict": "PASS", "reply": pass_reply}))
+            aplus_events.append(_ev(t0 + 300.0, "merged", repo=REPO, ticket=idx, pr=idx, head=HEAD_A, data={"base": "main", "landed_base": "main"}))
+            aplus_events.append(_ev(t0 + 301.0, "ticket_closed", repo=REPO, ticket=idx, pr=idx))
+        aplus_events.extend(
+            [
+                _ev(sod + 50.0, "decision_raised", repo=REPO, item="d-1", data={"subject": "d-1", "category": "spend", "title": "Approve?"}),
+                _ev(sod + 60.0, "decision_answered", item="d-1", data={"subject": "d-1", "answer": "yes", "by": "shyam"}),
+                _ev(sod + 200.0, "main_checked", repo=REPO, data={"state": "green"}),
+                _ev(sod + 210.0, "observed", data={"live_read_tests": 0}),
+                _ev(sod + 211.0, "activity_scheduled", attempt="act:1", data={"observed_ts": sod + 210.0}),
+                _ev(sod + 212.0, "activity_ended", attempt="act:1", data={"outcome": "ok"}),
+                _ev(sod + 215.0, "tick_ended", data={"ms": 420.0, "unknown_kinds": 0}),
+                _ev(sod + 220.0, "runner_health", data={"runner": "m4", "load": 14.0}),
+                _ev(sod + 225.0, "placed", attempt="act:1", data={"runner": "m1", "needs": ["ios_sim"]}),
+                _ev(sod + 300.0, "property_violated", repo=REPO, ticket=999, data={"property": "L1", "subject": f"{REPO}#999", "signature": "no_activity_or_wait"}),
+                _ev(sod + 420.0, "property_healed", repo=REPO, ticket=999, data={"property": "L1", "subject": f"{REPO}#999", "signature": "no_activity_or_wait", "action": "reschedule"}),
+            ]
+        )
+
+        card_ok = score.score_day(aplus_events, "2026-12-06", lines={"runtime": 4200, "old": 0}, live_read_tests=0)
+        self.assertEqual(card_ok.metrics["human_relays_per_day"], 0)
+        self.assertEqual(card_ok.metrics["red_main_per_day"], 0)
+        self.assertEqual(card_ok.metrics["stuck_states"], {"open_count": 0, "max_age_s": 0.0})
+        self.assertEqual(card_ok.metrics["request_id_reuse"], 0)
+        self.assertEqual(card_ok.metrics["ticket_to_merge"], {"median_s": 299.0, "p90_s": 299.0, "n": 150})
+        self.assertEqual(card_ok.metrics["tick_p95_ms"], 420.0)
+        self.assertEqual(card_ok.metrics["harness_lines"], 4200)
+        self.assertEqual(card_ok.metrics["tests_reading_live_state"], 0)
+        self.assertEqual(card_ok.metrics["load_induced_failures"], 0)
+        self.assertEqual(card_ok.metrics["vacuous_proofs_merged"], 0)
+        self.assertEqual(card_ok.metrics["auto_handled_share"], 1.0)
+        self.assertEqual(card_ok.metrics["merges_per_day"], 150)
+        self.assertEqual(card_ok.event["event"], "scorecard_day")
+        self.assertTrue(score.assert_aplus(card_ok).ok, score.assert_aplus(card_ok).failures)
+
+        # Verify CLI --assert-aplus exit 0 on passing journal and exit 1 on failing journal
+        with tempfile.TemporaryDirectory() as td:
+            p_ok = Path(td) / "ok.jsonl"
+            p_ok.write_text("".join(journal.serialize(e) for e in aplus_events), encoding="utf-8")
+            out_ok = io.StringIO()
+            with redirect_stdout(out_ok):
+                rc_ok = score.main(["--day", "2026-12-06", "--journal", str(p_ok), "--lines", "4200", "--live-read-tests", "0", "--assert-aplus", "--json"])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(out_ok.getvalue())["aplus"]["ok"])
+
+            p_bad = ROOT / "coordinator" / "replay" / "scenarios" / "liveness-props" / "journal.jsonl"
+            out_bad = io.StringIO()
+            with redirect_stdout(out_bad):
+                rc_bad = score.main(["--day", "2026-12-06", "--journal", str(p_bad), "--assert-aplus", "--json"])
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(json.loads(out_bad.getvalue())["aplus"]["ok"])
+
+    def test_props_and_score_scale_latency(self) -> None:
+        sod, _ = _utc_bounds("2026-12-06")
+        pass_reply = f"CHECK RECORD: {HEAD_A} unittest | passed\nPROVIDES: PASS {HEAD_A}\nCHECK: PASS {HEAD_A}\nVERDICT: PASS"
+        rows: list[dict[str, object]] = []
+        for idx in range(1, 501):
+            t0 = sod + idx * 10.0
+            rows.append(_ev(t0, "ticket_opened", repo=REPO, ticket=idx, data={"labels": ["stage:todo"]}))
+            rows.append(_ev(t0 + 1.0, "ticket_started", repo=REPO, ticket=idx, attempt=1))
+            rows.append(_ev(t0 + 2.0, "gate_verdict", repo=REPO, ticket=idx, pr=idx, head=HEAD_A, kind="gate", model="gpt-6.2-astra", data={"verdict": "PASS", "reply": pass_reply}))
+            rows.append(_ev(t0 + 3.0, "merged", repo=REPO, ticket=idx, pr=idx, head=HEAD_A))
+            rows.append(_ev(t0 + 4.0, "ticket_closed", repo=REPO, ticket=idx, pr=idx))
+        t_start = time.monotonic()
+        pres = props.check(rows, now=sod + 6000.0)
+        sc = score.score_day(rows, "2026-12-06", lines=4000, live_read_tests=0)
+        elapsed = time.monotonic() - t_start
+        self.assertTrue(pres.ok)
+        self.assertEqual(sc.metrics["merges_per_day"], 500)
+        self.assertLess(elapsed, 2.0)
 
 
 if __name__ == "__main__":
