@@ -15,6 +15,7 @@ import urllib.parse
 
 _SHA_RE, _HEX64_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$")
 _VIEWPORT_RE = re.compile(r"^([1-9]\d*)x([1-9]\d*)$")
+_CHROME_EXECUTABLE = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
 def is_valid_image_bytes(data: bytes) -> bool:
@@ -119,6 +120,26 @@ def _parse_viewports(viewports: Iterable[str]) -> list[tuple[int, int]]:
     return parsed
 
 
+def _launch_chromium(pw: Any, playwright_error: type[Exception], channel: str | None) -> Any:
+    if channel is not None:
+        try:
+            return pw.chromium.launch(headless=True, channel=channel)
+        except (playwright_error, OSError) as exc:
+            raise RuntimeError(f"chromium launch unavailable: {exc}") from exc
+    try:
+        return pw.chromium.launch(headless=True)
+    except (playwright_error, OSError):
+        try:
+            return pw.chromium.launch(headless=True, channel="chrome")
+        except (playwright_error, OSError) as exc:
+            if Path(_CHROME_EXECUTABLE).is_file():
+                try:
+                    return pw.chromium.launch(headless=True, executable_path=_CHROME_EXECUTABLE)
+                except (playwright_error, OSError) as exe_exc:
+                    raise RuntimeError(f"chromium launch unavailable: {exe_exc}") from exe_exc
+            raise RuntimeError(f"chromium launch unavailable: {exc}") from exc
+
+
 def capture_screenshots(
     ui_dir: str | Path,
     *,
@@ -128,6 +149,7 @@ def capture_screenshots(
     viewports: Iterable[str] = ("1280x800", "390x844"),
     route: str = "/",
     wait_ms: int = 250,
+    channel: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(ui_dir, (str, Path)) or (isinstance(ui_dir, str) and not ui_dir.strip()):
         raise ValueError("invalid ui_dir")
@@ -144,6 +166,8 @@ def capture_screenshots(
         raise ValueError("invalid route")
     if not isinstance(wait_ms, int) or isinstance(wait_ms, bool) or wait_ms < 0:
         raise ValueError("invalid wait_ms")
+    if channel is not None and (not isinstance(channel, str) or not channel.strip()):
+        raise ValueError("invalid channel")
     parsed_vps = _parse_viewports(viewports)
     root = Path(ui_dir).resolve()
     if root.exists() and not root.is_dir():
@@ -158,10 +182,7 @@ def capture_screenshots(
     page_errors: list[str] = []
     entries: list[tuple[str, str, str]] = []
     with sync_playwright() as pw:
-        try:
-            browser = pw.chromium.launch(headless=True)
-        except (PlaywrightError, OSError) as exc:
-            raise RuntimeError(f"chromium launch unavailable: {exc}") from exc
+        browser = _launch_chromium(pw, PlaywrightError, channel)
         try:
             for w, h in parsed_vps:
                 context = browser.new_context(viewport={"width": w, "height": h})
@@ -209,13 +230,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     cap.add_argument("--viewports", default="1280x800,390x844")
     cap.add_argument("--route", default="/")
     cap.add_argument("--wait-ms", type=int, default=250)
+    cap.add_argument("--channel", default=None)
     args = p.parse_args(argv)
     if args.cmd == "capture":
         try:
             vps = [v.strip() for v in args.viewports.split(",")] if args.viewports.strip() else []
             manifest = capture_screenshots(
                 args.dir, url=args.url, repo=args.repo, head=args.head,
-                viewports=vps, route=args.route, wait_ms=args.wait_ms,
+                viewports=vps, route=args.route, wait_ms=args.wait_ms, channel=args.channel,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"UI_EVIDENCE: FAIL {str(exc).splitlines()[0]}", file=sys.stderr); return 1
