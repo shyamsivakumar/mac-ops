@@ -321,7 +321,7 @@ PATHS = {"shyamsivakumar/mac-ops": "mac-ops", "shyamsivakumar/strategy-replay-wo
          "shyamsivakumar/tunerise": "tunerise", "shyamsivakumar/openscan": "openscan", "shyamsivakumar/CineJar": "CineJar",
          "digitized/Concerning": "concerning", "shyamsivakumar/sams-llm-wiki": "llmwiki",
          "shyamsivakumar/scripture-scroll": "scripture-scroll", "shyamsivakumar/scrapers": "scrapers",
-         "shyamsivakumar/recoup": "recoup", "shyamsivakumar/alpha-agent": "alpha-trader"}
+         "shyamsivakumar/recoup": "recoup"}
 MERGE_WAIT_PASSES = 5
 # The calls left in reserve before an optional read is skipped. The lane
 # driver, gatekeep and the overnight shift share this one floor.
@@ -916,8 +916,6 @@ def check_step(repo, proof_path):
                 f"commit the proof file `{proof_path}` it writes")
     if repo == SRW_REPO:
         return "rely on srw/agent-check (do not run scripts/check.sh)"
-    if repo == "shyamsivakumar/alpha-agent":
-        return "run the repo's full local check (`timeout 900 bash scripts/check.sh`)"
     return "run the repo's full local check (up to `timeout 900`)"
 
 
