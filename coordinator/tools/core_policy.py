@@ -860,10 +860,18 @@ def _proof_section(state: str, text: str | None, path: str | None) -> str:
     if state == PROOF_UNREADABLE:
         return f"Proof file `{path}` could not be read ({text}). That is a failed read, not a confirmed absence: say so in one line, and treat the checks as unproven."
     return f"Proof file: this pull request carries none at `{path}`. Say so in one line; a missing proof file alone does not block."
+def ui_visual_required(settings: Mapping[str, Any] | None, *, task_type: str | None = None,
+                       labels: Iterable[str] | None = None) -> bool:
+    if not (isinstance(settings, Mapping) and settings.get("uiVisualGate")):
+        return False
+    if isinstance(task_type, str) and task_type.strip().lower() == "ui":
+        return True
+    return any(isinstance(lbl, str) and lbl.strip().lower() == "type:ui" for lbl in (labels or ()))
 def build_gate_brief(settings: Mapping[str, Any], repo: str, issue: int | str | None, number: int | str, head: str, publisher: Any,
                      base: str = "main", fast_forward_main: bool = True, ascend_override: bool | None = None, proof: str | None = None,
                      proof_path: str | None = None, proof_state: str | None = None, prompt: bool = False, json_verdict: bool = False,
                      partial: bool | None = None, sizes: str | None = None, manual: bool = False, acceptance: Iterable[str] | None = None,
+                     ui_visual: bool = False,
                      *, merge_repos: Collection[str] = (), personal_owner: str = PERSONAL_OWNER, ascend_parts: Iterable[str] = ASCEND_PARTS,
                      answer_format: str = ANSWER_FORMAT, gate_bar: str = GATE_BAR, proof_section: Callable[[str, str | None, str | None], str] | None = None,
                      proof_missing: str = PROOF_MISSING) -> str:
@@ -895,7 +903,8 @@ def build_gate_brief(settings: Mapping[str, Any], repo: str, issue: int | str | 
     if writes_tests:
         prefix += "\n\nAdd a `Failing test:` line to every Major finding with the path and exact command. Use one new `tests/test_*.py` module with an assertion that fails on the reviewed head. Use `python3 -m unittest tests.test_name` with the module name matching the file. Keep the test self-contained and use fixtures or mocks for subprocesses, host files and network calls. In the JSON finding, set `failing_test` to an object with `path`, `content` and `command` strings. Put the file content only in that JSON field. When you cannot write one, say `Failing test: none (<why>)` and use `none (<why>)` as the JSON field. The harness runs the test. Keep the severity even when there is no test."
     acceptance_ask = "" if issue is None else ("\n" + ACCEPTANCE_ASK.format(head=head) + (PARTIAL_MARKER_ASK if partial is False else "") + " " + ("The ticket's Acceptance items:\n" + "\n".join(f"{n}. {item}" for n, item in enumerate(acceptance, 1)) if acceptance else "Number the items in the order the ticket lists them."))
-    tail = f"{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}\nTask: {task}\nRead the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.\n{check}\n{proof_text}\nReconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.\n{manual_gate_ending() if mode == 'manual' else merge + fast_forward + close} {provides_ask}{acceptance_ask}"
+    ui_ask = "" if not ui_visual else f"\nUI visual gate: run `python3 scripts/ui_evidence.py verify --dir evidence/{label}/ui --head {head} --repo {repo}`, inspect the rendered screenshots visually, and include exact-head `UI_VISUAL: PASS {head}` before CHECK and VERDICT (or `UI_VISUAL: FAIL {head}` with `VERDICT: FAIL` and structured findings if visual defects exist or evidence is missing/tampered)."
+    tail = f"{label} review and merge{PROMPT_SCOPE if prompt else ''} · #{number} {head}\nTask: {task}\nRead the {source} and diff only: `git fetch origin && git diff origin/{base}...{head}`.\n{check}\n{proof_text}{ui_ask}\nReconfirm the PR head is {head}; otherwise CHECK: FAIL. End `CHECK: PASS {head}` or `CHECK: FAIL {head}`, then exactly `VERDICT: PASS` or `VERDICT: FAIL`, as plain text with no markdown and no sentence after them.\n{manual_gate_ending() if mode == 'manual' else merge + fast_forward + close} {provides_ask}{acceptance_ask}"
     return prefix + "\n\n" + ("Merge owner: trusted launcher\n" if mode == "reviewer" else "") + tail
 
 FINDING_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -905,7 +914,7 @@ FINDING_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 FINDING = re.compile(r"^\s*(?:[-*>] +|\d+[.)] +)?(?:#{1,6} +)?\**\[?(critical|major|minor)\b"
                      r"(?:\]|\*+|[ \t]*(?:\d+[.:)]|[:.,—–·-]|(?=\()))[ \t]*\**[ \t]*", re.I | re.M)
-END = re.compile(r"\n[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|VERDICT):|```json\b)", re.I)
+END = re.compile(r"\n[ \t]*(?:#{1,6} |(?:CHECK|PROVIDES|UI_VISUAL|VERDICT):|```json\b)", re.I)
 LOCATION, LINK = re.compile(r"[\w./-]+:\d+(?::\d+)?(?:[,–-]\d+)*"), re.compile(r"\[([^\]\n]+)\]\(([^)\n]+)\)")
 FINDING_PATH = re.compile(
     r"(?<![\w./:@-])(?:[.~]?/)?(?:(?:[\w.-]+/){2,}[\w-]+|"

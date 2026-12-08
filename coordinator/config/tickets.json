@@ -5,6 +5,7 @@
   "repos": {
     "shyamsivakumar/strategy-replay-workbench": {
       "key": "SRW",
+      "uiVisualGate": true,
       "projectId": "mcp:a187512a-ba4d-430a-826c-e305adc8f72e"
     },
     "shyamsivakumar/mac-ops": {
@@ -29,6 +30,7 @@
     },
     "shyamsivakumar/scripture-scroll": {
       "platform": "ios",
+      "uiVisualGate": true,
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/scripture-scroll",
       "key": "STS",
@@ -37,6 +39,7 @@
     },
     "shyamsivakumar/CineJar": {
       "platform": "ios",
+      "uiVisualGate": true,
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/CineJar",
       "key": "JAR",
@@ -49,6 +52,7 @@
     },
     "shyamsivakumar/openscan": {
       "platform": "ios",
+      "uiVisualGate": true,
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/openscan",
       "key": "OPN",
@@ -57,6 +61,7 @@
     },
     "shyamsivakumar/recoup": {
       "platform": "ios",
+      "uiVisualGate": true,
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/recoup",
       "key": "RCP",
@@ -65,6 +70,7 @@
     },
     "shyamsivakumar/catalouge": {
       "platform": "ios",
+      "uiVisualGate": true,
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/catalouge",
       "key": "CTL",
@@ -73,6 +79,7 @@
     },
     "shyamsivakumar/tunerise": {
       "platform": "ios",
+      "uiVisualGate": true,
       "ampRunner": "m1",
       "ampRunnerDir": "/Users/shyamsivakumar/Code/tunerise",
       "key": "TNR",

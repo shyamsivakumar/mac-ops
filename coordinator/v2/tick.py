@@ -853,6 +853,12 @@ def _run_tick_locked(
         if runner_port.is_send_request(req):
             return session_runners.get(str(req.thread_id), runner_port.DEFAULT_RUNNER) if req.thread_id else runner_port.DEFAULT_RUNNER
         return runner_port.runner_for_selection(eff_models, req.model_selection, kind=req.kind, task_type=req.task_type)
+    def _ui_visual_for_pr(repo: str, pv: journal.PRView) -> bool:
+        rcfg = repos_cfg.get(repo) if isinstance(repos_cfg, Mapping) else None
+        if not (isinstance(rcfg, Mapping) and rcfg.get("uiVisualGate")) or pv.ticket is None:
+            return False
+        tv = jstate.tickets.get((repo, pv.ticket))
+        return tv is not None and any(isinstance(lbl, str) and lbl.strip().lower() == "type:ui" for lbl in tv.labels)
     slice_for_pr = _build_pr_index(stream)
 
     # Tier 2: claims, route
@@ -883,7 +889,7 @@ def _run_tick_locked(
         if not pv.head: continue
         sub, orig_idxs = slice_for_pr(repo, pr_num)
         pr_slices[(repo, pr_num)] = (sub, orig_idxs)
-        gd = gate.decide(sub, repo, pr_num, pv.head, base=pv.base)
+        gd = gate.decide(sub, repo, pr_num, pv.head, base=pv.base, ui_visual=_ui_visual_for_pr(repo, pv))
         gate_decs[(repo, pr_num)] = gd
         pr_unk.extend(_remap_unknowns(gd.unknown, orig_idxs, stream))
 
@@ -893,7 +899,7 @@ def _run_tick_locked(
     for (repo, pr_num), pv in sorted(jstate.open_prs.items()):
         if not pv.head: continue
         sub, orig_idxs = pr_slices[(repo, pr_num)]
-        fd = fix.decide(sub, {"repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base})
+        fd = fix.decide(sub, {"repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base}, ui_visual=_ui_visual_for_pr(repo, pv))
         fix_decs[(repo, pr_num)] = fd
         pr_unk.extend(_remap_unknowns(fd.unknown, orig_idxs, stream))
 
@@ -904,7 +910,8 @@ def _run_tick_locked(
     for (repo, pr_num), pv in sorted(jstate.open_prs.items()):
         if not pv.head: continue
         (sub, orig_idxs), gd, fd = pr_slices[(repo, pr_num)], gate_decs[(repo, pr_num)], fix_decs[(repo, pr_num)]
-        ld = land.decide(sub, repo, pr_num, head=pv.head, base=pv.base)
+        is_ui = _ui_visual_for_pr(repo, pv)
+        ld = land.decide(sub, repo, pr_num, head=pv.head, base=pv.base, ui_visual=is_ui)
         pr_unk.extend(_remap_unknowns(ld.unknown, orig_idxs, stream))
         if ld.action == "wait" and ld.reason == "merge_in_flight" and pv.merge_intent:
             retry_ok = gd.verdict == "PASS" or (gd.verdict == "FAIL" and repo == "shyamsivakumar/mac-ops" and (ld.ticket or pv.ticket) is not None)
@@ -925,8 +932,9 @@ def _run_tick_locked(
                                   MappingProxyType({"event": {"event": "merge_held", "repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "data": {"reason": ld.reason}}})))
         elif gd.verdict == "none" and not pv.held_reason and (repo, pr_num) not in live_prs:
             rd, att_id = route.pick(route_state, {"kind": "gate", "now": eff_now}), f"gate:{repo}#{pr_num}:{pv.head}"
+            ui_note = f" Verify UI screenshots via scripts/ui_evidence.py and end with UI_VISUAL: PASS {pv.head}." if is_ui else ""
             gen_wants.append({"kind": "gate", "taskType": "review", "repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base or "main",
-                              "clientRequestId": att_id, "title": f"Gate {repo}#{pr_num}", "brief": f"Gate review {repo}#{pr_num} head {pv.head} against {pv.base or 'main'}.",
+                              "clientRequestId": att_id, "title": f"Gate {repo}#{pr_num}", "brief": f"Gate review {repo}#{pr_num} head {pv.head} against {pv.base or 'main'}.{ui_note}",
                               "priority": 3, **({"preferred": rd.entry_id} if not rd.fallback and rd.entry_id else {})})
             want_extras[att_id] = {"base": pv.base or "main"}
         if fd.action == "give-up" and fd.head and ld.action != "merge":

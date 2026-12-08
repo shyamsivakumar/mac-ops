@@ -18,7 +18,8 @@ import tempfile
 import unittest
 import zlib
 
-from coordinator.v2 import gate
+from coordinator.v2 import gate, tick
+from coordinator.tools import core_policy
 from scripts import ui_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -753,6 +754,54 @@ class V2UiVisualGateTests(unittest.TestCase):
                                       capture_output=True, text=True, check=False)
             self.assertEqual(ver_fail.returncode, 1)
             self.assertIn("UI_EVIDENCE: FAIL", ver_fail.stderr)
+
+    def test_ui_visual_gate_enabled_for_ui_repos_and_tick(self) -> None:
+        cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text(encoding="utf-8"))
+        ui_repos = (
+            "shyamsivakumar/strategy-replay-workbench",
+            "shyamsivakumar/scripture-scroll",
+            "shyamsivakumar/CineJar",
+            "shyamsivakumar/openscan",
+            "shyamsivakumar/recoup",
+            "shyamsivakumar/catalouge",
+            "shyamsivakumar/tunerise",
+        )
+        for repo in ui_repos:
+            self.assertTrue(cfg["repos"][repo].get("uiVisualGate"), f"expected uiVisualGate on {repo}")
+        self.assertFalse(cfg["repos"]["shyamsivakumar/mac-ops"].get("uiVisualGate"))
+
+        srw = "shyamsivakumar/strategy-replay-workbench"
+        srw_cfg = cfg["repos"][srw]
+        self.assertTrue(core_policy.ui_visual_required(srw_cfg, labels=["type:ui"]))
+        self.assertFalse(core_policy.ui_visual_required(srw_cfg, labels=["type:standard"]))
+        self.assertFalse(core_policy.ui_visual_required(cfg["repos"]["shyamsivakumar/mac-ops"], labels=["type:ui"]))
+        brief = core_policy.build_gate_brief(srw_cfg, srw, 42, 99, HEAD_A, True, ui_visual=True)
+        self.assertIn("scripts/ui_evidence.py verify", brief)
+        self.assertIn(f"UI_VISUAL: PASS {HEAD_A}", brief)
+
+        def run_with_events(rows: list[dict]) -> tick.TickResult:
+            with tempfile.TemporaryDirectory() as tmp:
+                jfile = Path(tmp) / "events.jsonl"
+                jfile.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                return tick.run_tick(jfile, dry_run=True, now=200.0, config=cfg, fetch_current=False)
+
+        base_ui = [
+            {"ts": 100.0, "event": "ticket_opened", "repo": srw, "ticket": 10, "data": {"labels": ["type:ui"]}},
+            {"ts": 105.0, "event": "pr_opened", "repo": srw, "pr": 20, "head": HEAD_A, "ticket": 10, "data": {"base": "main"}},
+        ]
+        no_uiv = run_with_events([*base_ui, {"ts": 110.0, "event": "gate_verdict", "repo": srw, "pr": 20, "head": HEAD_A, "thread": "T-g1", "data": {"reply": _pass_reply(HEAD_A), "base": "main"}}])
+        self.assertFalse(any(a.kind == "gh_merge" for a in no_uiv.actions))
+        self.assertTrue(any(a.kind == "t3_launch" and f"UI_VISUAL: PASS {HEAD_A}" in a.payload["req"].brief for a in no_uiv.actions))
+
+        with_uiv = run_with_events([*base_ui, {"ts": 110.0, "event": "gate_verdict", "repo": srw, "pr": 20, "head": HEAD_A, "thread": "T-g1", "data": {"reply": f"UI_VISUAL: PASS {HEAD_A}\n{_pass_reply(HEAD_A)}", "base": "main"}}])
+        self.assertTrue(any(a.kind == "gh_merge" and a.target == f"{srw}#20" for a in with_uiv.actions))
+
+        std_ok = run_with_events([
+            {"ts": 100.0, "event": "ticket_opened", "repo": srw, "ticket": 11, "data": {"labels": ["type:standard"]}},
+            {"ts": 105.0, "event": "pr_opened", "repo": srw, "pr": 21, "head": HEAD_A, "ticket": 11, "data": {"base": "main"}},
+            {"ts": 110.0, "event": "gate_verdict", "repo": srw, "pr": 21, "head": HEAD_A, "thread": "T-g2", "data": {"reply": _pass_reply(HEAD_A), "base": "main"}},
+        ])
+        self.assertTrue(any(a.kind == "gh_merge" and a.target == f"{srw}#21" for a in std_ok.actions))
 
 
 if __name__ == "__main__":

@@ -163,7 +163,7 @@ def _format_brief(repo: str, pr_num: int, head: str, rounds: int, cap: int, reas
     return header + "\n\n" + body[-BRIEF_LIMIT:]
 
 
-def decide(state: Any, pr: Any) -> Decision:
+def decide(state: Any, pr: Any, *, ui_visual: bool = False) -> Decision:
     events, meta, state_ok = _extract_events(state)
     if not state_ok: return Decision("wait", "invalid_state", None, None, 0, (), ())
     target = _parse_pr(pr)
@@ -225,7 +225,7 @@ def decide(state: Any, pr: Any) -> Decision:
         elif ev in _VERDICT_EVS and kind != "prereview" and r_head:
             reply = next((d[f] for f in ("reply", "text", "lines") if f in d and isinstance(d[f], str)), None)
             decl, fail_cls = d.get("verdict"), _s(d.get("class"))
-            parsed = gate.parse_reply(reply, r_head) if reply is not None else None
+            parsed = gate.parse_reply(reply, r_head, ui_visual=ui_visual) if reply is not None else None
             if parsed == "FAIL" or (decl == "FAIL" and parsed != "PASS" and fail_cls != "minor_only"): failed_heads.add(r_head)
             head_verdict[r_head] = (reply, fail_cls)
         elif ev in ("fix", "fix_sent", "fix_resent") and r_head:
@@ -239,7 +239,7 @@ def decide(state: Any, pr: Any) -> Decision:
     if head is None: return Decision("wait", "no_head", None, None, max(len(failed_heads), round_cap_floor), (), tuple(unk))
 
     gate_dec = gate.decide(safe_events, repo, pr_num, head, base=target.get("base"),
-                           builder_thread=target.get("builder_thread"), builder_models=target.get("builder_models", ()))
+                           builder_thread=target.get("builder_thread"), builder_models=target.get("builder_models", ()), ui_visual=ui_visual)
     seen_idx = {u["index"] for u in unk}
     for u in gate_dec.unknown:
         oi = safe_idx_map[u["index"]] if isinstance(u.get("index"), int) and 0 <= u["index"] < len(safe_idx_map) else u.get("index")

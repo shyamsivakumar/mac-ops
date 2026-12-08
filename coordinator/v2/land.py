@@ -66,7 +66,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     return (g_ev, d, g_err) if g_err is not None else (ev, d, None)
 
 def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None,
-           base: str | None = None, pr_body: str | None = None, loose: bool | None = None) -> Decision:
+           base: str | None = None, pr_body: str | None = None, loose: bool | None = None, ui_visual: bool = False) -> Decision:
     if not _s(repo) or _pos_int(pr) is None or (head is not None and not _s(head)): return Decision("wait", "invalid_args", None, None, ())
     rows = list(events)
     unk: list[dict[str, Any]] = []
@@ -88,7 +88,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
                 if m and int(m.group(2)) == r_pr: pr_tickets[r_pr] = int(m.group(1))
             if r_pr is not None and r_head and is_rev:
                 rtxt = _reply_text(d)
-                pv = gate.parse_reply(rtxt, r_head) if rtxt is not None else None
+                pv = gate.parse_reply(rtxt, r_head, ui_visual=ui_visual) if rtxt is not None else None
                 eff_v = pv if pv in ("PASS", "FAIL") else (d["verdict"] if d.get("verdict") in ("PASS", "FAIL") else None)
                 if eff_v: head_v[(r_pr, r_head)] = eff_v
             eff_tk = r_tk if (r_tk is not None and ev in _TK_STATE_EVS) else (pr_tickets.get(r_pr) if r_pr is not None else None)
@@ -125,7 +125,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
     if target is None: return Decision("wait", "no_head", None, ticket, tuple(unk))
     if _is_partial_body(pr_body if pr_body is not None else head_body.get(target)): partial.add(target)
     g_unk: list[dict[str, Any]] = []
-    v = gate.verdict(rows, repo, pr, target, base=base, unknown=g_unk)
+    v = gate.verdict(rows, repo, pr, target, base=base, unknown=g_unk, ui_visual=ui_visual)
     unk.extend(u for u in g_unk if u.get("index") not in unk_idx)
     ut = tuple(sorted(unk, key=lambda u: int(u.get("index", 0))))
     if len(tickets_seen) > 1: return Decision("hold", "ticket_conflict", target, None, ut)

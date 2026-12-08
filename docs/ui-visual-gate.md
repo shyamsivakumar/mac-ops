@@ -40,14 +40,17 @@ independent multimodal reviewer verdict (`UI_VISUAL: PASS|FAIL <head>`).
    - `UI_VISUAL: PASS <head>` on pass, or
    - `UI_VISUAL: FAIL <head>` with concrete findings on failure.
 
-## Invalidation & Opt-In Status
+## Invalidation & Enabled Repos
 
 - **Head & tamper invalidation**: Pushing a new commit changes `<head>` and
   invalidates both `manifest.json` (`head != expected_head`) and any prior
   `UI_VISUAL: PASS <old_head>` line. Modifying any image byte fails SHA-256 /
   size verification.
-- **Opt-in status**: `coordinator/v2/gate.py` defaults to `ui_visual=False` so
-  non-UI PRs and existing replay proofs behave identically. Callers handling
-  `type:ui` PRs opt in via `parse_reply(..., ui_visual=True)` or
-  `decide(..., ui_visual=True)`. Even when `ui_visual=False`, an explicit
+- **Enabled repositories**: `uiVisualGate: true` is enabled in
+  [coordinator/config/tickets.json](../coordinator/config/tickets.json) for the
+  7 UI repositories (`strategy-replay-workbench`, `scripture-scroll`, `CineJar`,
+  `openscan`, `recoup`, `catalouge`, `tunerise`). On those repos, `type:ui`
+  tickets require `UI_VISUAL: PASS <head>` in `coordinator/v2/gate.py`, `fix.py`,
+  `land.py`, `tick.py`, and `ticket gate` briefs; non-UI tickets and non-UI repos
+  keep `ui_visual=False`. Even when `ui_visual=False`, an explicit
   `UI_VISUAL: FAIL <head>` still triggers `CONFLICT`/`FAIL`.

@@ -2577,13 +2577,13 @@ def ascend_repo(repo, rcfg):
             or any(marker in repo for marker in ASCEND_MARKERS))
 
 
-def gate_brief(repo, rcfg, issue_number, pr, head, base, publisher, ascend, proof=None, proof_path=None, proof_state=None, prompt=False, partial=None, sizes=None):
+def gate_brief(repo, rcfg, issue_number, pr, head, base, publisher, ascend, proof=None, proof_path=None, proof_state=None, prompt=False, partial=None, sizes=None, ui_visual=False):
     """The brief the gate thread receives, with every value filled in."""
     from gate_policy import build_gate_brief
     return build_gate_brief(rcfg, repo, issue_number, pr, head, publisher, base,
                             fast_forward_main=False, ascend_override=ascend,
                             proof=proof, proof_path=proof_path, proof_state=proof_state,
-                            prompt=prompt, partial=partial, sizes=sizes)
+                            prompt=prompt, partial=partial, sizes=sizes, ui_visual=ui_visual)
 
 
 def pull_changed_count(repo, number):
@@ -2681,6 +2681,9 @@ def cmd_gate(a):
             raise Refuse(f"pull request #{number} references no issue")
         issue = fetch_issue(repo, issue_number)
         check_ticket_key(repo, rcfg, issue["title"])
+        from gate_policy import ui_visual_required
+        issue_labels = [lbl["name"] if isinstance(lbl, dict) else lbl for lbl in (issue.get("labels") or ())]
+        ui_visual = ui_visual_required(rcfg, labels=issue_labels)
         models, live = builder_models(issue, authed_login())
         if a.print_model:
             print(json.dumps(model_list.reviewers(models)))
@@ -2702,7 +2705,8 @@ def cmd_gate(a):
                            prompt=prompt_hold(repo, number, changed, base, head),
                            partial=gate_partial_state(pull.get("body"), lambda: files, pull.get("title") or ""),
                            sizes=size_text(files, *size_caps(cfg),
-                                           guidance=(repo not in STRICT_SIZE_REPOS and not incomplete)))
+                                           guidance=(repo not in STRICT_SIZE_REPOS and not incomplete)),
+                           ui_visual=ui_visual)
         gate_id = f"gate:{repo}#{number}:{head}"
         payload = {"projectId": rcfg["projectId"], "title": title, "taskType": "review", "modelSelection": model,
                    "runtimeMode": "full-access", "workspaceStrategy": {"type": "root"},
