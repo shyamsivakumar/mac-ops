@@ -38,6 +38,7 @@ _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
 _ATT_PR_RE = re.compile(r"^(?:gate|review|prereview|vote|fix|prereview-fix|check|continue):([^#:\s]+/[^#:\s]+)#(\d+):")
 _TITLE_TK_RE = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
 _PR_REF_RE = re.compile(r"(?i)\b(?:refs?|fixes|fixed|closes?|closed|resolves?|resolved)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
+_CLIMB_RECENT_SECONDS = 1800
 _CLIMB_TITLE_RE = re.compile(r"(?i)\bdesign passes\b|\bhill climb\b")
 _LIVE_T3_STATUSES = runner_port.LIVE_STATUSES
 
@@ -232,7 +233,10 @@ def _live_targets(cur: Mapping[str, Any], jstate: journal.JournalState, repos_cf
         if not repo or not title: continue
         # A design climb mid-pass (running, not waiting between passes) is pushing to its repo's PRs: gating
         # each push runs a second iOS proof beside the climb's own build (2026-12-08 20:58Z, M1 load 161).
-        if _CLIMB_TITLE_RE.search(title) and t.get("status") in ("running", "starting", "queued", "preparing"):
+        # Climb threads show "waiting" while their pass build runs on the M1, so a climb touched in the last
+        # 30 minutes also counts as mid-pass (2026-12-08 21:42Z: catalouge#142 was gated during pass 7).
+        recent = isinstance(t.get("updatedAt"), (int, float)) and time.time() - float(t["updatedAt"]) < _CLIMB_RECENT_SECONDS
+        if _CLIMB_TITLE_RE.search(title) and (t.get("status") in ("running", "starting", "queued", "preparing") or recent):
             live_prs.update(k for k in cur["open_prs"] if k[0] == repo)
         for m in re.finditer(r"#(\d+)", title):
             if (repo, int(m.group(1))) in cur["open_prs"]: live_prs.add((repo, int(m.group(1))))
