@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ("coordinator/bin/ticket", "coordinator/overnight/overnight")
+SCRIPTS = ("coordinator/tools/ticket",)
 
 
 class TicketsConfigProof(unittest.TestCase):

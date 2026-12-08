@@ -16,7 +16,7 @@
       "proofOnOpen": true,
       "proofRequired": true,
       "checkout": "~/Code/mac-ops",
-      "hotFiles": ["coordinator/bin/coordq", "tests/overnight_selftest_proof.py"],
+      "hotFiles": ["coordinator/v2/tick.py", "coordinator/tools/ticket"],
       "projectId": "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33"
     },
     "shyamsivakumar/scrapers": {
