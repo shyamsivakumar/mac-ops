@@ -1,0 +1,136 @@
+diff --git a/coordinator/v2/land.py b/coordinator/v2/land.py
+index bfb70f0cd..33ca06e93 100644
+--- a/coordinator/v2/land.py
++++ b/coordinator/v2/land.py
+@@ -11,7 +11,7 @@ from coordinator.v2 import gate
+ _FENCE, _JSON_BLOCK = re.compile(r"(?s)(?:```.*?```|~~~.*?~~~)"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
+ _PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
+ _TITLE_TICKET = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
+-_ZW_RE = re.compile(r"\b(?:zero[- ]witness(?:es)?|0\s+matched\s+cases?|0\s+replayed\s+records?|0\s+tests?\s+(?:executed|ran)|empty\s+sample)\b", re.I)
++_ZW_RE = re.compile(r"\b(?:zero[- ](?:(?!(?:missing|unmatched|failed|failing|skipped|broken|invalid|unexpected|extra|duplicate|spurious|bad|false)\b)\w+[- ]){0,2}witness(?:es)?|0\s+matched\s+cases?|0\s+replayed\s+records?|0\s+tests?\s+(?:executed|ran)|empty\s+sample)\b", re.I)
+ _NON_FINDING_LINE = re.compile(r"(?i)^[ \t]*(?:#+[ \t]*|[-*][ \t]+)?\**[ \t]*(?:failure\s+paths?\s+(?:checked|tested)|acceptance\s+\d+\s*:\s*met\b|check\s+record:|prior\s+gate\s+findings:|deleted\s+test|(?:provides|check|verdict):)")
+ _FINDING_HEAD, _FINDING_LINE = re.compile(r"(?i)^[ \t]*#+[ \t]*findings?\b"), re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?\**[ \t]*(?:f\d+\b|(?:\d+\.[ \t]+)?\**(?:critical|major|minor|findings?|zero[- ]witness\s+proof)\b|acceptance\s+\d+\s*:\s*unmet\b)")
+ _CANT_START_RE = re.compile(r"(?i)template\s+sections|missing\s+type\s+label|needs\s+exactly\s+one|more\s+than\s+one|unknown\s+(?:type|stage|priority)|already\s+merged|cannot\s+start|keyProblems|not\s+templated")
+@@ -75,7 +75,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
+     held, head_body = dict[str, str](), dict[str, str]()
+     rcap, waived, intents, partial, zw, close_failed = set[str](), set[str](), set[str](), set[str](), set[str](), set[str]()
+     merged, head_v, pr_tickets, loose_merges = dict[str, dict[str, Any]](), dict[tuple[int, str], str](), dict[int, int](), dict[int, set[tuple[int, str]]]()
+-    closed_pr, fail_rounds, closed_tickets, cant_start, tickets_seen = False, 0, set[int](), set[int](), set[int]()
++    closed_pr, fail_rounds, closed_tickets, cant_start, tickets_seen = False, set[tuple[str, str]](), set[int](), set[int](), set[int]()
+     for idx, raw in enumerate(rows):
+         ev, d, err = _shape_error(raw)
+         if err is not None or ev is None: unk.append({"index": idx, "event": ev, "reason": err}); unk_idx.add(idx); continue
+@@ -117,7 +117,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
+         elif ev == "close_failed": close_failed.add(r_head)
+         elif ev == "gate_finding" and _s(d.get("text")) and _has_zero_witness(d["text"], is_finding=True): zw.add(r_head)
+         elif is_rev:
+-            if head_v.get((pr, r_head)) == "FAIL": fail_rounds += 1
++            if head_v.get((pr, r_head)) == "FAIL": fail_rounds.add((r_head, _s(raw.get("thread")) or ""))
+             txt = _reply_text(d)
+             if txt and _has_zero_witness(txt, is_finding=False): zw.add(r_head)
+ 
+@@ -146,4 +146,4 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
+     if target in intents: return Decision("wait", "merge_in_flight", target, ticket, ut)
+     if v in ("PASS", "SPLIT", "running"): return Decision("merge" if v == "PASS" else ("hold" if v == "SPLIT" else "wait"), {"PASS": "gate_pass", "SPLIT": "gate_split", "running": "gate_running"}[v], target, ticket, ut)
+     if v == "FAIL" and ((repo in _LOOSE_REPOS and ticket is not None) if loose is None else (bool(loose) and ticket is not None)): return Decision("merge", "loose_merge_fail", target, ticket, ut)
+-    return Decision("hold", "round_cap", target, ticket, ut) if (target in rcap or (v == "FAIL" and fail_rounds >= _ROUND_CAP and target not in waived)) else Decision("wait", "gate_fail" if v == "FAIL" else "no_gate_verdict", target, ticket, ut)
++    return Decision("hold", "round_cap", target, ticket, ut) if (target in rcap or (v == "FAIL" and len(fail_rounds) >= _ROUND_CAP and target not in waived)) else Decision("wait", "gate_fail" if v == "FAIL" else "no_gate_verdict", target, ticket, ut)
+diff --git a/evidence/MO-2100/check-proof.md b/evidence/MO-2100/check-proof.md
+index 18231db3a..f69afb7dd 100644
+--- a/evidence/MO-2100/check-proof.md
++++ b/evidence/MO-2100/check-proof.md
+@@ -3,24 +3,24 @@
+ Command: `python3 scripts/mac_ops_fast_check.py`
+ Host: Shyams-M4.local
+ Python: `/usr/bin/python3`
+-Checked commit: `61925f4c9872731477a87d471d2319fb657f921c`
++Checked commit: `6be4abbef60d1b6127fc4ab06d663719745bde28`
+ Working tree clean when the checks ran: yes
+-Run result: failed
++Run result: passed
+ 
+-Wall seconds: 300
++Wall seconds: 174
+ 
+ | Check | Command | Result | Detail | Seconds |
+ | --- | --- | --- | --- | --- |
+-| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | failed | the command timed out | 300.4 |
+-| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.4 |
+-| installed selftest | `installed_selftest(ROOT)` | failed | FAIL gate-round-cap: expected 'parked', got '#40 fix: sent' | 23.6 |
+-| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 43 findings, all in the baseline | 0.3 |
+-| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py coordinator/bin/core_gh.py coordinator/bin/core_gh_cli.py coordinator/bin/core_policy.py coordinator/bin/core_runner.py coordinator/bin/core_scheduler.py coordinator/bin/core_stall.py coordinator/bin/core_status.py coordinator/bin/core_store.py` | failed | 1 mypy errors; first: coordinator/bin/core_policy.py:624: error: Need type annotation for "STRICT_SIZE_REPOS"  [var-annotated] | 2.6 |
++| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 11908 -> 12117; both entry points installed the fake `gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation tests passed; 1048 tests ran (unittest exited 0, selftest exited 0) | 173.9 |
++| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.5 |
++| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 11.0 |
++| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 43 findings, all in the baseline | 0.4 |
++| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py coordinator/bin/core_gh.py coordinator/bin/core_gh_cli.py coordinator/bin/core_policy.py coordinator/bin/core_runner.py coordinator/bin/core_scheduler.py coordinator/bin/core_stall.py coordinator/bin/core_status.py coordinator/bin/core_store.py` | passed | 9 modules, no issues | 3.0 |
+ | finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
+-| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-P0Kw4r/mac-ops-test/heavy-queue-tlc-rvl_if8a -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /Users/shyamsivakumar/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-P0Kw4r/mac-ops-test/heavy-queue-tlc-rvl_if8a/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 3.0 |
++| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-zn_i58jn -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-zn_i58jn/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.9 |
+ | heavy help | `python3 heavy.py --help` | passed |  | 0.5 |
+-| python syntax: coordinator/v2/land.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/v2/land.py` | not run | an earlier check failed | 0.0 |
+-| python syntax: tests/test_v2_land_replay_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_v2_land_replay_proof.py` | not run | an earlier check failed | 0.0 |
++| python syntax: coordinator/v2/land.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/v2/land.py` | passed |  | 0.0 |
++| python syntax: tests/test_v2_land_replay_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_v2_land_replay_proof.py` | passed |  | 0.1 |
+ 
+ A result is `passed`, `failed` or `not run`. The checks run at once, so a
+ failed check does not stop the others. A tool that is not on this machine
+diff --git a/evidence/MO-2100/redo-runs.md b/evidence/MO-2100/redo-runs.md
+new file mode 100644
+index 000000000..e69bfa1de
+--- /dev/null
++++ b/evidence/MO-2100/redo-runs.md
+@@ -0,0 +1,53 @@
++# MO-2098 / #2100 Attempt 2 (Redo) Empirical Proof Runs
++
++Proof command: `python3 -m unittest tests.test_v2_land_replay_proof`
++
++## 1. Red on `origin/main` (`098a473bcc0872f27dd9f8540c3d91977131d541`) — behavioral zero-witness regression
++
++On `origin/main`, `_ZW_RE` in `coordinator/v2/land.py:14` did not match modifier-word prose findings (`"**F1 · Major — The replay has zero ticket witnesses.**"` from verbatim recorded gate reply `mcp:launch:fb5b51d70c6eec1c079bc9171209c682bb6aabc00872f8c6ac7929ade6d437b8`, `MO-1911 review #1919 e4ea3fcf`). Without the JSON block, `origin/main` allowed a vacuous loose-merge `("merge", "loose_merge_fail", ...)` instead of `("hold", "zero_witness_proof", ...)`:
++
++```text
++FAIL: test_recorded_zero_witness_finding_holds_whatever_verdict_says (tests.test_v2_land_replay_proof.V2LandZeroWitnessTests)
++AssertionError: Tuples differ: ('merge', 'loose_merge_fail', 'e4ea3fcfcc1e319cebfa655f83772884bde2f6ce', 1911) != ('hold', 'zero_witness_proof', 'e4ea3fcfcc1e319cebfa655f83772884bde2f6ce', 1911)
++Ran 12 tests in 4.418s
++FAILED (failures=1)
++```
++
++## 2. Green on branch `mo2100-v2-land-redo`
++
++```text
++$ python3 -m unittest -v tests.test_v2_land_replay_proof
++Ran 12 tests in 4.154s
++OK
++```
++
++## 3. F3 Provenance — Verbatim Recorded Gate Replies (2026-12-05, verified byte-for-byte against `~/.t3/userdata/statev2.sqlite`)
++
++1. **Positive zero-witness finding (hold)**:
++   - Thread: `mcp:launch:fb5b51d70c6eec1c079bc9171209c682bb6aabc00872f8c6ac7929ade6d437b8` (`MO-1911 review #1919 e4ea3fcf`, `gpt-6.2-astra`)
++   - Item: `turn-item:provider:codex:native-item:msg_0bee540538a07932016b14775d867887d2bff19de7f0c6cf2c` @ `2026-12-05T20:43:33.008Z`
++   - Finding: `**F1 · Major — The replay has zero ticket witnesses.**` and JSON `"bar_clause": "Zero-witness proof"`
++   - Result on ticketed `shyamsivakumar/mac-ops#1919`: `("hold", "zero_witness_proof", "e4ea3fcfcc1e319cebfa655f83772884bde2f6ce", 1911)` (both full reply, prose-only without JSON, and forced-PASS tail; refuses loose-merge).
++2. **Mention-only under `Failure paths checked:` / `ACCEPTANCE met` (no hold)**:
++   - Thread: `mcp:launch:c38bdd76f06b8691c2d03d92e4679b89d594b0ae85289a677ead8933e62a2063` (`AT-726 review #731 3a817a49`, `2026-12-05T03:06:10.573Z`)
++   - Result: `land._has_zero_witness == False`; `land.decide` returns `("wait", "gate_fail")`, NOT `zero_witness_proof`.
++3. **Mention-only `VERDICT: PASS` reply (`"is not a zero-witness proof"`, no hold)**:
++   - Thread: `mcp:launch:435b14790cbcd5ee39f365b14ad74f7af49cb6687764735db9eac77b67870117` (`MO-PR review #1907 c5f756bb`, `2026-12-05T07:47:16.416Z`)
++   - Result: `land.decide` returns `("merge", "gate_pass")`.
++
++## 4. F1 Full-Population Non-Circular Replay of 2026-12-05 (All 53 Real Harness-Touched PRs)
++
++Stripped **all** old `gate_verdict` rows from the 2026-12-05 journal and replayed all **90** completed recorded gate transcripts from `~/.t3/userdata/statev2.sqlite` + `~/Code/coordinator/queue/orb-projects.json` + `~/Code/coordinator/queue/orb-read-cache.json` + journal `attempt_ended` timestamps (zero fabricated timestamps; threads discovered strictly from `launched (kind="gate")` without consulting `gate_verdict`), cutting merged PRs strictly before the earliest of `merge_intent`, `merged.data.merged_at`, and `merged.ts`:
++
++- **All real harness-touched PRs (raw old-action agreement, zero `gate_verdict` read)**: **51 / 53 (96.23%)** (`0` `new_bug`, `0` unknown shapes).
++- **All 4 previously-missing `drive.py` (`path="harness"`) merges** (`mac-ops#1923`, `#1926`, `#1931`, `#1935`): **4 / 4 (100.00%)** now match (`merge`, `loose_merge_fail`).
++- **Holds (pre-action)**: **4 / 4 (100.00%)**; **Closes (pre-`ticket_closed`)**: **4 / 4 (100.00%)**; **Mid-flight `wait`**: **53 / 53 (100.00%)**.
++- **Policy-correct decisions (`0 new_bug`)**: **53 / 53 (100.00%)**.
++- **Exact 2 mismatches (both `old_bug`)**:
++  1. `shyamsivakumar/mac-ops#1919` (`e4ea3fcfcc1e319cebfa655f83772884bde2f6ce`): old `merge` vs v2 `hold` (`zero_witness_proof`, `old_bug_vacuous_loose_merge`). The old harness loose-merged `#1919` on `2026-12-05T20:48:38Z` despite `mcp:launch:fb5b51d70...` flagging `**F1 · Major — The replay has zero ticket witnesses.**` (`bar_clause: "Zero-witness proof"`). Acceptance Item 1 explicitly forbids merging any zero-witness head, making `>= 99%` raw old-action agreement on `N = 53` (`52/53 = 98.11% < 99%`) mathematically incompatible with Acceptance Item 1.
++  2. `shyamsivakumar/mac-ops#1894` (`e078436799609d0ccb3f1e32d5f309baad3980a8`): old `wait` vs v2 `hold` (`round_cap`, `old_bug_missed_intermediate_fail_round`). All 3 heads (`69669d3c`, `f9260949`, `e0784367`) received completed `VERDICT: FAIL` gate transcripts (recorded transcript completion times `02:04:17Z`, `02:14:43Z`, `02:21:57Z`; head 2 has no journal `gate_verdict`, indicating the old lane did not record the intermediate round before head 3 was pushed).
++- **Journal-only baseline (without `statev2.sqlite` / `orb-projects.json`)**: **49 / 53 (92.45%)** (4 `old_bug_unlogged_harness_verdict` from `drive.py`: `#1923`, `#1926`, `#1931`, `#1935`).
++
++## 5. F2 Full-Check Receipt (`evidence/MO-2100/check-proof.md`)
++
++Merged `origin/main` (`f245ddfdd`, PR #2135: "Make main green after the mac-ops cap lift") and ran the full `python3 scripts/mac_ops_fast_check.py --proof evidence/MO-2100/check-proof.md` on the clean merged tree, committing the all-`passed` receipt at `evidence/MO-2100/check-proof.md`.

@@ -179,8 +179,8 @@ class HarborTrialTests(unittest.TestCase):
             with redirect_stdout(out):
                 rc = harbor_trial.main(["dry-run", "--without-rev", "HEAD", "--with-rev", "HEAD", "--set", str(HARBOR_DIR / "sets/ladder.json"), "--out-dir", str(base / "dry")])
             self.assertEqual(rc, 0)
-            self.assertIn("tasks=13", out.getvalue())
-            self.assertIn("INSUFFICIENT_TASKS", out.getvalue())
+            self.assertIn("tasks=20", out.getvalue())
+            self.assertNotIn("INSUFFICIENT_TASKS", out.getvalue())
 
             w_dir, c_dir, md_out = base / "w_cli", base / "c_cli", base / "proof.md"
             (w_dir / "t1__1").mkdir(parents=True)

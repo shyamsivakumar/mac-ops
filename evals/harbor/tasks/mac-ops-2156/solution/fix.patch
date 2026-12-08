@@ -1,0 +1,617 @@
+diff --git a/coordinator/v2/journal.py b/coordinator/v2/journal.py
+index 40fd76545..d58b46b69 100644
+--- a/coordinator/v2/journal.py
++++ b/coordinator/v2/journal.py
+@@ -2,7 +2,7 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Iterable, Iterator, Mapping
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ import json
+ import math
+ import os
+@@ -63,7 +63,8 @@ KNOWN_EVENTS: frozenset[str] = frozenset((
+     "ticket_closed ticket_opened ticket_started verdict_block_missing verify_fix_result wait_cycle_broken "
+     "wait_source_unreadable worker_timeout "
+     "claim_released gate review fix merge_hold pr_opened pr_updated pr_closed ticket_stage run_reaped "
+-    "decision_raised limit_learned start_refused"
++    "decision_raised limit_learned start_refused job_started pr_head pr_new_head start_pass tick "
++    "ticket_parked ticket_unparked ticket_updated launch_deferred route_result"
+ ).split())
+ 
+ 
+@@ -577,3 +578,28 @@ def state(events: Iterable[Any], *, now: float | None = None, stall_minutes: flo
+         decisions=MappingProxyType({k: DecisionView(**rec) for k, rec in decisions.items()}),
+         findings=tuple(findings), unknown=tuple(unk), unreadable=unreadable,
+     )
++
++
++def reconcile(jstate: JournalState, current: Mapping[str, Any]) -> JournalState:
++    """Project historical JournalState onto current open PRs, open issues, and unsettled T3 threads."""
++    cur_prs, cur_issues, unsettled = current.get("open_prs") or {}, current.get("open_issues") or {}, current.get("unsettled_threads") or {}
++    open_prs: dict[tuple[str, int], PRView] = {}
++    for key, info in cur_prs.items():
++        if not isinstance(info, Mapping) or info.get("draft"): continue
++        head, base = _nonempty_str(info.get("head")), _nonempty_str(info.get("base")) or "main"
++        tnum, _ = _opt_pos_int(info.get("ticket"), allow_digits=True)
++        prev = jstate.open_prs.get(key)
++        if prev is not None and head and prev.head == head and (not prev.base or prev.base == base):
++            open_prs[key] = replace(prev, status="open", base=base, ticket=tnum if tnum is not None else prev.ticket)
++        elif head:
++            heads = (prev.heads if prev else ()) + ((head,) if not prev or head not in prev.heads else ())
++            open_prs[key] = PRView(key[0], key[1], "open", head=head, heads=heads, base=base, ticket=tnum if tnum is not None else (prev.ticket if prev else None), round_cap=prev.round_cap if prev else False, last_ts=prev.last_ts if prev else 0.0)
++    tickets: dict[tuple[str, int], TicketView] = {k: (tv if tv.stage in ("closed", "abandoned") else replace(tv, stage="closed", open_attempt_ts=None, stalled=False)) for k, tv in jstate.tickets.items() if k not in cur_issues}
++    for key, info in cur_issues.items():
++        if not isinstance(info, Mapping): continue
++        lbls = tuple(x for x in (info.get("labels") or ()) if isinstance(x, str))
++        prev_t = jstate.tickets.get(key)
++        tkey, stg = _nonempty_str(info.get("key")) or (prev_t.key if prev_t else None), _stage_from_labels(list(lbls))
++        tickets[key] = replace(prev_t, stage=stg, key=tkey, labels=lbls) if prev_t is not None else TicketView(key[0], key[1], stg, key=tkey, labels=lbls)
++    runs = {rk: (rv if not rv.thread or rv.thread in unsettled or rv.status not in ("queued", "running") else replace(rv, status="ended", outcome=rv.outcome or "settled")) for rk, rv in jstate.runs.items()}
++    return replace(jstate, open_prs=MappingProxyType(open_prs), tickets=MappingProxyType(tickets), runs=MappingProxyType(runs))
+diff --git a/coordinator/v2/tick.py b/coordinator/v2/tick.py
+index 9dd9e31d3..b3a03a105 100644
+--- a/coordinator/v2/tick.py
++++ b/coordinator/v2/tick.py
+@@ -34,9 +34,11 @@ DEFAULT_T3MCP, DEFAULT_GH, CMD_TIMEOUT = os.environ.get("COORDQ_T3MCP", "t3mcp")
+ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ _HEAD_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+ _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
+-_THREAD_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
++_THREAD_RE = re.compile(r"^[A-Za-z0-9_.:%-]{1,256}$")
+ _ATT_PR_RE = re.compile(r"^(?:gate|review|prereview|vote|fix|prereview-fix|check|continue):([^#:\s]+/[^#:\s]+)#(\d+):")
+ _TITLE_TK_RE = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
++_PR_REF_RE = re.compile(r"(?i)\b(?:refs?|fixes|fixed|closes?|closed|resolves?|resolved)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
++_LIVE_T3_STATUSES = frozenset(("running", "starting", "queued", "preparing", "waiting"))
+ 
+ _LAUNCH_EXTRA_KEYS = ("stopped", "kill_switch", "m1_available", "cap", "review_max", "review_reserve", "local_slots", "load", "cpus", "blocked")
+ _REAP_EXTRA_KEYS = ("limits", "activity", "stall_ticks", "excluded_repos", "harness_only_repos", "no_pr_grace", "open_prs")
+@@ -82,6 +84,7 @@ class TickResult:
+     unknown: tuple[dict[str, Any], ...]
+     unreadable: int
+     counts: Mapping[str, int]
++    error: str | None = None
+ 
+ 
+ def _valid_repo(v: Any) -> str | None: return v if isinstance(v, str) and not v.startswith("-") and _REPO_RE.fullmatch(v) else None
+@@ -105,6 +108,132 @@ def _load_json_optional(path: Path) -> Any:
+         return None
+ 
+ 
++def _default_config() -> Any:
++    env_p = os.environ.get("COORDQ_TICKETS_CONFIG")
++    for p in (Path(env_p).expanduser() if env_p else None, Path.home() / ".coordinator" / "tickets.json", _ROOT / "coordinator" / "config" / "tickets.json"):
++        if p is not None and p.is_file(): return _load_json_optional(p)
++    return None
++
++def _iso_ts(val: Any) -> float | None:
++    if (f := _finite(val)) is not None: return f
++    if not isinstance(val, str) or not val.strip(): return None
++    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
++        try: return datetime.strptime(val.strip(), fmt).replace(tzinfo=timezone.utc).timestamp()
++        except ValueError: continue
++    return None
++
++def _conn_nodes(conn: Any, label: str) -> tuple[list[Any] | None, str | None]:
++    if not isinstance(conn, Mapping): return None, f"{label} missing mapping"
++    pi, nodes = conn.get("pageInfo"), conn.get("nodes")
++    if not isinstance(pi, Mapping) or not isinstance(pi.get("hasNextPage"), bool) or not isinstance(nodes, list):
++        return None, f"{label} malformed connection"
++    if pi["hasNextPage"]: return None, f"{label} truncated"
++    return nodes, None
++
++def _extract_labels(raw: Any, label: str) -> tuple[tuple[str, ...] | None, str | None]:
++    nodes, err = _conn_nodes(raw, label)
++    if err is not None or nodes is None: return None, err
++    out: list[str] = []
++    for n in nodes:
++        if not isinstance(n, Mapping) or not isinstance(n.get("name"), str) or not n["name"]:
++            return None, f"{label} malformed label row"
++        out.append(n["name"])
++    return tuple(out), None
++
++def _read_current_state(repos_cfg: Mapping[str, Any], *, gh: GhFn, t3: T3Fn) -> tuple[dict[str, Any] | None, str | None]:
++    repos = [r for r in repos_cfg if _valid_repo(r)]
++    if not repos: return None, "no valid configured repositories for current state"
++    q_body = " ".join(
++        f'r{i}: repository(owner:"{r.split("/", 1)[0]}",name:"{r.split("/", 1)[1]}"){{'
++        'pullRequests(states:OPEN,first:100){pageInfo{hasNextPage}nodes{number headRefOid baseRefName headRefName isDraft title body createdAt labels(first:100){pageInfo{hasNextPage}nodes{name}}closingIssuesReferences(first:50){pageInfo{hasNextPage}nodes{number repository{nameWithOwner}}}}}'
++        'issues(states:OPEN,first:100){pageInfo{hasNextPage}nodes{number title body state labels(first:100){pageInfo{hasNextPage}nodes{name}}blockedBy(first:20){totalCount nodes{number state repository{nameWithOwner}}}}}}'
++        for i, r in enumerate(repos)
++    )
++    rc, out = gh(["api", "graphql", "-f", f"query=query{{{q_body}}}"])
++    if rc != 0: return None, f"github current state read failed: {out[:200] or f'exit {rc}'}"
++    try: gql = json.loads(out)
++    except ValueError: return None, "github current state returned malformed JSON"
++    if not isinstance(gql, Mapping) or gql.get("errors") or not isinstance(gql.get("data"), Mapping):
++        return None, f"github current state error: {str((gql or {}).get('errors') if isinstance(gql, Mapping) else 'bad response')[:200]}"
++    open_prs: dict[tuple[str, int], dict[str, Any]] = {}
++    open_issues: dict[tuple[str, int], dict[str, Any]] = {}
++    for i, r in enumerate(repos):
++        rd = gql["data"].get(f"r{i}")
++        if not isinstance(rd, Mapping): return None, f"github current state malformed for {r}"
++        pr_nodes, err = _conn_nodes(rd.get("pullRequests"), f"github {r} pullRequests")
++        if err is not None or pr_nodes is None: return None, err
++        iss_nodes, err = _conn_nodes(rd.get("issues"), f"github {r} issues")
++        if err is not None or iss_nodes is None: return None, err
++        for pr in pr_nodes:
++            if not isinstance(pr, Mapping) or (pn := _valid_pos_int(pr.get("number"))) is None:
++                return None, f"github current state malformed PR row in {r}"
++            if not pr.get("isDraft") and not _valid_head(pr.get("headRefOid")):
++                return None, f"github current state missing headRefOid for {r}#{pn}"
++            lbls, lerr = _extract_labels(pr.get("labels"), f"github {r}#{pn} labels")
++            if lerr is not None or lbls is None: return None, lerr
++            c_nodes, cerr = _conn_nodes(pr.get("closingIssuesReferences"), f"github {r}#{pn} closingIssuesReferences")
++            if cerr is not None or c_nodes is None: return None, cerr
++            body, title = str(pr.get("body") or ""), str(pr.get("title") or "")
++            tks = [int(m.group(2)) for m in _PR_REF_RE.finditer(re.sub(r"```.*?```", " ", f"{title}\n{body}", flags=re.S)) if (not m.group(1) or m.group(1).lower() == r.lower()) and int(m.group(2)) > 0]
++            for cn in c_nodes:
++                if not isinstance(cn, Mapping) or (cnum := _valid_pos_int(cn.get("number"))) is None:
++                    return None, f"github current state malformed closing issue ref in {r}#{pn}"
++                crepo = (cn.get("repository") or {}).get("nameWithOwner") if isinstance(cn.get("repository"), Mapping) else None
++                if not crepo or str(crepo).lower() == r.lower(): tks.append(cnum)
++            uniq_tks = tuple(dict.fromkeys(tks))
++            open_prs[(r, pn)] = {"repo": r, "number": pn, "state": "open", "head": pr.get("headRefOid"), "base": pr.get("baseRefName") or "main", "branch": pr.get("headRefName"), "draft": bool(pr.get("isDraft")), "title": title, "body": body, "createdAt": pr.get("createdAt"), "labels": lbls, "ticket": uniq_tks[0] if uniq_tks else None, "tickets": uniq_tks}
++        for iss in iss_nodes:
++            if not isinstance(iss, Mapping) or (inum := _valid_pos_int(iss.get("number"))) is None:
++                return None, f"github current state malformed issue row in {r}"
++            lbls, lerr = _extract_labels(iss.get("labels"), f"github {r}#{inum} labels")
++            if lerr is not None or lbls is None: return None, lerr
++            open_issues[(r, inum)] = {"repo": r, "number": inum, "state": str(iss.get("state") or "OPEN").upper(), "title": str(iss.get("title") or ""), "body": str(iss.get("body") or ""), "labels": lbls, "blockedBy": iss.get("blockedBy")}
++    unsettled: dict[str, dict[str, Any]] = {}
++    cursor: Any = None
++    for _ in range(10):
++        trc, tout = t3("t3_thread_list", {"allProjects": True, "settled": False, "limit": 200, **({"cursor": cursor} if cursor is not None else {})})
++        if trc != 0: return None, f"t3 current state read failed: {tout[:200] or f'exit {trc}'}"
++        try: td = json.loads(tout)
++        except ValueError: return None, "t3 current state returned malformed JSON"
++        if not isinstance(td, Mapping) or not isinstance(td.get("threads"), list): return None, "t3 current state missing threads list"
++        for thr in td["threads"]:
++            if not isinstance(thr, Mapping) or not (tid := _valid_thread(thr.get("threadId"))) or not isinstance(thr.get("settled"), bool) or not isinstance(thr.get("status"), str) or not thr["status"]:
++                return None, "t3 current state malformed thread row"
++            if not thr["settled"]:
++                unsettled[tid] = {"status": thr["status"], "title": str(thr.get("title") or ""), "projectId": thr.get("projectId"), "updatedAt": _iso_ts(thr.get("updatedAt"))}
++        if (cursor := td.get("nextCursor")) is None: break
++    else: return None, "t3 current state truncated (>10 pages)"
++    return {"open_prs": open_prs, "open_issues": open_issues, "unsettled_threads": unsettled}, None
++
++def _can_park(cur: Mapping[str, Any] | None, repo: str, ticket: int, label: str, live_tks: set[tuple[str, int]], open_pr_tks: set[tuple[str, int]]) -> bool:
++    if cur is None: return True
++    info = cur["open_issues"].get((repo, ticket))
++    if not isinstance(info, Mapping) or (repo, ticket) in live_tks or (repo, ticket) in open_pr_tks: return False
++    lbls = set(info.get("labels") or ())
++    return label not in lbls and "stage:started" not in lbls
++
++def _live_targets(cur: Mapping[str, Any], jstate: journal.JournalState, repos_cfg: Mapping[str, Any]) -> tuple[dict[str, Mapping[str, Any]], set[tuple[str, int]], set[tuple[str, int]], set[tuple[str, int]]]:
++    live_thrs = {tid: t for tid, t in cur["unsettled_threads"].items() if isinstance(t, Mapping) and t.get("status") in _LIVE_T3_STATUSES}
++    pid_repo = {v["projectId"]: r for r, v in repos_cfg.items() if isinstance(v, Mapping) and isinstance(v.get("projectId"), str)}
++    live_tks = {(rv.repo, rv.ticket) for rv in jstate.runs.values() if rv.thread in live_thrs and rv.repo and rv.ticket is not None}
++    live_prs = {(rv.repo, rv.pr) for rv in jstate.runs.values() if rv.thread in live_thrs and rv.repo and rv.pr is not None}
++    for t in live_thrs.values():
++        repo, title = pid_repo.get(t.get("projectId")), str(t.get("title") or "")
++        if not repo or not title: continue
++        for m in re.finditer(r"#(\d+)", title):
++            if (repo, int(m.group(1))) in cur["open_prs"]: live_prs.add((repo, int(m.group(1))))
++            if (repo, int(m.group(1))) in cur["open_issues"]: live_tks.add((repo, int(m.group(1))))
++        if km := re.match(r"^([A-Za-z][A-Za-z0-9]*-\d+)\b", title):
++            kpat = re.compile(rf"^{re.escape(km.group(1))}\b")
++            live_tks.update((ir, inum) for (ir, inum), info in cur["open_issues"].items() if ir == repo and isinstance(info, Mapping) and kpat.match(str(info.get("title") or "")))
++    open_pr_tks: set[tuple[str, int]] = set()
++    for (r, _), p in cur["open_prs"].items():
++        if not isinstance(p, Mapping): continue
++        for tn in (p.get("tickets") or ()) or ((p.get("ticket"),) if p.get("ticket") is not None else ()):
++            if (ti := _valid_pos_int(tn)) is not None: open_pr_tks.add((r, ti))
++    return live_thrs, live_tks, live_prs, open_pr_tks
++
++
+ def _run_gh(args: Sequence[str], *, gh_bin: str = DEFAULT_GH, timeout: int = CMD_TIMEOUT) -> tuple[int, str]:
+     try:
+         proc = subprocess.run([gh_bin, *[str(a) for a in args]], capture_output=True, text=True, timeout=timeout, shell=False)
+@@ -341,6 +470,8 @@ def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
+     for grp in groups:
+         for item in grp:
+             if isinstance(item, Mapping):
++                if item.get("reason") in ("unknown_event", "unknown_launch_event") and item.get("event") in journal.KNOWN_EVENTS:
++                    continue
+                 loc = item.get("source") if item.get("source") is not None else item.get("index")
+                 key = (loc, item.get("line"), item.get("event"), item.get("reason"))
+                 if key not in seen:
+@@ -616,6 +747,8 @@ def run_tick(
+     decisions_path: str | os.PathLike[str] = DEFAULT_DECISIONS_PATH, owner_board_path: str | os.PathLike[str] | None = None,
+     gh: GhFn | None = None, t3: T3Fn | None = None, append_event: AppendFn | None = None, sync_board: BoardSyncFn | None = None,
+     extra_state: Mapping[str, Any] | None = None, on_tier: Callable[[str], None] | None = None,
++    current_state: Mapping[str, Any] | None = None, fetch_current: bool = False,
++    loadavg: Sequence[float] | None = None,
+ ) -> TickResult:
+     """Run all Harness v2 modules in axiomatic tier order, perform I/O, and journal every action."""
+     t0 = time.monotonic()
+@@ -636,6 +769,7 @@ def run_tick(
+             jpaths=jpaths, jbase=jbase, t0=t0, eff_now=eff_now, dry_run=dry_run, since=since, until=until,
+             wants=wants, models=models, config=config, decisions_path=decisions_path, owner_board_path=owner_board_path,
+             gh=gh, t3=t3, append_event=append_event, sync_board=sync_board, extra_state=extra_state, on_tier=on_tier,
++            current_state=current_state, fetch_current=fetch_current, loadavg=loadavg,
+         )
+     finally:
+         if lock_fd is not None:
+@@ -652,14 +786,27 @@ def _run_tick_locked(
+     decisions_path: str | os.PathLike[str], owner_board_path: str | os.PathLike[str] | None,
+     gh: GhFn | None, t3: T3Fn | None, append_event: AppendFn | None, sync_board: BoardSyncFn | None,
+     extra_state: Mapping[str, Any] | None, on_tier: Callable[[str], None] | None,
++    current_state: Mapping[str, Any] | None, fetch_current: bool, loadavg: Sequence[float] | None,
+ ) -> TickResult:
+-    cfg_raw = _load_json_optional(_ROOT / "coordinator" / "config" / "tickets.json") if config is None else config
++    cfg_raw = _default_config() if config is None else config
+     cfg: Mapping[str, Any] = cfg_raw if isinstance(cfg_raw, Mapping) else {}
+     mod_raw = _load_json_optional(_ROOT / "coordinator" / "models.json") if models is None else models
+     eff_models: Mapping[str, Any] = mod_raw if isinstance(mod_raw, Mapping) else route.DEFAULT_MODELS
+     repos_cfg = cfg.get("repos") if isinstance(cfg.get("repos"), Mapping) else launch.DEFAULT_REPOS
++    gh_fn, t3_fn = (gh if gh is not None else _run_gh), (t3 if t3 is not None else _run_t3)
+     extra, tiers_ran = extra_state or {}, []
+ 
++    cur: Mapping[str, Any] | None = None
++    cur_err: str | None = None
++    if current_state is not None:
++        if not isinstance(current_state, Mapping) or current_state.get("error") or not all(isinstance(current_state.get(k), Mapping) for k in ("open_prs", "open_issues", "unsettled_threads")):
++            cur_err = str(current_state["error"]) if isinstance(current_state, Mapping) and current_state.get("error") else "invalid current_state"
++        else: cur = current_state
++    elif fetch_current:
++        cur, cur_err = _read_current_state(repos_cfg, gh=gh_fn, t3=t3_fn)
++    if cur_err is not None:
++        return TickResult(eff_now, round(time.monotonic() - t0, 4), dry_run, (), (), (), (), (), 0, MappingProxyType({}), error=cur_err)
++
+     def mark_tier(name: str) -> None:
+         tiers_ran.append(name)
+         if on_tier is not None: on_tier(name)
+@@ -669,7 +816,10 @@ def _run_tick_locked(
+     stream = journal.read(jpaths[0] if len(jpaths) == 1 else jpaths, since=since, until=until)
+     if not dry_run and any(u.get("reason") == "unreadable_file" for u in stream.unknown):
+         raise OSError("live tick aborted: unreadable journal file")
+-    jstate = journal.state(stream, now=eff_now)
++    raw_jstate = journal.state(stream, now=eff_now)
++    raw_closed_tks = {k for k, tv in raw_jstate.tickets.items() if tv.stage in ("closed", "abandoned")}
++    jstate = journal.reconcile(raw_jstate, cur) if cur is not None else raw_jstate
++    live_thrs, live_tks, live_prs, open_pr_tks = _live_targets(cur, jstate, repos_cfg) if cur is not None else ({}, set(), set(), set())
+     slice_for_pr = _build_pr_index(stream)
+ 
+     # Tier 2: claims, route
+@@ -686,6 +836,7 @@ def _run_tick_locked(
+     actions: list[Action] = [
+         Action("journal_event", str(ev.get("attempt") or "attempt"), f"reconcile attempt_ended {ev.get('attempt')}", MappingProxyType({"event": ev}))
+         for ev in tier3_plan.attempts if ev.get("event") == "attempt_ended"
++        and (cur is None or ev.get("thread") in cur["unsettled_threads"])
+     ]
+     t3_atts = {ev.get("attempt"): ev for ev in tier3_plan.attempts if ev.get("event") == "attempt_started" and ev.get("attempt")}
+     actions.extend(_plan_t3_action(req, t3_atts.get(req.attempt), {}) for req in tier3_plan.requests)
+@@ -730,7 +881,7 @@ def _run_tick_locked(
+         if ld.action == "merge" and ld.head:
+             actions.append(Action("gh_merge", f"{repo}#{pr_num}", f"merge {repo}#{pr_num} at {ld.head[:8]} ({ld.reason})",
+                                   MappingProxyType({"repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "base": pv.base or "main", "reason": ld.reason})))
+-        elif fd.action == "send-fix" and fd.head and fd.brief:
++        elif fd.action == "send-fix" and fd.head and fd.brief and (repo, pr_num) not in live_prs:
+             rd, att_id = route.pick(route_state, {"kind": "fix", "now": eff_now}), f"fix:{repo}#{pr_num}:{fd.head}"
+             gen_wants.append({"kind": "fix", "taskType": "fix", "repo": repo, "pr": pr_num, "head": fd.head, "base": pv.base or "main",
+                               "clientRequestId": att_id, "title": f"Fix {repo}#{pr_num}", "brief": fd.brief, "priority": 2,
+@@ -739,7 +890,7 @@ def _run_tick_locked(
+         elif ld.action == "hold" and ld.head and pv.held_reason != ld.reason:
+             actions.append(Action("journal_event", f"{repo}#{pr_num}", f"hold {repo}#{pr_num} ({ld.reason})",
+                                   MappingProxyType({"event": {"event": "merge_held", "repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "data": {"reason": ld.reason}}})))
+-        elif gd.verdict == "none" and not pv.held_reason:
++        elif gd.verdict == "none" and not pv.held_reason and (repo, pr_num) not in live_prs:
+             rd, att_id = route.pick(route_state, {"kind": "gate", "now": eff_now}), f"gate:{repo}#{pr_num}:{pv.head}"
+             gen_wants.append({"kind": "gate", "taskType": "review", "repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base or "main",
+                               "clientRequestId": att_id, "title": f"Gate {repo}#{pr_num}", "brief": f"Gate review {repo}#{pr_num} head {pv.head} against {pv.base or 'main'}.",
+@@ -765,6 +916,12 @@ def _run_tick_locked(
+     for (repo, pr_num), pv in sorted(jstate.merged_prs.items()):
+         if pv.partial or pv.ticket is None or ((tv := jstate.tickets.get((repo, pv.ticket))) is not None and tv.stage in ("closed", "abandoned")):
+             continue
++        if cur is not None:
++            tk_key = (repo, pv.ticket)
++            if tk_key not in cur["open_issues"] or tk_key in open_pr_tks or tk_key in live_tks or tk_key in raw_closed_tks:
++                continue
++            if pv.merged_ts is not None and any(e.repo == repo and e.ticket == pv.ticket and e.event in ("ticket_started", "ticket_opened") and e.ts > pv.merged_ts for e in stream):
++                continue
+         sub, orig_idxs = slice_for_pr(repo, pr_num)
+         ld = land.decide(sub, repo, pr_num, head=pv.head, base=pv.base)
+         pr_unk.extend(_remap_unknowns(ld.unknown, orig_idxs, stream))
+@@ -775,21 +932,29 @@ def _run_tick_locked(
+ 
+     # Tier 6: reap
+     mark_tier("reap")
+-    reap_plan = reap.dead({"events": stream, **{k: extra[k] for k in _REAP_EXTRA_KEYS if k in extra}} if extra else stream, eff_now)
++    reap_kw: dict[str, Any] = {"events": stream, **{k: extra[k] for k in _REAP_EXTRA_KEYS if k in extra}} if (extra or cur is not None) else {}
++    if cur is not None:
++        reap_kw["activity"] = {**{tid: {"title": str(t.get("title") or ""), **({"last_activity_ts": t["updatedAt"]} if _finite(t.get("updatedAt")) is not None else {})} for tid, t in cur["unsettled_threads"].items() if isinstance(t, Mapping)}, **(extra.get("activity") if isinstance(extra.get("activity"), Mapping) else {})}
++        reap_kw["open_prs"] = set(reap_kw.get("open_prs") or ()) | open_pr_tks
++    reap_plan = reap.dead(reap_kw if reap_kw else stream, eff_now)
+     reap_evs = {ev["data"].get("run_id"): ev for ev in reap_plan.events if ev.get("event") == "run_reaped"}
++    settled_thrs: set[str] = set()
+     for dr in reap_plan.runs:
++        if cur is not None and (not dr.thread or dr.thread not in cur["unsettled_threads"]): continue
+         rev = reap_evs.get(dr.run_id)
+         has_thr = bool(dr.thread and _valid_thread(dr.thread) and dr.action in ("settle", "release", "park"))
+-        if has_thr:
++        if has_thr and dr.thread not in settled_thrs:
++            settled_thrs.add(str(dr.thread))
+             actions.append(Action("t3_settle", str(dr.thread), f"settle dead run {dr.run_id} ({dr.category}:{dr.reason})",
+                                   MappingProxyType({"thread": dr.thread, "run_id": dr.run_id, "events": (rev,) if rev else ()})))
+-        elif rev is not None:
++        elif not has_thr and rev is not None:
+             actions.append(Action("journal_event", dr.run_id, f"reap {dr.run_id} ({dr.category}:{dr.reason})", MappingProxyType({"event": rev})))
+-        if dr.action == "park" and dr.repo and dr.ticket is not None:
++        if dr.action == "park" and dr.repo and dr.ticket is not None and _can_park(cur, dr.repo, dr.ticket, start.PARK_LABEL, live_tks, open_pr_tks):
+             actions.append(Action("gh_label", f"{dr.repo}#{dr.ticket}", f"label {dr.repo}#{dr.ticket} {start.PARK_LABEL} ({dr.reason})",
+                                   MappingProxyType({"repo": dr.repo, "ticket": dr.ticket, "label": start.PARK_LABEL, **({"require_key": dr.run_id} if has_thr else {})})))
+ 
+     seen_cids: set[str] = set()
++    active_cids = {c.claim_id for c in jstate.claims.values()} if cur is not None else None
+     for cev in expired_claims:
+         cid = str((cev.get("data") or {}).get("claim_id") or "")
+         if cid and cid not in seen_cids:
+@@ -797,7 +962,7 @@ def _run_tick_locked(
+             actions.append(Action("claim_release", f"claim:{cid}", f"release claim {cid} ({cev['data'].get('reason')})", MappingProxyType({"claim_id": cid, "event": cev})))
+     reap_c_evs = {ev["data"].get("claim_id"): ev for ev in reap_plan.events if ev.get("event") == "claim_released"}
+     for cl in reap_plan.claims:
+-        if cl.claim_id not in seen_cids:
++        if cl.claim_id not in seen_cids and (active_cids is None or cl.claim_id in active_cids):
+             seen_cids.add(cl.claim_id)
+             cev = reap_c_evs.get(cl.claim_id) or {"event": "claim_released", "repo": cl.repo, "ticket": cl.ticket, "pr": cl.pr, "thread": cl.thread,
+                                                   "data": {"claim_id": cl.claim_id, "owner": cl.owner, "reason": cl.reason}}
+@@ -805,11 +970,32 @@ def _run_tick_locked(
+ 
+     # Tier 7: start
+     mark_tier("start")
+-    start_res = start.ready({"events": stream, "now": eff_now, "config": cfg, **{k: extra[k] for k in _START_EXTRA_KEYS if k in extra}})
+-    claim_reqs = [claims.Request(c.repo, c.ticket, c.scope, f"ticket:{c.repo}#{c.ticket}:a{c.attempt}", eff_now, c.ticket_type) for c in start_res.start if c.scope]
++    start_kw: dict[str, Any] = {"events": stream, "now": eff_now, "config": cfg, **{k: extra[k] for k in _START_EXTRA_KEYS if k in extra}}
++    if cur is not None:
++        tk_pulls: dict[tuple[str, int], list[dict[str, Any]]] = {}
++        for (r, n), p in cur["open_prs"].items():
++            if not isinstance(p, Mapping): continue
++            for t in (p.get("tickets") or ()) or ((p.get("ticket"),) if p.get("ticket") is not None else ()):
++                if (ti := _valid_pos_int(t)) is not None: tk_pulls.setdefault((r, ti), []).append({"repo": r, "number": n, **dict(p), "ticket": ti})
++        start_kw.setdefault("tickets", [{"repo": r, "number": n, **dict(i), **({"pulls": tk_pulls[(r, n)]} if (r, n) in tk_pulls else {})} for (r, n), i in sorted(cur["open_issues"].items()) if isinstance(i, Mapping) and "stage:todo" in (i.get("labels") or ()) and not ({"stage:started", "stage:backlog"} & set(i.get("labels") or ()))])
++        start_kw.setdefault("open_prs", [{"repo": r, "number": n, **dict(p)} for (r, n), p in cur["open_prs"].items() if isinstance(p, Mapping)])
++        if not ({"load", "load1", "load5"} & set(start_kw)):
++            la = loadavg if loadavg is not None else (cur.get("loadavg") if isinstance(cur.get("loadavg"), (list, tuple)) else None)
++            if la is None:
++                start_kw["load1"], start_kw["load5"], _ = os.getloadavg()
++            else:
++                l1, l5 = (_finite(la[0]), _finite(la[1])) if len(la) >= 2 else (None, None)
++                if l1 is None or l5 is None or l1 < 0 or l5 < 0:
++                    raise ValueError(f"loadavg must contain finite non-negative (load1, load5), got {la!r}")
++                start_kw["load1"], start_kw["load5"] = l1, l5
++        start_kw.setdefault("live_builders", len(live_thrs))
++    start_res = start.ready(start_kw)
++    rel_scopes = {(c.repo, c.ticket): tuple(p for p in c.scope if not p.startswith("/") and ".." not in p.split("/")) for c in start_res.start}
++    claim_reqs = [claims.Request(c.repo, c.ticket, rel_scopes[(c.repo, c.ticket)], f"ticket:{c.repo}#{c.ticket}:a{c.attempt}", eff_now, c.ticket_type) for c in start_res.start if rel_scopes[(c.repo, c.ticket)]]
+     admitted = {(r.repo, r.ticket) for r in claims.admit(claims_state, claim_reqs, now=eff_now).admitted} if claim_reqs else set()
+     for cand in start_res.start:
+-        if cand.scope and (cand.repo.lower(), cand.ticket) not in admitted:
++        cscope = rel_scopes[(cand.repo, cand.ticket)]
++        if (cand.repo, cand.ticket) in live_tks or (cand.scope and not cscope) or (cscope and (cand.repo.lower(), cand.ticket) not in admitted):
+             continue
+         rd, att_id = route.pick(route_state, {"kind": "build", "task_type": cand.ticket_type or "standard", "now": eff_now}), f"ticket:{cand.repo}#{cand.ticket}:a{cand.attempt}"
+         want: dict[str, Any] = {"kind": "build", "taskType": cand.ticket_type or "standard", "repo": cand.repo, "ticket": cand.ticket,
+@@ -818,10 +1004,12 @@ def _run_tick_locked(
+                                 **({"preferred": rd.entry_id} if not rd.fallback and rd.entry_id else {}),
+                                 **({"workspaceStrategy": {"type": "worktree", "baseRef": cand.stack_ref, "startFromOrigin": True}} if cand.stack_ref else {})}
+         gen_wants.append(want)
+-        want_extras[att_id] = {"scope": cand.scope, "attempt_num": cand.attempt, "lease_seconds": claims.lease_seconds(claims_state, cand.ticket_type)}
+-        start_labels[att_id] = Action("gh_label", f"{cand.repo}#{cand.ticket}", f"label {cand.repo}#{cand.ticket} stage:started",
+-                                      MappingProxyType({"repo": cand.repo, "ticket": cand.ticket, "label": "stage:started", "remove_label": "stage:todo", "require_key": att_id}))
++        want_extras[att_id] = {"scope": cscope, "attempt_num": cand.attempt, "lease_seconds": claims.lease_seconds(claims_state, cand.ticket_type)}
++        if cur is None or "stage:started" not in ((cur["open_issues"].get((cand.repo, cand.ticket)) or {}).get("labels") or ()):
++            start_labels[att_id] = Action("gh_label", f"{cand.repo}#{cand.ticket}", f"label {cand.repo}#{cand.ticket} stage:started",
++                                          MappingProxyType({"repo": cand.repo, "ticket": cand.ticket, "label": "stage:started", "remove_label": "stage:todo", "require_key": att_id}))
+     for park in start_res.parked:
++        if not _can_park(cur, park.repo, park.ticket, park.label, live_tks, open_pr_tks): continue
+         pkey = f"park-label:{park.repo}#{park.ticket}"
+         park_ev = {"event": "start_refused", "repo": park.repo, "ticket": park.ticket,
+                    "data": {"reason": park.reason, "category": "parked", "consecutive": park.consecutive, "parked": True, "label": park.label}}
+@@ -845,7 +1033,6 @@ def _run_tick_locked(
+             if req.attempt in start_labels:
+                 actions.append(start_labels[req.attempt])
+ 
+-    gh_fn, t3_fn = (gh if gh is not None else _run_gh), (t3 if t3 is not None else _run_t3)
+     dec_path, own_path = Path(decisions_path).expanduser(), (Path(owner_board_path).expanduser() if owner_board_path is not None else None)
+     board_fn: BoardSyncFn = sync_board if sync_board is not None else (lambda b, cs, ws: _sync_board_file(_board_path_for(b, dec_path, own_path), cs, ws, now=eff_now))
+     results: list[ActionResult] = []
+@@ -878,16 +1065,20 @@ def _run_tick_locked(
+     mark_tier("ask")
+     ask_state = ask.evaluate(preview_events, now=eff_now)
+     ask_actions: list[Action] = []
++    existing_by_board = {b: (_read_board_items(_board_path_for(b, dec_path, own_path)) if sync_board is None else None) for b in ("decisions", "owner")}
++    existing_ids = {it["id"] for items in existing_by_board.values() if items for it in items if isinstance(it.get("id"), str)}
++    kept_cards = tuple(c for c in ask_state.cards if (c.repo and c.pr is not None and (c.repo, c.pr) in cur["open_prs"]) or (c.repo and c.pr is None and c.ticket is not None and (c.repo, c.ticket) in cur["open_issues"]) or (c.repo is None and (c.id in jstate.pending_decisions or c.id in existing_ids))) if cur is not None else ask_state.cards
++    kept_ids = {c.id for c in kept_cards}
+     ask_ev_by_board: dict[str, list[dict[str, Any]]] = {"decisions": [], "owner": []}
+-    card_board = {c.id: c.board for c in ask_state.cards}
++    card_board = {c.id: c.board for c in kept_cards}
+     for aev in ask_state.events:
+         subj = str((aev.get("data") or {}).get("subject") or aev.get("item") or "")
++        if cur is not None and aev.get("event") == "decision_raised" and subj not in kept_ids: continue
+         bname = (aev.get("data") or {}).get("board") or card_board.get(subj) or "decisions"
+         ask_ev_by_board["owner" if bname == "owner" else "decisions"].append(aev)
+     synced_boards: set[str] = set()
+     for bname in ("decisions", "owner"):
+-        bcards = ask_state.by_board.get(bname, ())
+-        existing = _read_board_items(_board_path_for(bname, dec_path, own_path)) if sync_board is None else None
++        bcards, existing = tuple(c for c in kept_cards if c.board == bname), existing_by_board[bname]
+         needs_sync = bool(bcards or ask_state.withdrawn) if (sync_board is not None or existing is None) else _reconcile_board(existing, bcards, ask_state.withdrawn)[1]
+         if needs_sync:
+             synced_boards.add(bname)
+@@ -911,6 +1102,8 @@ def _format_summary(res: TickResult) -> str:
+         f"tick [{'DRY-RUN' if res.dry_run else 'LIVE'}] elapsed={res.elapsed_seconds:.3f}s tiers={' -> '.join(res.tiers)}",
+         f"actions={len(res.actions)} failed={failed} appended={len(res.appended)} unknown={len(res.unknown)} unreadable={res.unreadable}",
+     ]
++    if res.error:
++        lines.append(f"error: {res.error}")
+     if res.counts:
+         lines.append("by_kind: " + ", ".join(f"{k}={v}" for k, v in sorted(res.counts.items())))
+     for r in res.results:
+@@ -929,11 +1122,27 @@ def main(argv: Sequence[str] | None = None) -> int:
+     p.add_argument("--journal", action="append", default=None, help="Journal file or directory (repeatable).")
+     p.add_argument("--decisions", default=str(DEFAULT_DECISIONS_PATH), help="Path to decisions.json board file.")
+     p.add_argument("--owner-board", default=None, help="Path to mac-ops-owner.json board file.")
++    p.add_argument("--config", default=None, help="Path to tickets config JSON file.")
++    p.add_argument("--models", default=None, help="Path to models JSON file.")
+     p.add_argument("--since", type=float, default=None, help="Only read events at or after this Unix timestamp (--dry-run only).")
+     p.add_argument("--until", type=float, default=None, help="Only read events at or before this Unix timestamp (--dry-run only).")
+     p.add_argument("--now", type=float, default=None, help="Override current Unix timestamp.")
++    p.add_argument("--offline-replay", action="store_true", help="Skip live current-state reads (--dry-run only).")
+     p.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary.")
+     args = p.parse_args(list(argv) if argv is not None else None)
++    if args.offline_replay and not args.dry_run:
++        print("tick: --offline-replay requires --dry-run", file=sys.stderr); return 1
++    cfg_arg = mod_arg = None
++    for flag, raw_p in (("--config", args.config), ("--models", args.models)):
++        if raw_p is None: continue
++        try:
++            loaded = json.loads(Path(raw_p).expanduser().read_text(encoding="utf-8"))
++        except (OSError, ValueError) as exc:
++            print(f"tick: failed reading {flag} {raw_p}: {exc}", file=sys.stderr); return 1
++        if not isinstance(loaded, Mapping):
++            print(f"tick: {flag} {raw_p} must be a JSON object", file=sys.stderr); return 1
++        if flag == "--config": cfg_arg = loaded
++        else: mod_arg = loaded
+     jpaths = [Path(x).expanduser() for x in (args.journal or [str(DEFAULT_JOURNAL_DIR)])]
+     for jp in jpaths:
+         if not jp.exists():
+@@ -942,24 +1151,28 @@ def main(argv: Sequence[str] | None = None) -> int:
+             print(f"tick: no events-*.jsonl files found in {jp}", file=sys.stderr); return 1
+         if jp.is_file() and not os.access(jp, os.R_OK):
+             print(f"tick: journal file not readable: {jp}", file=sys.stderr); return 1
++    fetch_cur = (not args.offline_replay) and args.since is None and args.until is None and (args.journal is None or any(jp.is_dir() or jp.resolve() == DEFAULT_JOURNAL_DIR.resolve() for jp in jpaths))
+     try:
+         res = run_tick(jpaths[0] if len(jpaths) == 1 else jpaths, dry_run=args.dry_run, now=args.now, since=args.since,
+-                       until=args.until, decisions_path=args.decisions, owner_board_path=args.owner_board)
++                       until=args.until, config=cfg_arg, models=mod_arg, decisions_path=args.decisions,
++                       owner_board_path=args.owner_board, fetch_current=fetch_cur)
+     except (OSError, ValueError) as exc:
+         print(f"tick: {exc}", file=sys.stderr); return 1
+     failed = sum(1 for r in res.results if not r.ok)
++    if res.error: print(f"tick: {res.error}", file=sys.stderr)
+     try:
+         if args.as_json:
+             print(json.dumps({"ts": res.ts, "elapsed_seconds": res.elapsed_seconds, "dry_run": res.dry_run, "tiers": list(res.tiers),
+                               "counts": dict(res.counts), "failed": failed, "appended": len(res.appended),
+                               "unknown_count": len(res.unknown), "unknown": list(res.unknown[:50]), "unreadable": res.unreadable,
++                              **({"error": res.error} if res.error else {}),
+                               "actions": [{"kind": r.action.kind, "target": r.action.target, "detail": r.action.detail,
+                                            "ok": r.ok, "skipped": r.skipped, "output": r.output} for r in res.results]}, indent=2))
+-        else:
++        elif not res.error:
+             print(_format_summary(res))
+     except BrokenPipeError:
+-        return 0 if (res.dry_run or failed == 0) else 1
+-    return 0 if (res.dry_run or failed == 0) else 1
++        return 0 if (not res.error and (res.dry_run or failed == 0)) else 1
++    return 0 if (not res.error and (res.dry_run or failed == 0)) else 1
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/evidence/MO-2155/check-proof.md b/evidence/MO-2155/check-proof.md
+new file mode 100644
+index 000000000..72e9ccc76
+--- /dev/null
++++ b/evidence/MO-2155/check-proof.md
+@@ -0,0 +1,29 @@
++# Check proof
++
++Command: `python3 scripts/mac_ops_fast_check.py`
++Host: Shyams-M4.local
++Python: `/usr/bin/python3`
++Checked commit: `b6d7eda446ca6a8a1fe666aa074769ca07d892c7`
++Working tree clean when the checks ran: yes
++Run result: failed
++
++Wall seconds: 301
++
++| Check | Command | Result | Detail | Seconds |
++| --- | --- | --- | --- | --- |
++| test isolation: unittest + overnight selftest, no live gh call or log row | `python3 -m unittest; python3 coordinator/overnight/overnight selftest` | failed | the command timed out | 300.8 |
++| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.5 |
++| installed selftest | `installed_selftest(ROOT)` | passed | exit 0, 38 PASS | 27.0 |
++| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/overnight/overnight coordinator/bin/coord-watch coordinator/bin/scorecard coordinator/pi/bin/coord-tick` | passed | 43 findings, all in the baseline | 0.3 |
++| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py coordinator/bin/core_gh.py coordinator/bin/core_gh_cli.py coordinator/bin/core_policy.py coordinator/bin/core_runner.py coordinator/bin/core_scheduler.py coordinator/bin/core_stall.py coordinator/bin/core_status.py coordinator/bin/core_store.py` | passed | 9 modules, no issues | 7.8 |
++| finding rules | `check_finding_rules(changed files)` | passed |  | 0.3 |
++| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-f0iqlj0n -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-f0iqlj0n/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 3.5 |
++| heavy help | `python3 heavy.py --help` | passed |  | 1.0 |
++| python syntax: coordinator/v2/journal.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/v2/journal.py` | not run | an earlier check failed | 0.0 |
++| python syntax: coordinator/v2/tick.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' coordinator/v2/tick.py` | not run | an earlier check failed | 0.0 |
++| python syntax: tests/test_v2_tick_current_state_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_v2_tick_current_state_proof.py` | not run | an earlier check failed | 0.0 |
++
++A result is `passed`, `failed` or `not run`. The checks run at once, so a
++failed check does not stop the others. A tool that is not on this machine
++is recorded as `not run` too, and leaves the run incomplete: the run is
++then not a pass.
+diff --git a/evidence/MO-2155/runs.md b/evidence/MO-2155/runs.md
+new file mode 100644
+index 000000000..4481dad6b
+--- /dev/null
++++ b/evidence/MO-2155/runs.md
+@@ -0,0 +1,63 @@
++# MO-2111 / #2155 Proof Runs & Live Side-by-Side Comparison
++
++## 1. Red on `origin/main` (`7e472adda76312a353fc55774cd366b65e5c5216`)
++
++### Proof command on `origin/main`
++```
++$ python3 -m unittest tests.test_v2_tick_current_state_proof
++ModuleNotFoundError: No module named 'tests.test_v2_tick_current_state_proof'
++Ran 1 test in 0.000s
++FAILED (errors=1)
++```
++
++### Live dry-run baseline on `origin/main` (`2026-12-06T22:36:14Z`)
++```
++$ python3 coordinator/v2/tick.py --dry-run --json
++elapsed: 5.5965s | unknown_count: 39 | unreadable: 0
++counts: {'journal_event': 1498, 'gh_merge': 20, 'gh_comment': 5, 'gh_close': 42, 't3_settle': 5174, 'claim_release': 40, 't3_launch': 438, 'gh_label': 356, 'board_sync': 2}
++unknown reasons: [('unknown_event', 'ticket_abandoned'): 35, ('unknown_event', 'board_refused'): 2, ('unknown_event', 'scope_read_failed'): 2]
++```
++
++## 2. Green on branch head
++
++### Proof command
++```
++$ python3 -m unittest -v tests.test_v2_tick_current_state_proof
++test_failure_paths_unreadable_partial_malformed_and_true_unknowns (tests.test_v2_tick_current_state_proof.V2TickCurrentStateProofTests) ... ok
++test_fetch_current_multi_repo_paginated_t3_and_mid_wait_state_changes (tests.test_v2_tick_current_state_proof.V2TickCurrentStateProofTests) ... ok
++test_settled_history_plans_nothing_and_only_open_work_is_planned (tests.test_v2_tick_current_state_proof.V2TickCurrentStateProofTests) ... ok
++
++----------------------------------------------------------------------
++Ran 3 tests in 0.012s
++
++OK
++```
++
++### Live dry-run twice in a row (post self-review fixes, `2026-12-06T23:07Z`)
++```
++RUN1: 6.8641s | unknown_count: 0 | unreadable: 0 | counts: {'journal_event': 14, 'gh_comment': 2, 't3_settle': 5, 't3_launch': 10, 'gh_label': 2, 'board_sync': 1}
++RUN2: 6.8223s | unknown_count: 0 | unreadable: 0 | counts: {'journal_event': 14, 'gh_comment': 2, 't3_settle': 5, 't3_launch': 10, 'gh_label': 2, 'board_sync': 1}
++IDEMPOTENT: True (len=34, identical (kind, target, detail) sequence across both runs; 0 growth; +1 gate vs 22:56Z is newly opened PR #2156 itself)
++```
++
++## 3. Live Side-by-Side Comparison (`2026-12-06T22:56Z`)
++
++Current live GitHub + T3 state across all 13 configured repos:
++- Live open PRs: 14 total (2 draft: `alpha-agent#675`, `#703`; 12 non-draft: `Concerning#128`, `CineJar#85`, `CineJar#88`, `alpha-agent#770`, `#772`, `#775`, `#776`, `#777`, `#779`, `#780`, `#781`, `tunerise#169`). 0 gate-PASS unmerged PRs.
++- Live open issues: 35 total across 13 repos.
++- Live T3 state (`coordq status` / `t3_thread_list settled=false`): `cap=999`, `live=2` (`MO-2111` / `#2155` and `AT#770 gate findings`), `queued=0`.
++
++| Category | Old loop (`drive.log` + `lanes.log` at 22:54–22:56Z) | `v2/tick.py --dry-run --json` (22:56:02Z) | Before (`origin/main`) | Explanation of every difference |
++|---|---|---|---|---|
++| `gh_merge` | 0 merges (0 gate-PASS PRs open) | **0** | 20 (all already merged/test PRs) | Exact match (0 merges of already-merged or closed PRs). |
++| `gh_close` | 0 closes | **0** | 42 (41 closed + `#740` with open PR `#779`) | Exact match (0 closes of already-closed issues; `#740` skipped because open PR `#779` references it). |
++| `t3_launch` (build) | 0 starts (`MO` busy with `#2155`, `JAR`/`TNR` at `maxBuilders=1`, `AT` busy with `#770`) | **2** (`alpha-agent#725`, `alpha-agent#727`) | 356 | Both `#725` and `#727` are open `stage:todo`, `priority:1`, `type:standard` issues with no open PR and no live T3 thread. The old loop skipped `AT` starts because `alpha-agent` has a running fixer (`#770`) under `lanes=1`, whereas `tickets.json` has no `maxBuilders` cap on `alpha-agent` so `v2/start.py` admits up to 3 starts per pass. Zero launches for closed issues, `stage:started`, `stage:backlog`, or issues with a live thread (`#2155`). |
++| `gh_label` | 0 labels | **2** (`stage:started` on `alpha-agent#725`, `#727`) | 356 | 1:1 paired with the 2 build launches above (`require_key` gated); 0 labels planned for issues already carrying `stage:started` or `stage:parked`. |
++| `t3_launch` (gate) | 0 gates (`TNR#169` deferred for floor `maxBuilders=1`; `AT#775` WIP without `Builder check: PASS`; `AT#772` waiting next gatekeep cycle) | **3** (`alpha-agent#772` at `3b6b468f`, `alpha-agent#775` at `b70f319a`, `tunerise#169` at `d7ef9085`) | 66 | All 3 are live open non-draft PRs whose live head has no gate verdict yet (`#772` and `#169` moved to new heads not yet gated in the journal; `#775` is not in the journal and v2 `gate.py` does not inspect PR body `Builder check` markers or per-repo `maxBuilders` on review launches). |
++| `t3_launch` (fix) | 0 fixes (`JAR#88` deferred for floor `maxBuilders=1`; `JAR#85` and `AT#770` already running fixers; `NING#128` fix-idle) | **4** (`CineJar#88`, `alpha-agent#776`, `#777`, `#779`) | 16 | All 4 are live open PRs with `gate=FAIL` on their current head and no active fixer thread (`JAR#85`, `AT#770`, `NING#128`, `AT#780`, `AT#781` are all correctly skipped as in-flight/idle/round-cap). Old `lanes.log` deferred `JAR#88` on `maxBuilders=1`; `AT#776/#777/#779` are unfixed FAIL heads in the journal. |
++| `t3_settle` | 1 idle-settle (`mcp:launch:361383ff...`) | **5** (`44013aea`, `1b871a5c`, `0d4231a2`, `ac08317c`, `97f81754`) | 5,174 | All 5 are genuinely `settled=false` threads in T3 right now with terminal `interrupted`/`failed` status (`MO#1744`, `JAR#87`, `AT#724`, `TNR design passes`, `Alpha design Fable`), deduplicated to 1 settle per thread. Neither of the 2 live running threads (`MO-2111` `#2155` and `AT#770`) is touched. |
++| `gh_comment` | 0 | **2** (`round_cap` on open `alpha-agent#780`, `#781`) | 5 | Both `#780` and `#781` are live open PRs at round cap without a `round_cap` journal receipt yet; old closed PRs (`#685`, `#729`, `#747`) are no longer planned. |
++| `claim_release` | 0 (1 live claim on `#2155`) | **0** | 40 | Historical superseded claims are no longer re-released; live claim on `#2155` stays held. |
++| `board_sync` | unchanged (3 cards on `decisions.json`) | **1** (`decisions`: 2 live cards `claude-fable-spend-limit` + `round-cap:alpha-agent#770`) | 2 (125 + 189 historical cards) | Closed/merged PR and issue cards are filtered out; `mac-ops-owner.json` needs 0 changes; `decisions.json` has only live open cards. |
++| `journal_event` | — | **15** (3 live PR holds, 1 live reap, 11 `stage:todo` open-issue refusals) | 1,499 | Only current open PRs/issues/unsettled threads emit journal events (down 99%). |
++| `unknown_count` | 0 | **0** | 39 | `ticket_abandoned` (35), `board_refused` (2), `scope_read_failed` (2) classified via `journal.KNOWN_EVENTS`. |

@@ -1,12 +1,12 @@
 # With-and-without trials for loop, prompt and skill changes
 
 Status: design proposal for [#505](https://github.com/shyamsivakumar/mac-ops/issues/505)
-(MO-1069), written 2026-11-18. `evals/harbor/trial.py` now implements the arm
+(MO-1069), written 2026-11-18. `evals/harbor/trial.py` implements the arm
 overlay, paired sign test, A/A control, Claim A/B rules, and `< 20` task
-validity guard (`INSUFFICIENT_TASKS`). `evals/harbor/sets/ladder.json` currently
-has 13/20 tasks, so until it reaches 20 tasks and a first trial confirms the
-thresholds, loop, prompt and skill changes continue under the ship-and-score
-rule in [evals.md](evals.md).
+validity guard (`INSUFFICIENT_TASKS`), and `evals/harbor/sets/ladder.json` now
+holds 20 verified tasks (meeting the Stage 1 task floor). Until a live Docker
+trial confirms the thresholds and pi overlay wiring, loop, prompt and skill
+changes continue under the ship-and-score rule in [evals.md](evals.md).
 
 ## Problem
 

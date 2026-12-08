@@ -1,0 +1,684 @@
+diff --git a/evidence/MO-2185/check-proof.md b/evidence/MO-2185/check-proof.md
+new file mode 100644
+index 000000000..103ef93d6
+--- /dev/null
++++ b/evidence/MO-2185/check-proof.md
+@@ -0,0 +1,29 @@
++# Check proof
++
++Command: `python3 scripts/mac_ops_fast_check.py`
++Host: Shyams-M4.local
++Python: `/usr/bin/python3`
++Checked commit: `52a81da94882086e0dc5191029ba40ebe1423e51`
++Working tree clean when the checks ran: yes
++Run result: passed
++
++Wall seconds: 58
++
++| Check | Command | Result | Detail | Seconds |
++| --- | --- | --- | --- | --- |
++| test isolation: unittest, no live gh call or log row | `python3 -m unittest` | passed | gh-usage rows for mac-ops-test 0, skips.log lines 0, unchanged after the run; gh-usage lines in total 533 -> 551; unittest installed the fake `gh` and `t3mcp` itself; no call the fake `gh` refused; the isolation tests passed; 232 tests ran (unittest exited 0) | 57.4 |
++| lane selection | `python3 scripts/mac_ops_fast_check.py --lane-selection` | passed |  | 0.1 |
++| installed v2 smoke | `installed_v2_smoke(ROOT)` | passed | exit 0, 5 v2 smoke checks PASS | 2.2 |
++| ruff F,B | `uvx ruff@0.14.0 check --select F,B --output-format json --extend-exclude 'evals/harbor/tasks/*/tests/files' . coordinator/tools/ticket` | passed | 24 findings, all in the baseline | 0.2 |
++| mypy | `uvx mypy@1.18.2 --strict --follow-imports=silent --ignore-missing-imports --python-version 3.9 board_resources.py coordinator/tools/core_gh.py coordinator/tools/core_gh_cli.py coordinator/tools/core_policy.py coordinator/tools/core_runner.py coordinator/tools/core_scheduler.py coordinator/tools/core_store.py` | passed | 7 modules, no issues | 0.7 |
++| finding rules | `check_finding_rules(changed files)` | passed |  | 0.1 |
++| TLC heavy queue model | `/opt/homebrew/opt/openjdk@17/bin/java -Xmx128m -Djava.io.tmpdir=/private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-1ks_j8yh -cp /Users/shyamsivakumar/Code/llmwiki/runtime/tla/tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir /private/var/folders/d3/kwh8z2bj1rlgy6ld9fcpnpk00000gn/T/mac-ops-test/heavy-queue-tlc-1ks_j8yh/states -config HeavyQueue.cfg HeavyQueue.tla` | passed |  | 0.8 |
++| heavy help | `python3 heavy.py --help` | passed |  | 0.3 |
++| python syntax: runtime/agents/deny-merge-guard.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' runtime/agents/deny-merge-guard.py` | passed |  | 0.0 |
++| python syntax: tests/case_enforce_rule_gh_pr_cli_proof.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/case_enforce_rule_gh_pr_cli_proof.py` | passed |  | 0.0 |
++| python syntax: tests/test_enforce_rule_gh_pr_cli.py | `python3 -c 'import ast,sys;[ast.parse(open(f,'"'"'rb'"'"').read(),f) for f in sys.argv[1:]]' tests/test_enforce_rule_gh_pr_cli.py` | passed |  | 0.0 |
++
++A result is `passed`, `failed` or `not run`. The checks run at once, so a
++failed check does not stop the others. A tool that is not on this machine
++is recorded as `not run` too, and leaves the run incomplete: the run is
++then not a pass.
+diff --git a/evidence/MO-2185/runs.md b/evidence/MO-2185/runs.md
+new file mode 100644
+index 000000000..a97a4162c
+--- /dev/null
++++ b/evidence/MO-2185/runs.md
+@@ -0,0 +1,82 @@
++# MO-2185 (`MO-2124`) Empirical Runs — `rule-gh-pr-cli`
++
++## 1. Red Proof on `origin/main` (`ae7c6ad33d8294163435c78666c919b6ca61cfbd` and `985e48ad7f4914227f5b6b70a8cb72059c47be5a`)
++
++Command:
++```sh
++python3 -m unittest tests.test_enforce_rule_gh_pr_cli
++```
++
++Output (exit `1`, matches expected red signature `(No module named|ModuleNotFoundError|AssertionError)`):
++```text
++E
++======================================================================
++ERROR: test_enforce_rule_gh_pr_cli (unittest.loader._FailedTest)
++----------------------------------------------------------------------
++ImportError: Failed to import test module: test_enforce_rule_gh_pr_cli
++Traceback (most recent call last):
++  File "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/unittest/loader.py", line 154, in loadTestsFromName
++    module = __import__(module_name)
++ModuleNotFoundError: No module named 'tests.test_enforce_rule_gh_pr_cli'
++
++
++----------------------------------------------------------------------
++Ran 1 test in 0.000s
++
++FAILED (errors=1)
++```
++
++## 2. Green Proof on `mo2185-block-gh-pr-cli`
++
++Command:
++```sh
++python3 -m unittest -v tests.test_enforce_rule_gh_pr_cli
++```
++
++Output (exit `0`):
++```text
++test_activation_signals_and_allowed_commands (tests.case_enforce_rule_gh_pr_cli_proof.EnforceRuleGhPrCliTest) ... ok
++test_active_pr_mcp_blocks_bash_and_seshi_exec_witnesses (tests.case_enforce_rule_gh_pr_cli_proof.EnforceRuleGhPrCliTest) ... ok
++test_malformed_inputs_fail_closed_and_pi_guard_enforces (tests.case_enforce_rule_gh_pr_cli_proof.EnforceRuleGhPrCliTest) ... ok
++test_spec_and_matcher_register_gh_pr_cli_and_exec (tests.case_enforce_rule_gh_pr_cli_proof.EnforceRuleGhPrCliTest) ... ok
++
++----------------------------------------------------------------------
++Ran 4 tests in 0.592s
++
++OK
++```
++
++No-network sandbox verification:
++```sh
++sandbox-exec -p '(version 1) (allow default) (deny network*)' /usr/bin/python3 -m unittest tests.test_enforce_rule_gh_pr_cli
++```
++
++Output (exit `0`):
++```text
++....
++----------------------------------------------------------------------
++Ran 4 tests in 0.476s
++
++OK
++```
++
++Quick CI check (`python3 scripts/mac_ops_fast_check.py --quick`, exit `0`):
++```text
++fast-check quick: passed     0.2s ruff F,B 24 findings, all in the baseline
++fast-check quick: passed     0.0s python syntax: runtime/agents/deny-merge-guard.py
++fast-check quick: passed     0.0s python syntax: tests/case_enforce_rule_gh_pr_cli_proof.py
++fast-check quick: passed     0.0s python syntax: tests/test_enforce_rule_gh_pr_cli.py
++fast-check quick: passed     4.6s tests: tests/test_deny_ios_on_m4_proof.py
++fast-check quick: passed     1.1s tests: tests/test_enforce_rule_gh_pr_cli.py
++fast-check quick: passed    15.2s tests: tests/test_install_deny_rules.py
++fast-check quick: passed in 15s; not a proof run
++```
++
++## 3. Witness & Failure-Path Coverage
++
++- **2026-12-06 seshi trace witnesses replayed**:
++  - `01a248b9-be27-7200-adc7-c75843a34688:0` / `01a248c3-e004-7b10-bc64-f56c7e891ba1:3` / `01a248cf-e489-7283-b2aa-aafa5a248d68:5` / `01a248d0-e41c-7d40-826c-5c85e5c61769:3`: `exec` calling `tools.exec_command({cmd: \`gh pr view <n> --json ...\`})` -> `permissionDecision: "deny"`, family `gh_pr_cli`.
++  - `01a248cf-e489-7283-b2aa-aafa5a248d68:3`: `exec` `Promise.all(cmds.map(cmd => tools.exec_command({ cmd })))` with `gh pr view 1941 -R shyamsivakumar/mac-ops --json ...` -> `permissionDecision: "deny"`, family `gh_pr_cli`.
++- **Shell forms denied when PR MCP tools are active**: `gh pr *`, `gh run *`, `gh co *`, global flags (`-R`, `--repo=`, `--hostname`), wrappers (`heavy`, `timeout`, `env`, `/opt/homebrew/bin/gh`), nested shells (`bash -lc`, `eval`, `$()`), directory escapes (`cd /tmp && gh pr view 1938`).
++- **Allowed commands**: `gh issue *`, `gh api *`, `gh repo *`, `gh auth *`, commit messages, `echo`, heredoc bodies, and standalone sessions outside `.t3/worktrees/` where PR MCP tools are not active.
++- **Fail-closed paths**: malformed `MAC_OPS_PR_MCP_TOOLS`, non-boolean `pr_mcp_active`, malformed `mcp_tools` / `mcp_servers`, malformed/unterminated `exec` payloads containing `gh pr`/`gh run`, and interactive `permission_mode="default"` (hard-denied even with approval).
+diff --git a/runtime/agents/deny-merge-guard.py b/runtime/agents/deny-merge-guard.py
+index 145bd237c..65207e2b0 100755
+--- a/runtime/agents/deny-merge-guard.py
++++ b/runtime/agents/deny-merge-guard.py
+@@ -39,6 +39,7 @@ import glob
+ import json
+ import os
+ import re
++import shlex
+ import subprocess
+ import sys
+ import time
+@@ -103,7 +104,7 @@ MAX_NESTING = 4
+ ASCEND_ROOTS = ["~/Code/slash-eureka"]
+ SECRET_DIRS = ["~/.ssh"]
+ SECRET_FILE_RE = "(?:^|/)\\.(?:env(?:\\.[\\w.-]+)?|netrc|npmrc|pypirc)$|(?:^|/)auth\\.json$|(?:^|/)id_(?:rsa|dsa|ed25519|ecdsa)(?:\\.[\\w-]+)*$|(?:^|/)[\\w.-]+\\.(?:pem|key)$|(?:^|/)credentials(?:\\.json)?$|(?:^|/)(?:[\\w.-]*[._-])?tokens?(?:\\.[\\w-]+)*\\.(?:json|txt|ya?ml)$|(?:^|/)\\.ssh(?:/|$)"
+-FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny"}
++FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny", "gh_pr_cli": "deny"}
+ ASCEND_REASON = "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval"
+ SECRET_REASON = "commands on secret files (.env, auth.json, keys, tokens, ~/.ssh) are denied"
+ CLOUD_REASON = "printing secret values with gcloud or heroku needs the owner's approval"
+@@ -130,6 +131,15 @@ SYSCTL_BIN = "/usr/sbin/sysctl"
+ M1_CHIP_RE = re.compile(r"Apple M1(?: (?:Pro|Max|Ultra))?")
+ IOS_DEST_RE = re.compile(r"\bios\b|iphone", re.I)
+ IOS_MCP_TOOL_RE = re.compile(r"xcodebuildmcp", re.I)
++GH_PR_CLI_REASON = "PR MCP tools are active in this session; use pull_request_read, pull_request_list, pull_request_create, pull_request_update, pull_request_respond, pull_request_review, pull_request_merge, ci_logs, or ci_rerun instead of gh pr or gh run"
++PR_MCP_ENV = "MAC_OPS_PR_MCP_TOOLS"
++T3_MCP_ENVS = ("T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_NODE", "T3_ACP_MCP_ENTRYPOINT", "T3_MCP_ENDPOINT")
++PR_MCP_TOOL_RE = re.compile(r"(?:^|__|_|-)(?:pull_request_(?:read|list|create|update|respond|review|merge)|ci_(?:logs|rerun))$", re.I)
++EXEC_TOOL_RE = re.compile(r"^(?:exec|mcp__.*executor.*)$", re.I)
++EXEC_CALL_RE = re.compile(r"\b(?:exec_command|bash|shell|spawn|spawnSync|execFile|execFileSync|execSync|exec)\b")
++EXEC_LEX_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|`([^`]*)`|\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'")
++EXEC_GH_PR_RE = re.compile(r"\bgh\s+(?:-[^\n;|&`'\"()]*\s+)*(?:pr|run|co)\b")
++JS_ESCAPES = {"n": "\n", "r": "\n", "t": "\t", '"': '"', "'": "'", "`": "`", "\\": "\\"}
+ XCRUN_FLAG_1 = {"-v", "--verbose", "-l", "--log", "-r", "--run", "-n", "--no-cache", "-k", "--kill-cache"}
+ XCRUN_FLAG_2 = {"--sdk", "--toolchain"}
+ JS_RUNNERS = {"npx", "bunx", "pnpm", "yarn", "npm"}
+@@ -353,13 +363,48 @@ def gh_repo_personal(words, here):
+     return personal_url("https://" + ("github.com/" if owner_first else "") + value) is True
+ 
+ 
+-def gh_findings(words, here):
++def in_t3_worktree(path):
++    expanded = os.path.expanduser(str(path)) if path else ""
++    return bool(expanded) and any("/.t3/worktrees/" in p.replace("\\", "/").rstrip("/") + "/" for p in (os.path.abspath(expanded), os.path.realpath(expanded)))
++
++
++def _names(items):
++    return [x.get("name") if isinstance(x, dict) else x for x in items] if isinstance(items, list) else None
++
++
++def pr_mcp_active(payload, cwd, project_dir):
++    raw_env = os.environ.get(PR_MCP_ENV)
++    if raw_env:
++        return False if raw_env.strip().lower() in {"0", "false", "no", "off"} else True
++    if not isinstance(payload, dict):
++        return True
++    if payload.get("pr_mcp_active") is not None:
++        return payload["pr_mcp_active"] if isinstance(payload["pr_mcp_active"], bool) else True
++    for key in ("mcp_tools", "available_tools", "tools"):
++        if payload.get(key) is not None:
++            names = _names(payload[key])
++            if names is None or any(not isinstance(n, str) for n in names) or any(PR_MCP_TOOL_RE.search(n) for n in names):
++                return True
++    if payload.get("mcp_servers") is not None:
++        srv = payload["mcp_servers"]
++        names = list(srv.keys()) if isinstance(srv, dict) else _names(srv)
++        if names is None or any(not isinstance(n, str) for n in names) or any(re.sub(r"[_-]", "", n).lower() == "t3code" for n in names):
++            return True
++    is_pi = os.environ.get("MAC_OPS_DENY_RUNTIME") == "pi"
++    if any(in_t3_worktree(d) for d in [cwd or os.getcwd()] + ([project_dir] if project_dir and not is_pi else [])):
++        return True
++    return True if (not is_pi and not os.environ.get("COORDINATOR_TEST_ISOLATION_DIR") and any(os.environ.get(k) for k in T3_MCP_ENVS) and os.path.isdir(os.path.expanduser("~/.t3"))) else None
++
++
++def gh_findings(words, here, pr_mcp=False):
+     action = gh_action(words)
++    active = pr_mcp if isinstance(pr_mcp, bool) else in_t3_worktree(here)
++    found = [("gh_pr_cli", GH_PR_CLI_REASON)] if active and action[:1] in (["pr"], ["run"], ["co"]) else []
+     if action == ["pr", "merge"]:
+-        return [] if gh_repo_personal(words, here) else [("merge", MERGE_REASON)]
++        return found + ([] if gh_repo_personal(words, here) else [("merge", MERGE_REASON)])
+     if action in (["repo", "delete"], ["release", "delete"]):
+-        return [("remote_delete", DELETE_REASON)]
+-    return []
++        return found + [("remote_delete", DELETE_REASON)]
++    return found
+ 
+ 
+ def delete_method(words):
+@@ -767,7 +812,7 @@ def ios_findings(words):
+     return [("ios_on_m4", IOS_ON_M4_REASON)] if is_ios_command(words) and not is_m1_host() else []
+ 
+ 
+-def command_findings(commands, cwd, ascend_session):
++def command_findings(commands, cwd, ascend_session, pr_mcp=False):
+     """Every (family, reason) the commands trigger; a `cd` moves the directory later commands run in."""
+     here = cwd or os.getcwd()
+     found = []
+@@ -780,7 +825,7 @@ def command_findings(commands, cwd, ascend_session):
+         found += ios_findings(words)
+         found += sleep_findings(words)
+         if name == "gh":
+-            found += gh_findings(words, here)
++            found += gh_findings(words, here, pr_mcp=pr_mcp)
+         elif name in CLOUD_CLIS:
+             found += cloud_findings(name, words)
+         elif name == "git":
+@@ -797,12 +842,54 @@ def command_findings(commands, cwd, ascend_session):
+     return found
+ 
+ 
+-def decide(command, cwd, project_dir, permission_mode):
++def decide(command, cwd, project_dir, permission_mode, pr_mcp=False):
+     ascend_session = bool(project_dir) and in_ascend(project_dir)
+-    found = command_findings(list(real_commands(command)), cwd, ascend_session)
++    found = command_findings(list(real_commands(command)), cwd, ascend_session, pr_mcp=pr_mcp)
+     return conclude(found, command, cwd, permission_mode)
+ 
+ 
++def exec_commands(tool_input):
++    direct = []
++    for val in (tool_input.get("command"), tool_input.get("cmd")):
++        if isinstance(val, str):
++            direct.append((val, True))
++        elif isinstance(val, list) and all(isinstance(x, str) for x in val):
++            direct.append((" ".join(shlex.quote(x) for x in val), True))
++        elif val is not None:
++            return [], True
++    if direct:
++        return direct, False
++    cmds, fail_closed = [], False
++    for script in (tool_input.get("input"), tool_input.get("code"), tool_input.get("script")):
++        if script is not None and not isinstance(script, str):
++            fail_closed = True
++        elif script and EXEC_CALL_RE.search(script):
++            raws = [next((g for g in m.groups() if g is not None), None) for m in EXEC_LEX_RE.finditer(script)]
++            lits = [re.sub(r"\$\{\s*[\"']([\w-]+)[\"']\s*\}", r"\1", re.sub(r'\\(["\'`\\nrt])', lambda x: JS_ESCAPES[x.group(1)], r)) for r in raws if r is not None]
++            cmds.extend((lit, False) for lit in lits if lit)
++            toks = [t.strip() for t in lits if t.strip()]
++            split_gh = any(os.path.basename(toks[i]) == "gh" and gh_action(["gh"] + [w for t in toks[i + 1 : i + 6] for w in t.split()])[:1] in (["pr"], ["run"], ["co"]) for i in range(len(toks)))
++            fail_closed = fail_closed or split_gh or bool(EXEC_GH_PR_RE.search(EXEC_LEX_RE.sub(" ", script)))
++    return cmds, fail_closed
++
++
++def decide_exec(tool_name, tool_input, cwd, project_dir, permission_mode, pr_mcp):
++    cmds, fail_closed = exec_commands(tool_input)
++    ascend_session = bool(project_dir) and in_ascend(project_dir)
++    guarded = COMMAND_NAMES | CLOUD_CLIS | DELETE_TOOLS | DIRECTORY_CHANGERS
++    found = [("gh_pr_cli", GH_PR_CLI_REASON)] if pr_mcp and fail_closed else []
++    for text, is_direct in cmds:
++        parsed = list(real_commands(text))
++        if not is_direct:
++            parsed = [w for w in parsed if os.path.basename(w[0]) in guarded]
++        if parsed:
++            found += command_findings(parsed, cwd, ascend_session, pr_mcp=pr_mcp)
++    outcome = conclude(found, cmds[0][0] if cmds else tool_name, cwd, permission_mode)
++    if outcome:
++        outcome["target"] = tool_name
++    return outcome
++
++
+ def glob_base(pattern):
+     prefix = re.split(r"[*?\[{]", pattern, maxsplit=1)[0]
+     return prefix if prefix == pattern or prefix.endswith("/") else os.path.dirname(prefix)
+@@ -911,14 +998,18 @@ def main():
+     if tool_name == "ProgramName":
+         print(program(str(tool_input.get("command") or "")))
+         return 0
+-    if tool_name != "Bash" and tool_name not in PATH_TOOLS and not IOS_MCP_TOOL_RE.search(tool_name):
++    is_exec = bool(EXEC_TOOL_RE.search(tool_name))
++    if tool_name != "Bash" and not is_exec and tool_name not in PATH_TOOLS and not IOS_MCP_TOOL_RE.search(tool_name):
+         return 0
+-    command = str(tool_input.get("command") or "") if tool_name == "Bash" else tool_label(tool_name, tool_input)
++    command = str(tool_input.get("command") or "") if tool_name == "Bash" else (json.dumps(tool_input) if is_exec else tool_label(tool_name, tool_input))
+     try:
+         project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+         mode = payload.get("permission_mode")
++        pr_mcp = pr_mcp_active(payload, payload.get("cwd"), project_dir) if (tool_name == "Bash" or is_exec) else False
+         if tool_name == "Bash":
+-            outcome = decide(command, payload.get("cwd"), project_dir, mode)
++            outcome = decide(command, payload.get("cwd"), project_dir, mode, pr_mcp=pr_mcp)
++        elif is_exec:
++            outcome = decide_exec(tool_name, tool_input, payload.get("cwd"), project_dir, mode, pr_mcp)
+         else:
+             outcome = decide_tool(tool_name, tool_input, payload.get("cwd"), project_dir, mode)
+     except Exception:
+diff --git a/runtime/agents/deny-rules.json b/runtime/agents/deny-rules.json
+index 9fd881d49..4c49373c0 100644
+--- a/runtime/agents/deny-rules.json
++++ b/runtime/agents/deny-rules.json
+@@ -103,6 +103,9 @@
+     },
+     "sleep_loop": {
+       "mode": "deny"
++    },
++    "gh_pr_cli": {
++      "mode": "deny"
+     }
+   },
+   "ascend_bash_reason": "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval",
+@@ -112,7 +115,7 @@
+     "hook": {
+       "source": "runtime/agents/deny-merge-guard.py",
+       "target": "~/.claude/hooks/deny-merge-guard.py",
+-      "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*[Xx]code[Bb]uild[Mm][Cc][Pp].*"
++      "matcher": "Bash|exec|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*(?:[Xx]code[Bb]uild[Mm][Cc][Pp]|executor).*"
+     }
+   },
+   "scope_files": {
+diff --git a/tests/case_enforce_rule_gh_pr_cli_proof.py b/tests/case_enforce_rule_gh_pr_cli_proof.py
+new file mode 100644
+index 000000000..ef9bc1e00
+--- /dev/null
++++ b/tests/case_enforce_rule_gh_pr_cli_proof.py
+@@ -0,0 +1,345 @@
++import importlib.util
++import io
++import json
++import os
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++ROOT = Path(__file__).resolve().parents[1]
++TMP = Path(os.environ.get("TMPDIR", tempfile.gettempdir()))
++HOOK = ROOT / "runtime/agents/deny-merge-guard.py"
++SPEC = json.loads((ROOT / "runtime/agents/deny-rules.json").read_text())
++
++
++def _load(name, path):
++    spec = importlib.util.spec_from_file_location(name, path)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++install_mod = _load("install_deny_rules_gh_pr", ROOT / "scripts/install_deny_rules.py")
++hook_mod = _load("deny_merge_guard_gh_pr", HOOK)
++
++DENIED_BASH = (
++    "gh pr view 1938 --json body,comments,reviews",
++    "gh -R shyamsivakumar/mac-ops pr list",
++    "gh --repo=shyamsivakumar/mac-ops pr checks 1938",
++    "gh --hostname github.com pr diff 1938",
++    "gh pr create --title T --body B",
++    "gh pr edit 1938 --title T",
++    "gh pr comment 1938 -b ok",
++    "gh pr review 1938 --approve",
++    "gh pr merge 1938 --squash",
++    "gh co 1938",
++    "gh run view 99 --log-failed",
++    "gh -R shyamsivakumar/mac-ops run list",
++    "gh run watch 99",
++    "gh run rerun 99 --failed",
++    "heavy gh pr checks 1938",
++    "timeout 30 gh run view 99",
++    "GH_PAGER=cat env gh pr view 1938",
++    "/opt/homebrew/bin/gh pr view 1938",
++    "bash -lc 'gh pr view 1938'",
++    'eval "gh run view 99"',
++    'echo "$(gh pr view 1938)"',
++    "cd /tmp && gh pr view 1938",
++)
++ALLOWED_BASH = (
++    "gh issue view 2185",
++    "gh -R shyamsivakumar/mac-ops issue list",
++    "gh api repos/shyamsivakumar/mac-ops/pulls/1938",
++    "gh repo view",
++    "gh auth status",
++    'git commit -m "block gh pr view and gh run view"',
++    'echo "gh pr view 1938"',
++    "cat <<'EOF'\ngh pr view 1938\ngh run view 99\nEOF",
++)
++SESHI_EXEC_WITNESSES = (
++    {
++        "input": (
++            "text((await tools.exec_command({cmd:`gh pr view 1938 --json "
++            "body,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,"
++            "headRefOid,headRefName,baseRefName,state,mergeStateStatus,labels,title,url`}))"
++            ".structuredContent.output)"
++        )
++    },
++    {
++        "input": (
++            "const cmds = [\n"
++            "  `gh pr view 1941 -R shyamsivakumar/mac-ops --json number,title,state,reviews`,\n"
++            "  `git status -sb && git log --oneline -n 5`\n"
++            "];\n"
++            "const outs = await Promise.all(cmds.map(cmd => tools.exec_command({ cmd })));"
++        )
++    },
++    {"input": 'await tools.exec_command({cmd: "echo ok\\ngh run view 99 --log-failed"})'},
++    {"command": ["gh", "pr", "view", "1944", "-R", "shyamsivakumar/mac-ops"]},
++    {"input": 'await tools.exec_command({cmd: "gh " + "pr view 1938"})'},
++    {"input": "await tools.exec_command({cmd: `gh ${'pr'} view 1938`})"},
++    {"input": 'execFile("gh", ["-R", "shyamsivakumar/mac-ops", "run", "list"])'},
++    {"input": 'await tools.exec_command({cmd: ["gh", "pr", "view", "1"].join(" ")})'},
++)
++PI_HARNESS = """
++const guard = await import(process.argv[2]);
++let handler;
++guard.default({ on: (name, fn) => { if (name === "tool_call") handler = fn; } });
++const events = JSON.parse(process.argv[3]);
++const out = [];
++for (const item of events) {
++  const ctx = {
++    cwd: item.cwd,
++    mode: "print",
++    ui: { confirm: async () => true },
++    sessionManager: { getSessionId: () => "s1" },
++  };
++  const decision = await handler({ toolName: "bash", input: { command: item.cmd } }, ctx);
++  out.push(decision ? decision.reason : null);
++}
++console.log(JSON.stringify(out));
++"""
++
++
++class EnforceRuleGhPrCliTest(unittest.TestCase):
++    def setUp(self):
++        self.home = Path(tempfile.mkdtemp(prefix="gh-pr-cli-test-", dir=TMP))
++        self.wt = self.home / ".t3/worktrees/mac-ops/t3-witness"
++        self.plain = self.home / "Code/mac-ops"
++        self.wt.mkdir(parents=True)
++        self.plain.mkdir(parents=True)
++
++    def tearDown(self):
++        shutil.rmtree(self.home, ignore_errors=True)
++
++    def base_env(self, **extra):
++        drop = {
++            "MAC_OPS_ROLE",
++            "CLAUDE_PROJECT_DIR",
++            "MAC_OPS_PR_MCP_TOOLS",
++            "MAC_OPS_DENY_RUNTIME",
++            "COORDINATOR_TEST_ISOLATION_DIR",
++            *hook_mod.T3_MCP_ENVS,
++        }
++        env = {k: v for k, v in os.environ.items() if k not in drop}
++        env["HOME"] = str(self.home)
++        env.update(extra)
++        return env
++
++    def run_hook(self, payload, **env_extra):
++        out = io.StringIO()
++        prev = os.getcwd()
++        try:
++            os.chdir(self.plain)
++            with mock.patch.dict(os.environ, self.base_env(**env_extra), clear=True), \
++                    mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), \
++                    mock.patch("sys.stdout", out):
++                self.assertEqual(hook_mod.main(), 0)
++        finally:
++            os.chdir(prev)
++        return json.loads(out.getvalue())["hookSpecificOutput"] if out.getvalue().strip() else None
++
++    def test_spec_and_matcher_register_gh_pr_cli_and_exec(self):
++        self.assertEqual(SPEC["families"]["gh_pr_cli"]["mode"], "deny")
++        self.assertEqual(hook_mod.FAMILY_MODES["gh_pr_cli"], "deny")
++        matcher = re.compile(SPEC["claude_code"]["hook"]["matcher"])
++        for tool in ("Bash", "exec", "mcp__executor__exec", "Read", "mcp__XcodeBuildMCP__build"):
++            self.assertTrue(matcher.search(tool), tool)
++        self.assertFalse(matcher.search("WebFetch"))
++
++    def test_active_pr_mcp_blocks_bash_and_seshi_exec_witnesses(self):
++        for cmd in DENIED_BASH:
++            payload = {
++                "tool_name": "Bash",
++                "tool_input": {"command": cmd},
++                "cwd": str(self.wt),
++                "permission_mode": "default",
++            }
++            res = self.run_hook(payload)
++            self.assertEqual((res or {}).get("permissionDecision"), "deny", cmd)
++            reason = res["permissionDecisionReason"]
++            for token in ("[gh_pr_cli]", "pull_request_read", "ci_logs"):
++                self.assertIn(token, reason)
++        for idx, tool_input in enumerate(SESHI_EXEC_WITNESSES):
++            tool = "mcp__executor__run" if idx == 3 else "exec"
++            res = self.run_hook({"tool_name": tool, "tool_input": tool_input, "cwd": str(self.wt)})
++            self.assertEqual((res or {}).get("permissionDecision"), "deny", tool_input)
++        cli_payload = {
++            "tool_name": "Bash",
++            "tool_input": {"command": "gh pr view 1938"},
++            "cwd": str(self.wt),
++        }
++        proc = subprocess.run(
++            [sys.executable, str(HOOK)],
++            input=json.dumps(cli_payload),
++            text=True,
++            capture_output=True,
++            env=self.base_env(),
++            cwd=self.plain,
++            check=False,
++        )
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        self.assertEqual(json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
++
++    def test_activation_signals_and_allowed_commands(self):
++        active_cases = (
++            (
++                {
++                    "tool_name": "Bash",
++                    "tool_input": {"command": "gh pr view 1"},
++                    "cwd": str(self.plain),
++                    "mcp_tools": ["mcp__t3-code__pull_request_read"],
++                },
++                {},
++            ),
++            (
++                {
++                    "tool_name": "Bash",
++                    "tool_input": {"command": "gh run view 1"},
++                    "cwd": str(self.plain),
++                    "mcp_servers": {"t3-code": {}},
++                },
++                {},
++            ),
++            (
++                {"tool_name": "Bash", "tool_input": {"command": "gh pr view 1"}, "cwd": str(self.plain)},
++                {"T3_ACP_MCP_ENDPOINT": "http://127.0.0.1:9/mcp"},
++            ),
++            (
++                {"tool_name": "Bash", "tool_input": {"command": "gh pr view 1"}, "cwd": "/tmp"},
++                {"CLAUDE_PROJECT_DIR": str(self.wt)},
++            ),
++            (
++                {
++                    "tool_name": "Bash",
++                    "tool_input": {"command": f"cd {self.wt} && gh pr view 1"},
++                    "cwd": str(self.plain),
++                },
++                {},
++            ),
++        )
++        for payload, env in active_cases:
++            self.assertEqual(self.run_hook(payload, **env)["permissionDecision"], "deny")
++        for cmd in ALLOWED_BASH:
++            self.assertIsNone(
++                self.run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.wt)}),
++                cmd,
++            )
++        benign_exec = {
++            "tool_name": "exec",
++            "tool_input": {
++                "input": (
++                    '// avoid gh pr view here\n'
++                    'await tools.exec_command({cmd: "git commit -m \'block gh pr view\' && gh issue view 2185"})'
++                )
++            },
++            "cwd": str(self.wt),
++        }
++        self.assertIsNone(self.run_hook(benign_exec))
++        self.assertIsNone(
++            self.run_hook(
++                {
++                    "tool_name": "exec",
++                    "tool_input": {"input": 'execFile("gh", ["issue", "view", "2185"])'},
++                    "cwd": str(self.wt),
++                }
++            )
++        )
++        shutil.rmtree(self.home / ".t3")
++        for cmd in ("gh pr view 1938", "gh run view 99"):
++            self.assertIsNone(
++                self.run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(self.plain)}),
++                cmd,
++            )
++        self.assertIsNone(
++            self.run_hook(
++                {"tool_name": "Bash", "tool_input": {"command": "gh pr view 1938"}, "cwd": str(self.wt)},
++                MAC_OPS_PR_MCP_TOOLS="0",
++            )
++        )
++
++    def test_malformed_inputs_fail_closed_and_pi_guard_enforces(self):
++        bad_cases = (
++            (
++                {"tool_name": "Bash", "tool_input": {"command": "gh pr view 1"}, "cwd": str(self.plain)},
++                {"MAC_OPS_PR_MCP_TOOLS": "bogus"},
++            ),
++            (
++                {
++                    "tool_name": "Bash",
++                    "tool_input": {"command": "gh pr view 1"},
++                    "cwd": str(self.plain),
++                    "pr_mcp_active": "maybe",
++                },
++                {},
++            ),
++            (
++                {
++                    "tool_name": "Bash",
++                    "tool_input": {"command": "gh pr view 1"},
++                    "cwd": str(self.plain),
++                    "mcp_tools": "pull_request_read",
++                },
++                {},
++            ),
++            (
++                {
++                    "tool_name": "Bash",
++                    "tool_input": {"command": "gh pr view 1"},
++                    "cwd": str(self.plain),
++                    "mcp_servers": 42,
++                },
++                {},
++            ),
++            (
++                {
++                    "tool_name": "exec",
++                    "tool_input": {"input": "await tools.exec_command({cmd: `gh pr view 1938})"},
++                    "cwd": str(self.wt),
++                },
++                {},
++            ),
++            ({"tool_name": "exec", "tool_input": {"command": 123}, "cwd": str(self.wt)}, {}),
++        )
++        for payload, env in bad_cases:
++            self.assertEqual(self.run_hook(payload, **env)["permissionDecision"], "deny")
++        bun = Path.home() / ".bun/bin/bun"
++        if not bun.is_file():
++            return
++        (self.home / ".claude").mkdir(parents=True)
++        (self.home / ".claude/settings.json").write_text("{}")
++        for name in ("agent-openai-api", "agent-anthropic-api"):
++            agent_dir = self.home / ".pi" / name
++            agent_dir.mkdir(parents=True)
++            (agent_dir / "AGENTS.md").write_text("")
++        installer = install_mod.Installer(self.home)
++        installer.install(SPEC)
++        (self.home / "harness.ts").write_text(PI_HARNESS)
++        events = [
++            {"cmd": "gh pr view 1938", "cwd": str(self.wt)},
++            {"cmd": "gh run view 99", "cwd": str(self.wt)},
++            {"cmd": "gh pr view 1938", "cwd": str(self.plain)},
++        ]
++        proc = subprocess.run(
++            [
++                str(bun),
++                str(self.home / "harness.ts"),
++                str(installer.guard_targets(SPEC)[0]),
++                json.dumps(events),
++            ],
++            text=True,
++            capture_output=True,
++            env=self.base_env(),
++            cwd=self.plain,
++            check=False,
++        )
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        r0, r1, r2 = json.loads(proc.stdout)
++        self.assertIn("pull_request_read", r0)
++        self.assertIn("ci_logs", r1)
++        self.assertIsNone(r2)
