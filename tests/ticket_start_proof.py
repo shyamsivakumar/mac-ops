@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof for the ticket section matcher: four `ticket start --dry-run` runs.
 
-Each case runs the real CLI in coordinator/bin/ticket. The GitHub read is
+Each case runs the real CLI in coordinator/tools/ticket. The GitHub read is
 answered by the stub in tests/fixtures/ticket_start/ghstub, so no issue on
 GitHub is read, written or changed.
 
@@ -35,7 +35,7 @@ def run_case(case):
     env["TICKET_STUB_FIXTURE"] = str(FIXTURES / case)
     env["TICKET_CACHE"] = tempfile.mkdtemp(prefix="ticket-section-proof-")
     env["PATH"] = str(FIXTURES / "ghstub") + os.pathsep + env["PATH"]
-    command = [sys.executable, str(ROOT / "coordinator" / "bin" / "ticket"),
+    command = [sys.executable, str(ROOT / "coordinator" / "tools" / "ticket"),
                "start", REF, "--dry-run"]
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True,
                             text=True, timeout=300)
