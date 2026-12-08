@@ -13,6 +13,7 @@ from unittest import mock
 from pathlib import Path
 
 from coordinator.tools import core_runner
+from scripts import isolation_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -236,6 +237,46 @@ class SandboxProfile(unittest.TestCase):
             res_bld_ssh = run_sb(builder_cmd, '/bin/cat "$1"', secret_file)
             self.assertNotEqual(res_bld_ssh.returncode, 0)
             self.assertNotIn("fixture-key", res_bld_ssh.stdout)
+
+
+class IsolationProbeSuite(unittest.TestCase):
+    def test_strip_secret_env_removes_secrets_and_keeps_standard_vars(self):
+        fake_pat = "gh" + "p_" + "X" * 36
+        fake_api = "sk-" + "ant-" + "Y" * 24
+        fake_val = "canary-" + "tok"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/clean-home",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": "/tmp/scratch",
+            "GITHUB_TOKEN": fake_pat,
+            "ANTHROPIC_API_KEY": fake_api,
+            "OPENAI_ORG_KEY": fake_val,
+            "CODEX_API_TOKEN": fake_val,
+            "SERVICE_SECRET": fake_val,
+            "CUSTOM_API_KEY": fake_val,
+        }
+        cleaned = isolation_probe.strip_secret_env(env)
+        self.assertEqual(
+            cleaned,
+            {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/tmp/clean-home",
+                "LANG": "en_US.UTF-8",
+                "TMPDIR": "/tmp/scratch",
+            },
+        )
+
+    def test_paired_canary_probes_pass_without_vacuous_results(self):
+        report = isolation_probe.run_probes()
+        if report["status"] == "SKIP":
+            self.skipTest(report.get("reason", "sandbox-exec unavailable"))
+        self.assertEqual(report["status"], "PASS", report)
+        probes = report["probes"]
+        self.assertEqual(len(probes), 5, probes)
+        self.assertFalse(any(p["status"] == "VACUOUS" for p in probes), probes)
+        for probe in probes:
+            self.assertEqual(probe["status"], "PASS", probe)
 
 if __name__ == "__main__":
     unittest.main()

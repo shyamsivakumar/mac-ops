@@ -28,7 +28,7 @@ Across production agent systems (Devin, Amp Orbs, Codex Cloud, Cursor Cloud Agen
 
 - **Builder-mode Seatbelt fence (shipped, opt-in):** [coordinator/tools/core_runner.py](../coordinator/tools/core_runner.py) `sandbox_profile(scratch, home, allow_checkout_write=True, allow_git_exec=True)` locks writes to the assigned worktree, keeps `~/.ssh`/`.aws`/`.git-credentials`/`.netrc`/`gh` read-denied, and blocks `gh` and `ssh` execution.
 - **No personal `gh` or push authority in builders:** Once `#2214` (ACP adapter) and `#2215` (post-gate tamper check) land, wrap ACP child processes under `agent-builder` + `sandbox_profile(...)` and move branch push / PR creation to the Coordinator host plane.
-- **Negative-control verification before enabling:** Every phase must pass automated denial probes (reading `~/.ssh`, querying `login.keychain-db`, writing outside the worktree, and reaching `herdr-core` / LAN / Tailscale) before routing live tickets through it.
+- **Negative-control verification before enabling:** Every phase must pass automated denial probes (reading `~/.ssh`, querying `login.keychain-db`, writing outside the worktree, and reaching `herdr-core` / LAN / Tailscale) before routing live tickets through it. For Layer 2 builder Seatbelt verification, `python3 scripts/isolation_probe.py` serves as the paired canary negative-control gate: it runs paired unsandboxed-vs-sandboxed probes over synthetic temp canaries (so missing setup fails as `VACUOUS` rather than passing silently) and verifies secret env stripping.
 
 ## 4. Approval Gates
 
