@@ -38,6 +38,7 @@ _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
 _ATT_PR_RE = re.compile(r"^(?:gate|review|prereview|vote|fix|prereview-fix|check|continue):([^#:\s]+/[^#:\s]+)#(\d+):")
 _TITLE_TK_RE = re.compile(r"\b[A-Z]{2,6}-(\d+)\s+review\s+#(\d+)\b")
 _PR_REF_RE = re.compile(r"(?i)\b(?:refs?|fixes|fixed|closes?|closed|resolves?|resolved)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
+_CLIMB_TITLE_RE = re.compile(r"(?i)\bdesign passes\b|\bhill climb\b")
 _LIVE_T3_STATUSES = runner_port.LIVE_STATUSES
 
 _LAUNCH_EXTRA_KEYS = ("stopped", "kill_switch", "m1_available", "cap", "review_max", "review_reserve", "local_slots", "load", "cpus", "blocked")
@@ -229,6 +230,10 @@ def _live_targets(cur: Mapping[str, Any], jstate: journal.JournalState, repos_cf
     for t in live_thrs.values():
         repo, title = pid_repo.get(t.get("projectId")), str(t.get("title") or "")
         if not repo or not title: continue
+        # A design climb mid-pass (running, not waiting between passes) is pushing to its repo's PRs: gating
+        # each push runs a second iOS proof beside the climb's own build (2026-12-08 20:58Z, M1 load 161).
+        if _CLIMB_TITLE_RE.search(title) and t.get("status") in ("running", "starting", "queued", "preparing"):
+            live_prs.update(k for k in cur["open_prs"] if k[0] == repo)
         for m in re.finditer(r"#(\d+)", title):
             if (repo, int(m.group(1))) in cur["open_prs"]: live_prs.add((repo, int(m.group(1))))
             if (repo, int(m.group(1))) in cur["open_issues"]: live_tks.add((repo, int(m.group(1))))
