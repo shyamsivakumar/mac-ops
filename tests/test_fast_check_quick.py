@@ -13,7 +13,7 @@ from unittest import mock
 from pathlib import Path
 
 from coordinator.tools import core_runner
-from scripts import isolation_probe
+from scripts import bloat_ledger, isolation_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -277,6 +277,44 @@ class IsolationProbeSuite(unittest.TestCase):
         self.assertFalse(any(p["status"] == "VACUOUS" for p in probes), probes)
         for probe in probes:
             self.assertEqual(probe["status"], "PASS", probe)
+
+
+class BloatLedgerSuite(unittest.TestCase):
+    def test_analyze_classifies_live_active_and_no_duplicates(self):
+        report = bloat_ledger.analyze(ROOT)
+        self.assertLess(report["elapsed_ms"], 2000.0, report["elapsed_ms"])
+        cats = report["categories"]
+        live = {r["path"] for r in cats["LIVE_V2"]["items"]}
+        active = {r["path"] for r in cats["ACTIVE_TOOLING"]["items"]}
+        dead = {r["path"] for r in cats["DEAD_V1_CANDIDATE"]["items"]}
+        core_ts = {r["path"] for r in cats["CORE_TS"]["items"]}
+        self.assertIn("coordinator/v2/tick.py", live)
+        self.assertIn("scripts/isolation_probe.py", active)
+        self.assertEqual(len(live) + len(active) + len(dead) + len(core_ts), len(live | active | dead | core_ts))
+
+    def test_analyze_hermetic_temp_repo_excludes_retired_paths(self):
+        with tempfile.TemporaryDirectory(prefix="bloat-ledger-") as td:
+            tmp = Path(td)
+            files = {
+                "coordinator/v2/tick.py": "from coordinator.tools import kept\n",
+                "coordinator/tools/kept.py": "X = 1\n",
+                "coordinator/tools/dead_v1.py": "Y = 2\n",
+                "scripts/isolation_probe.py": "Z = 3\n",
+                "install_coordinator.py": "OLD = \"coordinator/overnight/dead_v1.py\"\n",
+                "evals/harbor/tasks/t1/ignored.py": "W = 4\n",
+            }
+            for rel, body in files.items():
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / rel).write_text(body, encoding="utf-8")
+            report = bloat_ledger.analyze(tmp)
+            cats = report["categories"]
+            live = {r["path"] for r in cats["LIVE_V2"]["items"]}
+            active = {r["path"] for r in cats["ACTIVE_TOOLING"]["items"]}
+            dead = {r["path"] for r in cats["DEAD_V1_CANDIDATE"]["items"]}
+            self.assertEqual(live, {"coordinator/v2/tick.py", "coordinator/tools/kept.py", "install_coordinator.py"})
+            self.assertEqual(active, {"scripts/isolation_probe.py"})
+            self.assertEqual(dead, {"coordinator/tools/dead_v1.py"})
+            self.assertNotIn("evals/harbor/tasks/t1/ignored.py", live | active | dead)
 
 if __name__ == "__main__":
     unittest.main()
