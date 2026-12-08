@@ -26,7 +26,7 @@ Ran 1 test in 0.000s
 FAILED (errors=1)
 ```
 
-## 2. Green run on branch `mo2188-enforce-wasted-runs`
+## 2. Green run on branch `work-2227` (`mo2188-enforce-wasted-runs`)
 
 Command:
 ```sh
@@ -35,20 +35,20 @@ python3 -m unittest -v tests.test_enforce_wasted_runs
 
 Output (exit 0):
 ```text
-test_concurrent_ticket_build_refused_prevents_supersession (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
-test_dead_thread_and_run_reaped_refuse_resend_and_free_slot (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
-test_early_end_loop_refuses_resend_from_2026_12_06_evidence (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
-test_tick_blocks_fourth_wasted_build_and_unblocks_on_unpark (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
-test_wasted_runs_cap_refuses_fourth_attempt_and_unblocks_cleanly (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
+test_early_end_loop_refuses_resend_allows_fresh_launch (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
+test_partial_merged_stacked_prs_and_superseded_reaps_not_capped (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
+test_run_reaped_clears_ghost_open_attempts_slot (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
+test_start_and_tick_park_on_three_wasted_runs (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
+test_ticket_unparked_and_fresh_override_attempts_cap (tests.test_enforce_wasted_runs.EnforceWastedRunsTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 5 tests in 0.006s
+Ran 5 tests in 0.007s
 
 OK
 ```
 
-No-network sandbox check:
+Proof suites:
 ```sh
-/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' python3 -m unittest -v tests.test_enforce_wasted_runs
+python3 -m unittest -v tests.test_enforce_wasted_runs tests.test_v2_start_proof tests.test_v2_launch_proof
 ```
-Result: `Ran 5 tests in 0.005s — OK` (exit 0).
+Result: `Ran 26 tests in 2.883s — OK` (exit 0).
