@@ -95,14 +95,14 @@ WRAPPERS = {
     "xargs",
 }
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-COMMAND_NAMES = WRAPPERS | SHELLS | {"git", "gh", "eval", "rm", "rmdir", "unlink", "trash", "find"}
+COMMAND_NAMES = WRAPPERS | SHELLS | {"git", "gh", "eval", "rm", "rmdir", "unlink", "trash", "find", "xcrun", "simctl", "xcodebuild", "xcodebuildmcp", "expo", "detox", "maestro", "npx", "bunx", "pnpm", "yarn", "npm"}
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}"}
 SEPARATORS = ";&|\n()`"
 MAX_NESTING = 4
 ASCEND_ROOTS = ["~/Code/slash-eureka"]
 SECRET_DIRS = ["~/.ssh"]
 SECRET_FILE_RE = "(?:^|/)\\.(?:env(?:\\.[\\w.-]+)?|netrc|npmrc|pypirc)$|(?:^|/)auth\\.json$|(?:^|/)id_(?:rsa|dsa|ed25519|ecdsa)(?:\\.[\\w-]+)*$|(?:^|/)[\\w.-]+\\.(?:pem|key)$|(?:^|/)credentials(?:\\.json)?$|(?:^|/)(?:[\\w.-]*[._-])?tokens?(?:\\.[\\w-]+)*\\.(?:json|txt|ya?ml)$|(?:^|/)\\.ssh(?:/|$)"
-FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny"}
+FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny"}
 ASCEND_REASON = "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval"
 SECRET_REASON = "commands on secret files (.env, auth.json, keys, tokens, ~/.ssh) are denied"
 CLOUD_REASON = "printing secret values with gcloud or heroku needs the owner's approval"
@@ -116,7 +116,16 @@ CLOUD_CLIS = {"gcloud", "bq", "heroku"}
 INTERACTIVE_MODES = {"default", "acceptEdits", "plan", "auto"}
 SECRET_FORMAT_RE = r"(?i)payload|secret|password|token|private_key|\bkey\b"
 DELETE_TOOLS = {"curl", "http", "https"}
-GUARDED_TEXT_RE = r"\b(?:gh|git|gcloud|bq|heroku|curl|http|rm|rmdir|unlink|trash|find)\b|slash-eureka|\.env|\.ssh|auth\.json"
+GUARDED_TEXT_RE = r"\b(?:gh|git|gcloud|bq|heroku|curl|http|rm|rmdir|unlink|trash|find|xcrun|simctl|xcodebuild|xcodebuildmcp|expo|detox|maestro)\b|slash-eureka|\.env|\.ssh|auth\.json"
+IOS_ON_M4_REASON = "iOS simulators, builds and e2e runs belong on the M1, not this host; route them to the M1 instead"
+SYSCTL_BIN = "/usr/sbin/sysctl"
+M1_CHIP_RE = re.compile(r"Apple M1(?: (?:Pro|Max|Ultra))?")
+IOS_DEST_RE = re.compile(r"\bios\b|iphone", re.I)
+IOS_MCP_TOOL_RE = re.compile(r"xcodebuildmcp", re.I)
+XCRUN_FLAG_1 = {"-v", "--verbose", "-l", "--log", "-r", "--run", "-n", "--no-cache", "-k", "--kill-cache"}
+XCRUN_FLAG_2 = {"--sdk", "--toolchain"}
+JS_RUNNERS = {"npx", "bunx", "pnpm", "yarn", "npm"}
+JS_VALUE_FLAGS = {"-p", "--package", "-c", "--call", "-C", "--dir", "--prefix", "--cwd", "--filter"}
 COMMAND_SHOWN = 300
 PROGRAM_RE = re.compile(r"[A-Za-z0-9_.+-]{1,40}")
 PATH_KEYS = ("file_path", "notebook_path", "path")
@@ -638,6 +647,95 @@ def path_findings(words, here, ascend_session):
     return found
 
 
+def host_chip():
+    try:
+        done = subprocess.run(
+            [SYSCTL_BIN, "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def is_m1_host():
+    return bool(M1_CHIP_RE.fullmatch(host_chip()))
+
+
+def _skip_js_flags(args, i):
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "--":
+            return i + 1
+        i += 2 if args[i] in JS_VALUE_FLAGS else 1
+    return i
+
+
+def unwrap_js_runner(tool, args):
+    i = _skip_js_flags(args, 0)
+    if tool == "npm":
+        if i >= len(args) or args[i] not in {"exec", "x"}:
+            return []
+        i = _skip_js_flags(args, i + 1)
+    elif tool in {"pnpm", "yarn"} and i < len(args) and args[i] in {"exec", "dlx"}:
+        i = _skip_js_flags(args, i + 1)
+    return args[i:]
+
+
+def is_ios_command(words):
+    xcrun_ios_sdk = False
+    if os.path.basename(words[0]) == "xcrun":
+        i = 1
+        while i < len(words):
+            arg = words[i]
+            if arg in XCRUN_FLAG_1 or arg.startswith("--toolchain="):
+                i += 1
+            elif arg in XCRUN_FLAG_2:
+                if arg == "--sdk" and i + 1 < len(words) and words[i + 1].lower().startswith("iphone"):
+                    xcrun_ios_sdk = True
+                i += 2
+            elif arg.startswith("--sdk="):
+                if arg.split("=", 1)[1].lower().startswith("iphone"):
+                    xcrun_ios_sdk = True
+                i += 1
+            else:
+                break
+        words = words[i:]
+    if not words:
+        return False
+    tool, args = os.path.basename(words[0]), words[1:]
+    if tool == "simctl":
+        simctl_args = args[2:] if args[:1] == ["--set"] else (args[1:] if args and args[0].startswith("--set=") else args)
+        return simctl_args[:1] == ["boot"]
+    if tool == "xcodebuild":
+        if xcrun_ios_sdk:
+            return True
+        for idx, arg in enumerate(args):
+            low = arg.lower()
+            if (low == "-sdk" and idx + 1 < len(args) and args[idx + 1].lower().startswith("iphone")) or low.startswith("-sdk=iphone"):
+                return True
+            if (low == "-destination" and idx + 1 < len(args) and IOS_DEST_RE.search(args[idx + 1])) or (
+                low.startswith("-destination=") and IOS_DEST_RE.search(arg.split("=", 1)[1])
+            ):
+                return True
+        return False
+    if tool in JS_RUNNERS:
+        inner = unwrap_js_runner(tool, args)
+        if not inner:
+            return False
+        tool = os.path.basename(inner[0]).split("@", 1)[0]
+        args = inner[1:]
+    if tool in {"detox", "maestro"} or IOS_MCP_TOOL_RE.search(tool):
+        return True
+    return tool == "expo" and next((a for a in args if not a.startswith("-")), "") == "run:ios"
+
+
+def ios_findings(words):
+    return [("ios_on_m4", IOS_ON_M4_REASON)] if is_ios_command(words) and not is_m1_host() else []
+
+
 def command_findings(commands, cwd, ascend_session):
     """Every (family, reason) the commands trigger; a `cd` moves the directory later commands run in."""
     here = cwd or os.getcwd()
@@ -648,6 +746,7 @@ def command_findings(commands, cwd, ascend_session):
         name = os.path.basename(words[0])
         found += path_findings(words, here, ascend_session)
         found += api_findings(name, words)
+        found += ios_findings(words)
         if name == "gh":
             found += gh_findings(words, here)
         elif name in CLOUD_CLIS:
@@ -688,8 +787,14 @@ def tool_paths(tool_name, tool_input, cwd):
 
 
 def decide_tool(tool_name, tool_input, cwd, project_dir, permission_mode):
-    """File tools touching the Ascend tree ask; the realpath makes symlinks and `..` count."""
+    """File tools touching the Ascend tree ask; xcodebuildmcp tools deny on non-M1."""
     shown = tool_label(tool_name, tool_input)
+    if IOS_MCP_TOOL_RE.search(tool_name):
+        found = [] if is_m1_host() else [("ios_on_m4", IOS_ON_M4_REASON)]
+        outcome = conclude(found, shown, cwd, permission_mode)
+        if outcome:
+            outcome["target"] = tool_name
+        return outcome
     ascend_session = bool(project_dir) and in_ascend(project_dir)
     hits = [] if ascend_session else [p for p in tool_paths(tool_name, tool_input, cwd) if in_ascend(p)]
     found = [("ascend", ASCEND_REASON)] if hits else []
@@ -774,7 +879,7 @@ def main():
     if tool_name == "ProgramName":
         print(program(str(tool_input.get("command") or "")))
         return 0
-    if tool_name != "Bash" and tool_name not in PATH_TOOLS:
+    if tool_name != "Bash" and tool_name not in PATH_TOOLS and not IOS_MCP_TOOL_RE.search(tool_name):
         return 0
     command = str(tool_input.get("command") or "") if tool_name == "Bash" else tool_label(tool_name, tool_input)
     try:

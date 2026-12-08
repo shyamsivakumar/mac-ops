@@ -23,6 +23,7 @@ const ASCEND_TEXT_RES = SPEC.ascend_text_res.map((r) => new RegExp(r));
 const MODES = SPEC.family_modes;
 const WRITE_TOOLS = new Set(["edit", "write"]);
 const BASH_TOOLS = new Set(["bash", "powershell"]);
+const IOS_MCP_TOOL_RE = /xcodebuildmcp/i;
 // Only keys that name a location are checked as paths: a document that
 // mentions `.env` is not itself a secret.
 const PATH_KEY = /path|file|dir|folder|target|root|cwd|workspace/i;
@@ -84,8 +85,8 @@ function audit(decision, family, tool, text, sessionId) {
   } catch {}
 }
 
-function hookFindings(command, env, cwd, sessionId) {
-  const payload = JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd, session_id: sessionId });
+function hookToolFindings(toolName, toolInput, env, cwd, sessionId) {
+  const payload = JSON.stringify({ tool_name: toolName, tool_input: toolInput, cwd, session_id: sessionId });
   const proc = spawnSync("python3", [SPEC.hook_path], { input: payload, env, encoding: "utf8", timeout: 10000 });
   if (proc.error || proc.status !== 0) {
     return [{ family: "guard", mode: "deny", logged: true, reason: "the shell command guard did not run, so the command is blocked" }];
@@ -95,6 +96,10 @@ function hookFindings(command, env, cwd, sessionId) {
   const reason = out.permissionDecisionReason.replace(PREFIX, "").split("\ncommand:")[0];
   const family = (reason.match(/^\[([^\]]+)\]/) || [])[1] || "hook";
   return [{ family, mode: out.permissionDecision === "ask" ? "ask" : "deny", logged: true, reason }];
+}
+
+function hookFindings(command, env, cwd, sessionId) {
+  return hookToolFindings("Bash", { command }, env, cwd, sessionId);
 }
 
 function bashFindings(command, env, cwd, sessionId, ascendSession) {
@@ -111,6 +116,7 @@ function bashFindings(command, env, cwd, sessionId, ascendSession) {
 function toolFindings(name, input, cwd, env, sessionId, ascendSession) {
   const tool = String(name || "");
   if (tool === "bash" || tool === "powershell") return bashFindings(String(input.command || ""), env, cwd, sessionId, ascendSession);
+  if (IOS_MCP_TOOL_RE.test(tool)) return hookToolFindings(tool, input || {}, env, cwd, sessionId);
   const found = [];
   for (const [key, value] of Object.entries(input || {})) {
     if (typeof value !== "string" || !PATH_KEY.test(key)) continue;
