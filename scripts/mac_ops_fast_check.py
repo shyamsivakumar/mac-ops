@@ -12,7 +12,6 @@ from fnmatch import fnmatch
 import importlib.util
 from collections import Counter
 from importlib.machinery import SourceFileLoader
-from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -33,14 +32,10 @@ PINNED_PYTHON = os.environ.get("MAC_OPS_CHECK_PYTHON", "/usr/bin/python3")
 # The overnight runner is Python without a .py suffix, so the changed file
 # list has to name it by hand.
 SUFFIXLESS_PYTHON = (
-    "coordinator/overnight/overnight",
-    "coordinator/bin/coord-watch",
-    "coordinator/bin/scorecard",
-    "coordinator/pi/bin/coord-tick",
+    "coordinator/tools/ticket",
 )
 LOADED_SCRIPTS = (
-    "coordinator/bin/coordq",
-    "coordinator/bin/ticket",
+    "coordinator/tools/ticket",
 )
 
 DEFAULT_PROOF = "evidence/check-proof.md"
@@ -55,7 +50,7 @@ RUFF_VERSION = TOOL_VERSIONS["ruff"]
 # Only the pyflakes and bugbear rule sets are on.
 RUFF_RULES = "F,B"
 # mypy checks these modules only; each one is added once it is clean.
-MYPY_TARGETS = ("board_resources.py", "coordinator/bin/core_gh.py", "coordinator/bin/core_gh_cli.py", "coordinator/bin/core_policy.py", "coordinator/bin/core_runner.py", "coordinator/bin/core_scheduler.py", "coordinator/bin/core_stall.py", "coordinator/bin/core_status.py", "coordinator/bin/core_store.py")
+MYPY_TARGETS = ("board_resources.py", "coordinator/tools/core_gh.py", "coordinator/tools/core_gh_cli.py", "coordinator/tools/core_policy.py", "coordinator/tools/core_runner.py", "coordinator/tools/core_scheduler.py", "coordinator/tools/core_store.py")
 RUFF_BASELINE = "scripts/ruff-baseline.txt"
 FINDING_RULES = "scripts/finding_rules.json"
 
@@ -300,7 +295,7 @@ def git(*args):
 
 def load_isolation():
     """The fake `gh` and temp logs every suite this check launches runs under."""
-    loader = SourceFileLoader("gh_isolation", str(ROOT / "coordinator/bin/gh_isolation.py"))
+    loader = SourceFileLoader("gh_isolation", str(ROOT / "coordinator/tools/gh_isolation.py"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
@@ -342,13 +337,13 @@ def live_log_counts(isolation):
 MIN_TESTS = 150
 
 
-HEAVY_MODULES = ("tests.test_install_deny_rules", "tests.test_lane_watch_runner",
-                 "tests.test_merge_watch", "tests.test_coordq_capacity",
-                 "tests.test_runner_ticket", "tests.test_supervisor_events_proof",
-                 "tests.test_close_check", "tests.test_gate_trust",
-                 "tests.test_frdp_baseline", "tests.test_tick_external_call_bounds",
-                 "tests.test_policy_gym_proof", "tests.test_locality_meter",
-                 "tests.test_fast_check_quick")
+HEAVY_MODULES = ("tests.test_v2_cutover_proof", "tests.test_install_deny_rules",
+                 "tests.test_install_atomic", "tests.test_fast_check_quick",
+                 "tests.test_v2_tick_current_state_proof", "tests.test_v2_tick_proof",
+                 "tests.test_v2_start_proof", "tests.test_v2_reap_proof",
+                 "tests.test_v2_ask_proof", "tests.test_v2_gate_replay_proof",
+                 "tests.test_v2_land_replay_proof", "tests.test_v2_launch_proof",
+                 "tests.test_tick_external_call_bounds")
 
 
 def shard_modules(modules, shards=None):
@@ -388,9 +383,8 @@ def check_isolation(run, isolation, env):
     modules = sorted(f"tests.{path.stem}" for path in (ROOT / "tests").glob("test*.py"))
     unittest_shards = {"unittest" if i == 0 else f"unittest-{i + 1}": shard
                        for i, shard in enumerate(shard_modules(modules))}
-    suites = (*((name, ["python3", "-m", "unittest", *shard], 300)
-                for name, shard in unittest_shards.items()),
-              ("selftest", ["python3", "coordinator/overnight/overnight", "selftest"], 180))
+    suites = tuple((name, ["python3", "-m", "unittest", *shard], 300)
+                   for name, shard in unittest_shards.items())
     for name, _, _ in suites:
         # The root carries the run's own prefix, because the isolation tests
         # read the log paths and expect the run's name in them.
@@ -432,7 +426,6 @@ def check_isolation(run, isolation, env):
     shards = [results[name] for name in unittest_shards]
     suite = subprocess.CompletedProcess("unittest", max(abs(r.returncode) for r in shards),
                                         "".join(r.stdout for r in shards), "".join(r.stderr for r in shards))
-    selftest = results["selftest"]
     counts = [int(n) for n in re.findall(r"^Ran (\d+) tests? in ", suite.stdout + suite.stderr, re.MULTILINE)]
     ran = re.match(r"(\d+)", str(sum(counts))) if len(counts) == len(shards) else None
     if ran is None or int(ran.group(1)) < MIN_TESTS:
@@ -446,55 +439,57 @@ def check_isolation(run, isolation, env):
         raise AssertionError(
             f"the unittest suite is red (exited {suite.returncode}): "
             f"{' | '.join(failing)}")
-    if selftest.returncode != 0:
-        raise AssertionError(
-            f"the overnight selftest did not run: exited {selftest.returncode}")
     for root in roots.values():
         shutil.rmtree(root, ignore_errors=True)
     return (f"gh-usage rows for {isolation.CALLER} {before[0]}, skips.log lines "
             f"{before[1]}, unchanged after the run; gh-usage lines in total "
-            f"{before[2]} -> {after[2]}; both entry points installed the fake "
-            f"`gh` and `t3mcp` themselves; no call the fake `gh` refused; the isolation "
+            f"{before[2]} -> {after[2]}; unittest installed the fake "
+            f"`gh` and `t3mcp` itself; no call the fake `gh` refused; the isolation "
             f"tests passed; {ran.group(1)} tests ran (unittest exited "
-            f"{suite.returncode}, selftest exited {selftest.returncode})")
+            f"{suite.returncode})")
 
 
-def installed_selftest(root):
-    tmp = Path(tempfile.mkdtemp(prefix="installed-selftest-"))
+def installed_v2_smoke(root):
+    tmp = Path(tempfile.mkdtemp(prefix="installed-v2-smoke-"))
     home = tmp / "home"
     code = ("import json, sys\nfrom pathlib import Path\n"
             "sys.path.insert(0, sys.argv[1])\nimport install_coordinator\n"
             "print(json.dumps([[str(s), str(d), m] for s, d, m in "
-            "install_coordinator.plan(Path(sys.argv[1]), Path(sys.argv[2]))]))\n")
+            "install_coordinator.v2_plan(Path(sys.argv[1]), Path(sys.argv[2]))]))\n")
     base_env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
     built = subprocess.run([PINNED_PYTHON, "-B", "-c", code, str(root), str(home)],
                            cwd=root, env=base_env, capture_output=True, text=True, timeout=60,
                            stdin=subprocess.DEVNULL)
     if built.returncode != 0:
         first = built.stderr.strip().splitlines()
-        return False, "plan could not be built: " + (first[0] if first else "no output")
-    for src, dst, _ in json.loads(built.stdout):
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False, "v2_plan could not be built: " + (first[0] if first else "no output")
+    for src, dst, mode in json.loads(built.stdout):
         if Path(src).is_file():
             Path(dst).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(src, dst)
+            os.chmod(dst, mode)
     isolation = load_isolation()
     env = isolation.environment({**base_env, "HOME": str(home),
-                                 "COORD_INBOX_DIR": str(tmp / "inbox"),
                                  isolation.ROOT_VAR: str(tmp / "isolation")})
+    smoke_code = ("import json, sys\nfrom pathlib import Path\n"
+                  "sys.path.insert(0, sys.argv[1])\nimport install_coordinator\n"
+                  "res = install_coordinator.v2_smoke_checks(Path(sys.argv[2]))\n"
+                  "print(json.dumps(res))\n"
+                  "sys.exit(0 if all(r.get('healthy') for r in res) else 1)\n")
     try:
-        result = subprocess.run([PINNED_PYTHON, "selftest.py"], cwd=home / ".local/bin",
-                                env=env, capture_output=True, text=True, timeout=180,
+        result = subprocess.run([PINNED_PYTHON, "-B", "-c", smoke_code, str(root), str(home)],
+                                cwd=root, env=env, capture_output=True, text=True, timeout=120,
                                 stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         shutil.rmtree(tmp, ignore_errors=True)
-        return False, "installed selftest timed out"
-    lines = (result.stdout + result.stderr).splitlines()
-    failed = [line for line in lines if line.startswith("FAIL")]
-    passed = len([line for line in lines if line.startswith("PASS")])
-    ok = result.returncode == 0 and not failed
-    detail = failed[0] if failed else f"exit {result.returncode}, {passed} PASS"
+        return False, "installed v2 smoke timed out"
     shutil.rmtree(tmp, ignore_errors=True)
-    return ok, detail
+    if result.returncode != 0:
+        first = (result.stderr or result.stdout).strip().splitlines()
+        return False, first[-1] if first else f"exit {result.returncode}"
+    checks = json.loads(result.stdout)
+    return True, f"exit 0, {len(checks)} v2 smoke checks PASS"
 
 
 def imports(path):
@@ -616,138 +611,40 @@ class Proof:
 
 
 def check_lane_selection():
-    loader = SourceFileLoader("coordq_lane_check", str(ROOT / "coordinator/bin/coordq"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
+    sys.path.insert(0, str(ROOT))
+    from coordinator.v2 import start as v2_start
 
-    def issue(repo, number, priority=1, stage="todo", body=""):
-        return {"repository": {"nameWithOwner": repo}, "number": number,
-                "labels": [f"priority:{priority}", f"stage:{stage}"], "body": body}
+    body = "\n\n".join(f"## {h}\nok" for h in v2_start.DEFAULT_TEMPLATE)
+    def cand(repo, number, priority=1, stage="todo", extra_body=""):
+        prefix = "AB" if repo == "a/b" else "AC"
+        return {
+            "repo": repo, "ticket": number, "key": f"{prefix}-{number}",
+            "title": f"{prefix}-{number} · task {number}",
+            "labels": [f"priority:{priority}", f"stage:{stage}", "type:standard"],
+            "body": body + ("\n" + extra_body if extra_body else ""),
+        }
 
-    rows = [issue("a/b", 1), issue("a/b", 2, stage="started"),
-            issue("a/c", 9, 2), issue("a/c", 8), issue("a/c", 7),
-            issue("a/d", 1), issue("a/e", 10, body="## Blocked by\n#3"),
-            issue("a/e", 11, body="## Blocked by\n#2")]
-    # A stale stage:started label is a claim, not evidence: a/b#2 carries it
-    # with no live thread and no open pull request, so a/b#1 is a candidate.
-    selected = module.lane_candidates(rows, {"a/d"})
-    assert [(r["repository"]["nameWithOwner"], r["number"]) for r in selected] == [
-        ("a/b", 1), ("a/c", 7), ("a/e", 11), ("a/c", 8), ("a/e", 10), ("a/c", 9)]
-    # A live lane thread still makes its repo busy.
-    assert module.lane_candidates([issue("a/b", 1)], {"a/b"}) == []
-    # An open, non-draft pull request that refs an open ticket makes its repo
-    # busy; one that refs another number does not.
-    assert module.lane_candidates([issue("a/b", 1)], set(), {"a/b": {1}}) == []
-    assert module.lane_candidates([issue("a/b", 1)], set(), {"a/b": {2}})
-    assert module.lane_candidates([issue("a/b", 1)], set())
-    # The stale ticket is the one the refill logs, and only that one.
-    assert [row["number"] for row in module.stale_started(rows, {"a/d"}, {})] == [2]
-    assert module.stale_started(rows, {"a/b#2"}, {}) == []
-    assert module.stale_started(rows, set(), {"a/b": {2}}) == []
-    # A pull request body refs a ticket with Refs, Closes or Fixes.
-    assert module.PR_REF.findall("Refs #7, closes #8 and Fixes #9") == ["7", "8", "9"]
-    assert module.PR_REF.findall("refs #12") == ["12"]
-    assert module.PR_REF.findall("no ticket here") == []
-    config = {"repos": {"a/b": {"key": "AB"}, "a/c": {"key": "AC"}}}
-    snapshots = [
-        (0, '{"threads":[{"threadId":"one","title":"AB-1 build"}],"nextCursor":1}'),
-        (0, '{"threads":[{"threadId":"two","clientRequestId":"gate:a/c#2:head"}]}')]
-    with tempfile.TemporaryDirectory() as scratch:
-        asked = []
-
-        def threads(tool, args):
-            asked.append(args)
-            return snapshots[len(asked) - 1]
-
-        with patch.object(module, "DIR", scratch), patch.object(module, "call", side_effect=threads):
-            assert module.live_lane_repositories(config) == {"a/b#AB-1", "a/c#pr2"}
-        # A thread that waits for an answer is still a builder in flight, so
-        # the lane read asks for it: the ticket CLI counts it as live.
-        assert all("waiting" in args["statuses"] for args in asked), asked
-        config_path = Path(scratch) / "tickets.json"
-        config_path.write_text(__import__("json").dumps(config))
-        # One repo, so a ticket number names one ticket and the log line is
-        # counted once.
-        one_repo = Path(scratch) / "one-repo.json"
-        one_repo.write_text(__import__("json").dumps({"repos": {"a/b": {"key": "AB"}}}))
-        from types import SimpleNamespace
-        snapshot = [[{"number": 1, "title": "busy", "labels": ["stage:started"],
-                      "updated_at": "now"},
-                     {"number": 2, "title": "todo", "labels": ["stage:todo"],
-                      "updated_at": "now"}]]
-
-        def gateway(pulls, calls=None):
-            """The gateway answer for one pass: the issue snapshot for the
-            issue read, and `pulls` for the pull request read. The pull read
-            is recorded, so the check can see how it was asked for."""
-            def run(argv, **kwargs):
-                if "/pulls?" in argv[-1]:
-                    if calls is not None:
-                        calls.append((argv, kwargs))
-                    body = pulls if isinstance(pulls, str) else __import__("json").dumps(pulls)
-                    return SimpleNamespace(returncode=0, stdout=body)
-                return SimpleNamespace(returncode=0, stdout=__import__("json").dumps(snapshot))
-            return run
-
-        def board(pulls, calls=None):
-            logged = []
-            with patch.object(module, "TICKETS_CONFIG", str(one_repo)), \
-                    patch.object(module, "live_lane_repositories", return_value=set()), \
-                    patch.object(module, "log", side_effect=logged.append), \
-                    patch.object(module.gh_gateway, "run", side_effect=gateway(pulls, calls)):
-                return [row["number"] for row in module.board_candidates()], logged
-
-        # No open pull request: the stale started ticket is logged and does
-        # not block its repo, and the todo ticket is the candidate.
-        assert board([]) == ([2], ["refill: #1 is stage:started with no live thread or open PR"])
-        # An open, non-draft pull request that refs the started ticket is
-        # evidence, so nothing is logged and the repo stays busy.
-        assert board([{"number": 5, "draft": False, "body": "Refs #1"}]) == ([], [])
-        # A draft pull request is not a builder in flight.
-        assert board([{"number": 5, "draft": True, "body": "Refs #1"}]) == (
-            [2], ["refill: #1 is stage:started with no live thread or open PR"])
-        # A pull request that refs a number that is not an open ticket of the
-        # repo is not evidence for this repo.
-        assert board([{"number": 5, "draft": False, "body": "Refs #9"}]) == (
-            [2], ["refill: #1 is stage:started with no live thread or open PR"])
-        # The pull read is one fresh page, so a cached or paginated read can
-        # never hide a pull request that is open now.
-        calls = []
-        board([], calls)
-        assert len(calls) == 1
-        argv, kwargs = calls[0]
-        assert argv[-1].endswith("/pulls?state=open&per_page=100"), argv
-        assert "--paginate" not in argv and "--slurp" not in argv, argv
-        assert kwargs.get("fresh") is True, kwargs
-        # A pull request list that cannot be read stops the pass: a failed
-        # read, a body that is not a list, a page that is not a list of pull
-        # requests, and a list longer than the one page the pass may read.
-        for pulls in ("not json", {}, [None], [{"number": n} for n in range(100)]):
-            try:
-                board(pulls)
-            except (RuntimeError, ValueError):
-                pass
-            else:
-                raise AssertionError(f"unreadable pull request snapshot accepted: {pulls!r:.40}")
-        with patch.object(module, "TICKETS_CONFIG", str(one_repo)), \
-                patch.object(module, "live_lane_repositories", return_value=set()), \
-                patch.object(module.gh_gateway, "run", return_value=SimpleNamespace(
-                    returncode=1, stdout="", stderr="boom")):
-            try:
-                module.board_candidates()
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("failed pull request read accepted")
-        with patch.object(module, "DIR", scratch), patch.object(module, "call", return_value=(1, "failed")):
-            try:
-                module.live_lane_repositories(config)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("failed thread snapshot accepted")
-    print("PASS lane-one-active", flush=True)
+    cfg = {"repos": {"a/b": {"key": "AB"}, "a/c": {"key": "AC"}}}
+    res = v2_start.ready({
+        "config": cfg,
+        "candidates": [
+            cand("a/b", 1, priority=2),
+            cand("a/b", 2, priority=1),
+            cand("a/c", 9, priority=2),
+            cand("a/c", 7, priority=1),
+        ],
+        "now": 1000.0,
+    })
+    assert [(c.repo, c.ticket) for c in res.start] == [("a/b", 2), ("a/c", 7), ("a/b", 1), ("a/c", 9)], res.start
+    # Open non-draft PR keeps a/b busy.
+    res_busy = v2_start.ready({
+        "config": cfg,
+        "candidates": [cand("a/b", 1)],
+        "prs": [{"repo": "a/b", "number": 5, "ticket": 1, "state": "OPEN", "draft": False}],
+        "now": 1000.0,
+    })
+    assert res_busy.start == (), res_busy.start
+    print("PASS v2-lane-selection", flush=True)
 
 
 def fast_core_enabled():
@@ -953,7 +850,7 @@ def main():
         print(f"fast-check core: disabled via {FAST_CORE_FLAG}; running full check", flush=True)
 
     def installed():
-        ok, detail = installed_selftest(ROOT)
+        ok, detail = installed_v2_smoke(ROOT)
         if not ok:
             raise AssertionError(detail)
         return detail
@@ -980,17 +877,16 @@ def main():
         run(tlc_command, cwd=scratch, timeout=55)
 
     lane = ["python3", "scripts/mac_ops_fast_check.py", "--lane-selection"]
-    selftest = ["python3", "coordinator/overnight/overnight", "selftest"]
     heavy = ["python3", "heavy.py", "--help"]
     # Every check is independent, so they run at once. The full unittest suite
-    # and the overnight selftest run once, inside the isolation check; the
-    # tests of touched files are part of that suite and are not run again.
+    # runs once, inside the isolation check; the tests of touched files are
+    # part of that suite and are not run again.
     proof.parallel([
-        ("test isolation: unittest + overnight selftest, no live gh call or log row",
-         "python3 -m unittest; " + shlex.join(selftest),
+        ("test isolation: unittest, no live gh call or log row",
+         "python3 -m unittest",
          lambda: check_isolation(run, isolation, entry_env)),
         ("lane selection", shlex.join(lane), lambda: run(lane, timeout=120)),
-        ("installed selftest", "installed_selftest(ROOT)", installed),
+        ("installed v2 smoke", "installed_v2_smoke(ROOT)", installed),
         (f"ruff {RUFF_RULES}", shlex.join(ruff), check_ruff),
         ("mypy", shlex.join(mypy_command()), check_mypy),
         ("finding rules", "check_finding_rules(changed files)", finding_rules),

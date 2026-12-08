@@ -13,7 +13,7 @@ BODY = ("## Scope and non-goals\nIn:\n- `app.py`: edit.\n\n## Acceptance and pro
 
 
 def load_ticket():
-    loader = SourceFileLoader("ticket_cli_preflight", str(ROOT / "coordinator" / "bin" / "ticket"))
+    loader = SourceFileLoader("ticket_cli_preflight", str(ROOT / "coordinator" / "tools" / "ticket"))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
     return module

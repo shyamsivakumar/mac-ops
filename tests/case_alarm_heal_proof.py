@@ -11,8 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-OVERNIGHT = ROOT / "coordinator" / "overnight"
-BIN = ROOT / "coordinator" / "bin"
+OVERNIGHT = ROOT / "coordinator" / "tools"
+BIN = ROOT / "coordinator" / "tools"
 for _path in (OVERNIGHT, BIN):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))

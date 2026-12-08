@@ -2,7 +2,7 @@
   "arms": {
     "control": [
       "models.json",
-      "bin/gate_bar.py",
+      "tools/gate_bar.py",
       "config/AGENT-RULES.md"
     ],
     "p2_sandbox_ablation": [
@@ -10,19 +10,19 @@
       "config/AGENT-RULES.md"
     ],
     "p10_playbook_close_check_ablation": [
-      "bin/close_check.py",
+      "tools/close_check.py",
       "config/AGENT-RULES.md"
     ],
     "p12_vendor_gate_cap_ablation": [
-      "bin/models.py",
-      "overnight/lane_driver.py"
+      "tools/models.py",
+      "v2/tick.py"
     ],
     "p13_codemode_inbox_ablation": [
-      "bin/journal.py",
+      "tools/journal.py",
       "pi/extensions/coordinator.ts"
     ],
     "short_context": [
-      "bin/ticket",
+      "tools/ticket",
       "config/AGENT-RULES.md"
     ]
   },
