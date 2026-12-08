@@ -277,7 +277,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
     def test_runtime_tree_line_count_is_measured(self) -> None:
         v2_files, v2_raw, v2_code = _count_python_lines(V2_DIR)
         tools_files, _, tools_code = _count_python_lines(ROOT / "coordinator/tools")
-        self.assertEqual(v2_files, 14)
+        self.assertEqual(v2_files, 18)
         self.assertGreater(v2_raw, 0)
         self.assertFalse((ROOT / "coordinator/bin").exists())
         self.assertFalse((ROOT / "coordinator/overnight").exists())
