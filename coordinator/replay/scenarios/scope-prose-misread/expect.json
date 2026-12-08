@@ -1,0 +1,15 @@
+{
+  "expected_decisions": {},
+  "must_not": {},
+  "expected_start": {
+    "started": [],
+    "refused": [
+      {
+        "repo": "shyamsivakumar/mac-ops",
+        "ticket": 2250,
+        "reason": "scope_missing",
+        "category": "scope_missing"
+      }
+    ]
+  }
+}

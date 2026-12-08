@@ -25,7 +25,7 @@ from unittest import mock
 import urllib.parse
 import zlib
 
-from coordinator.v2 import gate, tick
+from coordinator.v2 import gate, place, replay, tick
 from coordinator.tools import core_policy
 from scripts import ui_evidence
 
@@ -964,6 +964,104 @@ class V2UiVisualGateTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class V2LoadTimeoutAndPlaceTests(unittest.TestCase):
+    def test_load_timeout_receipt_non_terminal_and_rerun_decides(self) -> None:
+        target = {"repo": REPO, "pr": 2251, "head": HEAD_A}
+        att1 = f"gate:{REPO}#2251:{HEAD_A}:a1"
+        att2 = f"gate:{REPO}#2251:{HEAD_A}:a2"
+
+        # 1. Explicit load_timeout on verdict / finding / activity_ended never causes FAIL, SPLIT, or unknown
+        timeout_only = [
+            dict(target, event="attempt_started", kind="gate", attempt=att1, item=1, thread="T-1"),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", model="claude-opus-5-5",
+                 data={"outcome": "load_timeout", "verdict": "FAIL", "reply": "Timed out.\nVERDICT: FAIL"}),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", data={"outcome": "load_timeout"}),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", data={"verdict": "load_timeout"}),
+            dict(target, event="gate_finding", attempt=att1, thread="T-1", data={"outcome": "load_timeout", "severity": "major", "text": "overload"}),
+        ]
+        dec_pre = gate.decide(timeout_only, **target, base="main")
+        self.assertEqual((dec_pre.verdict, dec_pre.unknown, dec_pre.rejected), ("none", (), ()))
+
+        # 2. Timeout under host overload (runner_health over admission line) is treated as load_timeout
+        overload_timeout = [
+            {"event": "runner_health", "ts": 100.0, "data": {"runner": "m4", "load": 313.0, "cpus": 14, "admission_load": 28.0}},
+            dict(target, event="attempt_started", kind="gate", attempt=att1, item=2, thread="T-1"),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", model="claude-opus-5-5",
+                 data={"runner": "m4", "status": "timed_out", "verdict": "FAIL", "reply": "Timed out.\nVERDICT: FAIL"}),
+        ]
+        self.assertEqual(gate.decide(overload_timeout, **target).verdict, "none")
+
+        # 3. Clean rerun after load_timeout produces PASS
+        rerun_pass = [
+            *timeout_only,
+            dict(target, event="attempt_started", kind="gate", attempt=att2, item=3, thread="T-2", model="claude-opus-5-5"),
+            dict(target, event="gate_verdict", attempt=att2, thread="T-2", model="claude-opus-5-5",
+                 data={"base": "main", "verdict": "PASS", "reply": _pass_reply(HEAD_A)}),
+        ]
+        dec_pass = gate.decide(rerun_pass, **target, base="main")
+        self.assertEqual((dec_pass.verdict, dec_pass.unknown, dec_pass.rejected), ("PASS", (), ()))
+
+        # 4. Replay scenario load-313 passes replay.check_scenario
+        sc_res = replay.check_scenario(ROOT / "coordinator" / "replay" / "scenarios" / "load-313")
+        self.assertTrue(sc_res["ok"], sc_res)
+
+    def test_place_pure_capabilities_staleness_admission_and_load_313(self) -> None:
+        place_path = ROOT / "coordinator" / "v2" / "place.py"
+        tree = ast.parse(place_path.read_text(encoding="utf-8"))
+        allowed = {"__future__", "collections.abc", "dataclasses", "math", "types", "typing"}
+        imported: set[str] = set()
+        bad_calls: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"open", "exec", "eval", "__import__", "compile"}:
+                bad_calls.append(node.func.id)
+        self.assertLessEqual(imported, allowed)
+        self.assertEqual(bad_calls, [])
+
+        runners = json.loads((ROOT / "coordinator" / "config" / "runners.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(runners["runners"]), {"m4", "m1", "cloud"})
+        self.assertFalse({"ios_sim", "xcode", "signing"} & set(runners["runners"]["m4"]["capabilities"]))
+        self.assertTrue({"ios_sim", "xcode", "signing"} <= set(runners["runners"]["m1"]["capabilities"]))
+
+        healthy_stream = [
+            {"ts": 1000.0, "event": "runner_health", "data": {"runner": "m4", "load": 4.0, "cpus": 14, "heavy_slots": {"live": 1, "cap": 4}}},
+            {"ts": 1000.0, "event": "runner_health", "data": {"runner": "m1", "load": 2.0, "cpus": 8, "heavy_slots": {"live": 0, "cap": 2}}},
+            {"ts": 1000.0, "event": "runner_health", "data": {"runner": "cloud", "load": 1.0, "cpus": 8, "heavy_slots": {"live": 0, "cap": 8}}},
+        ]
+        # iOS job NEVER lands on m4; lands on m1
+        ios_job = {"repo": "shyamsivakumar/scripture-scroll", "kind": "build", "signing": True}
+        self.assertEqual(place.place(healthy_stream, ios_job, runners, now=1030.0).runner, "m1")
+
+        # Silent > 90 s gets no work; exactly 90.0 s is still fresh
+        self.assertEqual(place.place(healthy_stream, ios_job, runners, now=1090.0).runner, "m1")
+        stale_ios = place.place(healthy_stream, ios_job, runners, now=1090.1)
+        self.assertEqual((stale_ios.status, stale_ios.runner, stale_ios.reason), ("wait", None, "runner_stale"))
+
+        # load-313 scenario: m4 is at load 313, cloud capacity is 0, m1 is healthy
+        sc_rows = [
+            json.loads(ln)
+            for ln in (ROOT / "coordinator" / "replay" / "scenarios" / "load-313" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        p_ios = place.place(sc_rows, {"repo": "shyamsivakumar/scripture-scroll", "kind": "build"}, runners, now=1765240050.0)
+        self.assertEqual(p_ios.runner, "m1")
+        p_proof = place.place(sc_rows, {"repo": REPO, "kind": "proof"}, runners, now=1765240050.0)
+        self.assertEqual((p_proof.runner, p_proof.rejected.get("m4")), ("m1", "over_admission_line"))
+
+        # With cloud capacity 0 and m1 heavy slots full (and m4 at load 313), returns wait(...) and never raises
+        busy_rows = [*sc_rows, {"ts": 1765240045.0, "event": "runner_health", "data": {"runner": "m1", "load": 4.5, "cpus": 8, "heavy_slots": {"live": 2, "cap": 2}}}]
+        w_busy = place.place(busy_rows, {"repo": REPO, "kind": "proof"}, runners, now=1765240050.0)
+        self.assertTrue(w_busy.is_wait)
+        self.assertIsNone(w_busy.runner)
+        self.assertEqual(w_busy.rejected["m4"], "over_admission_line")
+        self.assertEqual(w_busy.rejected["m1"], "heavy_slots_full")
+        self.assertEqual(place.place(None, None, None).status, "wait")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,14 @@
+{
+  "expected_decisions": {
+    "shyamsivakumar/mac-ops#2251@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "gate": "PASS",
+      "land": "merge"
+    }
+  },
+  "must_not": {
+    "shyamsivakumar/mac-ops#2251@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "gate": ["FAIL", "SPLIT"],
+      "land": "hold"
+    }
+  }
+}
