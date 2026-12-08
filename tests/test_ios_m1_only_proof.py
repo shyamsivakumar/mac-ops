@@ -7,6 +7,9 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import heavy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -17,6 +20,11 @@ Base = next(v for v in vars(base).values() if isinstance(v, type) and issubclass
 
 
 class IosM1Only(Base):
+    def invoke(self, argv, checkout, chip):
+        # Keep the M1-only proof independent of the laptop switch / M1 port override.
+        with patch.object(heavy, "_m4_ios_override_allows", return_value=False):
+            return super().invoke(argv, checkout, chip)
+
     REFUSED = (
         ["xcrun", "simctl", "boot", "iPhone 18 Pro Max"],
         ["xcodebuild", "-sdk", "iphonesimulator", "build"],

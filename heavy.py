@@ -3717,6 +3717,10 @@ def _require_ios_build_host(argv: Sequence[str]) -> None:
                   or tool in ("detox", "maestro")
                   or re.search(r"(?:^|\s)(?:npx|bunx|pnpm|yarn)\s+(?:exec\s+)?(?:detox|maestro)\b", joined) is not None)
     if always_ios:
+        global _IOS_ARGV
+        _IOS_ARGV = list(simctl_args) if tool == "simctl" else None
+        global _IOS_ARGV_ALL
+        _IOS_ARGV_ALL = list(argv)
         _refuse_unless_m1()
         return
     if tool not in ("xcodebuild", "altool"):
@@ -3737,7 +3741,82 @@ def _refuse_unless_m1() -> None:
     except TelemetryError:
         chip = ""
     if not re.fullmatch(r"Apple M1(?: (?:Pro|Max|Ultra))?", chip):
-        raise HeavyError("iOS builds run on the M1")
+        if not _m4_ios_override_allows():
+            raise HeavyError("iOS builds run on the M1")
+
+
+# Laptop iOS override (Shyam 2026-12-08): while ~/.local/state/mac-ops/ios-on-laptop exists, or while the
+# M1 refuses TCP 22, iOS jobs may run here — one iOS job and at most one booted simulator. Without the
+# switch file, the override reverts by itself when the M1 answers on port 22 again.
+_M1_ADDR = "100.89.131.88"
+_IOS_ARGV = None
+_IOS_ARGV_ALL = None
+
+
+def _m4_ios_override_allows() -> bool:
+    switch = Path.home() / ".local/state/mac-ops/ios-on-laptop"
+    if not switch.exists():
+        try:
+            with socket.create_connection((_M1_ADDR, 22), timeout=4):
+                return False
+        except OSError:
+            pass
+    try:
+        rows = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,comm=,args="],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return switch.exists()
+    if rows.returncode != 0:
+        return switch.exists()
+    procs = {}
+    for ln in rows.stdout.splitlines():
+        parts = ln.split(None, 3)
+        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
+            procs[int(parts[0])] = (int(parts[1]), parts[2], parts[3])
+    mine, pid = set(), os.getpid()
+    while pid > 1 and pid not in mine:
+        mine.add(pid)
+        pid = procs.get(pid, (1, "", ""))[0]
+
+    def is_ios_job(comm: str, args: str) -> bool:
+        exe = Path(comm).name
+        if exe == "xcodebuild":
+            return re.search(r"(?i)iphone|platform=ios|-sdk\s+iphone", args) is not None
+        if exe == "simctl":
+            return re.search(r"\bboot\b", args) is not None
+        if exe in ("maestro", "detox"):
+            return True
+        if exe in ("java", "node"):
+            return re.search(
+                r"(?:^|[\s/])(?:maestro|detox)(?:\.jar)?\s+(?:test|record|run)\b|expo\s+run:ios",
+                args,
+            ) is not None
+        return False
+
+    others = [p for p, (_, comm, args) in procs.items() if p not in mine and is_ios_job(comm, args)]
+    if others:
+        raise HeavyError(f"laptop iOS: another iOS job is running (pid {others[0]}); one at a time")
+    # launchd_sim path holds the UDID for any device set (simctl list misses --set boots).
+    booted = set()
+    for _, comm, args in procs.values():
+        if Path(comm).name == "launchd_sim":
+            booted.update(re.findall(
+                r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", args,
+            ))
+            if not booted:
+                booted.add("?")
+    if booted:
+        wanted = set(re.findall(
+            r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}",
+            " ".join(_IOS_ARGV_ALL or ()),
+        ))
+        if (_IOS_ARGV and "boot" in _IOS_ARGV) or (wanted and not wanted <= booted):
+            raise HeavyError(
+                f"laptop iOS: a simulator is already booted ({sorted(booted)[0]}); at most one"
+            )
+    return True
 
 
 def _project_build_args(
