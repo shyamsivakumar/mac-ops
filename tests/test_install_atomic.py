@@ -165,3 +165,21 @@ class TestAtomicInstall(unittest.TestCase):
         with mock.patch.object(os, "unlink", side_effect=deny_current):
             with self.assertRaisesRegex(RuntimeError, "rollback incomplete.*current unlink"):
                 self._install(healthy=RuntimeError("smoke2"))
+    def test_legacy_bin_readers_ignores_unmanaged_local_bin_processes(self):
+        migrated_at = time.mktime(time.strptime("Wed Dec  9 19:13:35 2026", "%a %b %d %H:%M:%S %Y"))
+        bin_dir = str(self.home / ".local/bin")
+        ps_out = "\n".join([
+            f"5044 Wed Dec  9 18:00:00 2026 {bin_dir}/node /tmp/app.js",
+            f"8682 Wed Dec  9 18:05:00 2026 {bin_dir}/claude --resume 1234",
+            f"8683 Wed Dec  9 18:06:00 2026 {bin_dir}/cursor-agent --disable-sigusr1",
+            f"8684 Wed Dec  9 18:07:00 2026 {bin_dir}/ticket-other status",
+            f"9001 Wed Dec  9 18:10:00 2026 {bin_dir}/ticket open",
+            f"9002 Wed Dec  9 18:11:00 2026 /usr/bin/python3 {bin_dir}/core_policy.py",
+            f"9003 Wed Dec  9 18:12:00 2026 {bin_dir}/coord tick",
+            f"9004 Wed Dec  9 19:20:00 2026 {bin_dir}/coord tick",
+        ]) + "\n"
+        fake_pw = mock.Mock(pw_dir=str(self.home))
+        fake_res = subprocess.CompletedProcess(args=["ps"], returncode=0, stdout=ps_out, stderr="")
+        with mock.patch.object(ic.pwd, "getpwuid", return_value=fake_pw), mock.patch.object(ic.subprocess, "run", return_value=fake_res):
+            self.assertEqual(ic.legacy_bin_readers(self.home, migrated_at, {"ticket", "core_policy.py", "coord"}), [9001, 9002, 9003])
+            self.assertEqual(ic.legacy_bin_readers(self.home, migrated_at, None), [5044, 8682, 8683, 8684, 9001, 9002, 9003])
