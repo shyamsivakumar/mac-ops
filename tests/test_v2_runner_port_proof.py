@@ -4,7 +4,11 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
 import tempfile
 from types import MappingProxyType
 import unittest
@@ -18,6 +22,8 @@ TICK_PATH = ROOT / "coordinator" / "v2" / "tick.py"
 RUNNER_PATH = ROOT / "coordinator" / "v2" / "runner.py"
 T3_ADAPTER_PATH = ROOT / "coordinator" / "v2" / "runners" / "t3.py"
 MODELS_PATH = ROOT / "coordinator" / "models.json"
+GH_SHIM_PATH = ROOT / "coordinator" / "shim" / "gh"
+ACP_RUNNERS_PATH = ROOT / "coordinator" / "config" / "acp_runners.json"
 
 REPO_AT = "shyamsivakumar/alpha-agent"
 HEAD_1 = "1" * 40
@@ -407,6 +413,139 @@ class V2RunnerPortProofTests(unittest.TestCase):
         self.assertEqual(after_settle.runs[f"ticket:{REPO_AT}#5:a1"].status, "running")
         self.assertEqual(after_settle.runs[f"ticket:{REPO_AT}#5:a1"].thread, "T1")
 
+
+    def test_gh_shim_refuses_mutations_under_gate_role_and_allows_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls_log = tmp / "calls.jsonl"
+            real_gh = tmp / "real-gh"
+            real_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            real_gh.chmod(real_gh.stat().st_mode | stat.S_IXUSR)
+
+            shim_gh = tmp / "gh"
+            shim_gh.write_text(
+                GH_SHIM_PATH.read_text(encoding="utf-8").replace("@REAL_GH@", str(real_gh)),
+                encoding="utf-8",
+            )
+            shim_gh.chmod(shim_gh.stat().st_mode | stat.S_IXUSR)
+
+            def run_shim(args: list[str], *, role: str | None) -> subprocess.CompletedProcess[str]:
+                env = {k: v for k, v in os.environ.items() if k != "COORDINATOR_ROLE"}
+                env["COORDINATOR_GH_VIA"] = "gateway"
+                if role is not None:
+                    env["COORDINATOR_ROLE"] = role
+                return subprocess.run([str(shim_gh), *args], capture_output=True, text=True, env=env)
+
+            injected = tmp / "injected"
+            refused_cases = [
+                ["pr", "merge", "123"],
+                ["pr", "-R", "o/r", "merge", "123"],
+                ["--repo", "o/r", "pr", "create", "--title", "x"],
+                ["--hostname", "github.com", "pr", "review", "123", "--approve"],
+                ["api", "-X", "POST", "repos/o/r/issues/1/comments"],
+                ["api", "--method=PATCH", "repos/o/r/pulls/1"],
+                ["api", "-f", "body=hi", "repos/o/r/issues/1/comments"],
+                ["api", "-F", "body=hi", "repos/o/r/issues/1/comments"],
+                ["api", "--raw-field", "body=hi", "repos/o/r/issues/1/comments"],
+                ["api", "--input", "-", "repos/o/r/issues/1/comments"],
+                ["issue", "comment", "10", "--body", f"$(touch {injected})"],
+                ["issue", "edit", "10", "--add-label", "bug"],
+                ["release", "create", "v1.0"],
+                ["workflow", "run", "ci.yml"],
+                ["gist", "create", "note.txt"],
+                ["issue", "--title", "hi", "--body", "b", "create", "-R", "o/r"],
+                ["pr", "--body", "x", "comment", "10"],
+                ["pr", "--body", "x", "review", "123", "--approve"],
+                ["pr", "--jq", ".", "merge", "123"],
+            ]
+            for argv in refused_cases:
+                res = run_shim(argv, role="gate")
+                self.assertNotEqual(res.returncode, 0, f"expected refusal for {argv}")
+                self.assertIn("gh shim: refused under COORDINATOR_ROLE=gate:", res.stderr, f"missing stderr for {argv}")
+            self.assertFalse(calls_log.exists(), "stub @REAL_GH@ must not be invoked on refused gate calls")
+            self.assertFalse(injected.exists(), "untrusted args must not be shell-evaluated")
+
+            allowed_cases = [
+                ["pr", "view", "123"],
+                ["pr", "diff", "123"],
+                ["pr", "list"],
+                ["pr", "checks", "123"],
+                ["issue", "view", "10"],
+                ["issue", "list"],
+                ["api", "repos/o/r/pulls"],
+                ["api", "-X", "GET", "repos/o/r/pulls"],
+                ["api", "--method", "HEAD", "repos/o/r/pulls"],
+                ["status"],
+                ["auth", "status"],
+                ["pr", "list", "--search", "create"],
+                ["pr", "--repo=o/r", "list", "--search", "merge"],
+            ]
+            for argv in allowed_cases:
+                res = run_shim(argv, role="gate")
+                self.assertEqual(res.returncode, 0, f"expected allow for {argv}, stderr={res.stderr!r}")
+
+            unset_res = run_shim(["pr", "merge", "123"], role=None)
+            self.assertEqual(unset_res.returncode, 0, f"expected allow when COORDINATOR_ROLE unset, stderr={unset_res.stderr!r}")
+
+            # Also verify without COORDINATOR_GH_VIA=gateway (default agent invocation)
+            raw_env = {k: v for k, v in os.environ.items() if k not in ("COORDINATOR_ROLE", "COORDINATOR_GH_VIA")}
+            raw_refuse = subprocess.run([str(shim_gh), "pr", "merge", "123"], capture_output=True, text=True, env={**raw_env, "COORDINATOR_ROLE": "gate"})
+            self.assertNotEqual(raw_refuse.returncode, 0)
+            self.assertIn("gh shim: refused under COORDINATOR_ROLE=gate:", raw_refuse.stderr)
+            raw_allow = subprocess.run([str(shim_gh), "pr", "view", "123"], capture_output=True, text=True, env={**raw_env, "COORDINATOR_ROLE": "gate"})
+            self.assertEqual(raw_allow.returncode, 0)
+
+            recorded = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(recorded, [*allowed_cases, ["pr", "merge", "123"], ["pr", "view", "123"]])
+
+    def test_acp_runners_registry_config_validates_runners_and_manifests(self) -> None:
+        self.assertTrue(ACP_RUNNERS_PATH.is_file(), f"missing {ACP_RUNNERS_PATH}")
+        data = json.loads(ACP_RUNNERS_PATH.read_text(encoding="utf-8"))
+        runners = data.get("runners")
+        self.assertIsInstance(runners, dict)
+        self.assertEqual(set(runners.keys()), {"antigravity", "claude", "cursor", "codex"})
+
+        agy = runners["antigravity"]
+        self.assertEqual(agy["command"], "~/.local/opt/agy-acp/current/agy_acp_server.par")
+        self.assertEqual(agy["env"]["ANTIGRAVITY_HARNESS_PATH"], "~/.local/opt/agy-acp/current/localharness_external")
+        self.assertEqual(agy["mode"], "yolo")
+        self.assertEqual(agy["default_model"], "gemini-4-neon-high")
+        self.assertTrue(agy["enabled"])
+
+        claude = runners["claude"]
+        self.assertEqual(claude["command"], "claude-agent-acp")
+        self.assertEqual(claude["mode"], "bypassPermissions")
+        self.assertEqual(claude["default_model"], "opus")
+        self.assertTrue(claude["enabled"])
+
+        cursor = runners["cursor"]
+        self.assertEqual(cursor["command"], "cursor-agent")
+        self.assertEqual(cursor["args"], ["--force", "acp"])
+        self.assertEqual(cursor["default_model"], "gemini-4-neon")
+        self.assertTrue(cursor["enabled"])
+
+        codex = runners["codex"]
+        self.assertEqual(codex["command"], "codex-acp")
+        self.assertEqual(codex["mode"], "agent-full-access")
+        self.assertEqual(codex["default_model"], "gpt-6.2-sol[high]")
+        self.assertFalse(codex["enabled"])
+        self.assertIn("pool", str(codex.get("note", "")).lower())
+
+        for name, cfg in runners.items():
+            manifest = cfg.get("manifest")
+            self.assertIsInstance(manifest, dict, name)
+            self.assertIsInstance(manifest.get("workspace"), str, name)
+            self.assertTrue(manifest["workspace"], name)
+            self.assertIsInstance(manifest.get("follow_up"), bool, name)
+            delivers = manifest.get("delivers")
+            self.assertIsInstance(delivers, list, name)
+            self.assertTrue(delivers, name)
 
 if __name__ == "__main__":
     unittest.main()
