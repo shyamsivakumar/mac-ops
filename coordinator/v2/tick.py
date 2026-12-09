@@ -24,7 +24,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from coordinator.v2 import ask, claims, fix, gate, journal, land, launch, reap, route, runner as runner_port, start  # noqa: E402
+from coordinator.v2 import ask, claims, fix, gate, ids, journal, land, launch, place, reap, route, runner as runner_port, start  # noqa: E402
 from coordinator.v2.runners import t3 as t3_adapter  # noqa: E402
 
 TIERS: tuple[str, ...] = ("journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask")
@@ -50,6 +50,236 @@ _START_EXTRA_KEYS = (
     "frozen", "plan_tickets", "live_builders", "used_slots", "slot_cap", "cap", "build_slots", "build_cap",
     "park_after", "park_label", "pass_no", "strict_repos", "enforce_attempt_cap",
 )
+WORKFLOW_STATES: frozenset[str] = frozenset({"queued", "placed", "building", "gating", "fixing", "landing", "closed", "waiting"})
+_DEFAULT_RUNNERS_CFG: Mapping[str, Any] = MappingProxyType({
+    "runners": {
+        "m4": {"capabilities": ("local_workspace", "follow_up", "read_only"), "cpus": 14, "memory_gb": 48, "admission_load": 28.0, "heavy_slots": 4, "stale_after_seconds": 90},
+        "m1": {"capabilities": ("ios_sim", "xcode", "signing", "local_workspace", "follow_up", "read_only"), "cpus": 8, "memory_gb": 16, "admission_load": 12.0, "heavy_slots": 2, "stale_after_seconds": 90},
+        "cloud": {"capabilities": ("follow_up", "read_only"), "cpus": 8, "memory_gb": 16, "admission_load": 100.0, "heavy_slots": 8, "stale_after_seconds": 90},
+    },
+    "order": ("m4", "m1", "cloud"),
+    "stale_after_seconds": 90,
+})
+
+
+@dataclass(frozen=True)
+class WorkflowState:
+    repo: str
+    ticket: int
+    key: str
+    state: str
+    reason: str | None = None
+    owner: str | None = None
+    deadline: float | None = None
+    runner: str | None = None
+    pr: int | None = None
+    head: str | None = None
+    attempt: str | None = None
+    last_ts: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "ticket": self.ticket,
+            "key": self.key,
+            "state": self.state,
+            "reason": self.reason,
+            "owner": self.owner,
+            "deadline": self.deadline,
+            "runner": self.runner,
+            "pr": self.pr,
+            "head": self.head,
+            "attempt": self.attempt,
+            "last_ts": self.last_ts,
+        }
+
+
+def _s_opt(val: Any) -> str | None:
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def _coerce_workflow_events(stream: Any) -> list[journal.Event]:
+    raw_items: Iterable[Any]
+    if isinstance(stream, Mapping):
+        raw_items = stream.get("events", ())
+    elif hasattr(stream, "events") and isinstance(stream.events, Iterable) and not isinstance(stream.events, (str, bytes)):
+        raw_items = stream.events
+    elif isinstance(stream, Iterable) and not isinstance(stream, (str, bytes)):
+        raw_items = stream
+    else:
+        return []
+    out: list[journal.Event] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, journal.Event):
+            out.append(item)
+        elif isinstance(item, (str, bytes)):
+            out.extend(journal.parse([item], source=f"wf:{idx}"))
+        else:
+            ev, err = journal._coerce_event(item, source=None, line=idx)
+            if err is None and ev is not None:
+                out.append(ev)
+    return out
+
+
+def workflow_state(stream: Any, repo: str, ticket: int, *, now: float | None = None) -> WorkflowState:
+    """Compute durable per-ticket workflow state from journal events alone (A++ S10)."""
+    if not _valid_repo(repo) or _valid_pos_int(ticket) is None:
+        raise ValueError(f"invalid workflow target: repo={repo!r}, ticket={ticket!r}")
+    now_f: float | None = None
+    if now is not None:
+        now_f = _finite(now)
+        if now_f is None or now_f < 0:
+            raise ValueError(f"now must be a non-negative finite number, got {now!r}")
+
+    events = _coerce_workflow_events(stream)
+    ordered = sorted(
+        ((idx, ev) for idx, ev in enumerate(events) if now_f is None or ev.ts <= now_f),
+        key=lambda pair: (pair[1].ts, pair[0]),
+    )
+    pr_to_tk: dict[int, int] = {}
+    ticket_prs: set[int] = set()
+    for _, ev in ordered:
+        if ev.repo != repo:
+            continue
+        if ev.pr is not None and ev.ticket is not None:
+            pr_to_tk[ev.pr] = ev.ticket
+            if ev.ticket == ticket:
+                ticket_prs.add(ev.pr)
+        elif ev.pr is not None and ev.event in ("launched", "enqueued") and isinstance(ev.data.get("title"), str):
+            m = _TITLE_TK_RE.search(ev.data["title"])
+            if m and int(m.group(2)) == ev.pr:
+                tk_num = int(m.group(1))
+                pr_to_tk.setdefault(ev.pr, tk_num)
+                if tk_num == ticket:
+                    ticket_prs.add(ev.pr)
+
+    state = "queued"
+    reason: str | None = None
+    owner: str | None = None
+    deadline: float | None = None
+    runner: str | None = None
+    cur_pr: int | None = None
+    cur_head: str | None = None
+    cur_att: str | None = None
+    last_ts: float | None = None
+
+    for _, ev in ordered:
+        parsed_att = ids.parse_activity_id(ev.attempt) if isinstance(ev.attempt, str) else None
+        att_matches = False
+        if parsed_att is not None and str(parsed_att.get("repo") or "").lower() == repo.lower():
+            pnum = parsed_att.get("number")
+            if parsed_att.get("head") is None and pnum == ticket:
+                att_matches = True
+            elif parsed_att.get("head") is not None and pnum in ticket_prs:
+                att_matches = True
+
+        if ev.repo is not None and ev.repo != repo:
+            continue
+        if ev.ticket is not None and ev.ticket != ticket:
+            continue
+        ev_matches = (
+            ev.ticket == ticket
+            or (ev.pr is not None and ev.pr in ticket_prs)
+            or att_matches
+        )
+        if not ev_matches:
+            continue
+
+        d = ev.data
+        name = ev.event
+        last_ts = ev.ts
+        if ev.pr is not None:
+            cur_pr = ev.pr
+        if ev.head:
+            cur_head = ev.head
+        if isinstance(ev.attempt, str) and ev.attempt:
+            cur_att = ev.attempt
+
+        if name in ("ticket_opened", "ticket_unparked", "decision_answered", "decision_cleared", "approval_wait_ended"):
+            state, reason, owner, deadline = "queued", None, None, None
+        elif name == "ticket_stage":
+            stg = (_s_opt(d.get("stage")) or "").lower()
+            if stg in ("closed", "abandoned"):
+                state = "closed"
+            elif stg == "started":
+                state = "building"
+            elif stg == "todo":
+                state = "queued"
+            reason = owner = deadline = None
+        elif name == "placed":
+            state = "placed"
+            runner = _s_opt(d.get("runner")) or _s_opt(ev.arm) or runner
+            reason = owner = deadline = None
+        elif name in (
+            "place_wait", "ticket_parked", "start_deferred", "start_refused",
+            "approval_wait_started", "decision_queued", "decision_raised",
+            "merge_held", "merge_hold", "round_cap", "close_failed",
+            "fix_idle", "repo_access_blocked", "partial_merged",
+        ):
+            state = "waiting"
+            reason = _s_opt(d.get("reason")) or _s_opt(d.get("wait")) or name
+            default_owner = (
+                "human" if name in ("approval_wait_started", "decision_queued", "decision_raised", "merge_held", "merge_hold", "round_cap", "close_failed")
+                else ("builder" if name == "partial_merged" else (_s_opt(ev.actor) or "harness"))
+            )
+            owner = _s_opt(d.get("owner")) or default_owner
+            deadline = _finite(d.get("deadline"))
+        elif name == "ticket_started":
+            state, reason, owner, deadline = "building", None, None, None
+        elif name in ("activity_scheduled", "enqueued"):
+            if state not in ("placed", "building", "gating", "fixing", "landing", "closed"):
+                state, reason, owner, deadline = "queued", None, None, None
+        elif name in ("activity_started", "attempt_started", "launched", "activity_heartbeat"):
+            akind = (_s_opt(ev.kind) or _s_opt(d.get("kind")) or (str(parsed_att["kind"]) if parsed_att else "") or "build").lower()
+            if akind in ("gate", "review", "prereview", "vote"):
+                state = "gating"
+            elif akind in ("fix", "prereview-fix", "check"):
+                state = "fixing"
+            elif akind in ("land", "merge"):
+                state = "landing"
+            else:
+                state = "building"
+            runner = _s_opt(d.get("runner")) or runner
+            reason = owner = deadline = None
+        elif name in ("pr_opened", "pr_updated", "pr_new_head", "scope_checked", "gate_queued"):
+            state, reason, owner, deadline = "gating", None, None, None
+        elif name in ("fix_sent", "fix_resent", "conflict_sent"):
+            state, reason, owner, deadline = "fixing", None, None, None
+        elif name in ("gate_verdict", "gate", "review") and ev.kind != "prereview":
+            rtxt = next((d[k] for k in ("reply", "text", "lines") if isinstance(d.get(k), str)), None)
+            pv = gate.parse_reply(rtxt, ev.head) if rtxt is not None and ev.head else None
+            eff_v = pv if pv in ("PASS", "FAIL", "CONFLICT") else (str(d.get("verdict") or "").upper() or None)
+            if eff_v == "PASS":
+                state, reason, owner, deadline = "landing", None, None, None
+            elif eff_v == "FAIL":
+                state, reason, owner, deadline = "fixing", None, None, None
+            elif eff_v in ("SPLIT", "CONFLICT"):
+                state, reason, owner, deadline = "waiting", "gate_split", "human", None
+        elif name in ("merge_intent", "merged", "merged_outside_lane"):
+            state, reason, owner, deadline = "landing", None, None, None
+        elif name == "main_checked" and (d.get("state") == "red" or d.get("ok") is False):
+            state, reason, owner, deadline = "waiting", "merge_candidate_red", "human", None
+        elif name in ("activity_ended", "attempt_ended", "job_ended", "run_reaped"):
+            out_s = str(d.get("outcome") or d.get("status") or d.get("reason") or "").strip().lower()
+            if out_s in ("timed_out", "lost", "failed", "load_timeout", "reaped", "interrupted") and state not in ("landing", "closed", "waiting"):
+                state, reason, owner, deadline = "queued", out_s, None, None
+        elif name in ("ticket_closed", "issue_already_closed", "ticket_abandoned"):
+            state, reason, owner, deadline = "closed", None, None, None
+
+    return WorkflowState(
+        repo=repo,
+        ticket=ticket,
+        key=f"{repo}#{ticket}",
+        state=state,
+        reason=reason,
+        owner=owner,
+        deadline=deadline,
+        runner=runner,
+        pr=cur_pr,
+        head=cur_head,
+        attempt=cur_att,
+        last_ts=last_ts,
+    )
 
 GhFn = Callable[[Sequence[str]], tuple[int, str]]
 T3Fn = t3_adapter.T3Fn
@@ -472,12 +702,12 @@ def _dedup_unknowns(*groups: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any
     return tuple(out)
 
 
-def _plan_runner_action(req: launch.LaunchRequest, att_row: Mapping[str, Any] | None, extra: Mapping[str, Any], *, runner_name: str = runner_port.DEFAULT_RUNNER) -> Action:
+def _plan_runner_action(req: launch.LaunchRequest, att_row: Mapping[str, Any] | None, extra: Mapping[str, Any], *, runner_name: str = runner_port.DEFAULT_RUNNER, placed: Mapping[str, Any] | None = None) -> Action:
     kind = "t3_send" if runner_port.is_send_request(req) else "t3_launch"
     target = str(req.thread_id) if kind == "t3_send" else req.attempt
     mod = req.model_selection["model"] if req.model_selection else "default"
     detail = f"send {req.attempt} -> thread {req.thread_id}" if kind == "t3_send" else f"launch {req.kind} {req.attempt} on {req.workspace} ({mod})"
-    return Action(kind, target, detail, MappingProxyType({"req": req, "attempt_row": dict(att_row) if att_row else None, "extra": dict(extra), "runner": runner_name}))
+    return Action(kind, target, detail, MappingProxyType({"req": req, "attempt_row": dict(att_row) if att_row else None, "extra": dict(extra), "runner": runner_name, "placed": dict(placed) if placed else None}))
 
 
 def _verify_pr_state(gh: GhFn, repo: str, pr: int) -> tuple[bool, Mapping[str, Any] | None, str]:
@@ -566,13 +796,27 @@ def _exec_runner_launch_or_send(
             err_code, out = "adapter_error", str(exc)
     if err_code is None and tid_out is not None:
         session_runners[tid_out] = r_name
+        placed_info = p.get("placed") if isinstance(p.get("placed"), Mapping) else None
+        placed_runner = str(placed_info.get("runner") or r_name) if placed_info else r_name
+        if action.kind == "t3_launch":
+            if placed_info is not None:
+                evs.append(_norm_row({"event": "placed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
+                                      "ticket": req.ticket, "pr": req.pr, "head": req.head, "arm": placed_runner,
+                                      "data": {"runner": placed_runner, "reason": placed_info.get("reason") or "ok", "capabilities": list(placed_info.get("capabilities") or ())}}, now=now))
+            evs.append(_norm_row({"event": "activity_scheduled", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
+                                  "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
+                                  "data": {"runner": placed_runner, "workspace": req.workspace}}, now=now))
         if att_row is not None:
             ar = _norm_row(att_row, now=now)
             ar["thread"] = tid_out
             evs.append(ar)
+        if action.kind == "t3_launch":
+            evs.append(_norm_row({"event": "activity_started", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
+                                  "ticket": req.ticket, "pr": req.pr, "head": req.head, "thread": tid_out, "model": mod,
+                                  "data": {"runner": placed_runner, "workspace": req.workspace}}, now=now))
         evs.append(_norm_row({"event": "launched", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
                               "ticket": req.ticket, "pr": req.pr, "head": req.head, "thread": tid_out, "model": mod,
-                              "data": {"request": req.attempt, "provider": prov, "workspace": req.workspace, "title": req.title, "runner": r_name}}, now=now))
+                              "data": {"request": req.attempt, "provider": prov, "workspace": req.workspace, "title": req.title, "runner": placed_runner}}, now=now))
         if isinstance(sel, Mapping) and prov and mod:
             in_tick_prov[prov] += 1
             dem = max(1, sum(v for k, v in route_state.active_counts.items() if k.partition(":")[0] == prov) + in_tick_prov[prov])
@@ -599,6 +843,10 @@ def _exec_runner_launch_or_send(
     evs.append(_norm_row({"event": "launch_failed", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
                           "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
                           "data": {"error": err_reason, "request": req.attempt, "runner": r_name}}, now=now))
+    if action.kind == "t3_launch":
+        evs.append(_norm_row({"event": "activity_ended", "attempt": req.attempt, "kind": req.kind, "repo": req.repo,
+                              "ticket": req.ticket, "pr": req.pr, "head": req.head, "model": mod,
+                              "data": {"outcome": "failed", "reason": err_reason, "runner": r_name}}, now=now))
     if err_code != "missing_thread_id_in_launch_response" and isinstance(sel, Mapping) and prov and mod:
         dem = max(1, sum(v for k, v in route_state.active_counts.items() if k.partition(":")[0] == prov) + in_tick_prov[prov] + 1)
         evs.append(_norm_row(route.observe_event(sel, demand=dem, success=False, ts=now, actor="tick"), now=now))
@@ -621,8 +869,9 @@ def _execute_action(
         return ActionResult(action, False, f"skipped: dependency {rk} failed", (), skipped=True)
     if action.kind in ("journal_event", "claim_release"):
         row = _norm_row(p["event"], now=now)
-        append_batch((row,))
-        return ActionResult(action, True, row["event"] if action.kind == "journal_event" else f"released {p.get('claim_id', '')}", (row,))
+        extra_rows = tuple(_norm_row(e, now=now) for e in (p.get("extra_events") or ()))
+        append_batch((row,) + extra_rows)
+        return ActionResult(action, True, row["event"] if action.kind == "journal_event" else f"released {p.get('claim_id', '')}", (row,) + extra_rows)
     if action.kind == "gh_merge":
         repo, pr, head = _valid_repo(p.get("repo")), _valid_pos_int(p.get("pr")), _valid_head(p.get("head"))
         ticket, base = _valid_pos_int(p.get("ticket")), str(p.get("base") or "main")
@@ -819,9 +1068,11 @@ def _run_tick_locked(
     cfg: Mapping[str, Any] = cfg_raw if isinstance(cfg_raw, Mapping) else {}
     mod_raw = _load_json_optional(_ROOT / "coordinator" / "models.json") if models is None else models
     eff_models: Mapping[str, Any] = mod_raw if isinstance(mod_raw, Mapping) else route.DEFAULT_MODELS
+    extra, tiers_ran = extra_state or {}, []
+    run_cfg_raw = _load_json_optional(_ROOT / "coordinator" / "config" / "runners.json") if (config is None and "runners_config" not in extra) else extra.get("runners_config")
+    eff_runners_cfg: Mapping[str, Any] = run_cfg_raw if isinstance(run_cfg_raw, Mapping) else (cfg.get("runners") if isinstance(cfg.get("runners"), Mapping) else _DEFAULT_RUNNERS_CFG)
     repos_cfg = cfg.get("repos") if isinstance(cfg.get("repos"), Mapping) else launch.DEFAULT_REPOS
     gh_fn, eff_runners = (gh if gh is not None else _run_gh), _resolve_runners(runner=runner, runners=runners, t3=t3)
-    extra, tiers_ran = extra_state or {}, []
 
     cur: Mapping[str, Any] | None = None
     cur_err: str | None = None
@@ -869,6 +1120,75 @@ def _run_tick_locked(
         tv = jstate.tickets.get((repo, pv.ticket))
         return tv is not None and any(isinstance(lbl, str) and lbl.strip().lower() == "type:ui" for lbl in tv.labels)
     slice_for_pr = _build_pr_index(stream)
+    health_map, _ = place.latest_health(stream, now=eff_now)
+    active_place_waits: dict[tuple[str | None, int | None, int | None, str], float | None] = {}
+    for ev in stream:
+        if ev.event == "place_wait":
+            w_rsn = str((ev.data or {}).get("reason") or "")
+            w_dl = _finite((ev.data or {}).get("deadline"))
+            active_place_waits[(ev.repo, ev.ticket, ev.pr, w_rsn)] = w_dl
+        elif ev.event in ("placed", "launched", "activity_started", "ticket_started", "ticket_closed"):
+            for k in [k for k in active_place_waits if k[0] == ev.repo and ((ev.ticket is not None and k[1] == ev.ticket) or (ev.pr is not None and k[2] == ev.pr))]:
+                active_place_waits.pop(k, None)
+
+    def _plan_with_placement(
+        req: launch.LaunchRequest,
+        att_row: Mapping[str, Any] | None,
+        req_extra: Mapping[str, Any],
+        *,
+        out_actions: list[Action],
+        label_action: Action | None = None,
+    ) -> None:
+        if runner_port.is_send_request(req):
+            out_actions.append(_plan_runner_action(req, att_row, req_extra, runner_name=_runner_name_for(req)))
+            if label_action is not None:
+                out_actions.append(label_action)
+            return
+        pref_runner = _runner_name_for(req)
+        runners_map = eff_runners_cfg.get("runners") if isinstance(eff_runners_cfg.get("runners"), Mapping) else eff_runners_cfg
+        job_dict: dict[str, Any] = {
+            "repo": req.repo,
+            "kind": req.kind,
+            "workspace": req.workspace,
+            "task_type": req.task_type,
+        }
+        if isinstance(runners_map, Mapping) and pref_runner in runners_map:
+            job_dict["preferred_runner"] = pref_runner
+        pl = place.place(stream, job_dict, eff_runners_cfg, now=eff_now)
+        enforce_place = bool(health_map) or pl.reason == "no_capable_runner" or bool(cfg.get("require_runner_health") or extra.get("require_runner_health"))
+        if pl.is_wait and enforce_place:
+            w_key = (req.repo, req.ticket, req.pr, pl.reason)
+            prev_dl = active_place_waits.get(w_key)
+            if w_key in active_place_waits and (prev_dl is None or prev_dl > eff_now):
+                return
+            wait_row = {
+                "event": "place_wait",
+                "actor": "place",
+                "repo": req.repo,
+                "ticket": req.ticket,
+                "pr": req.pr,
+                "head": req.head,
+                "kind": req.kind,
+                "attempt": req.attempt,
+                "data": {
+                    "reason": pl.reason,
+                    "owner": "place",
+                    "deadline": eff_now + 300.0,
+                    "required_capabilities": list(pl.required_capabilities),
+                    "rejected": dict(pl.rejected),
+                },
+            }
+            out_actions.append(Action("journal_event", req.attempt, f"place_wait {req.attempt} ({pl.reason})", MappingProxyType({"event": wait_row})))
+            return
+        eff_runner = pl.runner if (pl.status == "placed" and pl.runner in eff_runners) else pref_runner
+        placed_info = {
+            "runner": pl.runner or eff_runner,
+            "reason": pl.reason if pl.status == "placed" else "no_health_fallback",
+            "capabilities": list(pl.required_capabilities),
+        }
+        out_actions.append(_plan_runner_action(req, att_row, req_extra, runner_name=eff_runner, placed=placed_info))
+        if label_action is not None:
+            out_actions.append(label_action)
 
     # Tier 2: claims, route
     mark_tier("claims")
@@ -881,13 +1201,14 @@ def _run_tick_locked(
     mark_tier("launch")
     base_launch = {"events": stream, "models": eff_models, "repos": repos_cfg, "now": eff_now, **{k: extra[k] for k in _LAUNCH_EXTRA_KEYS if k in extra}}
     tier3_plan = launch.plan(base_launch, wants)
-    actions: list[Action] = [
-        Action("journal_event", str(ev.get("attempt") or "attempt"), f"reconcile attempt_ended {ev.get('attempt')}", MappingProxyType({"event": ev}))
-        for ev in tier3_plan.attempts if ev.get("event") == "attempt_ended"
-        and (cur is None or ev.get("thread") in cur["unsettled_threads"])
-    ]
+    actions: list[Action] = []
+    for ev in tier3_plan.attempts:
+        if ev.get("event") == "attempt_ended" and (cur is None or ev.get("thread") in cur["unsettled_threads"]):
+            act_end = {"event": "activity_ended", "attempt": ev.get("attempt"), "kind": ev.get("kind"), "repo": ev.get("repo"), "ticket": ev.get("ticket"), "pr": ev.get("pr"), "head": ev.get("head"), "thread": ev.get("thread"), "data": {"outcome": ((ev.get("data") or {}).get("outcome") or "ended")}}
+            actions.append(Action("journal_event", str(ev.get("attempt") or "attempt"), f"reconcile attempt_ended {ev.get('attempt')}", MappingProxyType({"event": ev, "extra_events": (act_end,)})))
     t3_atts = {ev.get("attempt"): ev for ev in tier3_plan.attempts if ev.get("event") == "attempt_started" and ev.get("attempt")}
-    actions.extend(_plan_runner_action(req, t3_atts.get(req.attempt), {}, runner_name=_runner_name_for(req)) for req in tier3_plan.requests)
+    for req in tier3_plan.requests:
+        _plan_with_placement(req, t3_atts.get(req.attempt), {}, out_actions=actions)
 
     # Tier 4: gate
     mark_tier("gate")
@@ -916,6 +1237,7 @@ def _run_tick_locked(
     gen_wants: list[dict[str, Any]] = []
     want_extras: dict[str, dict[str, Any]] = {}
     start_labels: dict[str, Action] = {}
+    mo_merged_this_tick = False
     for (repo, pr_num), pv in sorted(jstate.open_prs.items()):
         if not pv.head: continue
         (sub, orig_idxs), gd, fd = pr_slices[(repo, pr_num)], gate_decs[(repo, pr_num)], fix_decs[(repo, pr_num)]
@@ -928,10 +1250,20 @@ def _run_tick_locked(
                                   MappingProxyType({"repo": repo, "pr": pr_num, "head": pv.head, "ticket": ld.ticket or pv.ticket, "base": pv.base or "main", "retry_eligible": retry_ok})))
             continue
         if ld.action == "merge" and ld.head:
+            if repo == "shyamsivakumar/mac-ops" and mo_merged_this_tick:
+                continue
+            if repo == "shyamsivakumar/mac-ops":
+                mo_merged_this_tick = True
             actions.append(Action("gh_merge", f"{repo}#{pr_num}", f"merge {repo}#{pr_num} at {ld.head[:8]} ({ld.reason})",
                                   MappingProxyType({"repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "base": pv.base or "main", "reason": ld.reason})))
         elif fd.action == "send-fix" and fd.head and fd.brief and (repo, pr_num) not in live_prs:
-            rd, att_id = route.pick(route_state, {"kind": "fix", "now": eff_now}), f"fix:{repo}#{pr_num}:{fd.head}"
+            rd = route.pick(route_state, {"kind": "fix", "now": eff_now})
+            f_info = ids.inspect_attempts(stream, "fix", repo, pr_num, head=fd.head)
+            f_retry = f_info["next_attempt"] > 1 and (
+                f_info["latest_outcome"] in (ids.RETRYABLE_OUTCOMES | frozenset({"reaped", "interrupted", "stopped", "cut", "dropped", "refused"}))
+                or any(e.thread and e.attempt == f_info["latest_id"] for e in stream)
+            )
+            att_id = ids.format_activity_id("fix", repo, pr_num, head=fd.head, attempt=f_info["next_attempt"]) if f_retry else f"fix:{repo}#{pr_num}:{fd.head}"
             gen_wants.append({"kind": "fix", "taskType": "fix", "repo": repo, "pr": pr_num, "head": fd.head, "base": pv.base or "main",
                               "clientRequestId": att_id, "title": f"Fix {repo}#{pr_num}", "brief": fd.brief, "priority": 2,
                               **({"preferred": rd.entry_id} if not rd.fallback and rd.entry_id else {})})
@@ -940,7 +1272,13 @@ def _run_tick_locked(
             actions.append(Action("journal_event", f"{repo}#{pr_num}", f"hold {repo}#{pr_num} ({ld.reason})",
                                   MappingProxyType({"event": {"event": "merge_held", "repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "data": {"reason": ld.reason}}})))
         elif gd.verdict == "none" and not pv.held_reason and (repo, pr_num) not in live_prs:
-            rd, att_id = route.pick(route_state, {"kind": "gate", "now": eff_now}), f"gate:{repo}#{pr_num}:{pv.head}"
+            rd = route.pick(route_state, {"kind": "gate", "now": eff_now})
+            g_info = ids.inspect_attempts(stream, "gate", repo, pr_num, head=pv.head)
+            g_retry = g_info["next_attempt"] > 1 and (
+                g_info["latest_outcome"] in (ids.RETRYABLE_OUTCOMES | frozenset({"reaped", "interrupted", "stopped", "cut", "dropped", "refused"}))
+                or any(e.thread and e.attempt == g_info["latest_id"] for e in stream)
+            )
+            att_id = ids.format_activity_id("gate", repo, pr_num, head=pv.head, attempt=g_info["next_attempt"]) if g_retry else f"gate:{repo}#{pr_num}:{pv.head}"
             ui_note = f" Verify UI screenshots via scripts/ui_evidence.py and end with UI_VISUAL: PASS {pv.head}." if is_ui else ""
             gen_wants.append({"kind": "gate", "taskType": "review", "repo": repo, "pr": pr_num, "head": pv.head, "base": pv.base or "main",
                               "clientRequestId": att_id, "title": f"Gate {repo}#{pr_num}", "brief": f"Gate review {repo}#{pr_num} head {pv.head} against {pv.base or 'main'}.{ui_note}",
@@ -992,13 +1330,17 @@ def _run_tick_locked(
     for dr in reap_plan.runs:
         if cur is not None and (not dr.thread or dr.thread not in cur["unsettled_threads"]): continue
         rev = reap_evs.get(dr.run_id)
+        act_end_row = {"event": "activity_ended", "attempt": dr.run_id, "repo": dr.repo, "ticket": dr.ticket, "pr": dr.pr, "thread": dr.thread,
+                       "data": {"outcome": "timed_out" if "timeout" in str(dr.reason or "") else "reaped", "reason": dr.reason}} if rev is not None and dr.run_id else None
         has_thr = bool(dr.thread and _valid_thread(dr.thread) and dr.action in ("settle", "release", "park"))
         if has_thr and dr.thread not in settled_thrs:
             settled_thrs.add(str(dr.thread))
+            reap_bundle = tuple(x for x in (rev, act_end_row) if x is not None)
             actions.append(Action("t3_settle", str(dr.thread), f"settle dead run {dr.run_id} ({dr.category}:{dr.reason})",
-                                  MappingProxyType({"thread": dr.thread, "run_id": dr.run_id, "runner": session_runners.get(str(dr.thread), runner_port.DEFAULT_RUNNER), "events": (rev,) if rev else ()})))
+                                  MappingProxyType({"thread": dr.thread, "run_id": dr.run_id, "runner": session_runners.get(str(dr.thread), runner_port.DEFAULT_RUNNER), "events": reap_bundle})))
         elif not has_thr and rev is not None:
-            actions.append(Action("journal_event", dr.run_id, f"reap {dr.run_id} ({dr.category}:{dr.reason})", MappingProxyType({"event": rev})))
+            actions.append(Action("journal_event", dr.run_id, f"reap {dr.run_id} ({dr.category}:{dr.reason})",
+                                  MappingProxyType({"event": rev, **({"extra_events": (act_end_row,)} if act_end_row is not None else {})})))
         if dr.action == "park" and dr.repo and dr.ticket is not None and _can_park(cur, dr.repo, dr.ticket, start.PARK_LABEL, live_tks, open_pr_tks):
             actions.append(Action("gh_label", f"{dr.repo}#{dr.ticket}", f"label {dr.repo}#{dr.ticket} {start.PARK_LABEL} ({dr.reason})",
                                   MappingProxyType({"repo": dr.repo, "ticket": dr.ticket, "label": start.PARK_LABEL, **({"require_key": dr.run_id} if has_thr else {})})))
@@ -1083,9 +1425,7 @@ def _run_tick_locked(
         gen_unk = gen_plan.unknown
         gen_atts = {ev.get("attempt"): ev for ev in gen_plan.attempts if ev.get("event") == "attempt_started" and ev.get("attempt")}
         for req in gen_plan.requests:
-            actions.append(_plan_runner_action(req, gen_atts.get(req.attempt), want_extras.get(req.attempt, {}), runner_name=_runner_name_for(req)))
-            if req.attempt in start_labels:
-                actions.append(start_labels[req.attempt])
+            _plan_with_placement(req, gen_atts.get(req.attempt), want_extras.get(req.attempt, {}), out_actions=actions, label_action=start_labels.get(req.attempt))
 
     dec_path, own_path = Path(decisions_path).expanduser(), (Path(owner_board_path).expanduser() if owner_board_path is not None else None)
     board_fn: BoardSyncFn = sync_board if sync_board is not None else (lambda b, cs, ws: _sync_board_file(_board_path_for(b, dec_path, own_path), cs, ws, now=eff_now))
@@ -1128,7 +1468,14 @@ def _run_tick_locked(
                 continue
             ended_rows: list[dict[str, Any]] = []
             for item in ended_items:
-                try: ended_rows.append(_norm_row(runner_port.normalize_job_ended(item, default_runner=adapter.name, ts=eff_now, actor="tick"), now=eff_now))
+                try:
+                    norm_ev = _norm_row(runner_port.normalize_job_ended(item, default_runner=adapter.name, ts=eff_now, actor="tick"), now=eff_now)
+                    ended_rows.append(norm_ev)
+                    if norm_ev.get("attempt"):
+                        ended_rows.append(_norm_row({"event": "activity_ended", "attempt": norm_ev["attempt"], "kind": norm_ev.get("kind"),
+                                                     "repo": norm_ev.get("repo"), "ticket": norm_ev.get("ticket"), "pr": norm_ev.get("pr"),
+                                                     "head": norm_ev.get("head"), "thread": norm_ev.get("thread"), "model": norm_ev.get("model"),
+                                                     "data": {"outcome": (norm_ev.get("data") or {}).get("outcome") or "ended", "runner": (norm_ev.get("data") or {}).get("runner") or adapter.name}}, now=eff_now))
                 except Exception as exc: ended_rows.append(_norm_row(runner_port.job_ended_event(None, "failed", reason=f"bad_job_ended: {exc}", runner=adapter.name, ts=eff_now, actor="tick"), now=eff_now))
             record_batch(ended_rows)
 
@@ -1163,6 +1510,10 @@ def _run_tick_locked(
 
     all_unk = _dedup_unknowns(stream.unknown, jstate.unknown, claims_state.unknown, route_state.unknown,
                               tier3_plan.unknown, gen_unk, pr_unk, reap_plan.unknown, start_res.unknown, ask_state.unknown)
+    if not dry_run:
+        tick_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        unk_kinds = sum(1 for u in all_unk if str(u.get("reason") or "").startswith("unknown_"))
+        record_batch((_norm_row({"event": "tick_ended", "actor": "tick", "data": {"ms": tick_ms, "unknown_kinds": unk_kinds, "unknown_count": len(all_unk), "actions": len(actions)}}, now=eff_now),))
     return TickResult(eff_now, round(time.monotonic() - t0, 4), dry_run, tuple(tiers_ran), tuple(actions), tuple(results),
                       tuple(appended), all_unk, stream.unreadable, MappingProxyType(dict(Counter(a.kind for a in actions))))
 
@@ -1199,6 +1550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--until", type=float, default=None, help="Only read events at or before this Unix timestamp (--dry-run only).")
     p.add_argument("--now", type=float, default=None, help="Override current Unix timestamp.")
     p.add_argument("--offline-replay", action="store_true", help="Skip live current-state reads (--dry-run only).")
+    p.add_argument("--workflow", default=None, help="Print durable workflow state for <owner>/<repo>#<ticket> from journal.")
     p.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON summary.")
     args = p.parse_args(list(argv) if argv is not None else None)
     if args.offline_replay and not args.dry_run:
@@ -1222,6 +1574,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"tick: no events-*.jsonl files found in {jp}", file=sys.stderr); return 1
         if jp.is_file() and not os.access(jp, os.R_OK):
             print(f"tick: journal file not readable: {jp}", file=sys.stderr); return 1
+    if args.workflow is not None:
+        m_wf = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)", args.workflow.strip())
+        if not m_wf:
+            print(f"tick: invalid --workflow target {args.workflow!r} (expected owner/repo#ticket)", file=sys.stderr); return 1
+        wf_stream = journal.read(jpaths[0] if len(jpaths) == 1 else jpaths, since=args.since, until=args.until)
+        wf = workflow_state(wf_stream, m_wf.group(1), int(m_wf.group(2)), now=args.now)
+        if args.as_json:
+            print(json.dumps(wf.to_dict(), sort_keys=True))
+        else:
+            tail = f" ({wf.reason})" if wf.reason else ""
+            print(f"{wf.key}: {wf.state}{tail}")
+        return 0
     fetch_cur = (not args.offline_replay) and args.since is None and args.until is None and (args.journal is None or any(jp.is_dir() or jp.resolve() == DEFAULT_JOURNAL_DIR.resolve() for jp in jpaths))
     try:
         res = run_tick(jpaths[0] if len(jpaths) == 1 else jpaths, dry_run=args.dry_run, now=args.now, since=args.since,

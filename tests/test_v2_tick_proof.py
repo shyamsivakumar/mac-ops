@@ -910,5 +910,112 @@ class V2TickRealJournalReplayTests(unittest.TestCase):
             self.assertEqual(fix_hits, len(fix_points), f"complete-prefix fix agreement {fix_hits}/{len(fix_points)}")
 
 
+class V2TickS10WorkflowAndPlacementTests(unittest.TestCase):
+    def test_workflow_state_folds_all_eight_states_and_cli(self) -> None:
+        now = 1_796_570_000.0
+        base_open = {"v": 1, "ts": now, "event": "ticket_opened", "actor": "start", "repo": REPO_AT, "ticket": 500, "data": {"labels": ["stage:todo", "type:standard"]}}
+        self.assertEqual(tick.workflow_state([base_open], REPO_AT, 500).state, "queued")
+
+        placed_ev = {"v": 1, "ts": now + 1, "event": "placed", "actor": "tick", "repo": REPO_AT, "ticket": 500, "kind": "build", "attempt": f"build:{REPO_AT}#500:-:a1", "data": {"runner": "m4"}}
+        self.assertEqual(tick.workflow_state([base_open, placed_ev], REPO_AT, 500).state, "placed")
+        self.assertEqual(tick.workflow_state([base_open, placed_ev], REPO_AT, 500).runner, "m4")
+
+        started_ev = {"v": 1, "ts": now + 2, "event": "activity_started", "actor": "tick", "repo": REPO_AT, "ticket": 500, "kind": "build", "thread": "thr-1", "attempt": f"build:{REPO_AT}#500:-:a1", "data": {"runner": "m4"}}
+        self.assertEqual(tick.workflow_state([base_open, placed_ev, started_ev], REPO_AT, 500).state, "building")
+
+        gate_q = {"v": 1, "ts": now + 10, "event": "gate_queued", "actor": "tick", "repo": REPO_AT, "ticket": 500, "pr": 50, "head": HEAD_1, "kind": "gate", "data": {"base": "main"}}
+        self.assertEqual(tick.workflow_state([base_open, started_ev, gate_q], REPO_AT, 500).state, "gating")
+
+        gate_fail = {"v": 1, "ts": now + 20, "event": "gate_verdict", "actor": "gate", "repo": REPO_AT, "pr": 50, "head": HEAD_1, "thread": "thr-g1", "data": {"verdict": "FAIL", "reply": _fail_reply(HEAD_1)}}
+        self.assertEqual(tick.workflow_state([base_open, gate_q, gate_fail], REPO_AT, 500).state, "fixing")
+
+        gate_pass = {"v": 1, "ts": now + 30, "event": "gate_verdict", "actor": "gate", "repo": REPO_AT, "pr": 50, "head": HEAD_2, "thread": "thr-g2", "data": {"verdict": "PASS", "reply": _pass_reply(HEAD_2)}}
+        self.assertEqual(tick.workflow_state([base_open, gate_q, gate_pass], REPO_AT, 500).state, "landing")
+
+        closed_ev = {"v": 1, "ts": now + 40, "event": "ticket_closed", "actor": "tick", "repo": REPO_AT, "ticket": 500, "pr": 50, "data": {}}
+        self.assertEqual(tick.workflow_state([base_open, gate_q, gate_pass, closed_ev], REPO_AT, 500).state, "closed")
+
+        wait_ev = {"v": 1, "ts": now + 5, "event": "place_wait", "actor": "place", "repo": REPO_AT, "ticket": 501, "data": {"reason": "over_admission_line", "owner": "place", "deadline": now + 305}}
+        wf_wait = tick.workflow_state([wait_ev], REPO_AT, 501)
+        self.assertEqual((wf_wait.state, wf_wait.reason, wf_wait.owner), ("waiting", "over_admission_line", "place"))
+
+        # Check workflow-states scenario & CLI --workflow
+        wf_journal = ROOT / "coordinator" / "replay" / "scenarios" / "workflow-states" / "journal.jsonl"
+        wf_stream = journal.read(wf_journal)
+        self.assertEqual(tick.workflow_state(wf_stream, REPO_AT, 4001).state, "closed")
+        self.assertEqual(tick.workflow_state(wf_stream, REPO_AT, 4002).state, "fixing")
+        self.assertEqual(tick.workflow_state(wf_stream, REPO_AT, 4003).state, "waiting")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = tick.main(["--journal", str(wf_journal), "--workflow", f"{REPO_AT}#4002", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["state"], "fixing")
+
+    def test_place_wiring_activity_lifecycle_ids_retry_and_tick_ended(self) -> None:
+        now = 1_796_600_000.0
+        with tempfile.TemporaryDirectory() as td:
+            dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
+            # 1. m4 over admission line, m1 healthy -> places onto m1, emits placed/activity_scheduled/activity_started/tick_ended
+            j_place = _write_jsonl(Path(td) / "place.jsonl", [
+                {"v": 1, "ts": now - 10, "event": "runner_health", "actor": "runner_health", "data": {"runner": "m4", "load": 40.0, "cpus": 14, "admission_load": 28.0, "heavy_slots": {"live": 1, "cap": 4, "free": 3}}},
+                {"v": 1, "ts": now - 10, "event": "runner_health", "actor": "runner_health", "data": {"runner": "m1", "load": 2.0, "cpus": 8, "admission_load": 12.0, "heavy_slots": {"live": 0, "cap": 2, "free": 2}}},
+                {"v": 1, "ts": now - 5, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 710, "ticket": 7100, "head": HEAD_1, "data": {"base": "main"}},
+                # Prior timed_out gate attempt -> retry must increment ID to :a2 via ids.py!
+                {"v": 1, "ts": now - 400, "event": "activity_started", "actor": "tick", "repo": REPO_AT, "pr": 710, "head": HEAD_1, "kind": "gate", "thread": "thr-old-g1", "attempt": f"gate:{REPO_AT}#710:{HEAD_1[:7]}:a1", "data": {}},
+                {"v": 1, "ts": now - 100, "event": "activity_ended", "actor": "reap", "repo": REPO_AT, "pr": 710, "head": HEAD_1, "kind": "gate", "thread": "thr-old-g1", "attempt": f"gate:{REPO_AT}#710:{HEAD_1[:7]}:a1", "data": {"outcome": "timed_out"}},
+            ])
+            t3_calls: list[tuple[str, dict]] = []
+            res = tick.run_tick(
+                j_place, now=now, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"),
+                t3=lambda t, a: (t3_calls.append((t, dict(a))) or (0, json.dumps({"threadId": "thr-retry-a2"}))),
+            )
+            self.assertEqual(res.unknown, ())
+            cids = [a["clientRequestId"] for t, a in t3_calls if t == "t3_thread_launch"]
+            self.assertEqual(cids, [f"gate:{REPO_AT}#710:{HEAD_1[:7]}:a2"])
+            evs = {e["event"]: e for e in res.appended}
+            self.assertIn("placed", evs)
+            self.assertEqual(evs["placed"]["data"]["runner"], "m1")
+            self.assertIn("activity_scheduled", evs)
+            self.assertIn("activity_started", evs)
+            self.assertIn("tick_ended", evs)
+            self.assertGreaterEqual(evs["tick_ended"]["data"]["ms"], 0.0)
+            self.assertEqual(evs["tick_ended"]["data"]["unknown_kinds"], 0)
+
+            # 2. All capable runners over admission line -> emits place_wait once (not duplicated on Tick 2)
+            j_wait = _write_jsonl(Path(td) / "place_wait.jsonl", [
+                {"v": 1, "ts": now - 10, "event": "runner_health", "actor": "runner_health", "data": {"runner": "m4", "load": 99.0, "cpus": 14, "admission_load": 28.0}},
+                {"v": 1, "ts": now - 10, "event": "runner_health", "actor": "runner_health", "data": {"runner": "m1", "load": 99.0, "cpus": 8, "admission_load": 12.0}},
+                {"v": 1, "ts": now - 10, "event": "runner_health", "actor": "runner_health", "data": {"runner": "cloud", "load": 150.0, "cpus": 8, "admission_load": 100.0}},
+                {"v": 1, "ts": now - 5, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 711, "ticket": 7110, "head": HEAD_2, "data": {"base": "main"}},
+            ])
+            t3_wait_calls: list[str] = []
+            rw1 = tick.run_tick(
+                j_wait, now=now, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"),
+                t3=lambda t, a: (t3_wait_calls.append(t) or (0, json.dumps({"threadId": "thr-bad"}))),
+            )
+            self.assertEqual(t3_wait_calls, [])
+            self.assertTrue(any(e["event"] == "place_wait" and e["data"]["reason"] == "over_admission_line" for e in rw1.appended))
+            rw2 = tick.run_tick(
+                j_wait, now=now + 30.0, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"),
+                t3=lambda t, a: (t3_wait_calls.append(t) or (0, json.dumps({"threadId": "thr-bad"}))),
+            )
+            self.assertFalse(any(e["event"] == "place_wait" for e in rw2.appended))
+
+            # 3. Single-lane mac-ops merge guard: only 1 mac-ops gh_merge planned per tick
+            j_mo = _write_jsonl(Path(td) / "mo_lane.jsonl", [
+                {"v": 1, "ts": now - 100, "event": "scope_checked", "actor": "lane", "repo": REPO_MO, "pr": 81, "ticket": 810, "head": HEAD_1, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 90, "event": "gate_verdict", "actor": "gate", "repo": REPO_MO, "pr": 81, "head": HEAD_1, "thread": "thr-81", "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_1)}},
+                {"v": 1, "ts": now - 80, "event": "scope_checked", "actor": "lane", "repo": REPO_MO, "pr": 82, "ticket": 820, "head": HEAD_2, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 70, "event": "gate_verdict", "actor": "gate", "repo": REPO_MO, "pr": 82, "head": HEAD_2, "thread": "thr-82", "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_2)}},
+            ])
+            r_mo = tick.run_tick(j_mo, dry_run=True, now=now, decisions_path=dec_file, owner_board_path=own_file)
+            mo_merges = [a for a in r_mo.actions if a.kind == "gh_merge"]
+            self.assertEqual(len(mo_merges), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

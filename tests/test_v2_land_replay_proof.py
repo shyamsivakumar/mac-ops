@@ -874,5 +874,173 @@ class V2LandReplay20261205Tests(unittest.TestCase):
         self.assertEqual(res["all_agree"], 51)
 
 
+class V2LandS9AndReplayGateTests(unittest.TestCase):
+    def test_main_checked_red_blocks_merge_and_single_lane_guard(self) -> None:
+        pass_ev = {
+            "event": "gate_verdict", "repo": MAC_OPS, "pr": 2302, "head": HEAD_B, "ticket": 2302,
+            "thread": "T-g2302", "model": "gpt-6.2-astra",
+            "data": {"verdict": "PASS", "base": "main", "reply": _pass_reply(HEAD_B)},
+        }
+        red_ev = {
+            "event": "main_checked", "repo": MAC_OPS, "pr": 2302, "head": HEAD_B,
+            "data": {"base": "main", "state": "red", "ok": False},
+        }
+        green_ev = {
+            "event": "main_checked", "repo": MAC_OPS, "pr": 2302, "head": HEAD_B,
+            "data": {"base": "main", "state": "green", "ok": True},
+        }
+        self.assertEqual(land.decide([pass_ev], MAC_OPS, 2302)[:2], ("merge", "gate_pass"))
+        self.assertEqual(land.decide([pass_ev, red_ev], MAC_OPS, 2302)[:2], ("hold", "merge_candidate_red"))
+        self.assertEqual(land.decide([pass_ev, red_ev, green_ev], MAC_OPS, 2302)[:2], ("merge", "gate_pass"))
+
+        # Loose-merge FAIL on mac-ops must ALSO be held if main_checked is red
+        loose_fail = {
+            "event": "gate_verdict", "repo": MAC_OPS, "pr": 2303, "head": HEAD_C, "ticket": 2303,
+            "thread": "T-g2303", "data": {"verdict": "FAIL", "reply": "Major — bug.\nVERDICT: FAIL"},
+        }
+        red_2303 = {"event": "main_checked", "repo": MAC_OPS, "pr": 2303, "head": HEAD_C, "data": {"state": "red"}}
+        self.assertEqual(land.decide([loose_fail, red_2303], MAC_OPS, 2303)[:2], ("hold", "merge_candidate_red"))
+
+        # Single-lane guard when merge_candidate=True or main_checked is active and another PR has merge_intent
+        other_intent = {"event": "merge_intent", "repo": MAC_OPS, "pr": 2301, "head": HEAD_A, "data": {"base": "main"}}
+        other_merged = {"event": "merged", "repo": MAC_OPS, "pr": 2301, "head": HEAD_A, "ticket": 2301, "data": {"base": "main"}}
+        self.assertEqual(land.decide([other_intent, pass_ev], MAC_OPS, 2302, merge_candidate=True)[:2], ("wait", "single_lane_in_flight"))
+        self.assertEqual(land.decide([other_intent, pass_ev, green_ev], MAC_OPS, 2302)[:2], ("wait", "single_lane_in_flight"))
+        self.assertEqual(land.decide([other_intent, other_merged, pass_ev, green_ev], MAC_OPS, 2302)[:2], ("merge", "gate_pass"))
+
+    def test_merge_candidate_cli_and_worktree_cleanup(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import subprocess
+        import sys
+        import tempfile
+
+        mc_path = ROOT / "scripts" / "merge_candidate"
+        self.assertTrue(os.access(mc_path, os.X_OK), "scripts/merge_candidate must be executable")
+        loader = importlib.machinery.SourceFileLoader("merge_candidate_mod", str(mc_path))
+        spec = importlib.util.spec_from_loader("merge_candidate_mod", loader)
+        assert spec is not None
+        mc_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mc_mod)
+
+        # --dry-run JSON output
+        dry_proc = subprocess.run(
+            [sys.executable, str(mc_path), "--repo", MAC_OPS, "--pr", "10", "--head", HEAD_A, "--dry-run", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
+        dry_obj = json.loads(dry_proc.stdout)
+        self.assertEqual((dry_obj["event"], dry_obj["state"], dry_obj["ok"], dry_obj["pr"]), ("main_checked", "green", True, 10))
+
+        # Real temporary git repo: green merge, failing replay_cmd, and git merge conflict + worktree cleanup
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            repo_dir.mkdir()
+            def git(*args: str) -> str:
+                p = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, text=True, check=True)
+                return p.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@local")
+            (repo_dir / "shared.txt").write_text("base\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            # Clean branch adding new file
+            git("checkout", "-b", "feat-clean", base_sha)
+            (repo_dir / "clean.txt").write_text("clean\n", encoding="utf-8")
+            git("add", "clean.txt")
+            git("commit", "-m", "feat clean")
+            clean_sha = git("rev-parse", "HEAD")
+
+            # Conflicting branch modifying shared.txt
+            git("checkout", "-b", "feat-conflict", base_sha)
+            (repo_dir / "shared.txt").write_text("branch-change\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "branch conflict")
+            conflict_sha = git("rev-parse", "HEAD")
+
+            # Advance main on shared.txt so feat-conflict conflicts on merge
+            git("checkout", "main")
+            (repo_dir / "shared.txt").write_text("main-change\n", encoding="utf-8")
+            git("add", "shared.txt")
+            git("commit", "-m", "main advance")
+
+            res_green = mc_mod.check_merge_candidate(
+                repo_dir, MAC_OPS, 101, clean_sha, base="main",
+                replay_cmd=[sys.executable, "-c", "import pathlib; assert pathlib.Path('clean.txt').is_file()"],
+            )
+            self.assertEqual((res_green["state"], res_green["ok"]), ("green", True))
+
+            res_red_replay = mc_mod.check_merge_candidate(
+                repo_dir, MAC_OPS, 102, clean_sha, base="main",
+                replay_cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+            )
+            self.assertEqual((res_red_replay["state"], res_red_replay["ok"]), ("red", False))
+
+            res_conflict = mc_mod.check_merge_candidate(
+                repo_dir, MAC_OPS, 103, conflict_sha, base="main",
+                replay_cmd=[sys.executable, "-c", "print('should not run')"],
+            )
+            self.assertEqual((res_conflict["state"], res_conflict["ok"]), ("red", False))
+            self.assertIn("merge_conflict", res_conflict["data"]["detail"])
+
+            # Verify no leaked temporary worktrees remain
+            wt_list = git("worktree", "list", "--porcelain")
+            self.assertEqual([ln for ln in wt_list.splitlines() if ln.startswith("worktree ")], [f"worktree {repo_dir.resolve()}"])
+
+    def test_replay_gate_props_and_decider_ts_comparison(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import tempfile
+        from unittest import mock
+        from coordinator.v2 import replay
+
+        rg_path = ROOT / "scripts" / "replay_gate"
+        loader = importlib.machinery.SourceFileLoader("replay_gate_mod", str(rg_path))
+        spec = importlib.util.spec_from_loader("replay_gate_mod", loader)
+        assert spec is not None
+        rg_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(rg_mod)
+
+        # check_scenario(..., check_props=True) catches violation when props_ok=True
+        with tempfile.TemporaryDirectory() as td:
+            sc_dir = Path(td) / "prop-fail"
+            sc_dir.mkdir()
+            (sc_dir / "journal.jsonl").write_text(
+                json.dumps({"v": 1, "ts": 100.0, "event": "ticket_opened", "actor": "start", "repo": ALPHA, "ticket": 1, "data": {"labels": ["stage:todo", "type:standard"]}}) + "\n",
+                encoding="utf-8",
+            )
+            (sc_dir / "expect.json").write_text(json.dumps({"expected_decisions": {}, "must_not": {}, "props_ok": True}), encoding="utf-8")
+            chk_fail = replay.check_scenario(sc_dir, check_props=True)
+            self.assertFalse(chk_fail["ok"])
+            self.assertFalse(chk_fail["props_ok"])
+
+            # Matching expected_violation_counts passes
+            (sc_dir / "expect.json").write_text(json.dumps({"expected_decisions": {}, "must_not": {}, "expected_violation_counts": {"L1": 1}}), encoding="utf-8")
+            chk_ok = replay.check_scenario(sc_dir, check_props=True)
+            self.assertTrue(chk_ok["ok"])
+            self.assertTrue(chk_ok["props_ok"])
+
+        # compare_decider_decisions catches unlisted diffs on gate, land, land_reason, fix
+        py_decs = {f"{ALPHA}#1@{HEAD_A}": {"gate": "PASS", "fix": "wait", "land": "merge", "land_reason": "gate_pass"}}
+        ts_match = {f"{ALPHA}#1@{HEAD_A}": {"gate": "PASS", "fix": "wait", "land": "merge", "land_reason": "gate_pass"}}
+        ts_mismatch = {f"{ALPHA}#1@{HEAD_A}": {"gate": "PASS", "fix": "wait", "land": "hold", "land_reason": "wrong"}}
+        self.assertEqual(replay.compare_decider_decisions(py_decs, ts_match, ("gate", "land")), [])
+        diffs = replay.compare_decider_decisions(py_decs, ts_mismatch, ("gate", "land"))
+        self.assertEqual([d["field"] for d in diffs], ["land", "land_reason"])
+        self.assertEqual(replay.compare_decider_decisions(py_decs, ts_mismatch, ("gate",)), [])
+
+        # replay_gate --decider ts:gate,land fails on mismatch and passes on match
+        sc_gate = ROOT / "coordinator" / "replay" / "scenarios" / "gate-pass-flip"
+        key = f"{MAC_OPS}#2196@{HEAD_A}".replace(HEAD_A, "a" * 40)
+        with mock.patch.object(rg_mod, "run_ts_replay", return_value={"pr_decisions": {key: {"gate": "PASS", "fix": "wait", "land": "merge", "land_reason": "gate_pass"}}}):
+            self.assertEqual(rg_mod.main(["--scenario", str(sc_gate), "--decider", "ts:gate,land"]), 0)
+        with mock.patch.object(rg_mod, "run_ts_replay", return_value={"pr_decisions": {key: {"gate": "FAIL", "fix": "wait", "land": "merge", "land_reason": "gate_pass"}}}):
+            self.assertEqual(rg_mod.main(["--scenario", str(sc_gate), "--decider", "ts:gate,land"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
