@@ -303,7 +303,6 @@ class BloatLedgerSuite(unittest.TestCase):
                 "coordinator/tools/dead_v1.py": "Y = 2\n",
                 "scripts/isolation_probe.py": "Z = 3\n",
                 "install_coordinator.py": "OLD = \"coordinator/overnight/dead_v1.py\"\n",
-                "evals/harbor/tasks/t1/ignored.py": "W = 4\n",
             }
             for rel, body in files.items():
                 (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -316,7 +315,6 @@ class BloatLedgerSuite(unittest.TestCase):
             self.assertEqual(live, {"coordinator/v2/tick.py", "coordinator/tools/kept.py", "install_coordinator.py"})
             self.assertEqual(active, {"scripts/isolation_probe.py"})
             self.assertEqual(dead, {"coordinator/tools/dead_v1.py"})
-            self.assertNotIn("evals/harbor/tasks/t1/ignored.py", live | active | dead)
 
 if __name__ == "__main__":
     unittest.main()

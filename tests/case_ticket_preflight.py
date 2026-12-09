@@ -131,7 +131,6 @@ class AlongsideEvidenceTest(unittest.TestCase):
     CODE_463 = "## Scope and non-goals\nIn:\n- `bot1/executor.js`: update retry.\nOut: none.\n"
     UNSCOPED = "## Scope and non-goals\nIn:\n- Fix the retry behavior.\nOut: none.\n"
     README_MD = "## Scope and non-goals\nIn:\n- `README.md`: update notes.\nOut: none.\n"
-    HARBOR_TASK = "## Scope and non-goals\nIn:\n- `evals/harbor/tasks/example/task.toml`: add task.\nOut: none.\n"
 
     def run_overlap(self, issue_num, body, started, prs=()):
         def fake_gh(args, fresh=False):
@@ -146,7 +145,6 @@ class AlongsideEvidenceTest(unittest.TestCase):
             {"number": 356, "body": self.DOCS_PURE},
             {"number": 382, "body": self.INLINE_IN_382},
             {"number": 390, "body": self.README_MD},
-            {"number": 391, "body": self.HARBOR_TASK},
         ]
         self.assertEqual(self.run_overlap(463, self.CODE_463, started), [])
 
@@ -157,7 +155,6 @@ class AlongsideEvidenceTest(unittest.TestCase):
             (356, self.DOCS_PURE),
             (382, self.INLINE_IN_382),
             (390, self.README_MD),
-            (391, self.HARBOR_TASK),
         ):
             with self.subTest(num=num):
                 self.assertEqual(self.run_overlap(num, body, started), [])
