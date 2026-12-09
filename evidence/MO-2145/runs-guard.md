@@ -52,7 +52,7 @@ test_t3_send_and_settle_failures_preserve_journal_parity (tests.test_v2_runner_p
 test_tick_has_no_direct_t3_thread_calls_and_port_is_pure (tests.test_v2_runner_port_proof.V2RunnerPortProofTests) ... ok
 
 ----------------------------------------------------------------------
-Ran 8 tests in 0.829s
+Ran 8 tests in 2.146s
 
 OK
 ```

@@ -7,7 +7,7 @@ _gate_refuse() {
 _check_gate_role() {
     [ "${COORDINATOR_ROLE:-}" = "gate" ] || return 0
     cmd=""
-    sub=""
+    saw_flag=0
     while [ "$#" -gt 0 ]; do
         arg="$1"
         if [ -z "$cmd" ]; then
@@ -16,7 +16,12 @@ _check_gate_role() {
                 -R|--repo|--hostname) shift; [ "$#" -gt 0 ] && shift; continue ;;
                 -R*|--repo=*|--hostname=*) shift; continue ;;
                 -*) shift; continue ;;
-                *) cmd="$arg"; shift; continue ;;
+                *)
+                    cmd="$arg"
+                    [ "$cmd" = "push" ] && _gate_refuse "$cmd"
+                    shift
+                    continue
+                    ;;
             esac
         fi
         if [ "$cmd" = "api" ]; then
@@ -56,37 +61,35 @@ _check_gate_role() {
                 *) shift; continue ;;
             esac
         fi
-        if [ -z "$sub" ]; then
-            case "$arg" in
-                --) break ;;
-                -R|--repo|--hostname) shift; [ "$#" -gt 0 ] && shift; continue ;;
-                -R*|--repo=*|--hostname=*) shift; continue ;;
-                -*) shift; continue ;;
-                *) sub="$arg"; break ;;
-            esac
-        fi
-        break
+        case "$arg" in
+            --) break ;;
+            -R|--repo|--hostname) shift; [ "$#" -gt 0 ] && shift; continue ;;
+            -R*|--repo=*|--hostname=*|--*=*) shift; continue ;;
+            -*) saw_flag=1; shift; continue ;;
+        esac
+        case "$cmd:$arg" in
+            git:push)
+                _gate_refuse "$cmd $arg" ;;
+            pr:merge|pr:create|pr:edit|pr:close|pr:reopen|pr:comment|pr:review|pr:ready|pr:lock|pr:unlock|pr:revert|pr:update-branch)
+                _gate_refuse "$cmd $arg" ;;
+            issue:create|issue:edit|issue:close|issue:reopen|issue:comment|issue:delete|issue:transfer|issue:pin|issue:unpin|issue:lock|issue:unlock|issue:develop)
+                _gate_refuse "$cmd $arg" ;;
+            repo:create|repo:edit|repo:delete|repo:run|repo:enable|repo:disable|repo:archive|repo:unarchive|repo:fork|repo:rename|repo:sync)
+                _gate_refuse "$cmd $arg" ;;
+            release:create|release:edit|release:delete|release:delete-asset|release:upload|release:run|release:enable|release:disable)
+                _gate_refuse "$cmd $arg" ;;
+            label:create|label:edit|label:delete|label:clone|label:run|label:enable|label:disable)
+                _gate_refuse "$cmd $arg" ;;
+            workflow:create|workflow:edit|workflow:delete|workflow:run|workflow:enable|workflow:disable)
+                _gate_refuse "$cmd $arg" ;;
+            gist:create|gist:edit|gist:delete|gist:rename)
+                _gate_refuse "$cmd $arg" ;;
+            run:cancel|run:rerun|run:delete)
+                _gate_refuse "$cmd $arg" ;;
+        esac
+        [ "$saw_flag" -eq 0 ] && break
+        shift
     done
-    case "$cmd:$sub" in
-        push:*|git:push)
-            _gate_refuse "$cmd${sub:+ $sub}" ;;
-        pr:merge|pr:create|pr:edit|pr:close|pr:reopen|pr:comment|pr:review|pr:ready|pr:lock|pr:unlock|pr:revert|pr:update-branch)
-            _gate_refuse "$cmd $sub" ;;
-        issue:create|issue:edit|issue:close|issue:reopen|issue:comment|issue:delete|issue:transfer|issue:pin|issue:unpin|issue:lock|issue:unlock|issue:develop)
-            _gate_refuse "$cmd $sub" ;;
-        repo:create|repo:edit|repo:delete|repo:run|repo:enable|repo:disable|repo:archive|repo:unarchive|repo:fork|repo:rename|repo:sync)
-            _gate_refuse "$cmd $sub" ;;
-        release:create|release:edit|release:delete|release:delete-asset|release:upload|release:run|release:enable|release:disable)
-            _gate_refuse "$cmd $sub" ;;
-        label:create|label:edit|label:delete|label:clone|label:run|label:enable|label:disable)
-            _gate_refuse "$cmd $sub" ;;
-        workflow:create|workflow:edit|workflow:delete|workflow:run|workflow:enable|workflow:disable)
-            _gate_refuse "$cmd $sub" ;;
-        gist:create|gist:edit|gist:delete|gist:rename)
-            _gate_refuse "$cmd $sub" ;;
-        run:cancel|run:rerun|run:delete)
-            _gate_refuse "$cmd $sub" ;;
-    esac
 }
 
 _check_gate_role "$@"

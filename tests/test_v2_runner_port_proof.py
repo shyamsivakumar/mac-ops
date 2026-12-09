@@ -459,6 +459,10 @@ class V2RunnerPortProofTests(unittest.TestCase):
                 ["release", "create", "v1.0"],
                 ["workflow", "run", "ci.yml"],
                 ["gist", "create", "note.txt"],
+                ["issue", "--title", "hi", "--body", "b", "create", "-R", "o/r"],
+                ["pr", "--body", "x", "comment", "10"],
+                ["pr", "--body", "x", "review", "123", "--approve"],
+                ["pr", "--jq", ".", "merge", "123"],
             ]
             for argv in refused_cases:
                 res = run_shim(argv, role="gate")
@@ -479,6 +483,8 @@ class V2RunnerPortProofTests(unittest.TestCase):
                 ["api", "--method", "HEAD", "repos/o/r/pulls"],
                 ["status"],
                 ["auth", "status"],
+                ["pr", "list", "--search", "create"],
+                ["pr", "--repo=o/r", "list", "--search", "merge"],
             ]
             for argv in allowed_cases:
                 res = run_shim(argv, role="gate")
