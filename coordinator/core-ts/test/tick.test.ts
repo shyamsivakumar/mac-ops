@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import * as start from "../src/start"
@@ -287,5 +287,28 @@ describe("tick.ts live safety guards", () => {
     expect(ghCalls[0]?.join(" ")).toContain("issueOrPullRequest(number:90)")
     expect(res.actions.some((a) => a.kind === "t3_launch" && a.target === `ticket:${REPO_MO}#91:a1`)).toBe(true)
     expect(res.actions.some((a) => a.kind === "journal_event" && a.target === `${REPO_MO}#91`)).toBe(false)
+  })
+
+  test("unlinks stale 0-byte .v2-tick.lock left by legacy flock and finishes live tick", async () => {
+    const dir = makeTempDir()
+    const journalPath = path.join(dir, "events-1970-01.jsonl")
+    const lockPath = path.join(dir, ".v2-tick.lock")
+    writeJsonl(journalPath, [{ v: 1, ts: 9_990, event: "runner_health", actor: "tick", data: { runner: "m4" } }])
+    writeFileSync(lockPath, "", "utf8")
+    const oldSec = Date.now() / 1000 - 60
+    utimesSync(lockPath, oldSec, oldSec)
+
+    const { adapter } = makeFakeT3()
+    const res = await runTick({
+      journalPath: dir,
+      dryRun: false,
+      now: 10_000,
+      t3: adapter,
+      decisionsPath: path.join(dir, "decisions.json"),
+      ownerBoardPath: path.join(dir, "owner.json")
+    })
+    expect(res.error).toBeUndefined()
+    expect(res.appended.some((r) => r.event === "tick_ended")).toBe(true)
+    expect(existsSync(lockPath)).toBe(false)
   })
 })

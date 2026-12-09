@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, unlinkSync, writeSync } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs"
 import { mkdir, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -439,6 +439,9 @@ function acquireLock(lockFile: string): void {
         const pid = Number.parseInt(readFileSync(lockFile, "utf8").trim(), 10)
         if (Number.isInteger(pid) && pid > 0) {
           try { process.kill(pid, 0) } catch (kerr) { if ((kerr as NodeJS.ErrnoException).code === "ESRCH") { unlinkSync(lockFile); continue } }
+        } else if (Date.now() - statSync(lockFile).mtimeMs > 5_000) {
+          unlinkSync(lockFile)
+          continue
         }
       } catch {}
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)

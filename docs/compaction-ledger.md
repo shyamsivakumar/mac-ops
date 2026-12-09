@@ -9,7 +9,7 @@ Measured via Python `ast` import-graph reachability and active entrypoint target
 | `LIVE_V2` | 29 | 14407 |
 | `ACTIVE_TOOLING` | 44 | 19765 |
 | `DEAD_V1_CANDIDATE` | 0 | 0 |
-| `CORE_TS` | 21 | 6630 |
+| `CORE_TS` | 21 | 6633 |
 | **Python Total** | **73** | **34172** |
 
 ## Top Deletable v1 Candidates (Pending S2 `replay_gate --days 7` Sign-Off)
@@ -19,7 +19,7 @@ Measured via Python `ast` import-graph reachability and active entrypoint target
 
 ## Live Coordinator Runtime (`coordinator/core-ts/`)
 
-- Measured `coordinator/core-ts/src/` runtime TypeScript source: **21 files / 6630 lines** (excluding `test/`, `scripts/`, `node_modules/`, and `dist/`).
+- Measured `coordinator/core-ts/src/` runtime TypeScript source: **21 files / 6633 lines** (excluding `test/`, `scripts/`, `node_modules/`, and `dist/`).
 - Compiled `coord` binary (`coordinator/core-ts/dist/coord`) is the sole live coordinator tick runtime; legacy `coordinator/v2/` Python runtime is removed.
 
 ## `coordinator/tools/` Coupling Note
