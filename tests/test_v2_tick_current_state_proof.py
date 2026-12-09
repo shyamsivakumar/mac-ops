@@ -39,13 +39,17 @@ def _pass_reply(head: str) -> str:
     return f"Review complete.\nCHECK: PASS {head}\nPROVIDES: PASS {head}\nVERDICT: PASS"
 
 
-def _ticket_body(scope_lines: str = "- `src/feature.py`") -> str:
-    return "\n".join([
+def _ticket_body(scope_lines: str = "- `src/feature.py`", blocked_by: str = "None.", requires: str | None = None) -> str:
+    secs = [
         "## Goal and why\nShip feature.",
         "## Context\nClean module.",
         f"## Scope and non-goals\nIn:\n{scope_lines}\nOut:\n- none",
         "## Design fit\nFits module.",
-        "## Blocked by\nNone.",
+        f"## Blocked by\n{blocked_by}",
+    ]
+    if requires is not None:
+        secs.append(f"## Requires\n{requires}")
+    secs.extend([
         "## Acceptance and proof\nUnit tests pass.",
         "## Empirical proof\nRuns green.",
         "## CI\nFast check.",
@@ -56,6 +60,7 @@ def _ticket_body(scope_lines: str = "- `src/feature.py`") -> str:
         "## Gate\nSol.",
         "## Finish\nRefs #1.",
     ])
+    return "\n".join(secs)
 
 
 def _conn(nodes: list[dict], *, has_next: bool = False) -> dict:
@@ -327,6 +332,73 @@ class V2TickCurrentStateProofTests(unittest.TestCase):
             self.assertEqual(parsed["actions"], [])
             self.assertEqual(parsed["error"], "github unreachable")
 
+
+    def test_text_blocker_ref_states_unblocks_closed_github_issue_without_journal_event(self) -> None:
+        now = 1_796_600_000.0
+        with tempfile.TemporaryDirectory() as td:
+            jfile = _write_jsonl(Path(td) / "events-2026-12.jsonl", [
+                # Journal saw #403 close, but NEVER saw #400 or CineJar#77 close.
+                {"v": 1, "ts": now - 500, "event": "ticket_closed", "actor": "lane", "repo": REPO_AT, "ticket": 403, "data": {}},
+            ])
+            dec, own = Path(td) / "d.json", Path(td) / "o.json"
+            gh_queries: list[str] = []
+
+            def fake_gh(args):
+                self.assertEqual(args[:2], ["api", "graphql"])
+                q = args[3]
+                gh_queries.append(q)
+                if "pullRequests(states:OPEN" in q:
+                    return 0, json.dumps({"data": {
+                        "r0": {
+                            "pullRequests": _conn([]),
+                            "issues": _conn([
+                                {"number": 401, "title": "AT-401 · Still open", "body": _ticket_body(), "state": "OPEN", "labels": _labels(["stage:backlog", "type:standard", "priority:1"]), "blockedBy": {"totalCount": 0, "nodes": []}},
+                                {"number": 501, "title": "AT-501 · Unblocked by GH closed", "body": _ticket_body("- `src/u501.py`", blocked_by="#400", requires=f"{REPO_CJ}#77"), "state": "OPEN", "labels": _labels(["stage:todo", "type:standard", "priority:1"]), "blockedBy": {"totalCount": 0, "nodes": []}},
+                                {"number": 502, "title": "AT-502 · Blocked by open #401", "body": _ticket_body("- `src/u502.py`", blocked_by="#401"), "state": "OPEN", "labels": _labels(["stage:todo", "type:standard", "priority:1"]), "blockedBy": {"totalCount": 0, "nodes": []}},
+                                {"number": 503, "title": "AT-503 · Unblocked by journal #403", "body": _ticket_body("- `src/u503.py`", blocked_by="#403"), "state": "OPEN", "labels": _labels(["stage:todo", "type:standard", "priority:1"]), "blockedBy": {"totalCount": 0, "nodes": []}},
+                            ]),
+                        },
+                        "r1": _empty_repo(),
+                        "r2": _empty_repo(),
+                    }})
+                if "issueOrPullRequest(" in q:
+                    self.assertNotIn("number:401", q)
+                    self.assertNotIn("number:403", q)
+                    return 0, json.dumps({"data": {
+                        "r0": {"n0": {"state": "CLOSED"}},
+                        "r1": {"n0": {"state": "MERGED"}},
+                    }})
+                raise AssertionError(f"unexpected gh query: {q}")
+
+            ok_t3 = lambda t, a: (0, json.dumps({"threads": [], "nextCursor": None}))
+            with mock.patch.object(os, "getloadavg", side_effect=AssertionError("live getloadavg called")), \
+                 mock.patch.object(tick, "_run_gh", side_effect=AssertionError("live _run_gh called")):
+                res = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, gh=fake_gh, t3=ok_t3, fetch_current=True, loadavg=LOW_LOAD)
+
+            self.assertIsNone(res.error)
+            self.assertEqual(len(gh_queries), 2)
+            self.assertEqual(sorted(a.target for a in res.actions if a.kind == "t3_launch"), [
+                f"ticket:{REPO_AT}#501:a1",
+                f"ticket:{REPO_AT}#503:a1",
+            ])
+            self.assertEqual([a.target for a in res.actions if a.kind == "journal_event" and a.payload["event"].get("event") == "start_refused" and a.payload["event"]["data"].get("category") == "blocked"], [f"{REPO_AT}#502"])
+
+            # Fail closed if ref_states GraphQL query fails, and no live gh call when current_state is passed with gh=None
+            def failing_ref_gh(args):
+                q = args[3]
+                if "pullRequests(states:OPEN" in q:
+                    return fake_gh(args)
+                return 1, "graphql unavailable"
+
+            with mock.patch.object(os, "getloadavg", side_effect=AssertionError("live getloadavg called")), \
+                 mock.patch.object(tick, "_run_gh", side_effect=AssertionError("live _run_gh called")):
+                r_fail = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, gh=failing_ref_gh, t3=ok_t3, fetch_current=True, loadavg=LOW_LOAD)
+                r_no_gh = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state={"open_prs": {}, "open_issues": {(REPO_AT, 501): {"repo": REPO_AT, "number": 501, "state": "OPEN", "title": "AT-501", "body": _ticket_body("- `src/u501.py`", blocked_by="#400"), "labels": ("stage:todo", "type:standard", "priority:1")}}, "unsettled_threads": {}}, loadavg=LOW_LOAD)
+                r_extra = tick.run_tick(jfile, dry_run=True, now=now, config=TEST_CONFIG, models=TEST_MODELS, decisions_path=dec, owner_board_path=own, current_state={"open_prs": {}, "open_issues": {(REPO_AT, 501): {"repo": REPO_AT, "number": 501, "state": "OPEN", "title": "AT-501", "body": _ticket_body("- `src/u501.py`", blocked_by="#400"), "labels": ("stage:todo", "type:standard", "priority:1")}}, "unsettled_threads": {}}, gh=lambda a: (_ for _ in ()).throw(AssertionError("gh called despite extra ref_states")), extra_state={"ref_states": {(REPO_AT, 400): "closed"}}, loadavg=LOW_LOAD)
+
+            self.assertEqual([a.target for a in r_fail.actions if a.kind == "t3_launch"], [f"ticket:{REPO_AT}#503:a1"])
+            self.assertEqual([a.target for a in r_no_gh.actions if a.kind == "t3_launch"], [])
+            self.assertEqual([a.target for a in r_extra.actions if a.kind == "t3_launch"], [f"ticket:{REPO_AT}#501:a1"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -446,6 +446,72 @@ def _read_current_state(repos_cfg: Mapping[str, Any], *, gh: GhFn, runners: Mapp
                 unsettled[tid] = {"status": st.status, "title": st.title, "projectId": st.project_id, "updatedAt": st.updated_at, "runner": st.runner or adapter.name}
     return {"open_prs": open_prs, "open_issues": open_issues, "unsettled_threads": unsettled}, None
 
+
+def _unresolved_text_blocker_refs(tickets: Iterable[Any], cur: Mapping[str, Any], stream: journal.Stream, repos_cfg: Mapping[str, Any]) -> list[tuple[str, int]]:
+    """Collect text-blocker issue/PR refs on todo candidates not yet known open or closed."""
+    key_map: dict[tuple[str, str], int] = {}
+    journal_closed: set[tuple[str, int]] = set()
+    for ev in stream:
+        if not ev.repo: continue
+        if ev.event == "ticket_opened" and ev.ticket is not None:
+            journal_closed.discard((ev.repo, ev.ticket))
+            if isinstance(k := ev.data.get("key"), str) and k: key_map[(ev.repo, k)] = ev.ticket
+        elif ev.event == "ticket_updated" and ev.ticket is not None and str(ev.data.get("state") or "").upper() == "OPEN":
+            journal_closed.discard((ev.repo, ev.ticket))
+        elif ev.event == "ticket_closed" and ev.ticket is not None:
+            journal_closed.add((ev.repo, ev.ticket))
+        elif ev.event in ("pr_opened", "pr_head") and ev.pr is not None:
+            journal_closed.discard((ev.repo, ev.pr))
+        elif ev.event in ("pr_closed", "merged", "merged_outside_lane") and ev.pr is not None:
+            journal_closed.add((ev.repo, ev.pr))
+    open_lower = {(k[0].lower(), k[1]) for k in cur["open_issues"]} | {(k[0].lower(), k[1]) for k in cur["open_prs"]}
+    refs: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for t in tickets:
+        if not isinstance(t, Mapping): continue
+        lbls = set(t.get("labels") or ())
+        if "stage:todo" not in lbls or ({"stage:started", "stage:backlog"} & lbls): continue
+        repo, body = t.get("repo"), t.get("body")
+        if not isinstance(repo, str) or not repo or not isinstance(body, str) or not body: continue
+        rcfg = (repos_cfg.get(repo) if isinstance(repos_cfg, Mapping) else None) or start.DEFAULT_REPOS.get(repo) or {}
+        rkey = rcfg.get("key") if isinstance(rcfg, Mapping) else None
+        for tr, tn, _ in start.text_blocker_refs(repo, body, repo_key=rkey if isinstance(rkey, str) and rkey else None, key_map=key_map):
+            if tr is None or tn is None or (tr, tn) in seen: continue
+            if (tr.lower(), tn) in open_lower or (tr, tn) in journal_closed: continue
+            seen.add((tr, tn)); refs.append((tr, tn))
+    return refs
+
+
+def _read_ref_states(refs: Sequence[tuple[str, int]], *, gh: GhFn) -> dict[tuple[str, int], str]:
+    """Batch-query GitHub issue/PR states for unresolved text-blocker refs (fail closed on error)."""
+    by_repo: dict[str, list[int]] = {}
+    for r, n in refs:
+        if _valid_repo(r) and n > 0:
+            nums = by_repo.setdefault(r, [])
+            if n not in nums: nums.append(n)
+    if not by_repo: return {}
+    q_body = " ".join(
+        f'r{i}: repository(owner:"{r.split("/", 1)[0]}",name:"{r.split("/", 1)[1]}"){{'
+        + " ".join(f'n{j}: issueOrPullRequest(number:{n}){{... on Issue{{state}} ... on PullRequest{{state}}}}' for j, n in enumerate(nums))
+        + "}"
+        for i, (r, nums) in enumerate(by_repo.items())
+    )
+    rc, out = gh(["api", "graphql", "-f", f"query=query{{{q_body}}}"])
+    if rc != 0: return {}
+    try: gql = json.loads(out)
+    except ValueError: return {}
+    data = gql.get("data") if isinstance(gql, Mapping) else None
+    if not isinstance(data, Mapping): return {}
+    states: dict[tuple[str, int], str] = {}
+    for i, (r, nums) in enumerate(by_repo.items()):
+        rd = data.get(f"r{i}")
+        if not isinstance(rd, Mapping): continue
+        for j, n in enumerate(nums):
+            node = rd.get(f"n{j}")
+            if isinstance(node, Mapping) and isinstance(st := node.get("state"), str) and st.strip():
+                states[(r, n)] = st.strip().lower()
+    return states
+
 def _can_park(cur: Mapping[str, Any] | None, repo: str, ticket: int, label: str, live_tks: set[tuple[str, int]], open_pr_tks: set[tuple[str, int]]) -> bool:
     if cur is None: return True
     info = cur["open_issues"].get((repo, ticket))
@@ -1505,6 +1571,10 @@ def _run_tick_locked(
                 if (ti := _valid_pos_int(t)) is not None: tk_pulls.setdefault((r, ti), []).append({"repo": r, "number": n, **dict(p), "ticket": ti})
         start_kw.setdefault("tickets", [{"repo": r, "number": n, **dict(i), **({"pulls": tk_pulls[(r, n)]} if (r, n) in tk_pulls else {})} for (r, n), i in sorted(cur["open_issues"].items()) if isinstance(i, Mapping) and "stage:todo" in (i.get("labels") or ()) and not ({"stage:started", "stage:backlog"} & set(i.get("labels") or ()))])
         start_kw.setdefault("open_prs", [{"repo": r, "number": n, **dict(p)} for (r, n), p in cur["open_prs"].items() if isinstance(p, Mapping)])
+        if "ref_states" not in start_kw and (fetch_current or gh is not None):
+            if ref_targets := _unresolved_text_blocker_refs(start_kw["tickets"], cur, stream, repos_cfg):
+                if ref_states := _read_ref_states(ref_targets, gh=gh_fn):
+                    start_kw["ref_states"] = ref_states
         if not ({"load", "load1", "load5"} & set(start_kw)):
             la = loadavg if loadavg is not None else (cur.get("loadavg") if isinstance(cur.get("loadavg"), (list, tuple)) else None)
             if la is None:
