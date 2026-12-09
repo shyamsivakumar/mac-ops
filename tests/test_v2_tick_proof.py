@@ -1016,6 +1016,94 @@ class V2TickS10WorkflowAndPlacementTests(unittest.TestCase):
             mo_merges = [a for a in r_mo.actions if a.kind == "gh_merge"]
             self.assertEqual(len(mo_merges), 1)
 
+    def test_live_health_failover_and_dedup_props(self) -> None:
+        now = 1_796_700_000.0
+        with tempfile.TemporaryDirectory() as td:
+            dec_file, own_file = Path(td) / "d.json", Path(td) / "o.json"
+
+            # 1. emit_runner_health emits m4 runner_health once per 30s without subprocesses
+            j_health = _write_jsonl(Path(td) / "health.jsonl", [])
+            rh1 = tick.run_tick(
+                j_health, now=now, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"), t3=lambda t, a: (0, "{}"),
+                extra_state={"emit_runner_health": True},
+            )
+            m4_rows = [e for e in rh1.appended if e["event"] == "runner_health"]
+            self.assertEqual(len(m4_rows), 1)
+            self.assertEqual(m4_rows[0]["data"]["runner"], "m4")
+            self.assertGreater(m4_rows[0]["data"]["cpus"], 0)
+
+            rh2 = tick.run_tick(
+                j_health, now=now + 10.0, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"), t3=lambda t, a: (0, "{}"),
+                extra_state={"emit_runner_health": True},
+            )
+            self.assertFalse(any(e["event"] == "runner_health" for e in rh2.appended))
+
+            # 2. Gate 3-attempt model failover -> rotates from opus-sub to opus-api, then hits gate_retry_cap
+            custom_models = {
+                "review": [
+                    {"id": "opus-sub", "runner": "t3", "selection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}, "vendor": "anthropic"},
+                    {"id": "opus-api", "runner": "t3", "selection": {"instanceId": "anthropic-api", "model": "anthropic/claude-opus-5-5"}, "vendor": "anthropic"},
+                ]
+            }
+            fail_rows = [
+                {"v": 1, "ts": now - 900, "event": "scope_checked", "actor": "lane", "repo": REPO_AT, "pr": 910, "ticket": 9100, "head": HEAD_1, "data": {"base": "main"}},
+                {"v": 1, "ts": now - 800, "event": "launched", "actor": "tick", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "model": "claude-opus-5-5", "thread": "thr-r1", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a1", "data": {"provider": "claudeAgent"}},
+                {"v": 1, "ts": now - 700, "event": "run_reaped", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r1", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a1", "data": {"reason": "model_silence"}},
+                {"v": 1, "ts": now - 700, "event": "activity_ended", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r1", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a1", "data": {"outcome": "reaped"}},
+                {"v": 1, "ts": now - 600, "event": "launched", "actor": "tick", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "model": "claude-opus-5-5", "thread": "thr-r2", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a2", "data": {"provider": "claudeAgent"}},
+                {"v": 1, "ts": now - 500, "event": "run_reaped", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r2", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a2", "data": {"reason": "model_silence"}},
+                {"v": 1, "ts": now - 500, "event": "activity_ended", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r2", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a2", "data": {"outcome": "reaped"}},
+            ]
+            j_fail = _write_jsonl(Path(td) / "gate_failover.jsonl", fail_rows)
+            t3_rot: list[dict] = []
+            r_rot = tick.run_tick(
+                j_fail, now=now, models=custom_models, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"),
+                t3=lambda t, a: (t3_rot.append(dict(a)) or (0, json.dumps({"threadId": "thr-r3"}))),
+            )
+            self.assertEqual(r_rot.unknown, ())
+            self.assertEqual(len(t3_rot), 1)
+            self.assertEqual(t3_rot[0].get("modelSelection"), {"instanceId": "anthropic-api", "model": "anthropic/claude-opus-5-5"})
+
+            # After opus-api also fails twice (4 failures, all review models exhausted), emits merge_held(gate_retry_cap)
+            cap_rows = fail_rows + [
+                {"v": 1, "ts": now - 400, "event": "launched", "actor": "tick", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "model": "anthropic/claude-opus-5-5", "thread": "thr-r3", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a3", "data": {"provider": "anthropic-api"}},
+                {"v": 1, "ts": now - 300, "event": "run_reaped", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r3", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a3", "data": {"reason": "model_silence"}},
+                {"v": 1, "ts": now - 300, "event": "activity_ended", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r3", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a3", "data": {"outcome": "reaped"}},
+                {"v": 1, "ts": now - 200, "event": "launched", "actor": "tick", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "model": "anthropic/claude-opus-5-5", "thread": "thr-r4", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a4", "data": {"provider": "anthropic-api"}},
+                {"v": 1, "ts": now - 100, "event": "run_reaped", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r4", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a4", "data": {"reason": "model_silence"}},
+                {"v": 1, "ts": now - 100, "event": "activity_ended", "actor": "reap", "repo": REPO_AT, "pr": 910, "head": HEAD_1, "kind": "gate", "thread": "thr-r4", "attempt": f"gate:{REPO_AT}#910:{HEAD_1[:7]}:a4", "data": {"outcome": "reaped"}},
+            ]
+            j_cap = _write_jsonl(Path(td) / "gate_cap.jsonl", cap_rows)
+            t3_cap: list[dict] = []
+            r_cap = tick.run_tick(
+                j_cap, now=now, models=custom_models, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"),
+                t3=lambda t, a: (t3_cap.append(dict(a)) or (0, "{}")),
+            )
+            self.assertEqual(t3_cap, [])
+            self.assertTrue(any(e["event"] == "merge_held" and e["data"].get("reason") == "gate_retry_cap" for e in r_cap.appended))
+            self.assertTrue(any(e["event"] == "fix_ticket_opened" and e["data"].get("signature") == "gate_retry_cap" for e in r_cap.appended))
+
+            # 3. run_props emits deduplicated property_violated/property_healed without repeating next tick
+            j_props = _write_jsonl(Path(td) / "props.jsonl", [
+                {"v": 1, "ts": now - 100, "event": "start_refused", "actor": "start", "repo": REPO_AT, "ticket": 920, "data": {"reason": "missing_type", "category": "type_label"}},
+            ])
+            rp1 = tick.run_tick(
+                j_props, now=now, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"), t3=lambda t, a: (0, "{}"),
+                extra_state={"run_props": True},
+            )
+            self.assertTrue(any(e["event"] == "property_violated" for e in rp1.appended))
+            rp2 = tick.run_tick(
+                j_props, now=now + 60.0, decisions_path=dec_file, owner_board_path=own_file,
+                gh=lambda a: (0, "ok"), t3=lambda t, a: (0, "{}"),
+                extra_state={"run_props": True},
+            )
+            self.assertFalse(any(e["event"] == "property_violated" for e in rp2.appended))
+
 
 if __name__ == "__main__":
     unittest.main()

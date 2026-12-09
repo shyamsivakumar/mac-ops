@@ -582,6 +582,24 @@ class V2ReapS4ActivityTimeoutTests(unittest.TestCase):
         self.assertEqual(len(next_launch.requests), 1)
         self.assertEqual(next_launch.requests[0].attempt, f"gate:{REPO_MO}#2156:2b3c4d5:a2")
 
+    def test_early_end_loop_ignores_historical_and_coordq_send_runs_on_reused_thread(self) -> None:
+        thr = "mcp:launch:reused-coordq-thread"
+        rows = [
+            _ev(100.0, "launched", repo=REPO_MO, ticket=10, thr=thr, attempt=f"ticket:{REPO_MO}#10:a1", kind="build"),
+            _ev(110.0, "attempt_ended", repo=REPO_MO, ticket=10, thread=thr, attempt=f"ticket:{REPO_MO}#10:a1", data={"status": "finished"}),
+            _ev(115.0, "run_early_end", actor="supervisor", thread=thr, data={"run": "run-1"}),
+            _ev(200.0, "launched", actor="coordq", thread=thr, item=21822, attempt="coordq:21822:0", kind="other"),
+            _ev(210.0, "attempt_ended", actor="coordq", thread=thr, item=21822, attempt="coordq:21822:0", data={"status": "completed"}),
+            _ev(215.0, "run_early_end", actor="supervisor", thread=thr, data={"run": "run-2"}),
+            _ev(300.0, "attempt_started", repo=REPO_MO, ticket=11, thread=thr, attempt=f"ticket:{REPO_MO}#11:a1", kind="build"),
+            _ev(310.0, "attempt_ended", repo=REPO_MO, ticket=11, thread=thr, attempt=f"ticket:{REPO_MO}#11:a1", data={"outcome": "interrupted"}),
+        ]
+        pl = reap.dead(rows, now=400.0)
+        ids_flagged = [r.run_id for r in pl.runs if r.reason == "early_end_loop"]
+        self.assertNotIn(f"ticket:{REPO_MO}#10:a1", ids_flagged)
+        self.assertNotIn("coordq:21822:0", ids_flagged)
+        self.assertEqual(ids_flagged, [f"ticket:{REPO_MO}#11:a1"])
+
 
 if __name__ == "__main__":
     unittest.main()

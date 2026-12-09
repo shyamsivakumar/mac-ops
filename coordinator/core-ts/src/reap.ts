@@ -911,6 +911,8 @@ function evalRuns(
       if (
         !fromViews &&
         thr &&
+        kind !== "other" &&
+        ctx.curThrRun.get(thr) === rk &&
         (ctx.earlyEnds?.get(thr)?.length ?? 0) >= EARLY_END_LOOP_CAP
       ) {
         flag(rrec, "looping", "early_end_loop", "park", { c: cids })

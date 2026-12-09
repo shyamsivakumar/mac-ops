@@ -225,7 +225,7 @@ def _eval_runs(ctx: Mapping[str, Any], now: float, from_views: bool) -> tuple[li
                 elif att_n is not None and trec["attempt"] > att_n: flag(rrec, "superseded", "newer_attempt", "settle", age=age, c=cids)
         elif status == "ended" or (not from_views and status in ("dropped", "failed")):
             out_s = str(rrec["outcome"] or "")
-            if not from_views and thr and len(ctx["early_ends"].get(thr, ())) >= EARLY_END_LOOP_CAP: flag(rrec, "looping", "early_end_loop", "park", c=cids); continue
+            if not from_views and thr and kind != "other" and ctx["cur_thr_run"].get(thr) == rk and len(ctx["early_ends"].get(thr, ())) >= EARLY_END_LOOP_CAP: flag(rrec, "looping", "early_end_loop", "park", c=cids); continue
             if kind == "build" and repo_l and ticket is not None:
                 tkey = (repo_l, ticket); trec, att_n = tickets.get(tkey), _att_num(rk, rrec["attempt"])
                 if (trec is not None and (trec["stage"] in ("closed", "abandoned", "merged") or (att_n is not None and trec["attempt"] > att_n) or (not from_views and trec["open_ts"] is None and not cids and out_s not in _FAILED_OUTCOMES) or (from_views and trec["merged"] is not None))) or ctx["tk_open"].get(tkey) or tkey in ctx.get("extra_open_prs", ()): continue

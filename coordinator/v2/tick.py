@@ -24,7 +24,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from coordinator.v2 import ask, claims, fix, gate, ids, journal, land, launch, place, reap, route, runner as runner_port, start  # noqa: E402
+from coordinator.v2 import ask, claims, fix, gate, ids, journal, land, launch, place, props, reap, route, runner as runner_port, start  # noqa: E402
 from coordinator.v2.runners import t3 as t3_adapter  # noqa: E402
 
 TIERS: tuple[str, ...] = ("journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask")
@@ -968,7 +968,7 @@ def _execute_action(
         except Exception:
             st = None
         if isinstance(st, runner_port.SessionStatus) and st.is_live:
-            return ActionResult(action, True, f"skipped: thread is live ({st.status})")
+            return ActionResult(action, True, f"skipped: thread is live ({st.status})", skipped=True)
         try:
             res_out = adapter.stop(tid)
         except Exception as exc:
@@ -1056,6 +1056,109 @@ def run_tick(
             os.close(lock_fd)
 
 
+_HEAVY_STATE_DIR = Path("~/.local/state/mac-ops").expanduser()
+_GATE_FAIL_OUTCOMES = frozenset({"reaped", "timed_out", "failed", "lost", "dropped", "launch_failed", "interrupted", "cut", "stopped"})
+
+
+def _collect_m4_health(eff_now: float, *, state_dir: Path | None = None) -> dict[str, Any]:
+    """Collect local M4 load, CPU admission threshold, and active heavy slot counts."""
+    sdir = state_dir if state_dir is not None else _HEAVY_STATE_DIR
+    load1 = round(float(os.getloadavg()[0]), 2)
+    cpus = int(os.cpu_count() or 1)
+    admission_load = float(2 * cpus)
+    heavy_cap: int | None = None
+    heavy_live = 0
+    cap_path = sdir / "capacity.json"
+    if cap_path.is_file():
+        try:
+            cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
+            if isinstance(cap_data, Mapping) and isinstance(cap_data.get("heavy_slots"), int):
+                heavy_cap = int(cap_data["heavy_slots"])
+        except (OSError, ValueError):
+            pass
+    jobs_dir = sdir / "heavy-jobs"
+    if jobs_dir.is_dir():
+        try:
+            for entry in jobs_dir.iterdir():
+                rec_p = entry / "record.json" if entry.is_dir() else None
+                if rec_p is not None and rec_p.is_file():
+                    try:
+                        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+                        if isinstance(rec, Mapping) and rec.get("state") == "running":
+                            heavy_live += 1
+                    except (OSError, ValueError):
+                        pass
+        except OSError:
+            pass
+    data: dict[str, Any] = {
+        "runner": "m4",
+        "load": load1,
+        "cpus": cpus,
+        "admission_load": admission_load,
+        "overloaded": load1 > admission_load,
+    }
+    if heavy_cap is not None:
+        data["heavy_limit"] = heavy_cap
+        data["heavy_live"] = heavy_live
+        data["heavy_free"] = max(0, heavy_cap - heavy_live)
+    return {"v": 1, "ts": eff_now, "event": "runner_health", "actor": "tick", "data": data}
+
+
+def _gate_retry_state(
+    sub: Sequence[journal.Event], repo: str, pr_num: int, head: str, models: Mapping[str, Any]
+) -> tuple[tuple[str, ...], int]:
+    """Return (refused_identities, failed_attempt_count) for prior failed/reaped gate attempts on head."""
+    rev_entries = models.get("review") if isinstance(models.get("review"), Sequence) else ()
+    leaf_to_ident: dict[str, str] = {}
+    for entry in rev_entries:
+        if isinstance(entry, Mapping) and isinstance(entry.get("selection"), Mapping):
+            ident = route.identity(entry["selection"])
+            mod = str(entry["selection"].get("model") or "")
+            leaf = mod.rsplit("/", 1)[-1].lower()
+            if leaf and leaf not in leaf_to_ident:
+                leaf_to_ident[leaf] = ident
+    att_ident: dict[str, str] = {}
+    thr_key: dict[str, str] = {}
+    failed_keys: list[str] = []
+    seen_failed: set[str] = set()
+    for idx, ev in enumerate(sub):
+        if ev.repo != repo or ev.pr != pr_num or (ev.head is not None and ev.head != head):
+            continue
+        is_gate_hint = ev.kind == "gate" or (isinstance(ev.attempt, str) and ev.attempt.startswith("gate:"))
+        att_k = ev.attempt if isinstance(ev.attempt, str) and ev.attempt else (f"thr:{ev.thread}" if ev.thread else None)
+        if ev.event in ("launched", "attempt_started", "activity_started") and is_gate_hint:
+            prov = _s_opt((ev.data or {}).get("provider"))
+            mod = _s_opt(ev.model) or _s_opt((ev.data or {}).get("model"))
+            ident = ""
+            if prov and mod:
+                ident = route.identity({"instanceId": prov, "model": mod})
+            elif mod:
+                ident = leaf_to_ident.get(mod.rsplit("/", 1)[-1].lower(), mod)
+            if ident and att_k:
+                att_ident[att_k] = ident
+            if ev.thread and att_k:
+                thr_key[ev.thread] = att_k
+        is_reap = ev.event == "run_reaped" and (
+            is_gate_hint or (ev.thread and ev.thread in thr_key) or (ev.attempt and ev.attempt in att_ident)
+        )
+        out_s = str((ev.data or {}).get("outcome") or (ev.data or {}).get("status") or "").strip().lower()
+        is_fail_end = ev.event in ("activity_ended", "attempt_ended", "job_ended", "launch_failed", "dropped") and (
+            is_gate_hint or (ev.thread and ev.thread in thr_key) or (ev.attempt and ev.attempt in att_ident)
+        ) and (ev.event in ("launch_failed", "dropped") or out_s in _GATE_FAIL_OUTCOMES)
+        if is_reap or is_fail_end:
+            key = att_k or (thr_key.get(ev.thread) if ev.thread else None) or f"idx:{idx}"
+            if key not in seen_failed:
+                seen_failed.add(key)
+                failed_keys.append(key)
+    fail_counts: Counter[str] = Counter()
+    for key in failed_keys:
+        ident = att_ident.get(key)
+        if ident:
+            fail_counts[ident] += 1
+    refused = tuple(ident for ident, cnt in sorted(fail_counts.items()) if cnt >= 2)
+    return refused, len(failed_keys)
+
+
 def _run_tick_locked(
     *, jpaths: tuple[Path, ...], jbase: Path, t0: float, eff_now: float, dry_run: bool, since: float | None, until: float | None,
     wants: Sequence[Mapping[str, Any]], models: Mapping[str, Any] | None, config: Mapping[str, Any] | None,
@@ -1120,7 +1223,21 @@ def _run_tick_locked(
         tv = jstate.tickets.get((repo, pv.ticket))
         return tv is not None and any(isinstance(lbl, str) and lbl.strip().lower() == "type:ui" for lbl in tv.labels)
     slice_for_pr = _build_pr_index(stream)
-    health_map, _ = place.latest_health(stream, now=eff_now)
+    emit_health = (not dry_run) and (fetch_current or bool(extra.get("emit_runner_health")))
+    emit_props = (not dry_run) and (fetch_current or bool(extra.get("run_props")))
+    pending_telemetry: list[dict[str, Any]] = []
+    if emit_health:
+        m4_health_row = _collect_m4_health(eff_now)
+        last_m4_ts = max(
+            (ev.ts for ev in stream if ev.event == "runner_health" and (ev.data.get("runner") or ev.actor) == "m4"),
+            default=-1.0,
+        )
+        if last_m4_ts < 0 or (eff_now - last_m4_ts) >= 30.0:
+            pending_telemetry.append(m4_health_row)
+        place_stream: Any = list(stream) + [m4_health_row]
+    else:
+        place_stream = stream
+    health_map, _ = place.latest_health(place_stream, now=eff_now)
     active_place_waits: dict[tuple[str | None, int | None, int | None, str], float | None] = {}
     for ev in stream:
         if ev.event == "place_wait":
@@ -1154,8 +1271,13 @@ def _run_tick_locked(
         }
         if isinstance(runners_map, Mapping) and pref_runner in runners_map:
             job_dict["preferred_runner"] = pref_runner
-        pl = place.place(stream, job_dict, eff_runners_cfg, now=eff_now)
-        enforce_place = bool(health_map) or pl.reason == "no_capable_runner" or bool(cfg.get("require_runner_health") or extra.get("require_runner_health"))
+        pl = place.place(place_stream, job_dict, eff_runners_cfg, now=eff_now)
+        enforce_place = bool(
+            any(rsn not in ("missing_capability", "no_health") for rsn in pl.rejected.values())
+            or pl.reason == "no_capable_runner"
+            or cfg.get("require_runner_health")
+            or extra.get("require_runner_health")
+        )
         if pl.is_wait and enforce_place:
             w_key = (req.repo, req.ticket, req.pr, pl.reason)
             prev_dl = active_place_waits.get(w_key)
@@ -1272,7 +1394,19 @@ def _run_tick_locked(
             actions.append(Action("journal_event", f"{repo}#{pr_num}", f"hold {repo}#{pr_num} ({ld.reason})",
                                   MappingProxyType({"event": {"event": "merge_held", "repo": repo, "pr": pr_num, "head": ld.head, "ticket": ld.ticket or pv.ticket, "data": {"reason": ld.reason}}})))
         elif gd.verdict == "none" and not pv.held_reason and (repo, pr_num) not in live_prs:
-            rd = route.pick(route_state, {"kind": "gate", "now": eff_now})
+            refused_idents, gate_fails = _gate_retry_state(sub, repo, pr_num, pv.head, eff_models)
+            route_req: dict[str, Any] = {"kind": "gate", "now": eff_now}
+            if refused_idents:
+                route_req["refused"] = refused_idents
+            rd = route.pick(route_state, route_req)
+            if gate_fails >= 6 or (rd.fallback and rd.why.get("refused_retry")):
+                held_ev = {"event": "merge_held", "repo": repo, "pr": pr_num, "head": pv.head, "ticket": ld.ticket or pv.ticket, "data": {"reason": "gate_retry_cap", "failed_attempts": gate_fails}}
+                actions.append(Action("journal_event", f"{repo}#{pr_num}", f"hold {repo}#{pr_num} (gate_retry_cap)", MappingProxyType({"event": held_ev})))
+                if not any(e.event == "fix_ticket_opened" and (e.data or {}).get("signature") == "gate_retry_cap" and e.head == pv.head for e in sub):
+                    fix_ev = {"event": "fix_ticket_opened", "actor": "tick", "repo": repo, "pr": pr_num, "head": pv.head, "ticket": ld.ticket or pv.ticket,
+                              "data": {"property": "L1", "subject": f"{repo}#{pr_num}@{pv.head}", "signature": "gate_retry_cap", "failed_attempts": gate_fails}}
+                    actions.append(Action("journal_event", f"{repo}#{pr_num}", f"fix_ticket_opened {repo}#{pr_num} (gate_retry_cap)", MappingProxyType({"event": fix_ev})))
+                continue
             g_info = ids.inspect_attempts(stream, "gate", repo, pr_num, head=pv.head)
             g_retry = g_info["next_attempt"] > 1 and (
                 g_info["latest_outcome"] in (ids.RETRYABLE_OUTCOMES | frozenset({"reaped", "interrupted", "stopped", "cut", "dropped", "refused"}))
@@ -1453,6 +1587,27 @@ def _run_tick_locked(
                 failed_keys=failed_keys, gh=gh_fn, runners=eff_runners, session_runners=session_runners,
                 sync_board=board_fn, append_batch=record_batch,
             ))
+
+    if emit_props:
+        recent_24h = [ev for ev in stream if ev.ts >= eff_now - 86400.0]
+        props_res = props.check(recent_24h, now=eff_now)
+        seen_prop_keys = {
+            (ev.event, str((ev.data or {}).get("property") or ""), str((ev.data or {}).get("subject") or ""), str((ev.data or {}).get("signature") or ""))
+            for ev in recent_24h
+            if ev.event in ("property_violated", "property_healed")
+        }
+        prop_rows: list[Mapping[str, Any]] = []
+        for pev in (*props_res.violations, *props_res.heals):
+            d = pev.get("data") or {}
+            pkey = (str(pev.get("event") or ""), str(d.get("property") or ""), str(d.get("subject") or ""), str(d.get("signature") or ""))
+            if pkey not in seen_prop_keys:
+                seen_prop_keys.add(pkey)
+                prop_rows.append(_norm_row(pev, now=eff_now))
+                if len(prop_rows) >= 10:
+                    break
+        pending_telemetry.extend(prop_rows)
+    if pending_telemetry:
+        record_batch([_norm_row(r, now=eff_now) for r in pending_telemetry])
 
     run_batch(actions)
     if not dry_run:
