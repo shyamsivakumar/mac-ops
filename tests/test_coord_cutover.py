@@ -29,13 +29,15 @@ class CoordCutoverTests(unittest.TestCase):
             self.assertIn(coord_dst, targets)
             self.assertEqual(targets[coord_dst], ROOT / "coordinator/core-ts/dist/coord")
             self.assertIn(home / ".coordinator/runners.json", targets)
+            self.assertEqual(targets[home / ".local/bin/emit-m1-health"], ROOT / "scripts/emit_m1_health.py")
             self.assertFalse(any("coordinator/v2" in str(src) for src, _, _ in plan))
 
             rendered = install_coordinator.render_v2_plists(home, checkout=ROOT)
-            self.assertEqual(len(rendered), 2)
+            self.assertEqual(len(rendered), 3)
             by_name = {plist_path.name: (plist_bytes, plist_path) for plist_bytes, plist_path in rendered}
             self.assertIn("dev.coordinator.v2.tick.plist", by_name)
             self.assertIn("dev.coordinator.acp-supervisor.plist", by_name)
+            self.assertIn("dev.coordinator.m1-health.plist", by_name)
             plist_bytes, plist_path = by_name["dev.coordinator.v2.tick.plist"]
             self.assertEqual(plist_path, home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist")
             parsed = plistlib.loads(plist_bytes)

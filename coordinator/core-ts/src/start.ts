@@ -147,7 +147,7 @@ export function extractScopeEntries(body: string): ReadonlyArray<string> {
   return Array.from(new Set(found))
 }
 export const extractScope = (body: string): ReadonlyArray<string> =>
-  extractScopeEntries(body).filter((t) => !(t.startsWith("evidence/") || t.startsWith("docs/") || t.startsWith("evals/harbor/tasks/") || t.endsWith(".md") || t.split("/").includes("fixtures") || lastPart(t, "/").includes("proof")))
+  extractScopeEntries(body).filter((t) => !(t.startsWith("evidence/") || t.startsWith("docs/") || t.endsWith(".md") || t.split("/").includes("fixtures") || lastPart(t, "/").includes("proof")))
 
 function parseClaim(raw: string): readonly [string, ReadonlySet<string>] | null {
   if (typeof raw !== "string" || !raw.trim()) return null

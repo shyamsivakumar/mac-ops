@@ -34,6 +34,7 @@ CONFIG_FILES = ("AGENT-RULES.md", "hooks.json", "agents/code-reviewer.md", "tick
 LOCAL_CONFIG_FILES = ("tickets.json",)
 MODS_DIR = ".config/herdr-app/mods"
 WORKTREE_SCAN_DIR = "scripts/worktree-cleaner"
+M1_HEALTH_SCRIPT = "scripts/emit_m1_health.py"
 TASK_ROUTER = ".pi/agent/extensions/task-router.ts"
 ROUTE_LEVELS = {
     "quick": "low",
@@ -225,7 +226,8 @@ GITIGNORE_BLOCK = (
 MONITOR_PATTERN = r"[Pp]ython[0-9.]* .*/\.local/bin/turn_cap\.py( --[A-Za-z0-9-]+)*$"
 V2_TICK_JOB = "dev.coordinator.v2.tick"
 ACP_SUPERVISOR_JOB = "dev.coordinator.acp-supervisor"
-V2_JOBS = (V2_TICK_JOB, ACP_SUPERVISOR_JOB)
+M1_HEALTH_JOB = "dev.coordinator.m1-health"
+V2_JOBS = (V2_TICK_JOB, ACP_SUPERVISOR_JOB, M1_HEALTH_JOB)
 V2_TICK_INTERVAL = 60
 V2_LIB_DIR = ".local/lib/coordinator-v2"
 V2_FLAG, V2_FLAG_ON = "MAC_OPS_HARNESS_V2", frozenset({"1", "true", "yes", "on"})
@@ -1836,11 +1838,14 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
     if rules.is_file():
         items.append((rules, home / ".coordinator/AGENT-RULES.md", 0o644))
     items += tools_plan(checkout, home)
+    m1_health = checkout / M1_HEALTH_SCRIPT
+    if m1_health.is_file():
+        items.append((m1_health, home / ".local/bin/emit-m1-health", 0o755))
     return items
 
 
 def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL, checkout: Path | None = None) -> list[tuple[bytes, Path]]:
-    """Render the Harness v2 launchd jobs (compiled `coord tick` + acp-supervisor)."""
+    """Render the Harness v2 launchd jobs (compiled `coord tick` + acp-supervisor + m1-health)."""
     if isinstance(interval, bool) or not isinstance(interval, int) or interval < 10:
         raise ValueError(f"v2 tick interval must be an integer >= 10, got {interval!r}")
     coord_bin = str(home / ".local/bin/coord")
@@ -1858,9 +1863,11 @@ def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL, checkout: 
         "StandardErrorPath": log_path,
     }
     plists = [(plistlib.dumps(payload, fmt=plistlib.FMT_XML), home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")]
-    sup_src = (checkout or Path(__file__).resolve().parent) / f"coordinator/launchd/{ACP_SUPERVISOR_JOB}.plist"
-    if sup_src.is_file():
-        plists.append((sup_src.read_bytes().replace(HOME_TOKEN.encode(), escape(str(home)).encode()), home / "Library/LaunchAgents" / sup_src.name))
+    root = checkout or Path(__file__).resolve().parent
+    for job_name in (ACP_SUPERVISOR_JOB, M1_HEALTH_JOB):
+        job_src = root / f"coordinator/launchd/{job_name}.plist"
+        if job_src.is_file():
+            plists.append((job_src.read_bytes().replace(HOME_TOKEN.encode(), escape(str(home)).encode()), home / "Library/LaunchAgents" / job_src.name))
     return plists
 
 
@@ -2503,8 +2510,9 @@ def verify_v2(
             snapshot = Path(directory)
             archive = snapshot / "main.tar"
             archive_paths = ["coordinator"]
-            if git("ls-tree", "-r", "--name-only", main_sha, "--", WORKTREE_SCAN_DIR):
-                archive_paths.append(WORKTREE_SCAN_DIR)
+            for extra_path in (WORKTREE_SCAN_DIR, M1_HEALTH_SCRIPT):
+                if git("ls-tree", "-r", "--name-only", main_sha, "--", extra_path):
+                    archive_paths.append(extra_path)
             git("archive", "--format=tar", "--output", str(archive), main_sha, "--", *archive_paths)
             subprocess.run(["tar", "-xf", str(archive), "-C", directory], capture_output=True, check=True, timeout=60)
             snap_bin = snapshot / "coordinator/core-ts/dist/coord"

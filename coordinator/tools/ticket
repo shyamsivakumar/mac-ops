@@ -894,7 +894,7 @@ def scope_files(body, wide=False):
         else:
             found = re.findall(r"^- `([^`\s]+)`", line)
         for token in _clean_path_tokens(found, wide=wide):
-            if token.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or token.endswith(".md"):
+            if token.startswith(("evidence/", "docs/")) or token.endswith(".md"):
                 continue
             if not wide and ("fixtures" in token.split("/") or "proof" in token.rsplit("/", 1)[-1]):
                 continue
@@ -904,14 +904,14 @@ def scope_files(body, wide=False):
 
 
 def is_evidence_or_docs_only(body):
-    """True when Scope In names only non-code docs/evidence/harbor-task paths (and no code files)."""
+    """True when Scope In names only non-code docs/evidence paths (and no code files)."""
     if scope_files(body, wide=True):
         return False
     tokens = []
     for line in _scope_in_lines(body, include_inline=True):
         tokens.extend(_clean_path_tokens(re.findall(r"`([^`\s]+)`", line), wide=True))
     return bool(tokens) and all(
-        (t.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) or t.endswith(".md"))
+        (t.startswith(("evidence/", "docs/")) or t.endswith(".md"))
         and ".." not in t.split("/")
         for t in tokens
     )

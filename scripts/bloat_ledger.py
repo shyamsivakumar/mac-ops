@@ -11,23 +11,23 @@ import plistlib
 import re
 import time
 
-SCAN_DIRS = ("coordinator/v2", "coordinator/acp", "coordinator/tools", "scripts", "session_traces", "evals/harbor", "evals/ladder")
+SCAN_DIRS = ("coordinator/v2", "coordinator/acp", "coordinator/tools", "scripts", "session_traces", "evals/ladder")
 SUFFIXLESS_PY = ("coordinator/tools/ticket", "scripts/hermetic_check", "scripts/replay_gate", "mo124")
 EXCLUDE_PARTS = frozenset({".git", "__pycache__", "tests", "node_modules", "dist"})
 ACTIVE_ROOTS = ("scripts/mac_ops_fast_check.py", "scripts/hermetic_check", "scripts/replay_gate", "scripts/ui_evidence.py",
-                "scripts/isolation_probe.py", "scripts/bloat_ledger.py", "mo124", "evals/harbor/build_tasks.py",
-                "evals/harbor/trial.py", "heavy.py", "board_governor.py", "board_resources.py")
+                "scripts/isolation_probe.py", "scripts/bloat_ledger.py", "scripts/emit_m1_health.py", "mo124",
+                "heavy.py", "board_governor.py", "board_resources.py")
 LIVE_PLIST = "coordinator/launchd/dev.coordinator.v2.tick.plist"
 RETIRED_TOKENS = ("coordinator/overnight", "coordinator/bin", "dev.coordinator.overnight")
 
 
 def _excluded(rel: Path) -> bool:
-    return (any(p in EXCLUDE_PARTS for p in rel.parts) or rel.parts[:3] == ("evals", "harbor", "tasks")
+    return (any(p in EXCLUDE_PARTS for p in rel.parts)
             or rel.name.startswith("test_") or rel.name.endswith("_test.py"))
 
 
 def _excluded_support(rel: Path) -> bool:
-    return any(p in frozenset({".git", "__pycache__", "node_modules", "dist"}) for p in rel.parts) or rel.parts[:3] == ("evals", "harbor", "tasks")
+    return any(p in frozenset({".git", "__pycache__", "node_modules", "dist"}) for p in rel.parts)
 
 
 def _discover_support_files(root: Path) -> tuple[list[Path], list[Path]]:

@@ -33,7 +33,7 @@ Skip this pass for prose-only or documentation-only slices. For every behavior t
 
 ## Size rule
 
-`ticket open` refuses a body when `Scope and non-goals` lists more than 3 code files under `In:`, or when its `Size:` line says more than 150 code lines. These do not count: `evidence/`, `docs/`, any `*.md`, `fixtures/` paths, files with `proof` in the name, and `evals/harbor/tasks/`. Write the `In:` entries as backticked paths at the start of a line (for example ``- `path`: what changes``) and end the section with `Size: about <n> code lines, <k> code files.`
+`ticket open` refuses a body when `Scope and non-goals` lists more than 3 code files under `In:`, or when its `Size:` line says more than 150 code lines. These do not count: `evidence/`, `docs/`, any `*.md`, `fixtures/` paths, and files with `proof` in the name. Write the `In:` entries as backticked paths at the start of a line (for example ``- `path`: what changes``) and end the section with `Size: about <n> code lines, <k> code files.`
 
 ## Template
 
