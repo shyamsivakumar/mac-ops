@@ -10,8 +10,9 @@ import time
 import unittest
 from unittest import mock
 
-from coordinator.v2 import runner
-from coordinator.v2.runners import acp
+import subprocess
+from coordinator.v2 import journal, runner
+from coordinator.v2.runners import acp, acp_supervisor
 
 FAKE_AGENT_CODE = """\
 import json, os, signal, subprocess, sys, time
@@ -293,3 +294,141 @@ class V2ACPRunnerProofTests(unittest.TestCase):
         bad_cfg.write_text("{bad-json", encoding="utf-8")
         with self.assertRaises(runner.RunnerError):
             acp.ACPRunner(config_path=bad_cfg, log_dir=self.log_dir)
+
+
+class V2ACPSupervisorProofTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="acp-sup-proof-")
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.state_dir = self.root / "state"
+        self.log_dir = self.root / "logs"
+        self.journal_dir = self.root / "journal"
+        self.agent_py = self.root / "fake_acp.py"
+        self.agent_py.write_text(FAKE_AGENT_CODE, encoding="utf-8")
+        self._env_patch = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def _make_sup(self, cfg_name: str, cfg: dict, *, runner_name: str = "antigravity") -> acp_supervisor.ACPSupervisor:
+        cfg_file = self.root / f"{cfg_name}.json"
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        reg = {runner_name: {"command": [sys.executable, str(self.agent_py), str(cfg_file)], "mode": "yolo"}}
+        sup = acp_supervisor.ACPSupervisor(state_dir=self.state_dir, log_dir=self.log_dir, journal_path=self.journal_dir, registry=reg)
+        self.addCleanup(sup.stop)
+        return sup
+
+    def _job(self, attempt: str = "ticket:shyamsivakumar/mac-ops#2214:s1") -> runner.Job:
+        return runner.Job(
+            attempt=attempt, kind="build", title="Supervisor proof job", brief="run task",
+            runner="antigravity", repo="shyamsivakumar/mac-ops", ticket=2214, head="a" * 40,
+            model_selection={"instanceId": "antigravity", "model": "gemini-4-neon-high"},
+            extra={"cwd": str(self.root)},
+        )
+
+    def test_completion_writes_job_ended_to_journal_and_streams_log(self) -> None:
+        sup = self._make_sup("done", {"session_id": "sup-done-1", "chunks": ["alpha ", "beta"]})
+        sid = sup.start(self._job())
+        self.assertEqual(sid, "sup-done-1")
+        state = json.loads((self.state_dir / "acp-supervisor.json").read_text(encoding="utf-8"))
+        self.assertIn(sid, state["sessions"])
+        self.assertIsInstance(state["sessions"][sid]["pid"], int)
+        ended: list[dict] = []
+        self.assertTrue(_wait_until(lambda: bool(ended.extend(sup.poll()) or ended)))
+        self.assertEqual(ended[0]["event"], "job_ended")
+        self.assertEqual(ended[0]["data"]["outcome"], "finished")
+        self.assertEqual(ended[0]["data"]["final"], "alpha beta")
+        stream = journal.read(self.journal_dir)
+        self.assertEqual(stream.unreadable, 0)
+        self.assertEqual(stream.unknown, ())
+        self.assertEqual(len(stream), 1)
+        self.assertEqual(stream[0].event, "job_ended")
+        self.assertEqual(stream[0].thread, sid)
+        self.assertEqual(stream[0].data["outcome"], "finished")
+        self.assertEqual(stream[0].data["final"], "alpha beta")
+        self.assertIn("alpha ", (self.log_dir / f"{sid}.log").read_text(encoding="utf-8"))
+        state_after = json.loads((self.state_dir / "acp-supervisor.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after["sessions"], {})
+
+    def test_restart_reattaches_live_session_via_session_load(self) -> None:
+        methods_file = self.root / "reattach_calls.jsonl"
+        pid_file = self.root / "old_agent.pid"
+        sup1 = acp_supervisor.ACPSupervisor(
+            state_dir=self.state_dir, log_dir=self.log_dir, journal_path=self.journal_dir,
+            registry={"antigravity": {"command": [sys.executable, str(self.agent_py), str(self.root / "live.json")], "mode": "yolo"}},
+        )
+        (self.root / "live.json").write_text(json.dumps({"session_id": "sup-live-1", "wait_for_cancel": True, "pid_file": str(pid_file)}), encoding="utf-8")
+        sid = sup1.start(self._job("ticket:shyamsivakumar/mac-ops#2214:s2"))
+        self.assertTrue(_wait_until(pid_file.is_file))
+        old_pid = int(pid_file.read_text(encoding="utf-8"))
+        self.assertTrue(_pid_alive(old_pid))
+        # Simulate supervisor restart: sup2 reads persisted state and reattaches via session/load.
+        sup2 = self._make_sup("reattach", {"load_session": True, "methods_file": str(methods_file), "chunks": ["resumed"]})
+        rec = sup2.reconcile()
+        self.assertEqual(rec, {"reattached": [sid], "failed": []})
+        self.assertTrue(_wait_until(lambda: not _pid_alive(old_pid)), "old orphan pid should be replaced")
+        calls = [json.loads(ln) for ln in methods_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[0]["method"], "session/load")
+        self.assertEqual(calls[0]["params"]["sessionId"], sid)
+        self.assertTrue(sup2.status(sid).is_live)
+        sup2.send(sid, "finish up")
+        ended: list[dict] = []
+        self.assertTrue(_wait_until(lambda: bool(ended.extend(sup2.poll()) or ended)))
+        self.assertEqual(ended[0]["data"]["outcome"], "finished")
+        self.assertEqual(ended[0]["data"]["final"], "resumed")
+        sup1.runner._sessions.clear()
+
+    def test_restart_settles_dead_and_unreattachable_sessions_as_failed(self) -> None:
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        unreattach_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        self.addCleanup(lambda: _pid_alive(unreattach_proc.pid) and unreattach_proc.kill())
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "acp-supervisor.json").write_text(json.dumps({
+            "version": 1,
+            "sessions": {
+                "sup-dead-1": {"session_id": "sup-dead-1", "runner": "antigravity", "pid": dead_proc.pid, "attempt": "a-dead", "kind": "build", "repo": "shyamsivakumar/mac-ops", "ticket": 2214},
+                "sup-noload-1": {"session_id": "sup-noload-1", "runner": "antigravity", "pid": unreattach_proc.pid, "attempt": "a-noload", "kind": "build", "repo": "shyamsivakumar/mac-ops", "ticket": 2214},
+            },
+        }), encoding="utf-8")
+        sup = self._make_sup("noload", {"load_session": False})
+        rec = sup.reconcile()
+        self.assertEqual(rec["reattached"], [])
+        self.assertEqual(sorted(rec["failed"]), ["sup-dead-1", "sup-noload-1"])
+        self.assertNotEqual(unreattach_proc.wait(timeout=5), 0)
+        self.assertFalse(_pid_alive(unreattach_proc.pid))
+        stream = journal.read(self.journal_dir)
+        self.assertEqual(stream.unreadable, 0)
+        self.assertEqual({ev.thread: ev.data["outcome"] for ev in stream}, {"sup-dead-1": "failed", "sup-noload-1": "failed"})
+
+    def test_stop_leaves_zero_orphan_child_processes_and_cli_serve_exits_cleanly(self) -> None:
+        pid_file = self.root / "sup_agent.pid"
+        gpid_file = self.root / "sup_grand.pid"
+        sup = self._make_sup("stop", {"session_id": "sup-stop-1", "wait_for_cancel": True, "pid_file": str(pid_file), "spawn_grandchild": True, "grandchild_pid_file": str(gpid_file)})
+        sid = sup.start(self._job("ticket:shyamsivakumar/mac-ops#2214:s3"))
+        self.assertTrue(_wait_until(lambda: pid_file.is_file() and gpid_file.is_file()))
+        agent_pid, grand_pid = int(pid_file.read_text()), int(gpid_file.read_text())
+        self.assertEqual(sup.stop(), "stopped")
+        self.assertTrue(_wait_until(lambda: not _pid_alive(agent_pid) and not _pid_alive(grand_pid)), "orphan child survived stop")
+        stream = journal.read(self.journal_dir)
+        self.assertEqual([ev.data["outcome"] for ev in stream if ev.thread == sid], ["stopped"])
+
+        once_res = subprocess.run(
+            [sys.executable, str(Path(acp_supervisor.__file__)), "once", "--state-dir", str(self.state_dir), "--log-dir", str(self.log_dir), "--journal-dir", str(self.journal_dir)],
+            capture_output=True, text=True, timeout=15, env={**os.environ, "HOME": str(self.home)},
+        )
+        self.assertEqual(once_res.returncode, 0, once_res.stderr)
+        self.assertTrue(json.loads(once_res.stdout)["ok"])
+
+        with subprocess.Popen(
+            [sys.executable, str(Path(acp_supervisor.__file__)), "serve", "--state-dir", str(self.state_dir), "--log-dir", str(self.log_dir), "--journal-dir", str(self.journal_dir), "--poll-interval", "0.05"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "HOME": str(self.home)},
+        ) as srv:
+            time.sleep(0.15)
+            srv.terminate()
+            srv.communicate(timeout=5)
+            self.assertEqual(srv.returncode, 0)
