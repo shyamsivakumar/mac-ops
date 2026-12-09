@@ -14,7 +14,9 @@ import {
   type ParsedEventStream
 } from "./journal_views"
 import * as land from "./land"
+import * as props from "./props"
 import * as route from "./route"
+import * as score from "./score"
 import {
   DEFAULT_MAX_IN_FLIGHT,
   collectReplayTargets,
@@ -30,7 +32,7 @@ export const CLI_VERSION = "0.1.0"
 const DEFAULT_JOURNAL_DIR =
   process.env.COORD_JOURNAL_DIR ?? path.join(os.homedir(), ".local", "state", "coordinator", "journal")
 
-const DECIDE_MODULES = ["gate", "land", "claims", "route", "fix"] as const
+const DECIDE_MODULES = ["gate", "land", "claims", "route", "fix", "props", "score"] as const
 type DecideModule = (typeof DECIDE_MODULES)[number]
 
 const SUPPORTED_MUTATIONS: ReadonlySet<string> = new Set(["gate-pass-flip"])
@@ -53,6 +55,9 @@ interface ParsedFlags {
   readonly base?: string
   readonly mutate?: string
   readonly maxInFlight?: string
+  readonly day?: string
+  readonly now?: string
+  readonly assertAplus: boolean
   readonly error?: string
 }
 
@@ -64,7 +69,9 @@ const VALUE_FLAGS = new Set([
   "--head",
   "--base",
   "--mutate",
-  "--max-in-flight"
+  "--max-in-flight",
+  "--day",
+  "--now"
 ])
 
 const parseFlags = (
@@ -82,6 +89,9 @@ const parseFlags = (
   let base: string | undefined
   let mutate: string | undefined
   let maxInFlight: string | undefined
+  let day: string | undefined
+  let now: string | undefined
+  let assertAplus = false
 
   const assignValueFlag = (flag: string, val: string): string | undefined => {
     if (flag === "--journal") journalPath = val
@@ -92,6 +102,8 @@ const parseFlags = (
     else if (flag === "--base") base = val
     else if (flag === "--mutate") mutate = val
     else if (flag === "--max-in-flight") maxInFlight = val
+    else if (flag === "--day") day = val
+    else if (flag === "--now") now = val
     else return `Unknown flag: ${flag}`
     return undefined
   }
@@ -103,28 +115,30 @@ const parseFlags = (
       json = true
     } else if (arg === "--dry-run" && allowedFlags.has("--dry-run")) {
       dryRun = true
+    } else if (arg === "--assert-aplus" && allowedFlags.has("--assert-aplus")) {
+      assertAplus = true
     } else if (arg.startsWith("--") && arg.includes("=")) {
       const eqIdx = arg.indexOf("=")
       const flag = arg.slice(0, eqIdx)
       const val = arg.slice(eqIdx + 1)
       if (!allowedFlags.has(flag) || !VALUE_FLAGS.has(flag)) {
-        return { positional, json, dryRun, error: `Unknown flag: ${flag}` }
+        return { positional, json, dryRun, assertAplus, error: `Unknown flag: ${flag}` }
       }
       if (!val) {
-        return { positional, json, dryRun, error: `Missing value for ${flag}` }
+        return { positional, json, dryRun, assertAplus, error: `Missing value for ${flag}` }
       }
       const err = assignValueFlag(flag, val)
-      if (err) return { positional, json, dryRun, error: err }
+      if (err) return { positional, json, dryRun, assertAplus, error: err }
     } else if (VALUE_FLAGS.has(arg) && allowedFlags.has(arg)) {
       const next = args[i + 1]
       if (next === undefined || next.startsWith("-")) {
-        return { positional, json, dryRun, error: `Missing value for ${arg}` }
+        return { positional, json, dryRun, assertAplus, error: `Missing value for ${arg}` }
       }
       const err = assignValueFlag(arg, next)
-      if (err) return { positional, json, dryRun, error: err }
+      if (err) return { positional, json, dryRun, assertAplus, error: err }
       i += 1
     } else if (arg.startsWith("-")) {
-      return { positional, json, dryRun, error: `Unknown flag: ${arg}` }
+      return { positional, json, dryRun, assertAplus, error: `Unknown flag: ${arg}` }
     } else {
       positional.push(arg)
     }
@@ -141,7 +155,10 @@ const parseFlags = (
     head,
     base,
     mutate,
-    maxInFlight
+    maxInFlight,
+    day,
+    now,
+    assertAplus
   }
 }
 
@@ -153,7 +170,9 @@ const formatHelp = (): string =>
     "  coord status [--journal <path>] [--json]",
     "  coord journal validate <path> [--json]",
     "  coord replay <journal.jsonl> [--mutate <mode>] [--json]",
-    "  coord decide --module <gate|land|claims|route|fix> --journal <path> [--repo <owner/repo>] [--pr <n>] [--head <sha>] [--base <branch>] [--json]",
+    "  coord decide --module <gate|land|claims|route|fix|props|score> --journal <path> [--repo <owner/repo>] [--pr <n>] [--head <sha>] [--base <branch>] [--day YYYY-MM-DD] [--json]",
+    "  coord props <journal.jsonl> [--now <ts>] [--json]",
+    "  coord score --day YYYY-MM-DD [--journal <path>] [--now <ts>] [--assert-aplus] [--json]",
     "  coord shell --dry-run [--journal <path>] [--json]"
   ].join("\n")
 
@@ -406,6 +425,69 @@ const latestHeadForPr = (
   return latest
 }
 
+const parseOptionalNow = (raw: string | undefined): { readonly value?: number; readonly error?: string } => {
+  if (raw === undefined) return {}
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return { error: `Invalid numeric --now value: ${raw}` }
+  return { value: num }
+}
+
+const handleProps = (
+  journalPath: string,
+  nowTs: number | undefined,
+  json: boolean
+): Effect.Effect<CliOutput> =>
+  readJournalStream(journalPath).pipe(
+    Effect.map((stream): CliOutput => {
+      const res = props.check(stream.events, nowTs === undefined ? undefined : { now: nowTs })
+      const payload = { module: "props", ...props.propsToDict(res) }
+      return {
+        code: 0,
+        stdout: json
+          ? JSON.stringify(payload)
+          : `props: violations=${res.violations.length} heals=${res.heals.length} fix_tickets=${res.fix_tickets.length}`
+      }
+    }),
+    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
+      Effect.succeed<CliOutput>({
+        code: 1,
+        stderr: `coord props: ${err.message}`
+      })
+    )
+  )
+
+const handleScore = (
+  journalPath: string,
+  day: string,
+  nowTs: number | undefined,
+  doAssertAplus: boolean,
+  json: boolean
+): Effect.Effect<CliOutput> =>
+  readJournalStream(journalPath).pipe(
+    Effect.map((stream): CliOutput => {
+      const card = score.scoreDay(stream.events, day, nowTs === undefined ? undefined : { now: nowTs })
+      const aplus = score.assertAplus(card)
+      const payload = {
+        module: "score",
+        scorecard: score.scorecardToDict(card),
+        aplus: score.aplusToDict(aplus)
+      }
+      const code = doAssertAplus && !aplus.ok ? 1 : 0
+      return {
+        code,
+        stdout: json
+          ? JSON.stringify(payload)
+          : `score ${day}: aplus=${aplus.ok ? "PASS" : "FAIL"} failed_rows=[${aplus.failed_rows.join(",")}]`
+      }
+    }),
+    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
+      Effect.succeed<CliOutput>({
+        code: 1,
+        stderr: `coord score: ${err.message}`
+      })
+    )
+  )
+
 const handleDecide = (args: {
   readonly moduleName: DecideModule
   readonly journalPath: string
@@ -413,9 +495,19 @@ const handleDecide = (args: {
   readonly pr?: number
   readonly head?: string
   readonly base?: string
+  readonly day?: string
+  readonly now?: number
+  readonly assertAplus?: boolean
   readonly json: boolean
-}): Effect.Effect<CliOutput> =>
-  readJournalStream(args.journalPath).pipe(
+}): Effect.Effect<CliOutput> => {
+  if (args.moduleName === "props") {
+    return handleProps(args.journalPath, args.now, args.json)
+  }
+  if (args.moduleName === "score") {
+    const day = args.day ?? new Date().toISOString().slice(0, 10)
+    return handleScore(args.journalPath, day, args.now, Boolean(args.assertAplus), args.json)
+  }
+  return readJournalStream(args.journalPath).pipe(
     Effect.map((stream): CliOutput => {
       const { moduleName } = args
       if (moduleName === "claims") {
@@ -600,6 +692,7 @@ const handleDecide = (args: {
       })
     )
   )
+}
 
 const handleShellDryRun = (
   journalPath: string | undefined,
@@ -746,7 +839,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
     if (cmd === "decide") {
       const flags = parseFlags(
         rest,
-        new Set(["--json", "--journal", "--module", "--repo", "--pr", "--head", "--base"])
+        new Set(["--json", "--journal", "--module", "--repo", "--pr", "--head", "--base", "--day", "--now", "--assert-aplus"])
       )
       if (flags.error) return { code: 1, stderr: `coord decide: ${flags.error}` }
       if (flags.positional.length > 0) {
@@ -769,6 +862,8 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         }
         prNum = Number.parseInt(flags.pr, 10)
       }
+      const parsedNow = parseOptionalNow(flags.now)
+      if (parsedNow.error) return { code: 1, stderr: `coord decide: ${parsedNow.error}` }
       return yield* handleDecide({
         moduleName: mod as DecideModule,
         journalPath: flags.journalPath,
@@ -776,8 +871,43 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         pr: prNum,
         head: flags.head,
         base: flags.base,
+        day: flags.day,
+        now: parsedNow.value,
+        assertAplus: flags.assertAplus,
         json: flags.json
       })
+    }
+
+    if (cmd === "props") {
+      const flags = parseFlags(rest, new Set(["--json", "--journal", "--now"]))
+      if (flags.error) return { code: 1, stderr: `coord props: ${flags.error}` }
+      const target = flags.journalPath ?? flags.positional[0]
+      if (!target || flags.positional.length > (flags.journalPath ? 0 : 1)) {
+        return { code: 1, stderr: "coord props: expected one <journal.jsonl> path" }
+      }
+      const parsedNow = parseOptionalNow(flags.now)
+      if (parsedNow.error) return { code: 1, stderr: `coord props: ${parsedNow.error}` }
+      return yield* handleProps(target, parsedNow.value, flags.json)
+    }
+
+    if (cmd === "score") {
+      const flags = parseFlags(rest, new Set(["--json", "--journal", "--day", "--now", "--assert-aplus"]))
+      if (flags.error) return { code: 1, stderr: `coord score: ${flags.error}` }
+      if (flags.positional.length > 0) {
+        return { code: 1, stderr: `coord score: unexpected argument ${flags.positional[0]}` }
+      }
+      if (!flags.day || !/^\d{4}-\d{2}-\d{2}$/.test(flags.day)) {
+        return { code: 1, stderr: "coord score: --day YYYY-MM-DD is required" }
+      }
+      const parsedNow = parseOptionalNow(flags.now)
+      if (parsedNow.error) return { code: 1, stderr: `coord score: ${parsedNow.error}` }
+      return yield* handleScore(
+        flags.journalPath ?? DEFAULT_JOURNAL_DIR,
+        flags.day,
+        parsedNow.value,
+        flags.assertAplus,
+        flags.json
+      )
     }
 
     if (cmd === "shell") {

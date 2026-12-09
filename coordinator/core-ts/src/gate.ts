@@ -233,6 +233,55 @@ const baseOk = (
   return out === "PASS" ? evBase === want : evBase === null || evBase === want
 }
 
+const asNum = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? v : null
+
+const trackHealth = (
+  raw: UnknownRecord,
+  d: UnknownRecord,
+  overloaded: Map<string, boolean>
+): void => {
+  const rn = asNonEmptyString(d.runner) ?? asNonEmptyString(raw.runner) ?? asNonEmptyString(raw.actor) ?? ""
+  let ov = d.overloaded === true || d.over_admission === true
+  const ld = Object.prototype.hasOwnProperty.call(d, "load") ? asNum(d.load) : asNum(d.load1)
+  let adm: number | null = null
+  for (const k of ["admission_load", "admission_line", "admission_threshold", "max_load"] as const) {
+    const candidate = asNum(d[k])
+    if (candidate !== null) {
+      adm = candidate
+      break
+    }
+  }
+  if (adm === null) {
+    const cpus = asNum(d.cpus)
+    if (cpus !== null && cpus > 0) adm = 2.0 * cpus
+  }
+  if (ld !== null && adm !== null && ld > adm) ov = true
+  overloaded.set(rn, ov)
+}
+
+const isLoadTimeout = (
+  raw: UnknownRecord,
+  d: UnknownRecord,
+  overloaded: ReadonlyMap<string, boolean>
+): boolean => {
+  const vals: Array<string> = []
+  for (const v of [raw.outcome, d.outcome, d.status, d.verdict, d.reason]) {
+    if (typeof v === "string") vals.push(v.trim().toLowerCase())
+  }
+  if (vals.includes("load_timeout")) return true
+  if (!vals.some((v) => v === "timed_out" || v === "timeout")) return false
+  const rn = asNonEmptyString(d.runner) ?? asNonEmptyString(raw.runner)
+  const anyOver = Array.from(overloaded.values()).some(Boolean)
+  return Boolean(
+    d.overload === true ||
+      d.overloaded === true ||
+      raw.overload === true ||
+      raw.overloaded === true ||
+      (rn ? overloaded.get(rn) === true : anyOver)
+  )
+}
+
 export function shapeError(
   raw: unknown
 ): readonly [string | null, UnknownRecord, string | null] {
@@ -302,6 +351,7 @@ export function decide(
   const itemAtt = new Map<unknown, string>()
   const active = new Set<string>()
   const idxMap = new Map<string, Set<string>>()
+  const overloaded = new Map<string, boolean>()
 
   const track = (
     key: string | null,
@@ -355,6 +405,14 @@ export function decide(
     const same = samePr && rHead === head
     const effAtt = att ?? (item !== null ? (itemAtt.get(item) ?? null) : null)
     if (item !== null && att) itemAtt.set(item, att)
+    if (ev === "runner_health") {
+      trackHealth(row, d, overloaded)
+      continue
+    }
+    if (isLoadTimeout(row, d, overloaded)) {
+      track(null, item, effAtt, thr)
+      continue
+    }
 
     if (ev === "launched" || ev === "attempt_started") {
       const rawModel = asNonEmptyString(row.model)
@@ -373,7 +431,8 @@ export function decide(
 
     if (
       ((ev === "gate_queued" && same) ||
-        (ev === "attempt_started" && ((same && kind === "gate") || attOk))) &&
+        ((ev === "attempt_started" || ev === "activity_started") &&
+          ((same && kind === "gate") || attOk))) &&
       rowBaseOk
     ) {
       const key =
@@ -393,7 +452,7 @@ export function decide(
             : encodeKey("u", idx)
         track(key, item, effAtt, thr)
       }
-    } else if (ev === "attempt_ended" || ev === "job_ended") {
+    } else if (ev === "attempt_ended" || ev === "job_ended" || ev === "activity_ended") {
       track(null, item, effAtt, thr)
     } else if ((VERDICT_EVS.has(ev) || ev === "gate_finding") && kind !== "prereview") {
       if (!asNonEmptyString(rRepo) || asPosInt(rPr) === null || !asNonEmptyString(rHead)) {

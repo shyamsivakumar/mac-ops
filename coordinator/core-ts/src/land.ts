@@ -36,6 +36,7 @@ export interface LandDecideOptions {
   readonly prBody?: string | null
   readonly loose?: boolean | null
   readonly uiVisual?: boolean
+  readonly mergeCandidate?: boolean
 }
 
 const FENCE_RE = /(?:```.*?```|~~~.*?~~~)/gs
@@ -227,6 +228,7 @@ export function decide(
   const prBody = opts?.prBody
   const loose = opts?.loose
   const uiVisual = opts?.uiVisual ?? false
+  const mergeCandidate = opts?.mergeCandidate ?? false
 
   if (
     !asNonEmptyString(repo) ||
@@ -254,7 +256,11 @@ export function decide(
   const headV = new Map<string, string>()
   const prTickets = new Map<number, number>()
   const looseMerges = new Map<number, Set<string>>()
+  const mcRed = new Set<string>()
+  const laneBusy = new Set<string>()
   let closedPr = false
+  let repoRed = false
+  let sawMc = false
   const failRounds = new Set<string>()
   const closedTickets = new Set<number>()
   const cantStart = new Set<number>()
@@ -278,6 +284,33 @@ export function decide(
       (ev === "gate" || ev === "gate_verdict" || ev === "review") && row.kind !== "prereview"
 
     if (rRepo === repo) {
+      if (ev === "main_checked") {
+        sawMc = true
+        const isRed = d.state === "red" || d.ok === false
+        const isOk = d.state === "green" || d.ok === true
+        if (rHead && (rPr === null || rPr === pr)) {
+          if (isRed) mcRed.add(rHead)
+          else if (isOk) mcRed.delete(rHead)
+        } else if (!rHead && (rPr === null || rPr === pr)) {
+          repoRed = isRed
+        }
+      }
+      if (
+        rPr !== null &&
+        rPr !== pr &&
+        rHead &&
+        (ev === "merge_intent" ||
+          ev === "merged" ||
+          ev === "merged_outside_lane" ||
+          ev === "partial_merged" ||
+          ev === "merge_held" ||
+          ev === "merge_hold" ||
+          ev === "ticket_closed" ||
+          ev === "pr_closed")
+      ) {
+        if (ev === "merge_intent") laneBusy.add(prHeadKey(rPr, rHead))
+        else laneBusy.delete(prHeadKey(rPr, rHead))
+      }
       if (rPr !== null && rTk !== null && TICKET_EVS.has(ev)) {
         prTickets.set(rPr, rTk)
       } else if (
@@ -475,6 +508,21 @@ export function decide(
   if (intents.has(target)) {
     return { action: "wait", reason: "merge_in_flight", head: target, ticket, unknown: ut }
   }
+  if (mcRed.has(target) || repoRed) {
+    return { action: "hold", reason: "merge_candidate_red", head: target, ticket, unknown: ut }
+  }
+
+  const isLoose =
+    loose === undefined || loose === null
+      ? LOOSE_REPOS.has(repo) && ticket !== null
+      : Boolean(loose) && ticket !== null
+  if (
+    (mergeCandidate || sawMc) &&
+    laneBusy.size > 0 &&
+    (v === "PASS" || (v === "FAIL" && isLoose))
+  ) {
+    return { action: "wait", reason: "single_lane_in_flight", head: target, ticket, unknown: ut }
+  }
 
   if (v === "PASS") {
     return { action: "merge", reason: "gate_pass", head: target, ticket, unknown: ut }
@@ -486,10 +534,6 @@ export function decide(
     return { action: "wait", reason: "gate_running", head: target, ticket, unknown: ut }
   }
 
-  const isLoose =
-    loose === undefined || loose === null
-      ? LOOSE_REPOS.has(repo) && ticket !== null
-      : Boolean(loose) && ticket !== null
   if (v === "FAIL" && isLoose) {
     return { action: "merge", reason: "loose_merge_fail", head: target, ticket, unknown: ut }
   }
