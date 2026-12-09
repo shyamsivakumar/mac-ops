@@ -252,6 +252,28 @@ def _merge_candidate(store: dict[tuple[str, int], dict[str, Any]], raw: Any, idx
     return (repo, num)
 
 
+def text_blocker_refs(repo: str, body: str, *, repo_key: str | None = None, key_map: Mapping[tuple[str, str], int] | None = None) -> list[tuple[str | None, int | None, str]]:
+    """Extract referenced blocker issues/PRs and unresolved key tokens from Blocked by / Requires sections."""
+    if not isinstance(body, str) or not body: return []
+    lines = _FENCED_RE.sub(" ", _DETAILS_RE.sub(" ", body)).splitlines()
+    markers = _section_markers(lines, {_canon(s): s for s in (*DEFAULT_TEMPLATE, "Requires")})
+    joined = "\n".join(t for w in ("Blocked by", "Requires") if (m := next((x for x in markers if x[1] == w), None)) and (t := _COMMENT_RE.sub("", _section_text(lines, markers, m, stop_unindented=True)).strip()) and t.splitlines()[0].strip().lower().rstrip(".:") not in ("none", "n/a", "nil", "-"))
+    if not joined: return []
+    out: list[tuple[str | None, int | None, str]] = []
+    seen: set[tuple[str, int]] = set()
+    kmap, masked = key_map or {}, _REPO_REF_RE.sub(" ", joined)
+    def _add(tr: str, tn: int, lbl: str) -> None:
+        if tn > 0 and (tr, tn) not in seen: seen.add((tr, tn)); out.append((tr, tn, lbl))
+    for m in _REPO_REF_RE.finditer(joined): _add(m.group(1), int(m.group(2)), f"{m.group(1)}#{m.group(2)}")
+    if repo_key:
+        for m in re.finditer(rf"\b{re.escape(repo_key)}-(\d+)\b", masked):
+            kn = f"{repo_key}-{m.group(1)}"
+            if (res := kmap.get((repo, kn))) is None: out.append((None, None, kn))
+            else: _add(repo, res, f"{kn} (#{res})")
+    for m in _BARE_REF_RE.finditer(masked): _add(repo, int(m.group(1)), f"{repo}#{m.group(1)}")
+    return out
+
+
 def _check_blockers(repo: str, num: int, rec: Mapping[str, Any], rcfg: Mapping[str, Any], closed_tickets: set[tuple[str, int]], closed_prs: set[tuple[str, int]],
                     known_refs: Mapping[tuple[str, int], str], key_map: Mapping[tuple[str, str], int], pulls_by_ticket: Mapping[tuple[str, int], list[dict[str, Any]]]) -> tuple[str | None, str | None, tuple[str, str] | None]:
     open_blockers: list[tuple[str, int]] = []
@@ -272,19 +294,10 @@ def _check_blockers(repo: str, num: int, rec: Mapping[str, Any], rcfg: Mapping[s
 
     text_reasons, text_open, unresolved = [], [], []
     if isinstance(body := rec.get("body"), str) and body:
-        lines = _FENCED_RE.sub(" ", _DETAILS_RE.sub(" ", body)).splitlines()
-        markers = _section_markers(lines, {_canon(s): s for s in (*DEFAULT_TEMPLATE, "Requires")})
-        if joined := "\n".join(t for w in ("Blocked by", "Requires") if (m := next((x for x in markers if x[1] == w), None)) and (t := _COMMENT_RE.sub("", _section_text(lines, markers, m, stop_unindented=True)).strip()) and t.splitlines()[0].strip().lower().rstrip(".:") not in ("none", "n/a", "nil", "-")):
-            seen_refs: set[tuple[str, int]] = set()
-            def _chk(tr: str, tn: int, lbl: str) -> None:
-                if (tr, tn) not in seen_refs and not seen_refs.add((tr, tn)) and (tr, tn) not in closed_tickets and (tr, tn) not in closed_prs and known_refs.get((tr, tn)) not in ("closed", "merged"): text_reasons.append(f"{lbl} is still open"); text_open.append((tr, tn))
-            masked = _REPO_REF_RE.sub(" ", joined)
-            for m in _REPO_REF_RE.finditer(joined): _chk(m.group(1), int(m.group(2)), f"{m.group(1)}#{m.group(2)}")
-            if rkey := _s(rcfg.get("key")):
-                for m in re.finditer(rf"\b{re.escape(rkey)}-(\d+)\b", masked):
-                    if (res := key_map.get((repo, kn := f"{rkey}-{m.group(1)}"))) is None: text_reasons.append(f"{kn} is still open"); unresolved.append(kn)
-                    else: _chk(repo, res, f"{kn} (#{res})")
-            for m in _BARE_REF_RE.finditer(masked): _chk(repo, int(m.group(1)), f"{repo}#{m.group(1)}")
+        for tr, tn, lbl in text_blocker_refs(repo, body, repo_key=_s(rcfg.get("key")), key_map=key_map):
+            if tr is None or tn is None: text_reasons.append(f"{lbl} is still open"); unresolved.append(lbl)
+            elif (tr, tn) not in closed_tickets and (tr, tn) not in closed_prs and known_refs.get((tr, tn)) not in ("closed", "merged"):
+                text_reasons.append(f"{lbl} is still open"); text_open.append((tr, tn))
         if approval := _approval_reason(body, rec.get("comments") or ()): return approval, "approval_required", None
 
     stack, all_open = None, list(dict.fromkeys(open_blockers + text_open))
