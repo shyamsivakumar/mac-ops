@@ -971,9 +971,18 @@ def stage_bin_release(home: Path, items: list[tuple[Path, bytes, int]]) -> Path:
         os.rename(stage, release); return release
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True); raise
-def legacy_bin_readers(home: Path, migrated_at: float) -> list[int]:
+def legacy_bin_readers(
+    home: Path,
+    migrated_at: float,
+    managed_names: set[str] | frozenset[str] | tuple[str, ...] | None = None,
+) -> list[int]:
     if home.resolve() != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
         return []
+    names: list[str] = []
+    if managed_names is not None:
+        names = sorted({n for n in managed_names if n})
+        if not names:
+            return []
     try:
         res = subprocess.run(["ps", "-eo", "pid=,lstart=,args="], capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -981,13 +990,18 @@ def legacy_bin_readers(home: Path, migrated_at: float) -> list[int]:
     if res.returncode != 0:
         raise RuntimeError(f"Cannot check running ~/.local/bin readers via ps: {(res.stderr or res.stdout).strip()}")
     prefix, raw_prefix = str((home / ".local/bin").resolve()) + "/", str(home / ".local/bin") + "/"
+    pat = (
+        re.compile(rf"(?:{re.escape(prefix)}|{re.escape(raw_prefix)})(?:{'|'.join(re.escape(n) for n in names)})(?=$|[\s\"'`;|&)])")
+        if managed_names is not None
+        else None
+    )
     cutoff, pids, me = int(migrated_at) + 1, [], os.getpid()
     for line in res.stdout.splitlines():
         parts = line.split(None, 6)
         if len(parts) < 7 or not parts[0].isdigit():
             continue
         pid, args = int(parts[0]), parts[6]
-        if pid == me or (prefix not in args and raw_prefix not in args):
+        if pid == me or (not pat.search(args) if pat is not None else (prefix not in args and raw_prefix not in args)):
             continue
         try:
             started = time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y"))
@@ -1050,7 +1064,12 @@ def install_bin_atomic(home: Path, bin_wanted: list[tuple[Path, bytes, int]], ba
             migrated_at = float(saved_marker[0].decode().strip())
         except ValueError:
             migrated_at = time.time()
-        if active := legacy_bin_readers(home, migrated_at):
+        managed = {str(t.relative_to(home / ".local/bin")) for t, _, _ in bin_wanted}
+        if prev_dir is not None and prev_dir.is_dir():
+            for prev_file in prev_dir.rglob("*"):
+                if prev_file.is_file() and not prev_file.is_symlink():
+                    managed.add(str(prev_file.relative_to(prev_dir)))
+        if active := legacy_bin_readers(home, migrated_at, managed):
             raise RuntimeError(f"Waiting for legacy ~/.local/bin readers to exit before switching revision: {active}")
     release = stage_bin_release(home, bin_wanted)
     state[1].append(release)
