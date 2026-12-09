@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Merge-candidate verification gate: test PR head merged onto base in a detached worktree (A++ S9)."""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_REF_RE = re.compile(r"^[A-Za-z0-9._/@-]+$")
+
+
+def build_main_checked_event(
+    repo: str,
+    pr: int,
+    head: str,
+    base: str,
+    *,
+    ok: bool,
+    detail: str = "",
+    merge_commit: str | None = None,
+    dry_run: bool = False,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    """Build a canonical main_checked journal/CLI event payload."""
+    state = "green" if ok else "red"
+    eff_ts = float(ts) if ts is not None else time.time()
+    data: dict[str, Any] = {
+        "base": base,
+        "state": state,
+        "ok": bool(ok),
+    }
+    if detail:
+        data["detail"] = detail
+    if merge_commit:
+        data["merge_commit"] = merge_commit
+    if dry_run:
+        data["dry_run"] = True
+    return {
+        "v": 1,
+        "ts": eff_ts,
+        "event": "main_checked",
+        "actor": "merge_candidate",
+        "repo": repo,
+        "pr": pr,
+        "head": head,
+        "base": base,
+        "state": state,
+        "ok": bool(ok),
+        "data": data,
+    }
+
+
+def _run_git(repo_dir: Path, args: Sequence[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd or repo_dir), *[str(a) for a in args]],
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+
+
+def resolve_base_ref(repo_dir: Path, base: str) -> str | None:
+    """Resolve origin/<base> or local <base> ref in repo_dir, or None if missing."""
+    if not base or base.startswith("-") or not _REF_RE.fullmatch(base):
+        return None
+    candidates = (base,) if base.startswith(("origin/", "refs/")) else (f"origin/{base}", f"refs/heads/{base}", base)
+    for cand in candidates:
+        proc = _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"])
+        if proc.returncode == 0:
+            return cand
+    return None
+
+
+def _parse_replay_cmd(replay_cmd: Sequence[str] | str | None) -> list[str]:
+    if replay_cmd is None:
+        return [sys.executable, "scripts/replay_gate", "--repeat-check", "--props"]
+    if isinstance(replay_cmd, str):
+        parts = shlex.split(replay_cmd)
+        if not parts:
+            raise ValueError("empty --replay-cmd")
+        return parts
+    parts = [str(x) for x in replay_cmd if str(x)]
+    if not parts:
+        raise ValueError("empty --replay-cmd")
+    return parts
+
+
+def check_merge_candidate(
+    repo_dir: Path,
+    repo: str,
+    pr: int,
+    head: str,
+    *,
+    base: str = "main",
+    dry_run: bool = False,
+    replay_cmd: Sequence[str] | str | None = None,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    """Test merging `head` onto `base` in a temporary detached worktree and run replay_gate."""
+    if not _REPO_RE.fullmatch(repo):
+        raise ValueError(f"invalid repo: {repo!r}")
+    if not isinstance(pr, int) or isinstance(pr, bool) or pr <= 0:
+        raise ValueError(f"invalid pr: {pr!r}")
+    if not head or head.startswith("-") or not _REF_RE.fullmatch(head):
+        raise ValueError(f"invalid head: {head!r}")
+    if not base or base.startswith("-") or not _REF_RE.fullmatch(base):
+        raise ValueError(f"invalid base: {base!r}")
+
+    cmd = _parse_replay_cmd(replay_cmd)
+    if dry_run:
+        return build_main_checked_event(
+            repo, pr, head, base, ok=True, detail="dry_run", dry_run=True, ts=ts
+        )
+
+    base_ref = resolve_base_ref(repo_dir, base)
+    if base_ref is None:
+        return build_main_checked_event(
+            repo, pr, head, base, ok=False, detail=f"base_ref_not_found:{base}", ts=ts
+        )
+
+    head_chk = _run_git(repo_dir, ["rev-parse", "--verify", "--quiet", f"{head}^{{commit}}"])
+    if head_chk.returncode != 0:
+        return build_main_checked_event(
+            repo, pr, head, base, ok=False, detail=f"head_not_found:{head}", ts=ts
+        )
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="merge-candidate-"))
+    wt_dir = tmp_dir / "wt"
+    worktree_added = False
+    try:
+        add_proc = _run_git(repo_dir, ["worktree", "add", "--detach", str(wt_dir), base_ref])
+        if add_proc.returncode != 0:
+            detail = (add_proc.stderr or add_proc.stdout or "worktree_add_failed").strip()
+            return build_main_checked_event(repo, pr, head, base, ok=False, detail=detail[:300], ts=ts)
+        worktree_added = True
+
+        merge_proc = _run_git(
+            repo_dir,
+            ["-c", "user.name=Merge Candidate", "-c", "user.email=merge-candidate@local", "merge", "--no-edit", head],
+            cwd=wt_dir,
+        )
+        if merge_proc.returncode != 0:
+            _run_git(repo_dir, ["merge", "--abort"], cwd=wt_dir)
+            detail = (merge_proc.stderr or merge_proc.stdout or "merge_conflict").strip()
+            return build_main_checked_event(repo, pr, head, base, ok=False, detail=f"merge_conflict:{detail[:240]}", ts=ts)
+
+        rev_proc = _run_git(repo_dir, ["rev-parse", "HEAD"], cwd=wt_dir)
+        merge_commit = rev_proc.stdout.strip() if rev_proc.returncode == 0 else None
+
+        run_proc = subprocess.run(cmd, cwd=str(wt_dir), capture_output=True, text=True, shell=False)
+        if run_proc.returncode != 0:
+            detail = (run_proc.stderr or run_proc.stdout or f"replay_failed_exit_{run_proc.returncode}").strip()
+            return build_main_checked_event(
+                repo, pr, head, base, ok=False, detail=detail[:300], merge_commit=merge_commit, ts=ts
+            )
+        return build_main_checked_event(
+            repo, pr, head, base, ok=True, detail="replay_ok", merge_commit=merge_commit, ts=ts
+        )
+    finally:
+        if worktree_added:
+            _run_git(repo_dir, ["worktree", "remove", "--force", str(wt_dir)])
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _run_git(repo_dir, ["worktree", "prune"])
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify PR merge candidate against base branch in a detached worktree.")
+    parser.add_argument("--repo", required=True, help="Repository slug (<owner>/<repo>).")
+    parser.add_argument("--pr", required=True, type=int, help="Pull request number.")
+    parser.add_argument("--head", required=True, help="Candidate PR head SHA or ref.")
+    parser.add_argument("--base", default="main", help="Base branch name (default: main).")
+    parser.add_argument("--repo-dir", default=str(ROOT), help="Local git repository path (default: workspace root).")
+    parser.add_argument("--replay-cmd", default=None, help="Override replay check command.")
+    parser.add_argument("--dry-run", action="store_true", help="Validate args and emit green dry-run payload without git/replay.")
+    parser.add_argument("--json", action="store_true", dest="json_out", help="Output JSON object.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        res = check_merge_candidate(
+            Path(args.repo_dir).resolve(),
+            args.repo,
+            args.pr,
+            args.head,
+            base=args.base,
+            dry_run=args.dry_run,
+            replay_cmd=args.replay_cmd,
+        )
+    except ValueError as exc:
+        print(f"merge_candidate: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(res, sort_keys=True))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

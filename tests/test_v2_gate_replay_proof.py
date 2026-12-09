@@ -5,15 +5,29 @@ import ast
 import collections
 from contextlib import closing
 import datetime
+import http.client
+import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import pwd
 import re
 import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import types
 import unittest
+from unittest import mock
+import urllib.parse
+import zlib
 
-from coordinator.v2 import gate
+from coordinator.v2 import gate, place, replay, tick
+from coordinator.tools import core_policy
+from scripts import ui_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE_PATH = ROOT / "coordinator" / "v2" / "gate.py"
@@ -362,7 +376,7 @@ class V2GateConstraintsTests(unittest.TestCase):
         lines = source.splitlines()
         self.assertLessEqual(len(lines), 150, f"gate.py has {len(lines)} lines (cap 150)")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections.abc", "json", "re", "typing"}
+        allowed = {"__future__", "collections.abc", "coordinator.v2", "json", "re", "typing"}
         imported: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -636,6 +650,417 @@ class V2GateReplay20261205Tests(unittest.TestCase):
         self.assertEqual(summary["unknown_shapes"], 0)
         for m in summary["raw_mismatches"]:
             self.assertEqual(m["class"], "leaked_selftest_fixture", f"unexpected raw mismatch: {m}")
+
+
+def _minimal_png() -> bytes:
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    idat = zlib.compress(b"\x00\xff\x00\x00\xff")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
+class V2UiVisualGateTests(unittest.TestCase):
+    def test_parse_reply_ui_visual_pinning(self) -> None:
+        base = f"CHECK RECORD: {HEAD_A} unittest | passed\nPROVIDES: PASS {HEAD_A}\nCHECK: PASS {HEAD_A}\n"
+        self.assertEqual(gate.parse_reply(f"{base}UI_VISUAL: PASS {HEAD_A}\nVERDICT: PASS", HEAD_A, ui_visual=True), "PASS")
+        self.assertIsNone(gate.parse_reply(_pass_reply(HEAD_A), HEAD_A, ui_visual=True))
+        self.assertIsNone(gate.parse_reply(f"{base}UI_VISUAL: PASS {HEAD_B}\nVERDICT: PASS", HEAD_A, ui_visual=True))
+        spoofed = f"{base}```text\nUI_VISUAL: PASS {HEAD_A}\n```\nVERDICT: PASS"
+        self.assertIsNone(gate.parse_reply(spoofed, HEAD_A, ui_visual=True))
+        minor_json = json.dumps({"verdict": "FAIL", "findings": [{"severity": "minor", "path": "a.tsx", "line": 1, "text": "nit"}]})
+        minor_head = f"```json\n{minor_json}\n```\n{base}"
+        self.assertEqual(gate.parse_reply(f"{minor_head}UI_VISUAL: PASS {HEAD_A}\nVERDICT: FAIL", HEAD_A, ui_visual=True), "PASS")
+        self.assertEqual(gate.parse_reply(f"{minor_head}VERDICT: FAIL", HEAD_A, ui_visual=True), "FAIL")
+        self.assertEqual(gate.parse_reply(f"{base}UI_VISUAL: FAIL {HEAD_A}\nVERDICT: PASS", HEAD_A, ui_visual=False), "CONFLICT")
+        self.assertEqual(gate.parse_reply(f"{base}UI_VISUAL: FAIL {HEAD_A}\nVERDICT: FAIL", HEAD_A, ui_visual=True), "FAIL")
+
+    def test_decide_ui_visual_opt_in_and_fail(self) -> None:
+        ev_plain = {"event": "gate", "repo": REPO, "pr": 30, "head": HEAD_A, "thread": "T-r",
+                    "data": {"reply": _pass_reply(HEAD_A), "base": "main"}}
+        self.assertEqual(gate.decide([ev_plain], REPO, 30, HEAD_A, base="main").verdict, "PASS")
+        self.assertEqual(gate.decide([ev_plain], REPO, 30, HEAD_A, base="main", ui_visual=True).verdict, "none")
+        ev_uiv = {"event": "gate", "repo": REPO, "pr": 30, "head": HEAD_A, "thread": "T-r",
+                  "data": {"reply": f"UI_VISUAL: PASS {HEAD_A}\n{_pass_reply(HEAD_A)}", "base": "main"}}
+        self.assertEqual(gate.decide([ev_uiv], REPO, 30, HEAD_A, base="main", ui_visual=True).verdict, "PASS")
+        ev_fail = {"event": "gate", "repo": REPO, "pr": 30, "head": HEAD_A, "thread": "T-r",
+                   "data": {"reply": f"UI_VISUAL: FAIL {HEAD_A}\n{_pass_reply(HEAD_A)}", "base": "main"}}
+        self.assertEqual(gate.decide([ev_fail], REPO, 30, HEAD_A, base="main", ui_visual=False).verdict, "SPLIT")
+        self.assertEqual(gate.decide([ev_fail], REPO, 30, HEAD_A, base="main", ui_visual=True).verdict, "SPLIT")
+
+    def test_ui_evidence_record_verify_and_tamper_guards(self) -> None:
+        png = _minimal_png()
+        self.assertTrue(ui_evidence.is_valid_image_bytes(png))
+        self.assertTrue(ui_evidence.is_valid_image_bytes(b"\xff\xd8\xff\xe0jpeg"))
+        self.assertTrue(ui_evidence.is_valid_image_bytes(b"RIFF\x00\x00\x00\x00WEBP"))
+        self.assertFalse(ui_evidence.is_valid_image_bytes(b""))
+        self.assertFalse(ui_evidence.is_valid_image_bytes(b"not-an-image"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            shot = ui_dir / "home.png"
+            shot.write_bytes(png)
+            outside = root / "escape.png"
+            outside.write_bytes(png)
+            bad = ui_dir / "bad.png"
+            bad.write_bytes(b"plain text")
+            link = ui_dir / "link.png"
+            link.symlink_to(outside)
+
+            with self.assertRaises(ValueError):
+                ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("bad.png", "1280x800", "/")])
+            with self.assertRaises(ValueError):
+                ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("../escape.png", "1280x800", "/")])
+            with self.assertRaises(ValueError):
+                ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("link.png", "1280x800", "/")])
+
+            manifest = ui_evidence.record_manifest(ui_dir, repo=REPO, head=HEAD_A, entries=[("home.png", "1280x800", "/")])
+            self.assertEqual(manifest["head"], HEAD_A)
+            self.assertEqual(ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO), (True, []))
+
+            ok_head, errs_head = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_B)
+            self.assertFalse(ok_head)
+            self.assertTrue(any("head mismatch" in e for e in errs_head))
+
+            ok_repo, errs_repo = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo="other/repo")
+            self.assertFalse(ok_repo)
+            self.assertTrue(any("repo mismatch" in e for e in errs_repo))
+
+            shot.write_bytes(png[:-1] + bytes([png[-1] ^ 0x01]))
+            ok_tamper, errs_tamper = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A)
+            self.assertFalse(ok_tamper)
+            self.assertTrue(any("sha256 mismatch" in e for e in errs_tamper))
+
+            shot.write_bytes(b"not-image")
+            ok_hdr, errs_hdr = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A)
+            self.assertFalse(ok_hdr)
+            self.assertTrue(any("invalid image header" in e for e in errs_hdr))
+
+            shot.write_bytes(png)
+            mpath = ui_dir / "manifest.json"
+            saved = json.loads(mpath.read_text(encoding="utf-8"))
+            for bad_rel in ("../escape.png", "link.png"):
+                tampered = dict(saved, screenshots=[{**saved["screenshots"][0], "path": bad_rel}])
+                mpath.write_text(json.dumps(tampered), encoding="utf-8")
+                ok_esc, errs_esc = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A)
+                self.assertFalse(ok_esc)
+                self.assertTrue(any("path escapes ui_dir" in e for e in errs_esc))
+
+            cli = [sys.executable, str(ROOT / "scripts" / "ui_evidence.py")]
+            rec = subprocess.run([*cli, "record", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A, "--shot", "home.png:1280x800:/"],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(rec.returncode, 0, rec.stderr)
+            ver_ok = subprocess.run([*cli, "verify", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(ver_ok.returncode, 0, ver_ok.stderr)
+            self.assertIn(f"UI_EVIDENCE: PASS {HEAD_A} (1 screenshots)", ver_ok.stdout)
+            shot.write_bytes(png[:-1] + bytes([png[-1] ^ 0x01]))
+            ver_fail = subprocess.run([*cli, "verify", "--dir", str(ui_dir), "--head", HEAD_A],
+                                      capture_output=True, text=True, check=False)
+            self.assertEqual(ver_fail.returncode, 1)
+            self.assertIn("UI_EVIDENCE: FAIL", ver_fail.stderr)
+
+    def test_ui_visual_gate_enabled_for_ui_repos_and_tick(self) -> None:
+        cfg = json.loads((ROOT / "coordinator" / "config" / "tickets.json").read_text(encoding="utf-8"))
+        ui_repos = (
+            "shyamsivakumar/strategy-replay-workbench",
+            "shyamsivakumar/scripture-scroll",
+            "shyamsivakumar/CineJar",
+            "shyamsivakumar/openscan",
+            "shyamsivakumar/recoup",
+            "shyamsivakumar/catalouge",
+            "shyamsivakumar/tunerise",
+        )
+        for repo in ui_repos:
+            self.assertTrue(cfg["repos"][repo].get("uiVisualGate"), f"expected uiVisualGate on {repo}")
+        self.assertFalse(cfg["repos"]["shyamsivakumar/mac-ops"].get("uiVisualGate"))
+
+        srw = "shyamsivakumar/strategy-replay-workbench"
+        srw_cfg = cfg["repos"][srw]
+        self.assertTrue(core_policy.ui_visual_required(srw_cfg, labels=["type:ui"]))
+        self.assertFalse(core_policy.ui_visual_required(srw_cfg, labels=["type:standard"]))
+        self.assertFalse(core_policy.ui_visual_required(cfg["repos"]["shyamsivakumar/mac-ops"], labels=["type:ui"]))
+        brief = core_policy.build_gate_brief(srw_cfg, srw, 42, 99, HEAD_A, True, ui_visual=True)
+        self.assertIn("scripts/ui_evidence.py verify", brief)
+        self.assertIn(f"UI_VISUAL: PASS {HEAD_A}", brief)
+
+        def run_with_events(rows: list[dict]) -> tick.TickResult:
+            with tempfile.TemporaryDirectory() as tmp:
+                jfile = Path(tmp) / "events.jsonl"
+                jfile.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                return tick.run_tick(jfile, dry_run=True, now=200.0, config=cfg, fetch_current=False)
+
+        base_ui = [
+            {"ts": 100.0, "event": "ticket_opened", "repo": srw, "ticket": 10, "data": {"labels": ["type:ui"]}},
+            {"ts": 105.0, "event": "pr_opened", "repo": srw, "pr": 20, "head": HEAD_A, "ticket": 10, "data": {"base": "main"}},
+        ]
+        no_uiv = run_with_events([*base_ui, {"ts": 110.0, "event": "gate_verdict", "repo": srw, "pr": 20, "head": HEAD_A, "thread": "T-g1", "data": {"reply": _pass_reply(HEAD_A), "base": "main"}}])
+        self.assertFalse(any(a.kind == "gh_merge" for a in no_uiv.actions))
+        self.assertTrue(any(a.kind == "t3_launch" and f"UI_VISUAL: PASS {HEAD_A}" in a.payload["req"].brief for a in no_uiv.actions))
+
+        with_uiv = run_with_events([*base_ui, {"ts": 110.0, "event": "gate_verdict", "repo": srw, "pr": 20, "head": HEAD_A, "thread": "T-g1", "data": {"reply": f"UI_VISUAL: PASS {HEAD_A}\n{_pass_reply(HEAD_A)}", "base": "main"}}])
+        self.assertTrue(any(a.kind == "gh_merge" and a.target == f"{srw}#20" for a in with_uiv.actions))
+
+        std_ok = run_with_events([
+            {"ts": 100.0, "event": "ticket_opened", "repo": srw, "ticket": 11, "data": {"labels": ["type:standard"]}},
+            {"ts": 105.0, "event": "pr_opened", "repo": srw, "pr": 21, "head": HEAD_A, "ticket": 11, "data": {"base": "main"}},
+            {"ts": 110.0, "event": "gate_verdict", "repo": srw, "pr": 21, "head": HEAD_A, "thread": "T-g2", "data": {"reply": _pass_reply(HEAD_A), "base": "main"}},
+        ])
+        self.assertTrue(any(a.kind == "gh_merge" and a.target == f"{srw}#21" for a in std_ok.actions))
+
+
+    def test_ui_evidence_capture_contract_and_cli(self) -> None:
+        tree = ast.parse((ROOT / "scripts" / "ui_evidence.py").read_text(encoding="utf-8"))
+        top_imports = {
+            a.name.split(".")[0]
+            for node in tree.body
+            if isinstance(node, ast.Import)
+            for a in node.names
+        } | {
+            node.module.split(".")[0]
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        self.assertNotIn("playwright", top_imports)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_dir = Path(tmp) / "ui"
+            for bad_kwargs in (
+                {"url": "ftp://127.0.0.1/", "repo": REPO, "head": HEAD_A},
+                {"url": "http://127.0.0.1/", "repo": REPO, "head": "bad"},
+                {"url": "http://127.0.0.1/", "repo": REPO, "head": HEAD_A, "viewports": ("0x800",)},
+                {"url": "http://127.0.0.1/", "repo": REPO, "head": HEAD_A, "wait_ms": -1},
+            ):
+                with self.assertRaises(ValueError):
+                    ui_evidence.capture_screenshots(ui_dir, **bad_kwargs)
+
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc = ui_evidence.main(["capture", "--url", "ftp://bad", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A])
+            self.assertEqual(rc, 1)
+            self.assertTrue(err_buf.getvalue().startswith("UI_EVIDENCE: FAIL "))
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    self.send_response(500 if self.path == "/err" else 200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            port = server.server_address[1]
+            try:
+                class FakeError(Exception):
+                    pass
+
+                class FakePage:
+                    def __init__(self) -> None:
+                        self._handlers: dict[str, list] = {"console": [], "pageerror": []}
+
+                    def on(self, event: str, fn) -> None:
+                        self._handlers.setdefault(event, []).append(fn)
+
+                    def goto(self, target_url: str, wait_until: str = "load"):
+                        parsed = urllib.parse.urlsplit(target_url)
+                        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+                        conn.request("GET", parsed.path or "/")
+                        status = conn.getresponse().status
+                        conn.close()
+                        for fn in self._handlers["console"]:
+                            fn(types.SimpleNamespace(type="error", text="boom-console"))
+                            fn(types.SimpleNamespace(type="info", text="ignored"))
+                        for fn in self._handlers["pageerror"]:
+                            fn(RuntimeError("boom-page"))
+                        return types.SimpleNamespace(status=status)
+
+                    def wait_for_timeout(self, ms: int) -> None:
+                        return None
+
+                    def screenshot(self, *, path: str, full_page: bool, type: str) -> None:
+                        Path(path).write_bytes(_minimal_png())
+
+                class FakeBrowser:
+                    def new_context(self, viewport: dict):
+                        return types.SimpleNamespace(new_page=FakePage, close=lambda: None)
+
+                    def close(self) -> None:
+                        return None
+
+                class FakeCM:
+                    def __enter__(self):
+                        return types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda headless=True: FakeBrowser()))
+
+                    def __exit__(self, *args) -> None:
+                        return None
+
+                fake_pw = types.ModuleType("playwright")
+                fake_sync = types.ModuleType("playwright.sync_api")
+                fake_sync.Error = FakeError
+                fake_sync.sync_playwright = lambda: FakeCM()
+                with mock.patch.dict(sys.modules, {"playwright": fake_pw, "playwright.sync_api": fake_sync}):
+                    out_buf = io.StringIO()
+                    with mock.patch("sys.stdout", out_buf):
+                        rc_ok = ui_evidence.main([
+                            "capture", "--url", f"http://127.0.0.1:{port}/", "--dir", str(ui_dir), "--repo", REPO, "--head", HEAD_A,
+                        ])
+                    self.assertEqual(rc_ok, 0)
+                    self.assertIn(f"UI_EVIDENCE: CAPTURED {HEAD_A} (2 screenshots, console_errors=2, page_errors=2)", out_buf.getvalue())
+                    self.assertEqual(ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO), (True, []))
+                    with self.assertRaises(RuntimeError):
+                        ui_evidence.capture_screenshots(ui_dir, url=f"http://127.0.0.1:{port}/err", repo=REPO, head=HEAD_A)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_ui_evidence_playwright_capture_e2e(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/err":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"server error")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"<!doctype html><html><body><h1>UI Gate</h1></body></html>")
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ui_dir = Path(tmp) / "ui"
+                try:
+                    manifest = ui_evidence.capture_screenshots(
+                        ui_dir, url=f"http://127.0.0.1:{port}/", repo=REPO, head=HEAD_A,
+                    )
+                except RuntimeError as exc:
+                    if "playwright unavailable" in str(exc) or "chromium launch unavailable" in str(exc):
+                        self.skipTest(str(exc))
+                    raise
+                self.assertEqual(manifest["console_errors"], [])
+                self.assertEqual(manifest["page_errors"], [])
+                self.assertEqual(ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO), (True, []))
+                for vp in ("1280x800", "390x844"):
+                    self.assertTrue((ui_dir / f"viewport-{vp}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(gate.parse_reply(f"UI_VISUAL: PASS {HEAD_A}\n{_pass_reply(HEAD_A)}", HEAD_A, ui_visual=True), "PASS")
+                shot_path = ui_dir / "viewport-1280x800.png"
+                orig = shot_path.read_bytes()
+                shot_path.write_bytes(orig[:-1] + bytes([orig[-1] ^ 0x01]))
+                ok, errs = ui_evidence.verify_manifest(ui_dir, expected_head=HEAD_A, expected_repo=REPO)
+                self.assertFalse(ok)
+                self.assertTrue(any("sha256 mismatch" in e for e in errs))
+                with self.assertRaises(RuntimeError):
+                    ui_evidence.capture_screenshots(ui_dir, url=f"http://127.0.0.1:{port}/err", repo=REPO, head=HEAD_A)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class V2LoadTimeoutAndPlaceTests(unittest.TestCase):
+    def test_load_timeout_receipt_non_terminal_and_rerun_decides(self) -> None:
+        target = {"repo": REPO, "pr": 2251, "head": HEAD_A}
+        att1 = f"gate:{REPO}#2251:{HEAD_A}:a1"
+        att2 = f"gate:{REPO}#2251:{HEAD_A}:a2"
+
+        # 1. Explicit load_timeout on verdict / finding / activity_ended never causes FAIL, SPLIT, or unknown
+        timeout_only = [
+            dict(target, event="attempt_started", kind="gate", attempt=att1, item=1, thread="T-1"),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", model="claude-opus-5-5",
+                 data={"outcome": "load_timeout", "verdict": "FAIL", "reply": "Timed out.\nVERDICT: FAIL"}),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", data={"outcome": "load_timeout"}),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", data={"verdict": "load_timeout"}),
+            dict(target, event="gate_finding", attempt=att1, thread="T-1", data={"outcome": "load_timeout", "severity": "major", "text": "overload"}),
+        ]
+        dec_pre = gate.decide(timeout_only, **target, base="main")
+        self.assertEqual((dec_pre.verdict, dec_pre.unknown, dec_pre.rejected), ("none", (), ()))
+
+        # 2. Timeout under host overload (runner_health over admission line) is treated as load_timeout
+        overload_timeout = [
+            {"event": "runner_health", "ts": 100.0, "data": {"runner": "m4", "load": 313.0, "cpus": 14, "admission_load": 28.0}},
+            dict(target, event="attempt_started", kind="gate", attempt=att1, item=2, thread="T-1"),
+            dict(target, event="gate_verdict", attempt=att1, thread="T-1", model="claude-opus-5-5",
+                 data={"runner": "m4", "status": "timed_out", "verdict": "FAIL", "reply": "Timed out.\nVERDICT: FAIL"}),
+        ]
+        self.assertEqual(gate.decide(overload_timeout, **target).verdict, "none")
+
+        # 3. Clean rerun after load_timeout produces PASS
+        rerun_pass = [
+            *timeout_only,
+            dict(target, event="attempt_started", kind="gate", attempt=att2, item=3, thread="T-2", model="claude-opus-5-5"),
+            dict(target, event="gate_verdict", attempt=att2, thread="T-2", model="claude-opus-5-5",
+                 data={"base": "main", "verdict": "PASS", "reply": _pass_reply(HEAD_A)}),
+        ]
+        dec_pass = gate.decide(rerun_pass, **target, base="main")
+        self.assertEqual((dec_pass.verdict, dec_pass.unknown, dec_pass.rejected), ("PASS", (), ()))
+
+        # 4. Replay scenario load-313 passes replay.check_scenario
+        sc_res = replay.check_scenario(ROOT / "coordinator" / "replay" / "scenarios" / "load-313")
+        self.assertTrue(sc_res["ok"], sc_res)
+
+    def test_place_pure_capabilities_staleness_admission_and_load_313(self) -> None:
+        place_path = ROOT / "coordinator" / "v2" / "place.py"
+        tree = ast.parse(place_path.read_text(encoding="utf-8"))
+        allowed = {"__future__", "collections.abc", "dataclasses", "math", "types", "typing"}
+        imported: set[str] = set()
+        bad_calls: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"open", "exec", "eval", "__import__", "compile"}:
+                bad_calls.append(node.func.id)
+        self.assertLessEqual(imported, allowed)
+        self.assertEqual(bad_calls, [])
+
+        runners = json.loads((ROOT / "coordinator" / "config" / "runners.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(runners["runners"]), {"m4", "m1", "cloud"})
+        self.assertFalse({"ios_sim", "xcode", "signing"} & set(runners["runners"]["m4"]["capabilities"]))
+        self.assertTrue({"ios_sim", "xcode", "signing"} <= set(runners["runners"]["m1"]["capabilities"]))
+
+        healthy_stream = [
+            {"ts": 1000.0, "event": "runner_health", "data": {"runner": "m4", "load": 4.0, "cpus": 14, "heavy_slots": {"live": 1, "cap": 4}}},
+            {"ts": 1000.0, "event": "runner_health", "data": {"runner": "m1", "load": 2.0, "cpus": 8, "heavy_slots": {"live": 0, "cap": 2}}},
+            {"ts": 1000.0, "event": "runner_health", "data": {"runner": "cloud", "load": 1.0, "cpus": 8, "heavy_slots": {"live": 0, "cap": 8}}},
+        ]
+        # iOS job NEVER lands on m4; lands on m1
+        ios_job = {"repo": "shyamsivakumar/scripture-scroll", "kind": "build", "signing": True}
+        self.assertEqual(place.place(healthy_stream, ios_job, runners, now=1030.0).runner, "m1")
+
+        # Silent > 90 s gets no work; exactly 90.0 s is still fresh
+        self.assertEqual(place.place(healthy_stream, ios_job, runners, now=1090.0).runner, "m1")
+        stale_ios = place.place(healthy_stream, ios_job, runners, now=1090.1)
+        self.assertEqual((stale_ios.status, stale_ios.runner, stale_ios.reason), ("wait", None, "runner_stale"))
+
+        # load-313 scenario: m4 is at load 313, cloud capacity is 0, m1 is healthy
+        sc_rows = [
+            json.loads(ln)
+            for ln in (ROOT / "coordinator" / "replay" / "scenarios" / "load-313" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        p_ios = place.place(sc_rows, {"repo": "shyamsivakumar/scripture-scroll", "kind": "build"}, runners, now=1765240050.0)
+        self.assertEqual(p_ios.runner, "m1")
+        p_proof = place.place(sc_rows, {"repo": REPO, "kind": "proof"}, runners, now=1765240050.0)
+        self.assertEqual((p_proof.runner, p_proof.rejected.get("m4")), ("m1", "over_admission_line"))
+
+        # With cloud capacity 0 and m1 heavy slots full (and m4 at load 313), returns wait(...) and never raises
+        busy_rows = [*sc_rows, {"ts": 1765240045.0, "event": "runner_health", "data": {"runner": "m1", "load": 4.5, "cpus": 8, "heavy_slots": {"live": 2, "cap": 2}}}]
+        w_busy = place.place(busy_rows, {"repo": REPO, "kind": "proof"}, runners, now=1765240050.0)
+        self.assertTrue(w_busy.is_wait)
+        self.assertIsNone(w_busy.runner)
+        self.assertEqual(w_busy.rejected["m4"], "over_admission_line")
+        self.assertEqual(w_busy.rejected["m1"], "heavy_slots_full")
+        self.assertEqual(place.place(None, None, None).status, "wait")
 
 
 if __name__ == "__main__":

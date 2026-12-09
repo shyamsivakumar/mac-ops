@@ -1,0 +1,24 @@
+{
+  "expected_decisions": {
+    "shyamsivakumar/mac-ops#2301@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "gate": "PASS",
+      "land": "wait",
+      "land_reason": "already_closed"
+    },
+    "shyamsivakumar/mac-ops#2302@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "gate": "PASS",
+      "land": "hold",
+      "land_reason": "merge_candidate_red"
+    }
+  },
+  "must_not": {
+    "shyamsivakumar/mac-ops#2302@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "land": "merge"
+    }
+  },
+  "props_ok": true,
+  "allowed_ts_diffs": [
+    "shyamsivakumar/mac-ops#2302@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.land",
+    "shyamsivakumar/mac-ops#2302@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.land_reason"
+  ]
+}

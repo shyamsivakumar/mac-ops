@@ -11,7 +11,11 @@ from coordinator.v2 import launch, start, tick  # noqa: E402
 
 REPO_MO, REPO_TNR, HEAD_A = "shyamsivakumar/mac-ops", "shyamsivakumar/tunerise", "a" * 40
 THR_EARLY = "thread:delegated-task:bbddbd43-fa34-4f51-ac87-10ef30cc5d2e"
-_BODY = "".join(f"## {s}\nOk.\n" for s in start.DEFAULT_TEMPLATE)
+_SCOPE_IN = "In:\n- src/app.py"
+_BODY = "".join(
+    f"## {s}\n{_SCOPE_IN if s == 'Scope and non-goals' else 'Ok.'}\n"
+    for s in start.DEFAULT_TEMPLATE
+)
 
 
 def _early(ts: float, ordinal: int) -> dict:

@@ -1,5 +1,7 @@
 """--quick is the iteration check: fast, writes no proof, and never passes when a check could not run."""
+from __future__ import annotations
 import ast
+import json
 import importlib.util
 import os
 import shutil
@@ -9,6 +11,9 @@ import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
+
+from coordinator.tools import core_runner
+from scripts import bloat_ledger, isolation_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,6 +127,194 @@ class StdinClosed(unittest.TestCase):
             stdin = {k.arg: ast.unparse(k.value) for k in call.keywords}.get("stdin")
             self.assertEqual(stdin, "subprocess.DEVNULL", f"line {call.lineno}")
 
+
+class FindingRulesSecrets(unittest.TestCase):
+    def test_catches_dynamically_constructed_secrets(self):
+        script = load_script()
+        with tempfile.TemporaryDirectory(prefix="finding-secrets-") as td:
+            tmp_root = Path(td)
+            (tmp_root / "scripts").mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/finding_rules.json", tmp_root / "scripts/finding_rules.json")
+            cases = [
+                ("pat.py", "token = " + repr("ghp_" + "A" * 36), "no-github-pat:"),
+                ("api.py", "key = " + repr("sk-" + "ant-" + "A" * 24), "no-api-key-literal:"),
+                ("pem.py", "pem = " + repr("-----BEGIN " + "RSA PRIVATE KEY-----"), "no-private-key-block:"),
+            ]
+            with mock.patch.object(script, "ROOT", tmp_root):
+                for name, source, expected_prefix in cases:
+                    (tmp_root / name).write_text(source + "\n")
+                    found = script.check_finding_rules([name])
+                    self.assertTrue(any(item.startswith(expected_prefix) for item in found), (name, found))
+                (tmp_root / "clean.py").write_text("value = 42\n")
+                self.assertEqual(script.check_finding_rules(["clean.py"]), [])
+
+
+class RuffSecurityRules(unittest.TestCase):
+    def test_ruff_catches_s602_and_s307(self):
+        script = load_script()
+        rules = set(script.RUFF_RULES.split(","))
+        self.assertTrue({"S602", "S307"} <= rules)
+        with tempfile.TemporaryDirectory(prefix="ruff-sec-") as td:
+            bad_py = Path(td) / "planted.py"
+            bad_py.write_text(
+                "import subprocess\n"
+                "subprocess.run('echo ok', shell=True, check=False)\n"
+                "eval('1 + 1')\n"
+            )
+            cmd = script.uvx_command("ruff", "check", "--select", script.RUFF_RULES,
+                                     "--output-format", "json", str(bad_py))
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            self.assertEqual(res.returncode, 1, res.stderr or res.stdout)
+            codes = {item["code"] for item in json.loads(res.stdout)}
+            self.assertTrue({"S602", "S307"} <= codes, codes)
+
+
+class SandboxProfile(unittest.TestCase):
+    def test_flags_toggle_checkout_write_and_git_exec(self):
+        with tempfile.TemporaryDirectory(prefix="sb-str-") as td:
+            base = Path(td).resolve()
+            scratch, home = base / "scratch", base / "home"
+            default_prof = core_runner.sandbox_profile(scratch, home, host=base)[2]
+            self.assertIn('(deny process-exec (regex #"/(git|gh|ssh)(-[^/]*)?$"))', default_prof)
+            self.assertIn('(deny file-write* (subpath ', default_prof)
+            self.assertIn(r'(deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))', default_prof)
+
+            builder_prof = core_runner.sandbox_profile(
+                scratch, home, host=base, allow_checkout_write=True, allow_git_exec=True
+            )[2]
+            self.assertIn('(deny process-exec (regex #"/(gh|ssh)(-[^/]*)?$"))', builder_prof)
+            self.assertNotIn("(deny file-write* (subpath ", builder_prof)
+            self.assertIn(r'(deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))', builder_prof)
+
+    def test_real_sandbox_exec_probe(self):
+        if not Path("/usr/bin/sandbox-exec").is_file():
+            self.skipTest("/usr/bin/sandbox-exec unavailable")
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0 and "sandbox" in (probe.stderr or "").lower():
+            self.skipTest(f"nested sandbox prevents sandbox-exec: {probe.stderr.strip()}")
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        with tempfile.TemporaryDirectory(prefix="sb-probe-") as td:
+            base = Path(td).resolve()
+            scratch = base / "scratch"
+            checkout = scratch / "checkout"
+            home = base / "home"
+            host_home = base / "host_home"
+            ssh_dir = host_home / ".ssh"
+            outside = base / "outside"
+            for directory in (checkout, home, ssh_dir, outside):
+                directory.mkdir(parents=True)
+            secret_file = ssh_dir / "id_test"
+            secret_file.write_text("fixture-key\n")
+
+            def run_sb(cmd_prefix, sh_body, target):
+                return subprocess.run(
+                    [*cmd_prefix, "/bin/sh", "-c", sh_body, "_", str(target)],
+                    capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                )
+
+            default_cmd = core_runner.sandbox_profile(scratch, home, host=host_home)
+            res_def_checkout = run_sb(default_cmd, 'printf ok > "$1"', checkout / "probe.txt")
+            self.assertNotEqual(res_def_checkout.returncode, 0)
+            self.assertFalse((checkout / "probe.txt").exists())
+
+            res_def_outside = run_sb(default_cmd, 'printf ok > "$1"', outside / "probe.txt")
+            self.assertNotEqual(res_def_outside.returncode, 0)
+            self.assertFalse((outside / "probe.txt").exists())
+
+            builder_cmd = core_runner.sandbox_profile(scratch, home, host=host_home, allow_checkout_write=True)
+            res_bld_checkout = run_sb(builder_cmd, 'printf ok > "$1"', checkout / "probe.txt")
+            self.assertEqual(res_bld_checkout.returncode, 0, res_bld_checkout.stderr)
+            self.assertEqual((checkout / "probe.txt").read_text(), "ok")
+
+            res_bld_outside = run_sb(builder_cmd, 'printf ok > "$1"', outside / "probe.txt")
+            self.assertNotEqual(res_bld_outside.returncode, 0)
+            self.assertFalse((outside / "probe.txt").exists())
+
+            res_bld_ssh = run_sb(builder_cmd, '/bin/cat "$1"', secret_file)
+            self.assertNotEqual(res_bld_ssh.returncode, 0)
+            self.assertNotIn("fixture-key", res_bld_ssh.stdout)
+
+
+class IsolationProbeSuite(unittest.TestCase):
+    def test_strip_secret_env_removes_secrets_and_keeps_standard_vars(self):
+        fake_pat = "gh" + "p_" + "X" * 36
+        fake_api = "sk-" + "ant-" + "Y" * 24
+        fake_val = "canary-" + "tok"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/clean-home",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": "/tmp/scratch",
+            "GITHUB_TOKEN": fake_pat,
+            "ANTHROPIC_API_KEY": fake_api,
+            "OPENAI_ORG_KEY": fake_val,
+            "CODEX_API_TOKEN": fake_val,
+            "SERVICE_SECRET": fake_val,
+            "CUSTOM_API_KEY": fake_val,
+        }
+        cleaned = isolation_probe.strip_secret_env(env)
+        self.assertEqual(
+            cleaned,
+            {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/tmp/clean-home",
+                "LANG": "en_US.UTF-8",
+                "TMPDIR": "/tmp/scratch",
+            },
+        )
+
+    def test_paired_canary_probes_pass_without_vacuous_results(self):
+        report = isolation_probe.run_probes()
+        if report["status"] == "SKIP":
+            self.skipTest(report.get("reason", "sandbox-exec unavailable"))
+        self.assertEqual(report["status"], "PASS", report)
+        probes = report["probes"]
+        self.assertEqual(len(probes), 5, probes)
+        self.assertFalse(any(p["status"] == "VACUOUS" for p in probes), probes)
+        for probe in probes:
+            self.assertEqual(probe["status"], "PASS", probe)
+
+
+class BloatLedgerSuite(unittest.TestCase):
+    def test_analyze_classifies_live_active_and_no_duplicates(self):
+        report = bloat_ledger.analyze(ROOT)
+        self.assertLess(report["elapsed_ms"], 2000.0, report["elapsed_ms"])
+        cats = report["categories"]
+        live = {r["path"] for r in cats["LIVE_V2"]["items"]}
+        active = {r["path"] for r in cats["ACTIVE_TOOLING"]["items"]}
+        dead = {r["path"] for r in cats["DEAD_V1_CANDIDATE"]["items"]}
+        core_ts = {r["path"] for r in cats["CORE_TS"]["items"]}
+        self.assertIn("coordinator/v2/tick.py", live)
+        self.assertIn("scripts/isolation_probe.py", active)
+        self.assertEqual(len(live) + len(active) + len(dead) + len(core_ts), len(live | active | dead | core_ts))
+
+    def test_analyze_hermetic_temp_repo_excludes_retired_paths(self):
+        with tempfile.TemporaryDirectory(prefix="bloat-ledger-") as td:
+            tmp = Path(td)
+            files = {
+                "coordinator/v2/tick.py": "from coordinator.tools import kept\n",
+                "coordinator/tools/kept.py": "X = 1\n",
+                "coordinator/tools/dead_v1.py": "Y = 2\n",
+                "scripts/isolation_probe.py": "Z = 3\n",
+                "install_coordinator.py": "OLD = \"coordinator/overnight/dead_v1.py\"\n",
+                "evals/harbor/tasks/t1/ignored.py": "W = 4\n",
+            }
+            for rel, body in files.items():
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / rel).write_text(body, encoding="utf-8")
+            report = bloat_ledger.analyze(tmp)
+            cats = report["categories"]
+            live = {r["path"] for r in cats["LIVE_V2"]["items"]}
+            active = {r["path"] for r in cats["ACTIVE_TOOLING"]["items"]}
+            dead = {r["path"] for r in cats["DEAD_V1_CANDIDATE"]["items"]}
+            self.assertEqual(live, {"coordinator/v2/tick.py", "coordinator/tools/kept.py", "install_coordinator.py"})
+            self.assertEqual(active, {"scripts/isolation_probe.py"})
+            self.assertEqual(dead, {"coordinator/tools/dead_v1.py"})
+            self.assertNotIn("evals/harbor/tasks/t1/ignored.py", live | active | dead)
 
 if __name__ == "__main__":
     unittest.main()

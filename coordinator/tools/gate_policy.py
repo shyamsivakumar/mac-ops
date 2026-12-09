@@ -139,21 +139,22 @@ SHYAM_REVIEW_LABEL, SHYAM_REVIEW_HOLD, has_shyam_review_label = (
     core_policy.SHYAM_REVIEW_LABEL, core_policy.SHYAM_REVIEW_HOLD, core_policy.has_shyam_review_label)
 brief_merger, manual_gate_ending = core_policy.brief_merger, core_policy.manual_gate_ending
 GATE_REVIEW_RULES, MAC_OPS_SIZE_BAR = core_policy.GATE_REVIEW_RULES, core_policy.MAC_OPS_SIZE_BAR
-gate_writes_tests, gate_brief_prefix, gate_brief_prefix_sha = (
-    core_policy.gate_writes_tests, core_policy.gate_brief_prefix, core_policy.gate_brief_prefix_sha)
+gate_writes_tests, gate_brief_prefix, gate_brief_prefix_sha, ui_visual_required = (
+    core_policy.gate_writes_tests, core_policy.gate_brief_prefix, core_policy.gate_brief_prefix_sha, core_policy.ui_visual_required)
 
 
 def merge_mode(repo, settings, ascend=None, manual=False):
     return core_policy.merge_mode(repo, settings, ascend, manual, merge_repos=MERGE_REPOS, personal_owner=PERSONAL_OWNER, ascend_parts=ASCEND_PARTS)
 
 
-def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None, manual=False, acceptance=None):
+def build_gate_brief(settings, repo, issue, number, head, publisher, base="main", fast_forward_main=True, ascend_override=None, proof=None, proof_path=None, proof_state=None, prompt=False, json_verdict=False, partial=None, sizes=None, manual=False, acceptance=None, ui_visual=False):
     import proof_file
     return core_policy.build_gate_brief(
         settings, repo, issue, number, head, publisher, base=base, fast_forward_main=fast_forward_main,
         ascend_override=ascend_override, proof=proof, proof_path=proof_path,
         proof_state=proof_state or (proof_file.FOUND if proof else proof_file.MISSING), prompt=prompt,
         json_verdict=json_verdict, partial=partial, sizes=sizes, manual=manual, acceptance=acceptance,
+        ui_visual=ui_visual,
         merge_repos=MERGE_REPOS, personal_owner=PERSONAL_OWNER, ascend_parts=ASCEND_PARTS,
         answer_format=ANSWER_FORMAT, gate_bar=GATE_BAR, proof_section=proof_file.section, proof_missing=proof_file.MISSING,
     )

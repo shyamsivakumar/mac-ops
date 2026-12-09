@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-import json
-import re
+import json, re
 from typing import Any, NamedTuple
 
-from coordinator.v2 import gate
+from coordinator.v2 import gate, journal
 
 _FENCE, _JSON_BLOCK = re.compile(r"(?s)(?:```.*?```|~~~.*?~~~)"), re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 _PARTIAL_LINE = re.compile(r"(?im)^[ \t]*(?:[-*>][ \t]+)?\**[ \t]*Partial:\**[ \t]*yes[ \t]*\**[ \t]*\.?[ \t]*$")
@@ -16,18 +15,12 @@ _NON_FINDING_LINE = re.compile(r"(?i)^[ \t]*(?:#+[ \t]*|[-*][ \t]+)?\**[ \t]*(?:
 _FINDING_HEAD, _FINDING_LINE = re.compile(r"(?i)^[ \t]*#+[ \t]*findings?\b"), re.compile(r"(?i)^[ \t]*(?:[-*][ \t]+)?\**[ \t]*(?:f\d+\b|(?:\d+\.[ \t]+)?\**(?:critical|major|minor|findings?|zero[- ]witness\s+proof)\b|acceptance\s+\d+\s*:\s*unmet\b)")
 _CANT_START_RE = re.compile(r"(?i)template\s+sections|missing\s+type\s+label|needs\s+exactly\s+one|more\s+than\s+one|unknown\s+(?:type|stage|priority)|already\s+merged|cannot\s+start|keyProblems|not\s+templated")
 _LAND_TARGET = frozenset({"merged", "merge_intent", "merge_held", "merge_hold", "merged_outside_lane", "partial_merged", "ticket_closed", "close_failed", "round_cap", "round_cap_extended"})
-_KNOWN_LAND = _LAND_TARGET | frozenset({"merge_health_probe", "issue_already_closed"})
 _OBS_HEAD_EVS = _LAND_TARGET | frozenset({"scope_checked", "proof_run", "gate_queued", "prereview_queued", "launched", "attempt_started", "enqueued", "gate_cap_waived", "pr_head"})
 _TICKET_EVS = frozenset({"merged", "merged_outside_lane", "partial_merged", "ticket_closed", "close_failed", "gate_finding", "launched", "enqueued", "attempt_started", "attempt_ended", "ticket_started", "claim", "pr_head"})
 _TK_STATE_EVS = _TICKET_EVS | frozenset({"ticket_opened", "start_refused", "refused", "issue_already_closed"})
 _LOOSE_REPOS, _LOOSE_CAP, _ROUND_CAP = frozenset({"shyamsivakumar/mac-ops"}), 3, 3
 
-class Decision(NamedTuple):
-    action: str
-    reason: str
-    head: str | None
-    ticket: int | None
-    unknown: tuple[dict[str, Any], ...]
+Decision = NamedTuple("Decision", [("action", str), ("reason", str), ("head", "str | None"), ("ticket", "int | None"), ("unknown", "tuple[dict[str, Any], ...]")])
 
 def _s(v: Any) -> str | None: return v if isinstance(v, str) and v else None
 def _pos_int(v: Any) -> int | None: return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
@@ -40,8 +33,7 @@ def _has_zero_witness(text: str, *, is_finding: bool = False) -> bool:
     for raw in _JSON_BLOCK.findall(text):
         try: p = json.loads(raw)
         except ValueError: continue
-        if isinstance(p, Mapping) and isinstance(p.get("findings"), list) and any(isinstance(f, Mapping) and _ZW_RE.search(f"{f.get('bar_clause') or ''} {f.get('text') or ''}") for f in p["findings"]):
-            return True
+        if isinstance(p, Mapping) and isinstance(p.get("findings"), list) and any(isinstance(f, Mapping) and _ZW_RE.search(f"{f.get('bar_clause') or ''} {f.get('text') or ''}") for f in p["findings"]): return True
     in_sec, in_para, in_skip = is_finding, False, False
     for ln in _FENCE.sub("\n", text).splitlines():
         s = ln.strip()
@@ -59,36 +51,41 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if ev is None: return None, {}, "missing_event"
     if data is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
     d: Mapping[str, Any] = data or {}
-    if any(w in ev for w in ("merge", "close", "round_cap", "land")) and ev not in _KNOWN_LAND: return ev, d, "unknown_land_event"
+    if any(w in ev for w in ("merge", "close", "round_cap", "land")) and ev not in journal.KNOWN_EVENTS: return ev, d, "unknown_land_event"
     if ev in _LAND_TARGET and (not _s(raw.get("repo")) or _pos_int(raw.get("pr")) is None or not _s(raw.get("head"))): return ev, d, "bad_land_target"
     if ev in ("ticket_opened", "start_refused") and (not _s(raw.get("repo")) or _pos_int(raw.get("ticket")) is None): return ev, d, "bad_ticket_target"
     g_ev, _, g_err = gate._shape_error(raw)
     return (g_ev, d, g_err) if g_err is not None else (ev, d, None)
 
 def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None,
-           base: str | None = None, pr_body: str | None = None, loose: bool | None = None) -> Decision:
+           base: str | None = None, pr_body: str | None = None, loose: bool | None = None, ui_visual: bool = False, merge_candidate: bool = False) -> Decision:
     if not _s(repo) or _pos_int(pr) is None or (head is not None and not _s(head)): return Decision("wait", "invalid_args", None, None, ())
     rows = list(events)
-    unk: list[dict[str, Any]] = []
-    unk_idx: set[int] = set()
+    unk: list[dict[str, Any]] = []; unk_idx: set[int] = set()
     obs_head: str | None = None; rev_head: str | None = None; pr_head_pin: str | None = None
     held, head_body = dict[str, str](), dict[str, str]()
-    rcap, waived, intents, partial, zw, close_failed = set[str](), set[str](), set[str](), set[str](), set[str](), set[str]()
+    rcap, waived, intents, partial, zw, close_failed, mc_red = set[str](), set[str](), set[str](), set[str](), set[str](), set[str](), set[str]()
     merged, head_v, pr_tickets, loose_merges = dict[str, dict[str, Any]](), dict[tuple[int, str], str](), dict[int, int](), dict[int, set[tuple[int, str]]]()
-    closed_pr, fail_rounds, closed_tickets, cant_start, tickets_seen = False, set[tuple[str, str]](), set[int](), set[int](), set[int]()
+    closed_pr, repo_red, saw_mc, fail_rounds, closed_tickets, cant_start, tickets_seen, lane_busy = False, False, False, set[tuple[str, str]](), set[int](), set[int](), set[int](), set[tuple[int, str]]()
     for idx, raw in enumerate(rows):
         ev, d, err = _shape_error(raw)
         if err is not None or ev is None: unk.append({"index": idx, "event": ev, "reason": err}); unk_idx.add(idx); continue
-        r_repo, r_pr, r_head, r_tk = raw.get("repo"), _pos_int(raw.get("pr")), _s(raw.get("head")), _pos_int(raw.get("ticket"))
-        is_rev = ev in ("gate", "gate_verdict", "review") and raw.get("kind") != "prereview"
+        r_repo, r_pr, r_head, r_tk, is_rev = raw.get("repo"), _pos_int(raw.get("pr")), _s(raw.get("head")), _pos_int(raw.get("ticket")), (ev in ("gate", "gate_verdict", "review") and raw.get("kind") != "prereview")
         if r_repo == repo:
+            if ev == "main_checked":
+                saw_mc = True
+                is_red, is_ok = (d.get("state") == "red" or d.get("ok") is False), (d.get("state") == "green" or d.get("ok") is True)
+                if r_head and (r_pr is None or r_pr == pr): mc_red.add(r_head) if is_red else (mc_red.discard(r_head) if is_ok else None)
+                elif not r_head and (r_pr is None or r_pr == pr): repo_red = is_red
+            if r_pr is not None and r_pr != pr and r_head and ev in ("merge_intent", "merged", "merged_outside_lane", "partial_merged", "merge_held", "merge_hold", "ticket_closed", "pr_closed"):
+                lane_busy.add((r_pr, r_head)) if ev == "merge_intent" else lane_busy.discard((r_pr, r_head))
             if r_pr is not None and r_tk is not None and ev in _TICKET_EVS: pr_tickets[r_pr] = r_tk
             elif r_pr is not None and r_pr not in pr_tickets and ev in ("launched", "enqueued") and _s(d.get("title")):
                 m = _TITLE_TICKET.search(d["title"])
                 if m and int(m.group(2)) == r_pr: pr_tickets[r_pr] = int(m.group(1))
             if r_pr is not None and r_head and is_rev:
                 rtxt = _reply_text(d)
-                pv = gate.parse_reply(rtxt, r_head) if rtxt is not None else None
+                pv = gate.parse_reply(rtxt, r_head, ui_visual=ui_visual) if rtxt is not None else None
                 eff_v = pv if pv in ("PASS", "FAIL") else (d["verdict"] if d.get("verdict") in ("PASS", "FAIL") else None)
                 if eff_v: head_v[(r_pr, r_head)] = eff_v
             eff_tk = r_tk if (r_tk is not None and ev in _TK_STATE_EVS) else (pr_tickets.get(r_pr) if r_pr is not None else None)
@@ -125,7 +122,7 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
     if target is None: return Decision("wait", "no_head", None, ticket, tuple(unk))
     if _is_partial_body(pr_body if pr_body is not None else head_body.get(target)): partial.add(target)
     g_unk: list[dict[str, Any]] = []
-    v = gate.verdict(rows, repo, pr, target, base=base, unknown=g_unk)
+    v = gate.verdict(rows, repo, pr, target, base=base, unknown=g_unk, ui_visual=ui_visual)
     unk.extend(u for u in g_unk if u.get("index") not in unk_idx)
     ut = tuple(sorted(unk, key=lambda u: int(u.get("index", 0))))
     if len(tickets_seen) > 1: return Decision("hold", "ticket_conflict", target, None, ut)
@@ -144,6 +141,9 @@ def decide(events: Iterable[Any], repo: str, pr: int, *, head: str | None = None
     if target in zw: return Decision("hold", "zero_witness_proof", target, ticket, ut)
     if target in held: return Decision("hold", held[target], target, ticket, ut)
     if target in intents: return Decision("wait", "merge_in_flight", target, ticket, ut)
+    if target in mc_red or repo_red: return Decision("hold", "merge_candidate_red", target, ticket, ut)
+    is_loose = ((repo in _LOOSE_REPOS and ticket is not None) if loose is None else (bool(loose) and ticket is not None))
+    if (merge_candidate or saw_mc) and lane_busy and (v == "PASS" or (v == "FAIL" and is_loose)): return Decision("wait", "single_lane_in_flight", target, ticket, ut)
     if v in ("PASS", "SPLIT", "running"): return Decision("merge" if v == "PASS" else ("hold" if v == "SPLIT" else "wait"), {"PASS": "gate_pass", "SPLIT": "gate_split", "running": "gate_running"}[v], target, ticket, ut)
-    if v == "FAIL" and ((repo in _LOOSE_REPOS and ticket is not None) if loose is None else (bool(loose) and ticket is not None)): return Decision("merge", "loose_merge_fail", target, ticket, ut)
+    if v == "FAIL" and is_loose: return Decision("merge", "loose_merge_fail", target, ticket, ut)
     return Decision("hold", "round_cap", target, ticket, ut) if (target in rcap or (v == "FAIL" and len(fail_rounds) >= _ROUND_CAP and target not in waived)) else Decision("wait", "gate_fail" if v == "FAIL" else "no_gate_verdict", target, ticket, ut)

@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import math, posixpath, re
 from typing import Any, NamedTuple
+from coordinator.v2 import journal
 
 DEFAULT_LEASE, SIDE_EFFECT_WINDOW, DEFAULT_PARK_AFTER, MAX_LOOSE_REQUEUES, MAX_ATTEMPTS_WITHOUT_PR = 720.0, 600.0, 3, 3, 3
 HOLD_LABEL, PARK_LABEL = "stage:hold", "stage:parked"
@@ -23,15 +24,8 @@ _REPO_REF_RE, _BARE_REF_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\
 _RESTART_RE = re.compile(r"(?i)\b(restart|redo|again|reopen|rework|retry|fix|start over|another pass|not done|incomplete)\b")
 _CLOSE_PASS_RE, _PARTIAL_YES_RE = re.compile(r"VERDICT: PASS\.\s*Merged via #(\d+)\b"), re.compile(r"(?im)^[ \t]*Partial:[ \t]*yes\b")
 _SHA_RE, _BRANCH_RE, _REQ_TICKET_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]*$"), re.compile(r"^ticket:([^/\s#]+/[^/\s#]+)#(\d+):a(\d+)$")
-_PARKABLE = frozenset("type_label stage_label label key template already_merged approval_required attempts_cap repo_unconfigured".split())
+_PARKABLE = frozenset("type_label stage_label label key template scope_missing already_merged approval_required attempts_cap repo_unconfigured".split())
 _CRITICAL_STATE_EVS = frozenset("claim claim_released ticket_started attempt_started launched".split())
-_KNOWN_EVENTS = frozenset((
-    "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned attempt_ended attempt_started auto_release_preflight_failed background_wake_resend backstop_catch board_cli canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned claim_released close_failed conflict_sent "
-    "dead_run_reported decision decision_answered decision_cleared decision_expired decision_queued decision_raised decision_shown dropped enqueued fix fix_idle fix_resent fix_sent fix_skipped_owned floor_topup gate gate_cap_waived gate_finding gate_queued gate_score_dropped gate_skipped gate_verdict inbox_would_wake "
-    "incident_poll_failed install_verified issue_already_closed job_ended job_started launch_failed launched learner_tick limit_learned merge_health_probe merge_held merge_intent merged merged_outside_lane older_heads partial_merged placement pr_closed pr_head pr_opened prereview_findings prereview_queued prereview_skipped "
-    "proof_fetch_failed proof_rescoped proof_run provider_blocked provider_exhausted provider_probe_failed provider_rate_limited provider_unblocked recut refused resend review reviewer_token_missing round_cap round_cap_extended route_observed run_early_end run_reaped scope_checked scope_to_builder slots "
-    "stack_base_unreadable stack_prepared start_deferred start_pass start_refused thread_archived thread_ended tick ticket_closed ticket_opened ticket_parked ticket_started ticket_unparked ticket_updated verdict_block_missing worker_timeout"
-).split())
 
 
 class StartCandidate(NamedTuple):
@@ -128,15 +122,64 @@ def _split_labels(raw_labels: Iterable[Any]) -> tuple[dict[str, list[str]], bool
     return groups, parked
 
 
+_PROSE_SLASH_WORDS = frozenset({"and/or", "or/and", "yes/no", "true/false", "pass/fail", "read/write", "input/output", "on/off", "in/out"})
+_SCOPE_EXT_RE = re.compile(r"[^/\\]\.[A-Za-z][A-Za-z0-9]{0,9}$")
+_SCOPE_BAD_CHARS_RE = re.compile(r"[\s()\[\]{}'\"?!;<>]")
+_SCOPE_BARE_SPLIT_RE = re.compile(r"\s*(?::\s+|—\s+|-\s+)")
+
+
+def _clean_scope_token(raw: str) -> str | None:
+    t = raw.strip().removeprefix("./")
+    if not t or t.startswith(("-", "/")) or "://" in t or _SCOPE_BAD_CHARS_RE.search(t): return None
+    base, _, _ = t.partition("::")
+    if not base or ".." in base.split("/") or base.lower() in _PROSE_SLASH_WORDS: return None
+    if "/" in base:
+        segs = [s for s in base.split("/") if s]
+        return t if segs and not any(s in (".", "..") for s in segs) else None
+    return t if _SCOPE_EXT_RE.search(base) else None
+
+
+def _extract_scope_entries(body: str) -> tuple[str, ...]:
+    clean_body = _COMMENT_RE.sub("", _DETAILS_RE.sub("", body))
+    lines = clean_body.splitlines()
+    markers = _section_markers(lines, {_canon("Scope and non-goals"): "Scope", _canon("Scope"): "Scope"})
+    m = next((x for x in markers if x[1] == "Scope"), None)
+    sec_lines = _section_text(lines, markers, m).splitlines() if m else lines
+    in_idx = next((i for i, ln in enumerate(sec_lines) if re.match(r"^(?:\*\*)?In(?:\*\*)?\s*(?::|$)", ln.strip())), None)
+    if in_idx is not None:
+        first = re.sub(r"^(?:\*\*)?In(?:\*\*)?\s*:?\s*", "", sec_lines[in_idx].strip())
+        in_lines = [first] if first else []
+        for ln in sec_lines[in_idx + 1:]:
+            if re.match(r"^(?:\*\*)?(?:Out|Size|Non-goals)(?:\*\*)?\s*:|^#", ln.strip()): break
+            in_lines.append(ln)
+    elif m is not None:
+        in_lines = []
+        for ln in sec_lines:
+            if re.match(r"^(?:\*\*)?(?:Out|Size|Non-goals)(?:\*\*)?\s*:|^#", ln.strip()): break
+            in_lines.append(ln)
+    else:
+        return ()
+    found: list[str] = []
+    for raw_ln in in_lines:
+        s = raw_ln.strip()
+        if not s or s.lower().rstrip(".:") in ("none", "n/a", "nil", "-"): continue
+        m_bul = re.match(r"^(?:[-*+]|\d+[.)])\s+(.*)$", s)
+        entry = m_bul.group(1).strip() if m_bul else s
+        if "`" in entry:
+            head = entry.split(": ", 1)[0] if entry.startswith("`") else entry
+            for tok in re.findall(r"`([^`\s]+)`", head):
+                if clean := _clean_scope_token(tok): found.append(clean)
+        else:
+            head = _SCOPE_BARE_SPLIT_RE.split(entry, maxsplit=1)[0].strip()
+            parts = [p.strip() for p in head.split(",") if p.strip()]
+            if parts and all(_clean_scope_token(p) is not None for p in parts):
+                for p in parts:
+                    if clean := _clean_scope_token(p): found.append(clean)
+    return tuple(dict.fromkeys(found))
+
+
 def _extract_scope(body: str) -> tuple[str, ...]:
-    lines = body.splitlines()
-    if (si := next((i for i, ln in enumerate(lines) if ln.strip() == "In:" or ln.strip().startswith("In: ")), None)) is None: return ()
-    in_lines = [lines[si].strip()[3:].strip()]
-    for ln in lines[si + 1:]:
-        if ln.startswith(("Out:", "Size:", "#")): break
-        in_lines.append(ln)
-    toks = [t.removeprefix("./") for ln in in_lines for t in re.findall(r"`([^`\s]+)`", ln.split(": ", 1)[0] if ln.startswith("- `") else ln)]
-    return tuple(dict.fromkeys(t for t in toks if not t.startswith("-") and ("/" in t or re.search(r"\.\w+$", t)) and not t.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) and not t.endswith(".md") and "fixtures" not in t.split("/") and "proof" not in t.rsplit("/", 1)[-1]))
+    return tuple(t for t in _extract_scope_entries(body) if not t.startswith(("evidence/", "docs/", "evals/harbor/tasks/")) and not t.endswith(".md") and "fixtures" not in t.split("/") and "proof" not in t.rsplit("/", 1)[-1])
 
 
 def _parse_claim(raw: str) -> tuple[str, frozenset[str]] | None:
@@ -167,7 +210,7 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if not isinstance(raw, Mapping): return None, {}, "not_a_mapping"
     if (ev := _s(raw.get("event"))) is None: return None, {}, "missing_event"
     if (data := raw.get("data")) is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
-    if ev not in _KNOWN_EVENTS: return ev, {}, "unknown_event"
+    if ev not in journal.KNOWN_EVENTS: return ev, {}, "unknown_event"
     for f in ("ticket", "pr"):
         if (v := raw.get(f)) is not None and (isinstance(v, bool) or not isinstance(v, (int, str)) or (isinstance(v, str) and _ascii_pos_int(v) is None)): return ev, {}, f"bad_{f}"
     if (item := raw.get("item")) is not None and (isinstance(item, bool) or not isinstance(item, (int, str))): return ev, {}, "bad_item"
@@ -494,7 +537,11 @@ def ready(state: Any) -> Ready:
         wc = len(wasted_runs.get((repo.lower(), num), ()))
         if not rec.get("fresh") and not t_pulls and ((meta.get("enforce_attempt_cap") and rec.get("attempts", 0) >= MAX_ATTEMPTS_WITHOUT_PR) or wc >= MAX_ATTEMPTS_WITHOUT_PR): _refuse(repo, num, f"{wc} wasted runs ended without a pull request" if wc >= MAX_ATTEMPTS_WITHOUT_PR else f"{rec['attempts']} attempts ended without a pull request", "attempts_cap"); continue
 
-        scope = _narrowed(rec.get("scope") or (_extract_scope(rec["body"]) if isinstance(rec.get("body"), str) else ()))
+        if raw_scope := rec.get("scope"): scope = _narrowed(raw_scope)
+        elif isinstance(rec.get("body"), str):
+            if not _extract_scope_entries(rec["body"]): _refuse(repo, num, "scope_missing", "scope_missing"); continue
+            scope = _narrowed(_extract_scope(rec["body"]))
+        else: scope = ()
         if ov := next(((c["ticket"], sf) for c in batch_claims if c["repo"] == repo and c["ticket"] != num for sf in scope for cf in c["files"] if _overlaps(sf, cf)), None): _refuse(repo, num, f"overlaps #{ov[0]} on {ov[1]}", "claim_overlap"); continue
         own_hot = {h for h in (p.removeprefix("./") for p in (rcfg.get("hotFiles") or ())) if any(h == sf.removeprefix("./") or (sf.endswith("/") and h.startswith(sf)) for sf in scope)}
         if own_hot and (hh := next(((pf.removeprefix("./"), p["number"]) for p in pr_state.values() if p["repo"] == repo and p.get("state") == "open" and p.get("ticket") != num for pf in (p.get("files") or ()) if isinstance(pf, str) and pf.removeprefix("./") in own_hot), None)): _refuse(repo, num, f"hot file {hh[0]} is changed by open PR #{hh[1]}", "hot_file"); continue

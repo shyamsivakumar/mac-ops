@@ -211,6 +211,111 @@
       ],
       "heldout": false,
       "group": "test_prompt_paths"
+    },
+    {
+      "id": "mac-ops-2227",
+      "repo": "mac-ops",
+      "pr": 2227,
+      "ticket": 2188,
+      "merge": "6862d8829f6ee0eff042801c4977508def2c2725",
+      "parent": "d0f54da1042af666d7500a46d76b9fcc0760e474",
+      "type": "bugfix",
+      "test_command": "python3 -m pytest -q -x tests/test_enforce_wasted_runs.py",
+      "test_files": [
+        "tests/test_enforce_wasted_runs.py"
+      ],
+      "heldout": false,
+      "group": "mac-ops-2227"
+    },
+    {
+      "id": "mac-ops-2226",
+      "repo": "mac-ops",
+      "pr": 2226,
+      "ticket": 2185,
+      "merge": "d0f54da1042af666d7500a46d76b9fcc0760e474",
+      "parent": "51ce09c6859fbffa072ebf8e879eb1999908c70b",
+      "type": "bugfix",
+      "test_command": "python3 -m pytest -q -x tests/test_enforce_rule_gh_pr_cli.py",
+      "test_files": [
+        "tests/test_enforce_rule_gh_pr_cli.py"
+      ],
+      "heldout": false,
+      "group": "mac-ops-2226"
+    },
+    {
+      "id": "mac-ops-2223",
+      "repo": "mac-ops",
+      "pr": 2223,
+      "ticket": 2186,
+      "merge": "055f8bfae41ccf296cfaecec0c5dd503c1dd0568",
+      "parent": "ae7c6ad33d8294163435c78666c919b6ca61cfbd",
+      "type": "bugfix",
+      "test_command": "python3 -m pytest -q -x tests/test_enforce_rule_sleep_loop.py",
+      "test_files": [
+        "tests/test_enforce_rule_sleep_loop.py"
+      ],
+      "heldout": false,
+      "group": "mac-ops-2223"
+    },
+    {
+      "id": "mac-ops-2156",
+      "repo": "mac-ops",
+      "pr": 2156,
+      "ticket": 2155,
+      "merge": "307ff4129cef390d6b27a0931449fceb66ddba37",
+      "parent": "490af0764255407d033ea6eea010b90a46d439a9",
+      "type": "bugfix",
+      "test_command": "python3 -m pytest -q -x tests/test_v2_tick_current_state_proof.py",
+      "test_files": [
+        "tests/test_v2_tick_current_state_proof.py"
+      ],
+      "heldout": false,
+      "group": "mac-ops-2156"
+    },
+    {
+      "id": "mac-ops-2140",
+      "repo": "mac-ops",
+      "pr": 2140,
+      "ticket": 2116,
+      "merge": "e63ecb6a2b50fcda1ec56a742383398578bd6dd6",
+      "parent": "622d41f455005ca5d858cb8c592fdd779bd702a5",
+      "type": "bugfix",
+      "test_command": "python3 -m pytest -q -x tests/test_v2_route_proof.py",
+      "test_files": [
+        "tests/test_v2_route_proof.py"
+      ],
+      "heldout": false,
+      "group": "mac-ops-2140"
+    },
+    {
+      "id": "mac-ops-2131",
+      "repo": "mac-ops",
+      "pr": 2131,
+      "ticket": 2117,
+      "merge": "5bb4131fccbc2709212b6b2dc5c0123bcb0cab3b",
+      "parent": "6b325e3cc9531fc02526ed2564633aed05734d90",
+      "type": "feature",
+      "test_command": "python3 -m pytest -q -x tests/test_v2_start_proof.py",
+      "test_files": [
+        "tests/test_v2_start_proof.py"
+      ],
+      "heldout": false,
+      "group": "mac-ops-2131"
+    },
+    {
+      "id": "mac-ops-2134",
+      "repo": "mac-ops",
+      "pr": 2134,
+      "ticket": 2100,
+      "merge": "9043c89fbd37946e3b8234ff5f05b7ea069c01d2",
+      "parent": "7f50b31270fd44eb443824687eacffef90748174",
+      "type": "bugfix",
+      "test_command": "python3 -m pytest -q -x tests/test_v2_land_replay_proof.py",
+      "test_files": [
+        "tests/test_v2_land_replay_proof.py"
+      ],
+      "heldout": true,
+      "group": "mac-ops-2134"
     }
   ]
 }

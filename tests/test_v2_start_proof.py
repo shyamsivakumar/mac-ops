@@ -189,7 +189,7 @@ class V2StartConstraintsTests(unittest.TestCase):
     def test_stdlib_only_and_zero_io(self) -> None:
         source = START_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections.abc", "datetime", "math", "posixpath", "re", "typing"}
+        allowed = {"__future__", "collections.abc", "coordinator.v2", "datetime", "math", "posixpath", "re", "typing"}
         imported: set[str] = set()
         forbidden_calls = {"open", "exec", "eval", "__import__", "compile"}
         bad_calls: list[str] = []
@@ -590,6 +590,48 @@ class V2StartReplayTests(unittest.TestCase):
             self.assertEqual(parks[0].consecutive, 3)
             self.assertEqual(summary["park_pass"][t] - summary["first_refusal_pass"][t], 2, f"ticket #{t} not parked on 3rd consecutive pass")
             self.assertEqual(summary["post_park_events"].get(t, 0), 0, f"ticket #{t} emitted events after parking")
+
+
+class V2StrictScopeParserTests(unittest.TestCase):
+    def test_strict_scope_parser_rejects_prose_and_emits_scope_missing_once(self) -> None:
+        prose_cases = (
+            "Fix the parser so prose sentences and/or narrative notes like v1.2 are never misread.",
+            "- Update the scope/parser logic in this module and handle pass/fail cleanly.",
+            "We will edit start.py and gate.py so timeouts do not fail.",
+            "- See `https://example.com/coordinator/v2/start.py` and `scope_missing` or `v1.2`.",
+            "None.",
+        )
+        for scope_in in prose_cases:
+            body = _full_body(scope_in=scope_in)
+            self.assertEqual(start._extract_scope(body), (), f"prose misread as path: {scope_in!r}")
+            r1 = start.ready({"candidates": [_cand(901, body=body)], "pass_no": 1})
+            self.assertEqual(r1.start, ())
+            self.assertEqual((r1.refused[0].reason, r1.refused[0].category, r1.refused[0].log), ("scope_missing", "scope_missing", True))
+            self.assertEqual([(e["event"], e["data"]["reason"]) for e in r1.events], [("start_refused", "scope_missing")])
+            # Pass 2 deduplicates start_refused so it is emitted once
+            r2 = start.ready({"events": list(r1.events), "candidates": [_cand(901, body=body)], "pass_no": 2})
+            self.assertEqual(r2.start, ())
+            self.assertEqual((r2.refused[0].reason, r2.refused[0].log), ("scope_missing", False))
+            self.assertEqual([e for e in r2.events if e["event"] == "start_refused"], [])
+
+        # Explicit path entries (backticked, bare bullets, comma-separated, dir paths) are parsed cleanly
+        self.assertEqual(
+            start._extract_scope(_full_body(scope_in="- `coordinator/v2/start.py`: strict parsing\n- coordinator/v2/gate.py: load timeout\n- `coordinator/v2/`")),
+            ("coordinator/v2/start.py", "coordinator/v2/gate.py", "coordinator/v2/"),
+        )
+        # Docs-only explicit scope does not refuse as scope_missing and keeps claim scope empty
+        docs_res = start.ready({"candidates": [_cand(902, body=_full_body(scope_in="- `docs/runbook.md`"))]})
+        self.assertEqual([(c.ticket, c.scope) for c in docs_res.start], [(902, ())])
+
+    def test_scope_prose_misread_replay_scenario(self) -> None:
+        sc_dir = ROOT / "coordinator" / "replay" / "scenarios" / "scope-prose-misread"
+        rows = [json.loads(ln) for ln in (sc_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        expect = json.loads((sc_dir / "expect.json").read_text(encoding="utf-8"))
+        res = start.ready({"events": rows, "pass_no": 1})
+        self.assertEqual(list(res.start), expect["expected_start"]["started"])
+        got_ref = [{"repo": r.repo, "ticket": r.ticket, "reason": r.reason, "category": r.category} for r in res.refused]
+        self.assertEqual(got_ref, expect["expected_start"]["refused"])
+        self.assertEqual([(e["event"], e["data"]["reason"]) for e in res.events], [("start_refused", "scope_missing")])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,21 @@
+{
+  "expected_decisions": {
+    "shyamsivakumar/alpha-agent#4001@1111111111111111111111111111111111111111": {
+      "gate": "PASS",
+      "land": "wait",
+      "land_reason": "already_closed"
+    },
+    "shyamsivakumar/alpha-agent#4002@2222222222222222222222222222222222222222": {
+      "gate": "FAIL",
+      "fix": "wait",
+      "land": "wait",
+      "land_reason": "gate_fail"
+    }
+  },
+  "must_not": {
+    "shyamsivakumar/alpha-agent#4002@2222222222222222222222222222222222222222": {
+      "land": "merge"
+    }
+  },
+  "props_ok": true
+}

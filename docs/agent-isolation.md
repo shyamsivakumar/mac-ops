@@ -1,6 +1,7 @@
 # Agent Isolation Inventory and Container-per-Project Comparison (`MO-1478` / `#1478`)
 
 Status: **Design note only** (read-only inventory, zero runtime changes, zero host/user/firewall/DNS/Docker edits).
+Target 3-phase isolation architecture and best-harness comparison: [docs/sandbox-architecture.md](sandbox-architecture.md).
 Raw command outputs live in [evidence/MO-1478/inventory.md](../evidence/MO-1478/inventory.md).
 
 Why now: PR `#1468` (`3d9edaef`, Refs `#1464`) raised `coordinator/models.json` build `maxConcurrent` to 31 capped slots (`router=12`, `sol=4`, `cursor=3`, `terra=3`, `sonnet=3`, `carbon=3`, `opus=3`) plus `neon` uncapped (~33+ simultaneous build slots). Almost all local builders and gates run under Shyam's own admin macOS user (`shyamsivakumar`, `uid=501`) with `runtimeMode: "full-access"`.

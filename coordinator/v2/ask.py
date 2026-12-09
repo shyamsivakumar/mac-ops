@@ -7,6 +7,7 @@ import math
 import re
 from types import MappingProxyType
 from typing import Any
+from coordinator.v2 import journal
 
 DEFAULT_REPOS: Mapping[str, str] = MappingProxyType(dict(p.split("=") for p in (
     "shyamsivakumar/mac-ops=MO shyamsivakumar/strategy-replay-workbench=SRW shyamsivakumar/tunerise=TNR shyamsivakumar/sams-llm-wiki=LMW shyamsivakumar/scrapers=SCR shyamsivakumar/scripture-scroll=STS shyamsivakumar/CineJar=JAR shyamsivakumar/fantasy-football-toolkit=FFBT shyamsivakumar/openscan=OPN shyamsivakumar/recoup=RCP shyamsivakumar/catalouge=CTL digitized/Concerning=NING").split()))
@@ -24,9 +25,6 @@ _CAT_ALIASES = {"merge_holds": "merge_hold", "deleting_data": "delete_data", "pe
 _MERGED_EVS, _TICKET_CLOSED_EVS, _VERDICT_EVS = frozenset(("merged", "merged_outside_lane", "partial_merged")), frozenset(("ticket_closed", "issue_already_closed", "ticket_abandoned")), frozenset(("gate_verdict", "gate", "review"))
 _HEAD_TRACK_EVS = frozenset(("pr_opened", "pr_updated", "gate_queued", "gate_verdict", "gate", "review", "merge_held", "merge_hold", "round_cap"))
 _CARD_DEFAULTS = {"merge_hold": {"default": "hold", "options": ("merge", "hold", "close")}, "round_cap": {"default": "hold", "options": ("waive cap", "re-cut", "close")}, "partial_ticket": {"default": "keep open", "options": ("cut remaining ticket", "close ticket")}}
-_KNOWN_EVENTS = frozenset((
-    "after_launch_failed alarm_raised alarm_withdrawn approval_wait_ended approval_wait_started assigned attempt_ended attempt_started auto_release_blocked auto_release_config_error auto_release_preflight_failed auto_release_reconciled auto_release_reported auto_release_rollback_started auto_release_skipped auto_release_started auto_release_verified auto_revert background_wake_resend backstop_catch board_cli board_refused canary_verdict card_stopped cell_rule_shadow claim claim_lease_learned claim_released close_failed conflict_sent dead_run_reported decision decision_answered decision_cleared decision_expired decision_queue_cleared decision_queue_fallback decision_queue_fallback_failed decision_queued decision_raised decision_shown dispatch_overrun dropped enqueued experiment_needs_click experiment_promoted experiment_promotion_refused experiment_undone fix fix_idle fix_resent fix_sent fix_skipped_owned floor_topup gap gate gate_cap_waived gate_finding gate_finding_label gate_queued gate_score_dropped gate_skipped gate_verdict inbox_run_failed inbox_would_wake "
-    "incident_filed incident_invalid incident_open_failed incident_oversize incident_poll_failed incident_reconcile_failed incident_reconciled incident_start_failed incident_started incident_state_unreadable install_verified issue_already_closed job_ended launch_deferred launch_failed launched learner_tick limit_learned main_refresh_fetch_timeout merge_health_needs_review merge_health_probe merge_health_unreadable merge_held merge_hold merge_intent merged merged_outside_lane older_heads partial_merged placement pr_closed pr_opened pr_updated prereview_findings prereview_queued prereview_skipped proof_fetch_failed proof_rescoped proof_run provider_blocked provider_exhausted provider_probe_failed provider_rate_limited provider_unblocked queue_fallback recut refused resend resend_no_thread review reviewer_token_missing round_cap round_cap_extended route_observed rule_proposed run_early_end run_reaped scope_checked scope_read_failed scope_to_builder slots stack_base_unreadable stack_prepared start_deferred start_refused thread_archived thread_ended ticket_abandoned ticket_closed ticket_opened ticket_stage ticket_started verdict_block_missing verify_fix_result wait_cycle_broken wait_source_unreadable worker_timeout").split())
 
 
 def _finite(val: Any) -> float | None:
@@ -147,7 +145,7 @@ def _parse_event(raw: Any) -> tuple[str | None, Mapping[str, Any], tuple[Any, ..
     if (ts := 0.0 if raw.get("ts") is None else _finite(raw.get("ts"))) is None or ts < 0: return ev, {}, (), "bad_ts"
     if (raw_data := raw.get("data")) is not None and not isinstance(raw_data, Mapping): return ev, {}, (), "bad_data"
     d: Mapping[str, Any] = raw_data or {}
-    if ev not in _KNOWN_EVENTS: return ev, d, (), "unknown_event"
+    if ev not in journal.KNOWN_EVENTS: return ev, d, (), "unknown_event"
     item, repo, head, actor = raw.get("item"), raw.get("repo"), raw.get("head"), raw.get("actor")
     if isinstance(item, bool) or (item is not None and not isinstance(item, (int, str))): return ev, d, (), "bad_item"
     if repo is not None and not isinstance(repo, str): return ev, d, (), "bad_repo"

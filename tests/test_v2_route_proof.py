@@ -176,7 +176,7 @@ class V2RouteConstraintsTests(unittest.TestCase):
         self.assertLessEqual(len(lines), 450, f"route.py has {len(lines)} lines")
         tree = ast.parse(source)
         allowed = {
-            "__future__", "calendar", "collections", "collections.abc",
+            "__future__", "calendar", "collections", "collections.abc", "coordinator.v2",
             "datetime", "email.utils", "json", "math", "re", "types", "typing",
         }
         imported: set[str] = set()

@@ -9,6 +9,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .behavioral import (
+    diff_behavior_reports,
+    discover_session_logs,
+    evaluate_paths,
+    render_markdown as render_behavior_markdown,
+)
 from .collect import collect_and_store
 from .cost_report import DEFAULT_PI_ROOT, build_report, render
 from .eval_day import write_day_report
@@ -85,6 +91,15 @@ def main(argv: list[str] | None = None) -> int:
     cost.add_argument("--pi-root", type=Path, default=DEFAULT_PI_ROOT)
     cost.add_argument("--repo", help="Only pull requests of this owner/name")
 
+    beh = sub.add_parser("behavior", help="Score pi, claude, and ACP JSONL behavioral traces")
+    beh.add_argument("--paths", nargs="+", type=Path, default=None, help="Session JSONL/log paths")
+    beh.add_argument("--auto", action="store_true", help="Scan newest local pi, claude, and ACP logs")
+    beh.add_argument("--limit", type=int, default=20, help="Max sessions to score (default: 20)")
+    beh.add_argument("--baseline", type=Path, default=None, help="Baseline behavior JSON to diff against")
+    beh.add_argument("--json", action="store_true", help="Output JSON instead of Markdown")
+    beh.add_argument("--out", type=Path, default=None, help="Write report output to file")
+    beh.add_argument("--md-out", type=Path, default=None, help="Write Markdown report to file")
+
     sub.add_parser("status", help="Show store paths and PostHog key presence")
 
     args = parser.parse_args(argv)
@@ -116,6 +131,45 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "cost":
         day = args.day or day_key()
         sys.stdout.write(render(build_report(day, args.pi_root, args.repo)))
+        return 0
+
+    if args.cmd == "behavior":
+        if args.limit < 1:
+            print("behavior: --limit must be >= 1", file=sys.stderr)
+            return 1
+        if args.paths:
+            for p in args.paths:
+                if not p.is_file():
+                    print(f"behavior: unreadable or missing path: {p}", file=sys.stderr)
+                    return 1
+            paths = args.paths
+        else:
+            paths = discover_session_logs(limit=args.limit)
+        report = evaluate_paths(paths, limit=args.limit)
+        diff = None
+        if args.baseline:
+            if not args.baseline.is_file():
+                print(f"behavior: missing baseline file: {args.baseline}", file=sys.stderr)
+                return 1
+            try:
+                base_obj = json.loads(args.baseline.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                print(f"behavior: invalid baseline {args.baseline}: {exc}", file=sys.stderr)
+                return 1
+            diff = diff_behavior_reports(base_obj.get("report", base_obj), report)
+        if args.json:
+            payload = {"report": report, "diff": diff} if diff is not None else report
+            output = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        else:
+            output = render_behavior_markdown(report, diff=diff)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(output, encoding="utf-8")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            md_output = output if not args.json else render_behavior_markdown(report, diff=diff)
+            args.md_out.write_text(md_output, encoding="utf-8")
+        sys.stdout.write(output)
         return 0
 
     if args.cmd == "eval":

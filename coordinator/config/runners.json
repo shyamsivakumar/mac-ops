@@ -1,0 +1,30 @@
+{
+  "runners": {
+    "m4": {
+      "capabilities": ["local_workspace", "follow_up", "read_only"],
+      "cpus": 14,
+      "memory_gb": 48,
+      "admission_load": 28.0,
+      "heavy_slots": 4,
+      "stale_after_seconds": 90
+    },
+    "m1": {
+      "capabilities": ["ios_sim", "xcode", "signing", "local_workspace", "follow_up", "read_only"],
+      "cpus": 8,
+      "memory_gb": 16,
+      "admission_load": 12.0,
+      "heavy_slots": 2,
+      "stale_after_seconds": 90
+    },
+    "cloud": {
+      "capabilities": ["follow_up", "read_only"],
+      "cpus": 8,
+      "memory_gb": 16,
+      "admission_load": 100.0,
+      "heavy_slots": 8,
+      "stale_after_seconds": 90
+    }
+  },
+  "order": ["m4", "m1", "cloud"],
+  "stale_after_seconds": 90
+}

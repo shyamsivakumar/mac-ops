@@ -26,5 +26,26 @@
     "paths": "*.py",
     "pattern": "\\bgit\\s+stash\\b",
     "message": "git stash is shared by every worktree; commit a WIP instead (docs/conventions.md)"
+  },
+  {
+    "id": "no-github-pat",
+    "check": "grep",
+    "paths": "*.py",
+    "pattern": "\\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\\b",
+    "message": "GitHub personal access token literal must not be committed in Python code"
+  },
+  {
+    "id": "no-api-key-literal",
+    "check": "grep",
+    "paths": "*.py",
+    "pattern": "\\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\\b",
+    "message": "API key literal must not be committed in Python code"
+  },
+  {
+    "id": "no-private-key-block",
+    "check": "grep",
+    "paths": "*.py",
+    "pattern": "-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+    "message": "Private key block must not be committed in Python code"
   }
 ]

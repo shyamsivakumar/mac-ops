@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Set as AbstractSet
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 import math, re
 from typing import Any, Dict, NamedTuple, Optional, Tuple
+from coordinator.v2 import ids, journal
 
 DEFAULT_BASE_REF, DEFAULT_CAP, DEFAULT_REVIEW_MAX, DEFAULT_LOCAL_SLOTS, DEFAULT_CPUS, MAX_ATTEMPTS, EARLY_END_LOOP_CAP = "origin/main", 999, 999, 4, 14, 3, 2
 BUILD_TASK_TYPES = frozenset("standard risky design large ui research rca chore worker quick hard".split())
@@ -15,8 +16,7 @@ LOCAL_REPOS, AMP_UNSUPPORTED = frozenset("cinejar catalouge openscan recoup tune
 _AMP_PREFIXES, _DOMAIN_TOKENS = {"gpt": "openai", "claude": "anthropic", "gemini": "google-vertex", "grok": "xai"}, ("launch", "attempt", "enqueue", "dispatch", "placement", "provider_", "slots")
 _VENDORS = tuple(p.split(":") for p in "claude:anthropic gpt:openai o3:openai o4:openai kimi:moonshot gemini:google grok:xai deepseek:deepseek glm:zai qwen:qwen minimax:minimax cursor:cursor".split())
 _PROVIDER_EVENTS = frozenset("provider_blocked provider_exhausted provider_rate_limited provider_probe_failed provider_unblocked".split())
-_STATE_EVENTS = _PROVIDER_EVENTS | frozenset("attempt_started launched attempt_ended job_ended thread_ended dropped launch_failed limit_learned route_observed run_early_end run_reaped".split())
-_KNOWN_LAUNCH_EVENTS = _STATE_EVENTS | frozenset("after_launch_failed conflict_sent enqueued fix_sent gate_queued launch_deferred placement prereview_queued refused resend route_result slots thread_archived ticket_started".split())
+_STATE_EVENTS = _PROVIDER_EVENTS | frozenset("attempt_started launched attempt_ended job_ended thread_ended dropped launch_failed limit_learned route_observed run_early_end run_reaped activity_scheduled activity_started activity_ended".split())
 _SHA_RE, _BASE_REF_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[A-Za-z0-9._/-]+$")
 _REQ_TICKET, _REQ_HEADED = re.compile(r"^ticket:([^#:\s]+/[^#:\s]+)#(\d+):a(\d+)$"), re.compile(r"^(gate|fix|review|prereview|prereview-fix|vote|check):([^#:\s]+/[^#:\s]+)#(\d+):([0-9a-f]{7,40})(?::(.+))?$")
 _SOL_OPT, _LIGHT, _HARD = [{"id": "reasoningEffort", "value": "max"}], ("quick", "chore", "standard", "ui", "research"), ("rca", "risky", "design", "hard")
@@ -70,8 +70,23 @@ def supports_amp(sel: Any) -> bool:
     return m.startswith(("openai/", "anthropic/", "google-vertex/", "xai/")) and m not in AMP_UNSUPPORTED
 
 def _parse_req(cid: str) -> dict[str, Any]:
-    if m := _REQ_TICKET.match(cid): return {"kind": "build", "repo": m[1], "ticket": int(m[2]), "attempt_num": int(m[3])}
-    return {"kind": {"prereview-fix": "fix", "prereview": "review", "vote": "gate"}.get(m[1], m[1]), "repo": m[2], "pr": int(m[3]), "head": m[4], "suffix": m[5]} if (m := _REQ_HEADED.match(cid)) else {}
+    if p := ids.parse_activity_id(cid):
+        if p.get("raw_kind") == "ticket" or (p["kind"] == "build" and p["head"] is None):
+            return {"kind": "build", "repo": p["repo"], "ticket": p["number"], "attempt_num": p["attempt"]}
+        if p.get("raw_kind") in ("gate", "fix", "review", "prereview", "prereview-fix", "vote", "check"):
+            return {"kind": p["kind"], "repo": p["repo"], "pr": p["number"], "head": p.get("raw_head") or p["head"], "suffix": p.get("suffix") if not p.get("canonical") else f"a{p['attempt']}", "attempt_num": p["attempt"]}
+    return {}
+
+def _fail_target_key(att: str) -> str:
+    p = ids.parse_activity_id(att)
+    if p is None or (not p.get("canonical") and p.get("raw_kind") != "ticket"): return att
+    if p.get("raw_kind") == "ticket" or (p["kind"] == "build" and p["head"] is None): return f"ticket:{p['repo']}#{p['number']}"
+    return f"{p['kind']}:{p['repo']}#{p['number']}:{p['head'] or '-'}"
+
+def _review_model_key(att: str) -> str:
+    p = ids.parse_activity_id(att)
+    if p is not None and p["kind"] in REVIEW_KINDS: return f"{p['kind']}:{p['repo']}#{p['number']}:{p['head'] or '-'}"
+    return ":".join(att.split(":")[:3]) if att.startswith(REVIEW_PREFIXES) else att
 
 def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if not isinstance(raw, Mapping): return None, {}, "not_a_mapping"
@@ -80,10 +95,10 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
     if data is not None and not isinstance(data, Mapping): return ev, {}, "bad_data"
     if it is not None and (not isinstance(it, (int, str)) or isinstance(it, bool)): return ev, {}, "bad_item"
     d: Mapping[str, Any] = data or {}
-    if ev not in _KNOWN_LAUNCH_EVENTS: return ev, d, ("unknown_launch_event" if any(t in ev for t in _DOMAIN_TOKENS) else None)
+    if ev not in journal.KNOWN_EVENTS: return ev, d, ("unknown_launch_event" if any(t in ev for t in _DOMAIN_TOKENS) else None)
     return ev, d, (
-        "bad_attempt_started" if ev == "attempt_started" and not _s(raw.get("attempt")) else
-        "bad_attempt_ended" if ev == "attempt_ended" and not (_s(raw.get("attempt")) or _int(raw.get("attempt"))) else
+        "bad_attempt_started" if ev in ("attempt_started", "activity_started") and not _s(raw.get("attempt")) else
+        "bad_attempt_ended" if ev in ("attempt_ended", "activity_ended") and not (_s(raw.get("attempt")) or _int(raw.get("attempt"))) else
         "bad_provider_event" if ev in _PROVIDER_EVENTS and not (_s(d.get("provider")) or _s(raw.get("provider"))) else
         "bad_route_observed" if ev == "route_observed" and (not _s(d.get("provider")) or not isinstance(d.get("success"), bool)) else
         "bad_placement_payload" if ev == "placement" and d.get("where") not in ("local", "amp", "remote", None) else
@@ -92,10 +107,10 @@ def _shape_error(raw: Any) -> tuple[str | None, Mapping[str, Any], str | None]:
 def _fold_state(state: Any) -> dict[str, Any]:
     cfg: Mapping[str, Any] = state if isinstance(state, Mapping) else {}
     raw_in = state.get("events", ()) if isinstance(state, Mapping) else (state.events if hasattr(state, "events") and _is_seq(state.events) else state)
-    unk, raw_events = ([], raw_in) if _is_seq(raw_in) else ([{"index": -1, "event": None, "reason": "bad_events" if isinstance(state, Mapping) else "bad_state"}], ())
+    unk, raw_events = ([], list(raw_in)) if _is_seq(raw_in) else ([{"index": -1, "event": None, "reason": "bad_events" if isinstance(state, Mapping) else "bad_state"}], [])
     overflow, max_ts, orb_reset_at = _s(cfg.get("overflow_provider")) or "amp", 0.0, 0.0
     open_att, term_sig, pr_builder_sel, item_att, thr_att, receipts, blocked_exp, capacity, dropped_keys = {}, {}, {}, {}, {}, {}, {}, {}, set()
-    failed_tries, failed_models, pr_builders, head_authors, early_ends = Counter(), defaultdict(set), defaultdict(set), defaultdict(set), defaultdict(set)
+    failed_tries, failed_atts, failed_models, pr_builders, head_authors, early_ends = Counter(), set(), defaultdict(set), defaultdict(set), defaultdict(set), defaultdict(set)
     def note_author(er: Any, ep: Any, eh: Any, ek: Any, mod: Any, prov: Any = None) -> None:
         if er and ep and mod:
             if ek == "build": pr_builders[(er, ep)].add(mod)
@@ -108,10 +123,13 @@ def _fold_state(state: Any) -> dict[str, Any]:
         if ev not in _STATE_EVENTS: continue
         att_s, item, thr, kind, repo, pr, head, model, req = _s(raw.get("attempt")), raw.get("item"), _s(raw.get("thread")), _s(raw.get("kind")), _s(raw.get("repo")), _int(raw.get("pr")), _s(raw.get("head")), _s(raw.get("model")), _s(d.get("request"))
         ea_req = att_s or req or item_att.get(item)
-        if ev == "attempt_started" and att_s:
+        if ev in ("attempt_started", "activity_started") and att_s:
             p = _parse_req(att_s)
             er, ep, eh, ek, prov = repo or p.get("repo"), pr or p.get("pr"), head or p.get("head"), kind or p.get("kind") or "build", _s(d.get("provider"))
-            open_att[att_s] = {"attempt": att_s, "item": item, "thread": thr, "kind": ek, "repo": er, "pr": ep, "head": eh, "model": model, "provider": prov, "workspace": _s(d.get("workspace")) or "local", "started": _finite(d.get("started")) or ts or 0.0}
+            if att_s not in open_att:
+                open_att[att_s] = {"attempt": att_s, "item": item, "thread": thr, "kind": ek, "repo": er, "pr": ep, "head": eh, "model": model, "provider": prov, "workspace": _s(d.get("workspace")) or "local", "started": _finite(d.get("started")) or ts or 0.0}
+            elif thr and not open_att[att_s].get("thread"):
+                open_att[att_s]["thread"] = thr
             if item is not None: item_att[item] = att_s
             if thr: thr_att[thr] = att_s
             note_author(er, ep, eh, ek, model, prov)
@@ -121,8 +139,12 @@ def _fold_state(state: Any) -> dict[str, Any]:
                 if ea_req in open_att: open_att[ea_req].update(thread=thr, **({"workspace": "amp"} if thr.startswith(("runner:", "T-")) else {}))
             p = _parse_req(ea_req) if ea_req and not (repo and pr) else {}
             note_author(repo or p.get("repo"), pr or p.get("pr"), head or p.get("head"), kind, model)
-        elif ev == "attempt_ended":
-            if ea := (att_s or (f"ticket:{repo}#{t_num}:a{att_n}" if (att_n := _int(raw.get("attempt"))) and repo and (t_num := _int(raw.get("ticket"))) else None) or item_att.get(item) or thr_att.get(thr or "")): open_att.pop(ea, None); term_sig.pop(ea, None)
+        elif ev in ("attempt_ended", "activity_ended"):
+            if ea := (att_s or (f"ticket:{repo}#{t_num}:a{att_n}" if (att_n := _int(raw.get("attempt"))) and repo and (t_num := _int(raw.get("ticket"))) else None) or item_att.get(item) or thr_att.get(thr or "")):
+                open_att.pop(ea, None); term_sig.pop(ea, None)
+                out_s = str(d.get("outcome") or d.get("status") or "").strip().lower()
+                if ev == "activity_ended" and out_s in ids.RETRYABLE_OUTCOMES and ea not in failed_atts:
+                    failed_atts.add(ea); failed_tries[_fail_target_key(ea)] += 1
         elif ev == "run_early_end" and thr: early_ends[thr].add(_s(d.get("run")) or _s(d.get("key")) or f"idx:{idx}")
         elif ev == "run_reaped" and (ea := _s(d.get("run_id")) or att_s or item_att.get(item) or thr_att.get(thr or "")): open_att.pop(ea, None); term_sig.pop(ea, None)
         elif ev in ("job_ended", "thread_ended", "dropped"):
@@ -130,8 +152,10 @@ def _fold_state(state: Any) -> dict[str, Any]:
             if ev == "dropped" and ea: dropped_keys.add(ea)
             if ea in open_att: term_sig[ea] = {"outcome": {"finished": "completed", "done": "completed"}.get(o := (_gs(d, "outcome", "status") or ("dropped" if ev == "dropped" else "completed")), o), "thread": thr or open_att[ea].get("thread"), "ts": ts}
         elif ev == "launch_failed" and ea_req:
-            failed_tries[ea_req] = max(failed_tries[ea_req] + 1, _int(d.get("tries")) or 1)
-            if model: failed_models[":".join(ea_req.split(":")[:3]) if ea_req.startswith(REVIEW_PREFIXES) else ea_req].add(f"{rp}:{model.split('/')[-1]}" if (rp := (open_att.get(ea_req) or {}).get("provider")) else model)
+            tkey = _fail_target_key(ea_req)
+            failed_atts.add(ea_req)
+            failed_tries[tkey] = max(failed_tries[tkey] + 1, _int(d.get("tries")) or 1)
+            if model: failed_models[_review_model_key(ea_req)].add(f"{rp}:{model.split('/')[-1]}" if (rp := (open_att.get(ea_req) or {}).get("provider")) else model)
             if ea_req in open_att and not open_att[ea_req].get("thread"): term_sig[ea_req] = {"outcome": "failed", "thread": None, "ts": ts}
         elif ev in _PROVIDER_EVENTS or ev == "limit_learned":
             if not (prov := _s(d.get("provider")) or _s(raw.get("provider"))) or is_retired(prov): continue
@@ -146,7 +170,7 @@ def _fold_state(state: Any) -> dict[str, Any]:
     reconciled = [{"event": "attempt_ended", "actor": "launch", "attempt": ak, "item": rec.get("item"), "thread": sig.get("thread"), "repo": rec.get("repo"), "pr": rec.get("pr"), "head": rec.get("head"), "data": {"outcome": sig["outcome"], "seconds": round(max(0.0, sig["ts"] - rec["started"]) if isinstance(sig.get("ts"), float) and rec.get("started") else 0.0, 3)}} for ak, sig in list(term_sig.items()) if (rec := open_att.pop(ak, None)) is not None]
     ac = Counter({k: v for k, v in (cfg.get("active_counts") or {}).items() if isinstance(k, str) and _int(v)} if isinstance(cfg.get("active_counts"), Mapping) else {})
     ac.update(f"{r['provider']}:{r['model'].split('/')[-1]}" for r in open_att.values() if r.get("provider") and r.get("model"))
-    return {"cfg": cfg, "models": cfg["models"] if isinstance(cfg.get("models"), Mapping) else DEFAULT_MODELS, "repos": cfg["repos"] if isinstance(cfg.get("repos"), Mapping) else DEFAULT_REPOS,
+    return {"cfg": cfg, "raw_events": raw_events, "models": cfg["models"] if isinstance(cfg.get("models"), Mapping) else DEFAULT_MODELS, "repos": cfg["repos"] if isinstance(cfg.get("repos"), Mapping) else DEFAULT_REPOS,
             "local_repos": frozenset(str(x).casefold().rstrip("/").rsplit("/", 1)[-1] for x in cfg["local_repos"]) if _is_seq(cfg.get("local_repos")) else LOCAL_REPOS,
             "live_local": cfg["live_local"] if "live_local" in cfg else sum(1 for r in open_att.values() if r.get("workspace") != "amp"),
             "open_attempts": open_att, "early_ends": early_ends, "receipts": receipts, "failed_tries": failed_tries, "dropped_keys": dropped_keys, "failed_models": failed_models, "orb_cooled": orb_reset_at > now, "capacity": capacity, "active_counts": ac, "pr_builders": pr_builders, "pr_builder_sel": pr_builder_sel, "head_authors": head_authors, "reconciled": reconciled, "unknown": unk,
@@ -181,7 +205,7 @@ def _pick(entries: Iterable[Mapping[str, Any]], *, task_type: str, pref: str | N
 def _select_model(w: Mapping[str, Any], kind: str, task_type: str, repo: str | None, pr: int | None, head: str | None, attempt: str, *, require_amp: bool, st: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     models, list_name = st["models"], (task_type if task_type in ("review", "fix", "panel") else "build")
     entries, after_refusal = models.get(list_name) or (), bool(w.get("afterRefusal") or w.get("after_refusal"))
-    blocked = set(st["blocked"]) | {x for x in (w.get("refused") or ()) if isinstance(x, str) and x} | (st["failed_models"].get(":".join(attempt.split(":")[:3]) if attempt.startswith(REVIEW_PREFIXES) else attempt, set()) if kind in REVIEW_KINDS else set())
+    blocked = set(st["blocked"]) | {x for x in (w.get("refused") or ()) if isinstance(x, str) and x} | (st["failed_models"].get(_review_model_key(attempt), set()) if kind in REVIEW_KINDS else set())
     flat_bm: list[Any] = [m for k in ("builder_models", "builderModels") if _is_seq(w.get(k)) for m in w[k]] + ([w["builder_model"]] if _s(w.get("builder_model")) else []) + (list(st["pr_builders"].get((repo, pr), ())) + (list(st["head_authors"].get((repo, pr, head), ())) if head else []) if repo and pr else [])
     b_vendors, exp_sel = {v for m in flat_bm if (v := vendor_of(m, models))}, (w["modelSelection"] if "modelSelection" in w else w.get("model_selection"))
     if exp_sel is not None and not (task_type != "panel" and model_shape_ok(exp_sel) and is_retired(exp_sel)):
@@ -218,6 +242,22 @@ def _ws_strategy(w: Mapping[str, Any], kind: str, head: str | None, base: str, b
     if scratch or ws is None: return (None if scratch else {"type": "worktree", "baseRef": f"origin/{base}" if base else DEFAULT_BASE_REF, "startFromOrigin": True}), None
     return ({**ws, "baseRef": DEFAULT_BASE_REF, "startFromOrigin": ws.get("startFromOrigin", True)} if ws.get("type") == "worktree" and not _s(ws.get("baseRef")) else ws), None
 
+def _attempt_id(raw_events: Sequence[Any], w: Mapping[str, Any], kind: str, repo: str | None, ticket: int | None, pr: int | None, head: str | None, st: Mapping[str, Any], oi: int) -> str:
+    if raw_req := _gs(w, "clientRequestId", "request", "attempt"): return raw_req
+    retry, explicit = bool(w.get("retry")), _int(w.get("attempt_num")) or _int(w.get("attempt"))
+    if repo and pr and head and (kind in REVIEW_KINDS or kind in ("fix", "check")):
+        eff_kind = kind if kind in ("prereview", "vote", "fix", "check") else "gate"
+        if explicit is not None: return ids.format_activity_id(eff_kind, repo, pr, head=head, attempt=explicit)
+        info = ids.inspect_attempts(raw_events, eff_kind, repo, pr, head=head)
+        if not retry and info["latest_outcome"] in ("ok", "completed", "finished") and info["latest_id"] in st["receipts"]: return str(info["latest_id"])
+        return ids.format_activity_id(eff_kind, repo, pr, head=head, attempt=info["next_attempt"])
+    if repo and ticket:
+        if explicit is not None: return f"ticket:{repo}#{ticket}:a{explicit}"
+        info = ids.inspect_attempts(raw_events, "build", repo, ticket, head=None)
+        if not retry and info["latest_outcome"] in ("ok", "completed", "finished") and info["latest_id"] in st["receipts"]: return str(info["latest_id"])
+        return f"ticket:{repo}#{ticket}:a{info['next_attempt']}"
+    return f"launch:{kind}:{w['item'] if w.get('item') is not None else oi}"
+
 def plan(state: Any, want: Any) -> Plan:
     """Plan launch requests and attempt records purely from journal state and wanted work."""
     st = _fold_state(state)
@@ -238,9 +278,10 @@ def plan(state: Any, want: Any) -> Plan:
         repo, repo_cfg = _repo_meta(_s(w.get("repo")) or p.get("repo"), pid_in, st["repos"])
         project_id, ticket, pr, head = pid_in or _s(repo_cfg.get("projectId")), _int(w.get("ticket")) or _int(w.get("issue")) or p.get("ticket"), _int(w.get("pr")) or p.get("pr"), _s(w.get("head")) or p.get("head")
         base, base_sha, retry, scratch = _s(w.get("base")) or "main", _gs(w, "base_sha", "baseSha"), bool(w.get("retry")), bool(w.get("scratch"))
-        attempt = raw_req or (f"{kind if kind in ('prereview', 'vote', 'fix', 'check') else 'gate'}:{repo}#{pr}:{head}" if repo and pr and head and (kind in REVIEW_KINDS or kind in ("fix", "check")) else f"ticket:{repo}#{ticket}:a{_int(w.get('attempt_num')) or _int(w.get('attempt')) or 1}" if repo and ticket else f"launch:{kind}:{w['item'] if w.get('item') is not None else oi}")
+        attempt = _attempt_id(st["raw_events"], w, kind, repo, ticket, pr, head, st, oi)
         lclass = "review" if kind in REVIEW_KINDS or attempt.startswith(REVIEW_PREFIXES) else "build"
-        dup_err = ("duplicate_in_batch" if attempt in planned else "already_active" if attempt in st["open_attempts"] else "max_attempts" if (attempt in st["dropped_keys"] and not retry) or st["failed_tries"][attempt] >= MAX_ATTEMPTS else "at_cap" if live_total >= cap else "review_at_cap" if lclass == "review" and live_review >= rev_lim else "build_at_cap" if lclass == "build" and (live_total - live_review) >= build_lim else None)
+        fail_cnt = max(st["failed_tries"][attempt], st["failed_tries"][_fail_target_key(attempt)])
+        dup_err = ("duplicate_in_batch" if attempt in planned else "already_active" if attempt in st["open_attempts"] else "max_attempts" if (attempt in st["dropped_keys"] and not retry) or fail_cnt >= MAX_ATTEMPTS else "at_cap" if live_total >= cap else "review_at_cap" if lclass == "review" and live_review >= rev_lim else "build_at_cap" if lclass == "build" and (live_total - live_review) >= build_lim else None)
         if attempt in st["receipts"] and not retry and dup_err in (None, "max_attempts"): skip(oi, "already_launched", attempt, thread=st["receipts"][attempt]); continue
         if dup_err: skip(oi, dup_err, attempt); continue
         brief, title, rt_mode = (b if isinstance(b := next((w[k] for k in ("brief", "message", "prompt") if k in w), ""), str) else ""), _s(w.get("title")) or attempt, _gs(w, "runtimeMode", "runtime_mode") or "full-access"

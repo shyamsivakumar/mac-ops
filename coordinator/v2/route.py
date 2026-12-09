@@ -10,6 +10,7 @@ import math
 import re
 from types import MappingProxyType
 from typing import Any, NamedTuple
+from coordinator.v2 import journal
 
 LISTS: tuple[str, ...] = ("build", "fix", "review", "panel")
 COOLDOWN_BASE_SECONDS, COOLDOWN_MAX_SECONDS, QUOTA_BLOCK_SECONDS = 180.0, 900.0, 3600.0
@@ -20,7 +21,6 @@ _RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "too many requests", "service_o
 _REVIEW_KINDS, _FIX_KINDS = frozenset(("review", "gate", "prereview", "vote")), frozenset(("fix", "check", "prereview-fix"))
 _EV_KIND = {"provider_exhausted": "exhausted", "provider_blocked": "blocked", "provider_rate_limited": "rate_limit", "provider_probe_failed": "probe_failed"}
 _REFUSAL_KINDS, _LEARNED_KINDS = frozenset(_EV_KIND.values()), frozenset(_EV_KIND.values()) | {"capacity"}
-_KNOWN_ROUTE_EVS = _EV_KIND.keys() | {"provider_unblocked", "route_observed", "route_result", "limit_learned"}
 _END_EVS = frozenset(("attempt_ended", "job_ended", "launch_failed", "dropped", "thread_ended", "run_reaped"))
 _STATUS_RE, _RETRY_DELAY_RE, _RESETS_UTC_RE = re.compile(r"^[1-5][0-9]{2}$"), re.compile(r"requested\s+(\d+)\s*s\s+retry delay"), re.compile(r"resets at\s+(\d{1,2}):(\d{2})\s*UTC")
 _SOL_OPT, _LIGHT, _HARD = ({"id": "reasoningEffort", "value": "max"},), ("quick", "chore", "standard", "ui", "research"), ("rca", "risky", "design", "hard")
@@ -123,7 +123,7 @@ def _check_shape(raw: Any) -> tuple[str | None, Mapping[str, Any], float | None,
         if raw.get(fld) is not None and chk(raw[fld]) is None: return ev, {}, ts, err
     d: Mapping[str, Any] = data or {}
     has_prov, err = (_s(d.get("provider")) or _s(raw.get("provider"))) is not None, None
-    if ev not in _KNOWN_ROUTE_EVS and any(w in ev for w in ("route", "provider", "limit", "quota")): err = "unknown_route_event"
+    if ev not in journal.KNOWN_EVENTS and any(w in ev for w in ("route", "provider", "limit", "quota")): err = "unknown_route_event"
     elif ev in _EV_KIND or ev == "provider_unblocked": err = "bad_provider_event" if not has_prov else ("bad_limit_value" if _bad_nums(d, ("seconds",), (), ("reset_at", "expires_at")) else None)
     elif ev == "route_observed" and (_s(d.get("provider")) is None or not isinstance(d.get("success"), bool) or _bad_nums(d, (), ("demand",))): err = "bad_route_observed"
     elif ev == "limit_learned" and (not has_prov or (d.get("kind") is not None and d.get("kind") not in _LEARNED_KINDS) or _bad_nums(d, ("seconds",), ("capacity", "demand"), ("reset_at", "expires_at")) or (_first_num(d, "capacity", "demand", "reset_at", "expires_at", "seconds") is None and d.get("kind") not in _REFUSAL_KINDS)): err = "bad_limit_learned"

@@ -10,7 +10,7 @@ from pathlib import Path
 import pwd
 import unittest
 
-from coordinator.v2 import launch
+from coordinator.v2 import ids, launch
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCH_PATH = ROOT / "coordinator" / "v2" / "launch.py"
@@ -310,7 +310,7 @@ class V2LaunchConstraintsTests(unittest.TestCase):
         lines = source.splitlines()
         self.assertLessEqual(len(lines), 420, f"launch.py has {len(lines)} lines (target <= 420)")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections", "collections.abc", "math", "re", "typing"}
+        allowed = {"__future__", "collections", "collections.abc", "coordinator.v2", "math", "re", "typing"}
         imported: set[str] = set()
         forbidden_calls = {"open", "eval", "exec", "__import__"}
         for node in ast.walk(tree):
@@ -335,7 +335,7 @@ class V2LaunchPolicyTests(unittest.TestCase):
         self.assertEqual(res.requests[0].workspace, "local")
         self.assertEqual(res.requests[0].workspace_strategy, {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": True})
         self.assertEqual(res.attempts[0]["event"], "attempt_started")
-        self.assertEqual(res.attempts[0]["attempt"], f"gate:{REPO_MO}#10:{HEAD_A}")
+        self.assertEqual(res.attempts[0]["attempt"], f"gate:{REPO_MO}#10:{HEAD_A[:7]}:a1")
 
         unblocked = blocked_api + [{"event": "provider_unblocked", "ts": 200.0, "data": {"provider": "openai-api:gpt-6.2-astra"}}]
         res_unb = launch.plan(unblocked, {"kind": "gate", "repo": REPO_MO, "pr": 10, "head": HEAD_A})
@@ -409,17 +409,19 @@ class V2LaunchPolicyTests(unittest.TestCase):
 
     def test_failure_path_mid_wait_state_changes_and_retry_after_launch_failed(self) -> None:
         want = {"kind": "gate", "repo": REPO_MO, "pr": 30, "head": HEAD_A}
-        att_id = f"gate:{REPO_MO}#30:{HEAD_A}"
+        att_id = f"gate:{REPO_MO}#30:{HEAD_A[:7]}:a1"
         p0 = launch.plan([], want)
         self.assertEqual(len(p0.requests), 1)
+        self.assertEqual(p0.requests[0].attempt, att_id)
         # Mid-wait: attempt_started arrived -> already_active
         s1 = [p0.attempts[0]]
         self.assertEqual(launch.plan(s1, want).skipped[0]["reason"], "already_active")
         # Mid-wait dispatch failure (tries=1 < MAX_ATTEMPTS): closes open attempt with attempt_ended(failed)
-        # and allows retry immediately (not stranded on already_active), rotating past failed reviewer!
+        # and allows retry immediately with incremented :a2 (not stranded on already_active), rotating past failed reviewer!
         s_fail1 = s1 + [{"event": "launch_failed", "ts": 25.0, "attempt": att_id, "model": "openai/gpt-6.2-astra", "data": {"tries": 1}}]
         p_retry = launch.plan(s_fail1, want)
         self.assertEqual(len(p_retry.requests), 1)
+        self.assertEqual(p_retry.requests[0].attempt, f"gate:{REPO_MO}#30:{HEAD_A[:7]}:a2")
         self.assertEqual(p_retry.requests[0].model_selection, {"instanceId": "codex", "model": "gpt-6.2-astra"})
         self.assertEqual([a["event"] for a in p_retry.attempts], ["attempt_ended", "attempt_started"])
         self.assertEqual(p_retry.attempts[0]["data"]["outcome"], "failed")
@@ -475,8 +477,8 @@ class V2LaunchPolicyTests(unittest.TestCase):
         stream = [
             {"event": "launch_unknown_shape", "data": {}},
             {"event": "provider_exhausted", "ts": 100.0, "data": {"provider": "antigravity:gemini-4-neon", "reset_at": 900.0}},
-            {"event": "attempt_started", "ts": 110.0, "attempt": f"gate:{REPO_MO}#50:{HEAD_A}", "data": {"provider": "codex"}},
-            {"event": "launch_failed", "ts": 115.0, "attempt": f"gate:{REPO_MO}#50:{HEAD_A}", "data": {"tries": 3}},
+            {"event": "attempt_started", "ts": 110.0, "attempt": f"gate:{REPO_MO}#50:{HEAD_A[:7]}:a1", "data": {"provider": "codex"}},
+            {"event": "launch_failed", "ts": 115.0, "attempt": f"gate:{REPO_MO}#50:{HEAD_A[:7]}:a1", "data": {"tries": 3}},
             {"event": "attempt_started", "ts": 120.0, "attempt": f"ticket:{REPO_MO}#52:a1", "data": {"provider": "antigravity"}},
             {"event": "launch_failed", "ts": 125.0, "attempt": f"ticket:{REPO_MO}#52:a1", "data": {"tries": 1}},
         ]
@@ -484,12 +486,12 @@ class V2LaunchPolicyTests(unittest.TestCase):
             {"kind": "gate", "repo": REPO_MO, "pr": 50, "head": HEAD_A},       # max_attempts
             {"kind": "build", "repo": REPO_MO, "ticket": 51, "afterRefusal": True,
              "modelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"}},  # falls back to cursor
-            {"kind": "build", "repo": REPO_MO, "ticket": 52, "retry": True},  # retries after 1 failed dispatch
+            {"kind": "build", "repo": REPO_MO, "ticket": 52, "retry": True},  # retries as :a2 after 1 failed dispatch
             "corrupt-want",                                                    # bad_want
         ]
         res = launch.plan({"events": stream, "now": 200.0}, wants)
         self.assertEqual(len(res.unknown), 1)
-        self.assertEqual([r.attempt for r in res.requests], [f"ticket:{REPO_MO}#51:a1", f"ticket:{REPO_MO}#52:a1"])
+        self.assertEqual([r.attempt for r in res.requests], [f"ticket:{REPO_MO}#51:a1", f"ticket:{REPO_MO}#52:a2"])
         self.assertEqual([r.model_selection for r in res.requests], [{"instanceId": "cursor", "model": "default"}] * 2)
         self.assertEqual({s["reason"] for s in res.skipped}, {"max_attempts", "bad_want"})
 
@@ -504,7 +506,7 @@ class V2LaunchPolicyTests(unittest.TestCase):
         ]
         res = launch.plan({"events": [], "cap": 3, "review_max": 1, "local_slots": 2, "load": 4.0, "cpus": 14}, wants)
         self.assertEqual([r.attempt for r in res.requests], [
-            f"gate:{REPO_AT}#2:{HEAD_A}", f"ticket:{REPO_AT}#4:a1", f"ticket:{REPO_AT}#1:a1",
+            f"gate:{REPO_AT}#2:{HEAD_A[:7]}:a1", f"ticket:{REPO_AT}#4:a1", f"ticket:{REPO_AT}#1:a1",
         ])
         self.assertEqual([r.workspace for r in res.requests], ["local", "local", "amp"])
         self.assertEqual({s["reason"] for s in res.skipped}, {"duplicate_in_batch", "review_at_cap", "at_cap"})
@@ -529,6 +531,102 @@ class V2LaunchReplay20261205Tests(unittest.TestCase):
         }
         for diff in summary["differences"]:
             self.assertIn(diff["class"], allowed_classes, f"unclassified difference: {diff}")
+
+
+class V2ActivityIdsAndS3Tests(unittest.TestCase):
+    def test_format_and_parse_activity_id(self) -> None:
+        self.assertEqual(
+            ids.format_activity_id("gate", REPO_MO, 2155, "1a2b3c4deadbeef", attempt=2),
+            f"gate:{REPO_MO}#2155:1a2b3c4:a2",
+        )
+        self.assertEqual(
+            ids.format_activity_id("build", REPO_MO, 2155, head=None, attempt=1),
+            f"build:{REPO_MO}#2155:-:a1",
+        )
+        parsed = ids.parse_activity_id(f"fix:{REPO_MO}#2155:1a2b3c4:a3")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(
+            (parsed["kind"], parsed["repo"], parsed["number"], parsed["head"], parsed["attempt"], parsed["canonical"]),
+            ("fix", REPO_MO, 2155, "1a2b3c4", 3, True),
+        )
+        legacy_t = ids.parse_activity_id(f"ticket:{REPO_MO}#99:a4")
+        self.assertIsNotNone(legacy_t)
+        assert legacy_t is not None
+        self.assertEqual((legacy_t["kind"], legacy_t["number"], legacy_t["head"], legacy_t["attempt"]), ("build", 99, None, 4))
+        self.assertIsNone(ids.parse_activity_id("not-an-id"))
+        with self.assertRaises(ValueError):
+            ids.format_activity_id("gate", "badrepo", 1, HEAD_A, 1)
+        with self.assertRaises(ValueError):
+            ids.format_activity_id("gate", REPO_MO, 0, HEAD_A, 1)
+        with self.assertRaises(ValueError):
+            ids.format_activity_id("gate", REPO_MO, 1, "not-hex", 1)
+
+    def test_next_attempt_id_resends_active_and_increments_on_retryable_outcomes(self) -> None:
+        head = "1a2b3c4" + "0" * 33
+        self.assertEqual(ids.next_attempt_id([], "gate", REPO_MO, 2155, head=head), f"gate:{REPO_MO}#2155:1a2b3c4:a1")
+        active = [{"event": "activity_started", "ts": 100.0, "attempt": f"gate:{REPO_MO}#2155:1a2b3c4:a1", "kind": "gate", "repo": REPO_MO, "pr": 2155, "head": head}]
+        self.assertEqual(ids.next_attempt_id(active, "gate", REPO_MO, 2155, head=head), f"gate:{REPO_MO}#2155:1a2b3c4:a1")
+
+        events = list(active)
+        for idx, outcome in enumerate(("lost", "timed_out", "failed", "load_timeout"), 1):
+            cur_id = f"gate:{REPO_MO}#2155:1a2b3c4:a{idx}"
+            if idx > 1:
+                events.append({"event": "activity_started", "ts": 100.0 + idx * 10, "attempt": cur_id, "kind": "gate", "repo": REPO_MO, "pr": 2155, "head": head})
+            events.append({"event": "activity_ended", "ts": 105.0 + idx * 10, "attempt": cur_id, "data": {"outcome": outcome}})
+            self.assertEqual(
+                ids.next_attempt_id(events, "gate", REPO_MO, 2155, head=head),
+                f"gate:{REPO_MO}#2155:1a2b3c4:a{idx + 1}",
+            )
+
+        # Separate head on same PR starts fresh at :a1
+        self.assertEqual(ids.next_attempt_id(events, "gate", REPO_MO, 2155, head="9f8e7d6" + "0" * 33), f"gate:{REPO_MO}#2155:9f8e7d6:a1")
+
+    def test_launch_plan_attempt_ids_for_gate_fix_build_and_request_id_reuse_scenario(self) -> None:
+        head = "1a2b3c4" + "0" * 33
+        # Gate, fix, and build all produce :a<n> IDs
+        g1 = launch.plan([], {"kind": "gate", "repo": REPO_MO, "pr": 70, "head": head})
+        f1 = launch.plan([], {"kind": "fix", "repo": REPO_MO, "pr": 70, "head": head})
+        b1 = launch.plan([], {"kind": "build", "repo": REPO_MO, "ticket": 70})
+        self.assertEqual(g1.requests[0].attempt, f"gate:{REPO_MO}#70:1a2b3c4:a1")
+        self.assertEqual(f1.requests[0].attempt, f"fix:{REPO_MO}#70:1a2b3c4:a1")
+        self.assertEqual(b1.requests[0].attempt, f"ticket:{REPO_MO}#70:a1")
+
+        # Pending activity_scheduled (not yet started) reuses :a1 on resend
+        sched = [{"event": "activity_scheduled", "ts": 10.0, "attempt": g1.requests[0].attempt, "repo": REPO_MO, "pr": 70, "head": head, "kind": "gate"}]
+        self.assertEqual(launch.plan(sched, {"kind": "gate", "repo": REPO_MO, "pr": 70, "head": head}).requests[0].attempt, g1.requests[0].attempt)
+
+        # Retry after lost/timed_out/load_timeout increments attempt and caps at MAX_ATTEMPTS
+        stream = [
+            {"event": "activity_started", "ts": 10.0, "attempt": f"fix:{REPO_MO}#71:1a2b3c4:a1", "repo": REPO_MO, "pr": 71, "head": head, "kind": "fix"},
+            {"event": "activity_ended", "ts": 20.0, "attempt": f"fix:{REPO_MO}#71:1a2b3c4:a1", "data": {"outcome": "lost"}},
+        ]
+        r2 = launch.plan(stream, {"kind": "fix", "repo": REPO_MO, "pr": 71, "head": head})
+        self.assertEqual(r2.requests[0].attempt, f"fix:{REPO_MO}#71:1a2b3c4:a2")
+        stream.extend([
+            {"event": "activity_started", "ts": 30.0, "attempt": f"fix:{REPO_MO}#71:1a2b3c4:a2", "repo": REPO_MO, "pr": 71, "head": head, "kind": "fix"},
+            {"event": "activity_ended", "ts": 40.0, "attempt": f"fix:{REPO_MO}#71:1a2b3c4:a2", "data": {"outcome": "load_timeout"}},
+        ])
+        r3 = launch.plan(stream, {"kind": "fix", "repo": REPO_MO, "pr": 71, "head": head})
+        self.assertEqual(r3.requests[0].attempt, f"fix:{REPO_MO}#71:1a2b3c4:a3")
+        stream.extend([
+            {"event": "activity_started", "ts": 50.0, "attempt": f"fix:{REPO_MO}#71:1a2b3c4:a3", "repo": REPO_MO, "pr": 71, "head": head, "kind": "fix"},
+            {"event": "activity_ended", "ts": 60.0, "attempt": f"fix:{REPO_MO}#71:1a2b3c4:a3", "data": {"outcome": "timed_out"}},
+        ])
+        r4 = launch.plan(stream, {"kind": "fix", "repo": REPO_MO, "pr": 71, "head": head})
+        self.assertEqual(r4.requests, ())
+        self.assertEqual(r4.skipped[0]["reason"], "max_attempts")
+
+        # Replay request-id-reuse scenario from repo (hermetic, zero HOME reads)
+        sc_path = ROOT / "coordinator" / "replay" / "scenarios" / "request-id-reuse" / "journal.jsonl"
+        sc_rows = [json.loads(ln) for ln in sc_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        want_sc = {"kind": "gate", "repo": REPO_MO, "pr": 2155, "head": head}
+        before_timeout = [r for r in sc_rows if float(r["ts"]) < 1765236145.0]
+        self.assertEqual(launch.plan(before_timeout, want_sc).skipped[0]["reason"], "already_active")
+        after_timeout = [r for r in sc_rows if float(r["ts"]) <= 1765236145.0]
+        retry_plan = launch.plan(after_timeout, want_sc)
+        self.assertEqual(len(retry_plan.requests), 1)
+        self.assertEqual(retry_plan.requests[0].attempt, f"gate:{REPO_MO}#2155:1a2b3c4:a2")
 
 
 if __name__ == "__main__":

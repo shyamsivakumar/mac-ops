@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""CLI runner for Harness v2 replay gate scenarios."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from coordinator.v2 import replay  # noqa: E402
+
+DEFAULT_SCENARIOS_DIR = ROOT / "coordinator" / "replay" / "scenarios"
+
+
+def _resolve_scenarios(raw_dirs: list[str] | None) -> list[Path]:
+    if raw_dirs:
+        return [Path(d) for d in raw_dirs]
+    if not DEFAULT_SCENARIOS_DIR.is_dir():
+        return []
+    return [p for p in sorted(DEFAULT_SCENARIOS_DIR.iterdir()) if p.is_dir()]
+
+
+def parse_decider_spec(raw: str) -> tuple[str, tuple[str, ...]]:
+    """Parse --decider spec ('python' or 'ts[:gate,land,fix]')."""
+    spec = raw.strip()
+    if spec == "python":
+        return "python", ()
+    if spec == "ts":
+        return "ts", ("gate", "land", "fix")
+    if spec.startswith("ts:"):
+        fields = tuple(dict.fromkeys(part.strip() for part in spec[3:].split(",") if part.strip()))
+        if not fields or any(f not in replay.VALID_DECIDER_FIELDS for f in fields):
+            raise ValueError(f"invalid --decider ts subset: {raw!r} (expected subset of gate,land,fix)")
+        return "ts", fields
+    raise ValueError(f"unknown --decider mode {raw!r} (expected python or ts:gate,land,fix)")
+
+
+def run_ts_replay(journal_path: Path, *, root: Path = ROOT) -> dict[str, Any]:
+    """Invoke core-ts `coord replay <journal_path> --json` and return parsed JSON output."""
+    core_ts_dir = root / "coordinator" / "core-ts"
+    dist_bin = core_ts_dir / "dist" / "coord"
+    abs_journal = str(journal_path.resolve())
+    if dist_bin.is_file() and os.access(dist_bin, os.X_OK):
+        cmd = [str(dist_bin), "replay", abs_journal, "--json"]
+        cwd = root
+    else:
+        cmd = ["bun", "run", str(core_ts_dir / "src" / "cli.ts"), "replay", abs_journal, "--json"]
+        cwd = core_ts_dir
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, shell=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"ts replay failed: {detail}")
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"ts replay returned malformed JSON: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("pr_decisions"), dict):
+        raise RuntimeError("ts replay JSON missing pr_decisions object")
+    return payload
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run Harness v2 replay gate scenarios.")
+    parser.add_argument("--scenario", action="append", dest="scenarios", help="Scenario directory (repeatable).")
+    parser.add_argument("--mutate", default=None, help="Mutation mode to verify detection.")
+    parser.add_argument("--repeat-check", action="store_true", help="Verify byte-identical repeated replay.")
+    parser.add_argument("--props", action="store_true", help="Run A++ invariant property checks (props.py).")
+    parser.add_argument("--decider", default="python", help="Decider to run/compare: python or ts:gate,land,fix.")
+    parser.add_argument("--json", action="store_true", dest="json_out", help="Output JSON report.")
+    args = parser.parse_args(argv)
+
+    if args.mutate is not None and args.mutate not in replay.SUPPORTED_MUTATIONS:
+        print(f"replay_gate: unknown mutate mode {args.mutate!r}", file=sys.stderr)
+        return 1
+
+    try:
+        decider_mode, decider_fields = parse_decider_spec(args.decider)
+    except ValueError as exc:
+        print(f"replay_gate: {exc}", file=sys.stderr)
+        return 1
+
+    scenarios = _resolve_scenarios(args.scenarios)
+    if not scenarios:
+        print("replay_gate: no scenario directories found", file=sys.stderr)
+        return 1
+
+    results: list[dict[str, Any]] = []
+    for sc_dir in scenarios:
+        journal_path = sc_dir / "journal.jsonl"
+        expect_path = sc_dir / "expect.json"
+        if not sc_dir.is_dir() or not journal_path.is_file() or not expect_path.is_file():
+            print(f"replay_gate: invalid scenario directory: {sc_dir}", file=sys.stderr)
+            return 1
+        res = replay.check_scenario(sc_dir, mutate=args.mutate, check_props=args.props)
+        if args.repeat_check:
+            lines = journal_path.read_text(encoding="utf-8").splitlines()
+            res["repeat_ok"] = replay.check_repeatability(lines, check_props=args.props)
+        if decider_mode == "ts":
+            expect = json.loads(expect_path.read_text(encoding="utf-8"))
+            allowed_ts = expect.get("allowed_ts_diffs") or expect.get("allowed_diffs") or ()
+            try:
+                ts_out = run_ts_replay(journal_path)
+                ts_diffs = replay.compare_decider_decisions(
+                    res["pr_decisions"], ts_out["pr_decisions"], decider_fields, allowed_diffs=allowed_ts
+                )
+            except Exception as exc:
+                ts_diffs = [{"pr": "*", "field": "*", "expected": "ts_ok", "actual": str(exc), "reason": "ts_replay_error"}]
+            res["ts_diffs"] = ts_diffs
+            res["ts_ok"] = len(ts_diffs) == 0
+            res["ok"] = res["ok"] and res["ts_ok"]
+        results.append(res)
+
+    all_ok = all(r["ok"] and r.get("repeat_ok", True) for r in results)
+    if args.json_out:
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "mutate": args.mutate,
+                    "repeat_check": args.repeat_check,
+                    "props": args.props,
+                    "decider": args.decider,
+                    "results": results,
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        for r in results:
+            passed = r["ok"] and r.get("repeat_ok", True)
+            status = "PASS" if passed else "FAIL"
+            extras: list[str] = []
+            if args.props:
+                p_info = r.get("props") or {}
+                viols = sum((p_info.get("counts") or {}).values())
+                extras.append(f"props_ok={r.get('props_ok')}, viols={viols}")
+            if decider_mode == "ts":
+                extras.append(f"ts_diffs={len(r.get('ts_diffs') or ())}")
+            extra_str = f", {', '.join(extras)}" if extras else ""
+            print(f"{status} {r['scenario']} (diffs={len(r['diffs'])}, must_not_hits={len(r['must_not_hits'])}{extra_str})")
+            for d in r["diffs"]:
+                print(f"  diff: {d}")
+            for h in r["must_not_hits"]:
+                print(f"  must_not: {h}")
+            for pd in r.get("props_diffs") or ():
+                print(f"  props_diff: {pd}")
+            for td in r.get("ts_diffs") or ():
+                print(f"  ts_diff: {td}")
+        print(f"replay_gate: {'PASS' if all_ok else 'FAIL'} ({len(results)} scenario(s))")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

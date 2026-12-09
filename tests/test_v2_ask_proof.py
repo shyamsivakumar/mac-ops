@@ -103,7 +103,7 @@ class V2AskConstraintsTests(unittest.TestCase):
     def test_stdlib_only_and_zero_io(self) -> None:
         source = ASK_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
-        allowed = {"__future__", "collections.abc", "dataclasses", "math", "re", "types", "typing"}
+        allowed = {"__future__", "collections.abc", "coordinator.v2", "dataclasses", "math", "re", "types", "typing"}
         imported: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

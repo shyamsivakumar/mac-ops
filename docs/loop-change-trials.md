@@ -1,12 +1,12 @@
 # With-and-without trials for loop, prompt and skill changes
 
 Status: design proposal for [#505](https://github.com/shyamsivakumar/mac-ops/issues/505)
-(MO-1069), written 2026-11-18. Nothing here is built. Every threshold is a
-proposal until a first trial confirms it. Building is a later ticket after
-Shyam reviews this note. Until that build exists and the #507 task set has its
-20 tasks, loop, prompt and skill changes ship under the ship-and-score rule in
-[evals.md](evals.md), and each gets a trial after the fact once the harness can
-run one.
+(MO-1069), written 2026-11-18. `evals/harbor/trial.py` implements the arm
+overlay, paired sign test, A/A control, Claim A/B rules, and `< 20` task
+validity guard (`INSUFFICIENT_TASKS`), and `evals/harbor/sets/ladder.json` now
+holds 20 verified tasks (meeting the Stage 1 task floor); `evals/harbor/trial.py verify-set` provides local red-then-green oracle verification across `evals/harbor/sets/ladder.json`. Until a live Docker
+trial confirms the thresholds and pi overlay wiring, loop, prompt and skill
+changes continue under the ship-and-score rule in [evals.md](evals.md).
 
 ## Problem
 

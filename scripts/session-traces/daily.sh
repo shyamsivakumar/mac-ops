@@ -47,6 +47,22 @@ for d in days:
         print(f"Posted to {coord}/session-eval-{d}.{{md,json}}")
 PY
   fi
+  PREV_DATE=$(TZ=America/Los_Angeles date -j -v-1d -f %Y-%m-%d "$DATE" +%Y-%m-%d 2>/dev/null || true)
+  BEHAVIOR_JSON=$STATE/session-evals/behavior-$DATE.json
+  BEHAVIOR_MD=$STATE/session-evals/behavior-$DATE.md
+  if [ -n "$PREV_DATE" ] && [ -f "$STATE/session-evals/behavior-$PREV_DATE.json" ]; then
+    /usr/bin/python3 "$REPO/mo124" behavior --auto --limit 50 \
+      --baseline "$STATE/session-evals/behavior-$PREV_DATE.json" \
+      --json --out "$BEHAVIOR_JSON" --md-out "$BEHAVIOR_MD"
+  else
+    /usr/bin/python3 "$REPO/mo124" behavior --auto --limit 50 \
+      --json --out "$BEHAVIOR_JSON" --md-out "$BEHAVIOR_MD"
+  fi
+  if [ -d "$COORD_DIR" ]; then
+    cp "$BEHAVIOR_MD" "$COORD_DIR/behavior-eval-$DATE.md"
+    cp "$BEHAVIOR_JSON" "$COORD_DIR/behavior-eval-$DATE.json"
+    printf 'Posted to %s/behavior-eval-%s.{md,json}\n' "$COORD_DIR" "$DATE"
+  fi
 } >"$runlog" 2>&1
 
 cat "$STATE/session-evals/$DATE.md"

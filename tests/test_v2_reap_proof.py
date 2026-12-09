@@ -493,5 +493,113 @@ class V2ReapReplayTests(unittest.TestCase):
         self.assertEqual(fp, [])
 
 
+class V2ReapS4ActivityTimeoutTests(unittest.TestCase):
+    def test_first_heartbeat_model_tool_and_backstop_timeouts(self) -> None:
+        # 1. Start to first heartbeat: 120s (catches launch returning dead thread with no heartbeat)
+        att_hb = f"gate:{REPO_MO}#600:1a2b3c4:a1"
+        s_dead_start = [
+            _claim(100.0, "acquire", "c-hb1", REPO_MO, 600, att_hb, 5000.0, thread="T-dead-hb", pr=600),
+            _ev(100.0, "activity_started", repo=REPO_MO, pr=600, head="1a2b3c4" + "0" * 33, attempt=att_hb, kind="gate", thread="T-dead-hb"),
+        ]
+        self.assertEqual(reap.dead(s_dead_start, now=220.0).runs, ())
+        pl_120 = reap.dead(s_dead_start, now=221.0)
+        self.assertEqual([(r.run_id, r.category, r.reason, r.action) for r in pl_120.runs], [(att_hb, "no_progress", "first_heartbeat_timeout", "settle")])
+        self.assertEqual([(c.claim_id, c.reason) for c in pl_120.claims], [("c-hb1", "run_reaped")])
+        act_ended = [e for e in pl_120.events if e.get("event") == "activity_ended"]
+        self.assertEqual(len(act_ended), 1)
+        self.assertEqual(act_ended[0]["attempt"], att_hb)
+        self.assertEqual(act_ended[0]["data"]["outcome"], "timed_out")
+        self.assertEqual(act_ended[0]["data"]["reason"], "first_heartbeat_timeout")
+        # Fixed-point convergence after reaping
+        self.assertEqual(reap.dead(s_dead_start + list(pl_120.events), now=221.0).runs, ())
+
+        # 2. Heartbeat silence: 600s model silence vs 3000s inside a tool call
+        att_model = f"fix:{REPO_MO}#601:2b3c4d5:a1"
+        s_hb = [
+            _ev(100.0, "activity_started", repo=REPO_MO, pr=601, head="2b3c4d5" + "0" * 33, attempt=att_model, kind="fix", thread="T-hb-1"),
+            _ev(150.0, "activity_heartbeat", repo=REPO_MO, pr=601, attempt=att_model, kind="fix", thread="T-hb-1", data={"progress_signature": "step1"}),
+        ]
+        # Heartbeat arrived, so 120s first-heartbeat no longer fires at t=250, and model silence <= 600s is healthy at t=750
+        self.assertEqual(reap.dead(s_hb, now=250.0).runs, ())
+        self.assertEqual(reap.dead(s_hb, now=750.0).runs, ())
+        pl_model = reap.dead(s_hb, now=751.0)
+        self.assertEqual([(r.run_id, r.reason, r.action) for r in pl_model.runs], [(att_model, "model_silence", "settle")])
+        self.assertTrue(any(e["event"] == "activity_ended" and e["data"]["outcome"] == "timed_out" for e in pl_model.events))
+
+        # Tool call silence allows up to 3000s
+        s_tool = s_hb + [
+            _ev(200.0, "activity_heartbeat", repo=REPO_MO, pr=601, attempt=att_model, kind="fix", thread="T-hb-1", data={"tool_in_progress": True, "progress_signature": "bash"}),
+        ]
+        self.assertEqual(reap.dead(s_tool, now=1200.0).runs, ())
+        self.assertEqual(reap.dead(s_tool, now=3200.0).runs, ())
+        pl_tool = reap.dead(s_tool, now=3201.0)
+        self.assertEqual([(r.run_id, r.reason, r.action) for r in pl_tool.runs], [(att_model, "tool_silence", "settle")])
+
+        # 3. Start to close max: 8100s even with continuous heartbeats
+        att_long = f"build:{REPO_MO}#602:-:a1"
+        s_long = [_ev(100.0, "activity_started", repo=REPO_MO, ticket=602, attempt=att_long, kind="build", thread="T-long")]
+        for hb_t in range(400, 8201, 300):
+            s_long.append(_ev(float(hb_t), "activity_heartbeat", repo=REPO_MO, ticket=602, attempt=att_long, kind="build", thread="T-long", data={"progress_signature": f"s-{hb_t}"}))
+        self.assertEqual(reap.dead(s_long, now=8200.0).runs, ())
+        pl_max = reap.dead(s_long, now=8201.0)
+        self.assertEqual([(r.run_id, r.reason, r.action) for r in pl_max.runs], [(att_long, "backstop_timeout", "settle")])
+        self.assertTrue(any(e["event"] == "activity_ended" and e["data"]["outcome"] == "timed_out" for e in pl_max.events))
+
+        # 4. Per-activity-kind timeout overrides in limits
+        pl_override = reap.dead({"events": s_dead_start, "limits": {"gate": {"first_heartbeat_seconds": 50.0}}}, now=151.0)
+        self.assertEqual([(r.run_id, r.reason) for r in pl_override.runs], [(att_hb, "first_heartbeat_timeout")])
+
+        # 5. Clean activity_ended(outcome="ok") is never reaped for timeout
+        s_done = s_long + [
+            _ev(450.0, "pr_opened", repo=REPO_MO, pr=602, ticket=602, head=HEAD_A),
+            _ev(500.0, "activity_ended", repo=REPO_MO, ticket=602, attempt=att_long, kind="build", thread="T-long", data={"outcome": "ok"}),
+        ]
+        self.assertEqual(reap.dead(s_done, now=9000.0).runs, ())
+
+    def test_dead_thread_holds_slot_scenario_frees_slot_and_claims_same_tick(self) -> None:
+        from coordinator.v2 import launch
+
+        sc_path = ROOT / "coordinator" / "replay" / "scenarios" / "dead-thread-holds-slot" / "journal.jsonl"
+        rows = _load_jsonl(sc_path)
+        prefix = [r for r in rows if float(r["ts"]) < 1765236150.0]  # type: ignore[arg-type]
+        head = "2b3c4d5" + "0" * 33
+        want_gate = {"kind": "gate", "repo": REPO_MO, "pr": 2156, "head": head}
+
+        # Before reap, dead thread holds the single slot (cap=1)
+        self.assertEqual(launch.plan({"events": prefix, "cap": 1}, want_gate).skipped[0]["reason"], "already_active")
+
+        pl = reap.dead(prefix, now=1765236150.0)
+        self.assertEqual([(r.run_id, r.reason, r.action) for r in pl.runs], [(f"gate:{REPO_MO}#2156:2b3c4d5:a1", "first_heartbeat_timeout", "settle")])
+        self.assertEqual([(c.claim_id, c.reason) for c in pl.claims], [("claim-2156-a1", "run_reaped")])
+        self.assertEqual([e["event"] for e in pl.events], ["run_reaped", "activity_ended", "claim_released"])
+        self.assertEqual(pl.events[1]["data"]["outcome"], "timed_out")
+
+        # After applying reap events in the same tick: reap converges, slot is free, and :a2 launches!
+        after_reap = prefix + list(pl.events)
+        pl_conv = reap.dead(after_reap, now=1765236150.0)
+        self.assertEqual((pl_conv.runs, pl_conv.claims, pl_conv.unknown_count), ((), (), 0))
+        next_launch = launch.plan({"events": after_reap, "cap": 1}, want_gate)
+        self.assertEqual(len(next_launch.requests), 1)
+        self.assertEqual(next_launch.requests[0].attempt, f"gate:{REPO_MO}#2156:2b3c4d5:a2")
+
+    def test_early_end_loop_ignores_historical_and_coordq_send_runs_on_reused_thread(self) -> None:
+        thr = "mcp:launch:reused-coordq-thread"
+        rows = [
+            _ev(100.0, "launched", repo=REPO_MO, ticket=10, thr=thr, attempt=f"ticket:{REPO_MO}#10:a1", kind="build"),
+            _ev(110.0, "attempt_ended", repo=REPO_MO, ticket=10, thread=thr, attempt=f"ticket:{REPO_MO}#10:a1", data={"status": "finished"}),
+            _ev(115.0, "run_early_end", actor="supervisor", thread=thr, data={"run": "run-1"}),
+            _ev(200.0, "launched", actor="coordq", thread=thr, item=21822, attempt="coordq:21822:0", kind="other"),
+            _ev(210.0, "attempt_ended", actor="coordq", thread=thr, item=21822, attempt="coordq:21822:0", data={"status": "completed"}),
+            _ev(215.0, "run_early_end", actor="supervisor", thread=thr, data={"run": "run-2"}),
+            _ev(300.0, "attempt_started", repo=REPO_MO, ticket=11, thread=thr, attempt=f"ticket:{REPO_MO}#11:a1", kind="build"),
+            _ev(310.0, "attempt_ended", repo=REPO_MO, ticket=11, thread=thr, attempt=f"ticket:{REPO_MO}#11:a1", data={"outcome": "interrupted"}),
+        ]
+        pl = reap.dead(rows, now=400.0)
+        ids_flagged = [r.run_id for r in pl.runs if r.reason == "early_end_loop"]
+        self.assertNotIn(f"ticket:{REPO_MO}#10:a1", ids_flagged)
+        self.assertNotIn("coordq:21822:0", ids_flagged)
+        self.assertEqual(ids_flagged, [f"ticket:{REPO_MO}#11:a1"])
+
+
 if __name__ == "__main__":
     unittest.main()
