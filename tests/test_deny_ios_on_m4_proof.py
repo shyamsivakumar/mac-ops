@@ -201,6 +201,31 @@ class IosOnM4ClaudeGuardProofTests(unittest.TestCase):
             )
             self.assertIsNone(res)
 
+    def test_claude_guard_switch_file_allows_ios_but_still_denies_force_push(self):
+        switch = self.home / ".local/state/mac-ops/ios-on-laptop"
+        for cmd in ("xcrun simctl boot X", "xcodebuild -sdk iphonesimulator build"):
+            with self.subTest(switch=False, cmd=cmd):
+                res = self._run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, chip="Apple M4 Pro")
+                self.assertIsNotNone(res)
+                self.assertEqual(res["permissionDecision"], "deny")
+                self.assertIn("[ios_on_m4]", res["permissionDecisionReason"])
+        mcp_off = self._run_hook({"tool_name": "mcp__xcodebuildmcp__boot_sim", "tool_input": {}}, chip="Apple M4 Pro")
+        self.assertIsNotNone(mcp_off)
+        self.assertEqual(mcp_off["permissionDecision"], "deny")
+        self.assertIn("[ios_on_m4]", mcp_off["permissionDecisionReason"])
+
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.write_text("")
+        for cmd in ("xcrun simctl boot X", "xcodebuild -sdk iphonesimulator build"):
+            with self.subTest(switch=True, cmd=cmd):
+                self.assertIsNone(self._run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, chip="Apple M4 Pro"))
+        self.assertIsNone(self._run_hook({"tool_name": "mcp__xcodebuildmcp__boot_sim", "tool_input": {}}, chip="Apple M4 Pro"))
+
+        push_res = self._run_hook({"tool_name": "Bash", "tool_input": {"command": "git push --force"}}, chip="Apple M4 Pro")
+        self.assertIsNotNone(push_res)
+        self.assertEqual(push_res["permissionDecision"], "deny")
+        self.assertIn("force_push", push_res["permissionDecisionReason"])
+
     def test_claude_guard_allows_macos_builds_and_simulator_reads_on_m4(self):
         for cmd in ALLOWED_ON_M4_COMMANDS:
             with self.subTest(cmd=cmd):
