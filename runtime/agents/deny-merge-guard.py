@@ -97,14 +97,14 @@ WRAPPERS = {
     "xargs",
 }
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-COMMAND_NAMES = WRAPPERS | SHELLS | {"git", "gh", "eval", "rm", "rmdir", "unlink", "trash", "find", "xcrun", "simctl", "xcodebuild", "xcodebuildmcp", "expo", "detox", "maestro", "npx", "bunx", "pnpm", "yarn", "npm"}
+COMMAND_NAMES = WRAPPERS | SHELLS | {"git", "gh", "eval", "rm", "rmdir", "unlink", "trash", "find", "xcrun", "simctl", "xcodebuild", "xcodebuildmcp", "expo", "detox", "maestro", "npx", "bunx", "pnpm", "yarn", "npm", "ssh", "run-m1-e2e", "mac_ops_fast_check.py", "heavy.py", "python", "python3"}
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}"}
 SEPARATORS = ";&|\n()`"
 MAX_NESTING = 4
 ASCEND_ROOTS = ["~/Code/slash-eureka"]
 SECRET_DIRS = ["~/.ssh"]
 SECRET_FILE_RE = "(?:^|/)\\.(?:env(?:\\.[\\w.-]+)?|netrc|npmrc|pypirc)$|(?:^|/)auth\\.json$|(?:^|/)id_(?:rsa|dsa|ed25519|ecdsa)(?:\\.[\\w-]+)*$|(?:^|/)[\\w.-]+\\.(?:pem|key)$|(?:^|/)credentials(?:\\.json)?$|(?:^|/)(?:[\\w.-]*[._-])?tokens?(?:\\.[\\w-]+)*\\.(?:json|txt|ya?ml)$|(?:^|/)\\.ssh(?:/|$)"
-FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny", "gh_pr_cli": "deny"}
+FAMILY_MODES = {"merge": "ask", "push_protected": "ask", "push_personal": "deny", "secret_files": "deny", "cloud_secret": "ask", "ascend": "ask", "force_push": "deny", "remote_delete": "deny", "protected_removal": "deny", "push_destination": "deny", "stash": "deny", "ios_on_m4": "deny", "sleep_loop": "deny", "gh_pr_cli": "deny", "heavy_wrapper": "deny"}
 ASCEND_REASON = "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval"
 SECRET_REASON = "commands on secret files (.env, auth.json, keys, tokens, ~/.ssh) are denied"
 CLOUD_REASON = "printing secret values with gcloud or heroku needs the owner's approval"
@@ -118,7 +118,7 @@ CLOUD_CLIS = {"gcloud", "bq", "heroku"}
 INTERACTIVE_MODES = {"default", "acceptEdits", "plan", "auto"}
 SECRET_FORMAT_RE = r"(?i)payload|secret|password|token|private_key|\bkey\b"
 DELETE_TOOLS = {"curl", "http", "https"}
-GUARDED_TEXT_RE = r"\b(?:gh|git|gcloud|bq|heroku|curl|http|rm|rmdir|unlink|trash|find|xcrun|simctl|xcodebuild|xcodebuildmcp|expo|detox|maestro|sleep)\b|slash-eureka|\.env|\.ssh|auth\.json"
+GUARDED_TEXT_RE = r"\b(?:gh|git|gcloud|bq|heroku|curl|http|rm|rmdir|unlink|trash|find|xcrun|simctl|xcodebuild|xcodebuildmcp|expo|detox|maestro|sleep|run-m1-e2e|mac_ops_fast_check\.py)\b|slash-eureka|\.env|\.ssh|auth\.json"
 IOS_ON_M4_REASON = "iOS simulators, builds and e2e runs belong on the M1, not this host; route them to the M1 instead"
 SLEEP_LOOP_REASON = (
     "sleep polling loops (>=10s) are denied; use Monitor with an until-loop, "
@@ -150,6 +150,18 @@ PATH_KEYS = ("file_path", "notebook_path", "path")
 PATH_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Grep", "Glob"}
 AUDIT_PATH = "~/.local/state/mac-ops/deny-audit.jsonl"
 COMMAND_LIMIT = 200
+HEAVY_WRAPPER_REASON = (
+    "heavy CPU/memory commands (xcodebuild, run-m1-e2e, mac_ops_fast_check.py) "
+    "must run through `heavy` (`~/.local/bin/heavy <cmd>`)"
+)
+HEAVY_BINARIES = {"xcodebuild", "run-m1-e2e", "mac_ops_fast_check.py"}
+FAST_CHECK_MODULES = {"mac_ops_fast_check", "scripts.mac_ops_fast_check"}
+PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+PYTHON_VALUE_FLAGS = {"-W", "-X", "-Q", "--check-hash-based-pycs"}
+SSH_VALUE_OPTIONS = {
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+    "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+}
 
 
 def verdict(decision, reason):
@@ -279,21 +291,59 @@ def parse(text, i=0, nested=False):
     return commands, n
 
 
-def real_command(words):
-    """The words after env assignments, shell keywords and wrappers such as `heavy` or `timeout`."""
-    i = 0
+def _is_command_name(name):
+    return name in COMMAND_NAMES or bool(PYTHON_BIN_RE.fullmatch(name))
+
+
+def _python_invocation(words, start):
+    """Return ('script'|'module', target, index) for the Python target after interpreter flags."""
+    i = start
+    while i < len(words):
+        arg = words[i]
+        if arg == "--":
+            return ("script", words[i + 1], i + 1) if i + 1 < len(words) else (None, None, i)
+        if arg == "-c" or arg.startswith("-c"):
+            return None, None, i
+        if arg == "-m":
+            return ("module", words[i + 1], i + 1) if i + 1 < len(words) else (None, None, i)
+        if arg.startswith("-m"):
+            return "module", arg[2:], i
+        if arg in PYTHON_VALUE_FLAGS:
+            i += 2
+        elif arg.startswith("-"):
+            i += 1
+        else:
+            return "script", arg, i
+    return None, None, i
+
+
+def _unwrap_command(words):
+    """Return (stripped_words, has_heavy) after assignments, keywords, wrappers, and heavy.py."""
+    i, has_heavy = 0, False
     while i < len(words):
         if ASSIGNMENT_RE.match(words[i]) or words[i] in KEYWORDS:
             i += 1
             continue
-        if os.path.basename(words[i]) not in WRAPPERS:
+        base = os.path.basename(words[i])
+        if base in WRAPPERS or base == "heavy.py":
+            has_heavy = has_heavy or base in {"heavy", "heavy.py"}
+            i += 1
+        elif PYTHON_BIN_RE.fullmatch(base):
+            kind, target, idx = _python_invocation(words, i + 1)
+            if kind != "script" or not target or os.path.basename(target) != "heavy.py":
+                break
+            has_heavy = True
+            i = idx + 1
+        else:
             break
-        i += 1
         while i < len(words):
             arg = words[i]
+            if arg == "--":
+                i += 1
+                break
             takes_value = (
                 words[i - 1].startswith("-")
-                and os.path.basename(arg) not in COMMAND_NAMES
+                and not _is_command_name(os.path.basename(arg))
             )
             if (
                 arg.startswith("-")
@@ -304,7 +354,12 @@ def real_command(words):
                 i += 1
             else:
                 break
-    return words[i:]
+    return words[i:], has_heavy
+
+
+def real_command(words):
+    """The words after env assignments, shell keywords and wrappers such as `heavy` or `timeout`."""
+    return _unwrap_command(words)[0]
 
 
 def shell_script(words):
@@ -742,25 +797,84 @@ def unwrap_js_runner(tool, args):
     return args[i:]
 
 
+def unwrap_xcrun(words):
+    if not words or os.path.basename(words[0]) != "xcrun":
+        return words, False
+    i, xcrun_ios_sdk = 1, False
+    while i < len(words):
+        arg = words[i]
+        if arg in XCRUN_FLAG_1 or arg.startswith("--toolchain="):
+            i += 1
+        elif arg in XCRUN_FLAG_2:
+            if arg == "--sdk" and i + 1 < len(words) and words[i + 1].lower().startswith("iphone"):
+                xcrun_ios_sdk = True
+            i += 2
+        elif arg.startswith("--sdk="):
+            if arg.split("=", 1)[1].lower().startswith("iphone"):
+                xcrun_ios_sdk = True
+            i += 1
+        else:
+            break
+    return words[i:], xcrun_ios_sdk
+
+
+def ssh_script(words):
+    if not words or os.path.basename(words[0]) != "ssh":
+        return None
+    i = 1
+    while i < len(words):
+        arg = words[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in SSH_VALUE_OPTIONS:
+            i += 2
+        elif arg.startswith("-"):
+            i += 1
+        else:
+            break
+    remote = words[i + 1 :]
+    return " ".join(remote) if remote else None
+
+
+def needs_heavy_wrapper(words):
+    words, _ = unwrap_xcrun(words)
+    if not words:
+        return False
+    tool = os.path.basename(words[0])
+    if tool in HEAVY_BINARIES:
+        return True
+    if PYTHON_BIN_RE.fullmatch(tool):
+        kind, target, _ = _python_invocation(words, 1)
+        if kind == "script" and target and os.path.basename(target) == "mac_ops_fast_check.py":
+            return True
+        return kind == "module" and target in FAST_CHECK_MODULES
+    if tool in SHELLS and shell_script(words) is None:
+        script = next((w for w in words[1:] if not w.startswith("-")), "")
+        return bool(script) and os.path.basename(script) == "run-m1-e2e"
+    return False
+
+
+def heavy_findings_for_text(text, inherited_heavy=False, depth=0):
+    found = []
+    for raw in parse(text)[0]:
+        words, cmd_heavy = _unwrap_command(raw)
+        if not words:
+            continue
+        is_heavy = inherited_heavy or cmd_heavy
+        script = shell_script(words)
+        if script is not None and depth < MAX_NESTING:
+            found += heavy_findings_for_text(script, inherited_heavy=is_heavy, depth=depth + 1)
+        remote = ssh_script(words)
+        if remote is not None and depth < MAX_NESTING:
+            found += heavy_findings_for_text(remote, inherited_heavy=False, depth=depth + 1)
+        if not is_heavy and needs_heavy_wrapper(words):
+            found.append(("heavy_wrapper", HEAVY_WRAPPER_REASON))
+    return found
+
+
 def is_ios_command(words):
-    xcrun_ios_sdk = False
-    if os.path.basename(words[0]) == "xcrun":
-        i = 1
-        while i < len(words):
-            arg = words[i]
-            if arg in XCRUN_FLAG_1 or arg.startswith("--toolchain="):
-                i += 1
-            elif arg in XCRUN_FLAG_2:
-                if arg == "--sdk" and i + 1 < len(words) and words[i + 1].lower().startswith("iphone"):
-                    xcrun_ios_sdk = True
-                i += 2
-            elif arg.startswith("--sdk="):
-                if arg.split("=", 1)[1].lower().startswith("iphone"):
-                    xcrun_ios_sdk = True
-                i += 1
-            else:
-                break
-        words = words[i:]
+    words, xcrun_ios_sdk = unwrap_xcrun(words)
     if not words:
         return False
     tool, args = os.path.basename(words[0]), words[1:]
@@ -850,6 +964,7 @@ def command_findings(commands, cwd, ascend_session, pr_mcp=False):
 def decide(command, cwd, project_dir, permission_mode, pr_mcp=False):
     ascend_session = bool(project_dir) and in_ascend(project_dir)
     found = command_findings(list(real_commands(command)), cwd, ascend_session, pr_mcp=pr_mcp)
+    found += heavy_findings_for_text(command)
     return conclude(found, command, cwd, permission_mode)
 
 
@@ -886,9 +1001,11 @@ def decide_exec(tool_name, tool_input, cwd, project_dir, permission_mode, pr_mcp
     for text, is_direct in cmds:
         parsed = list(real_commands(text))
         if not is_direct:
-            parsed = [w for w in parsed if os.path.basename(w[0]) in guarded]
+            parsed = [w for w in parsed if os.path.basename(w[0]) in guarded or PYTHON_BIN_RE.fullmatch(os.path.basename(w[0]))]
         if parsed:
             found += command_findings(parsed, cwd, ascend_session, pr_mcp=pr_mcp)
+        if is_direct or parsed:
+            found += heavy_findings_for_text(text)
     outcome = conclude(found, cmds[0][0] if cmds else tool_name, cwd, permission_mode)
     if outcome:
         outcome["target"] = tool_name
