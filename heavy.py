@@ -3693,6 +3693,9 @@ def _github_repo_at(path: Path) -> Optional[str]:
 
 
 def _require_ios_build_host(argv: Sequence[str]) -> None:
+    global _IOS_JOB, _IOS_ARGV, _IOS_ARGV_ALL, _LAPTOP_IOS
+    _IOS_JOB, _IOS_ARGV, _IOS_ARGV_ALL, _LAPTOP_IOS = False, None, None, False
+    argv = _unwrap_command(argv)
     if not argv:
         return
     if Path(argv[0]).name == "xcrun":
@@ -3712,14 +3715,13 @@ def _require_ios_build_host(argv: Sequence[str]) -> None:
     words = [Path(a).name if i == 0 else a for i, a in enumerate(argv)]
     joined = " ".join(words)
     always_ios = ((tool == "simctl" and simctl_args[:1] == ["boot"])
-                  or (tool == "xcodebuild" and re.search(r"(?i)-sdk\s+iphone|-destination\s+\S*(?:ios|iphone)", joined) is not None)
+                  or (tool == "xcodebuild" and re.search(r"(?i)-sdk\s+(?:iphone|appletv|watch|xr)|-destination\s+\S*(?:ios|iphone|tvos|appletv|watchos|visionos)", joined) is not None)
                   or re.search(r"(?:^|\s)expo\s+run:ios\b", joined) is not None
                   or tool in ("detox", "maestro")
                   or re.search(r"(?:^|\s)(?:npx|bunx|pnpm|yarn)\s+(?:exec\s+)?(?:detox|maestro)\b", joined) is not None)
     if always_ios:
-        global _IOS_ARGV
+        _IOS_JOB = True
         _IOS_ARGV = list(simctl_args) if tool == "simctl" else None
-        global _IOS_ARGV_ALL
         _IOS_ARGV_ALL = list(argv)
         _refuse_unless_m1()
         return
@@ -3732,6 +3734,8 @@ def _require_ios_build_host(argv: Sequence[str]) -> None:
     ios = _ios_repositories()
     if not any(_github_repo_at(path) in ios for path in dict.fromkeys(checkouts)):
         return
+    _IOS_JOB = True
+    _IOS_ARGV_ALL = list(argv)
     _refuse_unless_m1()
 
 
@@ -3745,79 +3749,171 @@ def _refuse_unless_m1() -> None:
             raise HeavyError("iOS builds run on the M1")
 
 
-# Laptop iOS override (Shyam 2026-12-08): while ~/.local/state/mac-ops/ios-on-laptop exists, or while the
-# M1 refuses TCP 22, iOS jobs may run here — one iOS job and at most one booted simulator. Without the
-# switch file, the override reverts by itself when the M1 answers on port 22 again.
+# Laptop iOS switch and arrival-order lock: while ~/.local/state/mac-ops/ios-on-laptop exists, or while
+# M1 refuses TCP 22, iOS jobs may run on the laptop with at most one booted simulator. One iOS job holds
+# the exclusive flock at a time on every host (including M1), granted in arrival order.
 _M1_ADDR = "100.89.131.88"
-_IOS_ARGV = None
-_IOS_ARGV_ALL = None
+_UDID_RE = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
+_IOS_WORDS_RE = re.compile(r"(?i)xcodebuild|simctl|xcrun|capture|screens|simulator|maestro|detox|run:ios|tvos|appletv|iphone|ipad|\bsim\b|launchd_sim")
+_IOS_LOCK_POLL_SECONDS = 3.0
+_IOS_ARGV = _IOS_ARGV_ALL = _LAPTOP_IOS_LOCK = None
+_LAPTOP_IOS = _IOS_JOB = False
+
+
+def _unwrap_command(argv: Sequence[str]) -> List[str]:
+    """Strip launcher prefixes so iOS checks and lock detection inspect the inner command."""
+    argv = list(argv)
+    while argv:
+        head = Path(argv[0]).name
+        if head == "env":
+            argv = argv[1:]
+            while argv and (argv[0].startswith("-") or ("=" in argv[0] and not argv[0].startswith("="))):
+                argv = argv[2:] if argv[0] in ("-u", "-C", "-S") and len(argv) > 1 else argv[1:]
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
+            argv = argv[1:]
+        elif head in ("timeout", "gtimeout"):
+            argv = argv[1:]
+            while argv and argv[0].startswith("-"):
+                argv = argv[2:] if argv[0] in ("-s", "-k", "--signal", "--kill-after") and len(argv) > 1 else argv[1:]
+            argv = argv[1:]
+        elif head in ("nice", "caffeinate", "command", "exec", "time", "nohup", "stdbuf"):
+            argv = argv[1:]
+            while argv and argv[0].startswith("-"):
+                argv = argv[2:] if argv[0] in ("-n", "-w", "-t") and len(argv) > 1 else argv[1:]
+        else:
+            break
+    return argv
+
+
+def _booted_simulators() -> Optional[set]:
+    """Return booted simulator UDIDs from launchd_sim processes, or None if ps fails."""
+    try:
+        rows = subprocess.run(["/bin/ps", "-axo", "comm=,args="], capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if rows.returncode != 0:
+        return None
+    booted = set()
+    for ln in rows.stdout.splitlines():
+        parts = ln.split(None, 1)
+        if parts and Path(parts[0]).name == "launchd_sim":
+            booted.update(_UDID_RE.findall(parts[1] if len(parts) > 1 else "") or ("?",))
+    return booted
+
+
+def _lsof_holders(path: Path) -> List[str]:
+    if not path.exists():
+        return []
+    return subprocess.run(["/usr/sbin/lsof", "-t", str(path)], capture_output=True, text=True, check=False).stdout.split()
+
+
+def _script_is_ios(argv: Sequence[str], full: str) -> bool:
+    if not (argv and (Path(argv[0]).name in ("bash", "sh", "zsh") or argv[0].endswith((".sh", ".py")))):
+        return False
+    if _IOS_WORDS_RE.search(full):
+        return True
+    for word in argv:
+        if word.endswith((".sh", ".py", ".bash", ".zsh")):
+            try:
+                body = Path(word).expanduser().read_text(errors="ignore")[:400000]
+            except OSError:
+                continue
+            if _IOS_WORDS_RE.search(body):
+                return True
+    return bool(_booted_simulators())
+
+
+def _release_laptop_ios_lock() -> None:
+    global _LAPTOP_IOS_LOCK
+    if _LAPTOP_IOS_LOCK is not None:
+        try:
+            _LAPTOP_IOS_LOCK.close()
+        finally:
+            _LAPTOP_IOS_LOCK = None
+
+
+def _hold_laptop_ios_lock(argv: Sequence[str]) -> None:
+    """Hold an arrival-order exclusive lock for iOS jobs and shut down extra booted simulators."""
+    global _LAPTOP_IOS_LOCK
+    if _LAPTOP_IOS_LOCK is not None:
+        return
+    full = " ".join(argv)
+    if not (_LAPTOP_IOS or _IOS_JOB or _script_is_ios(_unwrap_command(argv), full)):
+        return
+    path = Path.home() / ".local/state/mac-ops/laptop-ios.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    parents = {}
+    for ln in subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=False).stdout.splitlines():
+        parts = ln.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parents[int(parts[0])] = int(parts[1])
+    ancestors, cur = set(), parents.get(os.getpid(), 1)
+    while cur > 1 and cur not in ancestors:
+        ancestors.add(cur)
+        cur = parents.get(cur, 1)
+    if {int(x) for x in _lsof_holders(path) if x.isdigit()} & ancestors:
+        return
+    handle = open(path, "a+")
+    try:
+        me, told = os.getpid(), False
+        while True:
+            holders = _lsof_holders(path)
+            older = []
+            if holders:
+                rows = subprocess.run(["/bin/ps", "-o", "pid=,lstart=", "-p", ",".join(holders)], capture_output=True, text=True, check=False).stdout
+                started = {}
+                for ln in rows.splitlines():
+                    parts = ln.split(None, 1)
+                    if len(parts) == 2 and parts[0].isdigit():
+                        try:
+                            started[int(parts[0])] = time.mktime(time.strptime(parts[1].strip(), "%a %b %d %H:%M:%S %Y"))
+                        except ValueError:
+                            pass
+                mine = started.get(me)
+                if mine is not None:
+                    older = [p for p, t in started.items() if p != me and p not in ancestors and (t, p) < (mine, me)]
+            if not older:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    pass
+            if not told:
+                print("heavy: iOS: waiting for earlier iOS jobs to finish (one at a time, in arrival order)", file=sys.stderr, flush=True)
+                told = True
+            time.sleep(_IOS_LOCK_POLL_SECONDS)
+    except BaseException:
+        handle.close()
+        raise
+    os.set_inheritable(handle.fileno(), False)
+    _LAPTOP_IOS_LOCK = handle
+    wanted = set(_UDID_RE.findall(full))
+    booted = (_booted_simulators() or set()) - {"?"}
+    keep = (wanted & booted) if wanted else (set(sorted(booted)[:1]) if booted else set())
+    for udid in sorted(booted - keep):
+        subprocess.run(["/usr/bin/xcrun", "simctl", "shutdown", udid], capture_output=True, check=False)
 
 
 def _m4_ios_override_allows() -> bool:
+    global _LAPTOP_IOS
     switch = Path.home() / ".local/state/mac-ops/ios-on-laptop"
     if not switch.exists():
         try:
             with socket.create_connection((_M1_ADDR, 22), timeout=4):
                 return False
-        except OSError:
+        except ConnectionRefusedError:
             pass
-    try:
-        rows = subprocess.run(
-            ["/bin/ps", "-axo", "pid=,ppid=,comm=,args="],
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
+        except OSError:
+            return False
+    booted = _booted_simulators()
+    if booted is None:
         return switch.exists()
-    if rows.returncode != 0:
-        return switch.exists()
-    procs = {}
-    for ln in rows.stdout.splitlines():
-        parts = ln.split(None, 3)
-        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
-            procs[int(parts[0])] = (int(parts[1]), parts[2], parts[3])
-    mine, pid = set(), os.getpid()
-    while pid > 1 and pid not in mine:
-        mine.add(pid)
-        pid = procs.get(pid, (1, "", ""))[0]
-
-    def is_ios_job(comm: str, args: str) -> bool:
-        exe = Path(comm).name
-        if exe == "xcodebuild":
-            return re.search(r"(?i)iphone|platform=ios|-sdk\s+iphone", args) is not None
-        if exe == "simctl":
-            return re.search(r"\bboot\b", args) is not None
-        if exe in ("maestro", "detox"):
-            return True
-        if exe in ("java", "node"):
-            return re.search(
-                r"(?:^|[\s/])(?:maestro|detox)(?:\.jar)?\s+(?:test|record|run)\b|expo\s+run:ios",
-                args,
-            ) is not None
-        return False
-
-    others = [p for p, (_, comm, args) in procs.items() if p not in mine and is_ios_job(comm, args)]
-    if others:
-        raise HeavyError(f"laptop iOS: another iOS job is running (pid {others[0]}); one at a time")
-    # launchd_sim path holds the UDID for any device set (simctl list misses --set boots).
-    booted = set()
-    for _, comm, args in procs.values():
-        if Path(comm).name == "launchd_sim":
-            booted.update(re.findall(
-                r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", args,
-            ))
-            if not booted:
-                booted.add("?")
     if booted:
-        wanted = set(re.findall(
-            r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}",
-            " ".join(_IOS_ARGV_ALL or ()),
-        ))
+        wanted = set(_UDID_RE.findall(" ".join(_IOS_ARGV_ALL or ())))
         if (_IOS_ARGV and "boot" in _IOS_ARGV) or (wanted and not wanted <= booted):
-            raise HeavyError(
-                f"laptop iOS: a simulator is already booted ({sorted(booted)[0]}); at most one"
-            )
+            raise HeavyError(f"laptop iOS: a simulator is already booted ({sorted(booted)[0]}); at most one")
+    _LAPTOP_IOS = True
     return True
-
 
 def _project_build_args(
     argv: Sequence[str], cwd: str
@@ -3987,6 +4083,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if role_flag and arguments[:1] in (["status"], ["request-curtail"]):
             raise HeavyError("priority role requires a workload command")
         _require_ios_build_host(arguments)
+        if arguments[:1] not in (["status"], ["request-curtail"], []):
+            _hold_laptop_ios_lock(arguments)
         registry = _safe_registry_for_cli()
         _reap_over_limit(registry)
         if arguments[:1] == ["status"]:
@@ -4036,6 +4134,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (OSError, ValueError, json.JSONDecodeError):
         print("heavy: local state or command failed safely", file=sys.stderr)
         return 74
+    finally:
+        _release_laptop_ios_lock()
 
 
 def sample_with_emergency(

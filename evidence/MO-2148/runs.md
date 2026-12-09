@@ -1,6 +1,6 @@
 # MO-2148 / #2229 Empirical Runs
 
-## 1. Red run on `origin/main` (`72be9c4e7`)
+## 1. Red run on `origin/main` (`9b1fd0397`)
 
 Command:
 ```sh
@@ -24,64 +24,43 @@ ModuleNotFoundError: No module named 'tests.test_heavy_laptop_ios_proof'
 Ran 1 test in 0.000s
 
 FAILED (errors=1)
-EXIT:1
 ```
 
 ## 2. Green run on branch `mo2229-laptop-ios-override`
 
 Command:
 ```sh
-python3 -m unittest -v tests.test_heavy_laptop_ios_proof
+/usr/bin/python3 -m unittest -v tests.test_heavy_laptop_ios_proof tests.test_ios_m1_only_proof
 ```
 
 Output (exit 0):
 ```text
-test_booted_sim_blocks_foreign_udid_job (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
-test_booted_sim_blocks_second_boot (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
-test_false_positive_peers_do_not_block (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
-test_job_aimed_at_booted_udid_allowed (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
-test_m1_down_no_switch_allows (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_arrival_order_lock_contention_a_b_c_a2 (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_booted_sim_blocks_second_boot_and_foreign_udid (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_extra_booted_simulators_shut_down_after_taking_lock (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_launcher_prefix_stripping_and_npm_test_no_lock (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_m1_down_connection_refused_allows (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_m1_max_tvos_capture_holds_lock_while_tunerise_waits_and_npm_skips (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
 test_m1_port_reopen_refuses_again (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
 test_m1_up_no_switch_refuses (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
-test_peer_maestro_and_simctl_boot_one_at_a_time (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
-test_peer_xcodebuild_ios_one_at_a_time (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_nested_heavy_reuses_parent_lock (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_ps_failure_refuses_without_switch_and_allows_with_switch (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_script_body_and_booted_sim_detection_vs_npm_run_check (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_socket_timeout_and_no_route_refuse_without_switch (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
 test_switch_allows_even_when_m1_up (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_tvos_watchos_visionos_detected_as_ios (tests.test_heavy_laptop_ios_proof.HeavyLaptopIosProof) ... ok
+test_explicit_xcode_workspace_is_checked_from_another_repo (tests.test_ios_m1_only_proof.IosM1Only) ... ok
+test_m1_non_ios_and_simulator_reads_reach_admission (tests.test_ios_m1_only_proof.IosM1Only) ... ok
+test_m1_runs_the_same_ios_work (tests.test_ios_m1_only_proof.IosM1Only) ... ok
+test_m4_refuses_ios_commands_before_admission (tests.test_ios_m1_only_proof.IosM1Only) ... ok
+test_m4_refuses_ios_work_in_any_folder (tests.test_ios_m1_only_proof.IosM1Only) ... ok
+test_m4_still_runs_macos_builds_and_simulator_reads (tests.test_ios_m1_only_proof.IosM1Only) ... ok
+test_malformed_config_falls_back_to_the_checkout (tests.test_ios_m1_only_proof.IosM1Only) ... ok
 
 ----------------------------------------------------------------------
-Ran 10 tests in 0.015s
+Ran 21 tests in 12.382s
 
 OK
-EXIT:0
 ```
 
-## 3. Related M1-only proof (override mocked off)
-
-Command:
-```sh
-python3 -m unittest -v tests.test_ios_m1_only_proof
-```
-
-Result: Ran 7 tests — OK (`_m4_ios_override_allows` patched to False so the baseline stays independent of the live laptop switch).
-
-## Empirical (repo heavy.py on M4, switch present)
-
-```
--rw-r--r--@ 1 shyamsivakumar  staff  126 Dec  8 18:13 /Users/shyamsivakumar/.local/state/mac-ops/ios-on-laptop
-```
-
-Host check `xcrun simctl list devices booted`:
-allowed
-
-```
-== Devices ==
--- iOS 27.0 --
-    iPhone 17 (0A9E4E19-72CD-45FD-B9E7-097D7727BBC9) (Booted) 
--- tvOS 27.0 --
-
-```
-
-```
-$ heavy xcodebuild -destination platform=iOS Simulator,id=11111111-2222-3333-4444-555555555555 test
-heavy: laptop iOS: a simulator is already booted (0A9E4E19-72CD-45FD-B9E7-097D7727BBC9); at most one
-exit:75
-```
+Note: `runtime/agents/deny-merge-guard.py` (`ios_allowed_here()`) is split into companion PR on branch `mo2229-deny-guard-ios-switch` (also `Refs #2229`) to keep each PR within the ~150 changed code lines limit.

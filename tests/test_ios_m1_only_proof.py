@@ -21,8 +21,10 @@ Base = next(v for v in vars(base).values() if isinstance(v, type) and issubclass
 
 class IosM1Only(Base):
     def invoke(self, argv, checkout, chip):
-        # Keep the M1-only proof independent of the laptop switch / M1 port override.
-        with patch.object(heavy, "_m4_ios_override_allows", return_value=False):
+        # Keep the M1-only proof independent of the laptop switch / M1 port override and iOS lock.
+        with patch.object(heavy, "_m4_ios_override_allows", return_value=False), patch.object(
+            heavy, "_hold_laptop_ios_lock",
+        ):
             return super().invoke(argv, checkout, chip)
 
     REFUSED = (
