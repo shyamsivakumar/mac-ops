@@ -11,7 +11,7 @@ import plistlib
 import re
 import time
 
-SCAN_DIRS = ("coordinator/v2", "coordinator/tools", "scripts", "session_traces", "evals/harbor", "evals/ladder")
+SCAN_DIRS = ("coordinator/v2", "coordinator/acp", "coordinator/tools", "scripts", "session_traces", "evals/harbor", "evals/ladder")
 SUFFIXLESS_PY = ("coordinator/tools/ticket", "scripts/hermetic_check", "scripts/replay_gate", "mo124")
 EXCLUDE_PARTS = frozenset({".git", "__pycache__", "tests", "node_modules", "dist"})
 ACTIVE_ROOTS = ("scripts/mac_ops_fast_check.py", "scripts/hermetic_check", "scripts/replay_gate", "scripts/ui_evidence.py",
@@ -36,7 +36,7 @@ def _discover_support_files(root: Path) -> tuple[list[Path], list[Path]]:
         exec_files.add(Path("install.sh"))
     if (root / LIVE_PLIST).is_file():
         exec_files.add(Path(LIVE_PLIST))
-    for base, pat in (("scripts", "*.plist"), ("scripts", "*.sh"), ("coordinator/pi", "*.ts"), ("coordinator/pi", "*.js")):
+    for base, pat in (("coordinator/launchd", "*.plist"), ("scripts", "*.plist"), ("scripts", "*.sh"), ("coordinator/pi", "*.ts"), ("coordinator/pi", "*.js")):
         if (root / base).is_dir():
             for p in (root / base).rglob(pat):
                 rel = p.relative_to(root)
@@ -55,8 +55,9 @@ def discover_files(root: Path) -> tuple[list[Path], list[Path]]:
     py.update(p.relative_to(root) for p in root.glob("*.py") if p.is_file() and not _excluded(p.relative_to(root)))
     py.update(Path(s) for s in SUFFIXLESS_PY if (root / s).is_file())
     cts = root / "coordinator/core-ts"
+    ts_exclude = EXCLUDE_PARTS | frozenset({"test", "scripts"})
     ts = ([p.relative_to(root) for p in sorted(cts.rglob("*.ts"))
-           if p.is_file() and not any(part in EXCLUDE_PARTS for part in p.relative_to(root).parts)]
+           if p.is_file() and not any(part in ts_exclude for part in p.relative_to(root).parts)]
           if cts.is_dir() else [])
     return sorted(py), ts
 
@@ -212,7 +213,7 @@ def analyze(root: Path) -> dict[str, object]:
         tree = ast.parse((root / trel).read_bytes(), filename=str(trel))
         test_edges.update(_collect_ast_imports(tree, trel, file_set, mod_map, by_stem))
         test_edges.update(_exec_targets(root, trel, target_set, matchers, by_stem, tree=tree))
-    live_seeds = {r for r in files if r.parts[:2] == ("coordinator", "v2") or r == Path("install_coordinator.py")}
+    live_seeds = {r for r in files if r.parts[:2] in (("coordinator", "v2"), ("coordinator", "acp")) or r == Path("install_coordinator.py")}
     if Path(LIVE_PLIST) in live_graph:
         live_seeds.add(Path(LIVE_PLIST))
     active_seeds = {Path(s) for s in ACTIVE_ROOTS if Path(s) in file_set}
@@ -251,12 +252,12 @@ def render_markdown(report: dict[str, object]) -> str:
              "| File | Lines | Notes |", "| --- | ---: | --- |",
              *(f"| `{r['path']}` | {r['lines']} | {cautions.get(r['path'], 'Zero incoming Python/entrypoint edges')} |"
                for r in cats["DEAD_V1_CANDIDATE"]["items"][:20]),
-             "", "## Temporary Strangler Lines (`coordinator/core-ts/`)", "",
-             f"- Measured `coordinator/core-ts/` TypeScript source: **{totals['core_ts_files']} files / {totals['core_ts_lines']} lines** (excluding `node_modules/` and `dist/`).",
-             "- `coordinator/core-ts/` holds temporary strangler lines for the read-only Effect-TS `coord` CLI and schema-generated event types (`coordinator/v2/journal.py --dump-registry`); Python `coordinator/v2/` remains the sole live tick loop until cutover.",
+             "", "## Live Coordinator Runtime (`coordinator/core-ts/`)", "",
+             f"- Measured `coordinator/core-ts/src/` runtime TypeScript source: **{totals['core_ts_files']} files / {totals['core_ts_lines']} lines** (excluding `test/`, `scripts/`, `node_modules/`, and `dist/`).",
+             "- Compiled `coord` binary (`coordinator/core-ts/dist/coord`) is the sole live coordinator tick runtime; legacy `coordinator/v2/` Python runtime is removed.",
              "", "## `coordinator/tools/` Coupling Note", "",
-             "- `coordinator/v2/` imports **0** modules from `coordinator/tools/`.",
-             "- Remaining `coordinator/tools/` modules stay reachable in `LIVE_V2` only via `install_coordinator.py` (`v2_smoke_checks` -> `ticket`, `alarms`, `models`), making `ticket` decoupling the next compaction wave after S2 `replay_gate --days 7` signs off."]
+             "- `coordinator/core-ts/` imports **0** modules from `coordinator/tools/`.",
+             "- Kept `coordinator/tools/` modules support `ticket`, `coordinator/pi/extensions/coordinator.ts` (`status_line.py`, `decision_queue.py`), `worktree-cleaner` (`gh_gateway.py`), and `install_coordinator.py` (`models.py`)."]
     return "\n".join(lines) + "\n"
 
 

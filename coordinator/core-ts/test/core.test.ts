@@ -32,24 +32,16 @@ afterEach(() => {
 })
 
 describe("events.generated schema parity", () => {
-  test("matches coordinator/v2/journal.py --dump-registry with zero drift", () => {
-    const journalPy = path.join(repoRoot, "coordinator", "v2", "journal.py")
-    const proc = Bun.spawnSync(["/usr/bin/python3", journalPy, "--dump-registry"], {
-      cwd: repoRoot,
-      env: { ...process.env, PYTHONPATH: repoRoot },
-      stdout: "pipe",
-      stderr: "pipe"
-    })
-    expect(proc.exitCode).toBe(0)
-
-    const registry = JSON.parse(new TextDecoder().decode(proc.stdout)) as {
+  test("matches coordinator/config/events-registry.json with zero drift", () => {
+    const registryPath = path.join(repoRoot, "coordinator", "config", "events-registry.json")
+    const registry = JSON.parse(require("node:fs").readFileSync(registryPath, "utf8")) as {
       version: number
       events: Record<string, Array<string>>
     }
-    const pythonKinds = Object.keys(registry.events).sort()
+    const registryKinds = Object.keys(registry.events).sort()
 
     expect<number>(JOURNAL_SCHEMA_VERSION).toBe(registry.version)
-    expect<Array<string>>([...EVENT_KINDS]).toEqual(pythonKinds)
+    expect<Array<string>>([...EVENT_KINDS]).toEqual(registryKinds)
     for (const kind of EVENT_KINDS) {
       expect<Array<string>>([...EVENT_FIELDS[kind]]).toEqual(registry.events[kind] ?? [])
     }

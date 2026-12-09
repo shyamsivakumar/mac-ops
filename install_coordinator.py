@@ -1805,29 +1805,33 @@ def v2_retired_jobs(checkout: Path, home: Path | None = None) -> tuple[str, ...]
 
 
 def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
-    """Build the install plan for Harness v2 (coordinator/v2 only, zero old harness files)."""
+    """Build the install plan for Harness v2 (compiled coord binary + ACP supervisor + config + kept tools)."""
     root = checkout / "coordinator"
-    v2_root = root / "v2"
-    if not (v2_root / "tick.py").is_file():
-        raise RuntimeError(f"Missing Harness v2 tick entrypoint: {v2_root / 'tick.py'}")
+    coord_bin = root / "core-ts/dist/coord"
+    if not coord_bin.is_file():
+        raise RuntimeError(
+            f"Missing compiled coord binary: {coord_bin} (build with: cd coordinator/core-ts && bun build --compile src/cli.ts --outfile dist/coord)"
+        )
     lib_root = home / V2_LIB_DIR / "coordinator"
-    items: list[tuple[Path, Path, int]] = [
-        (src, lib_root / "v2" / src.relative_to(v2_root), 0o755 if src in (v2_root / "tick.py", v2_root / "runners/acp_supervisor.py") else 0o644)
-        for src in sorted(v2_root.rglob("*.py"))
-        if src.is_file() and "__pycache__" not in src.parts
-    ]
-    models = root / "models.json"
-    if models.is_file():
-        items.append((models, lib_root / "models.json", 0o644))
-        items.append((models, home / ".coordinator/models.json", 0o644))
-    tickets = root / "config/tickets.json"
-    if tickets.is_file():
-        items.append((tickets, lib_root / "config/tickets.json", 0o644))
-        if not (home / ".coordinator/tickets.json").exists():
-            items.append((tickets, home / ".coordinator/tickets.json", 0o644))
+    items: list[tuple[Path, Path, int]] = [(coord_bin, home / ".local/bin/coord", 0o755)]
+    acp_root = root / "acp"
+    if acp_root.is_dir():
+        for src in sorted(acp_root.rglob("*.py")):
+            if src.is_file() and "__pycache__" not in src.parts:
+                mode = 0o755 if src == acp_root / "acp_supervisor.py" else 0o644
+                items.append((src, lib_root / "acp" / src.relative_to(acp_root), mode))
     acp_cfg = root / "config/acp_runners.json"
     if acp_cfg.is_file():
         items.append((acp_cfg, lib_root / "config/acp_runners.json", 0o644))
+    models = root / "models.json"
+    if models.is_file():
+        items.append((models, home / ".coordinator/models.json", 0o644))
+    runners_cfg = root / "config/runners.json"
+    if runners_cfg.is_file():
+        items.append((runners_cfg, home / ".coordinator/runners.json", 0o644))
+    tickets = root / "config/tickets.json"
+    if tickets.is_file() and not (home / ".coordinator/tickets.json").exists():
+        items.append((tickets, home / ".coordinator/tickets.json", 0o644))
     rules = root / "config/AGENT-RULES.md"
     if rules.is_file():
         items.append((rules, home / ".coordinator/AGENT-RULES.md", 0o644))
@@ -1836,20 +1840,19 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
 
 
 def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL, checkout: Path | None = None) -> list[tuple[bytes, Path]]:
-    """Render the Harness v2 launchd jobs (v2 tick + acp-supervisor)."""
+    """Render the Harness v2 launchd jobs (compiled `coord tick` + acp-supervisor)."""
     if isinstance(interval, bool) or not isinstance(interval, int) or interval < 10:
         raise ValueError(f"v2 tick interval must be an integer >= 10, got {interval!r}")
-    tick_script = str(home / V2_LIB_DIR / "coordinator/v2/tick.py")
+    coord_bin = str(home / ".local/bin/coord")
     log_path = str(home / "Library/Logs/coordinator/v2-tick.log")
     payload = {
         "Label": V2_TICK_JOB,
-        "ProgramArguments": ["/usr/bin/python3", tick_script],
+        "ProgramArguments": [coord_bin, "tick"],
         "StartInterval": interval,
         "RunAtLoad": True,
         "EnvironmentVariables": {
             "HOME": str(home),
             "PATH": f"{home / '.local/bin'}:{home / '.bun/bin'}:/opt/homebrew/bin:/usr/bin:/bin",
-            "PYTHONUNBUFFERED": "1",
         },
         "StandardOutPath": log_path,
         "StandardErrorPath": log_path,
@@ -2233,14 +2236,14 @@ def _rollback_v2_handoff(
 
 
 def v2_smoke_checks(home: Path) -> list[dict]:
-    """Verify the installed v2 tick runs dry-run across all 10 axiomatic tiers."""
-    tick_script = home / V2_LIB_DIR / "coordinator/v2/tick.py"
+    """Verify the installed coord binary runs dry-run tick across all 10 axiomatic tiers."""
+    coord_bin = home / ".local/bin/coord"
     with tempfile.TemporaryDirectory(prefix="mac-ops-v2-smoke-") as td:
         tmp = Path(td)
         probe = tmp / "events-smoke.jsonl"
         probe.write_text('{"v":1,"ts":1700000000.0,"event":"smoke","actor":"install_coordinator","data":{}}\n')
         command = [
-            "/usr/bin/python3", str(tick_script), "--dry-run", "--json",
+            str(coord_bin), "tick", "--dry-run", "--offline-replay", "--json",
             "--journal", str(probe), "--decisions", str(tmp / "decisions.json"),
             "--owner-board", str(tmp / "owner.json"),
         ]
@@ -2262,7 +2265,7 @@ def v2_smoke_checks(home: Path) -> list[dict]:
                 except ValueError:
                     healthy = False
                 if not healthy:
-                    error = "v2 tick --dry-run --json must report all 10 tiers"
+                    error = "coord tick --dry-run --json must report all 10 tiers"
             results = [{"command": command, "healthy": healthy, "returncode": result.returncode, "error": error}]
         except (OSError, subprocess.TimeoutExpired) as exc:
             return [{"command": command, "healthy": False, "error": str(exc)}]
@@ -2273,7 +2276,7 @@ def v2_smoke_checks(home: Path) -> list[dict]:
         ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import alarms; assert callable(alarms.board_update)", str(bin_dir)],
         ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import models; assert callable(models.pi_routes)", str(bin_dir)],
     ]
-    sup_script = home / V2_LIB_DIR / "coordinator/v2/runners/acp_supervisor.py"
+    sup_script = home / V2_LIB_DIR / "coordinator/acp/acp_supervisor.py"
     if sup_script.is_file():
         tool_cmds.append(["/usr/bin/python3", str(sup_script), "--help"])
     gh_bin = bin_dir / "gh"
@@ -2504,6 +2507,10 @@ def verify_v2(
                 archive_paths.append(WORKTREE_SCAN_DIR)
             git("archive", "--format=tar", "--output", str(archive), main_sha, "--", *archive_paths)
             subprocess.run(["tar", "-xf", str(archive), "-C", directory], capture_output=True, check=True, timeout=60)
+            snap_bin = snapshot / "coordinator/core-ts/dist/coord"
+            if not snap_bin.is_file() and (checkout / "coordinator/core-ts/dist/coord").is_file():
+                snap_bin.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(checkout / "coordinator/core-ts/dist/coord", snap_bin)
             wanted_v2: list[tuple[Path, bytes, int]] = []
             pending = v2_changes(snapshot, home, interval=interval, out_wanted=wanted_v2)
             retired_links = retired_bin_links(home, {t for t, _, _ in wanted_v2 if bin_link_target(t, home) is not None})

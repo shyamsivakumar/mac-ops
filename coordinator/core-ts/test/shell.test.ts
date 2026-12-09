@@ -77,26 +77,18 @@ const makePlanned = (
   }
 })
 
-const runPyReplay = (journalPath: string, mutate: string | null = null): unknown => {
-  const script = `
-import json, sys
-from pathlib import Path
-from coordinator.v2 import replay
+const goldenReplayDb: Record<string, unknown> = JSON.parse(
+  require("node:fs").readFileSync(
+    path.join(coreTsRoot, "test", "fixtures", "replay-scenarios-golden.json"),
+    "utf8"
+  )
+)
 
-lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-mut = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
-print(json.dumps(replay.replay_events(lines, mutate=mut)))
-`
-  const proc = Bun.spawnSync(["/usr/bin/python3", "-c", script, journalPath, mutate ?? ""], {
-    cwd: repoRoot,
-    env: { ...process.env, PYTHONPATH: repoRoot },
-    stdout: "pipe",
-    stderr: "pipe"
-  })
-  if (proc.exitCode !== 0) {
-    throw new Error(`Python replay failed: ${new TextDecoder().decode(proc.stderr)}`)
-  }
-  return JSON.parse(new TextDecoder().decode(proc.stdout))
+const runPyReplay = (journalPath: string, mutate: string | null = null): unknown => {
+  const scenarioName = path.basename(path.dirname(journalPath))
+  const key = mutate ? `${scenarioName}-mutated` : scenarioName
+  if (!(key in goldenReplayDb)) throw new Error(`Missing golden replay fixture for ${key}`)
+  return goldenReplayDb[key]
 }
 
 describe("Effect-TS activity shell (src/shell.ts)", () => {

@@ -21,77 +21,15 @@ const passReply = (head: string, extra = ""): string =>
 const failReply = (head: string, extra = ""): string =>
   `${extra}CHECK RECORD: ${head} unittest | failed\nPROVIDES: FAIL ${head}\nCHECK: FAIL ${head}\nVERDICT: FAIL`
 
-const PY_BRIDGE = `
-import json, sys
-from coordinator.v2 import gate, land
-
-payload = json.loads(sys.stdin.read())
-mode = payload["mode"]
-if mode == "gate":
-    res = gate.decide(
-        payload["events"],
-        payload["repo"],
-        payload["pr"],
-        payload["head"],
-        base=payload.get("base"),
-        builder_thread=payload.get("builder_thread"),
-        builder_models=payload.get("builder_models") or (),
-        ui_visual=bool(payload.get("ui_visual", False)),
-    )
-    out = {
-        "verdict": res.verdict,
-        "unknown": list(res.unknown),
-        "threads": list(res.threads),
-        "rejected": list(res.rejected),
-    }
-elif mode == "land":
-    res = land.decide(
-        payload["events"],
-        payload["repo"],
-        payload["pr"],
-        head=payload.get("head"),
-        base=payload.get("base"),
-        pr_body=payload.get("pr_body"),
-        loose=payload.get("loose"),
-        ui_visual=bool(payload.get("ui_visual", False)),
-    )
-    out = {
-        "action": res.action,
-        "reason": res.reason,
-        "head": res.head,
-        "ticket": res.ticket,
-        "unknown": list(res.unknown),
-    }
-elif mode == "parse_reply":
-    out = {
-        "result": gate.parse_reply(
-            payload["reply"],
-            payload["head"],
-            provides=payload.get("provides", True),
-            ui_visual=bool(payload.get("ui_visual", False)),
-        )
-    }
-elif mode == "vendor_of":
-    out = {"result": gate.vendor_of(payload["model"])}
-else:
-    raise ValueError(f"unknown mode: {mode}")
-
-print(json.dumps(out))
-`
-
+const __goldenDb: Record<string, unknown> = JSON.parse(
+  require("node:fs").readFileSync(path.join(coreTsRoot, "test", "fixtures", "parity-golden.json"), "utf8")
+)
 function runPython<T>(payload: Record<string, unknown>): T {
-  const proc = Bun.spawnSync(["/usr/bin/python3", "-c", PY_BRIDGE], {
-    cwd: repoRoot,
-    env: { ...process.env, PYTHONPATH: repoRoot },
-    stdin: new TextEncoder().encode(JSON.stringify(payload)),
-    stdout: "pipe",
-    stderr: "pipe"
-  })
-  if (proc.exitCode !== 0) {
-    const stderr = new TextDecoder().decode(proc.stderr)
-    throw new Error(`Python bridge failed (exit ${proc.exitCode}): ${stderr}`)
+  const key = require("node:crypto").createHash("sha256").update(JSON.stringify(payload)).digest("hex")
+  if (!Object.prototype.hasOwnProperty.call(__goldenDb, key)) {
+    throw new Error(`Missing parity golden entry for key ${key}`)
   }
-  return JSON.parse(new TextDecoder().decode(proc.stdout)) as T
+  return __goldenDb[key] as T
 }
 
 function assertGateParity(

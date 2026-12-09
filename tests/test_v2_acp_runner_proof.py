@@ -11,8 +11,19 @@ import unittest
 from unittest import mock
 
 import subprocess
-from coordinator.v2 import journal, runner
-from coordinator.v2.runners import acp, acp_supervisor
+from types import SimpleNamespace
+from coordinator.acp import acp, acp_supervisor, runner
+
+
+def _read_journal_rows(journal_dir: Path) -> list[SimpleNamespace]:
+    rows: list[SimpleNamespace] = []
+    for fp in sorted(journal_dir.glob("*.jsonl")):
+        for line in fp.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            rows.append(SimpleNamespace(**obj))
+    return rows
 
 FAKE_AGENT_CODE = """\
 import json, os, signal, subprocess, sys, time
@@ -342,14 +353,12 @@ class V2ACPSupervisorProofTests(unittest.TestCase):
         self.assertEqual(ended[0]["event"], "job_ended")
         self.assertEqual(ended[0]["data"]["outcome"], "finished")
         self.assertEqual(ended[0]["data"]["final"], "alpha beta")
-        stream = journal.read(self.journal_dir)
-        self.assertEqual(stream.unreadable, 0)
-        self.assertEqual(stream.unknown, ())
-        self.assertEqual(len(stream), 1)
-        self.assertEqual(stream[0].event, "job_ended")
-        self.assertEqual(stream[0].thread, sid)
-        self.assertEqual(stream[0].data["outcome"], "finished")
-        self.assertEqual(stream[0].data["final"], "alpha beta")
+        rows = _read_journal_rows(self.journal_dir)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].event, "job_ended")
+        self.assertEqual(rows[0].thread, sid)
+        self.assertEqual(rows[0].data["outcome"], "finished")
+        self.assertEqual(rows[0].data["final"], "alpha beta")
         self.assertIn("alpha ", (self.log_dir / f"{sid}.log").read_text(encoding="utf-8"))
         state_after = json.loads((self.state_dir / "acp-supervisor.json").read_text(encoding="utf-8"))
         self.assertEqual(state_after["sessions"], {})
@@ -401,9 +410,8 @@ class V2ACPSupervisorProofTests(unittest.TestCase):
         self.assertEqual(sorted(rec["failed"]), ["sup-dead-1", "sup-noload-1"])
         self.assertNotEqual(unreattach_proc.wait(timeout=5), 0)
         self.assertFalse(_pid_alive(unreattach_proc.pid))
-        stream = journal.read(self.journal_dir)
-        self.assertEqual(stream.unreadable, 0)
-        self.assertEqual({ev.thread: ev.data["outcome"] for ev in stream}, {"sup-dead-1": "failed", "sup-noload-1": "failed"})
+        rows = _read_journal_rows(self.journal_dir)
+        self.assertEqual({ev.thread: ev.data["outcome"] for ev in rows}, {"sup-dead-1": "failed", "sup-noload-1": "failed"})
 
     def test_stop_leaves_zero_orphan_child_processes_and_cli_serve_exits_cleanly(self) -> None:
         pid_file = self.root / "sup_agent.pid"
@@ -414,8 +422,8 @@ class V2ACPSupervisorProofTests(unittest.TestCase):
         agent_pid, grand_pid = int(pid_file.read_text()), int(gpid_file.read_text())
         self.assertEqual(sup.stop(), "stopped")
         self.assertTrue(_wait_until(lambda: not _pid_alive(agent_pid) and not _pid_alive(grand_pid)), "orphan child survived stop")
-        stream = journal.read(self.journal_dir)
-        self.assertEqual([ev.data["outcome"] for ev in stream if ev.thread == sid], ["stopped"])
+        rows = _read_journal_rows(self.journal_dir)
+        self.assertEqual([ev.data["outcome"] for ev in rows if ev.thread == sid], ["stopped"])
 
         once_res = subprocess.run(
             [sys.executable, str(Path(acp_supervisor.__file__)), "once", "--state-dir", str(self.state_dir), "--log-dir", str(self.log_dir), "--journal-dir", str(self.journal_dir)],
@@ -432,3 +440,101 @@ class V2ACPSupervisorProofTests(unittest.TestCase):
             srv.terminate()
             srv.communicate(timeout=5)
             self.assertEqual(srv.returncode, 0)
+
+
+class ShimAndRegistryTests(unittest.TestCase):
+    def test_gh_shim_refuses_mutations_under_gate_role_and_allows_reads(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        gh_shim_path = root / "coordinator" / "shim" / "gh"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            calls_log = tmp / "calls.jsonl"
+            real_gh = tmp / "real-gh"
+            real_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(calls_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            real_gh.chmod(0o755)
+
+            shim_gh = tmp / "gh"
+            shim_gh.write_text(gh_shim_path.read_text(encoding="utf-8").replace("@REAL_GH@", str(real_gh)), encoding="utf-8")
+            shim_gh.chmod(0o755)
+
+            def run_shim(args: list[str], *, role: str | None) -> subprocess.CompletedProcess[str]:
+                env = {k: v for k, v in os.environ.items() if k != "COORDINATOR_ROLE"}
+                env["COORDINATOR_GH_VIA"] = "gateway"
+                if role is not None:
+                    env["COORDINATOR_ROLE"] = role
+                return subprocess.run([str(shim_gh), *args], capture_output=True, text=True, env=env)
+
+            injected = tmp / "injected"
+            refused_cases = [
+                ["pr", "merge", "123"],
+                ["pr", "-R", "o/r", "merge", "123"],
+                ["--repo", "o/r", "pr", "create", "--title", "x"],
+                ["--hostname", "github.com", "pr", "review", "123", "--approve"],
+                ["api", "-X", "POST", "repos/o/r/issues/1/comments"],
+                ["api", "--method=PATCH", "repos/o/r/pulls/1"],
+                ["api", "-f", "body=hi", "repos/o/r/issues/1/comments"],
+                ["api", "-F", "body=hi", "repos/o/r/issues/1/comments"],
+                ["api", "--raw-field", "body=hi", "repos/o/r/issues/1/comments"],
+                ["api", "--input", "-", "repos/o/r/issues/1/comments"],
+                ["issue", "comment", "10", "--body", f"$(touch {injected})"],
+                ["issue", "edit", "10", "--add-label", "bug"],
+                ["release", "create", "v1.0"],
+                ["workflow", "run", "ci.yml"],
+                ["gist", "create", "note.txt"],
+                ["issue", "--title", "hi", "--body", "b", "create", "-R", "o/r"],
+                ["pr", "--body", "x", "comment", "10"],
+                ["pr", "--body", "x", "review", "123", "--approve"],
+                ["pr", "--jq", ".", "merge", "123"],
+            ]
+            for argv in refused_cases:
+                res = run_shim(argv, role="gate")
+                self.assertNotEqual(res.returncode, 0, f"expected refusal for {argv}")
+                self.assertIn("gh shim: refused under COORDINATOR_ROLE=gate:", res.stderr, f"missing stderr for {argv}")
+            self.assertFalse(calls_log.exists(), "stub @REAL_GH@ must not be invoked on refused gate calls")
+            self.assertFalse(injected.exists(), "untrusted args must not be shell-evaluated")
+
+            allowed_cases = [
+                ["pr", "view", "123"],
+                ["pr", "diff", "123"],
+                ["pr", "list"],
+                ["pr", "checks", "123"],
+                ["issue", "view", "10"],
+                ["issue", "list"],
+                ["api", "repos/o/r/pulls"],
+                ["api", "-X", "GET", "repos/o/r/pulls"],
+                ["api", "--method", "HEAD", "repos/o/r/pulls"],
+                ["status"],
+                ["auth", "status"],
+                ["pr", "list", "--search", "create"],
+                ["pr", "--repo=o/r", "list", "--search", "merge"],
+            ]
+            for argv in allowed_cases:
+                res = run_shim(argv, role="gate")
+                self.assertEqual(res.returncode, 0, f"expected allow for {argv}, stderr={res.stderr!r}")
+
+            unset_res = run_shim(["pr", "merge", "123"], role=None)
+            self.assertEqual(unset_res.returncode, 0, f"expected allow when COORDINATOR_ROLE unset, stderr={unset_res.stderr!r}")
+            recorded = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(recorded, [*allowed_cases, ["pr", "merge", "123"]])
+
+    def test_acp_runners_registry_config_validates_runners_and_manifests(self) -> None:
+        acp_runners_path = Path(__file__).resolve().parents[1] / "coordinator" / "config" / "acp_runners.json"
+        self.assertTrue(acp_runners_path.is_file(), f"missing {acp_runners_path}")
+        data = json.loads(acp_runners_path.read_text(encoding="utf-8"))
+        runners = data.get("runners")
+        self.assertIsInstance(runners, dict)
+        self.assertEqual(set(runners.keys()), {"antigravity", "claude", "cursor", "codex"})
+        for name, cfg in runners.items():
+            manifest = cfg.get("manifest")
+            self.assertIsInstance(manifest, dict, name)
+            self.assertIsInstance(manifest.get("workspace"), str, name)
+            self.assertTrue(manifest["workspace"], name)
+            self.assertIsInstance(manifest.get("follow_up"), bool, name)
+            self.assertIsInstance(manifest.get("delivers"), list, name)
+            self.assertTrue(manifest["delivers"], name)

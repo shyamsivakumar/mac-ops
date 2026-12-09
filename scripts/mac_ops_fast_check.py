@@ -380,19 +380,15 @@ def live_log_counts(isolation):
     return rows, lines, total
 
 
-# The suite this check runs discovers well over this many tests. A run that
-# imports a module badly, or fails to discover the suite at all, reports far
-# fewer, and would otherwise leave the live logs untouched and pass.
-MIN_TESTS = 150
+# Legacy test_v2_* Python suites moved to Bun tests in coordinator/core-ts/test/;
+# the remaining unittest suite still discovers well over this many tests.
+MIN_TESTS = 80
 
 
-HEAVY_MODULES = ("tests.test_v2_cutover_proof", "tests.test_install_deny_rules",
+HEAVY_MODULES = ("tests.test_coord_cutover", "tests.test_install_deny_rules",
                  "tests.test_install_atomic", "tests.test_fast_check_quick",
-                 "tests.test_v2_tick_current_state_proof", "tests.test_v2_tick_proof",
-                 "tests.test_v2_start_proof", "tests.test_v2_reap_proof",
-                 "tests.test_v2_ask_proof", "tests.test_v2_gate_replay_proof",
-                 "tests.test_v2_land_replay_proof", "tests.test_v2_launch_proof",
-                 "tests.test_tick_external_call_bounds")
+                 "tests.test_tick_external_call_bounds", "tests.test_session_traces",
+                 "tests.test_heavy_host_headroom", "tests.test_ticket_text_blockers")
 
 
 def shard_modules(modules, shards=None):
@@ -660,44 +656,26 @@ class Proof:
 
 
 def check_lane_selection():
-    sys.path.insert(0, str(ROOT))
-    from coordinator.v2 import start as v2_start
-
-    def cand(repo, number, priority=1, stage="todo", extra_body=""):
-        prefix = "AB" if repo == "a/b" else "AC"
-        scope_in = f"In:\n- src/task_{number}.py"
-        body = "\n\n".join(
-            f"## {h}\n{scope_in if h == 'Scope and non-goals' else 'ok'}"
-            for h in v2_start.DEFAULT_TEMPLATE
-        )
-        return {
-            "repo": repo, "ticket": number, "key": f"{prefix}-{number}",
-            "title": f"{prefix}-{number} · task {number}",
-            "labels": [f"priority:{priority}", f"stage:{stage}", "type:standard"],
-            "body": body + ("\n" + extra_body if extra_body else ""),
-        }
-
-    cfg = {"repos": {"a/b": {"key": "AB"}, "a/c": {"key": "AC"}}}
-    res = v2_start.ready({
-        "config": cfg,
-        "candidates": [
-            cand("a/b", 1, priority=2),
-            cand("a/b", 2, priority=1),
-            cand("a/c", 9, priority=2),
-            cand("a/c", 7, priority=1),
-        ],
-        "now": 1000.0,
-    })
-    assert [(c.repo, c.ticket) for c in res.start] == [("a/b", 2), ("a/c", 7), ("a/b", 1), ("a/c", 9)], res.start
-    # Open non-draft PR keeps a/b busy.
-    res_busy = v2_start.ready({
-        "config": cfg,
-        "candidates": [cand("a/b", 1)],
-        "prs": [{"repo": "a/b", "number": 5, "ticket": 1, "state": "OPEN", "draft": False}],
-        "now": 1000.0,
-    })
-    assert res_busy.start == (), res_busy.start
-    print("PASS v2-lane-selection", flush=True)
+    bun = shutil.which("bun") or str(Path.home() / ".bun/bin/bun")
+    ts_code = """
+import * as start from "./coordinator/core-ts/src/start";
+function cand(repo: string, number: number, priority = 1, stage = "todo") {
+  const prefix = repo === "a/b" ? "AB" : "AC";
+  const body = start.DEFAULT_TEMPLATE.map((h) => `## ${h}\\n${h === "Scope and non-goals" ? `In:\\n- src/task_${number}.py` : "ok"}`).join("\\n\\n");
+  return { repo, ticket: number, key: `${prefix}-${number}`, title: `${prefix}-${number} · task ${number}`, labels: [`priority:${priority}`, `stage:${stage}`, "type:standard"], body };
+}
+const cfg = { repos: { "a/b": { key: "AB" }, "a/c": { key: "AC" } } };
+const res = start.ready({ config: cfg, candidates: [cand("a/b", 1, 2), cand("a/b", 2, 1), cand("a/c", 9, 2), cand("a/c", 7, 1)], now: 1000.0 });
+const got = res.start.map((c) => `${c.repo}#${c.ticket}`);
+if (JSON.stringify(got) !== JSON.stringify(["a/b#2", "a/c#7", "a/b#1", "a/c#9"])) throw new Error("unexpected order: " + JSON.stringify(got));
+const resBusy = start.ready({ config: cfg, candidates: [cand("a/b", 1)], prs: [{ repo: "a/b", number: 5, ticket: 1, state: "OPEN", draft: false }], now: 1000.0 });
+if (resBusy.start.length !== 0) throw new Error("expected busy lane to block start");
+"""
+    proc = subprocess.run([bun, "-e", ts_code], cwd=ROOT, capture_output=True, text=True, timeout=30,
+                          stdin=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        raise AssertionError((proc.stderr or proc.stdout or f"bun exited {proc.returncode}").strip())
+    print("PASS ts-lane-selection", flush=True)
 
 
 def fast_core_enabled():

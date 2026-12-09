@@ -34,6 +34,4 @@
 2	tests/case_agent_heavy_wait_pause.py	S106	Possible hardcoded password assigned to argument: "start_token"
 1	tests/case_coordinator_guard_secret_proof.py	S105	Possible hardcoded password assigned to: "SECRET_WHY"
 1	tests/history_store_proof.py	S608	Possible SQL injection vector through string-based query construction
-1	tests/test_v2_land_replay_proof.py	S105	Possible hardcoded password assigned to: "RECORDED_MO1907_PASS_MENTION_REPLY"
-1	tests/test_v2_land_replay_proof.py	S608	Possible SQL injection vector through string-based query construction
 1	verification/verify_cursor_protocol.py	B905	`zip()` without an explicit `strict=` parameter

@@ -15,7 +15,7 @@
     ],
     "p12_vendor_gate_cap_ablation": [
       "tools/models.py",
-      "v2/tick.py"
+      "core-ts/src/tick.ts"
     ],
     "p13_codemode_inbox_ablation": [
       "tools/journal.py",

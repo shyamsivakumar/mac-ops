@@ -17,201 +17,6 @@ const HEAD_2 = "2".repeat(40)
 const HEAD_3 = "3".repeat(40)
 const HEAD_4 = "4".repeat(40)
 
-const PY_BRIDGE = `
-import dataclasses, json, math, sys
-from collections.abc import Mapping
-from coordinator.v2 import claims, fix, journal, route
-
-def norm(obj):
-    if isinstance(obj, float):
-        if math.isinf(obj):
-            return "__INF__" if obj > 0 else "__NINF__"
-        return obj
-    if isinstance(obj, journal.Event):
-        return norm(obj.to_dict() | {"source": obj.source})
-    if dataclasses.is_dataclass(obj):
-        return norm(dataclasses.asdict(obj))
-    if isinstance(obj, tuple) and hasattr(obj, "_asdict"):
-        return norm(obj._asdict())
-    if isinstance(obj, (tuple, list)):
-        return [norm(x) for x in obj]
-    if isinstance(obj, Mapping):
-        out = {}
-        for k, v in obj.items():
-            sk = f"{k[0]}#{k[1]}" if isinstance(k, tuple) and len(k) == 2 else (
-                json.dumps(list(k), separators=(",", ":")) if isinstance(k, tuple) else str(k)
-            )
-            out[sk] = norm(v)
-        return out
-    return obj
-
-def serialize_jstate(st):
-    return {
-        "open_prs": norm(st.open_prs),
-        "merged_prs": norm(st.merged_prs),
-        "closed_prs": norm(st.closed_prs),
-        "tickets": norm(st.tickets),
-        "runs": norm(st.runs),
-        "claims": norm(st.claims),
-        "stale_claims": norm(st.stale_claims),
-        "decisions": norm(st.decisions),
-        "findings": norm(st.findings),
-        "unknown": norm(st.unknown),
-        "unreadable": st.unreadable,
-        "views": {
-            "active_runs": norm(st.active_runs),
-            "queued_items": norm(st.queued_items),
-            "pending_decisions": norm(st.pending_decisions),
-            "prs_at_gate": norm(st.prs_at_gate),
-            "round_cap_prs": norm(st.round_cap_prs),
-            "stalled_tickets": norm(st.stalled_tickets),
-        },
-    }
-
-payload = json.loads(sys.stdin.read())
-mode = payload["mode"]
-
-if mode == "journal_parse":
-    st = journal.parse(
-        payload["lines"],
-        source=payload.get("source"),
-        since=payload.get("since"),
-        until=payload.get("until"),
-    )
-    out = {"events": norm(list(st)), "unknown": norm(st.unknown), "unreadable": st.unreadable}
-
-elif mode == "journal_state":
-    st = journal.state(
-        payload["events"],
-        now=payload.get("now"),
-        stall_minutes=payload.get("stall_minutes", 120.0),
-    )
-    out = serialize_jstate(st)
-
-elif mode == "journal_record_merge":
-    ev = journal.record_merge(
-        payload["events"],
-        payload["repo"],
-        payload["pr"],
-        payload["head"],
-        ticket=payload.get("ticket"),
-        base=payload.get("base"),
-        landed_base=payload.get("landed_base"),
-        actor=payload.get("actor", "land"),
-        ts=payload.get("ts", 0.0),
-        partial=bool(payload.get("partial", False)),
-        outside_lane=bool(payload.get("outside_lane", False)),
-    )
-    out = {"result": norm(ev.to_dict() | {"source": ev.source}) if ev is not None else None}
-
-elif mode == "journal_reconcile":
-    st = journal.state(payload["events"], now=payload.get("now"))
-    cur_raw = payload["current"]
-    def split_keys(d):
-        if not d: return {}
-        res = {}
-        for k, v in d.items():
-            repo, num = k.rsplit("#", 1)
-            res[(repo, int(num))] = v
-        return res
-    cur = {
-        "open_prs": split_keys(cur_raw.get("open_prs")),
-        "open_issues": split_keys(cur_raw.get("open_issues")),
-        "unsettled_threads": cur_raw.get("unsettled_threads") or {},
-    }
-    out = serialize_jstate(journal.reconcile(st, cur))
-
-elif mode == "claims_reduce":
-    st = claims.reduce(payload["events"], now=payload.get("now"))
-    out = norm(st)
-
-elif mode == "claims_expire":
-    st = claims.reduce(payload["events"], now=payload.get("now"))
-    out = norm(claims.expire(st, payload["expire_now"]))
-
-elif mode == "claims_release_events":
-    st = claims.reduce(payload["events"], now=payload.get("now"))
-    out = {"result": norm(claims.release_events(st))}
-
-elif mode == "claims_conflicts":
-    st = claims.reduce(payload["events"], now=payload.get("now"))
-    out = {"result": norm(claims.conflicts(st, payload["request"], now=payload.get("check_now")))}
-
-elif mode == "claims_admit":
-    st = claims.reduce(payload["events"], now=payload.get("now"))
-    out = norm(claims.admit(st, payload["requests"], now=payload.get("admit_now")))
-
-elif mode == "claims_helpers":
-    st = claims.reduce(payload.get("events", []), now=payload.get("now"))
-    out = {
-        "scope_paths": norm(claims.scope_paths(payload["files"], allow_root=bool(payload.get("allow_root", False)))),
-        "overlap": claims.overlap(payload["overlap_a"], payload["overlap_b"]),
-        "matches": claims.matches(payload["match_path"], payload["match_scope"]),
-        "owner_pr": claims.owner_pr(payload["owner"], payload["repo"]),
-        "lease_seconds": claims.lease_seconds(st, payload.get("task_type")),
-    }
-
-elif mode == "route_fold":
-    st = route.fold(
-        payload["events"],
-        models=payload.get("models"),
-        now=payload.get("now"),
-        blocked=payload.get("blocked"),
-        active_counts=payload.get("active_counts"),
-    )
-    out = {
-        "limits": norm(st.limits),
-        "capacity": norm(st.capacity),
-        "active_counts": norm(st.active_counts),
-        "now": norm(st.now),
-        "unknown": norm(st.unknown),
-        "open_runs": norm(st.open_runs),
-        "stats": norm(st.stats),
-        "events_seen": st.events_seen,
-    }
-
-elif mode == "route_pick":
-    state_arg = payload["state"]
-    dec = route.pick(state_arg, payload["task"])
-    out = norm(dec)
-
-elif mode == "route_helpers":
-    out = {
-        "identity": route.identity(payload["selection"]),
-        "is_retired_morph": route.is_retired_morph(payload["morph_val"]),
-        "vendor_of": route.vendor_of(payload["vendor_arg"]),
-        "observe_event": norm(route.observe_event(
-            payload["selection"],
-            demand=payload.get("demand", 1),
-            success=payload.get("success", True),
-            ts=payload.get("ts"),
-        )),
-        "learn_refusal": norm(route.learn_refusal(
-            payload["selection"],
-            payload["failure"],
-            now=payload["now"],
-            prev_strikes=payload.get("prev_strikes", 0),
-        )),
-    }
-
-elif mode == "fix_decide":
-    state_in = payload["state"]
-    if isinstance(state_in, dict) and "prs" in state_in and isinstance(state_in["prs"], dict):
-        prs_mapped = {}
-        for k, v in state_in["prs"].items():
-            repo_p, num_p = k.rsplit("#", 1)
-            prs_mapped[(repo_p, int(num_p))] = v
-        state_in = {**state_in, "prs": prs_mapped}
-    pr_arg = tuple(payload["pr"]) if isinstance(payload["pr"], list) else payload["pr"]
-    dec = fix.decide(state_in, pr_arg, ui_visual=bool(payload.get("ui_visual", False)))
-    out = norm(dec)
-
-else:
-    raise ValueError(f"unknown mode: {mode}")
-
-print(json.dumps(out))
-`
-
 function normTs(val: unknown): unknown {
   if (typeof val === "number") {
     if (val === Infinity) return "__INF__"
@@ -229,19 +34,15 @@ function normTs(val: unknown): unknown {
   return val
 }
 
+const __goldenDb: Record<string, unknown> = JSON.parse(
+  require("node:fs").readFileSync(path.join(coreTsRoot, "test", "fixtures", "parity-golden.json"), "utf8")
+)
 function runPython<T>(payload: Record<string, unknown>): T {
-  const proc = Bun.spawnSync(["/usr/bin/python3", "-c", PY_BRIDGE], {
-    cwd: repoRoot,
-    env: { ...process.env, PYTHONPATH: repoRoot },
-    stdin: new TextEncoder().encode(JSON.stringify(payload)),
-    stdout: "pipe",
-    stderr: "pipe"
-  })
-  if (proc.exitCode !== 0) {
-    const stderr = new TextDecoder().decode(proc.stderr)
-    throw new Error(`Python bridge failed (exit ${proc.exitCode}): ${stderr}`)
+  const key = require("node:crypto").createHash("sha256").update(JSON.stringify(payload)).digest("hex")
+  if (!Object.prototype.hasOwnProperty.call(__goldenDb, key)) {
+    throw new Error(`Missing parity golden entry for key ${key}`)
   }
-  return JSON.parse(new TextDecoder().decode(proc.stdout)) as T
+  return __goldenDb[key] as T
 }
 
 function serializeTsJournalState(st: journalViews.JournalState) {

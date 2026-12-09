@@ -288,8 +288,10 @@ class BloatLedgerSuite(unittest.TestCase):
         active = {r["path"] for r in cats["ACTIVE_TOOLING"]["items"]}
         dead = {r["path"] for r in cats["DEAD_V1_CANDIDATE"]["items"]}
         core_ts = {r["path"] for r in cats["CORE_TS"]["items"]}
-        self.assertIn("coordinator/v2/tick.py", live)
+        self.assertIn("install_coordinator.py", live)
         self.assertIn("scripts/isolation_probe.py", active)
+        self.assertIn("coordinator/core-ts/src/tick.ts", core_ts)
+        self.assertNotIn("coordinator/v2/tick.py", live)
         self.assertEqual(len(live) + len(active) + len(dead) + len(core_ts), len(live | active | dead | core_ts))
 
     def test_analyze_hermetic_temp_repo_excludes_retired_paths(self):

@@ -661,9 +661,22 @@ def cmd_open(a):
     print(json.dumps({"repo": repo, "key": key, "title": title, "labels": labels, "proof": proof, "url": url}))
 
 
-def cmd_rescope(a):
-    from orb_bridge import _coordq
+def _opened_proof(repo, number):
+    red, sha = False, None
+    for row in journal.recent_rows():
+        if row.get("repo") != repo or row.get("ticket") != number:
+            continue
+        ev = row.get("event")
+        if ev == "ticket_opened":
+            red = row.get("proof") == "red"
+            sha = row.get("proofSha") if red else None
+        elif ev == "proof_rescoped":
+            red = True
+            sha = row.get("proofSha")
+    return red, sha
 
+
+def cmd_rescope(a):
     repo, number = parse_ref(a.ref)
     rcfg = repo_config(load_config(), repo)
     if not rcfg.get("proofOnOpen"):
@@ -685,7 +698,7 @@ def cmd_rescope(a):
             raise Refuse("rescope needs a proof command that is red on origin/main")
         proof_sha = hashlib.sha256(proof_run.parse_body(body)["cmd"].encode()).hexdigest()
         try:
-            red, previous_sha = _coordq().opened_proof(repo, number)
+            red, previous_sha = _opened_proof(repo, number)
         except (OSError, UnicodeError) as e:
             raise Refuse(f"cannot read the previous proof for {ref}: {e}") from e
         if red and previous_sha == proof_sha:

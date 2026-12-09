@@ -21,139 +21,6 @@ const HEAD_1 = "a".repeat(40)
 const HEAD_2 = "b".repeat(40)
 const HEAD_3 = "c".repeat(40)
 
-const PY_BRIDGE = `
-import dataclasses, json, math, sys
-from collections.abc import Mapping
-from coordinator.v2 import ask, ids, journal, launch, place, props, reap, score, start
-
-def norm(obj):
-    if isinstance(obj, float):
-        if math.isinf(obj):
-            return "__INF__" if obj > 0 else "__NINF__"
-        return obj
-    if isinstance(obj, journal.Event):
-        return norm(obj.to_dict() | {"source": obj.source})
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: norm(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
-    if isinstance(obj, tuple) and hasattr(obj, "_asdict"):
-        return norm(obj._asdict())
-    if isinstance(obj, (tuple, list)):
-        return [norm(x) for x in obj]
-    if isinstance(obj, Mapping):
-        out = {}
-        for k, v in obj.items():
-            sk = f"{k[0]}#{k[1]}" if isinstance(k, tuple) and len(k) == 2 else (
-                json.dumps(list(k), separators=(",", ":")) if isinstance(k, tuple) else str(k)
-            )
-            out[sk] = norm(v)
-        return out
-    return obj
-
-payload = json.loads(sys.stdin.read())
-mode = payload["mode"]
-
-if mode == "ids_format":
-    out = {"result": ids.format_activity_id(
-        payload["kind"], payload["repo"], payload["number"],
-        head=payload.get("head"), attempt=payload.get("attempt", 1)
-    )}
-
-elif mode == "ids_parse":
-    out = {"result": norm(ids.parse_activity_id(payload["value"]))}
-
-elif mode == "ids_inspect":
-    out = {
-        "inspect": norm(ids.inspect_attempts(
-            payload["events"], payload["kind"], payload["repo"], payload["number"], head=payload.get("head")
-        )),
-        "next_id": ids.next_attempt_id(
-            payload["events"], payload["kind"], payload["repo"], payload["number"], head=payload.get("head")
-        ),
-    }
-
-elif mode == "launch_helpers":
-    out = {
-        "identity": launch.identity(payload["selection"]),
-        "model_shape_ok": launch.model_shape_ok(payload["selection"]),
-        "is_retired": launch.is_retired(payload["retired_arg"]),
-        "vendor_of": launch.vendor_of(payload["vendor_arg"]),
-        "supports_amp": launch.supports_amp(payload["amp_arg"]),
-    }
-
-elif mode == "launch_plan":
-    out = norm(launch.plan(payload["state"], payload["want"]))
-
-elif mode == "reap_cut":
-    out = {"result": norm(reap.cut_decision(
-        payload["age"], payload.get("silence"), bool(payload.get("tool_in_progress", False)),
-        kind=payload.get("kind"), limits=payload.get("limits"),
-        activity_kind=payload.get("activity_kind"),
-        require_first_heartbeat=bool(payload.get("require_first_heartbeat", False)),
-    ))}
-
-elif mode == "reap_dead":
-    out = norm(reap.dead(payload["state"], payload["now"]))
-
-elif mode == "reap_dead_views":
-    jst = journal.state(payload["events"], now=payload.get("state_now"))
-    out = norm(reap.dead(jst, payload["now"]))
-
-elif mode == "start_helpers":
-    out = {
-        "template_status": start.template_status(payload["body"]),
-        "extract_scope_entries": norm(start._extract_scope_entries(payload["body"])),
-        "extract_scope": norm(start._extract_scope(payload["body"])),
-    }
-
-elif mode == "start_ready":
-    out = norm(start.ready(payload["state"]))
-
-elif mode == "ask_eval":
-    st = ask.evaluate(payload["state"], now=payload.get("now"), board=payload.get("board"))
-    out = norm(st)
-
-elif mode == "ask_eval_views":
-    jst = journal.state(payload["events"], now=payload.get("state_now"))
-    st = ask.evaluate(jst, now=payload.get("now"), board=payload.get("board"))
-    out = norm(st)
-
-elif mode == "ask_events":
-    c = payload["card"]
-    out = {
-        "raise_event": norm(ask.raise_event(c, ts=payload.get("ts", 0.0))),
-        "answer_event": norm(ask.answer_event(c["id"], "approve", ts=payload.get("ts", 0.0))),
-    }
-
-elif mode == "place_job":
-    lh, eff_now = place.latest_health(payload["stream"], now=payload.get("now"))
-    pl = place.place(payload["stream"], payload["job"], payload.get("runners"), now=payload.get("now"))
-    out = {
-        "health": norm(lh),
-        "eff_now": eff_now,
-        "req_caps": norm(place.required_capabilities(payload["job"])),
-        "placement": norm(pl),
-    }
-
-elif mode == "props_check":
-    res = props.check(payload["stream"], now=payload.get("now"))
-    out = norm(res)
-
-elif mode == "score_day":
-    sc = score.score_day(
-        payload["stream"], payload["day"],
-        now=payload.get("now"),
-        lines=payload.get("lines"),
-        live_read_tests=payload.get("live_read_tests"),
-    )
-    ap = score.assert_aplus(sc)
-    out = {"scorecard": norm(sc), "aplus": norm(ap)}
-
-else:
-    raise ValueError(f"unknown mode: {mode}")
-
-print(json.dumps(out))
-`
-
 function normTs(val: unknown): unknown {
   if (typeof val === "number") {
     if (val === Infinity) return "__INF__"
@@ -171,19 +38,15 @@ function normTs(val: unknown): unknown {
   return val
 }
 
+const __goldenDb: Record<string, unknown> = JSON.parse(
+  require("node:fs").readFileSync(path.join(coreTsRoot, "test", "fixtures", "parity-golden.json"), "utf8")
+)
 function runPython<T>(payload: Record<string, unknown>): T {
-  const proc = Bun.spawnSync(["/usr/bin/python3", "-c", PY_BRIDGE], {
-    cwd: repoRoot,
-    env: { ...process.env, PYTHONPATH: repoRoot },
-    stdin: new TextEncoder().encode(JSON.stringify(payload)),
-    stdout: "pipe",
-    stderr: "pipe"
-  })
-  if (proc.exitCode !== 0) {
-    const stderr = new TextDecoder().decode(proc.stderr)
-    throw new Error(`Python bridge failed (exit ${proc.exitCode}): ${stderr}`)
+  const key = require("node:crypto").createHash("sha256").update(JSON.stringify(payload)).digest("hex")
+  if (!Object.prototype.hasOwnProperty.call(__goldenDb, key)) {
+    throw new Error(`Missing parity golden entry for key ${key}`)
   }
-  return JSON.parse(new TextDecoder().decode(proc.stdout)) as T
+  return __goldenDb[key] as T
 }
 
 describe("ids Python-to-Effect-TS differential parity", () => {

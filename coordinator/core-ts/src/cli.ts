@@ -1,944 +1,402 @@
+import { existsSync } from "node:fs"
 import { readdir, readFile, stat } from "node:fs/promises"
-import os from "node:os"
 import path from "node:path"
+import { gunzipSync } from "node:zlib"
 import { Cause, Effect, Exit } from "effect"
+import * as ask from "./ask"
 import * as claims from "./claims"
 import { EVENT_KINDS, JOURNAL_SCHEMA_VERSION } from "./events.generated"
 import * as fix from "./fix"
 import * as gate from "./gate"
 import { JournalReadError, readJournal } from "./journal"
-import {
-  parse as parseJournalStream,
-  state as foldJournalState,
-  type CoercedEvent,
-  type ParsedEventStream
-} from "./journal_views"
+import { parse as parseJournalStream, state as foldJournalState, type CoercedEvent, type ParsedEventStream } from "./journal_views"
 import * as land from "./land"
+import * as launch from "./launch"
+import * as place from "./place"
 import * as props from "./props"
+import * as reap from "./reap"
 import * as route from "./route"
 import * as score from "./score"
-import {
-  DEFAULT_MAX_IN_FLIGHT,
-  collectReplayTargets,
-  makeFakeAdapters,
-  makeSyntheticDryRunPlan,
-  planActivitiesFromJournal,
-  runShell,
-  type TargetRef
-} from "./shell"
+import { DEFAULT_MAX_IN_FLIGHT, collectReplayTargets, makeFakeAdapters, makeSyntheticDryRunPlan, planActivitiesFromJournal, runShell, runSubprocess, type TargetRef } from "./shell"
+import * as start from "./start"
+import { DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_RUNNERS_CFG, readTickJournal, runTick, workflowState, type TickResult } from "./tick"
+import { cmpStr, isRecord, splitLines, type UnknownRecord } from "./util"
 
 export const CLI_VERSION = "0.1.0"
-
-const DEFAULT_JOURNAL_DIR =
-  process.env.COORD_JOURNAL_DIR ?? path.join(os.homedir(), ".local", "state", "coordinator", "journal")
-
 const DECIDE_MODULES = ["gate", "land", "claims", "route", "fix", "props", "score"] as const
 type DecideModule = (typeof DECIDE_MODULES)[number]
-
 const SUPPORTED_MUTATIONS: ReadonlySet<string> = new Set(["gate-pass-flip"])
+interface CliOutput { readonly code: number; readonly stdout?: string; readonly stderr?: string }
 
-interface CliOutput {
-  readonly code: number
-  readonly stdout?: string
-  readonly stderr?: string
+const VALUE_FLAG_MAP: Readonly<Record<string, keyof FlagValues>> = {
+  "--decisions": "decisions", "--owner-board": "ownerBoard", "--config": "configPath", "--models": "modelsPath",
+  "--since": "since", "--until": "until", "--workflow": "workflow", "--module": "moduleName", "--repo": "repo",
+  "--pr": "pr", "--head": "head", "--base": "base", "--mutate": "mutate", "--max-in-flight": "maxInFlight", "--day": "day", "--now": "now"
 }
-
-interface ParsedFlags {
-  readonly positional: Array<string>
-  readonly json: boolean
-  readonly dryRun: boolean
-  readonly journalPath?: string
-  readonly moduleName?: string
-  readonly repo?: string
-  readonly pr?: string
-  readonly head?: string
-  readonly base?: string
-  readonly mutate?: string
-  readonly maxInFlight?: string
-  readonly day?: string
-  readonly now?: string
-  readonly assertAplus: boolean
-  readonly error?: string
+const BOOL_FLAG_MAP: Readonly<Record<string, keyof FlagBools>> = {
+  "--json": "json", "--dry-run": "dryRun", "--offline-replay": "offlineReplay", "--all-deciders": "allDeciders",
+  "--props": "withProps", "--assert-aplus": "assertAplus"
 }
+interface FlagValues {
+  journalPath?: string; decisions?: string; ownerBoard?: string; configPath?: string; modelsPath?: string
+  since?: string; until?: string; workflow?: string; moduleName?: string; repo?: string; pr?: string; head?: string
+  base?: string; mutate?: string; maxInFlight?: string; day?: string; now?: string
+}
+interface FlagBools { json: boolean; dryRun: boolean; offlineReplay: boolean; allDeciders: boolean; withProps: boolean; assertAplus: boolean }
+interface ParsedFlags extends FlagValues, FlagBools { readonly positional: Array<string>; readonly journalPaths: Array<string>; readonly error?: string }
 
-const VALUE_FLAGS = new Set([
-  "--journal",
-  "--module",
-  "--repo",
-  "--pr",
-  "--head",
-  "--base",
-  "--mutate",
-  "--max-in-flight",
-  "--day",
-  "--now"
-])
-
-const parseFlags = (
-  args: ReadonlyArray<string>,
-  allowedFlags: ReadonlySet<string> = new Set(["--json", "--journal"])
-): ParsedFlags => {
+const parseFlags = (args: ReadonlyArray<string>, allowedFlags: ReadonlySet<string>): ParsedFlags => {
+  const bools: FlagBools = { json: false, dryRun: false, offlineReplay: false, allDeciders: false, withProps: false, assertAplus: false }
+  const vals: FlagValues = {}
   const positional: Array<string> = []
-  let json = false
-  let dryRun = false
-  let journalPath: string | undefined
-  let moduleName: string | undefined
-  let repo: string | undefined
-  let pr: string | undefined
-  let head: string | undefined
-  let base: string | undefined
-  let mutate: string | undefined
-  let maxInFlight: string | undefined
-  let day: string | undefined
-  let now: string | undefined
-  let assertAplus = false
-
-  const assignValueFlag = (flag: string, val: string): string | undefined => {
-    if (flag === "--journal") journalPath = val
-    else if (flag === "--module") moduleName = val
-    else if (flag === "--repo") repo = val
-    else if (flag === "--pr") pr = val
-    else if (flag === "--head") head = val
-    else if (flag === "--base") base = val
-    else if (flag === "--mutate") mutate = val
-    else if (flag === "--max-in-flight") maxInFlight = val
-    else if (flag === "--day") day = val
-    else if (flag === "--now") now = val
-    else return `Unknown flag: ${flag}`
-    return undefined
+  const journalPaths: Array<string> = []
+  const assign = (flag: string, val: string) => {
+    if (flag === "--journal") { vals.journalPath = val; journalPaths.push(val); return }
+    const k = VALUE_FLAG_MAP[flag]
+    if (k) vals[k] = val
   }
-
+  const fail = (error: string): ParsedFlags => ({ ...bools, positional, journalPaths, error })
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]
     if (arg === undefined) continue
-    if (arg === "--json" && allowedFlags.has("--json")) {
-      json = true
-    } else if (arg === "--dry-run" && allowedFlags.has("--dry-run")) {
-      dryRun = true
-    } else if (arg === "--assert-aplus" && allowedFlags.has("--assert-aplus")) {
-      assertAplus = true
-    } else if (arg.startsWith("--") && arg.includes("=")) {
-      const eqIdx = arg.indexOf("=")
-      const flag = arg.slice(0, eqIdx)
-      const val = arg.slice(eqIdx + 1)
-      if (!allowedFlags.has(flag) || !VALUE_FLAGS.has(flag)) {
-        return { positional, json, dryRun, assertAplus, error: `Unknown flag: ${flag}` }
-      }
-      if (!val) {
-        return { positional, json, dryRun, assertAplus, error: `Missing value for ${flag}` }
-      }
-      const err = assignValueFlag(flag, val)
-      if (err) return { positional, json, dryRun, assertAplus, error: err }
-    } else if (VALUE_FLAGS.has(arg) && allowedFlags.has(arg)) {
+    const bKey = BOOL_FLAG_MAP[arg]
+    if (bKey && allowedFlags.has(arg)) { bools[bKey] = true; continue }
+    if (arg.startsWith("--") && arg.includes("=")) {
+      const eq = arg.indexOf("=")
+      const flag = arg.slice(0, eq), val = arg.slice(eq + 1)
+      if (!allowedFlags.has(flag) || (flag !== "--journal" && !(flag in VALUE_FLAG_MAP))) return fail(`Unknown flag: ${flag}`)
+      if (!val) return fail(`Missing value for ${flag}`)
+      assign(flag, val)
+    } else if ((arg === "--journal" || arg in VALUE_FLAG_MAP) && allowedFlags.has(arg)) {
       const next = args[i + 1]
-      if (next === undefined || next.startsWith("-")) {
-        return { positional, json, dryRun, assertAplus, error: `Missing value for ${arg}` }
-      }
-      const err = assignValueFlag(arg, next)
-      if (err) return { positional, json, dryRun, assertAplus, error: err }
+      if (next === undefined || next.startsWith("-")) return fail(`Missing value for ${arg}`)
+      assign(arg, next)
       i += 1
-    } else if (arg.startsWith("-")) {
-      return { positional, json, dryRun, assertAplus, error: `Unknown flag: ${arg}` }
-    } else {
-      positional.push(arg)
-    }
+    } else if (arg.startsWith("-")) return fail(`Unknown flag: ${arg}`)
+    else positional.push(arg)
   }
-
-  return {
-    positional,
-    json,
-    dryRun,
-    journalPath,
-    moduleName,
-    repo,
-    pr,
-    head,
-    base,
-    mutate,
-    maxInFlight,
-    day,
-    now,
-    assertAplus
-  }
+  return { ...bools, ...vals, positional, journalPaths }
 }
 
-const formatHelp = (): string =>
-  [
-    "coord (coordinator CLI)",
-    "Usage:",
-    "  coord version [--json]",
-    "  coord status [--journal <path>] [--json]",
-    "  coord journal validate <path> [--json]",
-    "  coord replay <journal.jsonl> [--mutate <mode>] [--json]",
-    "  coord decide --module <gate|land|claims|route|fix|props|score> --journal <path> [--repo <owner/repo>] [--pr <n>] [--head <sha>] [--base <branch>] [--day YYYY-MM-DD] [--json]",
-    "  coord props <journal.jsonl> [--now <ts>] [--json]",
-    "  coord score --day YYYY-MM-DD [--journal <path>] [--now <ts>] [--assert-aplus] [--json]",
-    "  coord shell --dry-run [--journal <path>] [--json]"
-  ].join("\n")
+const formatHelp = (): string => [
+  "coord (coordinator CLI)", "Usage:",
+  "  coord version [--json]", "  coord status [--journal <path>] [--json]",
+  "  coord journal validate <path> [--json]",
+  "  coord replay <journal.jsonl[.gz]> [--mutate <mode>] [--all-deciders] [--props] [--json]",
+  "  coord decide --module <gate|land|claims|route|fix|props|score> --journal <path> [--repo <owner/repo>] [--pr <n>] [--head <sha>] [--base <branch>] [--day YYYY-MM-DD] [--json]",
+  "  coord props <journal.jsonl> [--now <ts>] [--json]",
+  "  coord score --day YYYY-MM-DD [--journal <path>] [--now <ts>] [--assert-aplus] [--json]",
+  "  coord shell --dry-run [--journal <path>] [--json]",
+  "  coord tick [--dry-run] [--offline-replay] [--journal <path>] [--workflow <owner/repo#n>] [--json]",
+  "  coord install [--dry-run]"
+].join("\n")
 
-const errorMessage = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : String(cause)
+const errMsg = (c: unknown): string => (c instanceof Error ? c.message : String(c))
 
-const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
-
-const resolveJournalTargetFiles = Effect.fn("resolveJournalTargetFiles")(function*(
-  targetPath: string
-): Effect.fn.Return<ReadonlyArray<string>, JournalReadError> {
+const readJournalStream = Effect.fn("readJournalStream")(function*(targetPath: string): Effect.fn.Return<ParsedEventStream, JournalReadError> {
   const resolved = path.resolve(targetPath)
-  const info = yield* Effect.tryPromise({
-    try: () => stat(resolved),
-    catch: (cause) =>
-      new JournalReadError({
-        path: resolved,
-        message: `Cannot stat journal path: ${errorMessage(cause)}`
-      })
-  })
-
-  if (!info.isDirectory()) {
-    return [resolved]
+  const info = yield* Effect.tryPromise({ try: () => stat(resolved), catch: (c) => new JournalReadError({ path: resolved, message: `Cannot stat journal path: ${errMsg(c)}` }) })
+  let files: ReadonlyArray<string> = [resolved]
+  if (info.isDirectory()) {
+    const entries = yield* Effect.tryPromise({ try: () => readdir(resolved), catch: (c) => new JournalReadError({ path: resolved, message: `Cannot read journal directory: ${errMsg(c)}` }) })
+    files = entries.filter((n) => n.startsWith("events-") && n.endsWith(".jsonl")).sort().map((n) => path.join(resolved, n))
+    if (files.length === 0) return yield* new JournalReadError({ path: resolved, message: `No events-*.jsonl files found in ${resolved}` })
   }
-
-  const entries = yield* Effect.tryPromise({
-    try: () => readdir(resolved),
-    catch: (cause) =>
-      new JournalReadError({
-        path: resolved,
-        message: `Cannot read journal directory: ${errorMessage(cause)}`
-      })
-  })
-
-  const jsonlFiles = entries
-    .filter((name) => name.startsWith("events-") && name.endsWith(".jsonl"))
-    .sort()
-    .map((name) => path.join(resolved, name))
-
-  if (jsonlFiles.length === 0) {
-    return yield* new JournalReadError({
-      path: resolved,
-      message: `No events-*.jsonl files found in ${resolved}`
-    })
-  }
-
-  return jsonlFiles
-})
-
-const readJournalStream = Effect.fn("readJournalStream")(function*(
-  targetPath: string
-): Effect.fn.Return<ParsedEventStream, JournalReadError> {
-  const files = yield* resolveJournalTargetFiles(targetPath)
   const allLines: Array<string> = []
-  for (const filePath of files) {
+  for (const fp of files) {
     const content = yield* Effect.tryPromise({
-      try: () => readFile(filePath, "utf8"),
-      catch: (cause) =>
-        new JournalReadError({
-          path: filePath,
-          message: `Failed to read journal file: ${errorMessage(cause)}`
-        })
+      try: async () => (fp.endsWith(".gz") ? gunzipSync(await readFile(fp)).toString("utf8") : await readFile(fp, "utf8")),
+      catch: (c) => new JournalReadError({ path: fp, message: `Failed to read journal file: ${errMsg(c)}` })
     })
-    allLines.push(...content.split(/\r?\n/))
+    allLines.push(...splitLines(content))
   }
   return parseJournalStream(allLines)
 })
 
-const pathExists = async (targetPath: string): Promise<boolean> => {
-  try {
-    await stat(path.resolve(targetPath))
-    return true
-  } catch {
-    return false
-  }
-}
-
-const handleVersion = (json: boolean): CliOutput => {
-  if (json) {
-    return {
-      code: 0,
-      stdout: JSON.stringify({
-        version: CLI_VERSION,
-        schema_version: JOURNAL_SCHEMA_VERSION,
-        event_kinds: EVENT_KINDS.length
-      })
-    }
-  }
-  return {
-    code: 0,
-    stdout: `coord ${CLI_VERSION} (schema v${JOURNAL_SCHEMA_VERSION}, ${EVENT_KINDS.length} event kinds)`
-  }
-}
+const pathExists = async (p: string): Promise<boolean> => { try { await stat(path.resolve(p)); return true } catch { return false } }
+const withReadErr = (cmd: string, eff: Effect.Effect<CliOutput, JournalReadError>): Effect.Effect<CliOutput> =>
+  eff.pipe(Effect.catchTag("JournalReadError", (err) => Effect.succeed<CliOutput>({ code: 1, stderr: `${cmd}: ${err.message}` })))
 
 const handleStatus = (journalPath: string, json: boolean): Effect.Effect<CliOutput> =>
-  readJournal(journalPath).pipe(
-    Effect.map((res): CliOutput => {
-      let latestTs: number | null = null
-      const countsByKind: Record<string, number> = {}
-      for (const ev of res.events) {
-        if (latestTs === null || ev.ts > latestTs) {
-          latestTs = ev.ts
-        }
-        countsByKind[ev.event] = (countsByKind[ev.event] ?? 0) + 1
-      }
-
-      const payload = {
-        path: path.resolve(journalPath),
-        events: res.events.length,
-        malformed: res.malformedCount,
-        unknown_kinds: res.unknownCount,
-        latest_ts: latestTs,
-        counts_by_kind: countsByKind
-      }
-
-      if (json) {
-        return { code: 0, stdout: JSON.stringify(payload) }
-      }
-
-      return {
-        code: 0,
-        stdout: [
-          `journal: ${payload.path}`,
-          `events: ${payload.events}, malformed: ${payload.malformed}, unknown_kinds: ${payload.unknown_kinds}`,
-          `latest_ts: ${payload.latest_ts ?? "none"}`
-        ].join("\n")
-      }
-    }),
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord status: ${err.message}`
-      })
-    )
-  )
+  withReadErr("coord status", readJournal(journalPath).pipe(Effect.map((res): CliOutput => {
+    let latestTs: number | null = null
+    const countsByKind: Record<string, number> = {}
+    for (const ev of res.events) {
+      if (latestTs === null || ev.ts > latestTs) latestTs = ev.ts
+      countsByKind[ev.event] = (countsByKind[ev.event] ?? 0) + 1
+    }
+    const payload = { path: path.resolve(journalPath), events: res.events.length, malformed: res.malformedCount, unknown_kinds: res.unknownCount, latest_ts: latestTs, counts_by_kind: countsByKind }
+    return { code: 0, stdout: json ? JSON.stringify(payload) : `journal: ${payload.path}\nevents: ${payload.events}, malformed: ${payload.malformed}, unknown_kinds: ${payload.unknown_kinds}\nlatest_ts: ${payload.latest_ts ?? "none"}` }
+  })))
 
 const handleJournalValidate = (targetPath: string, json: boolean): Effect.Effect<CliOutput> =>
-  readJournal(targetPath).pipe(
-    Effect.map((res): CliOutput => {
-      const ok = res.malformedCount === 0
-      const payload = {
-        ok,
-        path: path.resolve(targetPath),
-        events: res.events.length,
-        malformed: res.malformedCount,
-        unknown_kinds: res.unknownCount,
-        unknown_kind_counts: res.unknownKinds
-      }
+  withReadErr("coord journal validate", readJournal(targetPath).pipe(Effect.map((res): CliOutput => {
+    const ok = res.malformedCount === 0
+    const payload = { ok, path: path.resolve(targetPath), events: res.events.length, malformed: res.malformedCount, unknown_kinds: res.unknownCount, unknown_kind_counts: res.unknownKinds }
+    return { code: ok ? 0 : 1, stdout: json ? JSON.stringify(payload) : `${ok ? "VALID" : "INVALID"} ${payload.path}: events=${payload.events} malformed=${payload.malformed} unknown_kinds=${payload.unknown_kinds}` }
+  })))
 
-      if (json) {
-        return { code: ok ? 0 : 1, stdout: JSON.stringify(payload) }
-      }
-
-      return {
-        code: ok ? 0 : 1,
-        stdout: `${ok ? "VALID" : "INVALID"} ${payload.path}: events=${payload.events} malformed=${payload.malformed} unknown_kinds=${payload.unknown_kinds}`
-      }
-    }),
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord journal validate: ${err.message}`
-      })
-    )
-  )
-
-const handleReplay = (
-  targetPath: string,
-  mutate: string | null,
-  json: boolean
-): Effect.Effect<CliOutput> => {
-  if (mutate !== null && !SUPPORTED_MUTATIONS.has(mutate)) {
-    return Effect.succeed({
-      code: 1,
-      stderr: `coord replay: unknown mutate mode ${mutate}`
-    })
+const computeAllDecidersSnapshot = (stream: ParsedEventStream, effNow: number) => {
+  const claimsSt = claims.reduce(stream.events, { now: effNow })
+  const routeSt = route.fold(stream.events, { now: effNow })
+  const launchPl = launch.plan({ events: stream.events, now: effNow }, [])
+  const reapPl = reap.dead(stream.events, effNow)
+  const startRes = start.ready({ events: stream.events, now: effNow })
+  const askSt = ask.evaluate(stream.events, { now: effNow })
+  const probes = {
+    macops_gate: place.place(stream.events, { repo: "shyamsivakumar/mac-ops", kind: "gate" }, DEFAULT_RUNNERS_CFG, { now: effNow }),
+    macops_build: place.place(stream.events, { repo: "shyamsivakumar/mac-ops", kind: "build" }, DEFAULT_RUNNERS_CFG, { now: effNow }),
+    ios_build: place.place(stream.events, { repo: "shyamsivakumar/tunerise", kind: "build" }, DEFAULT_RUNNERS_CFG, { now: effNow })
   }
-
-  return readJournalStream(targetPath).pipe(
-    Effect.map((stream): CliOutput => {
-      const jstate = foldJournalState(stream)
-      const targets = collectReplayTargets(jstate, stream)
-      const prDecisions: Record<
-        string,
-        {
-          readonly gate: gate.GateVerdict
-          readonly fix: fix.FixAction
-          readonly land: land.LandAction
-          readonly land_reason: string
-        }
-      > = {}
-
-      for (const { repo, pr, head, base } of targets) {
-        const gateDec = gate.decide(stream.events, repo, pr, head, { base })
-        const fixDec = fix.decide(stream.events, { repo, pr, head, base })
-        const landDec = land.decide(stream.events, repo, pr, { head, base })
-        const gateVerdict: gate.GateVerdict =
-          mutate === "gate-pass-flip" && gateDec.verdict === "PASS" ? "FAIL" : gateDec.verdict
-        const key = `${repo}#${pr}@${head}`
-        prDecisions[key] = {
-          gate: gateVerdict,
-          fix: fixDec.action,
-          land: landDec.action,
-          land_reason: landDec.reason
-        }
-      }
-
-      const payload = {
-        pr_decisions: prDecisions,
-        open_prs: Object.keys(jstate.open_prs).sort(cmpStr),
-        merged_prs: Object.keys(jstate.merged_prs).sort(cmpStr),
-        closed_prs: Object.keys(jstate.closed_prs).sort(cmpStr),
-        unknown_count: jstate.unknown.length,
-        unreadable: jstate.unreadable,
-        mutate
-      }
-
-      if (json) {
-        return { code: 0, stdout: JSON.stringify(payload) }
-      }
-
-      const lines = Object.entries(prDecisions).map(
-        ([k, d]) => `${k}: gate=${d.gate} fix=${d.fix} land=${d.land} (${d.land_reason})`
-      )
-      lines.push(
-        `open=${payload.open_prs.length} merged=${payload.merged_prs.length} closed=${payload.closed_prs.length} unknown=${payload.unknown_count} unreadable=${payload.unreadable}`
-      )
-      return { code: 0, stdout: lines.join("\n") }
-    }),
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord replay: ${err.message}`
-      })
-    )
-  )
+  return {
+    claims: { live: claimsSt.live.map((c) => c.claim_id).sort(cmpStr), expired: claimsSt.expired.map((c) => c.claim_id).sort(cmpStr), release_count: claims.releaseEvents(claimsSt).length },
+    route: { build: route.pick(routeSt, { task_type: "standard" }).entry_id, gate: route.pick(routeSt, { kind: "gate" }).entry_id, fix: route.pick(routeSt, { kind: "fix" }).entry_id, blocked: Object.keys(routeSt.limits).sort(cmpStr) },
+    launch: { attempts: launchPl.attempts.map((a) => `${String(a.event ?? "")}:${String(a.attempt ?? "")}:${String(a.thread ?? "")}`).sort(cmpStr), requests: launchPl.requests.map((r) => r.attempt).sort(cmpStr), skipped: launchPl.skipped.length },
+    reap: { runs: reapPl.runs.map((r) => `${r.run_id}|${r.category}|${r.reason}|${r.action}`).sort(cmpStr), claims: reapPl.claims.map((c) => `${c.claim_id}|${c.reason}`).sort(cmpStr) },
+    start: { start: startRes.start.map((c) => `${c.repo}#${c.ticket}:${c.attempt}`).sort(cmpStr), refused: startRes.refused.map((r) => `${r.repo}#${r.ticket}:${r.reason}:${r.category}`).sort(cmpStr), parked: startRes.parked.map((p) => `${p.repo}#${p.ticket}:${p.label}`).sort(cmpStr) },
+    ask: { cards: askSt.cards.map((c) => `${c.id}|${c.board}|${c.category}|${c.kind}`).sort(cmpStr), withdrawn: askSt.withdrawn.map((w) => `${w.id}|${w.reason}`).sort(cmpStr) },
+    place: Object.fromEntries(Object.entries(probes).map(([k, p]) => [k, `${p.status}|${p.runner ?? "-"}|${p.reason}`]))
+  }
 }
 
-const latestHeadForPr = (
-  events: ReadonlyArray<CoercedEvent>,
-  repo: string,
-  pr: number
-): string | null => {
-  let latest: string | null = null
-  for (const ev of events) {
-    if (ev.repo === repo && ev.pr === pr && ev.head) {
-      latest = ev.head
+const handleReplay = (targetPath: string, mutate: string | null, json: boolean, allDeciders = false, withProps = false): Effect.Effect<CliOutput> => {
+  if (mutate !== null && !SUPPORTED_MUTATIONS.has(mutate)) return Effect.succeed({ code: 1, stderr: `coord replay: unknown mutate mode ${mutate}` })
+  return withReadErr("coord replay", readJournalStream(targetPath).pipe(Effect.map((stream): CliOutput => {
+    const jstate = foldJournalState(stream)
+    const prDecisions: Record<string, { readonly gate: gate.GateVerdict; readonly fix: fix.FixAction; readonly land: land.LandAction; readonly land_reason: string }> = {}
+    for (const { repo, pr, head, base } of collectReplayTargets(jstate, stream)) {
+      const g = gate.decide(stream.events, repo, pr, head, { base })
+      const f = fix.decide(stream.events, { repo, pr, head, base })
+      const l = land.decide(stream.events, repo, pr, { head, base })
+      prDecisions[`${repo}#${pr}@${head}`] = { gate: mutate === "gate-pass-flip" && g.verdict === "PASS" ? "FAIL" : g.verdict, fix: f.action, land: l.action, land_reason: l.reason }
     }
-  }
-  return latest
+    const maxTs = stream.events.reduce((m, e) => (e.ts > m ? e.ts : m), -1)
+    const effNow = maxTs >= 0 ? maxTs + 1 : 0
+    const p = withProps || allDeciders ? props.check(stream.events, { now: effNow }) : null
+    const payload = {
+      pr_decisions: prDecisions,
+      open_prs: Object.keys(jstate.open_prs).sort(cmpStr),
+      merged_prs: Object.keys(jstate.merged_prs).sort(cmpStr),
+      closed_prs: Object.keys(jstate.closed_prs).sort(cmpStr),
+      unknown_count: jstate.unknown.length,
+      unreadable: jstate.unreadable,
+      mutate,
+      ...(allDeciders ? { deciders: computeAllDecidersSnapshot(stream, effNow) } : {}),
+      ...(p ? { props: { ok: props.propsOk(p), counts: props.propsCounts(p), violation_count: p.violations.length, heal_count: p.heals.length, fix_ticket_count: p.fix_tickets.length } } : {})
+    }
+    if (json) return { code: 0, stdout: JSON.stringify(payload) }
+    const lines = Object.entries(prDecisions).map(([k, d]) => `${k}: gate=${d.gate} fix=${d.fix} land=${d.land} (${d.land_reason})`)
+    lines.push(`open=${payload.open_prs.length} merged=${payload.merged_prs.length} closed=${payload.closed_prs.length} unknown=${payload.unknown_count} unreadable=${payload.unreadable}`)
+    return { code: 0, stdout: lines.join("\n") }
+  })))
 }
 
-const parseOptionalNow = (raw: string | undefined): { readonly value?: number; readonly error?: string } => {
+const parseOptNum = (raw: string | undefined, label = "--now"): { readonly value?: number; readonly error?: string } => {
   if (raw === undefined) return {}
   const num = Number(raw)
-  if (!Number.isFinite(num)) return { error: `Invalid numeric --now value: ${raw}` }
-  return { value: num }
+  return Number.isFinite(num) ? { value: num } : { error: `Invalid numeric ${label} value: ${raw}` }
 }
 
-const handleProps = (
-  journalPath: string,
-  nowTs: number | undefined,
-  json: boolean
-): Effect.Effect<CliOutput> =>
-  readJournalStream(journalPath).pipe(
-    Effect.map((stream): CliOutput => {
-      const res = props.check(stream.events, nowTs === undefined ? undefined : { now: nowTs })
-      const payload = { module: "props", ...props.propsToDict(res) }
-      return {
-        code: 0,
-        stdout: json
-          ? JSON.stringify(payload)
-          : `props: violations=${res.violations.length} heals=${res.heals.length} fix_tickets=${res.fix_tickets.length}`
-      }
-    }),
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord props: ${err.message}`
-      })
-    )
-  )
+const handleProps = (journalPath: string, nowTs: number | undefined, json: boolean): Effect.Effect<CliOutput> =>
+  withReadErr("coord props", readJournalStream(journalPath).pipe(Effect.map((stream): CliOutput => {
+    const res = props.check(stream.events, nowTs === undefined ? undefined : { now: nowTs })
+    return { code: 0, stdout: json ? JSON.stringify({ module: "props", ...props.propsToDict(res) }) : `props: violations=${res.violations.length} heals=${res.heals.length} fix_tickets=${res.fix_tickets.length}` }
+  })))
 
-const handleScore = (
-  journalPath: string,
-  day: string,
-  nowTs: number | undefined,
-  doAssertAplus: boolean,
-  json: boolean
-): Effect.Effect<CliOutput> =>
-  readJournalStream(journalPath).pipe(
-    Effect.map((stream): CliOutput => {
-      const card = score.scoreDay(stream.events, day, nowTs === undefined ? undefined : { now: nowTs })
-      const aplus = score.assertAplus(card)
-      const payload = {
-        module: "score",
-        scorecard: score.scorecardToDict(card),
-        aplus: score.aplusToDict(aplus)
-      }
-      const code = doAssertAplus && !aplus.ok ? 1 : 0
-      return {
-        code,
-        stdout: json
-          ? JSON.stringify(payload)
-          : `score ${day}: aplus=${aplus.ok ? "PASS" : "FAIL"} failed_rows=[${aplus.failed_rows.join(",")}]`
-      }
-    }),
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord score: ${err.message}`
-      })
-    )
-  )
+const handleScore = (journalPath: string, day: string, nowTs: number | undefined, doAssertAplus: boolean, json: boolean): Effect.Effect<CliOutput> =>
+  withReadErr("coord score", readJournalStream(journalPath).pipe(Effect.map((stream): CliOutput => {
+    const card = score.scoreDay(stream.events, day, nowTs === undefined ? undefined : { now: nowTs })
+    const aplus = score.assertAplus(card)
+    return { code: doAssertAplus && !aplus.ok ? 1 : 0, stdout: json ? JSON.stringify({ module: "score", scorecard: score.scorecardToDict(card), aplus: score.aplusToDict(aplus) }) : `score ${day}: aplus=${aplus.ok ? "PASS" : "FAIL"} failed_rows=[${aplus.failed_rows.join(",")}]` }
+  })))
 
 const handleDecide = (args: {
-  readonly moduleName: DecideModule
-  readonly journalPath: string
-  readonly repo?: string
-  readonly pr?: number
-  readonly head?: string
-  readonly base?: string
-  readonly day?: string
-  readonly now?: number
-  readonly assertAplus?: boolean
-  readonly json: boolean
+  readonly moduleName: DecideModule; readonly journalPath: string; readonly repo?: string; readonly pr?: number
+  readonly head?: string; readonly base?: string; readonly day?: string; readonly now?: number; readonly assertAplus?: boolean; readonly json: boolean
 }): Effect.Effect<CliOutput> => {
-  if (args.moduleName === "props") {
-    return handleProps(args.journalPath, args.now, args.json)
-  }
-  if (args.moduleName === "score") {
-    const day = args.day ?? new Date().toISOString().slice(0, 10)
-    return handleScore(args.journalPath, day, args.now, Boolean(args.assertAplus), args.json)
-  }
-  return readJournalStream(args.journalPath).pipe(
-    Effect.map((stream): CliOutput => {
-      const { moduleName } = args
-      if (moduleName === "claims") {
-        const res = claims.reduce(stream.events)
-        const payload = { module: "claims", ...res }
-        return {
-          code: 0,
-          stdout: args.json
-            ? JSON.stringify(payload)
-            : `claims: live=${res.live.length} expired=${res.expired.length} unknown=${res.unknown.length}`
-        }
-      }
-
-      if (moduleName === "route") {
-        const st = route.fold(stream.events)
-        const res = route.pick(st, { task_type: "standard" })
-        const payload = { module: "route", ...res }
-        return {
-          code: 0,
-          stdout: args.json
-            ? JSON.stringify(payload)
-            : `route: entry=${res.entry_id} identity=${res.identity} reason=${res.reason}`
-        }
-      }
-
-      const jstate = foldJournalState(stream)
-
-      const decideSingle = (t: {
-        readonly repo: string
-        readonly pr: number
-        readonly head: string | null
-        readonly base: string | null
-      }): CliOutput => {
-        if (moduleName === "gate") {
-          if (!t.head) {
-            return {
-              code: 1,
-              stderr: `coord decide: no head found for ${t.repo}#${t.pr}; pass --head <sha>`
-            }
-          }
-          const dec = gate.decide(stream.events, t.repo, t.pr, t.head, { base: t.base })
-          const payload = { module: "gate", repo: t.repo, pr: t.pr, head: t.head, base: t.base, ...dec }
-          return {
-            code: 0,
-            stdout: args.json
-              ? JSON.stringify(payload)
-              : `gate ${t.repo}#${t.pr}@${t.head}: ${dec.verdict}`
-          }
-        }
-        if (moduleName === "land") {
-          const dec = land.decide(stream.events, t.repo, t.pr, { head: t.head, base: t.base })
-          const payload = { module: "land", repo: t.repo, pr: t.pr, base: t.base, ...dec }
-          return {
-            code: 0,
-            stdout: args.json
-              ? JSON.stringify(payload)
-              : `land ${t.repo}#${t.pr}@${dec.head ?? "-"}: ${dec.action} (${dec.reason})`
-          }
-        }
-        const dec = fix.decide(stream.events, {
-          repo: t.repo,
-          pr: t.pr,
-          head: t.head,
-          base: t.base
-        })
-        const payload = { module: "fix", repo: t.repo, pr: t.pr, base: t.base, ...dec }
-        return {
-          code: 0,
-          stdout: args.json
-            ? JSON.stringify(payload)
-            : `fix ${t.repo}#${t.pr}@${dec.head ?? "-"}: ${dec.action} (${dec.reason})`
-        }
-      }
-
-      if (args.repo && args.pr !== undefined) {
-        const key = `${args.repo}#${args.pr}`
-        const pv = jstate.open_prs[key] ?? jstate.merged_prs[key] ?? jstate.closed_prs[key]
-        const effHead = args.head ?? pv?.head ?? latestHeadForPr(stream.events, args.repo, args.pr)
-        const effBase = args.base ?? pv?.base ?? null
-        return decideSingle({
-          repo: args.repo,
-          pr: args.pr,
-          head: effHead,
-          base: effBase
-        })
-      }
-
-      const matchingTargets: Array<TargetRef> = collectReplayTargets(jstate, stream).filter(
-        (t) =>
-          (args.repo === undefined || t.repo === args.repo) &&
-          (args.pr === undefined || t.pr === args.pr) &&
-          (args.head === undefined || t.head === args.head)
-      )
-
-      if (matchingTargets.length === 1) {
-        const only = matchingTargets[0]!
-        return decideSingle({
-          repo: only.repo,
-          pr: only.pr,
-          head: args.head ?? only.head,
-          base: args.base ?? only.base
-        })
-      }
-
-      if (matchingTargets.length === 0) {
-        if (moduleName === "gate") {
-          const payload = {
-            module: "gate",
-            repo: args.repo ?? null,
-            pr: args.pr ?? null,
-            head: args.head ?? null,
-            base: args.base ?? null,
-            verdict: "none" as const,
-            unknown: [],
-            threads: [],
-            rejected: []
-          }
-          return { code: 0, stdout: args.json ? JSON.stringify(payload) : "gate: none (no targets)" }
-        }
-        if (moduleName === "land") {
-          const payload = {
-            module: "land",
-            repo: args.repo ?? null,
-            pr: args.pr ?? null,
-            base: args.base ?? null,
-            action: "wait" as const,
-            reason: "no_head",
-            head: null,
-            ticket: null,
-            unknown: []
-          }
-          return {
-            code: 0,
-            stdout: args.json ? JSON.stringify(payload) : "land: wait (no_head)"
-          }
-        }
-        const payload = {
-          module: "fix",
-          repo: args.repo ?? null,
-          pr: args.pr ?? null,
-          base: args.base ?? null,
-          action: "wait" as const,
-          reason: "no_head",
-          brief: null,
-          head: null,
-          rounds: 0,
-          findings: [],
-          unknown: []
-        }
-        return { code: 0, stdout: args.json ? JSON.stringify(payload) : "fix: wait (no_head)" }
-      }
-
-      const decisions: Record<string, unknown> = {}
-      for (const t of matchingTargets) {
-        const k = `${t.repo}#${t.pr}@${t.head}`
-        const effBase = args.base ?? t.base
-        if (moduleName === "gate") {
-          decisions[k] = gate.decide(stream.events, t.repo, t.pr, t.head, { base: effBase })
-        } else if (moduleName === "land") {
-          decisions[k] = land.decide(stream.events, t.repo, t.pr, { head: t.head, base: effBase })
-        } else {
-          decisions[k] = fix.decide(stream.events, {
-            repo: t.repo,
-            pr: t.pr,
-            head: t.head,
-            base: effBase
-          })
-        }
-      }
-      const payload = { module: moduleName, decisions }
-      return {
-        code: 0,
-        stdout: args.json
-          ? JSON.stringify(payload)
-          : `${moduleName}: ${Object.keys(decisions).length} target(s)`
-      }
-    }),
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord decide: ${err.message}`
-      })
-    )
-  )
+  if (args.moduleName === "props") return handleProps(args.journalPath, args.now, args.json)
+  if (args.moduleName === "score") return handleScore(args.journalPath, args.day ?? new Date().toISOString().slice(0, 10), args.now, Boolean(args.assertAplus), args.json)
+  return withReadErr("coord decide", readJournalStream(args.journalPath).pipe(Effect.map((stream): CliOutput => {
+    const { moduleName } = args
+    if (moduleName === "claims") {
+      const res = claims.reduce(stream.events)
+      return { code: 0, stdout: args.json ? JSON.stringify({ module: "claims", ...res }) : `claims: live=${res.live.length} expired=${res.expired.length} unknown=${res.unknown.length}` }
+    }
+    if (moduleName === "route") {
+      const res = route.pick(route.fold(stream.events), { task_type: "standard" })
+      return { code: 0, stdout: args.json ? JSON.stringify({ module: "route", ...res }) : `route: entry=${res.entry_id} identity=${res.identity} reason=${res.reason}` }
+    }
+    const jstate = foldJournalState(stream)
+    const runDecider = (t: { readonly repo: string; readonly pr: number; readonly head: string | null; readonly base: string | null }) =>
+      moduleName === "gate" ? gate.decide(stream.events, t.repo, t.pr, t.head!, { base: t.base })
+        : moduleName === "land" ? land.decide(stream.events, t.repo, t.pr, { head: t.head, base: t.base })
+        : fix.decide(stream.events, { repo: t.repo, pr: t.pr, head: t.head, base: t.base })
+    const decideSingle = (t: { readonly repo: string; readonly pr: number; readonly head: string | null; readonly base: string | null }): CliOutput => {
+      if (moduleName === "gate" && !t.head) return { code: 1, stderr: `coord decide: no head found for ${t.repo}#${t.pr}; pass --head <sha>` }
+      const dec = runDecider(t)
+      const payload = moduleName === "gate" ? { module: moduleName, repo: t.repo, pr: t.pr, head: t.head, base: t.base, ...dec } : { module: moduleName, repo: t.repo, pr: t.pr, base: t.base, ...dec }
+      const text = moduleName === "gate" ? `gate ${t.repo}#${t.pr}@${t.head}: ${(dec as gate.GateDecision).verdict}` : `${moduleName} ${t.repo}#${t.pr}@${(dec as { head?: string | null }).head ?? "-"}: ${(dec as { action: string }).action} (${(dec as { reason: string }).reason})`
+      return { code: 0, stdout: args.json ? JSON.stringify(payload) : text }
+    }
+    if (args.repo && args.pr !== undefined) {
+      const pv = jstate.open_prs[`${args.repo}#${args.pr}`] ?? jstate.merged_prs[`${args.repo}#${args.pr}`] ?? jstate.closed_prs[`${args.repo}#${args.pr}`]
+      let latestHead: string | null = null
+      for (const ev of stream.events) if (ev.repo === args.repo && ev.pr === args.pr && ev.head) latestHead = ev.head
+      return decideSingle({ repo: args.repo, pr: args.pr, head: args.head ?? pv?.head ?? latestHead, base: args.base ?? pv?.base ?? null })
+    }
+    const matching: Array<TargetRef> = collectReplayTargets(jstate, stream).filter((t) => (args.repo === undefined || t.repo === args.repo) && (args.pr === undefined || t.pr === args.pr) && (args.head === undefined || t.head === args.head))
+    if (matching.length === 1) {
+      const o = matching[0]!
+      return decideSingle({ repo: o.repo, pr: o.pr, head: args.head ?? o.head, base: args.base ?? o.base })
+    }
+    if (matching.length === 0) {
+      const empty = moduleName === "gate"
+        ? { module: "gate", repo: args.repo ?? null, pr: args.pr ?? null, head: args.head ?? null, base: args.base ?? null, verdict: "none" as const, unknown: [], threads: [], rejected: [] }
+        : moduleName === "land"
+          ? { module: "land", repo: args.repo ?? null, pr: args.pr ?? null, base: args.base ?? null, action: "wait" as const, reason: "no_head", head: null, ticket: null, unknown: [] }
+          : { module: "fix", repo: args.repo ?? null, pr: args.pr ?? null, base: args.base ?? null, action: "wait" as const, reason: "no_head", brief: null, head: null, rounds: 0, findings: [], unknown: [] }
+      return { code: 0, stdout: args.json ? JSON.stringify(empty) : `${moduleName}: ${moduleName === "gate" ? "none (no targets)" : "wait (no_head)"}` }
+    }
+    const decisions = Object.fromEntries(matching.map((t) => [`${t.repo}#${t.pr}@${t.head}`, runDecider({ ...t, base: args.base ?? t.base })]))
+    return { code: 0, stdout: args.json ? JSON.stringify({ module: moduleName, decisions }) : `${moduleName}: ${matching.length} target(s)` }
+  })))
 }
 
-const handleShellDryRun = (
-  journalPath: string | undefined,
-  maxInFlight: number,
-  json: boolean
-): Effect.Effect<CliOutput> =>
-  Effect.gen(function*() {
-    let source: "journal" | "synthetic_dry_run" = "synthetic_dry_run"
-    let resolvedPath: string | null = null
-    let plan = makeSyntheticDryRunPlan()
-
-    if (journalPath !== undefined) {
-      const stream = yield* readJournalStream(journalPath)
-      plan = planActivitiesFromJournal(stream)
+const handleShellDryRun = (journalPath: string | undefined, maxInFlight: number, json: boolean): Effect.Effect<CliOutput> =>
+  withReadErr("coord shell", Effect.gen(function*() {
+    let source: "journal" | "synthetic_dry_run" = "synthetic_dry_run", resolvedPath: string | null = null, plan = makeSyntheticDryRunPlan()
+    const candPath = journalPath ?? process.env.COORD_JOURNAL_DIR ?? ((yield* Effect.promise(() => pathExists(DEFAULT_JOURNAL_DIR))) ? DEFAULT_JOURNAL_DIR : undefined)
+    if (candPath !== undefined) {
+      plan = planActivitiesFromJournal(yield* readJournalStream(candPath))
       source = "journal"
-      resolvedPath = path.resolve(journalPath)
-    } else if (process.env.COORD_JOURNAL_DIR) {
-      const stream = yield* readJournalStream(process.env.COORD_JOURNAL_DIR)
-      plan = planActivitiesFromJournal(stream)
-      source = "journal"
-      resolvedPath = path.resolve(process.env.COORD_JOURNAL_DIR)
-    } else if (yield* Effect.promise(() => pathExists(DEFAULT_JOURNAL_DIR))) {
-      const stream = yield* readJournalStream(DEFAULT_JOURNAL_DIR)
-      plan = planActivitiesFromJournal(stream)
-      source = "journal"
-      resolvedPath = path.resolve(DEFAULT_JOURNAL_DIR)
+      resolvedPath = path.resolve(candPath)
     }
-
     const fake = makeFakeAdapters({ dryRun: true, baseTs: plan.baseTs })
-    const result = yield* runShell(plan.activities, fake.adapters, {
-      dryRun: true,
-      maxInFlight,
-      baseTs: plan.baseTs
-    }).pipe(
-      Effect.mapError(
-        (err) =>
-          new JournalReadError({
-            path: resolvedPath ?? "<synthetic>",
-            message: err.message
-          })
-      )
-    )
-
+    const res = yield* runShell(plan.activities, fake.adapters, { dryRun: true, maxInFlight, baseTs: plan.baseTs }).pipe(Effect.mapError((err) => new JournalReadError({ path: resolvedPath ?? "<synthetic>", message: err.message })))
     const payload = {
-      dry_run: true,
-      source,
-      journal_path: resolvedPath,
-      planned: result.planned.map((a) => ({
-        id: a.id,
-        kind: a.payload.kind,
-        repo: a.payload.repo,
-        pr: a.payload.pr,
-        head: a.payload.head,
-        action: a.payload.actionDetail,
-        source: a.payload.source
-      })),
-      executed: result.executed,
-      events: result.events,
-      concurrency: {
-        max_in_flight: result.concurrency.maxInFlight,
-        peak_in_flight: result.concurrency.peakInFlight,
-        total: result.concurrency.total,
-        succeeded: result.concurrency.succeeded,
-        failed: result.concurrency.failed
-      }
+      dry_run: true, source, journal_path: resolvedPath,
+      planned: res.planned.map((a) => ({ id: a.id, kind: a.payload.kind, repo: a.payload.repo, pr: a.payload.pr, head: a.payload.head, action: a.payload.actionDetail, source: a.payload.source })),
+      executed: res.executed, events: res.events,
+      concurrency: { max_in_flight: res.concurrency.maxInFlight, peak_in_flight: res.concurrency.peakInFlight, total: res.concurrency.total, succeeded: res.concurrency.succeeded, failed: res.concurrency.failed }
     }
-
-    if (json) {
-      return { code: 0, stdout: JSON.stringify(payload) }
-    }
-
-    const lines = [
-      `shell --dry-run (${source}${resolvedPath ? `: ${resolvedPath}` : ""})`,
-      `planned=${payload.planned.length} executed=${payload.executed.length} events=${payload.events.length} peak_in_flight=${payload.concurrency.peak_in_flight}/${payload.concurrency.max_in_flight}`,
-      ...payload.executed.map(
-        (e) => `  ${e.activityId} -> ${e.outcome} (attempts=${e.attempts})`
-      )
-    ]
-    return { code: 0, stdout: lines.join("\n") }
-  }).pipe(
-    Effect.catchTag("JournalReadError", (err: JournalReadError) =>
-      Effect.succeed<CliOutput>({
-        code: 1,
-        stderr: `coord shell: ${err.message}`
-      })
-    )
-  )
+    if (json) return { code: 0, stdout: JSON.stringify(payload) }
+    return { code: 0, stdout: [`shell --dry-run (${source}${resolvedPath ? `: ${resolvedPath}` : ""})`, `planned=${payload.planned.length} executed=${payload.executed.length} events=${payload.events.length} peak_in_flight=${payload.concurrency.peak_in_flight}/${payload.concurrency.max_in_flight}`, ...payload.executed.map((e) => `  ${e.activityId} -> ${e.outcome} (attempts=${e.attempts})`)].join("\n") }
+  }))
 
 export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
   Effect.gen(function*() {
     const [cmd, ...rest] = argv
-    if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-      return { code: 0, stdout: formatHelp() }
-    }
-
+    if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return { code: 0, stdout: formatHelp() }
     if (cmd === "version" || cmd === "--version") {
-      const flags = parseFlags(rest, new Set(["--json"]))
-      if (flags.error) return { code: 1, stderr: `coord version: ${flags.error}` }
-      return handleVersion(flags.json)
+      const f = parseFlags(rest, new Set(["--json"]))
+      if (f.error) return { code: 1, stderr: `coord version: ${f.error}` }
+      return { code: 0, stdout: f.json ? JSON.stringify({ version: CLI_VERSION, schema_version: JOURNAL_SCHEMA_VERSION, event_kinds: EVENT_KINDS.length }) : `coord ${CLI_VERSION} (schema v${JOURNAL_SCHEMA_VERSION}, ${EVENT_KINDS.length} event kinds)` }
     }
-
     if (cmd === "status") {
-      const flags = parseFlags(rest, new Set(["--json", "--journal"]))
-      if (flags.error) return { code: 1, stderr: `coord status: ${flags.error}` }
-      if (flags.positional.length > 0) {
-        return { code: 1, stderr: `coord status: unexpected argument ${flags.positional[0]}` }
-      }
-      return yield* handleStatus(flags.journalPath ?? DEFAULT_JOURNAL_DIR, flags.json)
+      const f = parseFlags(rest, new Set(["--json", "--journal"]))
+      if (f.error) return { code: 1, stderr: `coord status: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord status: unexpected argument ${f.positional[0]}` }
+      return yield* handleStatus(f.journalPath ?? DEFAULT_JOURNAL_DIR, f.json)
     }
-
     if (cmd === "journal") {
       const [subcmd, ...subrest] = rest
-      if (subcmd !== "validate") {
-        return {
-          code: 1,
-          stderr: `coord journal: unknown subcommand ${subcmd ?? "(missing)"}. Expected: validate`
-        }
-      }
-      const flags = parseFlags(subrest, new Set(["--json"]))
-      if (flags.error) return { code: 1, stderr: `coord journal validate: ${flags.error}` }
-      const target = flags.positional[0]
-      if (!target || flags.positional.length > 1) {
-        return {
-          code: 1,
-          stderr: "coord journal validate: expected exactly one <path> argument"
-        }
-      }
-      return yield* handleJournalValidate(target, flags.json)
+      if (subcmd !== "validate") return { code: 1, stderr: `coord journal: unknown subcommand ${subcmd ?? "(missing)"}. Expected: validate` }
+      const f = parseFlags(subrest, new Set(["--json"]))
+      if (f.error) return { code: 1, stderr: `coord journal validate: ${f.error}` }
+      if (!f.positional[0] || f.positional.length > 1) return { code: 1, stderr: "coord journal validate: expected exactly one <path> argument" }
+      return yield* handleJournalValidate(f.positional[0], f.json)
     }
-
     if (cmd === "replay") {
-      const flags = parseFlags(rest, new Set(["--json", "--mutate"]))
-      if (flags.error) return { code: 1, stderr: `coord replay: ${flags.error}` }
-      const target = flags.positional[0]
-      if (!target || flags.positional.length > 1) {
-        return {
-          code: 1,
-          stderr: "coord replay: expected exactly one <journal.jsonl> argument"
-        }
-      }
-      return yield* handleReplay(target, flags.mutate ?? null, flags.json)
+      const f = parseFlags(rest, new Set(["--json", "--mutate", "--all-deciders", "--props"]))
+      if (f.error) return { code: 1, stderr: `coord replay: ${f.error}` }
+      if (!f.positional[0] || f.positional.length > 1) return { code: 1, stderr: "coord replay: expected exactly one <journal.jsonl> argument" }
+      return yield* handleReplay(f.positional[0], f.mutate ?? null, f.json, f.allDeciders, f.withProps)
     }
-
     if (cmd === "decide") {
-      const flags = parseFlags(
-        rest,
-        new Set(["--json", "--journal", "--module", "--repo", "--pr", "--head", "--base", "--day", "--now", "--assert-aplus"])
-      )
-      if (flags.error) return { code: 1, stderr: `coord decide: ${flags.error}` }
-      if (flags.positional.length > 0) {
-        return { code: 1, stderr: `coord decide: unexpected argument ${flags.positional[0]}` }
-      }
-      const mod = flags.moduleName
-      if (!mod || !(DECIDE_MODULES as ReadonlyArray<string>).includes(mod)) {
-        return {
-          code: 1,
-          stderr: `coord decide: --module must be one of ${DECIDE_MODULES.join("|")}`
-        }
-      }
-      if (!flags.journalPath) {
-        return { code: 1, stderr: "coord decide: --journal <path> is required" }
-      }
-      let prNum: number | undefined
-      if (flags.pr !== undefined) {
-        if (!/^[1-9][0-9]*$/.test(flags.pr)) {
-          return { code: 1, stderr: `coord decide: --pr must be a positive integer, got ${flags.pr}` }
-        }
-        prNum = Number.parseInt(flags.pr, 10)
-      }
-      const parsedNow = parseOptionalNow(flags.now)
-      if (parsedNow.error) return { code: 1, stderr: `coord decide: ${parsedNow.error}` }
-      return yield* handleDecide({
-        moduleName: mod as DecideModule,
-        journalPath: flags.journalPath,
-        repo: flags.repo,
-        pr: prNum,
-        head: flags.head,
-        base: flags.base,
-        day: flags.day,
-        now: parsedNow.value,
-        assertAplus: flags.assertAplus,
-        json: flags.json
-      })
+      const f = parseFlags(rest, new Set(["--json", "--journal", "--module", "--repo", "--pr", "--head", "--base", "--day", "--now", "--assert-aplus"]))
+      if (f.error) return { code: 1, stderr: `coord decide: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord decide: unexpected argument ${f.positional[0]}` }
+      if (!f.moduleName || !(DECIDE_MODULES as ReadonlyArray<string>).includes(f.moduleName)) return { code: 1, stderr: `coord decide: --module must be one of ${DECIDE_MODULES.join("|")}` }
+      if (!f.journalPath) return { code: 1, stderr: "coord decide: --journal <path> is required" }
+      if (f.pr !== undefined && !/^[1-9][0-9]*$/.test(f.pr)) return { code: 1, stderr: `coord decide: --pr must be a positive integer, got ${f.pr}` }
+      const pNow = parseOptNum(f.now)
+      if (pNow.error) return { code: 1, stderr: `coord decide: ${pNow.error}` }
+      return yield* handleDecide({ moduleName: f.moduleName as DecideModule, journalPath: f.journalPath, repo: f.repo, pr: f.pr ? Number.parseInt(f.pr, 10) : undefined, head: f.head, base: f.base, day: f.day, now: pNow.value, assertAplus: f.assertAplus, json: f.json })
     }
-
     if (cmd === "props") {
-      const flags = parseFlags(rest, new Set(["--json", "--journal", "--now"]))
-      if (flags.error) return { code: 1, stderr: `coord props: ${flags.error}` }
-      const target = flags.journalPath ?? flags.positional[0]
-      if (!target || flags.positional.length > (flags.journalPath ? 0 : 1)) {
-        return { code: 1, stderr: "coord props: expected one <journal.jsonl> path" }
-      }
-      const parsedNow = parseOptionalNow(flags.now)
-      if (parsedNow.error) return { code: 1, stderr: `coord props: ${parsedNow.error}` }
-      return yield* handleProps(target, parsedNow.value, flags.json)
+      const f = parseFlags(rest, new Set(["--json", "--journal", "--now"]))
+      if (f.error) return { code: 1, stderr: `coord props: ${f.error}` }
+      const target = f.journalPath ?? f.positional[0]
+      if (!target || f.positional.length > (f.journalPath ? 0 : 1)) return { code: 1, stderr: "coord props: expected one <journal.jsonl> path" }
+      const pNow = parseOptNum(f.now)
+      if (pNow.error) return { code: 1, stderr: `coord props: ${pNow.error}` }
+      return yield* handleProps(target, pNow.value, f.json)
     }
-
     if (cmd === "score") {
-      const flags = parseFlags(rest, new Set(["--json", "--journal", "--day", "--now", "--assert-aplus"]))
-      if (flags.error) return { code: 1, stderr: `coord score: ${flags.error}` }
-      if (flags.positional.length > 0) {
-        return { code: 1, stderr: `coord score: unexpected argument ${flags.positional[0]}` }
-      }
-      if (!flags.day || !/^\d{4}-\d{2}-\d{2}$/.test(flags.day)) {
-        return { code: 1, stderr: "coord score: --day YYYY-MM-DD is required" }
-      }
-      const parsedNow = parseOptionalNow(flags.now)
-      if (parsedNow.error) return { code: 1, stderr: `coord score: ${parsedNow.error}` }
-      return yield* handleScore(
-        flags.journalPath ?? DEFAULT_JOURNAL_DIR,
-        flags.day,
-        parsedNow.value,
-        flags.assertAplus,
-        flags.json
-      )
+      const f = parseFlags(rest, new Set(["--json", "--journal", "--day", "--now", "--assert-aplus"]))
+      if (f.error) return { code: 1, stderr: `coord score: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord score: unexpected argument ${f.positional[0]}` }
+      if (!f.day || !/^\d{4}-\d{2}-\d{2}$/.test(f.day)) return { code: 1, stderr: "coord score: --day YYYY-MM-DD is required" }
+      const pNow = parseOptNum(f.now)
+      if (pNow.error) return { code: 1, stderr: `coord score: ${pNow.error}` }
+      return yield* handleScore(f.journalPath ?? DEFAULT_JOURNAL_DIR, f.day, pNow.value, f.assertAplus, f.json)
     }
-
     if (cmd === "shell") {
-      const flags = parseFlags(rest, new Set(["--json", "--journal", "--dry-run", "--max-in-flight"]))
-      if (flags.error) return { code: 1, stderr: `coord shell: ${flags.error}` }
-      if (flags.positional.length > 0) {
-        return { code: 1, stderr: `coord shell: unexpected argument ${flags.positional[0]}` }
-      }
-      if (!flags.dryRun) {
-        return {
-          code: 1,
-          stderr: "coord shell: --dry-run is required (live shell execution is disabled)"
-        }
-      }
-      let maxInFlight = DEFAULT_MAX_IN_FLIGHT
-      if (flags.maxInFlight !== undefined) {
-        if (!/^[1-9][0-9]*$/.test(flags.maxInFlight)) {
-          return {
-            code: 1,
-            stderr: `coord shell: --max-in-flight must be a positive integer, got ${flags.maxInFlight}`
-          }
-        }
-        maxInFlight = Number.parseInt(flags.maxInFlight, 10)
-      }
-      return yield* handleShellDryRun(flags.journalPath, maxInFlight, flags.json)
+      const f = parseFlags(rest, new Set(["--json", "--journal", "--dry-run", "--max-in-flight"]))
+      if (f.error) return { code: 1, stderr: `coord shell: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord shell: unexpected argument ${f.positional[0]}` }
+      if (!f.dryRun) return { code: 1, stderr: "coord shell: --dry-run is required (live shell execution is disabled)" }
+      if (f.maxInFlight !== undefined && !/^[1-9][0-9]*$/.test(f.maxInFlight)) return { code: 1, stderr: `coord shell: --max-in-flight must be a positive integer, got ${f.maxInFlight}` }
+      return yield* handleShellDryRun(f.journalPath, f.maxInFlight ? Number.parseInt(f.maxInFlight, 10) : DEFAULT_MAX_IN_FLIGHT, f.json)
     }
-
-    return {
-      code: 1,
-      stderr: `coord: unknown command ${cmd}`
+    if (cmd === "tick") {
+      const f = parseFlags(rest, new Set(["--json", "--dry-run", "--offline-replay", "--journal", "--decisions", "--owner-board", "--config", "--models", "--since", "--until", "--now", "--workflow"]))
+      if (f.error) return { code: 1, stderr: `coord tick: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord tick: unexpected argument ${f.positional[0]}` }
+      if (f.offlineReplay && !f.dryRun) return { code: 1, stderr: "coord tick: --offline-replay requires --dry-run" }
+      const pNow = parseOptNum(f.now, "--now"), pSince = parseOptNum(f.since, "--since"), pUntil = parseOptNum(f.until, "--until")
+      for (const p of [pNow, pSince, pUntil]) if (p.error) return { code: 1, stderr: `coord tick: ${p.error}` }
+      const readJsonObj = async (flag: string, p: string | undefined): Promise<{ readonly obj?: UnknownRecord; readonly err?: string }> => {
+        if (p === undefined) return {}
+        try { const parsed = JSON.parse(await readFile(path.resolve(p), "utf8")); return isRecord(parsed) ? { obj: parsed } : { err: `${flag} ${p} must be a JSON object` } }
+        catch (err) { return { err: `failed reading ${flag} ${p}: ${errMsg(err)}` } }
+      }
+      const cfgLoaded = yield* Effect.promise(() => readJsonObj("--config", f.configPath))
+      if (cfgLoaded.err) return { code: 1, stderr: `coord tick: ${cfgLoaded.err}` }
+      const modLoaded = yield* Effect.promise(() => readJsonObj("--models", f.modelsPath))
+      if (modLoaded.err) return { code: 1, stderr: `coord tick: ${modLoaded.err}` }
+      const jpaths = f.journalPaths.length > 0 ? f.journalPaths : [DEFAULT_JOURNAL_DIR]
+      for (const jp of jpaths) if (!(yield* Effect.promise(() => pathExists(jp)))) return { code: 1, stderr: `coord tick: journal path not found: ${jp}` }
+      if (f.workflow !== undefined) {
+        const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(f.workflow.trim())
+        if (!m) return { code: 1, stderr: `coord tick: invalid --workflow target ${f.workflow} (expected owner/repo#ticket)` }
+        const wf = workflowState(yield* Effect.promise(() => readTickJournal(jpaths, { since: pSince.value, until: pUntil.value })), m[1]!, Number(m[2]), pNow.value)
+        return { code: 0, stdout: f.json ? JSON.stringify(wf) : `${wf.key}: ${wf.state}${wf.reason ? ` (${wf.reason})` : ""}` }
+      }
+      const defResolved = path.resolve(DEFAULT_JOURNAL_DIR)
+      const fetchCur = !f.offlineReplay && pSince.value === undefined && pUntil.value === undefined && (f.journalPaths.length === 0 || jpaths.some((jp) => path.resolve(jp) === defResolved || !jp.endsWith(".jsonl")))
+      let res: TickResult
+      try {
+        res = yield* Effect.promise(() => runTick({ journalPath: jpaths, dryRun: f.dryRun, now: pNow.value, since: pSince.value, until: pUntil.value, config: cfgLoaded.obj, models: modLoaded.obj, decisionsPath: f.decisions ?? DEFAULT_DECISIONS_PATH, ownerBoardPath: f.ownerBoard, fetchCurrent: fetchCur }))
+      } catch (err) { return { code: 1, stderr: `coord tick: ${errMsg(err)}` } }
+      const failed = res.results.filter((r) => !r.ok).length
+      const ok = !res.error && (res.dry_run || failed === 0)
+      if (f.json) {
+        return { code: ok ? 0 : 1, stderr: res.error ? `tick: ${res.error}` : undefined, stdout: JSON.stringify({ ts: res.ts, elapsed_seconds: res.elapsed_seconds, dry_run: res.dry_run, tiers: res.tiers, counts: res.counts, failed, appended: res.appended.length, unknown_count: res.unknown.length, unknown: res.unknown.slice(0, 50), unreadable: res.unreadable, ...(res.error ? { error: res.error } : {}), actions: res.results.map((r) => ({ kind: r.action.kind, target: r.action.target, detail: r.action.detail, ok: r.ok, skipped: r.skipped, output: r.output })) }, null, 2) }
+      }
+      const summary = [`tick [${res.dry_run ? "DRY-RUN" : "LIVE"}] elapsed=${res.elapsed_seconds.toFixed(3)}s tiers=${res.tiers.join(" -> ")}`, `actions=${res.actions.length} failed=${failed} appended=${res.appended.length} unknown=${res.unknown.length} unreadable=${res.unreadable}`]
+      for (const r of res.results) summary.push(`  [${r.skipped && res.dry_run ? "DRY" : r.skipped ? "SKIP" : r.ok ? "OK" : "FAIL"}] [${r.action.kind}] ${r.action.target}: ${r.action.detail}${!r.ok && r.output ? ` (${r.output})` : ""}`)
+      return { code: ok ? 0 : 1, stderr: res.error ? `tick: ${res.error}` : undefined, stdout: res.error ? undefined : summary.join("\n") }
     }
+    if (cmd === "install") {
+      const f = parseFlags(rest, new Set(["--dry-run", "--json"]))
+      if (f.error) return { code: 1, stderr: `coord install: ${f.error}` }
+      const script = [path.resolve(process.cwd(), "install_coordinator.py"), path.resolve(import.meta.dir, "..", "..", "..", "install_coordinator.py")].find((c) => existsSync(c))
+      if (!script) return { code: 1, stderr: "coord install: install_coordinator.py not found" }
+      const proc = yield* Effect.promise(() => runSubprocess(["/usr/bin/python3", script, "install", ...(f.dryRun ? ["--dry-run"] : [])]))
+      return { code: proc.code, stdout: proc.stdout.trimEnd() || undefined, stderr: proc.stderr.trimEnd() || undefined }
+    }
+    return { code: 1, stderr: `coord: unknown command ${cmd}` }
   })
 
 if (import.meta.main) {
