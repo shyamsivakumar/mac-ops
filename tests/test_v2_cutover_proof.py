@@ -246,7 +246,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
     def test_render_v2_plists_only_emits_v2_tick_and_escapes_home(self) -> None:
         home = Path("/Users/a&b")
         rendered = install_coordinator.render_v2_plists(home, interval=90)
-        self.assertEqual(len(rendered), 1)
+        self.assertEqual(len(rendered), 2)
         data, target = rendered[0]
         self.assertEqual(target, home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist")
         parsed = plistlib.loads(data)
@@ -259,8 +259,14 @@ class V2CutoverArchitectureTests(unittest.TestCase):
         )
         retired = install_coordinator.v2_retired_jobs(ROOT)
         self.assertNotIn("dev.coordinator.v2.tick", retired)
+        sup_data, sup_target = rendered[1]
+        self.assertEqual(sup_target, home / "Library/LaunchAgents/dev.coordinator.acp-supervisor.plist")
+        self.assertEqual(plistlib.loads(sup_data)["Label"], install_coordinator.ACP_SUPERVISOR_JOB)
+        self.assertNotIn(install_coordinator.ACP_SUPERVISOR_JOB, retired)
         for plist_file in (ROOT / "coordinator/launchd").glob("*.plist"):
-            self.assertIn(install_coordinator.plist_label(plist_file.read_bytes()), retired)
+            lbl = install_coordinator.plist_label(plist_file.read_bytes())
+            if lbl != install_coordinator.ACP_SUPERVISOR_JOB:
+                self.assertIn(lbl, retired)
         self.assertIn("dev.coordinator.overnight", retired)
         self.assertIn("dev.coordinator.drive", retired)
 
@@ -277,7 +283,7 @@ class V2CutoverArchitectureTests(unittest.TestCase):
     def test_runtime_tree_line_count_is_measured(self) -> None:
         v2_files, v2_raw, v2_code = _count_python_lines(V2_DIR)
         tools_files, _, tools_code = _count_python_lines(ROOT / "coordinator/tools")
-        self.assertEqual(v2_files, 19)
+        self.assertEqual(v2_files, 20)
         self.assertGreater(v2_raw, 0)
         self.assertFalse((ROOT / "coordinator/bin").exists())
         self.assertFalse((ROOT / "coordinator/overnight").exists())
@@ -306,7 +312,7 @@ class V2CutoverInstallAndVerifyTests(unittest.TestCase):
                 with contextlib.redirect_stdout(out):
                     install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
 
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             for old_path in planted:
                 self.assertFalse(old_path.exists(), f"old plist not removed: {old_path}")
             self.assertTrue((home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist").is_file())
@@ -362,7 +368,7 @@ class V2CutoverInstallAndVerifyTests(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["action"], "coordinator-v2")
             self.assertEqual(payload["v2_job"], install_coordinator.V2_TICK_JOB)
-            self.assertEqual(payload["would_load"], [install_coordinator.V2_TICK_JOB])
+            self.assertEqual(payload["would_load"], list(install_coordinator.V2_JOBS))
             self.assertEqual(payload["would_stop_drive"], [7777])
             self.assertTrue(all(p.is_file() for p in planted))
             self.assertFalse((home / "Library/LaunchAgents/dev.coordinator.v2.tick.plist").exists())
@@ -393,7 +399,7 @@ class V2CutoverInstallAndVerifyTests(unittest.TestCase):
             # 2. Unloaded leftover retired plist on disk CANNOT certify cutover.
             leftover = home / "Library/LaunchAgents/dev.coordinator.dispatch.plist"
             leftover.write_bytes(plistlib.dumps({"Label": "dev.coordinator.dispatch", "ProgramArguments": ["/bin/true"]}))
-            with _fake_real_home_stack(home, FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB})):
+            with _fake_real_home_stack(home, FakeLaunchd(loaded=set(install_coordinator.V2_JOBS))):
                 res = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
             self.assertFalse(res["match"])
             self.assertFalse(res["jobs_ok"])
@@ -402,14 +408,14 @@ class V2CutoverInstallAndVerifyTests(unittest.TestCase):
             leftover.unlink()
 
             # 3. Old job still loaded -> fails verify_v2.
-            with _fake_real_home_stack(home, FakeLaunchd(loaded={install_coordinator.V2_TICK_JOB, "dev.coordinator.dispatch"})):
+            with _fake_real_home_stack(home, FakeLaunchd(loaded={*install_coordinator.V2_JOBS, "dev.coordinator.dispatch"})):
                 res = install_coordinator.verify_v2(ROOT, home, coordinator=coord, main_ref="HEAD", fetch=False)
             self.assertFalse(res["match"])
             self.assertEqual(res["jobs_bad"]["labels"], ["dev.coordinator.dispatch"])
 
             # 4. Running coordinator drive.py -> fails verify_v2.
             fake_drive = FakeLaunchd(
-                loaded={install_coordinator.V2_TICK_JOB},
+                loaded=set(install_coordinator.V2_JOBS),
                 processes={9123: f"/usr/bin/python3 {coord}/drive.py"},
             )
             with _fake_real_home_stack(home, fake_drive):
@@ -498,7 +504,7 @@ class V2CutoverFailurePathTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     install_coordinator.install_v2(ROOT, False, home, interval=120)
             sleep_mock.assert_called_once_with(0.2)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertEqual(len([c for c in fake.calls if c[0] == "launchctl" and c[1] == "print"]), 2)
 
     def test_bad_inputs_and_unsupported_cli_flags_are_refused(self) -> None:
@@ -584,7 +590,7 @@ class V2CutoverFailurePathTests(unittest.TestCase):
             with _fake_real_home_stack(home, fake):
                 with contextlib.redirect_stdout(io.StringIO()):
                     install_coordinator.install_v2(ROOT, False, home, coordinator=coord)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertEqual([p for p, _ in fake.killed], [1001, 1002, 1003])
 
             j1 = home / "events-2026-11.jsonl"
@@ -824,7 +830,7 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
                     with contextlib.redirect_stdout(io.StringIO()):
                         install_coordinator.install_v2(ROOT, False, home, interval=120)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertEqual(v2_plist.read_bytes(), orig_bytes)
             self.assertFalse(any(c[:2] == ["launchctl", "bootout"] for c in fake.calls))
 
@@ -854,7 +860,7 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         install_coordinator.install_v2(ROOT, False, home, interval=120)
             self.assertEqual(boot_attempts, 2)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertEqual(v2_plist.read_bytes(), orig_bytes)
 
         # 3. Receipt write failure after successful reinstall reload restores original plist and reloads v2 tick.
@@ -897,7 +903,7 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "replaced files rolled back"):
                     with contextlib.redirect_stdout(io.StringIO()):
                         install_coordinator.install_v2(ROOT, False, home, interval=120)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertEqual(v2_plist.read_bytes(), orig_bytes)
             self.assertEqual(bootstrapped[install_coordinator.V2_TICK_JOB]["StartInterval"], 60)
 
@@ -1203,7 +1209,7 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, r"rollback incomplete:.*skipped re-bootstrap dev\.coordinator\.dispatch"):
                     with contextlib.redirect_stdout(io.StringIO()):
                         install_coordinator.install_v2(ROOT, False, home)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertTrue(all(p.is_file() for p in planted))
 
         # 3. Failed reload rollback restores v2 tick before considering retired legacy jobs so dual coordinators never start.
@@ -1233,7 +1239,7 @@ class V2CutoverRollbackRegressionTests(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         install_coordinator.install_v2(ROOT, False, home, interval=120)
             self.assertEqual(boot_attempts, 2)
-            self.assertEqual(fake.loaded, {install_coordinator.V2_TICK_JOB})
+            self.assertEqual(fake.loaded, set(install_coordinator.V2_JOBS))
             self.assertTrue(planted[0].is_file())
 
         # 4. External v2 load appearing between two legacy restores unloads the already-restored legacy job.

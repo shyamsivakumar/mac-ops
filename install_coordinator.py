@@ -224,6 +224,8 @@ GITIGNORE_BLOCK = (
 # the script, a grep of it, or a build job that mentions it does not match.
 MONITOR_PATTERN = r"[Pp]ython[0-9.]* .*/\.local/bin/turn_cap\.py( --[A-Za-z0-9-]+)*$"
 V2_TICK_JOB = "dev.coordinator.v2.tick"
+ACP_SUPERVISOR_JOB = "dev.coordinator.acp-supervisor"
+V2_JOBS = (V2_TICK_JOB, ACP_SUPERVISOR_JOB)
 V2_TICK_INTERVAL = 60
 V2_LIB_DIR = ".local/lib/coordinator-v2"
 V2_FLAG, V2_FLAG_ON = "MAC_OPS_HARNESS_V2", frozenset({"1", "true", "yes", "on"})
@@ -1789,16 +1791,16 @@ def v2_retired_jobs(checkout: Path, home: Path | None = None) -> tuple[str, ...]
     if folder.is_dir():
         for src in folder.glob("*.plist"):
             label = plist_label(src.read_bytes())
-            if label and label.startswith("dev.coordinator.") and label != V2_TICK_JOB:
+            if label and label.startswith("dev.coordinator.") and label not in V2_JOBS:
                 labels.add(label)
     if home is not None:
         agents = home / "Library/LaunchAgents"
         if agents.is_dir():
             for path in agents.glob("dev.coordinator.*.plist"):
                 stem = path.stem
-                if stem != V2_TICK_JOB:
+                if stem not in V2_JOBS:
                     labels.add(stem)
-    labels.discard(V2_TICK_JOB)
+    labels.difference_update(V2_JOBS)
     return tuple(sorted(labels))
 
 
@@ -1810,7 +1812,7 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
         raise RuntimeError(f"Missing Harness v2 tick entrypoint: {v2_root / 'tick.py'}")
     lib_root = home / V2_LIB_DIR / "coordinator"
     items: list[tuple[Path, Path, int]] = [
-        (src, lib_root / "v2" / src.relative_to(v2_root), 0o755 if src == v2_root / "tick.py" else 0o644)
+        (src, lib_root / "v2" / src.relative_to(v2_root), 0o755 if src in (v2_root / "tick.py", v2_root / "runners/acp_supervisor.py") else 0o644)
         for src in sorted(v2_root.rglob("*.py"))
         if src.is_file() and "__pycache__" not in src.parts
     ]
@@ -1823,6 +1825,9 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
         items.append((tickets, lib_root / "config/tickets.json", 0o644))
         if not (home / ".coordinator/tickets.json").exists():
             items.append((tickets, home / ".coordinator/tickets.json", 0o644))
+    acp_cfg = root / "config/acp_runners.json"
+    if acp_cfg.is_file():
+        items.append((acp_cfg, lib_root / "config/acp_runners.json", 0o644))
     rules = root / "config/AGENT-RULES.md"
     if rules.is_file():
         items.append((rules, home / ".coordinator/AGENT-RULES.md", 0o644))
@@ -1830,8 +1835,8 @@ def v2_plan(checkout: Path, home: Path) -> list[tuple[Path, Path, int]]:
     return items
 
 
-def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL) -> list[tuple[bytes, Path]]:
-    """Render the single launchd job for coordinator/v2/tick.py (no old coordinator jobs)."""
+def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL, checkout: Path | None = None) -> list[tuple[bytes, Path]]:
+    """Render the Harness v2 launchd jobs (v2 tick + acp-supervisor)."""
     if isinstance(interval, bool) or not isinstance(interval, int) or interval < 10:
         raise ValueError(f"v2 tick interval must be an integer >= 10, got {interval!r}")
     tick_script = str(home / V2_LIB_DIR / "coordinator/v2/tick.py")
@@ -1849,7 +1854,11 @@ def render_v2_plists(home: Path, *, interval: int = V2_TICK_INTERVAL) -> list[tu
         "StandardOutPath": log_path,
         "StandardErrorPath": log_path,
     }
-    return [(plistlib.dumps(payload, fmt=plistlib.FMT_XML), home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")]
+    plists = [(plistlib.dumps(payload, fmt=plistlib.FMT_XML), home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")]
+    sup_src = (checkout or Path(__file__).resolve().parent) / f"coordinator/launchd/{ACP_SUPERVISOR_JOB}.plist"
+    if sup_src.is_file():
+        plists.append((sup_src.read_bytes().replace(HOME_TOKEN.encode(), escape(str(home)).encode()), home / "Library/LaunchAgents" / sup_src.name))
+    return plists
 
 
 def _gh_shim_or_existing(checkout: Path, home: Path) -> tuple[Path, bytes, int] | None:
@@ -1877,7 +1886,7 @@ def v2_changes(
     out_wanted: list[tuple[Path, bytes, int]] | None = None,
 ) -> list[tuple[Path, bytes, int]]:
     wanted = [(target, src.read_bytes(), mode) for src, target, mode in v2_plan(checkout, home)]
-    wanted += [(target, data, 0o644) for data, target in render_v2_plists(home, interval=interval)]
+    wanted += [(target, data, 0o644) for data, target in render_v2_plists(home, interval=interval, checkout=checkout)]
     shim = _gh_shim_or_existing(checkout, home)
     if shim is not None:
         wanted.append(shim)
@@ -2102,6 +2111,8 @@ def _rollback_v2_handoff(
     *,
     v2_mutations: set[str] | None = None,
     v2_plist: Path | None = None,
+    v2_jobs_mutations: dict[str, set[str]] | None = None,
+    v2_plists: dict[str, Path] | None = None,
     bin_state: list | None = None,
     removed_bin_links: list[tuple[Path, str]] | None = None,
     timeout: float = 5.0,
@@ -2109,14 +2120,19 @@ def _rollback_v2_handoff(
     errors: list[str] = []
     live = is_real_home(home)
     uid = os.getuid()
-    muts = set(v2_mutations or ())
+    mut_map = {k: set(v) for k, v in v2_jobs_mutations.items() if v} if v2_jobs_mutations is not None else ({V2_TICK_JOB: set(v2_mutations)} if v2_mutations else {})
+    plist_map = dict(v2_plists or {})
+    if v2_plist is not None:
+        plist_map.setdefault(V2_TICK_JOB, v2_plist)
     v2_still_loaded = False
-    if live and "loaded" in muts and _job_loaded_state(V2_TICK_JOB) is not False:
-        code = run_status(["launchctl", "bootout", f"gui/{uid}/{V2_TICK_JOB}"])
-        released = job_released(V2_TICK_JOB, uid, timeout) if code == 0 else (_job_loaded_state(V2_TICK_JOB) is False)
-        if not released or _job_loaded_state(V2_TICK_JOB) is not False:
-            errors.append(f"could not unload {V2_TICK_JOB}")
-            v2_still_loaded = True
+    for lbl, jmuts in mut_map.items():
+        if live and "loaded" in jmuts and _job_loaded_state(lbl) is not False:
+            code = run_status(["launchctl", "bootout", f"gui/{uid}/{lbl}"])
+            released = job_released(lbl, uid, timeout) if code == 0 else (_job_loaded_state(lbl) is False)
+            if not released or _job_loaded_state(lbl) is not False:
+                errors.append(f"could not unload {lbl}")
+                if lbl == V2_TICK_JOB:
+                    v2_still_loaded = True
     if bin_state and bin_state[0] and bin_state[2]:
         try:
             atomic_symlink(home / BIN_RELEASES / "current", bin_state[0], allow_link="*")
@@ -2141,18 +2157,19 @@ def _rollback_v2_handoff(
             errors.append(f"current unlink: {exc}")
     for rel_path in (bin_state[1] if bin_state else ()):
         shutil.rmtree(rel_path, ignore_errors=True)
-    if live and ("reload_attempted" in muts or "reloaded" in muts):
-        plist_path = v2_plist or (home / "Library/LaunchAgents" / f"{V2_TICK_JOB}.plist")
-        if not plist_path.is_file():
-            errors.append(f"restore {V2_TICK_JOB}: missing plist {plist_path}")
-        elif not job_loaded(V2_TICK_JOB):
-            code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
-            if code != 0 and not job_loaded(V2_TICK_JOB):
-                errors.append(f"re-bootstrap {V2_TICK_JOB}: {err}")
-        elif "reloaded" in muts:
-            note = reload_job(V2_TICK_JOB, plist_path, uid)
-            if note.startswith("Refused to reload"):
-                errors.append(note)
+    for lbl, jmuts in mut_map.items():
+        if live and ("reload_attempted" in jmuts or "reloaded" in jmuts):
+            plist_path = plist_map.get(lbl) or (home / "Library/LaunchAgents" / f"{lbl}.plist")
+            if not plist_path.is_file():
+                errors.append(f"restore {lbl}: missing plist {plist_path}")
+            elif not job_loaded(lbl):
+                code, err = run_status_text(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)])
+                if code != 0 and not job_loaded(lbl):
+                    errors.append(f"re-bootstrap {lbl}: {err}")
+            elif "reloaded" in jmuts:
+                note = reload_job(lbl, plist_path, uid)
+                if note.startswith("Refused to reload"):
+                    errors.append(note)
     restored_legacy: list[str] = []
     v2_conflict: str | None = f"{V2_TICK_JOB} still loaded" if v2_still_loaded else None
     for label, plist, plist_bytes, was_loaded in reversed(retired_records):
@@ -2207,10 +2224,11 @@ def _rollback_v2_handoff(
                 errors.append(f"could not unload {label}: {v2_conflict}")
             else:
                 errors.append(f"unloaded {label} after rollback conflict: {v2_conflict}")
-    if live and "enabled" in muts:
-        code, err = run_status_text(["launchctl", "disable", f"gui/{uid}/{V2_TICK_JOB}"])
-        if code != 0:
-            errors.append(f"re-disable {V2_TICK_JOB}: {err}")
+    for lbl, jmuts in mut_map.items():
+        if live and "enabled" in jmuts:
+            code, err = run_status_text(["launchctl", "disable", f"gui/{uid}/{lbl}"])
+            if code != 0:
+                errors.append(f"re-disable {lbl}: {err}")
     return errors
 
 
@@ -2255,6 +2273,9 @@ def v2_smoke_checks(home: Path) -> list[dict]:
         ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import alarms; assert callable(alarms.board_update)", str(bin_dir)],
         ["/usr/bin/python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import models; assert callable(models.pi_routes)", str(bin_dir)],
     ]
+    sup_script = home / V2_LIB_DIR / "coordinator/v2/runners/acp_supervisor.py"
+    if sup_script.is_file():
+        tool_cmds.append(["/usr/bin/python3", str(sup_script), "--help"])
     gh_bin = bin_dir / "gh"
     if gh_bin.is_symlink() or gh_bin.exists():
         tool_cmds.append([str(gh_bin), "--version"])
@@ -2310,8 +2331,8 @@ def install_v2(
     state = home / ".local/state/mac-ops"
     receipt_target = state / RECEIPT_NAME
     read_regular(receipt_target)
-    rendered = render_v2_plists(home, interval=interval)
-    jobs = {V2_TICK_JOB: rendered[0][1]}
+    rendered = render_v2_plists(home, interval=interval, checkout=checkout)
+    jobs = {lbl: target for data, target in rendered if (lbl := plist_label(data))}
     retired = v2_retired_jobs(checkout, home)
     if revive_disabled is not None and revive_disabled not in jobs:
         raise RuntimeError(f"Unknown coordinator job for --revive-disabled: {revive_disabled}")
@@ -2336,8 +2357,9 @@ def install_v2(
         }, indent=2))
         return
 
-    if V2_TICK_JOB in holds:
-        raise RuntimeError(f"Cannot cut over to {V2_TICK_JOB}: job is held ({holds[V2_TICK_JOB]['reason']})")
+    for lbl in jobs:
+        if lbl in holds:
+            raise RuntimeError(f"Cannot cut over to {lbl}: job is held ({holds[lbl]['reason']})")
     if preflight and preflight["would_flag"]:
         raise RuntimeError("Disabled coordinator jobs require --revive-disabled")
 
@@ -2351,9 +2373,9 @@ def install_v2(
     bin_state: list | None = None
     migrated = False
     removed_bin_links: list[tuple[Path, str]] = []
-    v2_plist = jobs[V2_TICK_JOB]
-    if is_real_home(home) and job_loaded(V2_TICK_JOB) and v2_plist in changed_plists and not v2_plist.is_file():
-        raise RuntimeError(f"Cannot replace loaded {V2_TICK_JOB}: missing plist {v2_plist} for rollback")
+    for lbl, j_plist in jobs.items():
+        if is_real_home(home) and job_loaded(lbl) and j_plist in changed_plists and not j_plist.is_file():
+            raise RuntimeError(f"Cannot replace loaded {lbl}: missing plist {j_plist} for rollback")
     try:
         if pending or retired_links:
             transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
@@ -2425,8 +2447,8 @@ def install_v2(
             home,
             backups,
             retired_records,
-            v2_mutations=v2_mutations.get(V2_TICK_JOB),
-            v2_plist=v2_plist,
+            v2_jobs_mutations=v2_mutations,
+            v2_plists=jobs,
             bin_state=bin_state,
             removed_bin_links=removed_bin_links,
         )
@@ -2491,7 +2513,7 @@ def verify_v2(
 
     differ = sorted([str(t) for t, _, _ in pending] + [str(p) for p in retired_links])
     retired_set = set(retired)
-    labels = sorted(retired_set | {V2_TICK_JOB})
+    labels = sorted(retired_set | set(V2_JOBS))
     loaded_jobs = disabled_jobs = held_jobs = None
     jobs_error = None
     try:
