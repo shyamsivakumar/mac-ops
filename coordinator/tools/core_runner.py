@@ -274,7 +274,7 @@ def sandbox_profile(scratch: str | Path, home: str | Path, *, extra_read_paths: 
 (deny file-read-data (subpath {_lit(host_path)}) (subpath "/private/tmp") (subpath "/private/var/folders"))
 (allow file-read-data {reads})
 (deny file-read* (regex #"/(\.ssh|\.git-credentials|\.netrc|gh|\.aws)(/|$)"))
-(deny file-write*)(allow file-write* {writes}){checkout_deny}"""]
+(deny file-write*)(allow file-write* (literal "/dev/null") {writes}){checkout_deny}"""]
 
 def acp_frame(method: str, params: dict[str, Any], request_id: int | None = None) -> bytes:
     payload: dict[str, Any] = {"jsonrpc": "2.0", **({"id": request_id} if request_id is not None else {}), "method": method, "params": params}

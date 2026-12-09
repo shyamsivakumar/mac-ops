@@ -1,0 +1,163 @@
+#!/bin/sh
+set -eu
+cd /Users/agent-builder
+
+usage() {
+  echo "Usage: $0 --worktree <path> --scratch <path> [--mkdir-worktree] [--no-checkout-write] [--no-git-exec] -- <cmd> [args...]" >&2
+  exit 2
+}
+
+WORKTREE=""
+SCRATCH=""
+ALLOW_CHECKOUT_WRITE="1"
+ALLOW_GIT_EXEC="1"
+CREATE_WORKTREE="0"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --worktree)
+      [ "$#" -ge 2 ] || usage
+      WORKTREE="$2"
+      shift 2
+      ;;
+    --scratch)
+      [ "$#" -ge 2 ] || usage
+      SCRATCH="$2"
+      shift 2
+      ;;
+    --mkdir-worktree)
+      CREATE_WORKTREE="1"
+      shift
+      ;;
+    --no-checkout-write)
+      ALLOW_CHECKOUT_WRITE="0"
+      shift
+      ;;
+    --no-git-exec)
+      ALLOW_GIT_EXEC="0"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+
+[ -n "$WORKTREE" ] || usage
+[ -n "$SCRATCH" ] || usage
+[ "$#" -ge 1 ] || usage
+
+exec /usr/bin/python3 -I - "$WORKTREE" "$SCRATCH" "$ALLOW_CHECKOUT_WRITE" "$ALLOW_GIT_EXEC" "$CREATE_WORKTREE" "$@" <<'PYEOF'
+import json
+import os
+import re
+import sys
+
+WORKTREE_ROOT = "/Users/agent-builder/worktrees"
+SCRATCH_ROOT = "/Users/agent-builder/scratch"
+BUILDER_HOME = "/Users/agent-builder"
+HOST_HOME = "/Users/shyamsivakumar"
+SECRET_ENV_RE = re.compile(
+    r"(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)",
+    re.IGNORECASE,
+)
+
+
+def validate_canonical_dir(raw_path, root_dir, label, create_if_missing=False):
+    if not raw_path or "\x00" in raw_path or not os.path.isabs(raw_path):
+        raise ValueError("Invalid %s path: %r" % (label, raw_path))
+    parts = raw_path.split("/")
+    if ".." in parts:
+        raise ValueError("%s path must not contain '..': %s" % (label, raw_path))
+
+    root_real = os.path.realpath(root_dir)
+    trimmed = raw_path.rstrip("/")
+    if not trimmed:
+        raise ValueError("Invalid %s path: %r" % (label, raw_path))
+
+    real = os.path.realpath(trimmed)
+    if real != trimmed:
+        raise ValueError("%s path is not canonical (%s != %s)" % (label, trimmed, real))
+
+    rel = os.path.relpath(real, root_real)
+    if rel in (".", "") or rel.startswith("..") or os.path.isabs(rel):
+        raise ValueError("%s path escapes root %s: %s" % (label, root_real, raw_path))
+
+    probe = root_real
+    for seg in rel.split(os.sep):
+        probe = os.path.join(probe, seg)
+        if os.path.islink(probe):
+            raise ValueError("%s path contains symlink component: %s" % (label, probe))
+
+    if create_if_missing and not os.path.exists(real):
+        os.makedirs(real, mode=0o700, exist_ok=True)
+    if not os.path.isdir(real):
+        raise ValueError("%s path is not an existing directory: %s" % (label, real))
+    return real
+
+
+def lit(p):
+    return json.dumps(os.path.realpath(p))
+
+
+def main():
+    if len(sys.argv) < 7:
+        sys.stderr.write("agent-builder-exec: missing arguments\n")
+        return 2
+
+    worktree_raw, scratch_raw, allow_cw_raw, allow_git_raw, create_wt_raw = sys.argv[1:6]
+    cmd = sys.argv[6:]
+
+    try:
+        worktree = validate_canonical_dir(worktree_raw, WORKTREE_ROOT, "worktree", create_if_missing=(create_wt_raw == "1"))
+        scratch = validate_canonical_dir(scratch_raw, SCRATCH_ROOT, "scratch", create_if_missing=True)
+    except ValueError as exc:
+        sys.stderr.write("agent-builder-exec: %s\n" % exc)
+        return 2
+
+    allow_checkout_write = allow_cw_raw == "1"
+    allow_git_exec = allow_git_raw == "1"
+
+    reads = " ".join("(subpath %s)" % lit(p) for p in (BUILDER_HOME, scratch, worktree))
+    writes_list = [scratch, worktree] if allow_checkout_write else [scratch]
+    writes = " ".join("(subpath %s)" % lit(p) for p in writes_list)
+    exec_deny = "gh|ssh" if allow_git_exec else "git|gh|ssh"
+    checkout_deny = ""
+    if not allow_checkout_write:
+        checkout_deny = (
+            "\n(deny file-write* (subpath %s))" % lit(os.path.join(scratch, "checkout"))
+            + "\n(deny file-write* (subpath %s))" % lit(worktree)
+        )
+
+    profile = (
+        "(version 1)(allow default)\n"
+        '(deny process-exec (regex #"/(%s)(-[^/]*)?$"))\n' % exec_deny
+        + '(deny file-read-data (subpath %s) (subpath "/private/tmp") (subpath "/private/var/folders"))\n' % lit(HOST_HOME)
+        + "(allow file-read-data %s)\n" % reads
+        + '(deny file-read* (regex #"/(\\.ssh|\\.git-credentials|\\.netrc|gh|\\.aws)(/|$)"))\n'
+        + '(deny file-write*)(allow file-write* (literal "/dev/null") %s)%s' % (writes, checkout_deny)
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if not SECRET_ENV_RE.search(k)}
+    clean_env["HOME"] = BUILDER_HOME
+    clean_env["TMPDIR"] = scratch
+    clean_env.setdefault("LANG", "C")
+    clean_env["PATH"] = (
+        "/Users/agent-builder/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    )
+
+    os.chdir(worktree)
+    os.execve(
+        "/usr/bin/sandbox-exec",
+        ["/usr/bin/sandbox-exec", "-p", profile, "--", *cmd],
+        clean_env,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF

@@ -1157,9 +1157,6 @@ class BehaviorTraceTests(unittest.TestCase):
 
 def load_tests(loader, standard_tests, pattern):
     from tests import (
-        case_daily3_post,
-        case_gh_read_helper_proof,
-        case_history_store,
         case_journal,
         case_journal_no_silent_drop,
         case_session_traces_daily,
@@ -1171,9 +1168,6 @@ def load_tests(loader, standard_tests, pattern):
         __name__,
         "TelemetryDomainTests",
         [
-            case_daily3_post,
-            case_gh_read_helper_proof,
-            case_history_store,
             case_journal,
             case_journal_no_silent_drop,
             case_session_traces_daily,

@@ -17,6 +17,7 @@ import * as reap from "./reap"
 import * as route from "./route"
 import { appendJournalRows, LIVE_T3_STATUSES, makeT3Adapter, readBoardItems, reconcileBoard, runGh, syncBoardFile, validSessionId, type T3Adapter, type T3SessionStatus } from "./shell"
 import * as start from "./start"
+import { checkGateTamper, resolveRepoRunner, type PrSnapshot } from "./tamper"
 import { asFinite, asPosInt, cmpStr, HEAD_RE, isRecord, normRow, REPO_RE, sOpt, type UnknownRecord } from "./util"
 
 export const TIERS = ["journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask"] as const
@@ -562,7 +563,8 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
       actions.push({ kind: "journal_event", target: req.attempt, detail: `place_wait ${req.attempt} (${pl.reason})`, payload: { event: { event: "place_wait", actor: "place", repo: req.repo, ticket: req.ticket, pr: req.pr, head: req.head, kind: req.kind, attempt: req.attempt, data: { reason: pl.reason, owner: "place", deadline: effNow + 300, required_capabilities: [...pl.required_capabilities], rejected: { ...pl.rejected } } } } })
       return
     }
-    const effRunner = pl.status === "placed" && pl.runner && runners[pl.runner] ? pl.runner : "t3"
+    const preferredRunner = resolveRepoRunner(cfg, effModels, req.repo, req.kind, { selection: req.model_selection as UnknownRecord | null })
+    const effRunner = pl.status === "placed" && pl.runner && runners[pl.runner] ? pl.runner : runners[preferredRunner] ? preferredRunner : "t3"
     actions.push({ kind: "t3_launch", target: req.attempt, detail: `launch ${req.kind} ${req.attempt} on ${req.workspace} (${req.model_selection?.model ?? "default"})`, payload: { req, attempt_row: attRow, extra: reqExtra, runner: effRunner, placed: { runner: pl.runner ?? effRunner, reason: pl.status === "placed" ? pl.reason : "no_health_fallback", capabilities: [...pl.required_capabilities] } } })
     if (labelAction) actions.push(labelAction)
   }
@@ -610,7 +612,26 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
   for (const [k, pv] of prEntries) {
     if (!pv.head) continue
     const sliced = prSlices.get(k)!, gd = gateDecs.get(k)!, fd = fixDecs.get(k)!, isUi = uiVisualForPr(pv.repo, pv)
-    const ld = land.decide(sliced.sub, pv.repo, pv.pr, { head: pv.head, base: pv.base, uiVisual: isUi })
+    const gateTamperedOnHead = sliced.sub.some((e) => e.event === "gate_tampered" && e.head === pv.head)
+    const ld = gateTamperedOnHead
+      ? { action: "wait" as const, reason: "gate_tampered", head: pv.head, ticket: pv.ticket, unknown: [] }
+      : land.decide(sliced.sub, pv.repo, pv.pr, { head: pv.head, base: pv.base, uiVisual: isUi })
+    if (isRecord(extra.gate_snapshots) && isRecord(extra.gate_snapshots[k])) {
+      const gs = extra.gate_snapshots[k] as Rec
+      if (isRecord(gs.before) && isRecord(gs.after)) {
+        const tamperRes = checkGateTamper(gs.before as unknown as PrSnapshot, gs.after as unknown as PrSnapshot, {
+          gateAttempt: typeof gs.gateAttempt === "string" ? gs.gateAttempt : undefined,
+          ticket: pv.ticket,
+          now: effNow
+        })
+        if (tamperRes.tampered && !gateTamperedOnHead) {
+          for (const tev of tamperRes.events) {
+            actions.push({ kind: "journal_event", target: k, detail: `gate_tampered ${k} (${tamperRes.reasons.join(",")})`, payload: { event: tev } })
+          }
+          continue
+        }
+      }
+    }
     if (ld.action === "wait" && ld.reason === "merge_in_flight" && pv.merge_intent) {
       const retryOk = gd.verdict === "PASS" || (gd.verdict === "FAIL" && pv.repo === "shyamsivakumar/mac-ops" && (ld.ticket ?? pv.ticket) !== null)
       actions.push({ kind: "gh_reconcile_merge", target: k, detail: `reconcile merge_intent ${k} at ${pv.head.slice(0, 8)}`, payload: { repo: pv.repo, pr: pv.pr, head: pv.head, ticket: ld.ticket ?? pv.ticket, base: pv.base ?? "main", retry_eligible: retryOk } })

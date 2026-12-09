@@ -1,25 +1,36 @@
-import { existsSync } from "node:fs"
+import { existsSync, readdirSync } from "node:fs"
 import { readdir, readFile, stat } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 import { gunzipSync } from "node:zlib"
 import { Cause, Effect, Exit } from "effect"
+import { serveAcpSupervisor } from "./acp"
 import * as ask from "./ask"
+import { evaluateSessions } from "./behavioral"
+import { runCheckSuite } from "./ci"
 import * as claims from "./claims"
 import { EVENT_KINDS, JOURNAL_SCHEMA_VERSION } from "./events.generated"
 import * as fix from "./fix"
 import * as gate from "./gate"
+import { getHeavyStatus, runHeavyCommand } from "./heavy"
+import { installCoordinator } from "./install"
 import { JournalReadError, readJournal } from "./journal"
 import { parse as parseJournalStream, state as foldJournalState, type CoercedEvent, type ParsedEventStream } from "./journal_views"
 import * as land from "./land"
 import * as launch from "./launch"
+import { runLearnCycle } from "./learn"
 import * as place from "./place"
 import * as props from "./props"
 import * as reap from "./reap"
 import * as route from "./route"
+import { checkHostIsolation, runIsolationProbes } from "./sandbox"
 import * as score from "./score"
-import { DEFAULT_MAX_IN_FLIGHT, collectReplayTargets, makeFakeAdapters, makeSyntheticDryRunPlan, planActivitiesFromJournal, runShell, runSubprocess, type TargetRef } from "./shell"
+import { DEFAULT_MAX_IN_FLIGHT, collectReplayTargets, makeFakeAdapters, makeSyntheticDryRunPlan, planActivitiesFromJournal, runShell, type TargetRef } from "./shell"
 import * as start from "./start"
+import { checkGateTamper, verifyWorktreeDelivery, type PrSnapshot } from "./tamper"
 import { DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_RUNNERS_CFG, readTickJournal, runTick, workflowState, type TickResult } from "./tick"
+import { runTicketCli } from "./ticket"
+import { recordManifest, verifyManifest } from "./ui_evidence"
 import { cmpStr, isRecord, splitLines, type UnknownRecord } from "./util"
 
 export const CLI_VERSION = "0.1.0"
@@ -31,22 +42,33 @@ interface CliOutput { readonly code: number; readonly stdout?: string; readonly 
 const VALUE_FLAG_MAP: Readonly<Record<string, keyof FlagValues>> = {
   "--decisions": "decisions", "--owner-board": "ownerBoard", "--config": "configPath", "--models": "modelsPath",
   "--since": "since", "--until": "until", "--workflow": "workflow", "--module": "moduleName", "--repo": "repo",
-  "--pr": "pr", "--head": "head", "--base": "base", "--mutate": "mutate", "--max-in-flight": "maxInFlight", "--day": "day", "--now": "now"
+  "--pr": "pr", "--head": "head", "--base": "base", "--mutate": "mutate", "--max-in-flight": "maxInFlight", "--day": "day", "--now": "now",
+  "--state-dir": "stateDir", "--log-dir": "logDir", "--journal-dir": "journalDir", "--poll-interval": "pollInterval",
+  "--worktree": "worktree", "--allowed": "allowed", "--before": "before", "--after": "after",
+  "--dir": "dir", "--min": "min", "--limit": "limit", "--cases": "cases", "--out": "out",
+  "--proof": "proof", "--home": "home", "--checkout": "checkout"
 }
 const BOOL_FLAG_MAP: Readonly<Record<string, keyof FlagBools>> = {
   "--json": "json", "--dry-run": "dryRun", "--offline-replay": "offlineReplay", "--all-deciders": "allDeciders",
-  "--props": "withProps", "--assert-aplus": "assertAplus"
+  "--props": "withProps", "--assert-aplus": "assertAplus", "--auto": "auto", "--full": "full", "--verify": "verify"
 }
 interface FlagValues {
   journalPath?: string; decisions?: string; ownerBoard?: string; configPath?: string; modelsPath?: string
   since?: string; until?: string; workflow?: string; moduleName?: string; repo?: string; pr?: string; head?: string
   base?: string; mutate?: string; maxInFlight?: string; day?: string; now?: string
+  stateDir?: string; logDir?: string; journalDir?: string; pollInterval?: string
+  worktree?: string; allowed?: string; before?: string; after?: string
+  dir?: string; min?: string; limit?: string; cases?: string; out?: string
+  proof?: string; home?: string; checkout?: string
 }
-interface FlagBools { json: boolean; dryRun: boolean; offlineReplay: boolean; allDeciders: boolean; withProps: boolean; assertAplus: boolean }
+interface FlagBools {
+  json: boolean; dryRun: boolean; offlineReplay: boolean; allDeciders: boolean; withProps: boolean; assertAplus: boolean
+  auto: boolean; full: boolean; verify: boolean
+}
 interface ParsedFlags extends FlagValues, FlagBools { readonly positional: Array<string>; readonly journalPaths: Array<string>; readonly error?: string }
 
 const parseFlags = (args: ReadonlyArray<string>, allowedFlags: ReadonlySet<string>): ParsedFlags => {
-  const bools: FlagBools = { json: false, dryRun: false, offlineReplay: false, allDeciders: false, withProps: false, assertAplus: false }
+  const bools: FlagBools = { json: false, dryRun: false, offlineReplay: false, allDeciders: false, withProps: false, assertAplus: false, auto: false, full: false, verify: false }
   const vals: FlagValues = {}
   const positional: Array<string> = []
   const journalPaths: Array<string> = []
@@ -88,8 +110,45 @@ const formatHelp = (): string => [
   "  coord score --day YYYY-MM-DD [--journal <path>] [--now <ts>] [--assert-aplus] [--json]",
   "  coord shell --dry-run [--journal <path>] [--json]",
   "  coord tick [--dry-run] [--offline-replay] [--journal <path>] [--workflow <owner/repo#n>] [--json]",
-  "  coord install [--dry-run]"
+  "  coord probe [--json]",
+  "  coord acp-serve [--state-dir <p>] [--log-dir <p>] [--journal-dir <p>] [--config <p>] [--poll-interval <ms>]",
+  "  coord tamper-check [--worktree <p>] [--base <ref>] [--allowed <csv>] [--before <json>] [--after <json>] [--json]",
+  "  coord ui-evidence <record|verify> --dir <p> --head <sha> [--repo <owner/repo>] [--min <n>] [--json]",
+  "  coord behavioral [--auto] [--limit <n>] [--json] [<path>...]",
+  "  coord learn [--cases <p>] [--journal <p>] [--out <p>] [--dry-run] [--json] [<session>...]",
+  "  coord check [--full] [--dry-run] [--proof <p>] [--repo <p>] [--json]",
+  "  coord heavy <status|run> ...",
+  "  coord ticket <list|view|status|validate|open|close> ...",
+  "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--json]"
 ].join("\n")
+
+const resolveRepoRoot = (): string => {
+  const envRoot = process.env.MAC_OPS_ROOT
+  if (envRoot && existsSync(path.join(envRoot, "coordinator", "core-ts", "evals", "cases", "seed-cases.json"))) return path.resolve(envRoot)
+  let cur = path.resolve(process.cwd())
+  while (true) {
+    if (existsSync(path.join(cur, "coordinator", "core-ts", "evals", "cases", "seed-cases.json"))) return cur
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const fallback = path.join(os.homedir(), "Code", "mac-ops")
+  return existsSync(fallback) ? fallback : process.cwd()
+}
+
+const collectAutoSessionPaths = (): Array<string> => {
+  const home = os.homedir(), out: Array<string> = []
+  const pushJsonl = (dir: string) => {
+    if (!existsSync(dir)) return
+    try { for (const f of readdirSync(dir)) if (f.endsWith(".jsonl")) out.push(path.join(dir, f)) } catch {}
+  }
+  try { for (const d of readdirSync(path.join(home, ".pi"))) if (d.startsWith("agent") && existsSync(path.join(home, ".pi", d, "sessions"))) for (const s of readdirSync(path.join(home, ".pi", d, "sessions"))) pushJsonl(path.join(home, ".pi", d, "sessions", s)) } catch {}
+  const claudeProj = path.join(home, ".claude", "projects")
+  if (existsSync(claudeProj)) { try { for (const p of readdirSync(claudeProj)) pushJsonl(path.join(claudeProj, p)) } catch {} }
+  const sessDir = path.join(home, "Library", "Logs", "coordinator", "sessions")
+  if (existsSync(sessDir)) { try { for (const f of readdirSync(sessDir)) if (f.endsWith(".log")) out.push(path.join(sessDir, f)) } catch {} }
+  return out.sort(cmpStr)
+}
 
 const errMsg = (c: unknown): string => (c instanceof Error ? c.message : String(c))
 
@@ -388,13 +447,128 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       for (const r of res.results) summary.push(`  [${r.skipped && res.dry_run ? "DRY" : r.skipped ? "SKIP" : r.ok ? "OK" : "FAIL"}] [${r.action.kind}] ${r.action.target}: ${r.action.detail}${!r.ok && r.output ? ` (${r.output})` : ""}`)
       return { code: ok ? 0 : 1, stderr: res.error ? `tick: ${res.error}` : undefined, stdout: res.error ? undefined : summary.join("\n") }
     }
+    if (cmd === "probe") {
+      const f = parseFlags(rest, new Set(["--json"]))
+      if (f.error) return { code: 1, stderr: `coord probe: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord probe: unexpected argument ${f.positional[0]}` }
+      const [probeReport, host] = yield* Effect.promise(() => Promise.all([runIsolationProbes(), checkHostIsolation()]))
+      const ok = probeReport.status === "PASS" && probeReport.vacuous === 0
+      const payload = { ...probeReport, host }
+      if (f.json) return { code: ok ? 0 : 1, stdout: JSON.stringify(payload, null, 2) }
+      const lines = probeReport.probes.map((p) => `${p.status} ${p.name}: ${p.detail}`)
+      lines.push(`status=${probeReport.status} vacuous=${probeReport.vacuous} host_ready=${host.ready}`)
+      return { code: ok ? 0 : 1, stdout: lines.join("\n") }
+    }
+    if (cmd === "acp-serve") {
+      const f = parseFlags(rest, new Set(["--state-dir", "--log-dir", "--journal-dir", "--config", "--poll-interval"]))
+      if (f.error) return { code: 1, stderr: `coord acp-serve: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord acp-serve: unexpected argument ${f.positional[0]}` }
+      const pPoll = parseOptNum(f.pollInterval, "--poll-interval")
+      if (pPoll.error) return { code: 1, stderr: `coord acp-serve: ${pPoll.error}` }
+      try {
+        const res = yield* Effect.promise(() => serveAcpSupervisor({ stateDir: f.stateDir, logDir: f.logDir, journalPath: f.journalDir, configPath: f.configPath, pollIntervalMs: pPoll.value }))
+        return { code: 0, stdout: JSON.stringify({ ok: true, ...res }) }
+      } catch (err) { return { code: 1, stderr: `coord acp-serve: ${errMsg(err)}` } }
+    }
+    if (cmd === "tamper-check") {
+      const f = parseFlags(rest, new Set(["--worktree", "--base", "--allowed", "--before", "--after", "--json"]))
+      if (f.error) return { code: 1, stderr: `coord tamper-check: ${f.error}` }
+      if (f.before || f.after) {
+        if (!f.before || !f.after) return { code: 1, stderr: "coord tamper-check: both --before and --after are required" }
+        const loadSnap = async (raw: string): Promise<PrSnapshot> => JSON.parse(existsSync(raw) ? await readFile(raw, "utf8") : raw) as PrSnapshot
+        try {
+          const [before, after] = yield* Effect.promise(() => Promise.all([loadSnap(f.before!), loadSnap(f.after!)]))
+          const res = checkGateTamper(before, after)
+          return { code: res.tampered ? 1 : 0, stdout: f.json ? JSON.stringify(res, null, 2) : `tampered=${res.tampered} verdictVoid=${res.verdictVoid} reasons=[${res.reasons.join(",")}]` }
+        } catch (err) { return { code: 1, stderr: `coord tamper-check: ${errMsg(err)}` } }
+      }
+      const wt = f.worktree ?? process.cwd(), allowed = f.allowed ? f.allowed.split(",").map((s) => s.trim()).filter(Boolean) : undefined
+      const res = yield* Effect.promise(() => verifyWorktreeDelivery({ worktree: wt, baseRef: f.base ?? "origin/main", allowedPaths: allowed }))
+      return { code: res.ok ? 0 : 1, stdout: f.json ? JSON.stringify(res, null, 2) : `ok=${res.ok} ahead=${res.aheadCommits} clean=${res.clean} reasons=[${res.reasons.join(",")}]` }
+    }
+    if (cmd === "ui-evidence") {
+      const [sub, ...subrest] = rest
+      if (sub === "verify") {
+        const f = parseFlags(subrest, new Set(["--dir", "--head", "--repo", "--min", "--json"]))
+        if (f.error) return { code: 1, stderr: `coord ui-evidence verify: ${f.error}` }
+        if (!f.dir || !f.head) return { code: 1, stderr: "coord ui-evidence verify: --dir and --head are required" }
+        const minN = f.min ? Number.parseInt(f.min, 10) : 1
+        const res = verifyManifest(f.dir, { expectedHead: f.head, expectedRepo: f.repo, minScreenshots: Number.isInteger(minN) && minN > 0 ? minN : 1 })
+        return { code: res.ok ? 0 : 1, stdout: f.json ? JSON.stringify(res, null, 2) : (res.ok ? "OK" : `FAIL: ${res.errors.join("; ")}`) }
+      }
+      if (sub === "record") {
+        const f = parseFlags(subrest, new Set(["--dir", "--head", "--repo", "--json"]))
+        if (f.error) return { code: 1, stderr: `coord ui-evidence record: ${f.error}` }
+        if (!f.dir || !f.head || !f.repo || f.positional.length === 0) return { code: 1, stderr: "coord ui-evidence record: --dir, --repo, --head, and <path,viewport,route> entries are required" }
+        try {
+          const entries = f.positional.map((p) => { const [rel = "", vp = "", rt = ""] = p.split(",", 3); return [rel, vp, rt] as const })
+          const m = recordManifest(f.dir, { repo: f.repo, head: f.head, entries })
+          return { code: 0, stdout: f.json ? JSON.stringify(m, null, 2) : `recorded ${m.screenshots.length} screenshot(s)` }
+        } catch (err) { return { code: 1, stderr: `coord ui-evidence record: ${errMsg(err)}` } }
+      }
+      return { code: 1, stderr: "coord ui-evidence: expected subcommand <record|verify>" }
+    }
+    if (cmd === "behavioral") {
+      const f = parseFlags(rest, new Set(["--auto", "--limit", "--json"]))
+      if (f.error) return { code: 1, stderr: `coord behavioral: ${f.error}` }
+      const pLim = parseOptNum(f.limit, "--limit")
+      if (pLim.error) return { code: 1, stderr: `coord behavioral: ${pLim.error}` }
+      const paths = [...f.positional, ...(f.auto ? collectAutoSessionPaths() : [])]
+      const rep = evaluateSessions(paths, { limit: pLim.value })
+      return { code: 0, stdout: f.json ? JSON.stringify(rep, null, 2) : `sessions=${rep.session_count} flagged=${rep.flagged.length}` }
+    }
+    if (cmd === "learn") {
+      const f = parseFlags(rest, new Set(["--cases", "--journal", "--out", "--dry-run", "--json"]))
+      if (f.error) return { code: 1, stderr: `coord learn: ${f.error}` }
+      const casesPath = f.cases ?? path.join(resolveRepoRoot(), "coordinator", "core-ts", "evals", "cases", "seed-cases.json")
+      try {
+        const res = runLearnCycle({ casesPath, journalPath: f.journalPath, sessionPaths: f.positional.length > 0 ? f.positional : undefined, dryRun: f.dryRun, outCasesPath: f.out })
+        const ok = res.evalResult.precisionGatePassed
+        return { code: ok ? 0 : 1, stdout: f.json ? JSON.stringify(res, null, 2) : `cases=${res.totalCount} (extracted=${res.extractedCount}) precision=${res.evalResult.precision.toFixed(3)} gate=${ok ? "PASS" : "FAIL"} proposals=${res.proposals.length}` }
+      } catch (err) { return { code: 1, stderr: `coord learn: ${errMsg(err)}` } }
+    }
+    if (cmd === "check") {
+      const f = parseFlags(rest, new Set(["--full", "--dry-run", "--proof", "--repo", "--json"]))
+      if (f.error) return { code: 1, stderr: `coord check: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord check: unexpected argument ${f.positional[0]}` }
+      try {
+        const res = yield* Effect.promise(() => runCheckSuite({ repoRoot: f.repo ?? resolveRepoRoot(), full: f.full, dryRun: f.dryRun, proofPath: f.proof }))
+        if (f.json) return { code: res.ok ? 0 : 1, stdout: JSON.stringify(res, null, 2) }
+        return { code: res.ok ? 0 : 1, stdout: [`check [${res.ok ? "PASS" : "FAIL"}] elapsed=${res.elapsed_ms}ms`, ...res.checks.map((c) => `  [${c.status}] ${c.name}: ${c.detail} (${c.elapsed_ms}ms)`)].join("\n") }
+      } catch (err) { return { code: 1, stderr: `coord check: ${errMsg(err)}` } }
+    }
+    if (cmd === "heavy") {
+      const [sub, ...subrest] = rest
+      if (sub === "status") {
+        const f = parseFlags(subrest, new Set(["--state-dir", "--json"]))
+        if (f.error) return { code: 1, stderr: `coord heavy status: ${f.error}` }
+        const st = yield* Effect.promise(() => getHeavyStatus({ stateDir: f.stateDir }))
+        return { code: 0, stdout: f.json ? JSON.stringify(st, null, 2) : `slots=${st.activeSlots}/${st.maxSlots} load=${st.telemetry.load1.toFixed(2)} cpus=${st.telemetry.cpuCount} ios_override=${st.iosOverrideActive}` }
+      }
+      if (sub === "run") {
+        const dashIdx = subrest.indexOf("--")
+        const ownArgs = dashIdx >= 0 ? subrest.slice(0, dashIdx) : []
+        const childCmd = dashIdx >= 0 ? subrest.slice(dashIdx + 1) : subrest
+        const f = parseFlags(ownArgs, new Set(["--state-dir", "--json"]))
+        if (f.error) return { code: 1, stderr: `coord heavy run: ${f.error}` }
+        const res = yield* Effect.promise(() => runHeavyCommand(childCmd, { stateDir: f.stateDir }))
+        return { code: res.exitCode, stdout: f.json ? JSON.stringify(res) : undefined, stderr: !res.admitted ? `coord heavy run: ${res.reason}` : undefined }
+      }
+      return { code: 1, stderr: "coord heavy: expected subcommand <status|run>" }
+    }
+    if (cmd === "ticket") {
+      const res = yield* Effect.promise(() => runTicketCli(rest))
+      return { code: res.code, stdout: res.stdout, stderr: res.stderr }
+    }
     if (cmd === "install") {
-      const f = parseFlags(rest, new Set(["--dry-run", "--json"]))
+      const f = parseFlags(rest, new Set(["--dry-run", "--verify", "--home", "--checkout", "--json"]))
       if (f.error) return { code: 1, stderr: `coord install: ${f.error}` }
-      const script = [path.resolve(process.cwd(), "install_coordinator.py"), path.resolve(import.meta.dir, "..", "..", "..", "install_coordinator.py")].find((c) => existsSync(c))
-      if (!script) return { code: 1, stderr: "coord install: install_coordinator.py not found" }
-      const proc = yield* Effect.promise(() => runSubprocess(["/usr/bin/python3", script, "install", ...(f.dryRun ? ["--dry-run"] : [])]))
-      return { code: proc.code, stdout: proc.stdout.trimEnd() || undefined, stderr: proc.stderr.trimEnd() || undefined }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord install: unexpected argument ${f.positional[0]}` }
+      try {
+        const res = yield* Effect.promise(() => installCoordinator({ checkout: f.checkout ?? resolveRepoRoot(), home: f.home ?? os.homedir(), dryRun: f.dryRun, verifyOnly: f.verify }))
+        if (f.json) return { code: res.ok ? 0 : 1, stdout: JSON.stringify(res, null, 2) }
+        return { code: res.ok ? 0 : 1, stdout: [`install [${res.dryRun ? "DRY-RUN" : res.verifyOnly ? "VERIFY" : "LIVE"}] ok=${res.ok} release=${res.releaseTag}`, `bin=${res.binLink}`, ...res.plists.map((p) => `plist=${p}`), ...(res.issues?.length ? res.issues.map((i) => `issue: ${i}`) : [])].join("\n") }
+      } catch (err) { return { code: 1, stderr: `coord install: ${errMsg(err)}` } }
     }
     return { code: 1, stderr: `coord: unknown command ${cmd}` }
   })

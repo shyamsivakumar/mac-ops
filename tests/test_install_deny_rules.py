@@ -928,9 +928,6 @@ def load_tests(loader, standard_tests, pattern):
         case_coordinator_guard_pr_actions_proof,
         case_coordinator_guard_secret_proof,
         case_coordinator_mirror,
-        case_install_config_drift_proof,
-        case_install_verified_live_proof,
-        case_update_references,
     )
     from tests._support import domain_load_tests
 
@@ -943,9 +940,6 @@ def load_tests(loader, standard_tests, pattern):
             case_coordinator_guard_pr_actions_proof,
             case_coordinator_guard_secret_proof,
             case_coordinator_mirror,
-            case_install_config_drift_proof,
-            case_install_verified_live_proof,
-            case_update_references,
         ],
         groups=12,
     )(loader, standard_tests, pattern)

@@ -6,9 +6,8 @@
     <string>dev.coordinator.acp-supervisor</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
-        <string>@HOME@/.local/lib/coordinator-v2/coordinator/acp/acp_supervisor.py</string>
-        <string>serve</string>
+        <string>@HOME@/.local/bin/coord</string>
+        <string>acp-serve</string>
     </array>
     <key>KeepAlive</key>
     <true/>
