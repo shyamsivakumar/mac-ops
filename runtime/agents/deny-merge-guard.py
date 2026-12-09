@@ -718,6 +718,11 @@ def is_m1_host():
     return bool(M1_CHIP_RE.fullmatch(host_chip()))
 
 
+def ios_allowed_here():
+    """The M1, or this laptop while the ios-on-laptop switch file exists."""
+    return is_m1_host() or os.path.exists(os.path.expanduser("~/.local/state/mac-ops/ios-on-laptop"))
+
+
 def _skip_js_flags(args, i):
     while i < len(args) and args[i].startswith("-"):
         if args[i] == "--":
@@ -809,7 +814,7 @@ def sleep_findings(words):
 
 
 def ios_findings(words):
-    return [("ios_on_m4", IOS_ON_M4_REASON)] if is_ios_command(words) and not is_m1_host() else []
+    return [("ios_on_m4", IOS_ON_M4_REASON)] if is_ios_command(words) and not ios_allowed_here() else []
 
 
 def command_findings(commands, cwd, ascend_session, pr_mcp=False):
@@ -909,7 +914,7 @@ def decide_tool(tool_name, tool_input, cwd, project_dir, permission_mode):
     """File tools touching the Ascend tree ask; xcodebuildmcp tools deny on non-M1."""
     shown = tool_label(tool_name, tool_input)
     if IOS_MCP_TOOL_RE.search(tool_name):
-        found = [] if is_m1_host() else [("ios_on_m4", IOS_ON_M4_REASON)]
+        found = [] if ios_allowed_here() else [("ios_on_m4", IOS_ON_M4_REASON)]
         outcome = conclude(found, shown, cwd, permission_mode)
         if outcome:
             outcome["target"] = tool_name
