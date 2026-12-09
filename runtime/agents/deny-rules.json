@@ -106,6 +106,9 @@
     },
     "gh_pr_cli": {
       "mode": "deny"
+    },
+    "heavy_wrapper": {
+      "mode": "deny"
     }
   },
   "ascend_bash_reason": "commands that touch ~/Code/slash-eureka (Ascend) need the owner's approval",

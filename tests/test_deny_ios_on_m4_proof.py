@@ -40,12 +40,12 @@ IOS_DENIED_COMMANDS = (
     '/usr/bin/xcrun simctl boot "iPhone 18 Pro Max"',
     "xcrun simctl --set /tmp/sims boot X",
     "simctl boot X",
-    "xcodebuild -sdk iphonesimulator",
-    "xcodebuild -sdk iphoneos18.0 build",
-    "xcodebuild -sdk=iphonesimulator build",
-    'xcodebuild -destination "platform=iOS Simulator,name=iPhone 18" test',
-    "xcodebuild -destination 'generic/platform=iOS' archive",
-    "xcrun --sdk iphoneos xcodebuild build",
+    "heavy xcodebuild -sdk iphonesimulator",
+    "heavy xcodebuild -sdk iphoneos18.0 build",
+    "heavy xcodebuild -sdk=iphonesimulator build",
+    'heavy xcodebuild -destination "platform=iOS Simulator,name=iPhone 18" test',
+    "heavy xcodebuild -destination 'generic/platform=iOS' archive",
+    "heavy xcrun --sdk iphoneos xcodebuild build",
     "npx expo run:ios",
     "npx -y expo run:ios --device iPhone",
     "bunx expo run:ios",
@@ -69,18 +69,18 @@ IOS_DENIED_COMMANDS = (
 
 ACCEPTANCE_COMMANDS = (
     "xcrun simctl boot X",
-    "xcodebuild -sdk iphonesimulator",
+    "heavy xcodebuild -sdk iphonesimulator",
     "npx expo run:ios",
     "detox test",
     "maestro test",
 )
 
 ALLOWED_ON_M4_COMMANDS = (
-    "xcodebuild -scheme MacApp build",
-    "xcodebuild -sdk macosx -scheme MacApp build",
-    "xcodebuild -destination 'platform=macOS' test",
-    "xcodebuild -version",
-    "xcrun --sdk macosx xcodebuild build",
+    "heavy xcodebuild -scheme MacApp build",
+    "heavy xcodebuild -sdk macosx -scheme MacApp build",
+    "heavy xcodebuild -destination 'platform=macOS' test",
+    "heavy xcodebuild -version",
+    "heavy xcrun --sdk macosx xcodebuild build",
     "xcrun simctl list",
     "xcrun simctl shutdown all",
     "xcrun --find xcodebuild",
@@ -203,7 +203,7 @@ class IosOnM4ClaudeGuardProofTests(unittest.TestCase):
 
     def test_claude_guard_switch_file_allows_ios_but_still_denies_force_push(self):
         switch = self.home / ".local/state/mac-ops/ios-on-laptop"
-        for cmd in ("xcrun simctl boot X", "xcodebuild -sdk iphonesimulator build"):
+        for cmd in ("xcrun simctl boot X", "heavy xcodebuild -sdk iphonesimulator build"):
             with self.subTest(switch=False, cmd=cmd):
                 res = self._run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, chip="Apple M4 Pro")
                 self.assertIsNotNone(res)
@@ -216,7 +216,7 @@ class IosOnM4ClaudeGuardProofTests(unittest.TestCase):
 
         switch.parent.mkdir(parents=True, exist_ok=True)
         switch.write_text("")
-        for cmd in ("xcrun simctl boot X", "xcodebuild -sdk iphonesimulator build"):
+        for cmd in ("xcrun simctl boot X", "heavy xcodebuild -sdk iphonesimulator build"):
             with self.subTest(switch=True, cmd=cmd):
                 self.assertIsNone(self._run_hook({"tool_name": "Bash", "tool_input": {"command": cmd}}, chip="Apple M4 Pro"))
         self.assertIsNone(self._run_hook({"tool_name": "mcp__xcodebuildmcp__boot_sim", "tool_input": {}}, chip="Apple M4 Pro"))
@@ -250,7 +250,7 @@ class IosOnM4ClaudeGuardProofTests(unittest.TestCase):
                     self.assertIn("[ios_on_m4]", res["permissionDecisionReason"])
             with self.subTest(case=label, macos="allowed"):
                 self.assertIsNone(
-                    self._run_hook({"tool_name": "Bash", "tool_input": {"command": "xcodebuild -scheme MacApp build"}}, **kwargs)
+                    self._run_hook({"tool_name": "Bash", "tool_input": {"command": "heavy xcodebuild -scheme MacApp build"}}, **kwargs)
                 )
 
 
@@ -302,10 +302,10 @@ class IosOnM4PiGuardProofTests(unittest.TestCase):
     def test_pi_guard_denies_on_m4_and_unreadable_chip_allows_on_m1_and_allows_macos(self):
         events = [
             *({"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": cmd}}} for cmd in ACCEPTANCE_COMMANDS),
-            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": 'xcodebuild -destination "platform=iOS Simulator,name=iPhone 18" test'}}},
+            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": 'heavy xcodebuild -destination "platform=iOS Simulator,name=iPhone 18" test'}}},
             {"cwd": str(self.home), "event": {"toolName": "mcp__xcodebuildmcp__boot_sim", "input": {"simulatorUuid": "SIM-1"}}},
-            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "xcodebuild -scheme MacApp build"}}},
-            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "xcodebuild -sdk macosx build"}}},
+            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "heavy xcodebuild -scheme MacApp build"}}},
+            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "heavy xcodebuild -sdk macosx build"}}},
             {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "xcrun simctl list"}}},
         ]
         ios_count = len(ACCEPTANCE_COMMANDS) + 2
@@ -344,7 +344,7 @@ class IosOnM4PiGuardProofTests(unittest.TestCase):
         events = [
             {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "xcrun simctl boot X"}}},
             {"cwd": str(self.home), "event": {"toolName": "mcp__xcodebuildmcp__boot_sim", "input": {}}},
-            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "xcodebuild -scheme MacApp build"}}},
+            {"cwd": str(self.home), "event": {"toolName": "bash", "input": {"command": "heavy xcodebuild -scheme MacApp build"}}},
         ]
         real_out = self._eval_pi(events)
         if is_m1:
