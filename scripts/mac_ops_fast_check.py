@@ -663,9 +663,13 @@ def check_lane_selection():
     sys.path.insert(0, str(ROOT))
     from coordinator.v2 import start as v2_start
 
-    body = "\n\n".join(f"## {h}\nok" for h in v2_start.DEFAULT_TEMPLATE)
     def cand(repo, number, priority=1, stage="todo", extra_body=""):
         prefix = "AB" if repo == "a/b" else "AC"
+        scope_in = f"In:\n- src/task_{number}.py"
+        body = "\n\n".join(
+            f"## {h}\n{scope_in if h == 'Scope and non-goals' else 'ok'}"
+            for h in v2_start.DEFAULT_TEMPLATE
+        )
         return {
             "repo": repo, "ticket": number, "key": f"{prefix}-{number}",
             "title": f"{prefix}-{number} · task {number}",
