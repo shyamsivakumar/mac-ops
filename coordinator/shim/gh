@@ -1,4 +1,95 @@
 #!/bin/sh
+_gate_refuse() {
+    printf 'gh shim: refused under COORDINATOR_ROLE=gate: %s\n' "$1" >&2
+    exit 1
+}
+
+_check_gate_role() {
+    [ "${COORDINATOR_ROLE:-}" = "gate" ] || return 0
+    cmd=""
+    sub=""
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        if [ -z "$cmd" ]; then
+            case "$arg" in
+                --) break ;;
+                -R|--repo|--hostname) shift; [ "$#" -gt 0 ] && shift; continue ;;
+                -R*|--repo=*|--hostname=*) shift; continue ;;
+                -*) shift; continue ;;
+                *) cmd="$arg"; shift; continue ;;
+            esac
+        fi
+        if [ "$cmd" = "api" ]; then
+            case "$arg" in
+                --) break ;;
+                -X|--method)
+                    shift
+                    [ "$#" -gt 0 ] || _gate_refuse "api $arg"
+                    case "$1" in
+                        GET|HEAD|get|head) ;;
+                        *) _gate_refuse "api $arg $1" ;;
+                    esac
+                    shift
+                    continue
+                    ;;
+                --method=*)
+                    case "${arg#--method=}" in
+                        GET|HEAD|get|head) ;;
+                        *) _gate_refuse "api $arg" ;;
+                    esac
+                    shift
+                    continue
+                    ;;
+                -X?*)
+                    case "${arg#-X}" in
+                        GET|HEAD|get|head) ;;
+                        *) _gate_refuse "api $arg" ;;
+                    esac
+                    shift
+                    continue
+                    ;;
+                -f|-F|--field|--raw-field|--input|-f*|-F*|--field=*|--raw-field=*|--input=*)
+                    _gate_refuse "api $arg"
+                    ;;
+                -R|--repo|--hostname|-H|--header|-q|--jq|-t|--template|--cache)
+                    shift; [ "$#" -gt 0 ] && shift; continue ;;
+                *) shift; continue ;;
+            esac
+        fi
+        if [ -z "$sub" ]; then
+            case "$arg" in
+                --) break ;;
+                -R|--repo|--hostname) shift; [ "$#" -gt 0 ] && shift; continue ;;
+                -R*|--repo=*|--hostname=*) shift; continue ;;
+                -*) shift; continue ;;
+                *) sub="$arg"; break ;;
+            esac
+        fi
+        break
+    done
+    case "$cmd:$sub" in
+        push:*|git:push)
+            _gate_refuse "$cmd${sub:+ $sub}" ;;
+        pr:merge|pr:create|pr:edit|pr:close|pr:reopen|pr:comment|pr:review|pr:ready|pr:lock|pr:unlock|pr:revert|pr:update-branch)
+            _gate_refuse "$cmd $sub" ;;
+        issue:create|issue:edit|issue:close|issue:reopen|issue:comment|issue:delete|issue:transfer|issue:pin|issue:unpin|issue:lock|issue:unlock|issue:develop)
+            _gate_refuse "$cmd $sub" ;;
+        repo:create|repo:edit|repo:delete|repo:run|repo:enable|repo:disable|repo:archive|repo:unarchive|repo:fork|repo:rename|repo:sync)
+            _gate_refuse "$cmd $sub" ;;
+        release:create|release:edit|release:delete|release:delete-asset|release:upload|release:run|release:enable|release:disable)
+            _gate_refuse "$cmd $sub" ;;
+        label:create|label:edit|label:delete|label:clone|label:run|label:enable|label:disable)
+            _gate_refuse "$cmd $sub" ;;
+        workflow:create|workflow:edit|workflow:delete|workflow:run|workflow:enable|workflow:disable)
+            _gate_refuse "$cmd $sub" ;;
+        gist:create|gist:edit|gist:delete|gist:rename)
+            _gate_refuse "$cmd $sub" ;;
+        run:cancel|run:rerun|run:delete)
+            _gate_refuse "$cmd $sub" ;;
+    esac
+}
+
+_check_gate_role "$@"
 if [ "$COORDINATOR_GH_VIA" != gateway ]; then
     parent=$(/bin/ps -o comm= -p "$PPID" 2>/dev/null)
     program=${parent##*/}

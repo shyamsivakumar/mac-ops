@@ -1,0 +1,81 @@
+{
+  "runners": {
+    "antigravity": {
+      "command": "~/.local/opt/agy-acp/current/agy_acp_server.par",
+      "args": [],
+      "env": {
+        "ANTIGRAVITY_HARNESS_PATH": "~/.local/opt/agy-acp/current/localharness_external"
+      },
+      "mode": "yolo",
+      "default_model": "gemini-4-neon-high",
+      "auth": "google_oauth",
+      "enabled": true,
+      "manifest": {
+        "workspace": "local",
+        "follow_up": true,
+        "delivers": [
+          "build",
+          "fix"
+        ]
+      }
+    },
+    "claude": {
+      "command": "claude-agent-acp",
+      "args": [],
+      "env": {},
+      "mode": "bypassPermissions",
+      "default_model": "opus",
+      "auth": "claude_login",
+      "enabled": true,
+      "manifest": {
+        "workspace": "local",
+        "follow_up": true,
+        "delivers": [
+          "gate",
+          "review",
+          "build",
+          "fix"
+        ]
+      }
+    },
+    "cursor": {
+      "command": "cursor-agent",
+      "args": [
+        "--force",
+        "acp"
+      ],
+      "env": {},
+      "default_model": "gemini-4-neon",
+      "auth": "cursor_login",
+      "enabled": true,
+      "manifest": {
+        "workspace": "local",
+        "follow_up": true,
+        "delivers": [
+          "build",
+          "fix",
+          "gate",
+          "review"
+        ]
+      }
+    },
+    "codex": {
+      "command": "codex-acp",
+      "args": [],
+      "env": {},
+      "mode": "agent-full-access",
+      "default_model": "gpt-6.2-sol[high]",
+      "auth": "chat-gpt",
+      "enabled": false,
+      "note": "pool-off: Codex is off the routing pool for now",
+      "manifest": {
+        "workspace": "local",
+        "follow_up": true,
+        "delivers": [
+          "build",
+          "fix"
+        ]
+      }
+    }
+  }
+}
