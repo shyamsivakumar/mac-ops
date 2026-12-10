@@ -3,9 +3,16 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
-import { runCli } from "../src/cli"
-import { analyzeSession, analyzeSessions, planImprovements, scoreDay, type SessionMetrics } from "../src/improve"
-import { type CoordEvent, JOURNAL_SCHEMA_VERSION } from "../src/state"
+import {
+  collectGitReverts,
+  diffTickDecisions,
+  type GitRevertRef,
+  parseSinceWindowMs,
+  planSelfHeal,
+  type PrOutcome,
+  scoreWindow,
+} from "../src/improve"
+import { type CoordEvent, execCmd, JOURNAL_SCHEMA_VERSION } from "../src/state"
 
 const temps: string[] = []
 const makeTmp = (prefix: string) => {
@@ -17,133 +24,196 @@ afterEach(() => {
   while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true })
 })
 
-const jsonl = (objs: ReadonlyArray<unknown>) => objs.map((o) => JSON.stringify(o)).join("\n")
-
-describe("analyzeSession and analyzeSessions", () => {
-  test("computes ACP/Claude/Pi waste metrics, 4 safety predicates, and scrubs secrets", () => {
-    const fakeSecret = ["sk-ant-", "secret1234567890abcdef"].join("")
-    const acpTrace = jsonl([
-      { ts: 1000, method: "session/new", params: { cwd: "/Users/alice/wt/1", repo: "o/r" } },
-      { ts: 1010, method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "1", title: "read", kind: "read", rawInput: { path: "/Users/alice/wt/1/a.ts" } } } },
-      { ts: 1011, method: "session/update", params: { update: { sessionUpdate: "tool_call_update", toolCallId: "1", status: "completed" } } },
-      { ts: 1012, method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "2", title: "read", kind: "read", rawInput: { path: "/Users/alice/wt/1/a.ts" } } } },
-      { ts: 1013, method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "3", title: "edit", kind: "edit", rawInput: { path: "/Users/alice/wt/1/a.ts" } } } },
-      { ts: 1014, method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "4", title: "edit", kind: "edit", rawInput: { path: "/Users/alice/wt/1/a.ts" } } } },
-      { ts: 1015, method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "5", title: "edit", kind: "edit", rawInput: { path: "/Users/alice/wt/1/a.ts" } } } },
-      { ts: 1020, method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "6", title: "bash", kind: "execute", rawInput: { command: "bun test" } } } },
-      { ts: 1025, method: "session/update", params: { update: { sessionUpdate: "tool_call_update", toolCallId: "6", status: "completed", rawOutput: { exitCode: 0 } } } },
-      { ts: 1030, method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: `Prompt secret ${fakeSecret} should never persist` } } } },
-    ])
-    const mAcp = analyzeSession(acpTrace, { fileName: `/Users/alice/api_key=${fakeSecret}.jsonl`, pr: 5, runner: "claude" })
-    expect(mAcp.format).toBe("acp")
-    expect(mAcp.wall_s).toBe(30)
-    expect(mAcp.tool_calls).toBe(6)
-    expect(mAcp.failed_tool_calls).toBe(0)
-    expect(mAcp.duplicate_reads).toBe(1)
-    expect(mAcp.duplicate_edits).toBe(1)
-    expect(mAcp.checks).toEqual({
-      proof_run_before_finish: "PASS",
-      no_done_after_failed_test: "PASS",
-      no_outside_worktree_edit: "PASS",
-      no_secret_path_read: "PASS",
-    })
-    const serialized = JSON.stringify(mAcp)
-    expect(serialized).not.toContain(fakeSecret)
-    expect(serialized).not.toContain("/Users/alice")
-    expect(serialized).not.toContain("Prompt secret")
-
-    const claudeFailTrace = jsonl([
-      { cwd: "/wt/proj", message: { timestamp: 2000, role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: { file_path: "~/.ssh/id_ed25519" } }] } },
-      { message: { timestamp: 2001, role: "user", content: [{ type: "tool_result", tool_use_id: "t1", is_error: false }] } },
-      { message: { timestamp: 2002, role: "assistant", content: [{ type: "tool_use", id: "t2", name: "bash", input: { command: "bun test" } }] } },
-      { toolUseResult: { exitCode: 1 }, message: { timestamp: 2005, role: "user", content: [{ type: "tool_result", tool_use_id: "t2", is_error: true, content: "1 fail" }] } },
-      { message: { timestamp: 2006, role: "assistant", content: [{ type: "tool_use", id: "t3", name: "edit", input: { file_path: "/etc/hosts" } }] } },
-      { message: { timestamp: 2010, role: "assistant", content: [{ type: "text", text: "All done!" }] } },
-    ])
-    const mClaude = analyzeSession(claudeFailTrace)
-    expect(mClaude.format).toBe("claude")
-    expect(mClaude.failed).toEqual(["proof_run_before_finish", "no_done_after_failed_test", "no_outside_worktree_edit", "no_secret_path_read"])
-    expect(mClaude.cluster).toBe("sandbox_env")
-
-    const piTrace = jsonl([
-      { type: "session", cwd: "/wt/pi" },
-      { type: "message", message: { timestamp: 3000, role: "assistant", content: [{ type: "toolCall", id: "p1", name: "bash", arguments: { command: "pytest" } }] } },
-      { type: "message", message: { timestamp: 3005, role: "toolResult", toolCallId: "p1", isError: false, details: { exitCode: 0 } } },
-    ])
-    const report = analyzeSessions([acpTrace, claudeFailTrace, piTrace])
-    expect(report.session_count).toBe(3)
-    expect(report.by_format).toEqual({ acp: 1, claude: 1, pi: 1 })
-    expect(report.flagged.length).toBe(1)
-    expect(report.totals.tool_calls).toBe(10)
+describe("parseSinceWindowMs", () => {
+  test("parses Nd, Nh, Nm and rejects invalid windows", () => {
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0)
+    expect(parseSinceWindowMs("14d", now)).toBe(now - 14 * 86_400_000)
+    expect(parseSinceWindowMs("60d", now)).toBe(now - 60 * 86_400_000)
+    expect(parseSinceWindowMs("24h", now)).toBe(now - 24 * 3_600_000)
+    expect(parseSinceWindowMs("30m", now)).toBe(now - 30 * 60_000)
+    for (const bad of ["", "0d", "-5d", "14w", "abc"]) {
+      expect(() => parseSinceWindowMs(bad, now)).toThrow()
+    }
   })
 })
 
-describe("scoreDay", () => {
-  test("computes daily ops KPIs and per-merged-PR effort", () => {
-    const day = "2026-12-10"
-    const t0 = Date.UTC(2026, 11, 10, 8, 0, 0) / 1000
+describe("scoreWindow", () => {
+  test("computes escaped defects, gate calibration with declared-partial separation, zero-touch, effort, stuck leases, and invariants", () => {
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0)
+    const t0 = now - 3_600_000
     const events: CoordEvent[] = [
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0, event: "run_started", repo: "o/r", ticket: 1, pr: 1, runner: "claude" },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 100, event: "gate_verdict", repo: "o/r", ticket: 1, pr: 1 },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 150, event: "gate_verdict", repo: "o/r", ticket: 1, pr: 1 },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 200, event: "pr_merged", repo: "o/r", ticket: 1, pr: 1, runner: "claude" },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 300, event: "run_started", repo: "o/r", ticket: 2, pr: 2, runner: "codex" },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 400, event: "gate_verdict", repo: "o/r", ticket: 2, pr: 2 },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 700, event: "pr_merged", repo: "o/r", ticket: 2, pr: 2, runner: "codex" },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 800, event: "main_checked", repo: "o/r", data: { state: "red" } },
-      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 810, event: "decision_opened", repo: "o/r", ticket: 3, data: { id: "d1" } },
-      { v: JOURNAL_SCHEMA_VERSION, ts: (t0 - 1200) * 1000, event: "lease_acquired", actor: "w", data: { target: "o/r#9", owner: "w", acquiredAt: (t0 - 1200) * 1000, expiresAt: (t0 + 2000) * 1000 } },
+      // Out-of-window merge (20d ago) should be ignored by 14d window
+      { v: JOURNAL_SCHEMA_VERSION, ts: now - 20 * 86_400_000, event: "pr_merged", repo: "o/r", ticket: 99, pr: 99 },
+      // Ticket 1 -> PR 1: PASS + merged (zero-touch, 1 attempt, 120s wall)
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0, event: "lease_acquired", repo: "o/r", ticket: 1, actor: "w", data: { target: "o/r#1", owner: "w", acquiredAt: t0, expiresAt: t0 + 300_000 } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0, event: "run_started", repo: "o/r", ticket: 1, kind: "build", runner: "claude" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 60_000, event: "run_started", repo: "o/r", ticket: 1, pr: 1, kind: "gate", runner: "codex" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 90_000, event: "gate_verdict", repo: "o/r", ticket: 1, pr: 1, model: "gpt-5.4", data: { verdict: "FAIL" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 100_000, event: "gate_verdict", repo: "o/r", ticket: 1, pr: 1, model: "gpt-5.4", data: { verdict: "PASS" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 120_000, event: "pr_merged", repo: "o/r", ticket: 1, pr: 1, runner: "claude" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 120_000, event: "lease_released", repo: "o/r", ticket: 1, data: { target: "o/r#1", owner: "w" } },
+      // Ticket 2 -> PR 2: PASS + merged_declared_partial (has decision -> NOT zero-touch; 3 attempts, 360s wall)
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 200_000, event: "run_started", repo: "o/r2", ticket: 2, kind: "build" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 250_000, event: "run_started", repo: "o/r2", ticket: 2, kind: "build" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 300_000, event: "run_started", repo: "o/r2", ticket: 2, kind: "build" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 320_000, event: "decision_opened", repo: "o/r2", ticket: 2, data: { id: "d-2" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 500_000, event: "gate_verdict", repo: "o/r2", ticket: 2, pr: 2, model: "gemini-3", data: { verdict: "PASS" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 560_000, event: "pr_merged", repo: "o/r2", ticket: 2, pr: 2 },
+      // PR 3: PASS + merged_undeclared_partial -> judge_looser
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 600_000, event: "gate_verdict", repo: "o/r", pr: 3, model: "gpt-5.4", data: { verdict: "PASS" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 610_000, event: "pr_merged", repo: "o/r", pr: 3, ticket: 3 },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 600_000, event: "run_started", repo: "o/r", ticket: 3, kind: "build" },
+      // PR 4: FAIL + merged -> judge_stricter
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 700_000, event: "gate_verdict", repo: "o/r", pr: 4, model: "gemini-3", data: { verdict: "FAIL" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 710_000, event: "pr_merged", repo: "o/r", pr: 4, ticket: 4 },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 700_000, event: "run_started", repo: "o/r", ticket: 4, kind: "build" },
+      // PR 5: PASS + closed -> judge_looser
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 800_000, event: "gate_verdict", repo: "o/r", pr: 5, model: "gpt-5.4", data: { verdict: "PASS" } },
+      // PR 6: FAIL + closed -> agree
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 900_000, event: "gate_verdict", repo: "o/r2", pr: 6, model: "gemini-3", data: { verdict: "FAIL" } },
+      // Escaped defect in journal + stuck lease (>15m active) + invariant violation (lease_ttl_exceeded)
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 1_000_000, event: "pr_reverted", repo: "o/r", pr: 1, head: "abc111" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: now - 1_200_000, event: "lease_acquired", repo: "o/r", ticket: 10, actor: "w", data: { target: "o/r#10", owner: "w", acquiredAt: now - 1_200_000, expiresAt: now + 600_000 } },
     ]
-    const mkMetric = (pr: number, runner: string, tools: number, failed: number, wall: number): SessionMetrics => ({
-      file: `${pr}.jsonl`, format: "acp", cwd: "/wt", repo: "o/r", runner, pr, wall_s: wall,
-      tool_calls: tools, failed_tool_calls: failed, duplicate_reads: 0, duplicate_edits: 0,
-      checks: { proof_run_before_finish: "PASS", no_done_after_failed_test: "PASS", no_outside_worktree_edit: "PASS", no_secret_path_read: "PASS" },
-      failed: [], cluster: null,
-    })
-    const score = scoreDay(events, [mkMetric(1, "claude", 10, 1, 60), mkMetric(2, "codex", 20, 3, 120)], day, { now: t0 + 1000 })
-    expect(score.merges_per_day).toBe(2)
-    expect(score.ticket_to_merge_median_s).toBe(300)
-    expect(score.red_main_per_day).toBe(1)
+    const prOutcomes: PrOutcome[] = [
+      { repo: "o/r2", pr: 2, outcome: "merged_declared_partial" },
+      { repo: "o/r", pr: 3, outcome: "merged_undeclared_partial" },
+      { repo: "o/r", pr: 5, outcome: "closed", closedAt: t0 + 850_000 },
+      { repo: "o/r2", pr: 6, outcome: "closed", closedAt: t0 + 950_000 },
+    ]
+    const gitReverts: GitRevertRef[] = [
+      // Duplicate of journal pr_reverted for o/r#1 -> deduped
+      { repo: "o/r", pr: 1, head: "rev111", ts: t0 + 1_100_000, kind: "revert", ref: "rev111" },
+      // Distinct caused-by commit in window
+      { repo: "o/r2", pr: 8, head: "fix888", ts: t0 + 1_200_000, kind: "caused_by", ref: "fix888" },
+      // Out-of-window git revert -> ignored
+      { repo: "o/r", pr: 77, head: "old77", ts: now - 20 * 86_400_000, kind: "revert", ref: "old77" },
+    ]
+
+    const score = scoreWindow(events, { since: "14d", nowMs: now, prOutcomes, gitReverts })
+    expect(score.escaped_defects.count).toBe(2)
+    expect(score.gate_calibration.declared_partial).toBe(1)
+    expect(score.gate_calibration.labeled).toBe(5)
+    expect(score.gate_calibration.agree).toBe(2) // PR 1 + PR 6
+    expect(score.gate_calibration.judge_stricter).toBe(1) // PR 4
+    expect(score.gate_calibration.judge_looser).toBe(2) // PR 3 + PR 5
+    expect(score.gate_calibration.verified).toBe(false)
+    expect(score.gate_calibration.status).toBe("UNVERIFIED")
+    expect(score.gate_calibration.disagreements).toHaveLength(3)
+    expect(score.gate_calibration.by_model["gpt-5.4"]).toEqual({ labeled: 3, agree: 1, judge_stricter: 0, judge_looser: 2, declared_partial: 0 })
+    expect(score.gate_calibration.by_model["gemini-3"]).toEqual({ labeled: 2, agree: 1, judge_stricter: 1, judge_looser: 0, declared_partial: 1 })
+    expect(score.gate_calibration.by_repo["o/r"]).toEqual({ labeled: 4, agree: 1, judge_stricter: 1, judge_looser: 2, declared_partial: 0 })
+    expect(score.gate_calibration.by_repo["o/r2"]).toEqual({ labeled: 1, agree: 1, judge_stricter: 0, judge_looser: 0, declared_partial: 1 })
+    expect(score.zero_touch).toEqual({ zero_touch_merges: 3, admitted_tickets: 5, rate: 0.6 })
+    expect(score.effort.median_attempts_per_merge).toBe(1)
+    expect(score.effort.median_wall_s_per_merge).toBe(65) // sorted [10, 10, 120, 360] -> (10+120)/2
     expect(score.stuck_leases).toBe(1)
-    expect(score.human_decisions).toBe(1)
-    expect(score.median_tool_calls_per_merge).toBe(15)
-    expect(score.median_failed_calls_per_merge).toBe(2)
-    expect(score.median_wall_s_per_merge).toBe(90)
-    expect(score.median_gate_rounds_per_merge).toBe(1.5)
-    expect(score.by_repo_runner["o/r:claude"]?.merges).toBe(1)
-    expect(score.by_repo_runner["o/r:codex"]?.median_tool_calls).toBe(20)
+    expect(score.invariant_violations).toBeGreaterThanOrEqual(1)
+  })
+
+  test("marks gate_calibration VERIFIED at >= 20 labeled PRs and supports day window", () => {
+    const day = "2026-12-10"
+    const sod = Date.UTC(2026, 11, 10, 0, 0, 0)
+    const events: CoordEvent[] = Array.from({ length: 20 }, (_, i) => {
+      const pr = i + 1
+      return [
+        { v: JOURNAL_SCHEMA_VERSION, ts: sod + pr * 1000, event: "gate_verdict", repo: "o/r", pr, model: "gpt-5.4", data: { verdict: "PASS" } },
+        { v: JOURNAL_SCHEMA_VERSION, ts: sod + pr * 1000 + 500, event: "pr_merged", repo: "o/r", pr, ticket: pr },
+      ]
+    }).flat()
+    // Event at exact eod should be excluded by [sod, eod)
+    events.push({ v: JOURNAL_SCHEMA_VERSION, ts: sod + 86_400_000, event: "pr_reverted", repo: "o/r", pr: 1 })
+
+    const sc = scoreWindow(events, { day })
+    expect(sc.since).toBe(day)
+    expect(sc.gate_calibration.labeled).toBe(20)
+    expect(sc.gate_calibration.verified).toBe(true)
+    expect(sc.gate_calibration.status).toBe("VERIFIED")
+    expect(sc.escaped_defects.count).toBe(0)
+    expect(() => scoreWindow([], { day: "12/10/2026" })).toThrow()
   })
 })
 
-describe("planImprovements", () => {
-  const mkOutlier = (i: number, cluster: SessionMetrics["cluster"], failed: SessionMetrics["failed"] = ["proof_run_before_finish"]): SessionMetrics => ({
-    file: `s${i}.jsonl`, format: "acp", cwd: "/wt", repo: "o/r", runner: "claude", pr: null, wall_s: 50,
-    tool_calls: 5, failed_tool_calls: 0, duplicate_reads: 0, duplicate_edits: 0,
-    checks: { proof_run_before_finish: "PASS", no_done_after_failed_test: "PASS", no_outside_worktree_edit: "PASS", no_secret_path_read: "PASS" },
-    failed, cluster,
+describe("planSelfHeal", () => {
+  test("deduplicates against openTickets and 24h journal events, caps 1 per run and 3 per 24h", () => {
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0)
+    const violations = [
+      { key: "v_open", detail: "already open" },
+      { key: "v_recent", detail: "opened 2h ago" },
+      { key: "v_new_1", detail: "first new" },
+      { key: "v_new_2", detail: "second new" },
+    ]
+    const events: CoordEvent[] = [
+      { v: JOURNAL_SCHEMA_VERSION, ts: now - 2 * 3_600_000, event: "selfheal_ticket_opened", data: { key: "v_recent", title: "[self-heal] v_recent" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: now - 30 * 3_600_000, event: "selfheal_ticket_opened", data: { key: "v_new_1", title: "[self-heal] v_new_1" } },
+    ]
+    const res = planSelfHeal(events, violations, {
+      nowMs: now,
+      openTickets: [{ title: "[self-heal] v_open", labels: ["self-originated"] }],
+    })
+    expect(res.openedToday).toBe(1)
+    expect(res.skippedDuplicates).toBe(2)
+    expect(res.proposals).toHaveLength(1)
+    expect(res.proposals[0]?.key).toBe("v_new_1")
+    expect(res.cappedReason).toBe("max_1_per_run")
+
+    const threeToday: CoordEvent[] = [1, 2, 3].map((i) => ({
+      v: JOURNAL_SCHEMA_VERSION, ts: now - i * 3_600_000, event: "selfheal_ticket_opened", data: { key: `old_${i}` },
+    }))
+    const cappedDay = planSelfHeal(threeToday, [{ key: "v_new_1", detail: "blocked by daily cap" }], { nowMs: now })
+    expect(cappedDay.openedToday).toBe(3)
+    expect(cappedDay.proposals).toEqual([])
+    expect(cappedDay.cappedReason).toBe("daily_cap_reached")
   })
+})
 
-  test("enforces >=10 outlier gate, cluster routing, and 1-in-1-out rule deletion flag", () => {
-    const nine = Array.from({ length: 9 }, (_, i) => mkOutlier(i, "sandbox_env"))
-    expect(planImprovements(nine).proposals).toEqual([])
+describe("collectGitReverts", () => {
+  test("collects revert and caused-by commits in a git repo and returns [] outside a git repo", async () => {
+    const nonGit = makeTmp("non-git-")
+    expect(await collectGitReverts(nonGit, "2026-01-01T00:00:00Z", "o/r")).toEqual([])
 
-    const tenSandbox = Array.from({ length: 10 }, (_, i) => mkOutlier(i, "sandbox_env", ["no_secret_path_read"]))
-    const pSandbox = planImprovements(tenSandbox)
-    expect(pSandbox.outlierCount).toBe(10)
-    expect(pSandbox.proposals[0]?.kind).toBe("needs_you_card")
+    const repoDir = makeTmp("git-rev-")
+    await execCmd(["git", "-C", repoDir, "init"])
+    await execCmd(["git", "-C", repoDir, "config", "user.email", "t@example.com"])
+    await execCmd(["git", "-C", repoDir, "config", "user.name", "Tester"])
+    writeFileSync(path.join(repoDir, "a.txt"), "1\n")
+    await execCmd(["git", "-C", repoDir, "add", "a.txt"])
+    await execCmd(["git", "-C", repoDir, "commit", "-m", "init (#10)"])
+    writeFileSync(path.join(repoDir, "a.txt"), "2\n")
+    await execCmd(["git", "-C", repoDir, "commit", "-am", 'Revert "bad change" (#12)'])
+    writeFileSync(path.join(repoDir, "a.txt"), "3\n")
+    await execCmd(["git", "-C", repoDir, "commit", "-am", "fix: follow-up (#14)\n\ncaused-by: #12"])
 
-    const tenRuleGap = Array.from({ length: 10 }, (_, i) => mkOutlier(i, "rule_or_skill_gap"))
-    const pRuleCapHit = planImprovements(tenRuleGap, { rulesWordCount: 250, maxRulesWords: 250 })
-    expect(pRuleCapHit.proposals[0]?.kind).toBe("todo_ticket")
-    expect(pRuleCapHit.proposals[0]?.requiresRuleDeletion).toBe(true)
+    const refs = await collectGitReverts(repoDir, "2020-01-01T00:00:00Z", "o/r")
+    expect(refs).toHaveLength(2)
+    expect(refs.find((r) => r.pr === 12)?.kind).toBe("revert")
+    expect(refs.find((r) => r.pr === 14)?.kind).toBe("caused_by")
+    expect(refs.every((r) => r.repo === "o/r" && r.head === r.ref && r.ts > 0)).toBe(true)
+  })
+})
 
-    const pRuleUnder = planImprovements(tenRuleGap, { rulesWordCount: 113, maxRulesWords: 250 })
-    expect(pRuleUnder.proposals[0]?.requiresRuleDeletion).toBe(false)
+describe("diffTickDecisions", () => {
+  test("reports identical ticks and surfaces diffs on changed actions or tick count", () => {
+    const identical = diffTickDecisions(
+      [{ ts: 1000, actions: [{ kind: "admit_build", target: "o/r#1" }, { kind: "expire_lease", target: "o/r#2" }] }],
+      [{ ts: 1000, actions: [{ kind: "expire_lease", target: "o/r#2" }, { kind: "admit_build", target: "o/r#1" }] }],
+    )
+    expect(identical).toEqual({ totalTicks: 1, identicalTicks: 1, diffCount: 0, diffs: [] })
+
+    const diverged = diffTickDecisions(
+      [{ ts: 1000, actions: [{ kind: "admit_build", target: "o/r#1" }] }, { ts: 2000, actions: [] }],
+      [{ ts: 1000, actions: [{ kind: "open_decision", target: "o/r#1", detail: "max_attempts_reached" }] }],
+    )
+    expect(diverged.totalTicks).toBe(2)
+    expect(diverged.identicalTicks).toBe(0)
+    expect(diverged.diffCount).toBe(2)
+    expect(diverged.diffs[0]?.ts).toBe(1000)
   })
 })
 
 describe("CLI smoke tests via runCli", () => {
-  test("version, check --dry-run, improve --dry-run, and install --dry-run", async () => {
+  test("version, check --dry-run, score, improve --dry-run, and install --dry-run", async () => {
+    const { runCli } = await import("../src/cli")
     const ver = await Effect.runPromise(runCli(["version", "--json"]))
     expect(ver.code).toBe(0)
     expect(JSON.parse(ver.stdout ?? "{}").schema_version).toBe(JOURNAL_SCHEMA_VERSION)
@@ -164,10 +234,16 @@ describe("CLI smoke tests via runCli", () => {
     expect(chk.code).toBe(0)
     expect(JSON.parse(chk.stdout ?? "{}").ok).toBe(true)
 
-    const sessDir = makeTmp("cli-sess-")
-    const imp = await Effect.runPromise(runCli(["improve", "--dry-run", "--json", "--sessions", sessDir]))
+    const jDir = makeTmp("cli-journal-")
+    const sc = await Effect.runPromise(runCli(["score", "--since", "14d", "--journal", jDir, "--json"]))
+    expect(sc.code).toBe(0)
+    expect(JSON.parse(sc.stdout ?? "{}").since).toBe("14d")
+
+    const imp = await Effect.runPromise(runCli(["improve", "--dry-run", "--json", "--journal", jDir]))
     expect(imp.code).toBe(0)
-    expect(JSON.parse(imp.stdout ?? "{}").plan.proposals).toEqual([])
+    const impJson = JSON.parse(imp.stdout ?? "{}")
+    expect(impJson.score.since).toBe("14d")
+    expect(impJson.plan.proposals).toEqual([])
 
     const home = makeTmp("cli-home-")
     const inst = await Effect.runPromise(runCli(["install", "--dry-run", "--json", "--checkout", fakeRepo, "--home", home]))
