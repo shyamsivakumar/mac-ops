@@ -7,15 +7,6 @@
 #
 # Format: <count>\t<path>\t<rule>\t<message>
 
-7	coordinator/tools/inbox.py	S608	Possible SQL injection vector through string-based query construction
-1	coordinator/tools/ticket	B005	Using `.strip()` with multi-character strings is misleading
-1	coordinator/tools/ticket	B007	Loop control variable `tries` not used within loop body
-9	coordinator/tools/ticket	B904	Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None` to distinguish them from errors in exception handling
-2	coordinator/tools/ticket	B905	`zip()` without an explicit `strict=` parameter
-1	coordinator/tools/ticket	F401	`gate_bar.GATE_BAR` imported but unused
-2	coordinator/tools/ticket	F841	Local variable `lock` is assigned to but never used
-1	coordinator/tools/ticket	S105	Possible hardcoded password assigned to: "VERDICT_PASS"
-1	coordinator/tools/ticket	S105	Possible hardcoded password assigned to: "token"
 1	evidence/MO-177/replay.py	S102	Use of `exec` detected
 1	evidence/MO-200/section_probe.py	S102	Use of `exec` detected
 1	evidence/event-inbox-design/alarm_breakdown.py	S102	Use of `exec` detected

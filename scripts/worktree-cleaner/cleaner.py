@@ -31,12 +31,84 @@ SKIP_DIRS = {".git", "node_modules", "vendor", "Pods", ".venv", "venv", "__pycac
 BOOTSTRAP_DIRS = (".specstory/",)
 BOOTSTRAP_FILES = {".agents/legacy-instructions.md"}
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
-# The GitHub call path is the coordinator's, so a commit lookup is counted
-# in the same usage log as every other caller's.
-_GATEWAY = Path(__file__).resolve().parents[2] / "coordinator" / "tools"
-if str(_GATEWAY) not in sys.path:
-    sys.path.insert(0, str(_GATEWAY))
-import gh_gateway  # noqa: E402
+# The GitHub call path is self-contained and logs commit lookups to USAGE_LOG.
+USAGE_LOG = Path(os.environ.get("COORDINATOR_GH_USAGE_LOG", os.path.expanduser("~/.local/state/mac-ops/gh-usage.jsonl")))
+USAGE_LOG_MAX = int(os.environ.get("COORDINATOR_GH_USAGE_MAX", 4 * 1024 * 1024))
+DEFAULT_GH_FLOOR = 1500
+
+
+class ApiBudgetExhausted(RuntimeError):
+    """Raised when remaining GitHub API quota is below the configured floor."""
+
+
+def _gh_floor() -> int:
+    try:
+        return int(os.environ.get("COORDINATOR_GH_FLOOR", DEFAULT_GH_FLOOR))
+    except ValueError:
+        return DEFAULT_GH_FLOOR
+
+
+def _launch():
+    return subprocess.run
+
+
+def guard_floor(limit: int | None = None, timeout: int = 30) -> None:
+    resolved_limit = _gh_floor() if limit is None else limit
+    try:
+        probe = _launch()(["gh", "api", "rate_limit"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if probe.returncode != 0:
+        return
+    try:
+        res = json.loads(probe.stdout)["resources"]
+        remaining = {name: int(res[name]["remaining"]) for name in ("core", "graphql")}
+    except (ValueError, KeyError, TypeError):
+        return
+    if min(remaining.values()) < resolved_limit:
+        raise ApiBudgetExhausted(f"optional reads stopped: remaining={remaining}, floor={resolved_limit}")
+
+
+def _gh_route(argv: list[str]) -> str:
+    words = [str(w) for w in argv[1:]]
+    if len(words) < 2 or words[0] != "api":
+        return " ".join(words[:2])
+    segs = words[1].lstrip("/").split("?", 1)[0].split("/")
+    head = segs[0]
+    return "/".join(
+        "*" if (s.isdigit() or re.fullmatch(r"[0-9a-f]{7,40}", s) or (i in (1, 2) and head == "repos") or (i == 1 and head in ("orgs", "users"))) else s
+        for i, s in enumerate(segs)
+    )
+
+
+def _record_gh_usage(argv: list[str], caller_name: str = "worktree-cleaner") -> None:
+    row = {
+        "ts": round(time.time(), 3), "caller": caller_name, "resource": "core",
+        "verb": "api" if len(argv) > 1 and argv[1] == "api" else "other",
+        "route": _gh_route(argv), "call": os.urandom(6).hex(), "pid": os.getpid(), "cost": 1,
+    }
+    lock_path = USAGE_LOG.with_suffix(USAGE_LOG.suffix + ".lock")
+    try:
+        USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if USAGE_LOG.exists() and USAGE_LOG.stat().st_size > USAGE_LOG_MAX:
+                    os.replace(USAGE_LOG, USAGE_LOG.with_suffix(USAGE_LOG.suffix + ".1"))
+                with open(USAGE_LOG, "a") as handle:
+                    handle.write(json.dumps(row) + "\n")
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return
+
+
+def gh_api_run(argv: list[str], *, timeout: int = 30, caller_name: str = "worktree-cleaner", limit: int | None = None) -> subprocess.CompletedProcess[str]:
+    if limit is not None:
+        guard_floor(limit, timeout=max(1, int(timeout) // 2))
+    result = _launch()(list(argv), capture_output=True, text=True, timeout=timeout)
+    _record_gh_usage(argv, caller_name=caller_name)
+    return subprocess.CompletedProcess(argv, result.returncode, getattr(result, "stdout", "") or "", getattr(result, "stderr", "") or "")
 GITHUB_ORIGIN_RE = re.compile(r"^(?:https://(?:[^@/\s]+@)?|ssh://git@|git@)github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
 WORKERS = 8
 COMMIT_CACHE_TTL = 7 * 24 * 3600
@@ -454,22 +526,20 @@ class GitHub:
             return False
         missing = False
         try:
-            # Through the metered helper, so a cold scan is visible in the
-            # usage log. A forced refresh skips its cache.
-            result = gh_gateway.run(
+            result = gh_api_run(
                 ["gh", "api", f"repos/{repo}/commits/{sha}", "--jq", ".sha"],
-                timeout=30, fresh=refresh, caller_name="worktree-cleaner",
+                timeout=30, caller_name="worktree-cleaner",
                 # An inventory lookup is optional and takes the shared
                 # floor. The verification before a removal is required, so
                 # it passes none.
-                limit=None if refresh else gh_gateway.floor())
+                limit=None if refresh else _gh_floor())
             self.commits[key] = result.returncode == 0 and result.stdout.strip().lower() == sha.lower()
             if not refresh and result.returncode != 0:
                 error = (getattr(result, "stderr", "") or "").strip().lower()
                 missing = error.endswith("(http 404)") or (
                     error.endswith("(http 422)") and f"no commit found for sha: {sha.lower()}" in error
                 )
-        except gh_gateway.ApiBudgetExhausted:
+        except ApiBudgetExhausted:
             # The quota is below the floor: the lookup is skipped and the
             # commit stays unverified, which is not a reason to remove.
             self.commits[key] = False

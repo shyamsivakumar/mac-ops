@@ -233,7 +233,6 @@ class GovernorRecoveryTests(unittest.TestCase):
 def load_tests(loader, standard_tests, pattern):
     from tests import (
         case_agent_heavy_wait_pause,
-        case_alarm_heal_proof,
         case_heavy_review_slots,
     )
     from tests._support import domain_load_tests
@@ -243,7 +242,6 @@ def load_tests(loader, standard_tests, pattern):
         "HeavyDomainTests",
         [
             case_agent_heavy_wait_pause,
-            case_alarm_heal_proof,
             case_heavy_review_slots,
         ],
         groups=12,

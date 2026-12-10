@@ -63,6 +63,9 @@ export interface AcpJob {
   readonly checkout?: string | null
   readonly allowedPaths?: ReadonlyArray<string> | null
   readonly uiVisual?: boolean
+  readonly checkpointBundlePath?: string | null
+  readonly resumeFromCheckpointId?: string | null
+  readonly serviceEnv?: Readonly<Record<string, string>> | null
   readonly extra?: UnknownRecord
 }
 
@@ -391,6 +394,15 @@ export function cleanAcpEnv(
       specEnvRaw[k] = expandHome(String(v), runnerHome)
     }
     Object.assign(env, stripSecretEnv(specEnvRaw))
+  }
+  if (isRecord(job?.serviceEnv)) {
+    const svcRaw: Record<string, string | undefined> = {}
+    for (const [k, v] of Object.entries(job.serviceEnv)) {
+      if (typeof v !== "string" && typeof v !== "number") continue
+      if (k === "COORDINATOR_ROLE") continue
+      svcRaw[k] = String(v)
+    }
+    Object.assign(env, stripSecretEnv(svcRaw))
   }
   if (isGateJob(job)) {
     env.COORDINATOR_ROLE = "gate"
@@ -1176,6 +1188,7 @@ export function makeAcpAdapter(opts?: {
           .replace(/[^A-Za-z0-9._-]+/g, "_")
           .replace(/^_+|_+$/g, "")
           .slice(0, 80) || "job"
+      const reqExtra = req as UnknownRecord
       const envelope: UnknownRecord = {
         type: "start",
         sessionId,
@@ -1194,6 +1207,9 @@ export function makeAcpAdapter(opts?: {
         checkout: req.checkout ?? null,
         allowedPaths: req.allowedPaths ? [...req.allowedPaths] : null,
         uiVisual: Boolean(req.uiVisual),
+        ...(sOpt(reqExtra.checkpointBundlePath) ? { checkpointBundlePath: sOpt(reqExtra.checkpointBundlePath) } : {}),
+        ...(sOpt(reqExtra.resumeFromCheckpointId) ? { resumeFromCheckpointId: sOpt(reqExtra.resumeFromCheckpointId) } : {}),
+        ...(isRecord(reqExtra.serviceEnv) ? { serviceEnv: reqExtra.serviceEnv } : {}),
         modelSelection: req.modelSelection ?? null,
         workspaceStrategy: req.workspaceStrategy ?? null,
         enqueuedAt: Date.now() / 1000
@@ -1493,6 +1509,9 @@ export class ACPSupervisor {
             ? envelope.allowedPaths.filter((x): x is string => typeof x === "string")
             : null,
           uiVisual: Boolean(envelope.uiVisual),
+          checkpointBundlePath: sOpt(envelope.checkpointBundlePath),
+          resumeFromCheckpointId: sOpt(envelope.resumeFromCheckpointId),
+          serviceEnv: isRecord(envelope.serviceEnv) ? (envelope.serviceEnv as Readonly<Record<string, string>>) : null,
           modelSelection: isRecord(envelope.modelSelection) ? envelope.modelSelection : null
         }
         try {

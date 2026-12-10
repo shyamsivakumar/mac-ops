@@ -9,7 +9,7 @@ export const VALID_STAGES: ReadonlySet<string> = new Set(["backlog", "todo"]), V
 export const VALID_TYPES: ReadonlySet<string> = new Set(["standard", "risky", "design", "large", "ui", "research", "rca", "chore"])
 export const LEGACY_BUILDERS: Readonly<Record<string, string>> = { deepseek: "neon", kimi: "neon", router: "neon" }
 export const DEFAULT_REPOS: Readonly<Record<string, UnknownRecord>> = {
-  "shyamsivakumar/mac-ops": { key: "MO", hotFiles: ["coordinator/v2/tick.py", "coordinator/tools/ticket"] }, "digitized/Concerning": { key: "NING" },
+  "shyamsivakumar/mac-ops": { key: "MO", hotFiles: ["coordinator/core-ts/src/tick.ts", "coordinator/core-ts/src/ticket.ts", "coordinator/v2/tick.py"] }, "digitized/Concerning": { key: "NING" },
   "shyamsivakumar/strategy-replay-workbench": { key: "SRW" }, "shyamsivakumar/scrapers": { key: "SCR" }, "shyamsivakumar/sams-llm-wiki": { key: "LMW" }, "shyamsivakumar/fantasy-football-toolkit": { key: "FFBT" },
   "shyamsivakumar/scripture-scroll": { key: "STS", maxBuilders: 0 }, "shyamsivakumar/CineJar": { key: "JAR", maxBuilders: 0 }, "shyamsivakumar/openscan": { key: "OPN", maxBuilders: 0 },
   "shyamsivakumar/recoup": { key: "RCP", maxBuilders: 0 }, "shyamsivakumar/catalouge": { key: "CTL", maxBuilders: 0 }, "shyamsivakumar/tunerise": { key: "TNR", maxBuilders: 0 }

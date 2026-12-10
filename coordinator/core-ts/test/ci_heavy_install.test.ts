@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { checkFindingRules, checkNoCiWorkflows, runCheckSuite, verifyReplayScenario } from "../src/ci"
@@ -16,6 +16,7 @@ import {
 import {
   ACP_SUPERVISOR_LABEL,
   installCoordinator,
+  M1_HEALTH_LABEL,
   reloadLaunchdJob,
   renderLaunchdPlist,
   shouldReloadLaunchd,
@@ -648,5 +649,84 @@ describe("install.ts native atomic release installer", () => {
     expect(readlinkSync(res1.currentLink)).toBe(v1Target)
     expect(readFileSync(res1.receiptPath, "utf8")).toBe(v1Receipt)
     expect(readFileSync(res1.binLink, "utf8")).toBe("#!/bin/sh\necho v1\n")
+  })
+
+  test("installCoordinator links emit-m1-health when present, verifyInstallation catches broken/missing link, and reloads m1-health plist if present", async () => {
+    const checkout = makeTempDir("coord-checkout-")
+    const fakeHome = makeTempDir("coord-home-")
+    const distDir = path.join(checkout, "coordinator", "core-ts", "dist")
+    const scriptsDir = path.join(checkout, "scripts")
+    mkdirSync(distDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+    writeFileSync(path.join(distDir, "coord"), "#!/bin/sh\necho coord\n", { mode: 0o755 })
+    const m1HealthScript = path.join(scriptsDir, "emit_m1_health.py")
+    writeFileSync(m1HealthScript, "#!/usr/bin/env python3\nprint('ok')\n", { mode: 0o755 })
+
+    const expectedLink = path.join(fakeHome, ".local", "bin", "emit-m1-health")
+    const dryRes = await installCoordinator({ checkout, home: fakeHome, dryRun: true, now: 1765300200 })
+    expect(dryRes.ok).toBe(true)
+    expect(dryRes.m1HealthLink).toBe(expectedLink)
+    expect(dryRes.wouldWrite).toContain(expectedLink)
+    expect(readdirSync(fakeHome)).toEqual([])
+
+    // Pre-seed the exact broken symlink observed on live hosts before installing.
+    mkdirSync(path.dirname(expectedLink), { recursive: true })
+    symlinkSync("../lib/coordinator/current/emit-m1-health", expectedLink)
+
+    const liveRes = await installCoordinator({ checkout, home: fakeHome, now: 1765300200 })
+    expect(liveRes.ok).toBe(true)
+    expect(liveRes.m1HealthLink).toBe(expectedLink)
+    expect(lstatSync(expectedLink).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(expectedLink)).toBe(m1HealthScript)
+
+    const okVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(okVerify.ok).toBe(true)
+    expect(okVerify.verified).toBe(true)
+    expect(okVerify.issues).toEqual([])
+
+    // Broken / unexpected target is caught by verifyInstallation.
+    unlinkSync(expectedLink)
+    const missingVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(missingVerify.ok).toBe(false)
+    expect(missingVerify.verified).toBe(false)
+    expect(missingVerify.issues?.some((i) => i.includes("missing emit-m1-health symlink"))).toBe(true)
+
+    symlinkSync("../lib/coordinator/current/emit-m1-health", expectedLink)
+    const brokenVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(brokenVerify.ok).toBe(false)
+    expect(brokenVerify.verified).toBe(false)
+    expect(brokenVerify.issues?.some((i) => i.includes("unexpected emit-m1-health symlink target"))).toBe(true)
+
+    // When dev.coordinator.m1-health.plist exists, installCoordinator reloads it alongside v2.tick and acp-supervisor.
+    const m1PlistPath = path.join(fakeHome, "Library", "LaunchAgents", `${M1_HEALTH_LABEL}.plist`)
+    mkdirSync(path.dirname(m1PlistPath), { recursive: true })
+    writeFileSync(m1PlistPath, "<plist>m1-health</plist>\n", "utf8")
+
+    const reloadedRes = await installCoordinator({
+      checkout,
+      home: fakeHome,
+      now: 1765300300,
+      reloadLaunchd: true,
+      runCmd: async (argv) => {
+        if (argv[1] === "print") return { code: 113, stdout: "", stderr: "" }
+        return { code: 0, stdout: "", stderr: "" }
+      }
+    })
+    expect(reloadedRes.ok).toBe(true)
+    expect(reloadedRes.launchctlReloaded).toBe(true)
+    expect(reloadedRes.reloadedLabels).toEqual([V2_TICK_LABEL, ACP_SUPERVISOR_LABEL, M1_HEALTH_LABEL])
+
+    const printedTargets: Array<string> = []
+    const verifyWithLaunchd = await installCoordinator({
+      checkout,
+      home: fakeHome,
+      verifyOnly: true,
+      runCmd: async (argv) => {
+        if (argv[1] === "print") printedTargets.push(argv[2] ?? "")
+        return { code: 0, stdout: "loaded", stderr: "" }
+      }
+    })
+    expect(verifyWithLaunchd.ok).toBe(true)
+    expect(printedTargets.some((t) => t.endsWith(`/${M1_HEALTH_LABEL}`))).toBe(true)
   })
 })

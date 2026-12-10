@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
@@ -592,5 +592,66 @@ describe("checkHostIsolation", () => {
     expect(after.sudoersInstalled).toBe(true)
     expect(after.dirsLocked700.every((d) => d.ok && d.mode === "700")).toBe(true)
     expect(after.ready).toBe(after.userExists && after.nonAdmin)
+  })
+})
+
+describe("Phase 2 pf egress anchor", () => {
+  const pfConfPath = path.join(REPO_ROOT, "scripts/agent-builder-pf.conf")
+  const installPfPath = path.join(REPO_ROOT, "scripts/install-agent-builder-pf.sh")
+  const rollbackPath = path.join(REPO_ROOT, "scripts/host-isolation-rollback.sh")
+
+  test("agent-builder-pf.conf defines blocked_nets CIDRs, :443 pass rule, and user agent-builder", () => {
+    const conf = readFileSync(pfConfPath, "utf8")
+    const requiredCidrs = [
+      "127.0.0.0/8",
+      "::1",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "100.64.0.0/10",
+      "169.254.0.0/16",
+      "fc00::/7",
+      "fe80::/10",
+    ]
+    for (const cidr of requiredCidrs) {
+      expect(conf).toContain(cidr)
+    }
+    expect(conf).toContain("table <blocked_nets> const")
+    expect(conf).toContain("block drop out quick proto { tcp, udp } from any to <blocked_nets> user agent-builder")
+    expect(conf).toContain("pass out quick proto tcp from any to any port 443 user agent-builder keep state")
+    expect(conf).toContain("pass out quick proto { tcp, udp } from any to any port 53 user agent-builder keep state")
+    expect(conf).toContain("block drop out log quick proto { tcp, udp } from any to any user agent-builder")
+    expect(conf).toContain("user agent-builder")
+  })
+
+  test("install-agent-builder-pf.sh --dry-run, --verify --dry-run, and rollback --dry-run succeed with exit 0", () => {
+    const mode = statSync(installPfPath).mode & 0o777
+    expect(mode & 0o111).toBe(0o111)
+
+    const dryInstall = Bun.spawnSync(["bash", installPfPath, "--dry-run"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(dryInstall.exitCode).toBe(0)
+    expect(dryInstall.stdout.toString()).toContain("Validated pf anchor syntax")
+    expect(dryInstall.stdout.toString()).toContain("/etc/pf.anchors/agent-builder")
+
+    const dryVerify = Bun.spawnSync(["bash", installPfPath, "--verify", "--dry-run"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(dryVerify.exitCode).toBe(0)
+    expect(dryVerify.stdout.toString()).toContain("pfctl -a agent-builder -sr")
+
+    const dryRollback = Bun.spawnSync(["bash", rollbackPath, "--dry-run"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(dryRollback.exitCode).toBe(0)
+    expect(dryRollback.stdout.toString()).toContain("pfctl -a agent-builder -F all")
+    expect(dryRollback.stdout.toString()).toContain("rm -f /etc/pf.anchors/agent-builder")
   })
 })

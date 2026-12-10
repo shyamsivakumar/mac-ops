@@ -33,8 +33,8 @@ class CommitCacheTests(unittest.TestCase):
         }
         clock = SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic)
         stack.enter_context(patch.object(cleaner, "time", clock))
-        stack.enter_context(patch.multiple(cleaner.gh_gateway, time=clock, USAGE_LOG=self.log,
-                                          _launch=lambda: self.github, cache_enabled=lambda: False,
+        stack.enter_context(patch.multiple(cleaner, time=clock, USAGE_LOG=self.log,
+                                          _launch=lambda: self.github,
                                           guard_floor=lambda *args, **kwargs: None))
 
     def github(self, argv, **kwargs):
@@ -94,7 +94,7 @@ class CommitCacheTests(unittest.TestCase):
                 self.assertTrue(release.wait(5))
             return self.github(argv, **kwargs)
 
-        with patch.object(cleaner.gh_gateway, "_launch", return_value=delayed), ThreadPoolExecutor(2) as pool:
+        with patch.object(cleaner, "_launch", return_value=delayed), ThreadPoolExecutor(2) as pool:
             first = pool.submit(client.commit_present, *KNOWN)
             try:
                 self.assertTrue(started.wait(5))
@@ -110,7 +110,7 @@ class CommitCacheTests(unittest.TestCase):
         def stalled(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, 30)
 
-        with patch.object(cleaner.gh_gateway, "_launch", return_value=stalled):
+        with patch.object(cleaner, "_launch", return_value=stalled):
             self.assertFalse(cleaner.GitHub(self.cache).commit_present(*KNOWN))
             with self.assertRaisesRegex(cleaner.SafetyError, "command_unavailable:gh"):
                 cleaner.GitHub(self.cache).commit_present(*KNOWN, refresh=True)

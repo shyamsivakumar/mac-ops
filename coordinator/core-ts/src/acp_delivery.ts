@@ -13,6 +13,7 @@ import {
   DEFAULT_WRAPPER_PATH,
   validateWorktreePath
 } from "./sandbox"
+import { renderSkillsPromptBlock } from "./skills"
 import { verifyWorktreeDelivery, type VerifyWorktreeDeliveryOptions, type WorktreeDeliveryResult } from "./tamper"
 import { asPosInt, isRecord, normRow, REPO_RE, sOpt, type UnknownRecord } from "./util"
 
@@ -231,9 +232,26 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
   const ephRef = `refs/heads/${ephBranch}`
   const bundlePath = path.join(tmpDir, `coord-in-${nonce}.bundle`)
 
-  const updRes = await runCmd(["git", "-C", checkout, "update-ref", ephRef, startSha])
-  if (updRes.rc !== 0) {
-    throw new Error(`Failed creating ephemeral bundle ref ${ephRef}: ${updRes.stderr.trim() || `exit ${updRes.rc}`}`)
+  const cpBundle = sOpt(job.checkpointBundlePath)
+  if (cpBundle) {
+    const resolvedCp = path.resolve(expandHomeDir(cpBundle, home))
+    if (!existsSync(resolvedCp) || !statSync(resolvedCp).isFile()) {
+      throw new Error(`Checkpoint bundle missing or unreadable: ${resolvedCp}`)
+    }
+    let fetchCp = await runCmd(["git", "-C", checkout, "fetch", resolvedCp, `HEAD:${ephRef}`])
+    if (fetchCp.rc !== 0) {
+      const heads = await runCmd(["git", "-C", checkout, "bundle", "list-heads", resolvedCp])
+      const firstRef = heads.rc === 0 ? sOpt(heads.stdout.trim().split(/\s+/)[1]) : null
+      if (firstRef) fetchCp = await runCmd(["git", "-C", checkout, "fetch", resolvedCp, `${firstRef}:${ephRef}`])
+    }
+    if (fetchCp.rc !== 0) {
+      throw new Error(`Failed loading checkpoint bundle ${resolvedCp}: ${fetchCp.stderr.trim() || `exit ${fetchCp.rc}`}`)
+    }
+  } else {
+    const updRes = await runCmd(["git", "-C", checkout, "update-ref", ephRef, startSha])
+    if (updRes.rc !== 0) {
+      throw new Error(`Failed creating ephemeral bundle ref ${ephRef}: ${updRes.stderr.trim() || `exit ${updRes.rc}`}`)
+    }
   }
 
   try {
@@ -252,6 +270,16 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
     await rm(bundlePath, { force: true }).catch(() => {})
   }
 
+  const skillBlock = renderSkillsPromptBlock({
+    repoRoot: checkout,
+    role: isGate ? "gate" : taskType || kind,
+    sandboxOnly: true,
+    relativeToRoot: true,
+    maxBytes: 2048
+  })
+  const baseSuffix = buildPromptSuffix(isGate, startSha, Boolean(job.uiVisual))
+  const promptSuffix = skillBlock.included.length > 0 ? `${baseSuffix}\n\n${skillBlock.text}` : baseSuffix
+
   return {
     worktree,
     checkout,
@@ -259,7 +287,7 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
     baseBranch,
     targetBranch,
     isGate,
-    promptSuffix: buildPromptSuffix(isGate, startSha, Boolean(job.uiVisual))
+    promptSuffix
   }
 }
 

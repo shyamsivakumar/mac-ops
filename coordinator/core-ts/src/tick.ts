@@ -638,7 +638,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
       return
     }
     const preferredRunner = resolveRepoRunner(cfg, req.repo, req.kind)
-    const targetRunner = pl.status === "placed" && pl.runner ? pl.runner : preferredRunner
+    const targetRunner = pl.status === "placed" && pl.runner && pl.runner !== "m4" ? pl.runner : preferredRunner
     if (!runners[targetRunner]) {
       actions.push({
         kind: "journal_event",
@@ -1100,14 +1100,15 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
       const evs: Array<Rec> = [], baseFields = { attempt: req.attempt, kind: req.kind, repo: req.repo, ticket: req.ticket, pr: req.pr, head: req.head }
       if (!errCode && tidOut) {
         sessionRunners[tidOut] = rName
-        const placed = isRecord(p.placed) ? p.placed : null, placedRunner = String(placed?.runner ?? rName)
+        const placed = isRecord(p.placed) ? p.placed : null, placedHost = placed ? String(placed.runner ?? rName) : null
+        const hostField = placedHost ? { host: placedHost } : {}
         if (action.kind === "t3_launch") {
-          if (placed) evs.push(normRow({ event: "placed", ...baseFields, arm: placedRunner, data: { runner: placedRunner, reason: placed.reason ?? "ok", capabilities: placed.capabilities ?? [] } }, effNow))
-          evs.push(normRow({ event: "activity_scheduled", ...baseFields, model: mod, data: { runner: placedRunner, workspace: req.workspace } }, effNow))
+          if (placed) evs.push(normRow({ event: "placed", ...baseFields, arm: placedHost ?? rName, data: { runner: placedHost ?? rName, adapter: rName, reason: placed.reason ?? "ok", capabilities: placed.capabilities ?? [] } }, effNow))
+          evs.push(normRow({ event: "activity_scheduled", ...baseFields, model: mod, data: { runner: rName, ...hostField, workspace: req.workspace } }, effNow))
         }
         if (attRow) evs.push(normRow({ ...attRow, thread: tidOut }, effNow))
-        if (action.kind === "t3_launch") evs.push(normRow({ event: "activity_started", ...baseFields, thread: tidOut, model: mod, data: { runner: placedRunner, workspace: req.workspace } }, effNow))
-        evs.push(normRow({ event: "launched", ...baseFields, thread: tidOut, model: mod, data: { request: req.attempt, provider: prov, workspace: req.workspace, title: req.title, runner: placedRunner } }, effNow))
+        if (action.kind === "t3_launch") evs.push(normRow({ event: "activity_started", ...baseFields, thread: tidOut, model: mod, data: { runner: rName, ...hostField, workspace: req.workspace } }, effNow))
+        evs.push(normRow({ event: "launched", ...baseFields, thread: tidOut, model: mod, data: { request: req.attempt, provider: prov, workspace: req.workspace, title: req.title, runner: rName, ...hostField } }, effNow))
         if (sel && prov && mod) { inTickProv.set(prov, (inTickProv.get(prov) ?? 0) + 1); evs.push(normRow(route.observeEvent(sel as unknown as Rec, { demand: provDemand(prov), success: true, ts: effNow, actor: "tick" }), effNow)) }
         if (req.kind === "gate" && req.repo && req.pr && req.head) {
           const gateRepo = validRepo(req.repo), gatePr = asPosInt(req.pr)

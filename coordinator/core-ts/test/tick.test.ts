@@ -418,6 +418,28 @@ describe("tick.ts live safety guards", () => {
     expect(startCalls[0]?.repo).toBe(REPO_OTHER)
     expect(startCalls[0]?.pr).toBe(73)
     expect(startCalls[0]?.head).toBe(HEAD_A)
+
+    // Healthy m4 placement routes through configured acp adapter instead of unknown_runner:m4
+    const jFile4 = path.join(dir, "events-acp-m4-2026-12.jsonl")
+    writeJsonl(jFile4, [
+      { v: 1, ts: 190, event: "runner_health", actor: "tick", data: { runner: "m4", available: true, load: 1, admission_load: 10 } },
+      { v: 1, ts: 195, event: "pr_opened", repo: REPO_OTHER, pr: 74, ticket: 74, head: HEAD_A, data: { base: "main" } }
+    ])
+    const resPlacedM4 = await runTick({
+      journalPath: jFile4,
+      dryRun: false,
+      now: 200,
+      runners: { t3: adapter, acp: acpMock },
+      decisionsPath: path.join(dir, "decisions4.json"),
+      ownerBoardPath: path.join(dir, "owner4.json"),
+      config: { repos: { [REPO_OTHER]: { key: "AA", runner: "acp" } } }
+    })
+    expect(resPlacedM4.appended.some((e) => e.event === "launch_failed")).toBe(false)
+    const placedEv = resPlacedM4.appended.find((e) => e.event === "placed")
+    const launchedEv = resPlacedM4.appended.find((e) => e.event === "launched")
+    expect((placedEv?.data as any)?.runner).toBe("m4")
+    expect((launchedEv?.data as any)?.runner).toBe("acp")
+    expect((launchedEv?.data as any)?.host).toBe("m4")
   })
 
   test("real gate tamper snapshots: clean allows merge, mid-gate change voids with gate_tampered, missing snapshot fails closed", async () => {
