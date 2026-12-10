@@ -1,5 +1,6 @@
 {
   "maxLiveThreads": 12,
+  "runner": "acp",
   "RUNNER_PORT": true,
   "routerShadow": "on",
   "repos": {
@@ -43,7 +44,8 @@
       "ampRunnerDir": "/Users/shyamsivakumar/Code/scripture-scroll",
       "key": "STS",
       "projectId": "mcp:a064ca62-3006-4afd-af51-1061d21ab29b",
-      "maxBuilders": 0
+      "maxBuilders": 0,
+      "runner": "acp"
     },
     "shyamsivakumar/CineJar": {
       "platform": "ios",
@@ -52,7 +54,8 @@
       "ampRunnerDir": "/Users/shyamsivakumar/Code/CineJar",
       "key": "JAR",
       "maxBuilders": 0,
-      "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67"
+      "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67",
+      "runner": "acp"
     },
     "shyamsivakumar/fantasy-football-toolkit": {
       "key": "FFBT",
@@ -66,7 +69,8 @@
       "ampRunnerDir": "/Users/shyamsivakumar/Code/openscan",
       "key": "OPN",
       "maxBuilders": 0,
-      "projectId": "mcp:443142ae-f2b3-4c2e-8d12-8774042fd47c"
+      "projectId": "mcp:443142ae-f2b3-4c2e-8d12-8774042fd47c",
+      "runner": "acp"
     },
     "shyamsivakumar/recoup": {
       "platform": "ios",
@@ -75,7 +79,8 @@
       "ampRunnerDir": "/Users/shyamsivakumar/Code/recoup",
       "key": "RCP",
       "projectId": "mcp:7a64fb00-f498-43c2-a560-e792deb71715",
-      "maxBuilders": 0
+      "maxBuilders": 0,
+      "runner": "acp"
     },
     "shyamsivakumar/catalouge": {
       "platform": "ios",
@@ -84,7 +89,8 @@
       "ampRunnerDir": "/Users/shyamsivakumar/Code/catalouge",
       "key": "CTL",
       "maxBuilders": 0,
-      "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1"
+      "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1",
+      "runner": "acp"
     },
     "shyamsivakumar/tunerise": {
       "platform": "ios",
@@ -93,7 +99,8 @@
       "ampRunnerDir": "/Users/shyamsivakumar/Code/tunerise",
       "key": "TNR",
       "maxBuilders": 0,
-      "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5"
+      "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5",
+      "runner": "acp"
     }
   },
   "labels": {

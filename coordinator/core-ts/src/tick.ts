@@ -474,7 +474,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
       }
       return
     }
-    const preferredRunner = resolveRepoRunner(cfg, req.repo, req.kind), targetRunner = pl.status === "placed" && pl.runner && pl.runner !== "m4" ? pl.runner : preferredRunner
+    const preferredRunner = resolveRepoRunner(cfg, req.repo, req.kind), targetRunner = pl.status === "placed" && pl.runner && pl.runner !== "m4" && pl.runner !== "m1" ? pl.runner : preferredRunner
     if (!runners[targetRunner]) {
       pushJEv(req.attempt, `launch_failed ${req.attempt} (unknown_runner:${targetRunner})`, { event: "launch_failed", actor: "tick", repo: req.repo, ticket: req.ticket, pr: req.pr, head: req.head, kind: req.kind, attempt: req.attempt, data: { error: `unknown_runner:${targetRunner}`, request: req.attempt, runner: targetRunner } })
       return
