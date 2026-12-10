@@ -4,15 +4,8 @@ import { chmod, lstat, mkdir, readFile, readlink, rename, rm, stat, symlink, unl
 import os from "node:os"
 import path from "node:path"
 import { buildBlindGatePrompt, decideGate, runCheckSuite } from "./gate"
-import {
-  DEFAULT_ACP_CONFIG_PATH, checkHostLoadHeadroom, cleanupAcpWorktree,
-  deliverAcpWorktree, loadAcpRegistry, makeAcpAdapter, prepareAcpWorktree, resolveRepoCheckout
-} from "./sandbox"
-import {
-  type CoordEvent, DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, JOURNAL_SCHEMA_VERSION,
-  acquireLease, appendEvents, execCmd, expireLeases, foldState, isRecord, readJournal, releaseLease,
-  resolveRepoRoot, sOpt, sha256Hex, splitLines, vendorOf
-} from "./state"
+import { DEFAULT_ACP_CONFIG_PATH, checkHostLoadHeadroom, cleanupAcpWorktree, deliverAcpWorktree, loadAcpRegistry, makeAcpAdapter, resolveRepoCheckout } from "./sandbox"
+import { type CoordEvent, DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, type FoldedState, JOURNAL_SCHEMA_VERSION, acquireLease, appendEvents, execCmd, expandHome, expireLeases, foldState, isRecord, readJournal, releaseLease, resolveRepoRoot, sOpt, sha256Hex, splitLines, vendorOf } from "./state"
 
 export const V2_TICK_LABEL = "dev.coordinator.v2.tick"
 export const ACP_SUPERVISOR_LABEL = "dev.coordinator.acp-supervisor"
@@ -29,13 +22,19 @@ export interface CompletedRun {
   readonly worktree: string; readonly runner: string; readonly model?: string | null; readonly thread?: string | null
   readonly sessionId?: string; readonly attempt?: string; readonly acceptanceCriteria?: string; readonly bundlePath?: string
 }
+export interface TicketRepoConfig { readonly repo: string; readonly checkout?: string; readonly maxBuilders?: number }
+export interface TicketConfigResult { readonly maxLiveThreads: number; readonly repos: ReadonlyArray<TicketRepoConfig> }
+export interface LaunchRequest {
+  readonly repo: string; readonly ticket: number; readonly runner: string; readonly prompt: string; readonly attempt: string; readonly kind: "build" | "fix"
+  readonly pr?: number | null; readonly head?: string | null; readonly branch?: string | null; readonly checkout?: string | null; readonly stateDir?: string; readonly repoRoot?: string
+}
 export type GhFn = (args: ReadonlyArray<string>) => Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }>
 export interface TickOptions {
   readonly dryRun?: boolean; readonly journalDir?: string; readonly nowMs?: number; readonly repoRoot?: string
   readonly repo?: string; readonly maxConcurrent?: number; readonly leaseTtlMs?: number; readonly maxLoad?: number
   readonly stateDir?: string; readonly decisionsPath?: string; readonly issues?: ReadonlyArray<TicketIssue>
   readonly completedRuns?: ReadonlyArray<CompletedRun>; readonly gh?: GhFn
-  readonly launchRunner?: (req: { readonly repo: string; readonly ticket: number; readonly runner: string; readonly prompt: string; readonly attempt: string; readonly kind: "build" | "fix" }) => Promise<{ readonly ok: boolean; readonly runId?: string; readonly error?: string }>
+  readonly launchRunner?: (req: LaunchRequest) => Promise<{ readonly ok: boolean; readonly runId?: string; readonly error?: string }>
   readonly extractDiff?: (run: CompletedRun) => Promise<{ readonly diff: string; readonly bundlePath?: string }>
   readonly runHostCheck?: (worktree: string, repoRoot: string) => Promise<{ readonly command: string; readonly exitCode: number; readonly output: string }>
   readonly runGateReviewer?: (req: { readonly prompt: string; readonly runner: string; readonly repo: string; readonly ticket: number; readonly head: string }) => Promise<{ readonly reply: string; readonly reviewerModel?: string | null; readonly thread?: string | null }>
@@ -108,11 +107,26 @@ export function buildPureBuilderPrompt(input: {
   ].join("\n\n")
 }
 
-async function defaultLaunchBuilder(req: { readonly repo: string; readonly ticket: number; readonly runner: string; readonly prompt: string; readonly attempt: string; readonly kind: "build" | "fix" }): Promise<{ readonly ok: boolean; readonly runId?: string; readonly error?: string }> {
-  const prep = await prepareAcpWorktree({ attempt: req.attempt, kind: req.kind, title: `${req.repo}#${req.ticket}`, brief: req.prompt, repo: req.repo, ticket: req.ticket, runner: req.runner })
-  const reg = loadAcpRegistry(undefined, DEFAULT_ACP_CONFIG_PATH), adapter = makeAcpAdapter({ stateDir: DEFAULT_STATE_DIR, runnerName: req.runner })
-  const model = reg[req.runner]?.default_model ?? null
-  const runId = await adapter.start({ attempt: req.attempt, kind: req.kind, title: `${req.repo}#${req.ticket}`, brief: req.prompt, repo: req.repo, ticket: req.ticket, runner: req.runner, cwd: prep.worktree, base: prep.baseBranch, branch: prep.targetBranch, checkout: prep.checkout, ...(model ? { modelSelection: { model } } : {}) })
+/** Load `coordinator/config/tickets.json`, filtering by `filterRepo` or skipping `maxBuilders === 0`. */
+export function loadTicketRepos(repoRoot: string, filterRepo?: string): TicketConfigResult {
+  let maxLiveThreads = 2, rawRepos: Record<string, unknown> = {}
+  try {
+    const p = JSON.parse(readFileSync(path.join(path.resolve(repoRoot), "coordinator", "config", "tickets.json"), "utf8")) as unknown
+    if (isRecord(p)) { if (typeof p.maxLiveThreads === "number" && Number.isFinite(p.maxLiveThreads)) maxLiveThreads = p.maxLiveThreads; if (isRecord(p.repos)) rawRepos = p.repos }
+  } catch {}
+  const toCfg = (repo: string, v: unknown): TicketRepoConfig => { const r = isRecord(v) ? v : {}, co = sOpt(r.checkout); return { repo, ...(co ? { checkout: expandHome(co) } : {}), ...(typeof r.maxBuilders === "number" ? { maxBuilders: r.maxBuilders } : {}) } }
+  return filterRepo ? { maxLiveThreads, repos: [toCfg(filterRepo, rawRepos[filterRepo])] } : { maxLiveThreads, repos: Object.entries(rawRepos).filter(([, v]) => !isRecord(v) || v.maxBuilders !== 0).map(([r, v]) => toCfg(r, v)) }
+}
+
+function pickRunnerModel(repoRoot: string, runner: string): string | null {
+  const local = path.join(path.resolve(repoRoot), "coordinator", "config", "acp_runners.json"), cfg = existsSync(local) ? local : existsSync(DEFAULT_ACP_CONFIG_PATH) ? DEFAULT_ACP_CONFIG_PATH : undefined
+  return cfg ? loadAcpRegistry(undefined, cfg)[runner]?.default_model ?? null : null
+}
+
+/** Enqueue a builder/fixer ACP job directly to inbox without pre-creating the sandbox worktree. */
+export async function defaultLaunchBuilder(req: LaunchRequest): Promise<{ readonly ok: boolean; readonly runId?: string; readonly error?: string }> {
+  const checkout = req.checkout ?? resolveRepoCheckout(req.repo), model = pickRunnerModel(req.repoRoot ?? resolveRepoRoot(), req.runner)
+  const runId = await makeAcpAdapter({ stateDir: req.stateDir ?? DEFAULT_STATE_DIR, runnerName: req.runner }).start({ attempt: req.attempt, kind: req.kind, title: `${req.repo}#${req.ticket}`, brief: req.prompt, repo: req.repo, ticket: req.ticket, pr: req.pr ?? null, head: req.head ?? null, runner: req.runner, base: "main", branch: req.branch ?? `coord/t-${req.ticket}`, checkout, ...(model ? { modelSelection: { model } } : {}) })
   return { ok: true, runId }
 }
 
@@ -128,100 +142,152 @@ async function defaultExtractDiff(run: CompletedRun): Promise<{ readonly diff: s
 
 async function defaultHostCheck(worktree: string, repoRoot: string) {
   const checkSh = path.join(worktree, "scripts", "check.sh")
-  if (existsSync(checkSh)) {
-    const r = await execCmd(["bash", checkSh], { cwd: worktree })
-    return { command: "bash scripts/check.sh", exitCode: r.code, output: `${r.stdout}\n${r.stderr}`.trim() }
-  }
+  if (existsSync(checkSh)) { const r = await execCmd(["bash", checkSh], { cwd: worktree }); return { command: "bash scripts/check.sh", exitCode: r.code, output: `${r.stdout}\n${r.stderr}`.trim() } }
   const suite = await runCheckSuite({ repoRoot: existsSync(worktree) ? worktree : repoRoot, coreTsDir: path.join(repoRoot, "coordinator", "core-ts") })
   return { command: "coord check", exitCode: suite.ok ? 0 : 1, output: suite.checks.map((c) => `[${c.status}] ${c.name}: ${c.detail}`).join("\n") }
 }
 
 async function defaultMergeBundle(run: CompletedRun, repoRoot: string, bundlePath?: string): Promise<{ readonly ok: boolean; readonly detail?: string }> {
   if (!bundlePath) return { ok: true, detail: "no_bundle" }
-  const fetchRes = await execCmd(["git", "-C", repoRoot, "fetch", bundlePath, run.head])
-  if (fetchRes.code !== 0) return { ok: false, detail: fetchRes.stderr || fetchRes.stdout }
-  const mergeRes = await execCmd(["git", "-C", repoRoot, "merge", "--ff-only", "FETCH_HEAD"])
-  return mergeRes.code === 0 ? { ok: true } : { ok: false, detail: mergeRes.stderr || mergeRes.stdout }
+  const f = await execCmd(["git", "-C", repoRoot, "fetch", bundlePath, run.head]); if (f.code !== 0) return { ok: false, detail: f.stderr || f.stdout }
+  const m = await execCmd(["git", "-C", repoRoot, "merge", "--ff-only", "FETCH_HEAD"]); return m.code === 0 ? { ok: true } : { ok: false, detail: m.stderr || m.stdout }
 }
 
 async function recordDecisionCard(decisionsPath: string, card: Record<string, unknown>) {
-  let existing: Array<unknown> = []
-  try { const parsed = JSON.parse(await readFile(decisionsPath, "utf8")); if (Array.isArray(parsed)) existing = parsed } catch {}
-  await mkdir(path.dirname(decisionsPath), { recursive: true })
-  await writeFile(decisionsPath, `${JSON.stringify([...existing, card], null, 2)}\n`, "utf8")
+  let existing: Array<unknown> = []; try { const parsed = JSON.parse(await readFile(decisionsPath, "utf8")); if (Array.isArray(parsed)) existing = parsed } catch {}
+  await mkdir(path.dirname(decisionsPath), { recursive: true }); await writeFile(decisionsPath, `${JSON.stringify([...existing, card], null, 2)}\n`, "utf8")
+}
+
+async function extractLiveDiffAndCheck(opts: TickOptions, run: { repo: string; ticket: number; pr: number | null; head: string; base: string; checkout: string; runner: string; model: string | null }, repoRoot: string) {
+  const cr: CompletedRun = { repo: run.repo, ticket: run.ticket, pr: run.pr, head: run.head, base: run.base, worktree: run.checkout, runner: run.runner, model: run.model }
+  if (opts.extractDiff && opts.runHostCheck) { const [d, chk] = await Promise.all([opts.extractDiff(cr), opts.runHostCheck(run.checkout, repoRoot)]); return { diff: d.diff, chk } }
+  if ((await execCmd(["git", "-C", run.checkout, "cat-file", "-e", `${run.head}^{commit}`])).code !== 0) await execCmd(["git", "-C", run.checkout, "fetch", "--prune", "origin"])
+  let diff = opts.extractDiff ? (await opts.extractDiff(cr)).diff : ""
+  if (!opts.extractDiff) { let d = await execCmd(["git", "-C", run.checkout, "diff", `${run.base}..${run.head}`]); if (d.code !== 0) d = await execCmd(["git", "-C", run.checkout, "diff", `origin/${run.base}..${run.head}`]); diff = d.stdout }
+  if (opts.runHostCheck) return { diff, chk: await opts.runHostCheck(run.checkout, repoRoot) }
+  const tmpWt = path.join(os.tmpdir(), `coord-gate-wt-${crypto.randomUUID().slice(0, 8)}`), add = await execCmd(["git", "-C", run.checkout, "worktree", "add", "--detach", tmpWt, run.head])
+  if (add.code !== 0) return { diff, chk: { command: "git worktree add", exitCode: add.code, output: add.stderr || add.stdout } }
+  try { return { diff, chk: await defaultHostCheck(tmpWt, repoRoot) } }
+  finally { await execCmd(["git", "-C", run.checkout, "worktree", "remove", "--force", tmpWt]); await rm(tmpWt, { recursive: true, force: true }).catch(() => {}) }
+}
+
+async function ensureOpenPr(gh: GhFn, repo: string, ticket: number, base: string, branch: string, existingPr: number | null, dryRun: boolean): Promise<number | null> {
+  if (existingPr != null) return existingPr
+  const ls = await gh(["pr", "list", "-R", repo, "--head", branch, "--state", "open", "--json", "number"])
+  if (ls.code === 0) try { const arr = JSON.parse(ls.stdout) as unknown; if (Array.isArray(arr) && isRecord(arr[0]) && typeof arr[0].number === "number") return arr[0].number } catch {}
+  if (dryRun) return null
+  const cr = await gh(["pr", "create", "-R", repo, "--base", base, "--head", branch, "--title", `Refs #${ticket}`, "--body", `Refs #${ticket}`]), m = cr.code === 0 ? /\/pull\/(\d+)/.exec(cr.stdout) : null
+  return m?.[1] ? Number(m[1]) : null
+}
+
+async function resolveGateDecision(p: {
+  opts: TickOptions; state: FoldedState; gh: GhFn; repoRoot: string; stateDir: string; nowMs: number; nowSec: number; repo: string; ticket: number
+  pr: number | null; head: string; branch: string; checkout: string; builderRunner: string; acceptanceCriteria: string; decisionVerdict: string
+  repairFindings: string; bundlePath?: string; worktreeForCleanup?: string; emitted: Array<CoordEvent>; completed: Array<string>; decisionsOpened: Array<string>; notes: Array<string>
+}) {
+  const target = `${p.repo}#${p.ticket}`, dryRun = Boolean(p.opts.dryRun)
+  if (p.decisionVerdict === "PASS") {
+    if (!dryRun) {
+      let mRes: { readonly ok: boolean; readonly detail?: string }
+      if (p.opts.applyBundleAndMerge) mRes = await p.opts.applyBundleAndMerge({ repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, worktree: p.worktreeForCleanup ?? p.checkout, runner: p.builderRunner })
+      else if (p.bundlePath) mRes = await defaultMergeBundle({ repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, worktree: p.worktreeForCleanup ?? p.checkout, runner: p.builderRunner }, p.repoRoot, p.bundlePath)
+      else {
+        const mergePr = p.pr ?? await (async () => { const ls = await p.gh(["pr", "list", "-R", p.repo, "--head", p.branch, "--state", "open", "--json", "number"]); if (ls.code === 0) try { const a = JSON.parse(ls.stdout) as unknown; if (Array.isArray(a) && isRecord(a[0]) && typeof a[0].number === "number") return a[0].number } catch {} return null })()
+        mRes = mergePr == null ? { ok: false, detail: "missing_pr" } : await p.gh(["pr", "merge", String(mergePr), "-R", p.repo, "--squash", "--match-head-commit", p.head]).then((r) => (r.code === 0 ? { ok: true } : { ok: false, detail: r.stderr || r.stdout }))
+      }
+      if (!mRes.ok) { p.notes.push(`merge failed ${target}: ${mRes.detail ?? "unknown"}`); return }
+      await p.gh(["issue", "close", String(p.ticket), "-R", p.repo, "--comment", `Merged ${p.head}`])
+      if (p.worktreeForCleanup) await cleanupAcpWorktree(p.worktreeForCleanup).catch(() => false)
+    }
+    p.emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: p.nowMs, event: "pr_merged", actor: "tick", repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, runner: p.builderRunner }, releaseLease(target, "tick", "merged", p.nowMs)); p.completed.push(target); return
+  }
+  const rounds = Math.max(p.state.fixRounds.get(target) ?? 0, p.pr != null ? (p.state.fixRounds.get(`${p.repo}#${p.pr}`) ?? 0) : 0)
+  if (rounds < 1) {
+    const fixAttempt = `fix:${target}:${p.nowSec}`, fixPrompt = buildPureBuilderPrompt({ repo: p.repo, ticket: p.ticket, title: `Fix gate findings for #${p.ticket}`, body: p.acceptanceCriteria, repoRoot: p.repoRoot, repairFindings: p.repairFindings })
+    if (!dryRun) { const lr = await (p.opts.launchRunner ?? defaultLaunchBuilder)({ repo: p.repo, ticket: p.ticket, runner: p.builderRunner, prompt: fixPrompt, attempt: fixAttempt, kind: "fix", pr: p.pr, head: p.head, branch: p.branch, checkout: p.checkout, stateDir: p.stateDir, repoRoot: p.repoRoot }); if (!lr.ok) { p.notes.push(`fix launch failed ${target}: ${lr.error ?? "unknown"}`); return } }
+    p.emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: p.nowMs, event: "run_started", actor: "tick", repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, runner: p.builderRunner, attempt: fixAttempt, kind: "fix" })
+  } else {
+    if (!dryRun) await recordDecisionCard(p.opts.decisionsPath ?? DEFAULT_DECISIONS_PATH, { target, repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, verdict: p.decisionVerdict, ts: p.nowMs })
+    p.emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: p.nowMs, event: "decision_opened", actor: "tick", repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, kind: "needs_you", data: { reason: "gate_failed_after_fix" } }, releaseLease(target, "tick", "needs_you", p.nowMs)); p.decisionsOpened.push(target)
+  }
 }
 
 /** 3-stage coordinator tick: (1) state + lease expiry + headroom, (2) admit todo -> sandbox builder, (3) bundle + check + blind gate -> merge/fix/needs-you. */
 export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
   const nowMs = opts.nowMs ?? Date.now(), nowSec = Math.floor(nowMs / 1000), dryRun = Boolean(opts.dryRun)
-  const journalDir = opts.journalDir ?? DEFAULT_JOURNAL_DIR, repoRoot = opts.repoRoot ?? resolveRepoRoot()
-  const maxConcurrent = opts.maxConcurrent ?? 2, leaseTtlMs = opts.leaseTtlMs ?? 900_000, gh = opts.gh ?? defaultGh
+  const journalDir = opts.journalDir ?? DEFAULT_JOURNAL_DIR, stateDir = opts.stateDir ?? DEFAULT_STATE_DIR, repoRoot = opts.repoRoot ?? resolveRepoRoot()
+  const cfg = loadTicketRepos(repoRoot, opts.repo), repoCfgMap = new Map(cfg.repos.map((r) => [r.repo, r])), gh = opts.gh ?? defaultGh
+  const maxConcurrent = opts.maxConcurrent ?? Math.min(4, cfg.maxLiveThreads ?? 2), leaseTtlMs = opts.leaseTtlMs ?? 900_000
   const emitted: Array<CoordEvent> = [], notes: Array<string> = [], admitted: Array<string> = [], completed: Array<string> = [], decisionsOpened: Array<string> = []
   const jr = await readJournal(journalDir).catch(() => ({ events: [] as Array<CoordEvent>, unknown: [], unreadable: 0 }))
-  const state = foldState(jr.events, nowMs)
-  const expiredEvents = expireLeases(state, nowMs); emitted.push(...expiredEvents)
-  const headroom = checkHostLoadHeadroom(opts.maxLoad)
+  const state = foldState(jr.events, nowMs), expiredEvents = expireLeases(state, nowMs); emitted.push(...expiredEvents)
+  const headroom = checkHostLoadHeadroom(opts.maxLoad), issueMap = new Map<string, TicketIssue>()
 
   if (headroom.ok) {
-    let issues: ReadonlyArray<TicketIssue> = opts.issues ?? []
-    if (!opts.issues) {
-      const res = await gh(["issue", "list", ...(opts.repo ? ["-R", opts.repo] : []), "--label", "stage:todo", "--state", "open", "--json", "number,title,body,labels,url", "--limit", "50"])
-      if (res.code === 0) {
-        const raw = JSON.parse(res.stdout) as unknown
-        if (Array.isArray(raw)) issues = raw.filter(isRecord).map((r) => ({ repo: opts.repo ?? "local/repo", number: Number(r.number), title: String(r.title ?? ""), body: String(r.body ?? ""), labels: Array.isArray(r.labels) ? r.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : String(l))) : [], url: sOpt(r.url) }))
-      } else notes.push(`gh issue list failed (${res.code})`)
+    const issues: Array<TicketIssue> = opts.issues ? [...opts.issues] : []
+    if (!opts.issues) for (const repoCfg of cfg.repos) {
+      const res = await gh(["issue", "list", "-R", repoCfg.repo, "--label", "stage:todo", "--state", "open", "--json", "number,title,body,labels,url", "--limit", "50"])
+      if (res.code === 0) try { const raw = JSON.parse(res.stdout) as unknown; if (Array.isArray(raw)) for (const r of raw) if (isRecord(r)) issues.push({ repo: repoCfg.repo, number: Number(r.number), title: String(r.title ?? ""), body: String(r.body ?? ""), labels: Array.isArray(r.labels) ? r.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : String(l))) : [], url: sOpt(r.url) }) } catch {}
+      else notes.push(`gh issue list failed (${repoCfg.repo}: ${res.code})`)
     }
-    const runners = ["claude", "codex"]
+    for (const iss of issues) issueMap.set(`${iss.repo}#${iss.number}`, iss)
+    const runners = ["claude", "codex"], hasPrefix = (it: Iterable<string>, pref: string) => { for (const k of it) if (k.startsWith(pref)) return true; return false }
     let activeCount = state.activeLeases(nowMs).length, idx = 0
     for (const iss of issues) {
       if (activeCount >= maxConcurrent) break
+      if (iss.labels.some((l) => l === "stage:started" || l === "stage:backlog")) continue
       const target = `${iss.repo}#${iss.number}`
-      if (state.merged.has(target) || state.decisions.has(target)) continue
-      const acq = acquireLease(state, target, "tick", leaseTtlMs, nowMs, { repo: iss.repo, ticket: iss.number })
-      if (!acq.ok) continue
+      if (state.merged.has(target) || state.decisions.has(target) || hasPrefix(state.completedBuilders.keys(), `${target}@`) || hasPrefix(state.inFlightGates, `${target}@`) || hasPrefix(state.unhandledVerdicts.keys(), `${target}@`)) continue
+      const acq = acquireLease(state, target, "tick", leaseTtlMs, nowMs, { repo: iss.repo, ticket: iss.number }); if (!acq.ok) continue
       const runner = runners[idx++ % runners.length]!, attempt = `build:${target}:${nowSec}`, prompt = buildPureBuilderPrompt({ repo: iss.repo, ticket: iss.number, title: iss.title, body: iss.body, repoRoot })
-      if (!dryRun) {
-        const launchRes = await (opts.launchRunner ?? defaultLaunchBuilder)({ repo: iss.repo, ticket: iss.number, runner, prompt, attempt, kind: "build" })
-        if (!launchRes.ok) { notes.push(`launch failed ${target}: ${launchRes.error ?? "unknown"}`); emitted.push(releaseLease(target, "tick", "launch_failed", nowMs)); continue }
-      }
-      activeCount += 1; admitted.push(target); emitted.push(acq.event)
-      emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "run_started", actor: "tick", repo: iss.repo, ticket: iss.number, runner, attempt, kind: "build" })
+      if (!dryRun) { const lr = await (opts.launchRunner ?? defaultLaunchBuilder)({ repo: iss.repo, ticket: iss.number, runner, prompt, attempt, kind: "build", checkout: repoCfgMap.get(iss.repo)?.checkout, stateDir, repoRoot }); if (!lr.ok) { notes.push(`launch failed ${target}: ${lr.error ?? "unknown"}`); emitted.push(releaseLease(target, "tick", "launch_failed", nowMs)); continue } }
+      activeCount += 1; admitted.push(target); emitted.push(acq.event, { v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "run_started", actor: "tick", repo: iss.repo, ticket: iss.number, runner, attempt, kind: "build" })
     }
   } else notes.push("headroom_exceeded: skipped stage 2 admissions")
 
-  for (const run of opts.completedRuns ?? []) {
-    const target = `${run.repo}#${run.ticket}`, attempt = `gate:${target}:${run.head.slice(0, 7)}`
-    const { diff, bundlePath } = await (opts.extractDiff ?? defaultExtractDiff)(run)
-    const chk = await (opts.runHostCheck ?? defaultHostCheck)(run.worktree, repoRoot)
-    emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "check_ran", actor: "tick", repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, data: { command: chk.command, exit_code: chk.exitCode } })
-    const gatePrompt = buildBlindGatePrompt({ repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, acceptanceCriteria: run.acceptanceCriteria ?? "", diff, checkCommand: chk.command, checkExitCode: chk.exitCode, checkOutput: chk.output })
-    const builderVendor = vendorOf(run.model) ?? (run.runner === "claude" ? "anthropic" : run.runner === "codex" ? "openai" : null)
-    const gateRunner = builderVendor === "anthropic" ? "codex" : "claude"
-    const rev = opts.runGateReviewer
-      ? await opts.runGateReviewer({ prompt: gatePrompt, runner: gateRunner, repo: run.repo, ticket: run.ticket, head: run.head })
-      : { reply: "", reviewerModel: gateRunner === "claude" ? "claude-opus" : "gpt-6.2-sol", thread: `gate-${nowSec}` }
-    const decision = decideGate([{ reply: rev.reply, reviewerModel: rev.reviewerModel ?? null, thread: rev.thread ?? null }], { head: run.head, builderVendor, builderThread: run.thread ?? null })
-    emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "gate_verdict", actor: "tick", repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, model: rev.reviewerModel ?? null, runner: gateRunner, thread: rev.thread ?? null, data: { verdict: decision.verdict, rejected: decision.rejected } })
-    if (decision.verdict === "PASS") {
-      const mRes = dryRun ? { ok: true } : await (opts.applyBundleAndMerge ? opts.applyBundleAndMerge(run) : defaultMergeBundle(run, repoRoot, bundlePath))
-      if (!mRes.ok) { notes.push(`merge failed ${target}: ${mRes.detail ?? "unknown"}`); continue }
-      if (!dryRun) { await gh(["issue", "close", String(run.ticket), "-R", run.repo, "--comment", `Merged ${run.head}`]); await cleanupAcpWorktree(run.worktree).catch(() => false) }
-      emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "pr_merged", actor: "tick", repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, runner: run.runner })
-      emitted.push(releaseLease(target, "tick", "merged", nowMs)); completed.push(target)
-    } else if ((state.fixRounds.get(target) ?? (run.pr != null ? state.fixRounds.get(`${run.repo}#${run.pr}`) : undefined) ?? 0) < 1) {
-      const fixPrompt = buildPureBuilderPrompt({ repo: run.repo, ticket: run.ticket, title: `Fix gate findings for #${run.ticket}`, body: run.acceptanceCriteria ?? "", repoRoot, repairFindings: rev.reply || chk.output })
-      if (!dryRun) await (opts.launchRunner ?? defaultLaunchBuilder)({ repo: run.repo, ticket: run.ticket, runner: run.runner, prompt: fixPrompt, attempt: `fix:${target}:${nowSec}`, kind: "fix" })
-      emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "run_started", actor: "tick", repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, runner: run.runner, attempt, kind: "fix" })
+  const dispatchGate = async (g: { repo: string; ticket: number; pr: number | null; head: string; base: string; branch: string; checkout: string; builderRunner: string; builderModel: string | null; builderThread: string | null; acceptanceCriteria: string; diff: string; chk: { command: string; exitCode: number; output: string }; bundlePath?: string; worktreeForCleanup?: string; inline: boolean }) => {
+    const target = `${g.repo}#${g.ticket}`, gateAttempt = `gate:${target}:${g.head.slice(0, 7)}`
+    emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "check_ran", actor: "tick", repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, data: { command: g.chk.command, exit_code: g.chk.exitCode } })
+    const gatePrompt = buildBlindGatePrompt({ repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, acceptanceCriteria: g.acceptanceCriteria, diff: g.diff, checkCommand: g.chk.command, checkExitCode: g.chk.exitCode, checkOutput: g.chk.output })
+    const builderVendor = vendorOf(g.builderModel) ?? (g.builderRunner === "claude" ? "anthropic" : g.builderRunner === "codex" ? "openai" : null), gateRunner = builderVendor === "anthropic" ? "codex" : "claude"
+    if (g.inline) {
+      const rev = opts.runGateReviewer ? await opts.runGateReviewer({ prompt: gatePrompt, runner: gateRunner, repo: g.repo, ticket: g.ticket, head: g.head }) : { reply: "", reviewerModel: gateRunner === "claude" ? "claude-opus" : "gpt-6.2-sol", thread: `gate-${nowSec}` }
+      const decision = decideGate([{ reply: rev.reply, reviewerModel: rev.reviewerModel ?? null, thread: rev.thread ?? null }], { head: g.head, builderVendor, builderThread: g.builderThread })
+      emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "gate_verdict", actor: "tick", repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, model: rev.reviewerModel ?? null, runner: gateRunner, thread: rev.thread ?? null, data: { verdict: decision.verdict, rejected: decision.rejected } })
+      await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, branch: g.branch, checkout: g.checkout, builderRunner: g.builderRunner, acceptanceCriteria: g.acceptanceCriteria, decisionVerdict: decision.verdict, repairFindings: rev.reply || g.chk.output, bundlePath: g.bundlePath, worktreeForCleanup: g.worktreeForCleanup, emitted, completed, decisionsOpened, notes })
     } else {
-      if (!dryRun) await recordDecisionCard(opts.decisionsPath ?? DEFAULT_DECISIONS_PATH, { target, repo: run.repo, ticket: run.ticket, head: run.head, verdict: decision.verdict, ts: nowMs })
-      emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "decision_opened", actor: "tick", repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, kind: "needs_you", data: { reason: "gate_failed_after_fix" } })
-      emitted.push(releaseLease(target, "tick", "needs_you", nowMs)); decisionsOpened.push(target)
+      const gateModel = pickRunnerModel(repoRoot, gateRunner) ?? (gateRunner === "claude" ? "claude-opus" : "gpt-6.2-sol")
+      if (!dryRun) await makeAcpAdapter({ stateDir, runnerName: gateRunner }).start({ attempt: gateAttempt, kind: "gate", title: `Gate ${target}`, brief: gatePrompt, repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, runner: gateRunner, base: g.base, branch: g.branch, checkout: g.checkout, ...(gateModel ? { modelSelection: { model: gateModel } } : {}) })
+      emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "run_started", actor: "tick", repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, runner: gateRunner, model: gateModel, attempt: gateAttempt, kind: "gate" })
     }
   }
-  if (!dryRun && emitted.length > 0) {
-    emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "tick_ended", actor: "tick", data: { admitted: admitted.length, completed: completed.length, decisions: decisionsOpened.length } })
-    await appendEvents(journalDir, emitted, nowMs)
+  for (const run of opts.completedRuns ?? []) {
+    const { diff, bundlePath } = await (opts.extractDiff ?? defaultExtractDiff)(run), chk = await (opts.runHostCheck ?? defaultHostCheck)(run.worktree, repoRoot)
+    await dispatchGate({ repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, base: run.base ?? "main", branch: `coord/t-${run.ticket}`, checkout: repoCfgMap.get(run.repo)?.checkout ?? run.worktree, builderRunner: run.runner, builderModel: run.model ?? null, builderThread: run.thread ?? null, acceptanceCriteria: run.acceptanceCriteria ?? "", diff, chk, bundlePath, worktreeForCleanup: run.worktree, inline: true })
   }
+  for (const [key, bEv] of state.completedBuilders.entries()) {
+    const repo = bEv.repo, ticket = bEv.ticket, head = bEv.head; if (!repo || ticket == null || !head) continue
+    const target = `${repo}#${ticket}`; if (state.inFlightGates.has(key) || state.merged.has(target) || state.decisions.has(target) || state.unhandledVerdicts.has(key)) continue
+    const bd = isRecord(bEv.data) ? bEv.data : {}, branch = sOpt(bd.branch) ?? `coord/t-${ticket}`, base = sOpt(bd.base) ?? "main"
+    const checkout = sOpt(bd.checkout) ?? repoCfgMap.get(repo)?.checkout ?? (opts.extractDiff && opts.runHostCheck ? "" : resolveRepoCheckout(repo))
+    const builderRunner = sOpt(bEv.runner) ?? sOpt(bd.runner) ?? "claude", builderModel = sOpt(bEv.model) ?? sOpt(bd.model)
+    const { diff, chk } = await extractLiveDiffAndCheck(opts, { repo, ticket, pr: bEv.pr ?? null, head, base, checkout, runner: builderRunner, model: builderModel }, repoRoot)
+    const pr = await ensureOpenPr(gh, repo, ticket, base, branch, bEv.pr ?? null, dryRun)
+    await dispatchGate({ repo, ticket, pr, head, base, branch, checkout, builderRunner, builderModel, builderThread: bEv.thread ?? null, acceptanceCriteria: issueMap.get(target)?.body ?? "", diff, chk, inline: Boolean(opts.runGateReviewer) })
+  }
+  for (const [, vEv] of state.unhandledVerdicts.entries()) {
+    const repo = vEv.repo, ticket = vEv.ticket, head = vEv.head; if (!repo || ticket == null || !head) continue
+    const target = `${repo}#${ticket}`; if (state.merged.has(target) || state.decisions.has(target)) continue
+    const vd = isRecord(vEv.data) ? vEv.data : {}; let bRun: CoordEvent | undefined
+    for (const r of state.runs.values()) if (r.repo === repo && r.ticket === ticket && (r.kind === "build" || r.kind === "fix") && (!bRun || r.head === head || (!bRun.head && r.ts >= bRun.ts))) bRun = r
+    const bd = isRecord(bRun?.data) ? bRun.data : {}, builderRunner = sOpt(bRun?.runner) ?? sOpt(bd.runner) ?? "claude"
+    const builderVendor = sOpt(vd.builderVendor) ?? vendorOf(bRun?.model ?? sOpt(bd.model)) ?? (builderRunner === "claude" ? "anthropic" : builderRunner === "codex" ? "openai" : null)
+    const reviewerModel = sOpt(vEv.model) ?? sOpt(vd.reviewerModel), reply = typeof vd.reply === "string" ? vd.reply : undefined
+    const decision = decideGate([{ ...(reply !== undefined ? { reply } : {}), ...(sOpt(vd.verdict) ? { verdict: sOpt(vd.verdict)! } : {}), reviewerModel, thread: vEv.thread ?? null }], { head, builderVendor, builderThread: bRun?.thread ?? null })
+    const branch = sOpt(vd.branch) ?? sOpt(bd.branch) ?? `coord/t-${ticket}`, checkout = sOpt(vd.checkout) ?? sOpt(bd.checkout) ?? repoCfgMap.get(repo)?.checkout ?? ""
+    await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo, ticket, pr: vEv.pr ?? bRun?.pr ?? null, head, branch, checkout, builderRunner, acceptanceCriteria: issueMap.get(target)?.body ?? "", decisionVerdict: decision.verdict, repairFindings: reply ?? sOpt(vd.reason) ?? decision.verdict, emitted, completed, decisionsOpened, notes })
+  }
+  if (!dryRun && emitted.length > 0) { emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "tick_ended", actor: "tick", data: { admitted: admitted.length, completed: completed.length, decisions: decisionsOpened.length } }); await appendEvents(journalDir, emitted, nowMs) }
   return { ok: true, dryRun, nowMs, headroomOk: headroom.ok, expired: expiredEvents.length, admitted, completed, emitted, decisionsOpened, notes }
 }
 
