@@ -25,6 +25,7 @@ export interface IsolatedCommandOptions {
 }
 export interface BundleInCommandOptions { readonly worktree: string; readonly branch?: string; readonly wrapperPath?: string }
 export interface BundleOutCommandOptions { readonly worktree: string; readonly base: string; readonly wrapperPath?: string }
+export interface PruneWorktreeCommandOptions { readonly worktree: string; readonly wrapperPath?: string }
 export interface ProbeResult { readonly name: string; readonly status: "PASS" | "FAIL" | "VACUOUS"; readonly detail: string }
 export interface IsolationProbeReport { readonly status: "PASS" | "FAIL" | "SKIP"; readonly vacuous: number; readonly probes: Array<ProbeResult> }
 export interface DirModeStatus { readonly path: string; readonly mode: string | null; readonly ok: boolean }
@@ -115,6 +116,12 @@ export function buildBundleInCommand(opts: BundleInCommandOptions): Array<string
 export function buildBundleOutCommand(opts: BundleOutCommandOptions): Array<string> {
   if (!opts.worktree || !opts.base) throw new Error("Bundle-out worktree and base must not be empty")
   return [...sudoPrefix(opts.wrapperPath), "--bundle-out", opts.base, "--worktree", opts.worktree]
+}
+
+/** Build argv to remove a finished `agent-builder` worktree via `--prune-worktree`. */
+export function buildPruneWorktreeCommand(opts: PruneWorktreeCommandOptions): Array<string> {
+  if (!opts.worktree) throw new Error("Prune worktree path must not be empty")
+  return [...sudoPrefix(opts.wrapperPath), "--prune-worktree", "--worktree", opts.worktree]
 }
 
 /** Build argv to terminate an `agent-builder` process via `--kill`. */

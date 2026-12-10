@@ -5,6 +5,7 @@ import path from "node:path"
 import { Schema } from "effect"
 import { ACPSupervisor, makeAcpAdapter, type AcpJob, type AcpRunnerSpec } from "../src/acp"
 import {
+  cleanupAcpWorktree,
   deliverAcpWorktree,
   prepareAcpWorktree,
   resolveRepoCheckout,
@@ -109,6 +110,11 @@ function makeFakeSandboxDeps(opts: {
         stdout: new Uint8Array(res.stdout),
         stderr: new TextDecoder().decode(res.stderr)
       }
+    }
+    if (argv[0] === "sudo" && argv.includes("--prune-worktree")) {
+      const wt = argv[argv.indexOf("--worktree") + 1]!
+      rmSync(wt, { recursive: true, force: true })
+      return { rc: 0, stdout: new Uint8Array(), stderr: "" }
     }
     if (argv[0] === "gh") {
       ghCalls.push(argv)
@@ -448,6 +454,7 @@ for raw in sys.stdin:
       claude: { command: [agentPath], mode: "bypassPermissions", enabled: true }
     }
     const adapter = makeAcpAdapter({ stateDir, inboxDir })
+    const cleanedPaths: Array<string> = []
     const sup = new ACPSupervisor({
       stateDir,
       inboxDir,
@@ -456,7 +463,11 @@ for raw in sys.stdin:
       registry,
       workspaceHooks: {
         prepare: (job) => prepareAcpWorktree(job, deps),
-        deliver: (meta, ev) => deliverAcpWorktree(meta, ev, deps)
+        deliver: (meta, ev) => deliverAcpWorktree(meta, ev, deps),
+        cleanup: async (worktree) => {
+          cleanedPaths.push(worktree)
+          return cleanupAcpWorktree(worktree, deps)
+        }
       }
     })
     activeSupervisors.push(sup)
@@ -498,5 +509,10 @@ for raw in sys.stdin:
     expect(opened.pr).toBe(42)
     const slug = sanitizeAttemptSlug("ticket:shyamsivakumar/demo#15:a1")
     expect(runGit(bare, ["rev-parse", `refs/heads/acp/${slug}`])).toBe(String(opened.head))
+    expect(cleanedPaths).toHaveLength(1)
+    expect(existsSync(cleanedPaths[0]!)).toBe(false)
+
+    // cleanupAcpWorktree returns false without throwing for out-of-root paths
+    expect(await cleanupAcpWorktree("/tmp/not-a-worktree", deps)).toBe(false)
   })
 })

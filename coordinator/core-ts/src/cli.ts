@@ -5,7 +5,7 @@ import path from "node:path"
 import { gunzipSync } from "node:zlib"
 import { Cause, Effect, Exit } from "effect"
 import { loadAcpRegistry, serveAcpSupervisor } from "./acp"
-import { deliverAcpWorktree, prepareAcpWorktree } from "./acp_delivery"
+import { cleanupAcpWorktree, deliverAcpWorktree, prepareAcpWorktree } from "./acp_delivery"
 import * as ask from "./ask"
 import { evaluateSessions } from "./behavioral"
 import { discardCheckpoint, listCheckpoints, pauseAndCheckpoint, resumeFromCheckpoint, type CaptureMode, type PausedBy } from "./checkpoint"
@@ -382,7 +382,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       try {
         const res = yield* Effect.promise(() => serveAcpSupervisor({
           stateDir: f.stateDir, logDir: f.logDir, journalPath: f.journalDir, configPath: f.configPath ?? path.join(resolveRepoRoot(), "coordinator", "config", "acp_runners.json"),
-          pollIntervalMs: pPoll.value, workspaceHooks: { prepare: prepareAcpWorktree, deliver: deliverAcpWorktree },
+          pollIntervalMs: pPoll.value, workspaceHooks: { prepare: prepareAcpWorktree, deliver: deliverAcpWorktree, cleanup: cleanupAcpWorktree },
           isolateCommand: (argv, cwd, job) => {
             const isGate = isGateKind(job?.kind, job?.taskType ?? job?.task_type)
             const scratch = path.join("/Users/agent-builder/scratch", job?.attempt ? job.attempt.replace(/[^A-Za-z0-9_.-]/g, "_") : "default")

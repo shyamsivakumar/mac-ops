@@ -50,6 +50,7 @@ export interface AcpRunnerOptions {
 export interface AcpWorkspaceHooks {
   readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>
   readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: JournalEvent) => Promise<AcpDeliveryResult>
+  readonly cleanup?: (worktree: string) => Promise<void | boolean>
 }
 export interface AcpSupervisorOptions extends AcpRunnerOptions {
   readonly statePath?: string; readonly stateDir?: string; readonly inboxDir?: string
@@ -614,22 +615,26 @@ export class ACPSupervisor {
     const rows: Array<JournalEvent> = []
     for (const ev of ended) {
       const data = isRecord(ev.data) ? ev.data : {}, sid = sOpt(data.session) ?? sOpt(ev.thread), rec = sid ? this.records.get(sid) : undefined
-      if (this.workspaceHooks?.deliver && rec?.base_sha && rec.checkout && rec.cwd) {
-        const meta: AcpDeliveryMeta = {
-          sessionId: rec.session_id, runner: rec.runner, attempt: rec.attempt, kind: rec.kind, repo: rec.repo,
-          ticket: rec.ticket, pr: rec.pr, head: rec.head, model: rec.model, title: rec.title, worktree: rec.cwd,
-          checkout: rec.checkout, baseSha: rec.base_sha, baseBranch: rec.base_branch ?? "main",
-          targetBranch: rec.target_branch ?? `acp/${rec.session_id}`, allowedPaths: rec.allowed_paths ?? null,
-          uiVisual: Boolean(rec.ui_visual), isGate: Boolean(rec.is_gate)
-        }
-        try {
-          const delivered = await this.workspaceHooks.deliver(meta, ev)
-          rows.push(await this.appendValidatedEvent(delivered.event))
-          for (const extraEv of delivered.extraEvents) rows.push(await this.appendValidatedEvent(extraEv))
-        } catch (err) {
-          rows.push(await this.appendValidatedEvent(supervisorFailEvent(rec.session_id, rec as unknown as UnknownRecord, `delivery_error:${errMsg(err)}`)))
-        }
-      } else rows.push(await this.appendValidatedEvent(ev))
+      try {
+        if (this.workspaceHooks?.deliver && rec?.base_sha && rec.checkout && rec.cwd) {
+          const meta: AcpDeliveryMeta = {
+            sessionId: rec.session_id, runner: rec.runner, attempt: rec.attempt, kind: rec.kind, repo: rec.repo,
+            ticket: rec.ticket, pr: rec.pr, head: rec.head, model: rec.model, title: rec.title, worktree: rec.cwd,
+            checkout: rec.checkout, baseSha: rec.base_sha, baseBranch: rec.base_branch ?? "main",
+            targetBranch: rec.target_branch ?? `acp/${rec.session_id}`, allowedPaths: rec.allowed_paths ?? null,
+            uiVisual: Boolean(rec.ui_visual), isGate: Boolean(rec.is_gate)
+          }
+          try {
+            const delivered = await this.workspaceHooks.deliver(meta, ev)
+            rows.push(await this.appendValidatedEvent(delivered.event))
+            for (const extraEv of delivered.extraEvents) rows.push(await this.appendValidatedEvent(extraEv))
+          } catch (err) {
+            rows.push(await this.appendValidatedEvent(supervisorFailEvent(rec.session_id, rec as unknown as UnknownRecord, `delivery_error:${errMsg(err)}`)))
+          }
+        } else rows.push(await this.appendValidatedEvent(ev))
+      } finally {
+        if (this.workspaceHooks?.cleanup && rec?.cwd) await this.workspaceHooks.cleanup(rec.cwd).catch(() => {})
+      }
       if (sid) this.records.delete(sid)
     }
     this.saveState()
@@ -641,6 +646,8 @@ export class ACPSupervisor {
     for (const [sid, meta] of Object.entries(this.loadState())) {
       if (this.runner.hasLiveSession(sid)) continue
       if (isPidAlive(meta.pid)) await killProcessOrGroup(meta.pid, undefined, this.killPid, Boolean(this.killPid))
+      const staleCwd = sOpt(meta.cwd)
+      if (this.workspaceHooks?.cleanup && staleCwd) await this.workspaceHooks.cleanup(staleCwd).catch(() => {})
       appended.push(await this.appendValidatedEvent(supervisorFailEvent(sid, meta, "supervisor_restarted")))
       failed.push(sid)
     }
