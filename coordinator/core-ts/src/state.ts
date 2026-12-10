@@ -166,7 +166,7 @@ function applyEvent(m: MutableState, ev: CoordEvent, hist: Set<string>): void {
     if (key) setTicket(m, key, { kind: "needs_you", reason: sOpt(d.reason) ?? "decision_opened", head: ev.head ?? (prev && "head" in prev ? prev.head : null), pr: ev.pr ?? (prev && "pr" in prev ? prev.pr : null), attempts: prevAttempts })
   } else if (ev.event === "decision_answered") {
     m.decisions.delete(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey)
-    if (key && prev?.kind === "needs_you") setTicket(m, key, { kind: "idle", attempts: prev.attempts, lastFailedAt: null, lastReason: "decision_answered" })
+    if (key && prev?.kind === "needs_you") setTicket(m, key, { kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "decision_answered" })
   } else if (ev.event === "watchdog_rollback" && key && prev?.kind === "running") {
     setTicket(m, key, { kind: "idle", attempts: prev.attempts, lastFailedAt: tsMs, lastReason: sOpt(d.reason) ?? "watchdog_rollback" })
   } else if (ev.event === "selfheal_ticket_opened" && key && !prev) setTicket(m, key, { kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "selfheal_ticket_opened" })
@@ -189,7 +189,7 @@ export function checkInvariants(state: FoldedState, opts?: { readonly nowMs?: nu
   }
   for (const [tk, t] of state.tickets) {
     if (t.kind === "running" && !state.leases.has(t.lease.target)) violations.push({ key: `lease_missing:${tk}`, detail: `running ticket missing lease ${t.lease.target}` })
-    if ("attempts" in t && t.attempts > maxAttempts) violations.push({ key: `max_attempts_exceeded:${tk}`, detail: `attempts ${t.attempts} > ${maxAttempts}` })
+    if (t.kind !== "needs_you" && "attempts" in t && t.attempts > maxAttempts) violations.push({ key: `max_attempts_exceeded:${tk}`, detail: `attempts ${t.attempts} > ${maxAttempts}` })
   }
   for (const e of state.mergeGateAudit) if (e.hasGateMeta && ((e.verdict && e.verdict !== "PASS") || !e.builderVendor || !e.gateVendor || e.builderVendor === e.gateVendor)) violations.push({ key: `same_vendor_merge:${e.target}`, detail: `builder=${e.builderVendor ?? "none"} gate=${e.gateVendor ?? "none"} verdict=${e.verdict ?? "none"}` })
   if (opts?.expectedBinarySha !== undefined && opts?.actualBinarySha !== undefined && opts.expectedBinarySha !== opts.actualBinarySha) violations.push({ key: "binary_sha_mismatch", detail: `expected=${opts.expectedBinarySha ?? "none"} actual=${opts.actualBinarySha ?? "none"}` })

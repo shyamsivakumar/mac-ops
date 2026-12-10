@@ -352,8 +352,10 @@ export async function computeCheckCacheKey(worktree: string, repoRoot?: string, 
       const raw = await readFile(path.join(rr, rel)).catch(() => null); if (raw) lockfiles[`repoRoot:${rel}`] = sha256Hex(raw)
     }
   }
-  const findingRulesRaw = (await readFile(path.join(wt, "scripts", "finding_rules.json")).catch(() => null))
-    ?? (rr && rr !== wt ? await readFile(path.join(rr, "scripts", "finding_rules.json")).catch(() => null) : null)
+  const findingRulesRaw = !checkShRaw
+    ? ((await readFile(path.join(wt, "scripts", "finding_rules.json")).catch(() => null))
+      ?? (rr && rr !== wt ? await readFile(path.join(rr, "scripts", "finding_rules.json")).catch(() => null) : null))
+    : null
   const findingRulesSha = findingRulesRaw ? sha256Hex(findingRulesRaw) : null
   const manifestHash = sha256Hex(JSON.stringify(BASE_CHECK_MANIFEST))
   let coordBinarySha = sOpt(opts?.coordBinarySha)

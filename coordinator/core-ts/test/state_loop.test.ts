@@ -1274,12 +1274,16 @@ describe("property, monoid, truncation, fuzz, and invariant tests", () => {
     expect(inv1Orphan.ok).toBe(false)
     expect(inv1Orphan.violations.some((v) => v.key === "lease_not_running:o/r#9")).toBe(true)
 
-    // Inv 2: max attempts
+    // Inv 2: max attempts (contained once escalated to needs_you, reset on decision_answered)
     const failEv = (n: number): CoordEvent => ({ v: 2, ts: t0 + n * 1000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 2, runner: "claude", attempt: `a${n}`, kind: "build", data: { outcome: "failed" } })
     expect(checkInvariants(foldState([failEv(1), failEv(2), failEv(3)])).ok).toBe(true)
     const inv2 = checkInvariants(foldState([failEv(1), failEv(2), failEv(3), failEv(4)]))
     expect(inv2.ok).toBe(false)
     expect(inv2.violations.some((v) => v.key === "max_attempts_exceeded:o/r#2")).toBe(true)
+    const escalated = foldState([failEv(1), failEv(2), failEv(3), failEv(4), { v: 2, ts: t0 + 5000, event: "decision_opened", repo: "o/r", ticket: 2, data: { id: "o/r#2", reason: "max_attempts_reached" } }])
+    expect(checkInvariants(escalated).ok).toBe(true)
+    const reset = foldFrom(escalated, [{ v: 2, ts: t0 + 6000, event: "decision_answered", repo: "o/r", ticket: 2, data: { id: "o/r#2" } }])
+    expect(reset.tickets.get("o/r#2")).toEqual({ kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "decision_answered" })
 
     // Inv 3: cross-vendor merge passes, same-vendor merge fails, legacy pr_merged without gate meta passes
     const crossEvs: CoordEvent[] = [

@@ -85,7 +85,7 @@ export function scoreWindow(
   for (const ev of ordered) {
     const repo = ev.repo ?? "", d = isRecord(ev.data) ? ev.data : {}
     if (repo && ev.pr != null && ev.ticket != null) prToTicket.set(`${repo}#${ev.pr}`, ev.ticket)
-    if (repo && ev.ticket != null && ev.event === "run_started") {
+    if (repo && ev.ticket != null && (ev.event === "run_started" || ev.event === "attempt_started")) {
       const tk = `${repo}#${ev.ticket}`
       if (!firstRunStarted.has(tk)) firstRunStarted.set(tk, ev.ts)
       if (ev.kind === "build" || !ev.kind) buildAttempts.set(tk, (buildAttempts.get(tk) ?? 0) + 1)
@@ -102,7 +102,7 @@ export function scoreWindow(
       const r = repo || "unknown"
       addDefect({ repo: r, pr: ev.pr ?? null, head: ev.head ?? null, ts: ev.ts, kind: "revert", ref: ev.head ?? (ev.pr != null ? `${r}#${ev.pr}` : `reverted:${ev.ts}`) })
     }
-    if ((ev.event === "run_started" && (ev.kind === "build" || !ev.kind)) || ev.event === "lease_acquired") {
+    if ((ev.event === "run_started" && (ev.kind === "build" || !ev.kind)) || ev.event === "lease_acquired" || ev.event === "claim" || ev.event === "ticket_opened") {
       admittedTickets.add(repo && ev.ticket != null ? `${repo}#${ev.ticket}` : sOpt(d.target) ?? `${repo || "unknown"}#${ev.pr ?? ev.ts}`)
     }
     if (ev.event === "pr_merged" || ev.event === "merged" || ev.event === "merged_outside_lane") {
@@ -110,13 +110,16 @@ export function scoreWindow(
       if (!mergedKeys.has(mk)) {
         mergedKeys.add(mk)
         const tkNum = ev.ticket ?? (repo && ev.pr != null ? prToTicket.get(`${repo}#${ev.pr}`) : undefined), tKey = repo && tkNum != null ? `${repo}#${tkNum}` : null
-        if (!(tKey && decisionTickets.has(tKey)) && !(repo && ev.pr != null && decisionPrs.has(`${repo}#${ev.pr}`))) zeroTouchMerges += 1
+        if (ev.actor !== "backfill") {
+          admittedTickets.add(tKey ?? mk)
+          if (!(tKey && decisionTickets.has(tKey)) && !(repo && ev.pr != null && decisionPrs.has(`${repo}#${ev.pr}`))) zeroTouchMerges += 1
+        }
         if (tKey) {
           const st = firstRunStarted.get(tKey), att = buildAttempts.get(tKey) ?? 0
           if (st !== undefined && ev.ts >= st) wallS.push((ev.ts - st) / 1000)
           if (att > 0) attempts.push(att)
         }
-        if (ev.event === "pr_merged" && repo && ev.pr != null) windowMergedPrs.set(`${repo}#${ev.pr}`, { repo, pr: ev.pr, outcome: "merged" })
+        if ((ev.event === "pr_merged" || ev.event === "merged") && repo && ev.pr != null) windowMergedPrs.set(`${repo}#${ev.pr}`, { repo, pr: ev.pr, outcome: "merged" })
       }
     }
   }

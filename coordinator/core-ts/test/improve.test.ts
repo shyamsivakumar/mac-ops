@@ -270,4 +270,21 @@ describe("CLI smoke tests via runCli", () => {
     expect(acpJournal.stderr).toContain("Invalid --poll-interval")
     expect(acpJournal.stderr).not.toContain("--journal")
   })
+
+  test("v1 merged + gate_verdict calibration and backfill-safe zero_touch rate <= 1", () => {
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0)
+    const v1Events: CoordEvent[] = [
+      { v: 1, ts: now - 5_000_000, event: "attempt_started", repo: "o/r", ticket: 1, kind: "build" },
+      { v: 1, ts: now - 4_000_000, event: "gate_verdict", repo: "o/r", ticket: 1, pr: 11, model: "claude-opus", data: { verdict: "PASS" } },
+      { v: 1, ts: now - 3_000_000, event: "merged", actor: "merge_watch", repo: "o/r", ticket: 1, pr: 11 },
+      { v: 1, ts: now - 2_000_000, event: "merged", actor: "backfill", repo: "o/r", pr: 12 },
+    ]
+    const sc = scoreWindow(v1Events, { since: "14d", nowMs: now })
+    expect(sc.gate_calibration.labeled).toBe(1)
+    expect(sc.gate_calibration.agree).toBe(1)
+    expect(sc.zero_touch.zero_touch_merges).toBe(1)
+    expect(sc.zero_touch.admitted_tickets).toBe(1)
+    expect(sc.zero_touch.rate).toBe(1)
+    expect(sc.effort.median_attempts_per_merge).toBe(1)
+  })
 })
