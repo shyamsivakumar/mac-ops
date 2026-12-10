@@ -27,16 +27,16 @@ export interface IsolationProbeReport { readonly status: "PASS" | "FAIL" | "SKIP
 export interface HostIsolationStatus { readonly ready: boolean; readonly userExists: boolean; readonly nonAdmin: boolean; readonly dirsLocked700: Array<{ readonly path: string; readonly mode: string | null; readonly ok: boolean }>; readonly wrapperInstalled: boolean; readonly sudoersInstalled: boolean }
 export interface AcpRunnerSpec { readonly command: string | ReadonlyArray<string>; readonly args?: ReadonlyArray<string>; readonly env?: Readonly<Record<string, string>>; readonly mode?: string; readonly default_model?: string; readonly auth?: string; readonly enabled?: boolean; readonly manifest?: UnknownRecord }
 export interface AcpJob { readonly attempt: string; readonly kind: string; readonly title: string; readonly brief: string; readonly runner?: string; readonly repo?: string | null; readonly ticket?: number | null; readonly pr?: number | null; readonly head?: string | null; readonly modelSelection?: UnknownRecord | null; readonly taskType?: string | null; readonly cwd?: string | null; readonly base?: string | null; readonly branch?: string | null; readonly checkout?: string | null; readonly allowedPaths?: ReadonlyArray<string> | null; readonly uiVisual?: boolean; readonly checkpointBundlePath?: string | null; readonly serviceEnv?: Readonly<Record<string, string>> | null }
-export interface PreparedAcpWorktree { readonly worktree: string; readonly checkout: string; readonly baseSha: string; readonly baseBranch: string; readonly targetBranch: string; readonly isGate: boolean; readonly promptSuffix: string }
+export interface PreparedAcpWorktree { readonly worktree: string; readonly checkout: string; readonly baseSha: string; readonly bundleBaseSha?: string; readonly baseBranch: string; readonly targetBranch: string; readonly isGate: boolean; readonly promptSuffix: string }
 export interface AcpSessionStatus { readonly sessionId: string; readonly status: string; readonly active: boolean; readonly settled: boolean; readonly title: string; readonly updatedAt: number; readonly runner: string; readonly outcome: string | null; readonly head: string | null; readonly final: string | null; readonly isLive: boolean }
-export interface AcpDeliveryMeta { readonly sessionId: string; readonly runner: string; readonly attempt: string | null; readonly kind: string | null; readonly repo: string | null; readonly ticket: number | null; readonly pr: number | null; readonly head: string | null; readonly model: string | null; readonly title: string | null; readonly worktree: string; readonly checkout: string; readonly baseSha: string; readonly baseBranch: string; readonly targetBranch: string; readonly allowedPaths?: ReadonlyArray<string> | null; readonly uiVisual?: boolean; readonly isGate: boolean }
+export interface AcpDeliveryMeta { readonly sessionId: string; readonly runner: string; readonly attempt: string | null; readonly kind: string | null; readonly repo: string | null; readonly ticket: number | null; readonly pr: number | null; readonly head: string | null; readonly model: string | null; readonly title: string | null; readonly worktree: string; readonly checkout: string; readonly baseSha: string; readonly bundleBaseSha?: string; readonly baseBranch: string; readonly targetBranch: string; readonly allowedPaths?: ReadonlyArray<string> | null; readonly uiVisual?: boolean; readonly isGate: boolean }
 export interface AcpDeliveryDeps {
   readonly runCmd?: (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => Promise<{ readonly rc: number; readonly stdout: string; readonly stderr: string }>
   readonly runCmdBytes?: (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => Promise<{ readonly rc: number; readonly stdout: Uint8Array; readonly stderr: string }>
   readonly wrapperPath?: string; readonly worktreesRoot?: string; readonly home?: string; readonly tmpDir?: string
 }
 export interface AcpSupervisorServeOptions {
-  readonly stateDir?: string; readonly statePath?: string; readonly inboxDir?: string; readonly logDir?: string; readonly journalDir?: string; readonly configPath?: string; readonly registry?: Readonly<Record<string, AcpRunnerSpec>>; readonly timeoutMs?: number; readonly runTimeoutMs?: number; readonly pollIntervalMs?: number; readonly signal?: AbortSignal; readonly onPoll?: (events: Array<CoordEvent>) => void; readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>; readonly killPid?: (pid: number) => Promise<void>
+  readonly stateDir?: string; readonly statePath?: string; readonly inboxDir?: string; readonly logDir?: string; readonly journalDir?: string; readonly configPath?: string; readonly registry?: Readonly<Record<string, AcpRunnerSpec>>; readonly timeoutMs?: number; readonly runTimeoutMs?: number; readonly pollIntervalMs?: number; readonly wakeDebounceMs?: number; readonly signal?: AbortSignal; readonly onPoll?: (events: Array<CoordEvent>) => void; readonly onWake?: (events: ReadonlyArray<CoordEvent>) => void; readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>; readonly killPid?: (pid: number) => Promise<void>
   readonly workspaceHooks?: { readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>; readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: CoordEvent) => Promise<{ readonly event: CoordEvent; readonly extraEvents: Array<CoordEvent> }>; readonly cleanup?: (worktree: string) => Promise<void | boolean> }
 }
 
@@ -189,7 +189,10 @@ export function resolveRepoCheckout(repo: string, explicitCheckout?: string | nu
 }
 
 const sanitizeBranch = (raw: string, fb: string) => { const c = raw.trim().replace(/^refs\/heads\//, ""); return c && !c.startsWith("-") && !c.startsWith("/") && !c.endsWith("/") && !c.includes("..") && !c.includes("//") && SAFE_BRANCH_RE.test(c) ? c : fb }
-const isGateJob = (kind?: string | null, tt?: string | null) => ["gate", "review", "prereview", "vote"].includes((sOpt(kind) ?? "").toLowerCase()) || (sOpt(tt) ?? "").toLowerCase() === "review"
+export const isGateJob = (kind?: string | null, tt?: string | null) => ["gate", "review", "prereview", "vote"].includes((sOpt(kind) ?? "").toLowerCase()) || (sOpt(tt) ?? "").toLowerCase() === "review"
+const isWakeEvent = (ev: CoordEvent) => ev.event === "run_ended" || ev.event === "gate_verdict"
+const buildSnapshotCommitPayload = (treeSha: string, baseSha: string): Uint8Array =>
+  new TextEncoder().encode(`tree ${treeSha}\nauthor coord <coord@local> 0 +0000\ncommitter coord <coord@local> 0 +0000\n\ncoord base ${baseSha}\n`)
 const defRun = async (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => { const r = await execCmd(argv, { cwd: opts?.cwd, stdin: opts?.stdinBytes }); return { rc: r.code, stdout: r.stdout, stderr: r.stderr } }
 const defRunBytes = async (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => { const r = await execCmdBytes(argv, { cwd: opts?.cwd, stdin: opts?.stdinBytes }); return { rc: r.code, stdout: r.stdout, stderr: r.stderr } }
 
@@ -199,29 +202,50 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
   const worktreesRoot = deps?.worktreesRoot ?? DEFAULT_WORKTREE_ROOT, wp = deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH, checkout = resolveRepoCheckout(repo, sOpt(job.checkout), home)
   const slug = `${(job.attempt || "acp").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "acp"}-${sha256Hex(job.attempt || "acp").slice(0, 8)}`
   const worktree = validateWorktreePath(path.join(worktreesRoot, slug), worktreesRoot), kind = (sOpt(job.kind) ?? "build").toLowerCase(), isGate = isGateJob(kind, job.taskType)
+  const baseBranch = sanitizeBranch((sOpt(job.base) ?? "main").replace(/^origin\//, ""), "main"), targetBranch = sanitizeBranch(sOpt(job.branch) ?? (job.pr && job.pr > 0 ? `acp/pr-${job.pr}` : `acp/${slug}`), `acp/${slug}`)
+  if (isGate) {
+    const explicitHead = sOpt(job.head)
+    let startSha: string | null = explicitHead && HEAD_RE.test(explicitHead) ? explicitHead : null
+    if (!startSha) {
+      for (const ref of [...(explicitHead ? [explicitHead] : []), `origin/${targetBranch}`, `origin/${baseBranch}`, baseBranch, "HEAD"]) {
+        const r = await runCmd(["git", "-C", checkout, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`])
+        if (r.rc === 0 && r.stdout.trim()) { startSha = r.stdout.trim(); break }
+      }
+    }
+    if (!startSha) throw new Error(`Unable to resolve base commit for ${repo}`)
+    const promptSuffix = job.brief.includes("VERDICT:") ? "\n\nSandbox: read-only checkout." : `\n\nSandbox gate: read-only checkout. Emit CHECK: PASS|FAIL ${startSha}, a \`\`\`json verdict/findings block, and final line VERDICT: PASS or VERDICT: FAIL.`
+    return { worktree, checkout, baseSha: startSha, baseBranch, targetBranch, isGate: true, promptSuffix }
+  }
   const hasOrigin = (await runCmd(["git", "-C", checkout, "remote", "get-url", "origin"])).stdout.trim().length > 0
   if (hasOrigin) {
     const f = await runCmd(["git", "-C", checkout, "fetch", "--prune", "origin"]); if (f.rc !== 0) throw new Error(`git fetch origin failed: ${f.stderr.trim() || f.rc}`)
-    if ((isGate || kind === "fix") && job.pr && job.pr > 0) await runCmd(["git", "-C", checkout, "fetch", "origin", `pull/${job.pr}/head`])
+    if (kind === "fix" && job.pr && job.pr > 0) await runCmd(["git", "-C", checkout, "fetch", "origin", `pull/${job.pr}/head`])
   }
-  const baseBranch = sanitizeBranch((sOpt(job.base) ?? "main").replace(/^origin\//, ""), "main"), targetBranch = sanitizeBranch(sOpt(job.branch) ?? (job.pr && job.pr > 0 ? `acp/pr-${job.pr}` : `acp/${slug}`), `acp/${slug}`)
-  const cands = isGate || kind === "fix" ? [...(sOpt(job.head) ? [sOpt(job.head)!] : []), ...(job.pr ? ["FETCH_HEAD"] : []), ...(hasOrigin ? [`origin/${targetBranch}`, `origin/${baseBranch}`] : []), baseBranch, "HEAD"] : [...(hasOrigin ? [`origin/${baseBranch}`] : []), baseBranch, "HEAD"]
+  const cands = kind === "fix" ? [...(sOpt(job.head) ? [sOpt(job.head)!] : []), ...(job.pr ? ["FETCH_HEAD"] : []), ...(hasOrigin ? [`origin/${targetBranch}`, `origin/${baseBranch}`] : []), baseBranch, "HEAD"] : [...(hasOrigin ? [`origin/${baseBranch}`] : []), baseBranch, "HEAD"]
   let startSha: string | null = null
   for (const ref of cands) { const r = await runCmd(["git", "-C", checkout, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`]); if (r.rc === 0) { startSha = r.stdout.trim(); break } }
   if (!startSha) throw new Error(`Unable to resolve base commit for ${repo}`)
   const nonce = randomBytes(6).toString("hex"), ephBranch = `coord-in-${nonce}`, ephRef = `refs/heads/${ephBranch}`, bundlePath = path.join(tmpDir, `coord-in-${nonce}.bundle`)
   const cp = sOpt(job.checkpointBundlePath) ? path.resolve(expandHome(sOpt(job.checkpointBundlePath)!, home)) : null
+  let bundleBaseSha = startSha
   if (cp) { if ((await runCmd(["git", "-C", checkout, "fetch", cp, `HEAD:${ephRef}`])).rc !== 0) throw new Error("Checkpoint fetch failed") }
-  else if ((await runCmd(["git", "-C", checkout, "update-ref", ephRef, startSha])).rc !== 0) throw new Error("update-ref failed")
+  else {
+    const treeRes = await runCmd(["git", "-C", checkout, "rev-parse", "--verify", "--quiet", `${startSha}^{tree}`])
+    const treeSha = treeRes.rc === 0 ? treeRes.stdout.trim() : ""
+    if (!HEAD_RE.test(treeSha)) throw new Error(`Unable to resolve tree for ${startSha}`)
+    const snapRes = await runCmd(["git", "-C", checkout, "hash-object", "-t", "commit", "-w", "--stdin"], { stdinBytes: buildSnapshotCommitPayload(treeSha, startSha) })
+    if (snapRes.rc !== 0) throw new Error(`Snapshot commit creation failed: ${snapRes.stderr.trim() || snapRes.rc}`)
+    const snapSha = snapRes.stdout.trim()
+    if (HEAD_RE.test(snapSha)) bundleBaseSha = snapSha
+    if ((await runCmd(["git", "-C", checkout, "update-ref", ephRef, bundleBaseSha])).rc !== 0) throw new Error("update-ref failed")
+  }
   try {
     const b = await runCmd(["git", "-C", checkout, "bundle", "create", bundlePath, ephRef]); if (b.rc !== 0) throw new Error(`bundle create failed: ${b.stderr}`)
     const i = await runCmd(buildBundleInCommand({ worktree, branch: ephBranch, wrapperPath: wp }), { cwd: "/", stdinBytes: await readFile(bundlePath) })
     if (i.rc !== 0) throw new Error(`bundle-in failed (${i.rc}): ${i.stderr.trim() || i.stdout.trim()}`)
   } finally { await runCmd(["git", "-C", checkout, "update-ref", "-d", ephRef]).catch(() => {}); await rm(bundlePath, { force: true }).catch(() => {}) }
-  const promptSuffix = isGate
-    ? (job.brief.includes("VERDICT:") ? "\n\nSandbox: read-only checkout." : `\n\nSandbox gate: read-only checkout. Emit CHECK: PASS|FAIL ${startSha}, a \`\`\`json verdict/findings block, and final line VERDICT: PASS or VERDICT: FAIL.`)
-    : (job.brief.includes("Do not call gh") ? "" : "\n\nSandbox delivery: commit changes locally with a clean working tree. Do not push or run gh.")
-  return { worktree, checkout, baseSha: startSha, baseBranch, targetBranch, isGate, promptSuffix }
+  const promptSuffix = job.brief.includes("Do not call gh") ? "" : "\n\nSandbox delivery: commit changes locally with a clean working tree. Do not push or run gh."
+  return { worktree, checkout, baseSha: startSha, bundleBaseSha, baseBranch, targetBranch, isGate: false, promptSuffix }
 }
 
 const mkEv = (meta: AcpDeliveryMeta, event: string, data: UnknownRecord, over?: { readonly head?: string | null; readonly kind?: string | null }): CoordEvent => ({
@@ -240,7 +264,8 @@ export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: Coor
     return { event: endedEvent, extraEvents: [mkEv(meta, "gate_verdict", payload, { head, kind: "gate" })] }
   }
   const runCmd = deps?.runCmd ?? defRun, runCmdBytes = deps?.runCmdBytes ?? defRunBytes, tmpDir = deps?.tmpDir ?? os.tmpdir(), wp = deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH
-  const outRes = await runCmdBytes(buildBundleOutCommand({ worktree: meta.worktree, base: meta.baseSha, wrapperPath: wp }), { cwd: "/" })
+  const bundleBase = meta.bundleBaseSha ?? meta.baseSha, isShallowSnap = Boolean(meta.bundleBaseSha && meta.bundleBaseSha !== meta.baseSha)
+  const outRes = await runCmdBytes(buildBundleOutCommand({ worktree: meta.worktree, base: bundleBase, wrapperPath: wp }), { cwd: "/" })
   if (outRes.rc !== 0 || outRes.stdout.byteLength === 0) {
     const finalText = typeof data.final === "string" ? data.final : ""
     const blockedMatch = /^[ \t]*BLOCKED_ENV:[ \t]*(.+)$/m.exec(finalText)
@@ -260,7 +285,19 @@ export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: Coor
     return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "staging_worktree_failed" } }, extraEvents: [] }
   }
   try {
-    const f = await runCmd(["git", "-C", stagingDir, "fetch", bundlePath, `HEAD:refs/heads/${outBranch}`]), co = f.rc === 0 ? await runCmd(["git", "-C", stagingDir, "checkout", outBranch]) : f
+    if (isShallowSnap && (await runCmd(["git", "-C", stagingDir, "cat-file", "-e", `${bundleBase}^{commit}`])).rc !== 0) {
+      const treeRes = await runCmd(["git", "-C", stagingDir, "rev-parse", "--verify", "--quiet", `${meta.baseSha}^{tree}`])
+      const treeSha = treeRes.rc === 0 ? treeRes.stdout.trim() : ""
+      if (!HEAD_RE.test(treeSha)) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "bundle_checkout_failed" } }, extraEvents: [] }
+      const snapRes = await runCmd(["git", "-C", stagingDir, "hash-object", "-t", "commit", "-w", "--stdin"], { stdinBytes: buildSnapshotCommitPayload(treeSha, meta.baseSha) })
+      if (snapRes.rc !== 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "bundle_checkout_failed" } }, extraEvents: [] }
+    }
+    const f = await runCmd(["git", "-C", stagingDir, "fetch", bundlePath, `HEAD:refs/heads/${outBranch}`])
+    const co = f.rc !== 0
+      ? f
+      : isShallowSnap
+        ? await runCmd(["git", "-C", stagingDir, "-c", "user.name=coord", "-c", "user.email=coord@local", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "rebase", "--rebase-merges", "--onto", meta.baseSha, bundleBase, outBranch])
+        : await runCmd(["git", "-C", stagingDir, "checkout", outBranch])
     if (co.rc !== 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "bundle_checkout_failed" } }, extraEvents: [] }
     const [headRes, stRes, diffRes] = await Promise.all([runCmd(["git", "-C", stagingDir, "rev-parse", "HEAD"]), runCmd(["git", "-C", stagingDir, "status", "--porcelain"]), runCmd(["git", "-C", stagingDir, "diff", "--name-only", `${meta.baseSha}..HEAD`])])
     const newHead = headRes.stdout.trim()
@@ -369,8 +406,30 @@ class AcpClient {
 
 export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Promise<{ readonly failed: Array<string>; readonly events: Array<CoordEvent> }> {
   const stateDir = expandHome(opts?.stateDir ?? DEFAULT_STATE_DIR), statePath = expandHome(opts?.statePath ?? path.join(stateDir, "acp-supervisor.json")), inboxDir = expandHome(opts?.inboxDir ?? path.join(stateDir, "acp-inbox")), logDir = expandHome(opts?.logDir ?? DEFAULT_LOG_DIR), journalDir = expandHome(opts?.journalDir ?? DEFAULT_JOURNAL_DIR)
-  const registry = loadAcpRegistry(opts?.registry, opts?.configPath), timeoutMs = Math.max(100, opts?.timeoutMs ?? 30_000), runTimeoutMs = Math.max(1, opts?.runTimeoutMs ?? 900_000), intervalMs = Math.max(50, opts?.pollIntervalMs ?? 500)
+  const registry = loadAcpRegistry(opts?.registry, opts?.configPath), timeoutMs = Math.max(100, opts?.timeoutMs ?? 30_000), runTimeoutMs = Math.max(1, opts?.runTimeoutMs ?? 900_000), intervalMs = Math.max(50, opts?.pollIntervalMs ?? 500), wakeDebounceMs = Math.max(0, opts?.wakeDebounceMs ?? 1000)
   const sessions = new Map<string, { client: AcpClient; prep?: PreparedAcpWorktree }>(), ended: Array<CoordEvent> = [], staleFailed: Array<string> = [], staleEvents: Array<CoordEvent> = []
+  let lastWakeAt = -Infinity, wakeTimer: ReturnType<typeof setTimeout> | null = null
+  const wakeBuffer: Array<CoordEvent> = []
+  const flushWake = (evs: ReadonlyArray<CoordEvent>) => {
+    if (!opts?.onWake || evs.length === 0) return
+    lastWakeAt = Date.now()
+    try { opts.onWake(evs) } catch {}
+  }
+  const scheduleWake = (evs: ReadonlyArray<CoordEvent>) => {
+    if (!opts?.onWake) return
+    const wakeEvs = evs.filter(isWakeEvent)
+    if (wakeEvs.length === 0) return
+    const elapsed = Date.now() - lastWakeAt
+    if (wakeDebounceMs === 0 || (wakeTimer === null && elapsed >= wakeDebounceMs)) { flushWake(wakeEvs); return }
+    wakeBuffer.push(...wakeEvs)
+    if (wakeTimer === null) {
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null
+        const pending = wakeBuffer.splice(0)
+        if (!stopping && pending.length > 0) flushWake(pending)
+      }, Math.max(1, wakeDebounceMs - elapsed))
+    }
+  }
   const saveState = () => atomicWriteJsonSync(statePath, { version: 1, supervisor_pid: process.pid, updated_at: Date.now(), sessions: Object.fromEntries(Array.from(sessions.entries(), ([id, s]) => [id, { session_id: id, runner: s.client.runner, pid: s.client.proc.pid, cwd: s.prep?.worktree ?? s.client.job.cwd ?? null, attempt: s.client.job.attempt, repo: s.client.job.repo ?? null, title: s.client.job.title, started_at: s.client.updatedAt }])) })
   try {
     const prev = JSON.parse(readFileSync(statePath, "utf8")) as unknown
@@ -420,15 +479,15 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
         const d = isRecord(ev.data) ? ev.data : {}, sid = sOpt(d.session) ?? sOpt(ev.thread), entry = sid ? sessions.get(sid) : undefined
         try {
           if (opts?.workspaceHooks?.deliver && entry?.prep) {
-            const m: AcpDeliveryMeta = { sessionId: sid!, runner: entry.client.runner, attempt: entry.client.job.attempt, kind: entry.client.job.kind, repo: entry.client.job.repo ?? null, ticket: entry.client.job.ticket ?? null, pr: entry.client.job.pr ?? null, head: entry.client.job.head ?? null, model: entry.client.model, title: entry.client.job.title, worktree: entry.prep.worktree, checkout: entry.prep.checkout, baseSha: entry.prep.baseSha, baseBranch: entry.prep.baseBranch, targetBranch: entry.prep.targetBranch, uiVisual: entry.client.job.uiVisual, isGate: entry.prep.isGate }
+            const m: AcpDeliveryMeta = { sessionId: sid!, runner: entry.client.runner, attempt: entry.client.job.attempt, kind: entry.client.job.kind, repo: entry.client.job.repo ?? null, ticket: entry.client.job.ticket ?? null, pr: entry.client.job.pr ?? null, head: entry.client.job.head ?? null, model: entry.client.model, title: entry.client.job.title, worktree: entry.prep.worktree, checkout: entry.prep.checkout, baseSha: entry.prep.baseSha, ...(entry.prep.bundleBaseSha ? { bundleBaseSha: entry.prep.bundleBaseSha } : {}), baseBranch: entry.prep.baseBranch, targetBranch: entry.prep.targetBranch, uiVisual: entry.client.job.uiVisual, isGate: entry.prep.isGate }
             const del = await opts.workspaceHooks.deliver(m, ev); batch.push(del.event, ...del.extraEvents)
           } else batch.push(ev)
         } catch (err) { batch.push({ ...ev, data: { ...d, outcome: "failed", reason: `delivery_error:${errMsg(err)}` } }) }
         finally { if (opts?.workspaceHooks?.cleanup && entry?.prep) await opts.workspaceHooks.cleanup(entry.prep.worktree).catch(() => {}); if (sid) sessions.delete(sid) }
       }
-      if (batch.length > 0) { await appendEvents(journalDir, batch); saveState(); opts?.onPoll?.(batch) }
+      if (batch.length > 0) { await appendEvents(journalDir, batch); saveState(); scheduleWake(batch); opts?.onPoll?.(batch) }
       await new Promise<void>((res) => { if (stopping) return res(); const t = setTimeout(res, intervalMs); opts?.signal?.addEventListener("abort", () => { clearTimeout(t); res() }, { once: true }) })
     }
-  } finally { process.off("SIGINT", onStop); process.off("SIGTERM", onStop); for (const s of sessions.values()) await s.client.finish("stopped", "supervisor_stopped"); saveState() }
+  } finally { if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null }; process.off("SIGINT", onStop); process.off("SIGTERM", onStop); for (const s of sessions.values()) await s.client.finish("stopped", "supervisor_stopped"); saveState() }
   return { failed: staleFailed, events: staleEvents }
 }

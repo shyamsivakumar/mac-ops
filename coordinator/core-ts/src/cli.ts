@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import { existsSync, readdirSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -7,10 +8,10 @@ import { analyzeSessions, planImprovements, scoreDay } from "./improve"
 import { installCoordinator, runTicketCli, runTick } from "./loop"
 import {
   DEFAULT_ACP_CONFIG_PATH, DEFAULT_SCRATCH_ROOT, DEFAULT_WRAPPER_PATH, buildIsolatedCommand,
-  checkHostIsolation, cleanupAcpWorktree, deliverAcpWorktree, killAgentPid, prepareAcpWorktree,
+  checkHostIsolation, cleanupAcpWorktree, deliverAcpWorktree, isGateJob, killAgentPid, prepareAcpWorktree,
   runIsolationProbes, serveAcpSupervisor
 } from "./sandbox"
-import { DEFAULT_JOURNAL_DIR, JOURNAL_SCHEMA_VERSION, foldState, readJournal, resolveRepoRoot } from "./state"
+import { type CoordEvent, DEFAULT_JOURNAL_DIR, JOURNAL_SCHEMA_VERSION, foldState, readJournal, resolveRepoRoot } from "./state"
 
 export const CLI_VERSION = "0.2.0"
 export interface CliOutput { readonly code: number; readonly stdout?: string; readonly stderr?: string }
@@ -61,6 +62,47 @@ const optNum = (raw: string | undefined, label: string): { val?: number; err?: s
   return Number.isFinite(n) ? { val: n } : { err: `Invalid ${label}: ${raw}` }
 }
 const errStr = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+export function resolveCoordTickCommand(opts?: {
+  readonly stateDir?: string
+  readonly journalDir?: string
+  readonly execPath?: string
+  readonly scriptPath?: string
+}): Array<string> {
+  const execPath = opts?.execPath ?? process.execPath
+  const candidateScript = opts?.scriptPath ?? process.argv[1]
+  const isBunRuntime = /^bun(?:$|\.)/i.test(path.basename(execPath))
+  const base = isBunRuntime && candidateScript && !candidateScript.startsWith("/$bunfs/") && existsSync(candidateScript)
+    ? [execPath, candidateScript]
+    : [execPath]
+  return [
+    ...base,
+    "tick",
+    ...(opts?.journalDir ? ["--journal", opts.journalDir] : []),
+    ...(opts?.stateDir ? ["--state-dir", opts.stateDir] : []),
+  ]
+}
+
+export function makeAcpWakeHandler(opts?: {
+  readonly stateDir?: string
+  readonly journalDir?: string
+  readonly execPath?: string
+  readonly scriptPath?: string
+  readonly spawnTick?: (argv: ReadonlyArray<string>) => void
+  readonly extraHooks?: ReadonlyArray<(events: ReadonlyArray<CoordEvent>) => void>
+}): (events: ReadonlyArray<CoordEvent>) => void {
+  const tickCmd = resolveCoordTickCommand({ stateDir: opts?.stateDir, journalDir: opts?.journalDir, execPath: opts?.execPath, scriptPath: opts?.scriptPath })
+  const triggerTick = opts?.spawnTick ?? ((argv) => {
+    const child = spawn(argv[0]!, [...argv.slice(1)], { detached: true, stdio: "ignore" })
+    child.on("error", () => {})
+    child.unref()
+  })
+  return (events) => {
+    if (events.length === 0) return
+    try { triggerTick(tickCmd) } catch {}
+    if (opts?.extraHooks) for (const hook of opts.extraHooks) { try { hook(events) } catch {} }
+  }
+}
 
 function collectSessionFiles(dir?: string): Array<string> {
   const out: Array<string> = []
@@ -145,13 +187,15 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
     if (cmd === "acp-serve") {
       const pPoll = optNum(p.vals["--poll-interval"], "--poll-interval")
       if (pPoll.err) return { code: 1, stderr: `coord acp-serve: ${pPoll.err}` }
+      const journalDir = p.vals["--journal-dir"] ?? p.vals["--journal"]
       try {
         const res = yield* Effect.promise(() => serveAcpSupervisor({
-          stateDir: p.vals["--state-dir"], logDir: p.vals["--log-dir"], journalDir: p.vals["--journal-dir"] ?? p.vals["--journal"],
+          stateDir: p.vals["--state-dir"], logDir: p.vals["--log-dir"], journalDir,
           configPath: p.vals["--config"] ?? DEFAULT_ACP_CONFIG_PATH, pollIntervalMs: pPoll.val,
+          onWake: makeAcpWakeHandler({ stateDir: p.vals["--state-dir"], journalDir }),
           workspaceHooks: { prepare: prepareAcpWorktree, deliver: deliverAcpWorktree, cleanup: cleanupAcpWorktree },
           isolateCommand: (argv, cwd, job) => {
-            const isGate = job?.kind === "gate" || job?.kind === "review"
+            const isGate = isGateJob(job?.kind, job?.taskType)
             const scratch = path.join(DEFAULT_SCRATCH_ROOT, job?.attempt?.replace(/[^A-Za-z0-9_.-]/g, "_") || "default")
             return buildIsolatedCommand({ worktree: cwd, scratch, cmd: argv, mkdirWorktree: true, allowCheckoutWrite: !isGate, allowGitExec: !isGate, role: isGate ? "gate" : undefined })
           },
