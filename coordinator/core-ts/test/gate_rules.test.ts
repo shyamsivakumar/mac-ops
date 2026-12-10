@@ -9,9 +9,12 @@ import {
   checkAgentRulesCap,
   checkFindingRules,
   checkNoCiWorkflows,
+  checkRuntimeCodeCap,
   computeCheckCacheKey,
   decideGate,
   DEFAULT_CHECK_BUDGET_MS,
+  extractEvidenceSections,
+  type GroundedReply,
   parseGateReply,
   readCheckReceipt,
   recordUiManifest,
@@ -119,38 +122,65 @@ describe("parseGateReply and decideGate", () => {
   })
 
   test("decideGate rejects same_vendor, same_thread, unknown vendor, and splits on conflict", () => {
+    const gatePrompt = buildBlindGatePrompt({
+      repo: "o/r",
+      ticket: 1,
+      pr: 2,
+      head: HEAD,
+      acceptanceCriteria: "AC",
+      diff: "+export const ok = true",
+      checkCommand: "bun test",
+      checkExitCode: 0,
+      checkOutput: "1 pass",
+    })
+    const ground = (reply: string): GroundedReply => {
+      const res = verifyGateQuoteGrounding(reply, gatePrompt)
+      expect(res.ok).toBe(true)
+      if (!res.ok) throw new Error(res.reason)
+      return res.grounded
+    }
+
     const passReply = mkReply("PASS")
     const failReply = mkReply("FAIL")
+    const passGrounded = ground(passReply)
+    const failGrounded = ground(failReply)
+
+    // Compile-time check: ungrounded raw `reply` must be rejected by TypeScript
+    const _compileGuard = () => {
+      // @ts-expect-error raw reply without GroundedReply must not compile
+      decideGate([{ reply: passReply, reviewerModel: "gpt-6.2-sol", thread: "g1" }], { head: HEAD })
+    }
+    void _compileGuard
 
     const rejVendor = decideGate(
-      [{ reply: passReply, reviewerModel: "claude-sonnet-4", thread: "g1" }],
+      [{ grounded: passGrounded, reviewerModel: "claude-sonnet-4", thread: "g1" }],
       { head: HEAD, builderVendor: "anthropic", builderThread: "b1" },
     )
     expect(rejVendor).toEqual({ verdict: "none", rejected: ["same_vendor"] })
 
     const rejThread = decideGate(
-      [{ reply: passReply, reviewerModel: "gpt-6.2-sol", thread: "b1" }],
+      [{ grounded: passGrounded, reviewerModel: "gpt-6.2-sol", thread: "b1" }],
       { head: HEAD, builderVendor: "anthropic", builderThread: "b1" },
     )
     expect(rejThread).toEqual({ verdict: "none", rejected: ["same_thread"] })
 
     const rejUnknown = decideGate(
-      [{ reply: passReply, reviewerModel: "mystery-model", thread: "g2" }],
+      [{ grounded: passGrounded, reviewerModel: "mystery-model", thread: "g2" }],
       { head: HEAD, builderVendor: "anthropic", builderThread: "b1" },
     )
     expect(rejUnknown).toEqual({ verdict: "none", rejected: ["unknown_reviewer_vendor"] })
 
     const split = decideGate(
       [
-        { reply: passReply, reviewerModel: "gpt-6.2-sol", thread: "g1" },
-        { reply: failReply, reviewerModel: "gemini-4-neon", thread: "g2" },
+        { grounded: passGrounded, reviewerModel: "gpt-6.2-sol", thread: "g1" },
+        { grounded: failGrounded, reviewerModel: "gemini-4-neon", thread: "g2" },
       ],
       { head: HEAD, builderVendor: "anthropic", builderThread: "b1" },
     )
     expect(split).toEqual({ verdict: "SPLIT", rejected: [] })
 
     const pass = decideGate(
-      [{ reply: passReply, reviewerModel: "gpt-6.2-sol", thread: "g1" }],
+      [{ grounded: passGrounded, reviewerModel: "gpt-6.2-sol", thread: "g1" }],
       { head: HEAD, builderVendor: "anthropic", builderThread: "b1" },
     )
     expect(pass).toEqual({ verdict: "PASS", rejected: [] })
@@ -198,6 +228,53 @@ describe("repo rules, CI ban, finding rules, UI manifest, and check suite", () =
     })
     expect(res.ok).toBe(false)
     expect(res.violations.map((v) => v.ruleId).sort()).toEqual(["no-git-stash", "no-github-pat", "no-github-workflows"])
+
+    const castRes = await checkFindingRules(root, rulesPath, {
+      "coordinator/core-ts/src/x.ts": "const a: any = 1\nconst b = a as any\nconst c = b as unknown\n",
+      "coordinator/core-ts/src/clean.ts": "const x: number = 1\n",
+    })
+    expect(castRes.ok).toBe(false)
+    expect(castRes.violations).toEqual([
+      {
+        ruleId: "no-ts-any-or-unsafe-cast",
+        path: "coordinator/core-ts/src/x.ts",
+        message: "TypeScript any and unsafe casts (as any / as unknown) are banned in coordinator/core-ts/src/*.ts",
+      },
+    ])
+  })
+
+  test("checkRuntimeCodeCap enforces 6 files / 2500 LOC and passes when src dir absent", async () => {
+    const emptyRepo = makeTmp("loc-empty-")
+    const na = await checkRuntimeCodeCap(emptyRepo)
+    expect(na.ok).toBe(true)
+    expect(na.detail).toContain("not applicable")
+
+    const makeRepo = (files: number, linesPerFile: number[]) => {
+      const repo = makeTmp("loc-cap-")
+      const srcDir = path.join(repo, "coordinator", "core-ts", "src")
+      mkdirSync(srcDir, { recursive: true })
+      for (let i = 0; i < files; i += 1) {
+        const n = linesPerFile[i] ?? 1
+        writeFileSync(path.join(srcDir, `f${i}.ts`), Array.from({ length: n }, (_, j) => `export const v${i}_${j} = ${j}`).join("\n") + "\n")
+      }
+      return repo
+    }
+
+    const okRepo = makeRepo(6, [500, 500, 500, 500, 250, 250])
+    const okRes = await checkRuntimeCodeCap(okRepo)
+    expect(okRes.ok).toBe(true)
+    expect(okRes.fileCount).toBe(6)
+    expect(okRes.totalLines).toBe(2500)
+
+    const sevenFiles = makeRepo(7, [1, 1, 1, 1, 1, 1, 1])
+    const sevenRes = await checkRuntimeCodeCap(sevenFiles)
+    expect(sevenRes.ok).toBe(false)
+    expect(sevenRes.fileCount).toBe(7)
+
+    const overLoc = makeRepo(6, [500, 500, 500, 500, 250, 251])
+    const overLocRes = await checkRuntimeCodeCap(overLoc)
+    expect(overLocRes.ok).toBe(false)
+    expect(overLocRes.totalLines).toBe(2501)
   })
 
   test("recordUiManifest and verifyUiManifest validate PNG bytes and SHA-256", () => {
@@ -231,7 +308,7 @@ describe("repo rules, CI ban, finding rules, UI manifest, and check suite", () =
     const proofPath = path.join(repo, "receipt.md")
     const suite = await runCheckSuite({ repoRoot: repo, coreTsDir: core, dryRun: true, proofPath })
     expect(suite.ok).toBe(true)
-    expect(suite.checks.map((c) => c.name)).toEqual(["no_ci_workflows", "finding_rules", "agent_rules_cap", "typecheck", "tests"])
+    expect(suite.checks.map((c) => c.name)).toEqual([...BASE_CHECK_MANIFEST])
     expect(suite.checks.every((c) => c.status === "PASS")).toBe(true)
     expect(existsSync(proofPath)).toBe(false)
     expect(readFileSync(path.join(repo, "coordinator", "config", "AGENT-RULES.md"), "utf8")).toContain("Clean rule")
@@ -282,7 +359,7 @@ describe("verifyGateQuoteGrounding and malformed/timeout fail-closed invariant",
     checkOutput: "3 pass, 0 fail",
   })
 
-  test("passes when cited quotes exist verbatim in prompt and fails on ungrounded quotes", () => {
+  test("passes when cited quotes exist verbatim in diff/check sections and fails on ungrounded or rubric quotes", () => {
     const groundedReply = [
       "```json",
       JSON.stringify({
@@ -293,7 +370,7 @@ describe("verifyGateQuoteGrounding and malformed/timeout fail-closed invariant",
             path: "server.ts",
             line: 2,
             quote: "+export const status = 200",
-            text: 'Expected "Endpoint /health must return 200 OK." to verify headers near `export const route`',
+            text: 'Check reported "3 pass, 0 fail" near `export const route`',
           },
         ],
       }),
@@ -305,6 +382,10 @@ describe("verifyGateQuoteGrounding and malformed/timeout fail-closed invariant",
     expect(gOk.ok).toBe(true)
     expect(gOk.checkedQuotes).toBe(3)
     expect(gOk.ungroundedQuotes).toEqual([])
+    if (gOk.ok) {
+      expect(gOk.grounded.__brand).toBe("GroundedReply")
+      expect(gOk.grounded.reply).toBe(groundedReply)
+    }
 
     const hallucinatedReply = [
       "```json",
@@ -326,14 +407,81 @@ describe("verifyGateQuoteGrounding and malformed/timeout fail-closed invariant",
     ].join("\n")
     const gBad = verifyGateQuoteGrounding(hallucinatedReply, prompt)
     expect(gBad.ok).toBe(false)
-    expect(gBad.reason).toBe("ungrounded_quote")
-    expect(gBad.ungroundedQuotes).toEqual(["deleteAllUsers()", "totallyFakeHelper()", "fabricated error line"])
+    if (!gBad.ok) {
+      expect(gBad.reason).toBe("ungrounded_quote")
+      expect(gBad.ungroundedQuotes).toEqual(["deleteAllUsers()", "totallyFakeHelper()", "fabricated error line"])
+    }
 
-    const dec = decideGate(
-      [{ reply: hallucinatedReply, reviewerModel: "gpt-6.2-sol", thread: "g-halluc" }],
-      { head: HEAD, builderVendor: "anthropic", builderThread: "b-1", prompt },
-    )
-    expect(dec).toEqual({ verdict: "none", rejected: ["ungrounded_quote"] })
+    // Even if a GroundedReply was obtained from a different prompt, decideGate with opts.prompt re-verifies and rejects
+    const foreignPrompt = buildBlindGatePrompt({
+      repo: "o/r", ticket: 99, pr: 101, head: HEAD, acceptanceCriteria: "AC",
+      diff: "deleteAllUsers() totallyFakeHelper() fabricated error line",
+      checkCommand: "bun test", checkExitCode: 0, checkOutput: "ok",
+    })
+    const foreignG = verifyGateQuoteGrounding(hallucinatedReply, foreignPrompt)
+    expect(foreignG.ok).toBe(true)
+    if (foreignG.ok) {
+      const dec = decideGate(
+        [{ grounded: foreignG.grounded, reviewerModel: "gpt-6.2-sol", thread: "g-halluc" }],
+        { head: HEAD, builderVendor: "anthropic", builderThread: "b-1", prompt },
+      )
+      expect(dec).toEqual({ verdict: "none", rejected: ["ungrounded_quote"] })
+    }
+  })
+
+  test("quote mutation property test and rubric/acceptance exclusion", () => {
+    // extractEvidenceSections excludes Acceptance Criteria and Required Output Format
+    const ev = extractEvidenceSections(prompt)
+    expect(ev).toContain("+export const status = 200")
+    expect(ev).toContain("3 pass, 0 fail")
+    expect(ev).not.toContain("Endpoint /health must return 200 OK.")
+    expect(ev).not.toContain("Judge strictly from the quoted acceptance criteria")
+    expect(ev).not.toContain("Final line: VERDICT: PASS")
+    expect(extractEvidenceSections("## Acceptance Criteria\nonly ac\n## Required Output Format\nrubric")).toBe("")
+    expect(extractEvidenceSections("+minimal diff line")).toBe("+minimal diff line")
+
+    // Quoting text from acceptance criteria or rubric must fail grounding
+    for (const nonEvidenceQuote of [
+      "Endpoint /health must return 200 OK.",
+      "Judge strictly from the quoted acceptance criteria",
+      "Final line: VERDICT: PASS or VERDICT: FAIL",
+    ]) {
+      const r = [
+        "```json",
+        JSON.stringify({
+          verdict: "FAIL",
+          findings: [{ severity: "minor", path: "server.ts", line: 2, quote: nonEvidenceQuote, text: "nit" }],
+        }),
+        "```",
+        `CHECK: PASS ${HEAD}`,
+        "VERDICT: FAIL",
+      ].join("\n")
+      const res = verifyGateQuoteGrounding(r, prompt)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.reason).toBe("ungrounded_quote")
+    }
+
+    // Mutating any 1 character of any cited quote prevents GroundedReply / PASS
+    const baseQuotes = ["+export const status = 200", "export const route = '/health'", "3 pass, 0 fail"]
+    for (const orig of baseQuotes) {
+      for (let i = 0; i < orig.length; i += 1) {
+        const replacement = orig[i] === "X" ? "Y" : "X"
+        const mutated = orig.slice(0, i) + replacement + orig.slice(i + 1)
+        const reply = [
+          "```json",
+          JSON.stringify({
+            verdict: "FAIL",
+            findings: [{ severity: "minor", path: "server.ts", line: 2, quote: mutated, text: "minor nit" }],
+          }),
+          "```",
+          `CHECK: PASS ${HEAD}`,
+          "VERDICT: FAIL",
+        ].join("\n")
+        const g = verifyGateQuoteGrounding(reply, prompt)
+        expect(g.ok).toBe(false)
+        if (!g.ok) expect(g.reason).toBe("ungrounded_quote")
+      }
+    }
   })
 
   test("timeout, empty, and malformed/truncated replies always yield null / none (never false PASS)", () => {
@@ -348,11 +496,6 @@ describe("verifyGateQuoteGrounding and malformed/timeout fail-closed invariant",
     for (const sample of malformedSamples) {
       expect(parseGateReply(sample, HEAD)).toBeNull()
       expect(verifyGateQuoteGrounding(sample, prompt).ok).toBe(false)
-      const dec = decideGate(
-        [{ reply: sample, reviewerModel: "gpt-6.2-sol", thread: "g-bad" }],
-        { head: HEAD, builderVendor: "anthropic", builderThread: "b-1", prompt },
-      )
-      expect(dec.verdict).toBe("none")
     }
   })
 })
@@ -410,7 +553,7 @@ describe("runCheckSuite per-check timing, 15s budget, and step manifest ratchet"
 
   test("step manifest ratchet fails closed when any required check step is missing or skipped", async () => {
     const partial = verifyCheckManifest(
-      BASE_CHECK_MANIFEST.slice(0, 4).map((name) => ({ name, status: "PASS" })),
+      BASE_CHECK_MANIFEST.slice(0, -1).map((name) => ({ name, status: "PASS" })),
       BASE_CHECK_MANIFEST,
     )
     expect(partial.ok).toBe(false)
@@ -516,6 +659,14 @@ describe("computeCheckCacheKey invalidation fuzz/property tests and receipt stor
     rmSync(path.join(repo, "scripts", "check.sh"))
     expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), "check-sh-removed")
 
+    // 7. scripts/finding_rules.json mutations + coordBinarySha mutations
+    writeFileSync(path.join(repo, "scripts", "finding_rules.json"), "[]\n")
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), "finding-rules-empty")
+    writeFileSync(path.join(repo, "scripts", "finding_rules.json"), '[{"id":"r1"}]\n')
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), "finding-rules-r1")
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64", coordBinarySha: "1".repeat(64) }), "coord-bin-1")
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64", coordBinarySha: "2".repeat(64) }), "coord-bin-2")
+
     // Non-git directory fails closed (returns null)
     const nonGit = makeTmp("non-git-")
     expect(await computeCheckCacheKey(nonGit, nonGit)).toBeNull()
@@ -538,5 +689,156 @@ describe("computeCheckCacheKey invalidation fuzz/property tests and receipt stor
     // Mismatched key inside receipt fails closed
     writeFileSync(path.join(receiptsDir, `${key}.json`), JSON.stringify({ v: 1, key: "b".repeat(64), command: "x", exitCode: 0, output: "" }))
     expect(await readCheckReceipt(key, receiptsDir)).toBeNull()
+  })
+})
+
+describe("adversarial fuzz tests: gate reply/grounding & agent rules cap", () => {
+  const mulberry32 = (seed: number) => {
+    let a = seed >>> 0
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0
+      let t = Math.imul(a ^ (a >>> 15), 1 | a)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  const prompt = buildBlindGatePrompt({
+    repo: "o/r",
+    ticket: 7,
+    pr: 8,
+    head: HEAD,
+    acceptanceCriteria: "Secret AC token: ONLY_IN_AC",
+    diff: "diff --git a/app.ts b/app.ts\n+export const route = '/health'\n+export const ok = true",
+    checkCommand: "bun test",
+    checkExitCode: 0,
+    checkOutput: "2 pass, 0 fail",
+  })
+
+  test("parseGateReply + verifyGateQuoteGrounding across 200 seeded nested-fence and Unicode homoglyph inputs", () => {
+    const rng = mulberry32(20261210)
+    const homoglyphs: Record<string, string> = {
+      a: "\u0430", c: "\u0441", e: "\u0435", o: "\u043E", p: "\u0440", x: "\u0445",
+      A: "\u0410", P: "\u0420", S: "\u0405",
+    }
+    const confusable = (s: string) =>
+      [...s].map((ch) => (homoglyphs[ch] && rng() < 0.45 ? homoglyphs[ch] : ch)).join("")
+
+    for (let i = 0; i < 200; i += 1) {
+      const mode = i % 4
+      if (mode === 0) {
+        // Homoglyph-mutated quote from diff/check must NEVER satisfy verifyGateQuoteGrounding
+        const base = rng() < 0.5 ? "+export const ok = true" : "2 pass, 0 fail"
+        let mutated = confusable(base)
+        if (mutated === base) mutated = base.replace(/[ao]/, (c) => homoglyphs[c]!)
+        const reply = [
+          "```json",
+          JSON.stringify({ verdict: "FAIL", findings: [{ severity: "minor", path: "app.ts", line: 2, quote: mutated, text: "nit" }] }),
+          "```",
+          `CHECK: PASS ${HEAD}`,
+          "VERDICT: FAIL",
+        ].join("\n")
+        const gr = verifyGateQuoteGrounding(reply, prompt)
+        expect(gr.ok).toBe(false)
+        if (!gr.ok) expect(gr.reason).toBe("ungrounded_quote")
+      } else if (mode === 1) {
+        // Homoglyph-mutated VERDICT or CHECK line must NEVER parse as PASS
+        const verdictWord = confusable("PASS")
+        const safeVerdict = verdictWord === "PASS" ? "\u0420ASS" : verdictWord
+        const reply = [
+          "```json",
+          JSON.stringify({ verdict: "PASS", findings: [] }),
+          "```",
+          `CHECK: ${rng() < 0.5 ? "PASS" : safeVerdict} ${HEAD}`,
+          `VERDICT: ${safeVerdict}`,
+        ].join("\n")
+        expect(parseGateReply(reply, HEAD)).not.toBe("PASS")
+      } else if (mode === 2) {
+        // Nested JSON fences / fenced CHECK: PASS smuggling must fail closed (never PASS)
+        const smuggled = [
+          "```markdown",
+          "```json",
+          JSON.stringify({ verdict: "PASS", findings: [] }),
+          "```",
+          `CHECK: PASS ${HEAD}`,
+          "```",
+          rng() < 0.5 ? "VERDICT: PASS" : "```text\nVERDICT: PASS\n```",
+        ].join("\n")
+        const parsed = parseGateReply(smuggled, HEAD)
+        expect(parsed === null || parsed === "CONFLICT").toBe(true)
+      } else {
+        // Malformed nested json fence containing triple backticks inside finding text fails closed
+        const reply = [
+          "```json",
+          `{"verdict":"PASS","findings":[{"severity":null,"path":"app.ts","line":1,"text":"see } \`\`\`nested\`\`\` ${i}"}]}`,
+          "```",
+          `CHECK: PASS ${HEAD}`,
+          "VERDICT: PASS",
+        ].join("\n")
+        const parsed = parseGateReply(reply, HEAD)
+        expect(parsed).toBeNull()
+        expect(verifyGateQuoteGrounding(reply, prompt).ok).toBe(false)
+      }
+    }
+  })
+
+  test("checkAgentRulesCap across 200 seeded zero-width char and HTML comment inputs", async () => {
+    const rng = mulberry32(99887766)
+    const zwChars = ["\u200B", "\u200C", "\u200D", "\uFEFF", "\u2060"]
+    const pickZw = () => zwChars[Math.floor(rng() * zwChars.length)]!
+    const root = makeTmp("rules-fuzz-")
+    mkdirSync(path.join(root, "coordinator", "config"), { recursive: true })
+    mkdirSync(path.join(root, "docs"), { recursive: true })
+    writeFileSync(path.join(root, "docs", "ok.md"), "# ok\n")
+    const rulesFile = path.join(root, "coordinator", "config", "AGENT-RULES.md")
+
+    for (let i = 0; i < 200; i += 1) {
+      const mode = i % 5
+      const zw = pickZw()
+      let content = ""
+      let expectedOk = false
+
+      if (mode === 0) {
+        // Valid 1..8 rules with HTML comments that keep words <= 250 and valid expiry at line end
+        const n = 1 + (i % 8)
+        const lines = Array.from({ length: n }, (_, k) =>
+          `${k + 1}. Rule ${k + 1} <!-- note${k} --> \`docs/ok.md\`. [expires: 2027-02-01]`)
+        content = `${lines.join("\n")}\n`
+        expectedOk = true
+      } else if (mode === 1) {
+        // >8 rules (9..12) with zero-width chars / HTML comments -> must fail
+        const n = 9 + (i % 4)
+        const lines = Array.from({ length: n }, (_, k) =>
+          `${k + 1}. Rule${zw}${k + 1} <!-- c --> \`docs/ok.md\`. [expires: 2027-02-01]`)
+        content = `${lines.join("\n")}\n`
+        expectedOk = false
+      } else if (mode === 2) {
+        // >250 words via HTML comments or filler -> must fail
+        const commentWords = Array.from({ length: 255 }, (_, k) => `w${k}`).join(" ")
+        content = `1. Rule \`docs/ok.md\`. [expires: 2027-02-01]\n<!-- ${commentWords} -->\n`
+        expectedOk = false
+      } else if (mode === 3) {
+        // Zero-width char smuggling (leading zw before 9th/expired rule, zw-joined >250 words, or trailing HTML comment) -> must fail
+        if (rng() < 0.34) {
+          content = `1. Rule \`docs/ok.md\`. [expires: 2027-02-01] <!-- trailing -->\n`
+        } else if (rng() < 0.5) {
+          content = `${zw}1. Rule \`docs/ok.md\`. [expires: 2025-01-01]\n`
+        } else {
+          content = `1. Rule \`docs/ok.md\`. [expires: 2027-02-01]\n${Array.from({ length: 255 }, (_, k) => `w${k}`).join(zw)}\n`
+        }
+        expectedOk = false
+      } else {
+        // Expired date or missing backticked ref inside/outside HTML comment -> must fail
+        const expiredRule = rng() < 0.5
+          ? `1. Rule \`docs/ok.md\`. [expires: 2025-01-01]`
+          : `1. Rule \`docs/nope_${i}.md\`. [expires: 2027-02-01]`
+        content = `${expiredRule}\n<!-- ${zw} comment -->\n`
+        expectedOk = false
+      }
+
+      writeFileSync(rulesFile, content, "utf8")
+      const res = await checkAgentRulesCap(root, "2026-12-10")
+      expect(res.ok).toBe(expectedOk)
+    }
   })
 })

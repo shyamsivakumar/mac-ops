@@ -54,5 +54,13 @@
     "paths": "*",
     "pattern": "-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
     "message": "Private key block must not be committed"
+  },
+  {
+    "id": "no-ts-any-or-unsafe-cast",
+    "check": "grep",
+    "paths": "coordinator/core-ts/src/*.ts",
+    "pattern": ":\\s*any\\b|\\bas\\s+any\\b|\\bas\\s+unknown\\b",
+    "scope": "added",
+    "message": "TypeScript any and unsafe casts (as any / as unknown) are banned in coordinator/core-ts/src/*.ts"
   }
 ]

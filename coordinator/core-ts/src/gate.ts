@@ -50,41 +50,48 @@ function extractVerdictBlock(reply: string): { block: VerdictBlock | null; hasJs
   const jsonMatches = Array.from(reply.matchAll(JSON_BLOCK_RE), (m) => m[1] ?? "")
   for (let i = jsonMatches.length - 1; i >= 0; i -= 1) {
     try {
-      const p = JSON.parse(jsonMatches[i]!)
-      if (isRecord(p) && (p.verdict === "PASS" || p.verdict === "FAIL") && Array.isArray(p.findings) && p.findings.every(isValidFinding)) {
-        return { block: p as VerdictBlock, hasJsonFence }
+      const p: unknown = JSON.parse(jsonMatches[i]!)
+      if (isRecord(p) && (p.verdict === "PASS" || p.verdict === "FAIL") && Array.isArray(p.findings)) {
+        const findings = p.findings.filter(isValidFinding)
+        if (findings.length === p.findings.length) return { block: { ...p, verdict: p.verdict, findings }, hasJsonFence }
       }
     } catch {}
   }
   return { block: null, hasJsonFence }
 }
 
-export interface QuoteGroundingResult {
-  readonly ok: boolean
-  readonly checkedQuotes: number
-  readonly groundedQuotes: ReadonlyArray<string>
-  readonly ungroundedQuotes: ReadonlyArray<string>
-  readonly reason?: string
+export type GroundedReply = { readonly __brand: "GroundedReply"; readonly reply: string; readonly checkedQuotes: number; readonly groundedQuotes: ReadonlyArray<string> }
+export type QuoteGroundingResult =
+  | { readonly ok: true; readonly checkedQuotes: number; readonly groundedQuotes: ReadonlyArray<string>; readonly ungroundedQuotes: ReadonlyArray<string>; readonly grounded: GroundedReply }
+  | { readonly ok: false; readonly checkedQuotes: number; readonly groundedQuotes: ReadonlyArray<string>; readonly ungroundedQuotes: ReadonlyArray<string>; readonly reason: string }
+
+export function extractEvidenceSections(prompt: string): string {
+  const lines = splitLines(prompt)
+  if (!lines.some((l) => /^## (?:Git Diff|Host Check)\b/.test(l))) {
+    return lines.some((l) => /^## (?:Acceptance Criteria|Required Output Format)\b/.test(l)) ? "" : prompt
+  }
+  const out: string[] = []
+  let keep = false
+  for (const l of lines) {
+    if (l.startsWith("## ")) { keep = /^## (?:Git Diff|Host Check)\b/.test(l); if (keep) out.push(l) }
+    else if (keep) out.push(l)
+  }
+  return out.join("\n")
 }
 
-/** Verify that cited quotes in blind gate findings exist verbatim in the embedded diff/acceptance/check prompt. */
+/** Verify that cited quotes in blind gate findings exist verbatim in the embedded diff/check sections. */
 export function verifyGateQuoteGrounding(reply: string, prompt: string): QuoteGroundingResult {
-  if (typeof reply !== "string" || !reply.trim()) {
-    return { ok: false, checkedQuotes: 0, groundedQuotes: [], ungroundedQuotes: [], reason: "empty_reply" }
-  }
-  if (typeof prompt !== "string" || !prompt) {
-    return { ok: false, checkedQuotes: 0, groundedQuotes: [], ungroundedQuotes: [], reason: "empty_prompt" }
-  }
+  if (typeof reply !== "string" || !reply.trim()) return { ok: false, checkedQuotes: 0, groundedQuotes: [], ungroundedQuotes: [], reason: "empty_reply" }
+  if (typeof prompt !== "string" || !prompt) return { ok: false, checkedQuotes: 0, groundedQuotes: [], ungroundedQuotes: [], reason: "empty_prompt" }
   const { block, hasJsonFence } = extractVerdictBlock(reply)
-  if (!block) {
-    return { ok: false, checkedQuotes: 0, groundedQuotes: [], ungroundedQuotes: [], reason: hasJsonFence ? "malformed_json" : "malformed_reply" }
-  }
+  if (!block) return { ok: false, checkedQuotes: 0, groundedQuotes: [], ungroundedQuotes: [], reason: hasJsonFence ? "malformed_json" : "malformed_reply" }
+  const evidence = extractEvidenceSections(prompt)
   const seen = new Set<string>(), grounded: Array<string> = [], ungrounded: Array<string> = []
   const checkQuote = (raw: unknown) => {
     if (typeof raw !== "string" || !raw.trim()) { ungrounded.push(String(raw ?? "")); return }
     if (seen.has(raw)) return
     seen.add(raw)
-    if (prompt.includes(raw)) grounded.push(raw); else ungrounded.push(raw)
+    if (evidence.includes(raw)) grounded.push(raw); else ungrounded.push(raw)
   }
   for (const f of block.findings) {
     if (Object.prototype.hasOwnProperty.call(f, "quote") && f.quote !== null && f.quote !== undefined) checkQuote(f.quote)
@@ -92,8 +99,9 @@ export function verifyGateQuoteGrounding(reply: string, prompt: string): QuoteGr
     for (const m of f.text.matchAll(/`([^`\n]+)`/g)) { const q = m[1]; if (q && q.trim()) checkQuote(q) }
     for (const m of f.text.matchAll(/"([^"\n]+)"/g)) { const q = m[1]; if (q && q.trim()) checkQuote(q) }
   }
-  const ok = ungrounded.length === 0
-  return { ok, checkedQuotes: grounded.length + ungrounded.length, groundedQuotes: grounded, ungroundedQuotes: ungrounded, ...(ok ? {} : { reason: "ungrounded_quote" }) }
+  if (ungrounded.length > 0) return { ok: false, checkedQuotes: grounded.length + ungrounded.length, groundedQuotes: grounded, ungroundedQuotes: ungrounded, reason: "ungrounded_quote" }
+  const groundedObj: GroundedReply = { __brand: "GroundedReply", reply, checkedQuotes: grounded.length, groundedQuotes: grounded }
+  return { ok: true, checkedQuotes: grounded.length, groundedQuotes: grounded, ungroundedQuotes: ungrounded, grounded: groundedObj }
 }
 
 export function parseGateReply(reply: string, head: string, opts?: { provides?: boolean; uiVisual?: boolean }): "PASS" | "FAIL" | "CONFLICT" | null {
@@ -121,8 +129,12 @@ export function parseGateReply(reply: string, head: string, opts?: { provides?: 
 const KNOWN_VENDORS = new Set(["anthropic", "openai", "google", "xai", "moonshot", "deepseek", "zai", "qwen", "minimax", "cursor"])
 const normVendor = (v: string | null | undefined): string | null => { const s = sOpt(v); return !s ? null : vendorOf(s) ?? (KNOWN_VENDORS.has(s.toLowerCase()) ? s.toLowerCase() : null) }
 
+export type GateVerdictInput =
+  | { readonly grounded: GroundedReply; readonly reply?: never; readonly verdict?: string; readonly reviewerModel?: string | null; readonly thread?: string | null }
+  | { readonly grounded?: undefined; readonly reply?: never; readonly verdict: "PASS" | "FAIL" | "SPLIT"; readonly reviewerModel?: string | null; readonly thread?: string | null }
+
 export function decideGate(
-  verdicts: ReadonlyArray<{ reply?: string; verdict?: string; reviewerModel?: string | null; thread?: string | null }>,
+  verdicts: ReadonlyArray<GateVerdictInput>,
   opts: { head: string; builderVendor?: string | null; builderThread?: string | null; uiVisual?: boolean; prompt?: string }
 ): { verdict: "PASS" | "FAIL" | "SPLIT" | "none"; rejected: string[] } {
   const rejected: string[] = [], outs: string[] = [], bVendor = normVendor(opts.builderVendor)
@@ -131,10 +143,11 @@ export function decideGate(
     const rVendor = normVendor(v.reviewerModel)
     if (bVendor && rVendor && bVendor === rVendor) { rejected.push("same_vendor"); continue }
     let out: string | null = null
-    if (typeof v.reply === "string") {
-      const parsed = parseGateReply(v.reply, opts.head, { uiVisual: opts.uiVisual }); if (parsed === null) continue
+    if (v.grounded !== undefined) {
+      if (v.grounded.__brand !== "GroundedReply" || typeof v.grounded.reply !== "string") { rejected.push("ungrounded_quote"); continue }
+      const parsed = parseGateReply(v.grounded.reply, opts.head, { uiVisual: opts.uiVisual }); if (parsed === null) continue
       if (opts.prompt !== undefined) {
-        const grounding = verifyGateQuoteGrounding(v.reply, opts.prompt)
+        const grounding = verifyGateQuoteGrounding(v.grounded.reply, opts.prompt)
         if (!grounding.ok) { rejected.push(grounding.reason ?? "ungrounded_quote"); continue }
       }
       out = parsed === "CONFLICT" ? "SPLIT" : parsed; if (v.verdict && v.verdict !== out) out = "SPLIT"
@@ -153,7 +166,9 @@ export async function checkAgentRulesCap(repoRoot: string, nowDate?: string): Pr
   const root = path.resolve(repoRoot), rulesFile = path.join(root, "coordinator", "config", "AGENT-RULES.md")
   if (!existsSync(rulesFile)) return { ok: false, wordCount: 0, ruleCount: 0, expired: [], missingRefs: ["coordinator/config/AGENT-RULES.md"], detail: "Missing coordinator/config/AGENT-RULES.md" }
   const text = await readFile(rulesFile, "utf8"), today = nowDate ?? new Date().toISOString().slice(0, 10)
-  const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0, rules = splitLines(text).filter((l) => /^\s*\d+\.\s+/.test(l))
+  const zwWords = text.replace(/[\u200B-\u200D\uFEFF\u2060]/g, " ").trim()
+  const wordCount = zwWords ? zwWords.split(/\s+/).length : 0
+  const rules = splitLines(text.replace(/[\u200B-\u200D\uFEFF\u2060]/g, "")).filter((l) => /^\s*\d+\.\s+/.test(l))
   const expired: string[] = [], missingRefs: string[] = [], seen = new Set<string>()
   rules.forEach((line, i) => {
     const m = /\[expires:\s*(\d{4}-\d{2}-\d{2})\]\s*$/.exec(line)
@@ -188,13 +203,28 @@ export async function checkNoCiWorkflows(repoRoot: string): Promise<{ ok: boolea
   return { ok: found.length === 0, files: found, detail: found.length === 0 ? "0 forbidden workflow files" : `Forbidden workflow files: ${found.join(", ")}` }
 }
 
+export async function checkRuntimeCodeCap(
+  repoRoot: string, opts?: { maxFiles?: number; maxLoc?: number }
+): Promise<{ ok: boolean; fileCount: number; totalLines: number; detail: string }> {
+  const maxFiles = opts?.maxFiles ?? 6, maxLoc = opts?.maxLoc ?? 2500
+  const srcDir = path.join(path.resolve(repoRoot), "coordinator", "core-ts", "src")
+  if (!(existsSync(srcDir) && (await stat(srcDir).catch(() => null))?.isDirectory())) {
+    return { ok: true, fileCount: 0, totalLines: 0, detail: "not applicable (no coordinator/core-ts/src)" }
+  }
+  const rels: string[] = []; await walkFiles(srcDir, srcDir, rels)
+  const tsFiles = rels.filter((f) => f.endsWith(".ts")).sort(); let totalLines = 0
+  for (const rel of tsFiles) totalLines += splitLines(await readFile(path.join(srcDir, rel), "utf8")).length
+  const ok = tsFiles.length <= maxFiles && totalLines <= maxLoc
+  return { ok, fileCount: tsFiles.length, totalLines, detail: ok ? `${tsFiles.length}/${maxFiles} files, ${totalLines}/${maxLoc} LOC` : `cap exceeded: ${tsFiles.length}/${maxFiles} files, ${totalLines}/${maxLoc} LOC` }
+}
+
 const globToRe = (pat: string): RegExp => new RegExp(`^${[...pat].map((c) => (c === "*" ? ".*" : c === "?" ? "." : "\\^$.|+()[]{}".includes(c) ? `\\${c}` : c)).join("")}$`)
 
 export async function checkFindingRules(
   repoRoot: string, rulesPath?: string, files?: ReadonlyArray<string | { path: string; content?: string }> | Readonly<Record<string, string>>
 ): Promise<{ ok: boolean; checkedFiles: number; violations: Array<{ ruleId: string; path: string; message: string }> }> {
   const root = path.resolve(repoRoot), rPath = path.resolve(rulesPath ?? path.join(root, "scripts", "finding_rules.json"))
-  const raw = JSON.parse(await readFile(rPath, "utf8")) as unknown
+  const raw: unknown = JSON.parse(await readFile(rPath, "utf8"))
   if (!Array.isArray(raw)) throw new Error(`Finding rules file ${rPath} must be an array`)
   const rules = raw.map((r) => {
     if (!isRecord(r) || typeof r.id !== "string" || r.check !== "grep" || typeof r.paths !== "string" || typeof r.pattern !== "string" || typeof r.message !== "string") throw new Error("Invalid finding rule")
@@ -249,8 +279,7 @@ export function recordUiManifest(uiDir: string, opts: { readonly repo: string; r
   if (!opts.repo.trim() || !SHA_RE.test(opts.head)) throw new Error("invalid repo or head sha")
   const rootReal = realpathSync(uiDir), screenshots: Array<{ path: string; route: string; viewport: string; sha256: string; bytes: number }> = []
   for (const entry of opts.entries) {
-    let rel: string, viewport: string, route: string
-    if (Array.isArray(entry)) { [rel, viewport, route] = entry } else { ({ path: rel, viewport, route } = entry as { path: string; viewport: string; route: string }) }
+    const [rel, viewport, route] = "path" in entry ? [entry.path, entry.viewport, entry.route] : entry
     if (!safeRel(rel) || !viewport || !route) throw new Error(`invalid manifest entry: ${String(rel)}`)
     const target = realpathSync(path.resolve(rootReal, rel)); if (!target.startsWith(`${rootReal}${path.sep}`)) throw new Error(`path escapes ui_dir: ${rel}`)
     const raw = readFileSync(target); if (!isValidImg(raw)) throw new Error(`invalid image header: ${rel}`)
@@ -290,34 +319,21 @@ export function verifyUiManifest(uiDir: string, opts: { expectedHead: string; ex
   return validateManifestCore(data, opts, (rel) => { const t = path.resolve(rootReal, rel); if (!t.startsWith(`${rootReal}${path.sep}`) || !existsSync(t)) return `missing screenshot: ${rel}`; try { return readFileSync(t) } catch { return `unreadable screenshot: ${rel}` } })
 }
 
-export const BASE_CHECK_MANIFEST = ["no_ci_workflows", "finding_rules", "agent_rules_cap", "typecheck", "tests"] as const
+export const BASE_CHECK_MANIFEST = ["no_ci_workflows", "finding_rules", "agent_rules_cap", "runtime_loc_cap", "typecheck", "tests"] as const
 export const FULL_CHECK_MANIFEST = [...BASE_CHECK_MANIFEST, "isolation_probes"] as const
 export const DEFAULT_CHECK_BUDGET_MS = 15_000
 export const DEFAULT_CHECK_RECEIPTS_DIR = path.join(DEFAULT_STATE_DIR, "check-receipts")
 
-const LOCKFILE_CANDIDATES = [
-  "package-lock.json",
-  "bot1/package-lock.json",
-  "bun.lock",
-  "bun.lockb",
-  "coordinator/core-ts/bun.lock",
-  "coordinator/core-ts/bun.lockb",
-  "coordinator/core-ts/package-lock.json",
-  "pnpm-lock.yaml",
-  "yarn.lock",
-] as const
+const LOCKFILE_CANDIDATES = ["package-lock.json", "bot1/package-lock.json", "bun.lock", "bun.lockb", "coordinator/core-ts/bun.lock", "coordinator/core-ts/bun.lockb", "coordinator/core-ts/package-lock.json", "pnpm-lock.yaml", "yarn.lock"] as const
 
 export interface CheckCacheKeyOptions {
-  readonly treeSha?: string
-  readonly nodeVersion?: string
-  readonly bunVersion?: string
-  readonly arch?: string
-  readonly extraLockfiles?: ReadonlyArray<string>
+  readonly treeSha?: string; readonly nodeVersion?: string; readonly bunVersion?: string
+  readonly arch?: string; readonly extraLockfiles?: ReadonlyArray<string>; readonly coordBinarySha?: string | null
 }
 
-/** Deterministic check cache key hashing (HEAD tree SHA, lockfile SHA-256s, node/bun versions, arch, check.sh SHA-256). */
+/** Deterministic check cache key hashing tree, lockfiles, runtime versions, arch, check.sh, finding_rules.json, manifest, and coord binary. */
 export async function computeCheckCacheKey(worktree: string, repoRoot?: string, opts?: CheckCacheKeyOptions): Promise<string | null> {
-  const wt = path.resolve(worktree)
+  const wt = path.resolve(worktree), rr = repoRoot ? path.resolve(repoRoot) : null
   let treeSha = sOpt(opts?.treeSha)
   if (!treeSha) {
     const tr = await execCmd(["git", "-C", wt, "rev-parse", "--verify", "HEAD^{tree}"]).catch(() => ({ code: 1, stdout: "", stderr: "" }))
@@ -327,37 +343,32 @@ export async function computeCheckCacheKey(worktree: string, repoRoot?: string, 
   }
   const lockCandidates = Array.from(new Set([...LOCKFILE_CANDIDATES, ...(opts?.extraLockfiles ?? [])])).sort()
   const lockfiles: Record<string, string> = {}
-  for (const rel of lockCandidates) {
-    const full = path.join(wt, rel)
-    const raw = await readFile(full).catch(() => null)
-    if (raw) lockfiles[rel] = sha256Hex(raw)
-  }
+  for (const rel of lockCandidates) { const raw = await readFile(path.join(wt, rel)).catch(() => null); if (raw) lockfiles[rel] = sha256Hex(raw) }
   const checkShRaw = await readFile(path.join(wt, "scripts", "check.sh")).catch(() => null)
   const checkShSha = checkShRaw ? sha256Hex(checkShRaw) : null
-  if (!checkShRaw && repoRoot) {
-    const rr = path.resolve(repoRoot)
-    if (rr !== wt) {
-      for (const rel of ["coordinator/core-ts/bun.lock", "coordinator/core-ts/bun.lockb", "coordinator/core-ts/package-lock.json"]) {
-        if (Object.hasOwn(lockfiles, rel)) continue
-        const raw = await readFile(path.join(rr, rel)).catch(() => null)
-        if (raw) lockfiles[`repoRoot:${rel}`] = sha256Hex(raw)
-      }
+  if (!checkShRaw && rr && rr !== wt) {
+    for (const rel of ["coordinator/core-ts/bun.lock", "coordinator/core-ts/bun.lockb", "coordinator/core-ts/package-lock.json"]) {
+      if (Object.hasOwn(lockfiles, rel)) continue
+      const raw = await readFile(path.join(rr, rel)).catch(() => null); if (raw) lockfiles[`repoRoot:${rel}`] = sha256Hex(raw)
     }
+  }
+  const findingRulesRaw = (await readFile(path.join(wt, "scripts", "finding_rules.json")).catch(() => null))
+    ?? (rr && rr !== wt ? await readFile(path.join(rr, "scripts", "finding_rules.json")).catch(() => null) : null)
+  const findingRulesSha = findingRulesRaw ? sha256Hex(findingRulesRaw) : null
+  const manifestHash = sha256Hex(JSON.stringify(BASE_CHECK_MANIFEST))
+  let coordBinarySha = sOpt(opts?.coordBinarySha)
+  if (!coordBinarySha && process.execPath && !/^bun(?:\.exe)?$/i.test(path.basename(process.execPath))) {
+    const binRaw = await readFile(process.execPath).catch(() => null); if (binRaw) coordBinarySha = sha256Hex(binRaw)
   }
   const nodeVersion = opts?.nodeVersion ?? process.versions.node ?? ""
   const bunVersion = opts?.bunVersion ?? (process.versions as Record<string, string | undefined>).bun ?? ""
   const arch = opts?.arch ?? process.arch
-  return sha256Hex(JSON.stringify({ v: 1, treeSha, lockfiles, nodeVersion, bunVersion, arch, checkShSha }))
+  return sha256Hex(JSON.stringify({ v: 1, treeSha, lockfiles, nodeVersion, bunVersion, arch, checkShSha, findingRulesSha, manifestHash, coordBinarySha }))
 }
 
 export interface CheckReceipt {
-  readonly v: 1
-  readonly key: string
-  readonly command: string
-  readonly exitCode: number
-  readonly output: string
-  readonly elapsedMs: number
-  readonly recordedAt: number
+  readonly v: 1; readonly key: string; readonly command: string; readonly exitCode: number
+  readonly output: string; readonly elapsedMs: number; readonly recordedAt: number
 }
 
 export function resolveCheckReceiptsDir(receiptsDir?: string): string {
@@ -366,72 +377,35 @@ export function resolveCheckReceiptsDir(receiptsDir?: string): string {
 
 export async function readCheckReceipt(key: string, receiptsDir?: string): Promise<CheckReceipt | null> {
   if (!HEX64_RE.test(key)) return null
-  const fp = path.join(resolveCheckReceiptsDir(receiptsDir), `${key}.json`)
-  const raw = await readFile(fp, "utf8").catch(() => null)
+  const raw = await readFile(path.join(resolveCheckReceiptsDir(receiptsDir), `${key}.json`), "utf8").catch(() => null)
   if (!raw) return null
   try {
-    const p = JSON.parse(raw) as unknown
+    const p: unknown = JSON.parse(raw)
     if (!isRecord(p) || p.v !== 1 || p.key !== key || typeof p.command !== "string" || typeof p.exitCode !== "number" || !Number.isInteger(p.exitCode) || typeof p.output !== "string") return null
-    return {
-      v: 1,
-      key,
-      command: p.command,
-      exitCode: p.exitCode,
-      output: p.output,
-      elapsedMs: typeof p.elapsedMs === "number" && Number.isFinite(p.elapsedMs) ? p.elapsedMs : 0,
-      recordedAt: typeof p.recordedAt === "number" && Number.isFinite(p.recordedAt) ? p.recordedAt : 0,
-    }
-  } catch {
-    return null
-  }
+    return { v: 1, key, command: p.command, exitCode: p.exitCode, output: p.output, elapsedMs: typeof p.elapsedMs === "number" && Number.isFinite(p.elapsedMs) ? p.elapsedMs : 0, recordedAt: typeof p.recordedAt === "number" && Number.isFinite(p.recordedAt) ? p.recordedAt : 0 }
+  } catch { return null }
 }
 
 export async function writeCheckReceipt(receipt: CheckReceipt, receiptsDir?: string): Promise<string | null> {
   if (!HEX64_RE.test(receipt.key)) return null
-  const dir = resolveCheckReceiptsDir(receiptsDir)
-  const target = path.join(dir, `${receipt.key}.json`)
+  const dir = resolveCheckReceiptsDir(receiptsDir), target = path.join(dir, `${receipt.key}.json`)
   const tmp = path.join(dir, `.receipt-${receipt.key.slice(0, 12)}-${crypto.randomUUID().slice(0, 8)}.tmp`)
   await mkdir(dir, { recursive: true })
-  try {
-    await writeFile(tmp, `${JSON.stringify(receipt, null, 2)}\n`, "utf8")
-    await rename(tmp, target)
-    return target
-  } catch (err) {
-    await unlink(tmp).catch(() => undefined)
-    throw err
-  }
+  try { await writeFile(tmp, `${JSON.stringify(receipt, null, 2)}\n`, "utf8"); await rename(tmp, target); return target }
+  catch (err) { await unlink(tmp).catch(() => undefined); throw err }
 }
 
-export interface CheckItemResult {
-  readonly name: string
-  readonly ok: boolean
-  readonly status: "PASS" | "FAIL" | "SKIP"
-  readonly detail: string
-  readonly elapsed_ms: number
-}
+export interface CheckItemResult { readonly name: string; readonly ok: boolean; readonly status: "PASS" | "FAIL" | "SKIP"; readonly detail: string; readonly elapsed_ms: number }
 
-export function verifyCheckManifest(
-  checks: ReadonlyArray<{ readonly name: string; readonly status: string }>,
-  expectedManifest: ReadonlyArray<string>
-): { readonly ok: boolean; readonly missing: Array<string>; readonly detail: string } {
+export function verifyCheckManifest(checks: ReadonlyArray<{ readonly name: string; readonly status: string }>, expectedManifest: ReadonlyArray<string>): { readonly ok: boolean; readonly missing: Array<string>; readonly detail: string } {
   const ran = new Set(checks.filter((c) => c.status !== "SKIP").map((c) => c.name))
   const missing = expectedManifest.filter((step) => !ran.has(step))
-  return {
-    ok: missing.length === 0,
-    missing,
-    detail: missing.length === 0 ? `${expectedManifest.length}/${expectedManifest.length} manifest steps ran` : `missing manifest step(s): ${missing.join(", ")}`,
-  }
+  return { ok: missing.length === 0, missing, detail: missing.length === 0 ? `${expectedManifest.length}/${expectedManifest.length} manifest steps ran` : `missing manifest step(s): ${missing.join(", ")}` }
 }
 
 export interface RunCheckSuiteOptions {
-  readonly repoRoot: string
-  readonly coreTsDir?: string
-  readonly full?: boolean
-  readonly dryRun?: boolean
-  readonly proofPath?: string
-  readonly budgetMs?: number
-  readonly enforceBudget?: boolean
-  readonly expectedManifest?: ReadonlyArray<string>
+  readonly repoRoot: string; readonly coreTsDir?: string; readonly full?: boolean; readonly dryRun?: boolean; readonly proofPath?: string
+  readonly budgetMs?: number; readonly enforceBudget?: boolean; readonly expectedManifest?: ReadonlyArray<string>
   readonly checkOverrides?: Readonly<Record<string, () => Promise<{ ok: boolean; status?: "PASS" | "FAIL" | "SKIP"; detail: string }>>>
 }
 
@@ -441,38 +415,26 @@ export async function runCheckSuite(opts: RunCheckSuiteOptions): Promise<{
   const t0 = performance.now(), repoRoot = path.resolve(opts.repoRoot), coreTsDir = path.resolve(opts.coreTsDir ?? path.join(repoRoot, "coordinator", "core-ts"))
   const enforceBudget = Boolean(opts.enforceBudget), budgetMs = opts.budgetMs ?? DEFAULT_CHECK_BUDGET_MS
   const runOne = async (name: string, fn: () => Promise<{ ok: boolean; status?: "PASS" | "FAIL" | "SKIP"; detail: string }>): Promise<CheckItemResult> => {
-    const ct0 = performance.now()
-    const runner = opts.checkOverrides?.[name] ?? fn
-    try {
-      const r = await runner()
-      return { name, ok: r.ok, status: r.status ?? (r.ok ? "PASS" as const : "FAIL" as const), detail: r.detail, elapsed_ms: Math.round(performance.now() - ct0) }
-    } catch (err) {
-      return { name, ok: false, status: "FAIL" as const, detail: errMsg(err), elapsed_ms: Math.round(performance.now() - ct0) }
-    }
+    const ct0 = performance.now(), runner = opts.checkOverrides?.[name] ?? fn
+    try { const r = await runner(); return { name, ok: r.ok, status: r.status ?? (r.ok ? "PASS" as const : "FAIL" as const), detail: r.detail, elapsed_ms: Math.round(performance.now() - ct0) } }
+    catch (err) { return { name, ok: false, status: "FAIL" as const, detail: errMsg(err), elapsed_ms: Math.round(performance.now() - ct0) } }
   }
-  const failDetail = (r: { code: number; stdout: string; stderr: string }) => {
-    const combined = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join("\n")
-    return combined ? boundText(combined, 4000, "tail") : `exit ${r.code}`
-  }
+  const failDetail = (r: { code: number; stdout: string; stderr: string }) => { const c = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join("\n"); return c ? boundText(c, 4000, "tail") : `exit ${r.code}` }
   const timeoutOpt = enforceBudget ? { timeoutMs: Math.max(1, budgetMs) } : {}
   const tasks: Array<Promise<CheckItemResult>> = [
     runOne("no_ci_workflows", () => checkNoCiWorkflows(repoRoot)),
     runOne("finding_rules", async () => { const r = await checkFindingRules(repoRoot); return { ok: r.ok, detail: r.ok ? `${r.checkedFiles} file(s) clean` : r.violations.map((v) => `${v.ruleId}: ${v.path}`).join("; ") } }),
     runOne("agent_rules_cap", () => checkAgentRulesCap(repoRoot)),
+    runOne("runtime_loc_cap", () => checkRuntimeCodeCap(repoRoot)),
     runOne("typecheck", async () => { const r = await execCmd(["bun", "run", "tsc", "--noEmit"], { cwd: coreTsDir, ...timeoutOpt }); return { ok: r.code === 0, detail: r.code === 0 ? "tsc --noEmit passed" : failDetail(r) } }),
     runOne("tests", async () => { const r = await execCmd(["bun", "test"], { cwd: coreTsDir, ...timeoutOpt }); return { ok: r.code === 0, detail: r.code === 0 ? splitLines(r.stdout)[0] ?? "bun test passed" : failDetail(r) } })
   ]
   if (opts.full) tasks.push(runOne("isolation_probes", async () => { const r = await runIsolationProbes(); return { ok: r.status === "PASS" && r.vacuous === 0, status: r.status, detail: `status=${r.status} vacuous=${r.vacuous}` } }))
-  const checks = await Promise.all(tasks)
-  const expectedManifest = opts.expectedManifest ?? (opts.full ? FULL_CHECK_MANIFEST : BASE_CHECK_MANIFEST)
+  const checks = await Promise.all(tasks), expectedManifest = opts.expectedManifest ?? (opts.full ? FULL_CHECK_MANIFEST : BASE_CHECK_MANIFEST)
   const manifest = verifyCheckManifest(checks, expectedManifest)
-  if (!manifest.ok) {
-    checks.push({ name: "manifest_ratchet", ok: false, status: "FAIL", detail: manifest.detail, elapsed_ms: 0 })
-  }
+  if (!manifest.ok) checks.push({ name: "manifest_ratchet", ok: false, status: "FAIL", detail: manifest.detail, elapsed_ms: 0 })
   const elapsed_ms = Math.round(performance.now() - t0)
-  if (enforceBudget && elapsed_ms > budgetMs) {
-    checks.push({ name: "budget_exceeded", ok: false, status: "FAIL", detail: `elapsed ${elapsed_ms}ms exceeded budget ${budgetMs}ms`, elapsed_ms })
-  }
+  if (enforceBudget && elapsed_ms > budgetMs) checks.push({ name: "budget_exceeded", ok: false, status: "FAIL", detail: `elapsed ${elapsed_ms}ms exceeded budget ${budgetMs}ms`, elapsed_ms })
   const ok = checks.every((c) => c.ok)
   if (opts.proofPath && !opts.dryRun) {
     const resolved = path.resolve(opts.proofPath); await mkdir(path.dirname(resolved), { recursive: true })
