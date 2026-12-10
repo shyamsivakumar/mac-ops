@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
@@ -112,7 +112,19 @@ describe("ACP worktree lifecycle with mocked runCmd/runCmdBytes", () => {
     )
     expect(prep.baseSha).toBe(SHA_BASE)
     expect(prep.isGate).toBe(false)
+    expect(prep.promptSuffix).toContain("Do not push or run gh.")
     expect(cmds.some((c) => c.includes("--bundle-in") && c.includes(prep.worktree))).toBe(true)
+
+    const prepDedupBuild = await prepareAcpWorktree(
+      { attempt: "att-1b", kind: "build", title: "T", brief: "Do not call gh.", repo: "o/demo", ticket: 5 },
+      { home, worktreesRoot: wtRoot, tmpDir, wrapperPath: "/w", runCmd },
+    )
+    expect(prepDedupBuild.promptSuffix).toBe("")
+    const prepDedupGate = await prepareAcpWorktree(
+      { attempt: "att-1g", kind: "gate", title: "G", brief: "Emit VERDICT: PASS", repo: "o/demo", ticket: 5 },
+      { home, worktreesRoot: wtRoot, tmpDir, wrapperPath: "/w", runCmd },
+    )
+    expect(prepDedupGate.promptSuffix).toBe("\n\nSandbox: read-only checkout.")
 
     const ended: CoordEvent = { v: JOURNAL_SCHEMA_VERSION, ts: 100, event: "run_ended", data: { outcome: "finished" } }
     const delBuild = await deliverAcpWorktree(
@@ -220,7 +232,7 @@ describe("ACP registry, adapter, and supervisor poll/reconcile", () => {
   test("serveAcpSupervisor preserves ticket, pr, head, model through deliver into run_ended and gate_verdict", async () => {
     const root = makeTmp("acp-meta-"), stateDir = path.join(root, "s"), inboxDir = path.join(stateDir, "in"), logDir = path.join(root, "l"), journalDir = path.join(root, "j"), statePath = path.join(stateDir, "sup.json"), wt = path.join(root, "wt"), mockAgent = path.join(root, "mock.ts")
     mkdirSync(wt, { recursive: true })
-    writeFileSync(mockAgent, `for await (const line of console) { if (!line.trim()) continue; const m = JSON.parse(line); if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } })); else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "a1" } })); else if (m.method === "session/prompt") { console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "CHECK: PASS ${SHA_NEW}\\nVERDICT: PASS" } } } })); console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } })); break; } }`)
+    writeFileSync(mockAgent, `for await (const line of console) { if (!line.trim()) continue; const m = JSON.parse(line); if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } })); else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "a1" } })); else if (m.method === "session/set_model") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} })); else if (m.method === "session/prompt") { console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "CHECK: PASS ${SHA_NEW}\\nVERDICT: PASS" } } } })); console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } })); break; } }`)
     const adapter = makeAcpAdapter({ stateDir, inboxDir, statePath })
     await adapter.start({ attempt: "att-b", kind: "build", title: "B", brief: "Go", repo: "o/r", ticket: 42, pr: 9, head: SHA_BASE, runner: "mock", modelSelection: { model: "claude-opus" } })
     await adapter.start({ attempt: "att-g", kind: "gate", title: "G", brief: "Rev", repo: "o/r", ticket: 42, pr: 9, head: SHA_NEW, runner: "mock", taskType: "review", modelSelection: { model: "gpt-6.2-sol" } })
@@ -242,6 +254,129 @@ describe("ACP registry, adapter, and supervisor poll/reconcile", () => {
     expect(endedBuild?.model).toBe("claude-opus")
     expect(endedBuild?.data).toMatchObject({ branch: "coord/t-42", base: "main", model: "claude-opus" })
     expect({ m: verdict?.model, rm: verdict?.data?.reviewerModel }).toEqual({ m: "gpt-6.2-sol", rm: "gpt-6.2-sol" })
+  })
+
+  test("serveAcpSupervisor enforces runTimeoutMs on hung mock ACP agent", async () => {
+    const root = makeTmp("acp-timeout-"), stateDir = path.join(root, "s"), inboxDir = path.join(stateDir, "in")
+    const logDir = path.join(root, "l"), journalDir = path.join(root, "j"), statePath = path.join(stateDir, "sup.json")
+    const mockAgent = path.join(root, "hung-acp.ts")
+    writeFileSync(mockAgent, [
+      'for await (const line of console) {',
+      '  if (!line.trim()) continue; const m = JSON.parse(line);',
+      '  if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }));',
+      '  else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "hung-1" } }));',
+      '  else if (m.method === "session/prompt") { await new Promise(() => {}); }',
+      '}',
+    ].join("\n"))
+    const adapter = makeAcpAdapter({ stateDir, inboxDir, statePath })
+    await adapter.start({ attempt: "att-timeout", kind: "build", title: "Hung", brief: "Hang", runner: "mock" })
+    const ac = new AbortController()
+    await serveAcpSupervisor({
+      stateDir, statePath, inboxDir, logDir, journalDir, pollIntervalMs: 25, runTimeoutMs: 80, signal: ac.signal,
+      registry: { mock: { command: process.execPath, args: [mockAgent], enabled: true } },
+      onPoll: (evs) => { if (evs.some((e) => e.event === "run_ended")) ac.abort() },
+    })
+    const j = await readJournal(journalDir)
+    const ev = j.events.find((e) => e.event === "run_ended" && e.attempt === "att-timeout")
+    expect(ev?.data).toMatchObject({ outcome: "failed", reason: "run_timeout" })
+  })
+
+  test("serveAcpSupervisor captures stderr on non-zero exit and writes .jsonl session log", async () => {
+    const root = makeTmp("acp-stderr-"), stateDir = path.join(root, "s"), inboxDir = path.join(stateDir, "in")
+    const logDir = path.join(root, "l"), journalDir = path.join(root, "j"), statePath = path.join(stateDir, "sup.json")
+    const mockAgent = path.join(root, "err-acp.ts")
+    writeFileSync(mockAgent, [
+      'for await (const line of console) {',
+      '  if (!line.trim()) continue; const m = JSON.parse(line);',
+      '  if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }));',
+      '  else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "err-1" } }));',
+      '  else if (m.method === "session/prompt") {',
+      '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "partial" } } } }));',
+      '    console.error("fatal: boom on stderr");',
+      '    process.exit(2);',
+      '  }',
+      '}',
+    ].join("\n"))
+    const adapter = makeAcpAdapter({ stateDir, inboxDir, statePath })
+    const sid = await adapter.start({ attempt: "att-err", kind: "build", title: "Err", brief: "Crash", runner: "mock" })
+    const ac = new AbortController()
+    await serveAcpSupervisor({
+      stateDir, statePath, inboxDir, logDir, journalDir, pollIntervalMs: 25, signal: ac.signal,
+      registry: { mock: { command: process.execPath, args: [mockAgent], enabled: true } },
+      onPoll: (evs) => { if (evs.some((e) => e.event === "run_ended")) ac.abort() },
+    })
+    const j = await readJournal(journalDir)
+    const ev = j.events.find((e) => e.event === "run_ended" && e.attempt === "att-err")
+    expect(ev?.data).toMatchObject({ outcome: "failed", reason: "agent_exited" })
+    expect(String(ev?.data?.stderr ?? "")).toContain("fatal: boom on stderr")
+    const jsonlPath = path.join(logDir, `${sid}.jsonl`)
+    expect(existsSync(jsonlPath)).toBe(true)
+    expect(readFileSync(jsonlPath, "utf8")).toContain("agent_message_chunk")
+  })
+})
+
+describe("gate reply delegation and BLOCKED_ENV escape hatch", () => {
+  const baseMeta = (isGate: boolean) => ({
+    sessionId: "acp-g1", runner: "codex", attempt: "att-g1", kind: isGate ? "gate" : "build",
+    repo: "o/demo", ticket: 7, pr: 7, head: SHA_NEW, model: "gpt-6.2-sol", title: "T",
+    worktree: "/wt/1", checkout: "/co/demo", baseSha: SHA_BASE, baseBranch: "main",
+    targetBranch: "acp/pr-7", isGate,
+  })
+
+  test("deliverAcpWorktree gate delegates to parseGateReply (minor-only PASS, CONFLICT -> SPLIT, exact head SHA)", async () => {
+    const minorPassReply = [
+      `CHECK: PASS ${SHA_NEW}`,
+      "```json",
+      JSON.stringify({ verdict: "FAIL", findings: [{ severity: "minor", path: "a.ts", line: 1, text: "nit" }] }),
+      "```",
+      "VERDICT: FAIL",
+    ].join("\n")
+    const resMinor = await deliverAcpWorktree(
+      baseMeta(true),
+      { v: JOURNAL_SCHEMA_VERSION, ts: 1, event: "run_ended", data: { outcome: "finished", final: minorPassReply } },
+    )
+    expect(resMinor.extraEvents[0]?.data).toMatchObject({ verdict: "PASS", base: "main", runner: "codex", reviewerModel: "gpt-6.2-sol" })
+
+    const conflictReply = [
+      `CHECK: FAIL ${SHA_NEW}`,
+      "```json",
+      JSON.stringify({ verdict: "PASS", findings: [] }),
+      "```",
+      "VERDICT: PASS",
+    ].join("\n")
+    const resConflict = await deliverAcpWorktree(
+      baseMeta(true),
+      { v: JOURNAL_SCHEMA_VERSION, ts: 2, event: "run_ended", data: { outcome: "finished", final: conflictReply } },
+    )
+    expect(resConflict.extraEvents[0]?.data).toMatchObject({ verdict: "SPLIT", base: "main" })
+
+    const wrongShaReply = `CHECK: PASS ${SHA_BASE}\nVERDICT: PASS`
+    const resWrongSha = await deliverAcpWorktree(
+      baseMeta(true),
+      { v: JOURNAL_SCHEMA_VERSION, ts: 3, event: "run_ended", data: { outcome: "finished", final: wrongShaReply } },
+    )
+    expect(resWrongSha.extraEvents[0]?.data).toMatchObject({ verdict: "FAIL", reason: "missing_or_conflicting_verdict", base: "main" })
+
+    const resUiMissing = await deliverAcpWorktree(
+      { ...baseMeta(true), uiVisual: true },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 4, event: "run_ended", data: { outcome: "finished", final: `CHECK: PASS ${SHA_NEW}\nVERDICT: PASS` } },
+    )
+    expect(resUiMissing.extraEvents[0]?.data).toMatchObject({ verdict: "FAIL", reason: "missing_or_conflicting_verdict" })
+  })
+
+  test("deliverAcpWorktree builder with BLOCKED_ENV emits blocked_env and decision_opened", async () => {
+    const res = await deliverAcpWorktree(
+      baseMeta(false),
+      { v: JOURNAL_SCHEMA_VERSION, ts: 10, event: "run_ended", data: { outcome: "finished", final: "Tried running tests.\nBLOCKED_ENV: missing bun" } },
+      { wrapperPath: "/w", runCmdBytes: async () => ({ rc: 0, stdout: new Uint8Array(), stderr: "" }) },
+    )
+    expect(res.event.data).toMatchObject({ outcome: "blocked_env", reason: "blocked_env", detail: "missing bun" })
+    expect(res.extraEvents).toHaveLength(1)
+    expect(res.extraEvents[0]).toMatchObject({
+      event: "decision_opened",
+      kind: "needs_you",
+      data: { reason: "blocked_env", detail: "missing bun" },
+    })
   })
 })
 
