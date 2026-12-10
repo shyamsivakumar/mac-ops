@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { gunzipSync } from "node:zlib"
 import { Cause, Effect, Exit } from "effect"
-import { serveAcpSupervisor } from "./acp"
+import { loadAcpRegistry, serveAcpSupervisor } from "./acp"
 import { deliverAcpWorktree, prepareAcpWorktree } from "./acp_delivery"
 import * as ask from "./ask"
 import { evaluateSessions } from "./behavioral"
@@ -27,7 +27,7 @@ import * as place from "./place"
 import * as props from "./props"
 import * as reap from "./reap"
 import * as route from "./route"
-import { buildIsolatedCommand, checkHostIsolation, DEFAULT_WRAPPER_PATH, killAgentPid, runIsolationProbes } from "./sandbox"
+import { buildIsolatedCommand, checkHostIsolation, DEFAULT_BUILDER_HOME, DEFAULT_WRAPPER_PATH, killAgentPid, runIsolationProbes } from "./sandbox"
 import * as score from "./score"
 import { listServices, registerService, startServiceProxy, unregisterService } from "./service_proxy"
 import { DEFAULT_MAX_IN_FLIGHT, collectReplayTargets, makeFakeAdapters, makeSyntheticDryRunPlan, planActivitiesFromJournal, runShell, type TargetRef } from "./shell"
@@ -137,7 +137,8 @@ const formatHelp = (): string => [
   "  coord proxy <register|unregister|ls|serve> ...",
   "  coord medic [--journal <p>] [--state-dir <p>] [--models <p>] [--dry-run] [--now <ms>] [--json]",
   "  coord checkpoint <pause|resume|ls|discard> ...",
-  "  coord skills <ls|prompt> [--repo <p>] [--role <r>] [--sandbox-only] [--include-user] [--json]"
+  "  coord skills <ls|prompt> [--repo <p>] [--role <r>] [--sandbox-only] [--include-user] [--json]",
+  "  coord auth <status|setup|claude|codex|cursor> [--dry-run] [--json]"
 ].join("\n")
 
 const collectAutoSessionPaths = (): Array<string> => {
@@ -763,6 +764,79 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         return { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : res.text }
       }
       return { code: 1, stderr: "coord skills: expected subcommand <ls|prompt>" }
+    }
+    if (cmd === "auth") {
+      const AUTH_LOGIN_CMDS: Readonly<Record<string, ReadonlyArray<string>>> = {
+        claude: ["sudo", "-iu", "agent-builder", `${DEFAULT_BUILDER_HOME}/.local/bin/claude`, "auth", "login"],
+        codex: ["sudo", "-iu", "agent-builder", `${DEFAULT_BUILDER_HOME}/.local/bin/codex`, "login"],
+        cursor: ["sudo", "-iu", "agent-builder", `${DEFAULT_BUILDER_HOME}/.local/bin/cursor-agent`, "login"]
+      }
+      const sub = rest[0] && !rest[0].startsWith("-") ? rest[0] : "status"
+      const subrest = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest
+      const f = parseFlags(subrest, new Set(["--dry-run", "--json"]))
+      if (f.error) return { code: 1, stderr: `coord auth ${sub}: ${f.error}` }
+      if (f.positional.length > 0) return { code: 1, stderr: `coord auth ${sub}: unexpected argument ${f.positional[0]}` }
+
+      const repoRoot = resolveRepoRoot()
+      if (sub === "status") {
+        const reg = loadAcpRegistry(undefined, path.join(repoRoot, "coordinator", "config", "acp_runners.json"))
+        const host = yield* Effect.promise(() => checkHostIsolation())
+        const pfAnchorInstalled = existsSync("/etc/pf.anchors/agent-builder")
+        const providers = Object.entries(reg).map(([name, spec]) => ({
+          name,
+          enabled: spec.enabled !== false,
+          auth: spec.auth ?? null,
+          loginCommand: name in AUTH_LOGIN_CMDS ? `coord auth ${name}` : null
+        }))
+        const payload = { hostReady: host.ready, pfAnchorInstalled, providers }
+        if (f.json) return { code: 0, stdout: JSON.stringify(payload, null, 2) }
+        const lines = [
+          `host_ready=${host.ready} pf_anchor=${pfAnchorInstalled}`,
+          ...providers.map((p) => `  ${p.name}: enabled=${p.enabled}${p.loginCommand ? ` login="${p.loginCommand}"` : ""}`)
+        ]
+        return { code: 0, stdout: lines.join("\n") }
+      }
+
+      if (sub === "setup") {
+        const cmds: Array<ReadonlyArray<string>> = [
+          ["sudo", path.join(repoRoot, "scripts", "host-isolation-setup.sh")],
+          ["sudo", path.join(repoRoot, "scripts", "install-agent-builder-pf.sh")]
+        ]
+        if (f.dryRun) {
+          return {
+            code: 0,
+            stdout: f.json
+              ? JSON.stringify({ dryRun: true, commands: cmds }, null, 2)
+              : cmds.map((c) => `[dry-run] ${c.join(" ")}`).join("\n")
+          }
+        }
+        for (const argv of cmds) {
+          const code = yield* Effect.promise(() =>
+            Bun.spawn([...argv], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited
+          )
+          if (code !== 0) return { code, stderr: `coord auth setup: command failed (${code}): ${argv.join(" ")}` }
+        }
+        return { code: 0, stdout: f.json ? JSON.stringify({ ok: true, commands: cmds }) : "coord auth setup: complete" }
+      }
+
+      const loginArgv = AUTH_LOGIN_CMDS[sub]
+      if (!loginArgv) return { code: 1, stderr: "coord auth: expected subcommand <status|setup|claude|codex|cursor>" }
+      if (f.dryRun) {
+        return {
+          code: 0,
+          stdout: f.json
+            ? JSON.stringify({ dryRun: true, provider: sub, command: loginArgv }, null, 2)
+            : `[dry-run] ${loginArgv.join(" ")}`
+        }
+      }
+      const code = yield* Effect.promise(() =>
+        Bun.spawn([...loginArgv], { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited
+      )
+      return {
+        code,
+        stdout: code === 0 ? (f.json ? JSON.stringify({ ok: true, provider: sub }) : `coord auth ${sub}: ok`) : undefined,
+        stderr: code !== 0 ? `coord auth ${sub}: exited with code ${code}` : undefined
+      }
     }
     return { code: 1, stderr: `coord: unknown command ${cmd}` }
   })

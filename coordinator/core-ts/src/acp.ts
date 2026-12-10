@@ -179,7 +179,7 @@ export const DEFAULT_ACP_REGISTRY: Readonly<Record<string, AcpRunnerSpec>> = {
     env: { ANTIGRAVITY_HARNESS_PATH: "~/.local/opt/agy-acp/current/localharness_external" },
     mode: "yolo",
     default_model: "gemini-4-neon-high",
-    enabled: true
+    enabled: false
   },
   claude: {
     command: ["claude-agent-acp"],
