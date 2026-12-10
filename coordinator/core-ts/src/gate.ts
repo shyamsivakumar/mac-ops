@@ -10,17 +10,24 @@ export interface BlindGateInput {
   readonly checkExitCode: number; readonly checkOutput: string; readonly uiVisual?: boolean
 }
 
+export function boundText(text: string, maxChars: number, mode: "head" | "tail"): string {
+  const cap = Math.max(0, maxChars)
+  if (text.length <= cap) return text
+  const marker = `\n[...truncated ${text.length - cap} chars]\n`
+  return mode === "head" ? `${text.slice(0, cap)}${marker}` : `${marker}${text.slice(text.length - cap)}`
+}
+
 export function buildBlindGatePrompt(input: BlindGateInput): string {
   const target = input.pr ? `${input.repo}#${input.pr}` : input.ticket ? `${input.repo}#${input.ticket}` : input.repo
   const tags = [`CHECK: PASS|FAIL ${input.head}`, ...(input.uiVisual ? [`UI_VISUAL: PASS|FAIL ${input.head}`] : [])]
   return [
     `Blind review for ${target} at exact head ${input.head}.`,
-    "Judge ONLY from the quoted acceptance criteria, git diff, and verbatim host check output below. Cite verbatim quotes for every finding.",
+    "Judge strictly from the quoted acceptance criteria, git diff, and verbatim host check output below. Cite verbatim quotes for every finding.",
     "", "## Acceptance Criteria", input.acceptanceCriteria.trim() || "(none provided)",
-    "", "## Git Diff", "```diff", input.diff.trimEnd(), "```",
-    "", `## Host Check (${input.checkCommand}, exit ${input.checkExitCode})`, "```text", input.checkOutput.trimEnd(), "```",
+    "", "## Git Diff", "```diff", boundText(input.diff.trimEnd(), 60_000, "head"), "```",
+    "", `## Host Check (${input.checkCommand}, exit ${input.checkExitCode})`, "```text", boundText(input.checkOutput.trimEnd(), 16_000, "tail"), "```",
     "", "## Required Output Format",
-    '1. A ```json block: {"verdict":"PASS"|"FAIL","findings":[{"severity":"critical"|"major"|null,"path":"...","line":null,"text":"..."}]}',
+    '1. A ```json block: {"verdict":"PASS"|"FAIL","findings":[{"severity":"critical"|"major"|"minor"|null,"path":"...","line":null,"text":"..."}]}',
     `2. Evidence line(s): ${tags.join(", ")}`,
     "3. Final line: VERDICT: PASS or VERDICT: FAIL"
   ].join("\n")
@@ -239,12 +246,16 @@ export async function runCheckSuite(opts: { repoRoot: string; coreTsDir?: string
     try { const r = await fn(); return { name, ok: r.ok, status: r.status ?? (r.ok ? "PASS" as const : "FAIL" as const), detail: r.detail } }
     catch (err) { return { name, ok: false, status: "FAIL" as const, detail: errMsg(err) } }
   }
+  const failDetail = (r: { code: number; stdout: string; stderr: string }) => {
+    const combined = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join("\n")
+    return combined ? boundText(combined, 4000, "tail") : `exit ${r.code}`
+  }
   const tasks = [
     runOne("no_ci_workflows", () => checkNoCiWorkflows(repoRoot)),
     runOne("finding_rules", async () => { const r = await checkFindingRules(repoRoot); return { ok: r.ok, detail: r.ok ? `${r.checkedFiles} file(s) clean` : r.violations.map((v) => `${v.ruleId}: ${v.path}`).join("; ") } }),
     runOne("agent_rules_cap", () => checkAgentRulesCap(repoRoot)),
-    runOne("typecheck", async () => { const r = await execCmd(["bun", "run", "tsc", "--noEmit"], { cwd: coreTsDir }); return { ok: r.code === 0, detail: r.code === 0 ? "tsc --noEmit passed" : splitLines(r.stderr || r.stdout)[0] ?? `exit ${r.code}` } }),
-    runOne("tests", async () => { const r = await execCmd(["bun", "test"], { cwd: coreTsDir }); return { ok: r.code === 0, detail: r.code === 0 ? splitLines(r.stdout)[0] ?? "bun test passed" : splitLines(r.stderr || r.stdout)[0] ?? `exit ${r.code}` } })
+    runOne("typecheck", async () => { const r = await execCmd(["bun", "run", "tsc", "--noEmit"], { cwd: coreTsDir }); return { ok: r.code === 0, detail: r.code === 0 ? "tsc --noEmit passed" : failDetail(r) } }),
+    runOne("tests", async () => { const r = await execCmd(["bun", "test"], { cwd: coreTsDir }); return { ok: r.code === 0, detail: r.code === 0 ? splitLines(r.stdout)[0] ?? "bun test passed" : failDetail(r) } })
   ]
   if (opts.full) tasks.push(runOne("isolation_probes", async () => { const r = await runIsolationProbes(); return { ok: r.status === "PASS" && r.vacuous === 0, status: r.status, detail: `status=${r.status} vacuous=${r.vacuous}` } }))
   const checks = await Promise.all(tasks), ok = checks.every((c) => c.ok), elapsed_ms = Math.round(performance.now() - t0)

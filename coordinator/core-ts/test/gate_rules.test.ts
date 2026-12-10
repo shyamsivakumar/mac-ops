@@ -58,10 +58,34 @@ describe("buildBlindGatePrompt", () => {
     expect(prompt).toContain("+export const ok = true")
     expect(prompt).toContain("## Host Check (bun test, exit 1)")
     expect(prompt).toContain("FAIL src/a.test.ts: expected 200 got 500")
+    expect(prompt).toContain("Judge strictly from the quoted acceptance criteria")
+    expect(prompt).toContain('"severity":"critical"|"major"|"minor"|null')
     expect(prompt).not.toContain("I carefully verified")
     expect(prompt).not.toContain("Builder check:")
     expect(prompt).not.toContain("Self-review verdict:")
     expect(prompt).not.toContain("Prior round:")
+  })
+
+  test("truncates oversized diff (head) and checkOutput (tail) with marker and advertises minor", () => {
+    const bigDiff = "HEAD_MARKER\n" + "a".repeat(60_500) + "\nEND_DIFF_MARKER"
+    const bigOut = "START_OUT_MARKER\n" + "b".repeat(16_500) + "\nTAIL_OUT_MARKER"
+    const prompt = buildBlindGatePrompt({
+      repo: "o/r",
+      ticket: 1,
+      pr: null,
+      head: HEAD,
+      acceptanceCriteria: "AC",
+      diff: bigDiff,
+      checkCommand: "bun test",
+      checkExitCode: 1,
+      checkOutput: bigOut,
+    })
+    expect(prompt).toContain("HEAD_MARKER")
+    expect(prompt).not.toContain("END_DIFF_MARKER")
+    expect(prompt).toContain("[...truncated ")
+    expect(prompt).toContain("TAIL_OUT_MARKER")
+    expect(prompt).not.toContain("START_OUT_MARKER")
+    expect(prompt).toContain('"minor"')
   })
 })
 
@@ -204,5 +228,36 @@ describe("repo rules, CI ban, finding rules, UI manifest, and check suite", () =
     expect(suite.checks.every((c) => c.status === "PASS")).toBe(true)
     expect(existsSync(proofPath)).toBe(false)
     expect(readFileSync(path.join(repo, "coordinator", "config", "AGENT-RULES.md"), "utf8")).toContain("Clean rule")
+  })
+
+  test("runCheckSuite preserves multi-line failure diagnostics and bounds tail to 4000 chars", async () => {
+    const repo = makeTmp("chk-fail-")
+    const core = path.join(repo, "coordinator", "core-ts")
+    mkdirSync(path.join(repo, "coordinator", "config"), { recursive: true })
+    mkdirSync(path.join(repo, "scripts"), { recursive: true })
+    mkdirSync(path.join(core, "src"), { recursive: true })
+    writeFileSync(path.join(repo, "coordinator", "config", "AGENT-RULES.md"), "1. Clean rule. [expires: 2027-01-09]\n")
+    writeFileSync(path.join(repo, "scripts", "finding_rules.json"), "[]\n")
+    writeFileSync(path.join(core, "package.json"), JSON.stringify({
+      name: "mini",
+      version: "0.0.1",
+      scripts: {
+        tsc: `bun -e 'console.log("TSC_" + "HEAD_LINE\\n" + "x".repeat(4500) + "\\nTSC_" + "TAIL_LINE_2"); process.exit(1)'`,
+        test: "bun test",
+      },
+    }))
+    writeFileSync(path.join(core, "src", "fail.test.ts"), 'import { expect, test } from "bun:test"; test("multiline fail", () => expect(1).toBe(2));\n')
+
+    const suite = await runCheckSuite({ repoRoot: repo, coreTsDir: core, dryRun: true })
+    expect(suite.ok).toBe(false)
+    const tc = suite.checks.find((c) => c.name === "typecheck")
+    const ts = suite.checks.find((c) => c.name === "tests")
+    expect(tc?.status).toBe("FAIL")
+    expect(tc?.detail).toContain("TSC_TAIL_LINE_2")
+    expect(tc?.detail).toContain("[...truncated ")
+    expect(tc?.detail).not.toContain("TSC_HEAD_LINE")
+    expect(ts?.status).toBe("FAIL")
+    expect(ts?.detail).toContain("Expected: 2")
+    expect(ts?.detail).toContain("Received: 1")
   })
 })

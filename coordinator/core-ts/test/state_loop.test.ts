@@ -111,10 +111,28 @@ describe("pure builder prompt and skills", () => {
     })
     expect(prompt).toContain("verify-foo: Verify foo invariants (.agents/skills/verify-foo/SKILL.md)")
     expect(prompt).toContain("1. Keep minimal.")
+    expect(prompt).toContain("Gate Findings (fix only these):")
     expect(prompt).toContain("Missing edge check")
+    expect(prompt).toContain("Time budget: 15m.")
+    expect(prompt).toContain("BLOCKED_ENV:")
     for (const banned of ["gh issue", "gh pr", "git push", "coordq gatekeep", "best-of-25"]) {
       expect(prompt.toLowerCase()).not.toContain(banned)
     }
+
+    // Verify omission notice when repo skills exceed the 2048-byte budget
+    const bigRepo = makeTmp("coord-big-skills-")
+    for (let i = 0; i < 15; i += 1) {
+      const sName = `skill-${String(i).padStart(2, "0")}`
+      mkdirSync(path.join(bigRepo, ".agents", "skills", sName), { recursive: true })
+      writeFileSync(
+        path.join(bigRepo, ".agents", "skills", sName, "SKILL.md"),
+        `---\nname: ${sName}\ndescription: ${"Long skill description ".repeat(8)}#${i}\n---\nBody\n`,
+      )
+    }
+    const bigSkills = discoverRepoSkills(bigRepo)
+    expect(bigSkills.omittedCount).toBeGreaterThan(0)
+    const bigPrompt = buildPureBuilderPrompt({ repo: "o/r", ticket: 43, title: "Big", body: "B", repoRoot: bigRepo })
+    expect(bigPrompt).toContain(`(${bigSkills.omittedCount} additional repo skill(s) omitted due to byte budget; inspect .agents/skills/ if needed)`)
 
     const realRoot = resolveRepoRoot()
     const realPrompt = buildPureBuilderPrompt({ repo: "shyam/mac-ops", ticket: 1, title: "T", body: "B", repoRoot: realRoot })
@@ -203,7 +221,7 @@ describe("runTick hermetic pipeline", () => {
       gh: async () => ({ code: 0, stdout: "", stderr: "" }),
       launchRunner: async (r: { kind: "build" | "fix" }) => { launchKinds.push(r.kind); return { ok: true } },
       extractDiff: async () => ({ diff: "+bad\n" }),
-      runHostCheck: async () => ({ command: "bun test", exitCode: 1, output: "1 fail" }),
+      runHostCheck: async () => ({ command: "bun test", exitCode: 0, output: "1 pass" }),
       runGateReviewer: async () => ({
         reviewerModel: "claude-opus",
         thread: "t-g",
@@ -221,6 +239,72 @@ describe("runTick hermetic pipeline", () => {
     expect(decs).toHaveLength(1)
     expect(decs[0]?.target).toBe("o/r#20")
     expect(foldState((await readJournal(jDir)).events).decisions.has("o/r#20")).toBe(true)
+  })
+
+  test("red host check short-circuits directly to fix without calling runGateReviewer or enqueuing ACP gate", async () => {
+    const jDir = makeTmp("coord-red-chk-j-")
+    const sDir = makeTmp("coord-red-chk-s-")
+    const repoRoot = makeTmp("coord-red-chk-r-")
+    const launchPrompts: string[] = []
+    let gateCalls = 0
+    const run: CompletedRun = {
+      repo: "o/r", ticket: 21, pr: 21, head: HEAD_B, worktree: "/tmp/wt-21",
+      runner: "claude", model: "claude-opus", thread: "t-b", acceptanceCriteria: "Must pass",
+    }
+    const rInline = await runTick({
+      journalDir: jDir, stateDir: sDir, repoRoot, nowMs: 1_700_000_040_000, maxLoad: 10_000,
+      issues: [], completedRuns: [run],
+      gh: async () => ({ code: 0, stdout: "", stderr: "" }),
+      launchRunner: async (r) => { launchPrompts.push(r.prompt); return { ok: true } },
+      extractDiff: async () => ({ diff: "+bad\n" }),
+      runHostCheck: async () => ({ command: "bun test", exitCode: 1, output: "FAIL test/a.test.ts: expected 1 got 2" }),
+      runGateReviewer: async () => { gateCalls += 1; return { reply: "", reviewerModel: "gpt-6.2-sol", thread: "g-1" } },
+    })
+    expect(gateCalls).toBe(0)
+    expect(launchPrompts).toHaveLength(1)
+    expect(launchPrompts[0]).toContain("FAIL test/a.test.ts: expected 1 got 2")
+    expect(rInline.emitted.some((e) => e.event === "check_ran")).toBe(true)
+    expect(rInline.emitted.some((e) => e.event === "gate_verdict")).toBe(false)
+
+    // Also verify async completedBuilders path skips enqueuing an ACP gate job on red host check
+    const jAsync = makeTmp("coord-red-async-j-"), sAsync = makeTmp("coord-red-async-s-")
+    await appendEvents(jAsync, [
+      { v: 2, ts: 1_700_000_090_000, event: "run_started", actor: "tick", repo: "o/r", ticket: 22, pr: 22, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/r#22:1", kind: "build" },
+      { v: 2, ts: 1_700_000_095_000, event: "run_ended", actor: "acp-supervisor", repo: "o/r", ticket: 22, pr: 22, head: HEAD_A, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/r#22:1", kind: "build", data: { outcome: "finished", branch: "coord/t-22", base: "main", checkout: "/tmp/co", runner: "claude", model: "opus" } },
+    ])
+    const asyncLaunch: string[] = []
+    const rAsync = await runTick({
+      journalDir: jAsync, stateDir: sAsync, repoRoot, nowMs: 1_700_000_100_000, maxLoad: 10_000, issues: [],
+      gh: async () => ({ code: 0, stdout: "[]", stderr: "" }),
+      launchRunner: async (r) => { asyncLaunch.push(r.kind); return { ok: true } },
+      extractDiff: async () => ({ diff: "+broken\n" }),
+      runHostCheck: async () => ({ command: "bun test", exitCode: 1, output: "typecheck failed line 1\ntypecheck failed line 2" }),
+    })
+    expect(asyncLaunch).toEqual(["fix"])
+    expect(rAsync.emitted.some((e) => e.event === "run_started" && e.kind === "gate")).toBe(false)
+    expect(existsSync(path.join(sAsync, "acp-inbox"))).toBe(false)
+  })
+
+  test("expired lease triggers best-effort ACP stop when supervisor state matches target", async () => {
+    const jDir = makeTmp("coord-exp-j-"), sDir = makeTmp("coord-exp-s-"), repoRoot = makeTmp("coord-exp-r-")
+    await appendEvents(jDir, [
+      { v: 2, ts: 1_700_000_000_000, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 77, data: { target: "o/r#77", owner: "tick", acquiredAt: 1_700_000_000_000, expiresAt: 1_700_000_010_000, ttlMs: 10_000 } },
+    ])
+    writeFileSync(path.join(sDir, "acp-supervisor.json"), JSON.stringify({
+      version: 1,
+      supervisor_pid: process.pid,
+      updated_at: 1_700_000_005_000,
+      sessions: {
+        "acp-77": { session_id: "acp-77", runner: "claude", pid: process.pid, attempt: "build:o/r#77:1", repo: "o/r", title: "o/r#77", started_at: 1_700_000_001_000 },
+        "acp-7": { session_id: "acp-7", runner: "claude", pid: process.pid, attempt: "build:o/r#7:1", repo: "o/r", title: "o/r#7", started_at: 1_700_000_001_000 },
+      },
+    }))
+    const res = await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, nowMs: 1_700_000_020_000, maxLoad: 10_000, issues: [] })
+    expect(res.expired).toBe(1)
+    const inbox = readdirSync(path.join(sDir, "acp-inbox"))
+    expect(inbox).toHaveLength(1)
+    const stopMsg = JSON.parse(readFileSync(path.join(sDir, "acp-inbox", inbox[0]!), "utf8")) as Record<string, unknown>
+    expect(stopMsg).toEqual({ type: "stop", sessionId: "acp-77" })
   })
 })
 
@@ -318,5 +402,62 @@ describe("live multi-repo discovery, v1 rows, and async 2-tick flow", () => {
     expect(files).toHaveLength(1)
     const job = JSON.parse(readFileSync(path.join(sDir, "acp-inbox", files[0]!), "utf8")) as Record<string, unknown>
     expect(job.type).toBe("start"); expect(job.branch).toBe("coord/t-7"); expect(job.checkout).toBe("/tmp/no-git-needed"); expect(job.modelSelection).toEqual({ model: "opus" })
+  })
+
+  test("threads uiVisual when repo has uiVisualGate: true and issue has type:ui", async () => {
+    const repoRoot = makeTmp("coord-uiv-r-"), jDir = makeTmp("coord-uiv-j-"), sDir = makeTmp("coord-uiv-s-")
+    mkdirSync(path.join(repoRoot, "coordinator", "config"), { recursive: true })
+    writeFileSync(path.join(repoRoot, "coordinator", "config", "tickets.json"), JSON.stringify({
+      maxLiveThreads: 2,
+      repos: { "o/web": { uiVisualGate: true }, "o/api": {} },
+    }))
+    expect(loadTicketRepos(repoRoot).repos).toEqual([
+      { repo: "o/web", uiVisualGate: true },
+      { repo: "o/api" },
+    ])
+
+    let seenPrompt = ""
+    const run: CompletedRun = {
+      repo: "o/web", ticket: 30, pr: 30, head: HEAD_A, worktree: "/tmp/wt-30",
+      runner: "claude", model: "claude-opus", thread: "t-b", acceptanceCriteria: "UI renders",
+    }
+    const res = await runTick({
+      journalDir: jDir, stateDir: sDir, repoRoot, nowMs: 1_700_000_200_000, maxLoad: 10_000,
+      issues: [{ repo: "o/web", number: 30, title: "UI card", body: "Render card", labels: ["stage:started", "type:ui"] }],
+      completedRuns: [run],
+      gh: async () => ({ code: 0, stdout: "", stderr: "" }),
+      extractDiff: async () => ({ diff: "+<div>card</div>\n" }),
+      runHostCheck: async () => ({ command: "bun test", exitCode: 0, output: "pass" }),
+      runGateReviewer: async (req) => {
+        seenPrompt = req.prompt
+        return {
+          reviewerModel: "gpt-6.2-sol",
+          thread: "t-g-ui",
+          reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_A}\nUI_VISUAL: PASS ${HEAD_A}\nVERDICT: PASS`,
+        }
+      },
+      applyBundleAndMerge: async () => ({ ok: true }),
+    })
+    expect(seenPrompt).toContain(`UI_VISUAL: PASS|FAIL ${HEAD_A}`)
+    expect(res.completed).toEqual(["o/web#30"])
+
+    // Also verify async ACP gate job payload includes uiVisual: true
+    const jAsync = makeTmp("coord-uiv-aj-"), sAsync = makeTmp("coord-uiv-as-")
+    await appendEvents(jAsync, [
+      { v: 2, ts: 1_700_000_090_000, event: "run_started", actor: "tick", repo: "o/web", ticket: 31, pr: 31, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/web#31:1", kind: "build" },
+      { v: 2, ts: 1_700_000_095_000, event: "run_ended", actor: "acp-supervisor", repo: "o/web", ticket: 31, pr: 31, head: HEAD_B, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/web#31:1", kind: "build", data: { outcome: "finished", branch: "coord/t-31", base: "main", checkout: "/tmp/co", runner: "claude", model: "opus" } },
+    ])
+    await runTick({
+      journalDir: jAsync, stateDir: sAsync, repoRoot, nowMs: 1_700_000_210_000, maxLoad: 10_000,
+      issues: [{ repo: "o/web", number: 31, title: "UI modal", body: "Modal", labels: ["stage:started", "type:ui"] }],
+      gh: async () => ({ code: 0, stdout: "[]", stderr: "" }),
+      extractDiff: async () => ({ diff: "+<div>modal</div>\n" }),
+      runHostCheck: async () => ({ command: "bun test", exitCode: 0, output: "pass" }),
+    })
+    const inbox = readdirSync(path.join(sAsync, "acp-inbox"))
+    expect(inbox).toHaveLength(1)
+    const gateJob = JSON.parse(readFileSync(path.join(sAsync, "acp-inbox", inbox[0]!), "utf8")) as Record<string, unknown>
+    expect(gateJob.uiVisual).toBe(true)
+    expect(String(gateJob.brief)).toContain(`UI_VISUAL: PASS|FAIL ${HEAD_B}`)
   })
 })
