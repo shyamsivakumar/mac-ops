@@ -9,7 +9,7 @@ import { DEFAULT_BUILDER_HOME, stripSecretEnv } from "./sandbox"
 import { journalTargetFile, validSessionId, type T3Adapter, type T3SessionStatus } from "./shell"
 import {
   asPosInt, atomicWriteJsonSync, errMsg, expandHome, isGateKind, isPidAlive, isRecord,
-  normalizeRunnerAlias, normRow, resolveRepoRoot, sha256Hex, sleepMs, sOpt, type UnknownRecord
+  normalizeRunnerAlias, normRow, sha256Hex, sleepMs, sOpt, type UnknownRecord
 } from "./util"
 
 export { expandHome, isPidAlive }
@@ -86,9 +86,17 @@ export const DEFAULT_ACP_REGISTRY: Readonly<Record<string, AcpRunnerSpec>> = {
   codex: { command: ["codex-acp"], mode: "agent-full-access", default_model: "gpt-6.2-sol[high]", enabled: true }
 }
 
+const acpConfigIn = (root: string): string => path.join(root, "coordinator", "config", "acp_runners.json")
+
 export function resolveAcpConfigPath(): string {
-  const candidate = path.join(resolveRepoRoot(), "coordinator", "config", "acp_runners.json")
-  return existsSync(candidate) ? candidate : DEFAULT_ACP_CONFIG_PATH
+  const envRoot = sOpt(process.env.MAC_OPS_ROOT)
+  if (envRoot && existsSync(acpConfigIn(expandHome(envRoot)))) return acpConfigIn(expandHome(envRoot))
+  for (let cur = path.resolve(process.cwd()); ; cur = path.dirname(cur)) {
+    if (existsSync(acpConfigIn(cur))) return acpConfigIn(cur)
+    if (path.dirname(cur) === cur) break
+  }
+  const codeCandidate = acpConfigIn(path.join(os.homedir(), "Code", "mac-ops"))
+  return existsSync(codeCandidate) ? codeCandidate : DEFAULT_ACP_CONFIG_PATH
 }
 
 const isGateJob = (job?: AcpJob | null): boolean => Boolean(job && isGateKind(job.kind, job.taskType ?? job.task_type))
