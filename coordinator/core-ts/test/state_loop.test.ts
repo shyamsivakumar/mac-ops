@@ -2,10 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { Result, Schema } from "effect"
 import {
-  acquireLease, appendEvents, type CoordEvent, execCmd, expireLeases, foldState,
-  JOURNAL_SCHEMA_VERSION, parseJournalLines, readJournal, releaseLease,
-  renewLease, resolveRepoRoot, sha256Hex,
+  acquireLease, appendEvents, checkInvariants, type CoordEvent, EventKindSchema, execCmd, expireLeases, foldFrom,
+  foldState, JOURNAL_SCHEMA_VERSION, parseCommitSha, parseJournalLines, parseTreeSha, parseVendor, readJournal,
+  releaseLease, renewLease, resolveRepoRoot, sha256Hex, splitLines, stepEvent, toMs, verifyWarmWorktreeInvariant,
 } from "../src/state"
 import {
   ACP_SUPERVISOR_LABEL, buildPureBuilderPrompt, type CompletedRun,
@@ -783,5 +784,311 @@ describe("WatchPaths, warm check worktrees, cached node_modules, receipt cache, 
 
     expect(maxIssueListConcurrency).toBe(3)
     expect(prOverlappedCheck).toBe(true)
+  })
+})
+
+describe("branded parsers, TicketState transitions, and vendorFailures", () => {
+  test("strict branded parsers validate TreeSha, CommitSha, and Vendor", () => {
+    const validSha = "0123456789abcdef0123456789abcdef01234567"
+    expect(String(parseTreeSha(validSha))).toBe(validSha)
+    expect(String(parseCommitSha(validSha))).toBe(validSha)
+    for (const bad of ["abc123", "a".repeat(39), "a".repeat(41), "A".repeat(40), "g".repeat(40), ` ${validSha}`, "", null, 42]) {
+      expect(parseTreeSha(bad)).toBeNull()
+      expect(parseCommitSha(bad)).toBeNull()
+    }
+    expect(String(parseVendor("anthropic"))).toBe("anthropic")
+    expect(String(parseVendor(" OpenAI "))).toBe("openai")
+    expect(String(parseVendor("cursor"))).toBe("cursor")
+    for (const bad of ["claude-opus", "codex", "unknown", "", "  ", null, 123]) {
+      expect(parseVendor(bad)).toBeNull()
+    }
+  })
+
+  test("run_ended non-success transitions running -> idle/needs_you, drops lease immediately, and tracks vendorFailures", () => {
+    const t0 = 1_700_000_000_000
+    const acq: CoordEvent = { v: 2, ts: t0, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 1, data: { target: "o/r#1", owner: "tick", acquiredAt: t0, expiresAt: t0 + 60_000 } }
+    const start: CoordEvent = { v: 2, ts: t0 + 100, event: "run_started", actor: "tick", repo: "o/r", ticket: 1, runner: "claude", model: "claude-opus", attempt: "b1", kind: "build" }
+    const failAuth: CoordEvent = { v: 2, ts: t0 + 200, event: "run_ended", actor: "acp", repo: "o/r", ticket: 1, runner: "claude", model: "claude-opus", attempt: "b1", kind: "build", data: { outcome: "failed", reason: "Keychain locked" } }
+
+    const s1 = foldState([acq, start, failAuth], t0 + 300)
+    expect(s1.leases.size).toBe(0)
+    expect(s1.activeLeases(t0 + 300)).toHaveLength(0)
+    expect(s1.tickets.get("o/r#1")).toEqual({ kind: "idle", attempts: 1, lastFailedAt: t0 + 200, lastReason: "Keychain locked" })
+    expect(s1.vendorFailures.get("anthropic")).toEqual({ consecutive: 1, lastAt: t0 + 200 })
+
+    const failQuota: CoordEvent = { v: 2, ts: t0 + 400, event: "run_ended", actor: "acp", repo: "o/r", ticket: 2, runner: "claude", model: "claude-opus", attempt: "b2", kind: "build", data: { outcome: "agent_exited", error: "OAuth rate limit quota" } }
+    const s2 = stepEvent(s1, failQuota, t0 + 500)
+    expect(s2.vendorFailures.get("anthropic")).toEqual({ consecutive: 2, lastAt: t0 + 400 })
+    // s1 was not mutated by stepEvent
+    expect(s1.vendorFailures.get("anthropic")?.consecutive).toBe(1)
+
+    const okRun: CoordEvent = { v: 2, ts: t0 + 600, event: "run_ended", actor: "acp", repo: "o/r", ticket: 1, head: HEAD_A, runner: "claude", model: "claude-opus", attempt: "b3", kind: "build", data: { outcome: "finished" } }
+    const s3 = stepEvent(s2, okRun, t0 + 700)
+    expect(s3.vendorFailures.get("anthropic")).toEqual({ consecutive: 0, lastAt: t0 + 600 })
+    expect(s3.tickets.get("o/r#1")?.kind).toBe("awaiting_gate")
+
+    const blocked: CoordEvent = { v: 2, ts: t0 + 800, event: "run_ended", actor: "acp", repo: "o/r", ticket: 3, runner: "codex", model: "gpt-6.2-sol", attempt: "b4", kind: "build", data: { outcome: "blocked_env", reason: "missing toolchain" } }
+    const acq3: CoordEvent = { v: 2, ts: t0 + 750, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 3, data: { target: "o/r#3", owner: "tick", acquiredAt: t0 + 750, expiresAt: t0 + 90_000 } }
+    const s4 = foldState([acq3, blocked], t0 + 900)
+    expect(s4.leases.size).toBe(0)
+    expect(s4.tickets.get("o/r#3")).toEqual({ kind: "needs_you", reason: "missing toolchain", head: null, pr: null, attempts: 1 })
+  })
+
+  test("EventKindSchema accepts new v2/v3 event kinds while parseJournalLines preserves v1/v2 compatibility", () => {
+    const decodeKind = Schema.decodeUnknownResult(EventKindSchema)
+    for (const k of ["tick_observed", "selfheal_ticket_opened", "watchdog_rollback"]) {
+      expect(Result.isSuccess(decodeKind(k))).toBe(true)
+    }
+    const parsed = parseJournalLines([
+      JSON.stringify({ v: 1, ts: 1700000000, event: "merged", actor: null, repo: "o/r", ticket: 4, pr: 4 }),
+      JSON.stringify({ v: 2, ts: 1700000001000, event: "tick_observed", actor: "tick" }),
+      JSON.stringify({ v: 2, ts: 1700000002000, event: "selfheal_ticket_opened", actor: "watchdog", repo: "o/r", ticket: 5 }),
+      JSON.stringify({ v: 2, ts: 1700000003000, event: "watchdog_rollback", actor: "watchdog", repo: "o/r", ticket: 5 }),
+    ])
+    expect(parsed.unknown).toHaveLength(0)
+    expect(parsed.events).toHaveLength(4)
+    const st = foldState(parsed.events)
+    expect(st.merged.has("o/r#4")).toBe(true)
+    expect(st.tickets.get("o/r#5")?.kind).toBe("idle")
+  })
+})
+
+describe("property, monoid, truncation, fuzz, and invariant tests", () => {
+  const mkRng = (seed: number) => {
+    let s = seed >>> 0
+    return () => {
+      s = (s + 0x6d2b79f5) | 0
+      let t = Math.imul(s ^ (s >>> 15), 1 | s)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  const genRandomEvents = (seed: number, len: number): CoordEvent[] => {
+    const rnd = mkRng(seed), out: CoordEvent[] = [], base = 1_700_000_000_000
+    for (let i = 0; i < len; i += 1) {
+      const ts = base + i * 1000, ticket = 1 + Math.floor(rnd() * 3), repo = "o/r", target = `${repo}#${ticket}`
+      const runner = rnd() < 0.5 ? "claude" : "codex", model = runner === "claude" ? "claude-opus" : "gpt-6.2-sol"
+      const head = rnd() < 0.5 ? HEAD_A : HEAD_B, pick = Math.floor(rnd() * 13)
+      if (pick === 0) out.push({ v: 2, ts, event: "lease_acquired", actor: "tick", repo, ticket, data: { target, owner: "tick", acquiredAt: ts, expiresAt: ts + 60_000 } })
+      else if (pick === 1) out.push({ v: 2, ts, event: "lease_released", actor: "tick", data: { target, owner: "tick", reason: "done" } })
+      else if (pick === 2) out.push({ v: 2, ts, event: "lease_expired", actor: "coordinator", data: { target, owner: "tick" } })
+      else if (pick === 3) out.push({ v: 2, ts, event: "run_started", actor: "tick", repo, ticket, runner, model, attempt: `b:${i}`, kind: rnd() < 0.8 ? "build" : "fix" })
+      else if (pick === 4) out.push({ v: 2, ts, event: "run_ended", actor: "acp", repo, ticket, head, runner, model, attempt: `b:${i}`, kind: "build", data: { outcome: "finished", branch: `coord/t-${ticket}`, base: "main", checkout: "/tmp/c" } })
+      else if (pick === 5) out.push({ v: 2, ts, event: "run_ended", actor: "acp", repo, ticket, runner, model, attempt: `b:${i}`, kind: "build", data: { outcome: "failed", reason: rnd() < 0.5 ? "OAuth quota" : "tests_failed" } })
+      else if (pick === 6) out.push({ v: 2, ts, event: "run_ended", actor: "acp", repo, ticket, runner, model, attempt: `b:${i}`, kind: "build", data: { outcome: "blocked_env", reason: "missing dep" } })
+      else if (pick === 7) out.push({ v: 2, ts, event: "run_started", actor: "tick", repo, ticket, head, runner: runner === "claude" ? "codex" : "claude", attempt: `g:${i}`, kind: "gate" })
+      else if (pick === 8) out.push({ v: 2, ts, event: "gate_verdict", actor: "acp", repo, ticket, pr: ticket, head, runner: "codex", model: "gpt-6.2-sol", data: { verdict: rnd() < 0.7 ? "PASS" : "FAIL" } })
+      else if (pick === 9) out.push({ v: 2, ts, event: "pr_merged", actor: "tick", repo, ticket, pr: ticket, head, runner })
+      else if (pick === 10) out.push({ v: 2, ts, event: "pr_reverted", actor: "tick", repo, ticket, pr: ticket })
+      else if (pick === 11) out.push({ v: 2, ts, event: "decision_opened", actor: "tick", repo, ticket, data: { reason: "needs_human" } })
+      else out.push({ v: 2, ts, event: "decision_answered", actor: "human", repo, ticket })
+    }
+    return out
+  }
+
+  test("property (250 seeded runs): no non-running ticket holds a lease and run_ended failed always clears lease", () => {
+    const now = 1_700_001_000_000
+    for (let seed = 1; seed <= 250; seed += 1) {
+      const seq = genRandomEvents(seed, 25)
+      let st = foldState([], now)
+      for (const ev of seq) {
+        st = stepEvent(st, ev, now)
+        for (const [k, t] of st.tickets) {
+          if (t.kind !== "running") {
+            for (const lease of st.leases.values()) {
+              const lKey = lease.repo && lease.ticket != null ? `${lease.repo}#${lease.ticket}` : lease.target
+              expect(lKey).not.toBe(k)
+            }
+          } else {
+            expect(st.leases.get(t.lease.target)).toEqual(t.lease)
+          }
+        }
+        if (ev.event === "run_ended" && ev.data?.outcome === "failed" && ev.repo && ev.ticket != null) {
+          const tk = `${ev.repo}#${ev.ticket}`
+          expect(st.tickets.get(tk)?.kind).not.toBe("running")
+          expect(st.leases.has(tk)).toBe(false)
+        }
+      }
+      expect(st).toEqual(foldState(seq, now))
+    }
+  })
+
+  test("monoid fold property: foldState([...a, ...b], t) equals foldFrom(foldState(a, t), b, t)", () => {
+    const t = 1_700_000_500_000
+    for (let seed = 100; seed < 220; seed += 1) {
+      const events = genRandomEvents(seed, 20)
+      const split = Math.floor(mkRng(seed + 999)() * (events.length + 1))
+      const a = events.slice(0, split), b = events.slice(split)
+      const sA = foldState(a, t)
+      const viaFrom = foldFrom(sA, b, t)
+      const viaConcat = foldState([...a, ...b], t)
+      expect(viaFrom).toEqual(viaConcat)
+      expect(viaFrom.prefixHash).toBe(viaConcat.prefixHash)
+    }
+  })
+
+  test("crash truncation property: truncating final JSONL line at every byte offset never throws and yields exact prefix state", async () => {
+    const t0 = 1_700_000_000_000
+    const prefix: CoordEvent[] = [
+      { v: 2, ts: t0, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 1, data: { target: "o/r#1", owner: "tick", acquiredAt: t0, expiresAt: t0 + 60_000 } },
+      { v: 2, ts: t0 + 100, event: "run_started", actor: "tick", repo: "o/r", ticket: 1, runner: "claude", attempt: "a1", kind: "build" },
+      { v: 2, ts: t0 + 200, event: "run_ended", actor: "acp", repo: "o/r", ticket: 1, head: HEAD_A, runner: "claude", attempt: "a1", kind: "build", data: { outcome: "finished" } },
+      { v: 2, ts: t0 + 300, event: "tick_observed", actor: "tick" },
+    ]
+    const lastEv: CoordEvent = { v: 2, ts: t0 + 400, event: "decision_opened", actor: "tick", repo: "o/r", ticket: 1, data: { reason: "café 🚀 — truncation boundary test" } }
+    const prefixText = `${prefix.map((e) => JSON.stringify(e)).join("\n")}\n`
+    const prefixBytes = new TextEncoder().encode(prefixText)
+    const lastLineBytes = new TextEncoder().encode(JSON.stringify(lastEv))
+    const expectedPrefix = foldState(prefix, t0 + 500)
+
+    for (let offset = 0; offset < lastLineBytes.length; offset += 1) {
+      const combined = new Uint8Array(prefixBytes.length + offset)
+      combined.set(prefixBytes, 0)
+      combined.set(lastLineBytes.subarray(0, offset), prefixBytes.length)
+      const text = new TextDecoder().decode(combined)
+      const parsed = parseJournalLines(splitLines(text))
+      const folded = foldState(parsed.events, t0 + 500)
+      expect(folded).toEqual(expectedPrefix)
+    }
+    const fullBytes = new Uint8Array(prefixBytes.length + lastLineBytes.length)
+    fullBytes.set(prefixBytes, 0)
+    fullBytes.set(lastLineBytes, prefixBytes.length)
+    expect(foldState(parseJournalLines(splitLines(new TextDecoder().decode(fullBytes))).events, t0 + 500)).toEqual(
+      foldState([...prefix, lastEv], t0 + 500),
+    )
+
+    // Also verify readJournal on a real temp file truncated mid-UTF-8 multi-byte character
+    const dir = makeTmp("coord-trunc-")
+    const fp = path.join(dir, "events-2026-12.jsonl")
+    const midEmoji = new Uint8Array(prefixBytes.length + lastLineBytes.length - 10)
+    midEmoji.set(prefixBytes, 0)
+    midEmoji.set(lastLineBytes.subarray(0, lastLineBytes.length - 10), prefixBytes.length)
+    writeFileSync(fp, midEmoji)
+    const jr = await readJournal(dir)
+    expect(jr.unreadable).toBe(0)
+    expect(foldState(jr.events, t0 + 500)).toEqual(expectedPrefix)
+  })
+
+  test("decoder fuzz (220 seeded adversarial inputs): partial UTF-8, duplicates, unknown v1/v3 kinds, null/nested data", () => {
+    const rnd = mkRng(424242)
+    const staticCases = [
+      "", "   \n\r\n", "{", "null", "[]", "123", '"hello"',
+      JSON.stringify({ ts: 1, event: "" }),
+      JSON.stringify({ ts: 1, event: "   " }),
+      JSON.stringify({ ts: "bad", event: "tick_ended" }),
+      JSON.stringify({ v: 1, ts: 1700000000, event: "legacy_unknown_v1", actor: null, data: null }),
+      JSON.stringify({ v: 3, ts: 1700000001000, event: "future_v3_event", data: { nested: { arr: [1, null, { ok: true }] } } }),
+      '{"ts":2,"event":"x","data":{"__proto__":{"polluted":true}}}',
+    ]
+    for (let i = 0; i < 220; i += 1) {
+      let line: string
+      if (i < staticCases.length) {
+        line = staticCases[i]!
+      } else {
+        const mode = i % 5
+        if (mode === 0) {
+          const bytes = new Uint8Array(4 + Math.floor(rnd() * 32))
+          for (let j = 0; j < bytes.length; j += 1) bytes[j] = Math.floor(rnd() * 256)
+          line = new TextDecoder().decode(bytes)
+        } else if (mode === 1) {
+          const ev = JSON.stringify({ v: 1, ts: 1700000000 + i, event: `v1_custom_${i % 7}`, actor: null, data: null })
+          line = `${ev}\n${ev}`
+        } else if (mode === 2) {
+          line = JSON.stringify({ v: 3, ts: 1700000000000 + i, event: `v3_unknown_${i}`, repo: "o/r", ticket: i % 4, data: { deep: { a: [i, null, "é"] } } })
+        } else if (mode === 3) {
+          const base = JSON.stringify({ v: 2, ts: 1700000000000 + i, event: "run_ended", data: { outcome: "failed", nested: { x: i } } })
+          line = base.slice(0, Math.max(1, Math.floor(rnd() * base.length)))
+        } else {
+          line = JSON.stringify({ ts: i, event: "gate_verdict", data: i % 2 === 0 ? null : { verdict: "PASS", extra: [1, 2] } })
+        }
+      }
+      const parsed = parseJournalLines(splitLines(line))
+      const folded = foldState(parsed.events, 1_700_000_000_000)
+      expect(folded.tickets).toBeInstanceOf(Map)
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    }
+  })
+
+  test("checkInvariants covers all 6 invariants including verifyWarmWorktreeInvariant", async () => {
+    const t0 = 1_700_000_000_000
+    // Inv 1: valid lease passes; excessive TTL or orphaned lease fails
+    const okLeaseEv: CoordEvent = { v: 2, ts: t0, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 1, data: { target: "o/r#1", owner: "tick", acquiredAt: t0, expiresAt: t0 + 300_000 } }
+    const sOk = foldState([okLeaseEv], t0)
+    expect(checkInvariants(sOk, { nowMs: t0 }).ok).toBe(true)
+
+    const longLeaseEv: CoordEvent = { v: 2, ts: t0, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 1, data: { target: "o/r#1", owner: "tick", acquiredAt: t0, expiresAt: t0 + 900_001 } }
+    const inv1Ttl = checkInvariants(foldState([longLeaseEv], t0))
+    expect(inv1Ttl.ok).toBe(false)
+    expect(inv1Ttl.violations.some((v) => v.key.startsWith("lease_ttl_exceeded:"))).toBe(true)
+
+    const sOrphan = foldState([], t0)
+    sOrphan.leases.set("o/r#9", { target: "o/r#9", owner: "tick", acquiredAt: t0, expiresAt: t0 + 10_000, repo: "o/r", ticket: 9, pr: null })
+    const inv1Orphan = checkInvariants(sOrphan)
+    expect(inv1Orphan.ok).toBe(false)
+    expect(inv1Orphan.violations.some((v) => v.key === "lease_not_running:o/r#9")).toBe(true)
+
+    // Inv 2: max attempts
+    const failEv = (n: number): CoordEvent => ({ v: 2, ts: t0 + n * 1000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 2, runner: "claude", attempt: `a${n}`, kind: "build", data: { outcome: "failed" } })
+    expect(checkInvariants(foldState([failEv(1), failEv(2), failEv(3)])).ok).toBe(true)
+    const inv2 = checkInvariants(foldState([failEv(1), failEv(2), failEv(3), failEv(4)]))
+    expect(inv2.ok).toBe(false)
+    expect(inv2.violations.some((v) => v.key === "max_attempts_exceeded:o/r#2")).toBe(true)
+
+    // Inv 3: cross-vendor merge passes, same-vendor merge fails, legacy pr_merged without gate meta passes
+    const crossEvs: CoordEvent[] = [
+      { v: 2, ts: t0, event: "run_ended", actor: "acp", repo: "o/r", ticket: 3, pr: 3, head: HEAD_A, runner: "claude", model: "claude-opus", kind: "build", data: { outcome: "finished" } },
+      { v: 2, ts: t0 + 100, event: "gate_verdict", actor: "tick", repo: "o/r", ticket: 3, pr: 3, head: HEAD_A, runner: "codex", model: "gpt-6.2-sol", data: { verdict: "PASS" } },
+      { v: 2, ts: t0 + 200, event: "pr_merged", actor: "tick", repo: "o/r", ticket: 3, pr: 3, head: HEAD_A, runner: "claude" },
+      { v: 2, ts: t0 + 300, event: "pr_merged", actor: "tick", repo: "o/r", ticket: 99, pr: 99 },
+    ]
+    expect(checkInvariants(foldState(crossEvs)).ok).toBe(true)
+
+    const sameVendorEvs: CoordEvent[] = [
+      { v: 2, ts: t0, event: "run_ended", actor: "acp", repo: "o/r", ticket: 4, pr: 4, head: HEAD_B, runner: "claude", model: "claude-opus", kind: "build", data: { outcome: "finished" } },
+      { v: 2, ts: t0 + 100, event: "gate_verdict", actor: "tick", repo: "o/r", ticket: 4, pr: 4, head: HEAD_B, runner: "claude", model: "claude-sonnet", data: { verdict: "PASS" } },
+      { v: 2, ts: t0 + 200, event: "pr_merged", actor: "tick", repo: "o/r", ticket: 4, pr: 4, head: HEAD_B, runner: "claude" },
+    ]
+    const inv3 = checkInvariants(foldState(sameVendorEvs))
+    expect(inv3.ok).toBe(false)
+    expect(inv3.violations.some((v) => v.key === "same_vendor_merge:o/r#4")).toBe(true)
+
+    // Inv 4: binary SHA match / mismatch
+    expect(checkInvariants(sOk, { expectedBinarySha: "abc", actualBinarySha: "abc" }).ok).toBe(true)
+    const inv4 = checkInvariants(sOk, { expectedBinarySha: "abc", actualBinarySha: "def" })
+    expect(inv4.ok).toBe(false)
+    expect(inv4.violations.some((v) => v.key === "binary_sha_mismatch")).toBe(true)
+
+    // Inv 5: journal prefix hash continuity
+    const sPart = foldState(crossEvs.slice(0, 2))
+    const sFull = foldFrom(sPart, crossEvs.slice(2))
+    expect(checkInvariants(sFull, { prevPrefixHash: sPart.prefixHash }).ok).toBe(true)
+    expect(checkInvariants(sFull, { prevPrefixHash: sFull.prefixHash }).ok).toBe(true)
+    const inv5 = checkInvariants(sFull, { prevPrefixHash: "deadbeef".repeat(8) })
+    expect(inv5.ok).toBe(false)
+    expect(inv5.violations.some((v) => v.key === "prefix_hash_mismatch")).toBe(true)
+
+    // Inv 6: verifyWarmWorktreeInvariant against a real temp git worktree
+    const wt = makeTmp("inv6-wt-")
+    await execCmd(["git", "init", "-b", "main"], { cwd: wt })
+    await execCmd(["git", "config", "user.email", "t@example.com"], { cwd: wt })
+    await execCmd(["git", "config", "user.name", "Test"], { cwd: wt })
+    writeFileSync(path.join(wt, "f.txt"), "hello\n")
+    await execCmd(["git", "add", "f.txt"], { cwd: wt })
+    await execCmd(["git", "commit", "-m", "init"], { cwd: wt })
+    const treeSha = (await execCmd(["git", "rev-parse", "HEAD^{tree}"], { cwd: wt })).stdout.trim()
+
+    const inv6Ok = await verifyWarmWorktreeInvariant(wt, treeSha)
+    expect(inv6Ok).toEqual({ ok: true, treeSha: parseTreeSha(treeSha)! })
+
+    const inv6BadSha = await verifyWarmWorktreeInvariant(wt, "0".repeat(40))
+    expect(inv6BadSha.ok).toBe(false)
+    expect(inv6BadSha.reason).toContain("tree_sha_mismatch")
+
+    expect((await verifyWarmWorktreeInvariant(wt, "not-a-sha")).reason).toBe("invalid_expected_tree_sha")
+
+    writeFileSync(path.join(wt, "dirty.txt"), "untracked\n")
+    const inv6Dirty = await verifyWarmWorktreeInvariant(wt, treeSha)
+    expect(inv6Dirty).toEqual({ ok: false, treeSha: null, reason: "dirty_worktree" })
   })
 })
