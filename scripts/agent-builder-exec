@@ -204,6 +204,9 @@ def parse_args(argv):
             set_mode("kill")
             kill_pid = flag_args[i + 1]
             i += 2
+        elif arg == "--prune-worktree":
+            set_mode("prune-worktree")
+            i += 1
         elif arg == "--worktree":
             if i + 1 >= len(flag_args):
                 raise ValueError("--worktree requires <path>")
@@ -290,6 +293,19 @@ def parse_args(argv):
         ):
             raise ValueError("Invalid flags for --kill mode")
         validate_pid(kill_pid)
+    elif mode == "prune-worktree":
+        if (
+            has_double_dash
+            or scratch is not None
+            or mkdir_worktree
+            or not allow_checkout_write
+            or not allow_git_exec
+            or role is not None
+            or branch is not None
+        ):
+            raise ValueError("Invalid flags for --prune-worktree mode")
+        if not worktree:
+            raise ValueError("--prune-worktree requires --worktree <p>")
 
     return {
         "mode": mode,
@@ -423,6 +439,19 @@ def run_kill(opts):
     return 0
 
 
+def run_prune_worktree(opts):
+    worktree = validate_canonical_path(opts["worktree"], WORKTREE_ROOT, "worktree")
+    if not os.path.lexists(worktree):
+        return 0
+    if os.path.islink(worktree):
+        raise ValueError("worktree path is a symlink: %s" % worktree)
+    if os.path.isdir(worktree):
+        shutil.rmtree(worktree)
+    else:
+        os.unlink(worktree)
+    return 0
+
+
 def main():
     try:
         opts = parse_args(sys.argv[1:])
@@ -436,6 +465,8 @@ def main():
             return run_bundle_out(opts)
         if mode == "kill":
             return run_kill(opts)
+        if mode == "prune-worktree":
+            return run_prune_worktree(opts)
         raise ValueError("Unsupported mode: %s" % mode)
     except ValueError as exc:
         sys.stderr.write("agent-builder-exec: %s\n" % exc)

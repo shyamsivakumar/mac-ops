@@ -8,6 +8,7 @@ import {
   buildBundleOutCommand,
   buildIsolatedCommand,
   buildKillCommand,
+  buildPruneWorktreeCommand,
   checkHostIsolation,
   DEFAULT_WRAPPER_PATH,
   killAgentPid,
@@ -242,6 +243,24 @@ describe("command builders", () => {
       "4321",
     ])
 
+    expect(
+      buildPruneWorktreeCommand({
+        worktree: "/Users/agent-builder/worktrees/mac-ops/wt1",
+      }),
+    ).toEqual([
+      "sudo",
+      "-n",
+      "-u",
+      "agent-builder",
+      "-H",
+      DEFAULT_WRAPPER_PATH,
+      "--prune-worktree",
+      "--worktree",
+      "/Users/agent-builder/worktrees/mac-ops/wt1",
+    ])
+
+    expect(() => buildPruneWorktreeCommand({ worktree: "" })).toThrow()
+
     expect(() => buildBundleInCommand({ worktree: "" })).toThrow()
     expect(() => buildBundleOutCommand({ worktree: "", base: "main" })).toThrow()
     expect(() => buildBundleOutCommand({ worktree: "/Users/agent-builder/worktrees/x", base: "" })).toThrow()
@@ -320,6 +339,9 @@ assert bo["mode"] == "bundle-out" and bo["bundle_base"] == "origin/main"
 kl = ns["parse_args"](["--kill", "4242"])
 assert kl["mode"] == "kill" and kl["kill_pid"] == "4242"
 
+pw = ns["parse_args"](["--prune-worktree", "--worktree", f"{ns['WORKTREE_ROOT']}/wt1"])
+assert pw["mode"] == "prune-worktree" and pw["worktree"] == f"{ns['WORKTREE_ROOT']}/wt1"
+
 for bad in [
     ["--role", "admin", "--worktree", f"{ns['WORKTREE_ROOT']}/wt1", "--scratch", f"{ns['SCRATCH_ROOT']}/s1", "--", "echo"],
     ["--bundle-in", "--bundle-out", "main", "--worktree", f"{ns['WORKTREE_ROOT']}/wt1"],
@@ -329,6 +351,8 @@ for bad in [
     ["--kill", "1"],
     ["--kill", "abc"],
     ["--kill", "42", "--worktree", f"{ns['WORKTREE_ROOT']}/wt1"],
+    ["--prune-worktree"],
+    ["--prune-worktree", "--worktree", f"{ns['WORKTREE_ROOT']}/wt1", "--scratch", f"{ns['SCRATCH_ROOT']}/s1"],
 ]:
     try:
         ns["parse_args"](bad)
@@ -420,6 +444,21 @@ verify_rc = subprocess.run(["/usr/bin/git", "-C", src, "bundle", "verify", out_b
 assert verify_rc == 0
 
 # 5. --kill terminates owned child and exits 0 for missing pid
+# 6. --prune-worktree removes owned directory, is idempotent when missing, and rejects escapes/symlinks
+assert os.path.isdir(cloned_wt)
+assert ns["run_prune_worktree"]({"worktree": cloned_wt}) == 0
+assert not os.path.exists(cloned_wt)
+assert ns["run_prune_worktree"]({"worktree": cloned_wt}) == 0
+sym_wt = os.path.join(ns["WORKTREE_ROOT"], "sym-wt")
+os.symlink("/tmp", sym_wt)
+for bad_wt in (sym_wt, os.path.join(ns["WORKTREE_ROOT"], "..", "escape")):
+    try:
+        ns["run_prune_worktree"]({"worktree": bad_wt})
+        raise AssertionError(f"Expected ValueError for {bad_wt}")
+    except ValueError:
+        pass
+os.unlink(sym_wt)
+
 sleeper = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
 try:
     assert ns["run_kill"]({"kill_pid": str(sleeper.pid)}) == 0

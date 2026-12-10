@@ -6,7 +6,7 @@ import path from "node:path"
 import type { AcpJob } from "./acp"
 import type { JournalEvent } from "./events.generated"
 import * as gate from "./gate"
-import { buildBundleInCommand, buildBundleOutCommand, DEFAULT_WORKTREE_ROOT, DEFAULT_WRAPPER_PATH, validateWorktreePath } from "./sandbox"
+import { buildBundleInCommand, buildBundleOutCommand, buildPruneWorktreeCommand, DEFAULT_WORKTREE_ROOT, DEFAULT_WRAPPER_PATH, validateWorktreePath } from "./sandbox"
 import { renderSkillsPromptBlock } from "./skills"
 import { verifyWorktreeDelivery, type VerifyWorktreeDeliveryOptions, type WorktreeDeliveryResult } from "./tamper"
 import { asPosInt, execCmd, execCmdBytes, expandHome, isGateKind, isRecord, normRow, REPO_RE, sha256Hex, sOpt, type UnknownRecord } from "./util"
@@ -232,4 +232,14 @@ export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: Jour
     await runCmd(["git", "-C", meta.checkout, "branch", "-D", outBranch]).catch(() => {})
     await rm(bundlePath, { force: true }).catch(() => {})
   }
+}
+
+/** Prune a finished `uid=502` ACP worktree through the isolated wrapper without failing delivery. */
+export async function cleanupAcpWorktree(worktree: string, deps?: AcpDeliveryDeps): Promise<boolean> {
+  try {
+    const validated = validateWorktreePath(worktree, deps?.worktreesRoot ?? DEFAULT_WORKTREE_ROOT)
+    const runCmd = deps?.runCmd ?? defaultRunCmd
+    const res = await runCmd(buildPruneWorktreeCommand({ worktree: validated, wrapperPath: deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH }), { cwd: "/" })
+    return res.rc === 0
+  } catch { return false }
 }
