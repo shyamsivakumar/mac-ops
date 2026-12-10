@@ -4,6 +4,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { randomBytes } from "node:crypto"
+import { parseGateReply } from "./gate"
 import { appendEvents, atomicWriteJsonSync, type CoordEvent, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, errMsg, execCmd, execCmdBytes, expandHome, HEAD_RE, isPidAlive, isRecord, JOURNAL_SCHEMA_VERSION, REPO_RE, sha256Hex, sOpt, splitLines, type UnknownRecord, validSessionId } from "./state"
 
 export const DEFAULT_WORKTREE_ROOT = "/Users/agent-builder/worktrees", DEFAULT_SCRATCH_ROOT = "/Users/agent-builder/scratch"
@@ -35,7 +36,7 @@ export interface AcpDeliveryDeps {
   readonly wrapperPath?: string; readonly worktreesRoot?: string; readonly home?: string; readonly tmpDir?: string
 }
 export interface AcpSupervisorServeOptions {
-  readonly stateDir?: string; readonly statePath?: string; readonly inboxDir?: string; readonly logDir?: string; readonly journalDir?: string; readonly configPath?: string; readonly registry?: Readonly<Record<string, AcpRunnerSpec>>; readonly timeoutMs?: number; readonly pollIntervalMs?: number; readonly signal?: AbortSignal; readonly onPoll?: (events: Array<CoordEvent>) => void; readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>; readonly killPid?: (pid: number) => Promise<void>
+  readonly stateDir?: string; readonly statePath?: string; readonly inboxDir?: string; readonly logDir?: string; readonly journalDir?: string; readonly configPath?: string; readonly registry?: Readonly<Record<string, AcpRunnerSpec>>; readonly timeoutMs?: number; readonly runTimeoutMs?: number; readonly pollIntervalMs?: number; readonly signal?: AbortSignal; readonly onPoll?: (events: Array<CoordEvent>) => void; readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>; readonly killPid?: (pid: number) => Promise<void>
   readonly workspaceHooks?: { readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>; readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: CoordEvent) => Promise<{ readonly event: CoordEvent; readonly extraEvents: Array<CoordEvent> }>; readonly cleanup?: (worktree: string) => Promise<void | boolean> }
 }
 
@@ -217,7 +218,10 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
     const i = await runCmd(buildBundleInCommand({ worktree, branch: ephBranch, wrapperPath: wp }), { cwd: "/", stdinBytes: await readFile(bundlePath) })
     if (i.rc !== 0) throw new Error(`bundle-in failed (${i.rc}): ${i.stderr.trim() || i.stdout.trim()}`)
   } finally { await runCmd(["git", "-C", checkout, "update-ref", "-d", ephRef]).catch(() => {}); await rm(bundlePath, { force: true }).catch(() => {}) }
-  return { worktree, checkout, baseSha: startSha, baseBranch, targetBranch, isGate, promptSuffix: isGate ? `\n\nSandbox gate: read-only checkout. Emit CHECK: PASS|FAIL ${startSha}, a \`\`\`json verdict/findings block, and final line VERDICT: PASS or VERDICT: FAIL.` : "\n\nSandbox delivery: commit changes locally with a clean working tree. Do NOT push or run gh." }
+  const promptSuffix = isGate
+    ? (job.brief.includes("VERDICT:") ? "\n\nSandbox: read-only checkout." : `\n\nSandbox gate: read-only checkout. Emit CHECK: PASS|FAIL ${startSha}, a \`\`\`json verdict/findings block, and final line VERDICT: PASS or VERDICT: FAIL.`)
+    : (job.brief.includes("Do not call gh") ? "" : "\n\nSandbox delivery: commit changes locally with a clean working tree. Do not push or run gh.")
+  return { worktree, checkout, baseSha: startSha, baseBranch, targetBranch, isGate, promptSuffix }
 }
 
 const mkEv = (meta: AcpDeliveryMeta, event: string, data: UnknownRecord, over?: { readonly head?: string | null; readonly kind?: string | null }): CoordEvent => ({
@@ -229,12 +233,26 @@ export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: Coor
   if (outcome !== "finished" && outcome !== "completed") return { event: endedEvent, extraEvents: [] }
   if (meta.isGate) {
     const head = meta.head ?? meta.baseSha, finalText = typeof data.final === "string" ? data.final : ""
-    const chk = new RegExp(`^CHECK:\\s*(PASS|FAIL)\\s+${head}`, "m").exec(finalText)?.[1], tv = /VERDICT:\s*(PASS|FAIL)\s*$/m.exec(finalText)?.[1]
-    return { event: endedEvent, extraEvents: [chk && tv && chk === tv ? mkEv(meta, "gate_verdict", { verdict: tv, reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }, { head, kind: "gate" }) : mkEv(meta, "gate_verdict", { verdict: "FAIL", reason: "missing_or_conflicting_verdict", reply: finalText, runner: meta.runner, reviewerModel: meta.model }, { head, kind: "gate" })] }
+    const parsed = parseGateReply(finalText, head, { uiVisual: meta.uiVisual })
+    const payload: UnknownRecord = parsed === null
+      ? { verdict: "FAIL", reason: "missing_or_conflicting_verdict", reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }
+      : { verdict: parsed === "CONFLICT" ? "SPLIT" : parsed, reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }
+    return { event: endedEvent, extraEvents: [mkEv(meta, "gate_verdict", payload, { head, kind: "gate" })] }
   }
   const runCmd = deps?.runCmd ?? defRun, runCmdBytes = deps?.runCmdBytes ?? defRunBytes, tmpDir = deps?.tmpDir ?? os.tmpdir(), wp = deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH
   const outRes = await runCmdBytes(buildBundleOutCommand({ worktree: meta.worktree, base: meta.baseSha, wrapperPath: wp }), { cwd: "/" })
-  if (outRes.rc !== 0 || outRes.stdout.byteLength === 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "no_commits_produced" } }, extraEvents: [] }
+  if (outRes.rc !== 0 || outRes.stdout.byteLength === 0) {
+    const finalText = typeof data.final === "string" ? data.final : ""
+    const blockedMatch = /^[ \t]*BLOCKED_ENV:[ \t]*(.+)$/m.exec(finalText)
+    if (blockedMatch) {
+      const blockerText = blockedMatch[1]!.trim()
+      return {
+        event: { ...endedEvent, data: { ...data, outcome: "blocked_env", reason: "blocked_env", detail: blockerText } },
+        extraEvents: [mkEv(meta, "decision_opened", { reason: "blocked_env", detail: blockerText }, { kind: "needs_you" })],
+      }
+    }
+    return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "no_commits_produced" } }, extraEvents: [] }
+  }
   const nonce = randomBytes(6).toString("hex"), bundlePath = path.join(tmpDir, `coord-out-${nonce}.bundle`), stagingDir = path.join(tmpDir, `coord-stage-${nonce}`), outBranch = `coord-out-${nonce}`
   await writeFile(bundlePath, outRes.stdout); await mkdir(stagingDir, { recursive: true })
   if ((await runCmd(["git", "-C", meta.checkout, "worktree", "add", "--detach", stagingDir, meta.baseSha])).rc !== 0) {
@@ -290,12 +308,13 @@ export function makeAcpAdapter(opts?: { readonly stateDir?: string; readonly inb
   }
 }
 
-type AcpProc = Bun.Subprocess<"pipe", "pipe", "ignore">
+type AcpProc = Bun.Subprocess<"pipe", "pipe", "pipe">
 class AcpClient {
   sid = "pending"; agentSid = "pending"; settled = false; updatedAt = Date.now()
-  private seq = 0; private promptId: number | null = null; private readonly chunks: Array<string> = []
+  private seq = 0; private promptId: number | null = null; private promptTimer: ReturnType<typeof setTimeout> | null = null; private readonly chunks: Array<string> = []
   private readonly pending = new Map<number, { resolve: (m: UnknownRecord) => void; reject: (e: Error) => void }>()
-  constructor(readonly runner: string, readonly proc: AcpProc, readonly job: AcpJob, private readonly logDir: string, private readonly onEnd: (ev: CoordEvent) => void, private readonly killPid?: (pid: number) => Promise<void>, readonly model: string | null = null) { void this.readLoop() }
+  private stderrTail = ""; private readonly stderrDone: Promise<void>
+  constructor(readonly runner: string, readonly proc: AcpProc, readonly job: AcpJob, private readonly logDir: string, private readonly onEnd: (ev: CoordEvent) => void, private readonly killPid?: (pid: number) => Promise<void>, readonly model: string | null = null, private readonly runTimeoutMs: number = 900_000) { this.stderrDone = this.readStderr(); void this.readLoop() }
   write(p: UnknownRecord) { if (this.proc.exitCode !== null) throw new Error("stdin closed"); this.proc.stdin.write(`${JSON.stringify(p)}\n`); this.proc.stdin.flush() }
   rpc(method: string, params: UnknownRecord, timeoutMs: number): Promise<UnknownRecord> {
     const id = ++this.seq
@@ -305,11 +324,25 @@ class AcpClient {
       try { this.write({ jsonrpc: "2.0", id, method, params }) } catch (e) { clearTimeout(t); this.pending.delete(id); reject(e instanceof Error ? e : new Error(String(e))) }
     })
   }
-  sendPrompt(text: string) { this.promptId = ++this.seq; this.write({ jsonrpc: "2.0", id: this.promptId, method: "session/prompt", params: { sessionId: this.agentSid, prompt: [{ type: "text", text }] } }) }
+  sendPrompt(text: string, runTimeoutMs = this.runTimeoutMs) {
+    if (this.promptTimer) { clearTimeout(this.promptTimer); this.promptTimer = null }
+    this.promptId = ++this.seq
+    this.write({ jsonrpc: "2.0", id: this.promptId, method: "session/prompt", params: { sessionId: this.agentSid, prompt: [{ type: "text", text }] } })
+    this.promptTimer = setTimeout(() => { this.promptTimer = null; void this.finish("failed", "run_timeout") }, Math.max(1, runTimeoutMs))
+  }
   async finish(outcome: string, reason?: string) {
-    if (this.settled) return; this.settled = true; this.updatedAt = Date.now(); try { this.proc.stdin.end() } catch {}
+    if (this.settled) return; this.settled = true; this.updatedAt = Date.now()
+    if (this.promptTimer) { clearTimeout(this.promptTimer); this.promptTimer = null }
+    try { this.proc.stdin.end() } catch {}
     if (this.proc.exitCode === null || isPidAlive(this.proc.pid)) { if (this.killPid) await this.killPid(this.proc.pid).catch(() => {}); else try { process.kill(this.proc.pid, "SIGTERM") } catch {} }
-    this.onEnd({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: this.job.repo ?? null, ticket: this.job.ticket ?? null, pr: this.job.pr ?? null, head: this.job.head ?? null, model: this.model, thread: validSessionId(this.sid), attempt: this.job.attempt, kind: this.job.kind, runner: this.runner, data: { session: this.sid, outcome, final: this.chunks.join("").trim() || null, ...(this.model ? { model: this.model } : {}), ...(reason ? { reason } : {}) } })
+    if (outcome !== "finished") await Promise.race([this.stderrDone, sleepMs(200)])
+    const stderr = outcome !== "finished" && this.stderrTail.length > 0 ? this.stderrTail : null
+    this.onEnd({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: this.job.repo ?? null, ticket: this.job.ticket ?? null, pr: this.job.pr ?? null, head: this.job.head ?? null, model: this.model, thread: validSessionId(this.sid), attempt: this.job.attempt, kind: this.job.kind, runner: this.runner, data: { session: this.sid, outcome, final: this.chunks.join("").trim() || null, ...(this.model ? { model: this.model } : {}), ...(reason ? { reason } : {}), ...(stderr ? { stderr } : {}) } })
+  }
+  private async readStderr() {
+    const reader = this.proc.stderr.getReader(), dec = new TextDecoder()
+    const push = (chunk: string) => { if (!chunk) return; const next = this.stderrTail + chunk; this.stderrTail = next.length > 4096 ? next.slice(-4096) : next }
+    try { while (true) { const { value, done } = await reader.read(); if (done) break; push(dec.decode(value, { stream: true })) } push(dec.decode()) } catch {} finally { try { reader.releaseLock() } catch {} }
   }
   private async readLoop() {
     const reader = this.proc.stdout.getReader(), dec = new TextDecoder(); let buf = ""
@@ -317,7 +350,7 @@ class AcpClient {
       if (!raw) return; let msg: unknown; try { msg = JSON.parse(raw) } catch { return }
       if (!isRecord(msg)) return; const method = msg.method, mid = msg.id, params = isRecord(msg.params) ? msg.params : {}
       if (method === "session/update") {
-        if (this.sid !== "pending") { mkdirSync(this.logDir, { recursive: true }); appendFileSync(path.join(this.logDir, `${this.sid}.log`), `${raw}\n`, "utf8") }
+        if (this.sid !== "pending") { mkdirSync(this.logDir, { recursive: true }); appendFileSync(path.join(this.logDir, `${this.sid}.jsonl`), `${raw}\n`, "utf8") }
         const u = isRecord(params.update) ? params.update : {}
         if (u.sessionUpdate === "agent_message_chunk" && isRecord(u.content) && typeof u.content.text === "string") this.chunks.push(u.content.text)
         this.updatedAt = Date.now(); return
@@ -336,7 +369,7 @@ class AcpClient {
 
 export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Promise<{ readonly failed: Array<string>; readonly events: Array<CoordEvent> }> {
   const stateDir = expandHome(opts?.stateDir ?? DEFAULT_STATE_DIR), statePath = expandHome(opts?.statePath ?? path.join(stateDir, "acp-supervisor.json")), inboxDir = expandHome(opts?.inboxDir ?? path.join(stateDir, "acp-inbox")), logDir = expandHome(opts?.logDir ?? DEFAULT_LOG_DIR), journalDir = expandHome(opts?.journalDir ?? DEFAULT_JOURNAL_DIR)
-  const registry = loadAcpRegistry(opts?.registry, opts?.configPath), timeoutMs = Math.max(100, opts?.timeoutMs ?? 30_000), intervalMs = Math.max(50, opts?.pollIntervalMs ?? 500)
+  const registry = loadAcpRegistry(opts?.registry, opts?.configPath), timeoutMs = Math.max(100, opts?.timeoutMs ?? 30_000), runTimeoutMs = Math.max(1, opts?.runTimeoutMs ?? 900_000), intervalMs = Math.max(50, opts?.pollIntervalMs ?? 500)
   const sessions = new Map<string, { client: AcpClient; prep?: PreparedAcpWorktree }>(), ended: Array<CoordEvent> = [], staleFailed: Array<string> = [], staleEvents: Array<CoordEvent> = []
   const saveState = () => atomicWriteJsonSync(statePath, { version: 1, supervisor_pid: process.pid, updated_at: Date.now(), sessions: Object.fromEntries(Array.from(sessions.entries(), ([id, s]) => [id, { session_id: id, runner: s.client.runner, pid: s.client.proc.pid, cwd: s.prep?.worktree ?? s.client.job.cwd ?? null, attempt: s.client.job.attempt, repo: s.client.job.repo ?? null, title: s.client.job.title, started_at: s.client.updatedAt }])) })
   try {
@@ -361,7 +394,7 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
           let env: UnknownRecord | null = null; try { const p = JSON.parse(readFileSync(procF, "utf8")); if (isRecord(p)) env = p } catch {} finally { try { unlinkSync(procF) } catch {} }
           if (!env) continue; const kind = sOpt(env.type), sid = validSessionId(env.sessionId)
           if (kind === "start") {
-            const job: AcpJob = { attempt: sOpt(env.attempt) ?? sid ?? `acp:${Date.now()}`, kind: sOpt(env.kind) ?? "build", title: sOpt(env.title) ?? "acp job", brief: typeof env.brief === "string" ? env.brief : "", runner: sOpt(env.runner) ?? undefined, repo: sOpt(env.repo), ticket: typeof env.ticket === "number" ? env.ticket : null, pr: typeof env.pr === "number" ? env.pr : null, head: sOpt(env.head), modelSelection: isRecord(env.modelSelection) ? env.modelSelection : null, taskType: sOpt(env.taskType), cwd: sOpt(env.cwd), base: sOpt(env.base), branch: sOpt(env.branch), checkout: sOpt(env.checkout) }
+            const job: AcpJob = { attempt: sOpt(env.attempt) ?? sid ?? `acp:${Date.now()}`, kind: sOpt(env.kind) ?? "build", title: sOpt(env.title) ?? "acp job", brief: typeof env.brief === "string" ? env.brief : "", runner: sOpt(env.runner) ?? undefined, repo: sOpt(env.repo), ticket: typeof env.ticket === "number" ? env.ticket : null, pr: typeof env.pr === "number" ? env.pr : null, head: sOpt(env.head), modelSelection: isRecord(env.modelSelection) ? env.modelSelection : null, taskType: sOpt(env.taskType), cwd: sOpt(env.cwd), base: sOpt(env.base), branch: sOpt(env.branch), checkout: sOpt(env.checkout), uiVisual: env.uiVisual === true, checkpointBundlePath: sOpt(env.checkpointBundlePath) }
             try {
               const prep = opts?.workspaceHooks?.prepare && sOpt(job.repo) ? await opts.workspaceHooks.prepare(job) : undefined, effJob = prep ? { ...job, cwd: prep.worktree, brief: `${job.brief}${prep.promptSuffix}` } : job
               const rName = effJob.runner && effJob.runner in registry ? effJob.runner : Object.keys(registry).find((k) => registry[k]?.enabled !== false) ?? "claude", spec = registry[rName] ?? { command: [rName] }
@@ -370,12 +403,13 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
               const work = effJob.cwd ?? process.cwd(), argv = opts?.isolateCommand ? opts.isolateCommand(baseCmd, work, effJob) : baseCmd
               const envMap = stripSecretEnv(process.env); if (spec.env) Object.assign(envMap, stripSecretEnv(Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, expandHome(v, home)]))))
               if (isGateJob(effJob.kind, effJob.taskType)) envMap.COORDINATOR_ROLE = "gate"; mkdirSync(logDir, { recursive: true })
-              const proc = Bun.spawn(argv, { cwd: opts?.isolateCommand ? "/" : work, env: envMap, stdin: "pipe", stdout: "pipe", stderr: "ignore" }) as AcpProc
-              const client = new AcpClient(rName, proc, effJob, logDir, (ev) => ended.push(ev), opts?.killPid, model)
+              const proc = Bun.spawn(argv, { cwd: opts?.isolateCommand ? "/" : work, env: envMap, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as AcpProc
+              const client = new AcpClient(rName, proc, effJob, logDir, (ev) => ended.push(ev), opts?.killPid, model, runTimeoutMs)
               await client.rpc("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, timeoutMs)
               const res = await client.rpc("session/new", { cwd: work, mcpServers: [] }, timeoutMs), agentSid = validSessionId(res.sessionId) ?? sid ?? `acp-${Date.now()}`
               client.sid = sid ?? agentSid; client.agentSid = agentSid
               if (spec.mode) await client.rpc("session/set_mode", { sessionId: agentSid, modeId: spec.mode }, timeoutMs).catch(() => {})
+              if (model) await client.rpc("session/set_model", { sessionId: agentSid, modelId: model }, timeoutMs).catch(() => {})
               sessions.set(client.sid, { client, prep }); client.sendPrompt(effJob.brief); saveState()
             } catch (err) { batch.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: job.repo ?? null, ticket: job.ticket ?? null, pr: job.pr ?? null, head: job.head ?? null, kind: job.kind, thread: sid, attempt: job.attempt, data: { session: sid, outcome: "failed", reason: errMsg(err) } }) }
           } else if (kind === "send" && sid && typeof env.text === "string") { try { sessions.get(sid)?.client.sendPrompt(env.text) } catch {} }
@@ -386,7 +420,7 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
         const d = isRecord(ev.data) ? ev.data : {}, sid = sOpt(d.session) ?? sOpt(ev.thread), entry = sid ? sessions.get(sid) : undefined
         try {
           if (opts?.workspaceHooks?.deliver && entry?.prep) {
-            const m: AcpDeliveryMeta = { sessionId: sid!, runner: entry.client.runner, attempt: entry.client.job.attempt, kind: entry.client.job.kind, repo: entry.client.job.repo ?? null, ticket: entry.client.job.ticket ?? null, pr: entry.client.job.pr ?? null, head: entry.client.job.head ?? null, model: entry.client.model, title: entry.client.job.title, worktree: entry.prep.worktree, checkout: entry.prep.checkout, baseSha: entry.prep.baseSha, baseBranch: entry.prep.baseBranch, targetBranch: entry.prep.targetBranch, isGate: entry.prep.isGate }
+            const m: AcpDeliveryMeta = { sessionId: sid!, runner: entry.client.runner, attempt: entry.client.job.attempt, kind: entry.client.job.kind, repo: entry.client.job.repo ?? null, ticket: entry.client.job.ticket ?? null, pr: entry.client.job.pr ?? null, head: entry.client.job.head ?? null, model: entry.client.model, title: entry.client.job.title, worktree: entry.prep.worktree, checkout: entry.prep.checkout, baseSha: entry.prep.baseSha, baseBranch: entry.prep.baseBranch, targetBranch: entry.prep.targetBranch, uiVisual: entry.client.job.uiVisual, isGate: entry.prep.isGate }
             const del = await opts.workspaceHooks.deliver(m, ev); batch.push(del.event, ...del.extraEvents)
           } else batch.push(ev)
         } catch (err) { batch.push({ ...ev, data: { ...d, outcome: "failed", reason: `delivery_error:${errMsg(err)}` } }) }

@@ -114,7 +114,7 @@ def build_seatbelt_profile(
 ):
     cli_state_dirs = [
         os.path.join(builder_home, d)
-        for d in (".codex", ".cursor", ".gemini", ".config", ".cache")
+        for d in (".claude", ".codex", ".cursor", ".gemini", ".config", ".cache")
     ]
     reads = " ".join("(subpath %s)" % lit(p) for p in (builder_home, scratch, worktree))
     writes_list = (
