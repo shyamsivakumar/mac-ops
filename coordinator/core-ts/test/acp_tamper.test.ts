@@ -21,6 +21,7 @@ import { JournalEventSchema } from "../src/events.generated"
 import { DEFAULT_BUILDER_HOME } from "../src/sandbox"
 import { journalTargetFile, makeRealAdapters, type T3LaunchResult } from "../src/shell"
 import { checkGateTamper, verifyWorktreeDelivery } from "../src/tamper"
+import { isGateKind } from "../src/util"
 
 const tempDirs: Array<string> = []
 const activeRunners: Array<ACPRunner> = []
@@ -182,6 +183,37 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     expect(launch.env.ANTIGRAVITY_HARNESS_PATH).toBe(
       path.join(os.homedir(), ".local/opt/agy-acp/current/localharness_external")
     )
+  })
+
+  test("MAC_OPS_ROOT with acp_runners.json but no tickets.json resolves to that file", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "acp-root-"))
+    const cfg = path.join(root, "coordinator", "config", "acp_runners.json")
+    mkdirSync(path.dirname(cfg), { recursive: true })
+    writeFileSync(cfg, "{}")
+    const prev = process.env.MAC_OPS_ROOT
+    process.env.MAC_OPS_ROOT = root
+    try {
+      expect(resolveAcpConfigPath()).toBe(cfg)
+    } finally {
+      if (prev === undefined) delete process.env.MAC_OPS_ROOT
+      else process.env.MAC_OPS_ROOT = prev
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("isGateKind classifies kinds the same as the old REVIEW_KINDS check", () => {
+    const old = (kind?: string | null, taskType?: string | null): boolean =>
+      new Set(["gate", "review", "prereview", "vote"]).has((kind ?? "").trim().toLowerCase()) ||
+      (taskType ?? "").trim().toLowerCase() === "review"
+    const cases: Array<[string | null, string | null, boolean]> = [
+      ["gate", null, true], ["review", null, true], ["prereview", null, true], ["vote", null, true],
+      ["GATE", null, true], ["build", null, false], ["fix", null, false], [null, null, false],
+      ["build", "review", true], ["build", "build", false], ["", "Review", true]
+    ]
+    for (const [kind, taskType, want] of cases) {
+      expect(isGateKind(kind, taskType)).toBe(want)
+      expect(old(kind, taskType)).toBe(want)
+    }
   })
 
   test("strips secret env vars via stripSecretEnv, sets COORDINATOR_ROLE=gate, expands runnerHome & skips isDir under isolateCommand", () => {
