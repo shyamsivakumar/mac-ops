@@ -230,7 +230,7 @@ export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: Coor
   if (meta.isGate) {
     const head = meta.head ?? meta.baseSha, finalText = typeof data.final === "string" ? data.final : ""
     const chk = new RegExp(`^CHECK:\\s*(PASS|FAIL)\\s+${head}`, "m").exec(finalText)?.[1], tv = /VERDICT:\s*(PASS|FAIL)\s*$/m.exec(finalText)?.[1]
-    return { event: endedEvent, extraEvents: [chk && tv && chk === tv ? mkEv(meta, "gate_verdict", { verdict: tv, reply: finalText, base: meta.baseBranch, runner: meta.runner }, { head, kind: "gate" }) : mkEv(meta, "gate_verdict", { verdict: "FAIL", reason: "missing_or_conflicting_verdict", reply: finalText, runner: meta.runner }, { head, kind: "gate" })] }
+    return { event: endedEvent, extraEvents: [chk && tv && chk === tv ? mkEv(meta, "gate_verdict", { verdict: tv, reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }, { head, kind: "gate" }) : mkEv(meta, "gate_verdict", { verdict: "FAIL", reason: "missing_or_conflicting_verdict", reply: finalText, runner: meta.runner, reviewerModel: meta.model }, { head, kind: "gate" })] }
   }
   const runCmd = deps?.runCmd ?? defRun, runCmdBytes = deps?.runCmdBytes ?? defRunBytes, tmpDir = deps?.tmpDir ?? os.tmpdir(), wp = deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH
   const outRes = await runCmdBytes(buildBundleOutCommand({ worktree: meta.worktree, base: meta.baseSha, wrapperPath: wp }), { cwd: "/" })
@@ -248,7 +248,7 @@ export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: Coor
     const newHead = headRes.stdout.trim()
     if (!HEAD_RE.test(newHead) || stRes.stdout.trim().length > 0 || splitLines(diffRes.stdout).some((p) => FORBIDDEN_CI_RE.test(p.trim()))) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "delivery_rejected" } }, extraEvents: [] }
     if ((await runCmd(["git", "-C", stagingDir, "push", "-u", "origin", `HEAD:refs/heads/${meta.targetBranch}`])).rc !== 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "push_failed" } }, extraEvents: [] }
-    return { event: { ...endedEvent, head: newHead, data: { ...data, head: newHead } }, extraEvents: [] }
+    return { event: { ...endedEvent, head: newHead, model: meta.model, data: { ...data, head: newHead, branch: meta.targetBranch, base: meta.baseBranch, checkout: meta.checkout, runner: meta.runner, model: meta.model } }, extraEvents: [] }
   } finally { await runCmd(["git", "-C", meta.checkout, "worktree", "remove", "--force", stagingDir]).catch(() => {}); await rm(stagingDir, { recursive: true, force: true }).catch(() => {}); await runCmd(["git", "-C", meta.checkout, "branch", "-D", outBranch]).catch(() => {}); await rm(bundlePath, { force: true }).catch(() => {}) }
 }
 
@@ -295,7 +295,7 @@ class AcpClient {
   sid = "pending"; agentSid = "pending"; settled = false; updatedAt = Date.now()
   private seq = 0; private promptId: number | null = null; private readonly chunks: Array<string> = []
   private readonly pending = new Map<number, { resolve: (m: UnknownRecord) => void; reject: (e: Error) => void }>()
-  constructor(readonly runner: string, readonly proc: AcpProc, readonly job: AcpJob, private readonly logDir: string, private readonly onEnd: (ev: CoordEvent) => void, private readonly killPid?: (pid: number) => Promise<void>) { void this.readLoop() }
+  constructor(readonly runner: string, readonly proc: AcpProc, readonly job: AcpJob, private readonly logDir: string, private readonly onEnd: (ev: CoordEvent) => void, private readonly killPid?: (pid: number) => Promise<void>, readonly model: string | null = null) { void this.readLoop() }
   write(p: UnknownRecord) { if (this.proc.exitCode !== null) throw new Error("stdin closed"); this.proc.stdin.write(`${JSON.stringify(p)}\n`); this.proc.stdin.flush() }
   rpc(method: string, params: UnknownRecord, timeoutMs: number): Promise<UnknownRecord> {
     const id = ++this.seq
@@ -309,7 +309,7 @@ class AcpClient {
   async finish(outcome: string, reason?: string) {
     if (this.settled) return; this.settled = true; this.updatedAt = Date.now(); try { this.proc.stdin.end() } catch {}
     if (this.proc.exitCode === null || isPidAlive(this.proc.pid)) { if (this.killPid) await this.killPid(this.proc.pid).catch(() => {}); else try { process.kill(this.proc.pid, "SIGTERM") } catch {} }
-    this.onEnd({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: this.job.repo ?? null, ticket: this.job.ticket ?? null, pr: this.job.pr ?? null, head: this.job.head ?? null, thread: validSessionId(this.sid), attempt: this.job.attempt, kind: this.job.kind, runner: this.runner, data: { session: this.sid, outcome, final: this.chunks.join("").trim() || null, ...(reason ? { reason } : {}) } })
+    this.onEnd({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: this.job.repo ?? null, ticket: this.job.ticket ?? null, pr: this.job.pr ?? null, head: this.job.head ?? null, model: this.model, thread: validSessionId(this.sid), attempt: this.job.attempt, kind: this.job.kind, runner: this.runner, data: { session: this.sid, outcome, final: this.chunks.join("").trim() || null, ...(this.model ? { model: this.model } : {}), ...(reason ? { reason } : {}) } })
   }
   private async readLoop() {
     const reader = this.proc.stdout.getReader(), dec = new TextDecoder(); let buf = ""
@@ -361,22 +361,23 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
           let env: UnknownRecord | null = null; try { const p = JSON.parse(readFileSync(procF, "utf8")); if (isRecord(p)) env = p } catch {} finally { try { unlinkSync(procF) } catch {} }
           if (!env) continue; const kind = sOpt(env.type), sid = validSessionId(env.sessionId)
           if (kind === "start") {
-            const job: AcpJob = { attempt: sOpt(env.attempt) ?? sid ?? `acp:${Date.now()}`, kind: sOpt(env.kind) ?? "build", title: sOpt(env.title) ?? "acp job", brief: typeof env.brief === "string" ? env.brief : "", runner: sOpt(env.runner) ?? undefined, repo: sOpt(env.repo), cwd: sOpt(env.cwd), base: sOpt(env.base), branch: sOpt(env.branch), checkout: sOpt(env.checkout) }
+            const job: AcpJob = { attempt: sOpt(env.attempt) ?? sid ?? `acp:${Date.now()}`, kind: sOpt(env.kind) ?? "build", title: sOpt(env.title) ?? "acp job", brief: typeof env.brief === "string" ? env.brief : "", runner: sOpt(env.runner) ?? undefined, repo: sOpt(env.repo), ticket: typeof env.ticket === "number" ? env.ticket : null, pr: typeof env.pr === "number" ? env.pr : null, head: sOpt(env.head), modelSelection: isRecord(env.modelSelection) ? env.modelSelection : null, taskType: sOpt(env.taskType), cwd: sOpt(env.cwd), base: sOpt(env.base), branch: sOpt(env.branch), checkout: sOpt(env.checkout) }
             try {
               const prep = opts?.workspaceHooks?.prepare && sOpt(job.repo) ? await opts.workspaceHooks.prepare(job) : undefined, effJob = prep ? { ...job, cwd: prep.worktree, brief: `${job.brief}${prep.promptSuffix}` } : job
               const rName = effJob.runner && effJob.runner in registry ? effJob.runner : Object.keys(registry).find((k) => registry[k]?.enabled !== false) ?? "claude", spec = registry[rName] ?? { command: [rName] }
+              const model = (isRecord(effJob.modelSelection) ? sOpt(effJob.modelSelection.model) : null) ?? sOpt(spec.default_model) ?? null
               const home = opts?.isolateCommand ? DEFAULT_BUILDER_HOME : undefined, baseCmd = [...(Array.isArray(spec.command) ? spec.command : [spec.command]).map((x) => expandHome(String(x), home)), ...(spec.args ?? []).map((x) => expandHome(String(x), home))]
               const work = effJob.cwd ?? process.cwd(), argv = opts?.isolateCommand ? opts.isolateCommand(baseCmd, work, effJob) : baseCmd
               const envMap = stripSecretEnv(process.env); if (spec.env) Object.assign(envMap, stripSecretEnv(Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, expandHome(v, home)]))))
               if (isGateJob(effJob.kind, effJob.taskType)) envMap.COORDINATOR_ROLE = "gate"; mkdirSync(logDir, { recursive: true })
               const proc = Bun.spawn(argv, { cwd: opts?.isolateCommand ? "/" : work, env: envMap, stdin: "pipe", stdout: "pipe", stderr: "ignore" }) as AcpProc
-              const client = new AcpClient(rName, proc, effJob, logDir, (ev) => ended.push(ev), opts?.killPid)
+              const client = new AcpClient(rName, proc, effJob, logDir, (ev) => ended.push(ev), opts?.killPid, model)
               await client.rpc("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, timeoutMs)
               const res = await client.rpc("session/new", { cwd: work, mcpServers: [] }, timeoutMs), agentSid = validSessionId(res.sessionId) ?? sid ?? `acp-${Date.now()}`
               client.sid = sid ?? agentSid; client.agentSid = agentSid
               if (spec.mode) await client.rpc("session/set_mode", { sessionId: agentSid, modeId: spec.mode }, timeoutMs).catch(() => {})
               sessions.set(client.sid, { client, prep }); client.sendPrompt(effJob.brief); saveState()
-            } catch (err) { batch.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: job.repo ?? null, thread: sid, attempt: job.attempt, data: { session: sid, outcome: "failed", reason: errMsg(err) } }) }
+            } catch (err) { batch.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: job.repo ?? null, ticket: job.ticket ?? null, pr: job.pr ?? null, head: job.head ?? null, kind: job.kind, thread: sid, attempt: job.attempt, data: { session: sid, outcome: "failed", reason: errMsg(err) } }) }
           } else if (kind === "send" && sid && typeof env.text === "string") { try { sessions.get(sid)?.client.sendPrompt(env.text) } catch {} }
           else if (kind === "stop" && sid) { const s = sessions.get(sid); if (s) await s.client.finish("stopped", "cancelled") }
         }
@@ -385,7 +386,7 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
         const d = isRecord(ev.data) ? ev.data : {}, sid = sOpt(d.session) ?? sOpt(ev.thread), entry = sid ? sessions.get(sid) : undefined
         try {
           if (opts?.workspaceHooks?.deliver && entry?.prep) {
-            const m: AcpDeliveryMeta = { sessionId: sid!, runner: entry.client.runner, attempt: entry.client.job.attempt, kind: entry.client.job.kind, repo: entry.client.job.repo ?? null, ticket: entry.client.job.ticket ?? null, pr: entry.client.job.pr ?? null, head: entry.client.job.head ?? null, model: null, title: entry.client.job.title, worktree: entry.prep.worktree, checkout: entry.prep.checkout, baseSha: entry.prep.baseSha, baseBranch: entry.prep.baseBranch, targetBranch: entry.prep.targetBranch, isGate: entry.prep.isGate }
+            const m: AcpDeliveryMeta = { sessionId: sid!, runner: entry.client.runner, attempt: entry.client.job.attempt, kind: entry.client.job.kind, repo: entry.client.job.repo ?? null, ticket: entry.client.job.ticket ?? null, pr: entry.client.job.pr ?? null, head: entry.client.job.head ?? null, model: entry.client.model, title: entry.client.job.title, worktree: entry.prep.worktree, checkout: entry.prep.checkout, baseSha: entry.prep.baseSha, baseBranch: entry.prep.baseBranch, targetBranch: entry.prep.targetBranch, isGate: entry.prep.isGate }
             const del = await opts.workspaceHooks.deliver(m, ev); batch.push(del.event, ...del.extraEvents)
           } else batch.push(ev)
         } catch (err) { batch.push({ ...ev, data: { ...d, outcome: "failed", reason: `delivery_error:${errMsg(err)}` } }) }

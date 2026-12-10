@@ -216,6 +216,33 @@ describe("ACP registry, adapter, and supervisor poll/reconcile", () => {
     expect(j.events.some((e) => e.attempt === "att-live" && e.data?.outcome === "finished")).toBe(true)
     expect(JSON.parse(readFileSync(statePath, "utf8")).sessions).toEqual({})
   })
+
+  test("serveAcpSupervisor preserves ticket, pr, head, model through deliver into run_ended and gate_verdict", async () => {
+    const root = makeTmp("acp-meta-"), stateDir = path.join(root, "s"), inboxDir = path.join(stateDir, "in"), logDir = path.join(root, "l"), journalDir = path.join(root, "j"), statePath = path.join(stateDir, "sup.json"), wt = path.join(root, "wt"), mockAgent = path.join(root, "mock.ts")
+    mkdirSync(wt, { recursive: true })
+    writeFileSync(mockAgent, `for await (const line of console) { if (!line.trim()) continue; const m = JSON.parse(line); if (m.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } })); else if (m.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId: "a1" } })); else if (m.method === "session/prompt") { console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "CHECK: PASS ${SHA_NEW}\\nVERDICT: PASS" } } } })); console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } })); break; } }`)
+    const adapter = makeAcpAdapter({ stateDir, inboxDir, statePath })
+    await adapter.start({ attempt: "att-b", kind: "build", title: "B", brief: "Go", repo: "o/r", ticket: 42, pr: 9, head: SHA_BASE, runner: "mock", modelSelection: { model: "claude-opus" } })
+    await adapter.start({ attempt: "att-g", kind: "gate", title: "G", brief: "Rev", repo: "o/r", ticket: 42, pr: 9, head: SHA_NEW, runner: "mock", taskType: "review", modelSelection: { model: "gpt-6.2-sol" } })
+    const ac = new AbortController(), seen: Array<{ ticket: number | null; pr: number | null; head: string | null; model: string | null }> = []
+    let endedB = false, gotV = false
+    const runCmd = async (argv: ReadonlyArray<string>) => argv.includes("rev-parse") ? { rc: 0, stdout: `${SHA_NEW}\n`, stderr: "" } : { rc: 0, stdout: "", stderr: "" }
+    await serveAcpSupervisor({
+      stateDir, statePath, inboxDir, logDir, journalDir, pollIntervalMs: 30, signal: ac.signal,
+      registry: { mock: { command: process.execPath, args: [mockAgent], enabled: true } },
+      workspaceHooks: {
+        prepare: async (j) => ({ worktree: wt, checkout: root, baseSha: SHA_BASE, baseBranch: "main", targetBranch: "coord/t-42", isGate: j.kind === "gate", promptSuffix: "" }),
+        deliver: async (m, ev) => { seen.push({ ticket: m.ticket, pr: m.pr, head: m.head, model: m.model }); return deliverAcpWorktree(m, ev, { tmpDir: root, wrapperPath: "/w", runCmd, runCmdBytes: async () => ({ rc: 0, stdout: new TextEncoder().encode("B"), stderr: "" }) }) },
+      },
+      onPoll: (evs) => { if (evs.some((e) => e.event === "run_ended" && e.kind === "build")) endedB = true; if (evs.some((e) => e.event === "gate_verdict")) gotV = true; if (endedB && gotV) ac.abort() },
+    })
+    const j = await readJournal(journalDir), endedBuild = j.events.find((e) => e.event === "run_ended" && e.kind === "build"), verdict = j.events.find((e) => e.event === "gate_verdict")
+    expect(seen).toContainEqual({ ticket: 42, pr: 9, head: SHA_BASE, model: "claude-opus" })
+    expect(seen).toContainEqual({ ticket: 42, pr: 9, head: SHA_NEW, model: "gpt-6.2-sol" })
+    expect(endedBuild?.model).toBe("claude-opus")
+    expect(endedBuild?.data).toMatchObject({ branch: "coord/t-42", base: "main", model: "claude-opus" })
+    expect({ m: verdict?.model, rm: verdict?.data?.reviewerModel }).toEqual({ m: "gpt-6.2-sol", rm: "gpt-6.2-sol" })
+  })
 })
 
 describe("isolation probes and host load headroom", () => {

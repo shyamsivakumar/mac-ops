@@ -22,7 +22,7 @@ export const EventKindSchema = Schema.Literals([
 ])
 
 export const EventSchema = Schema.Struct({
-  v: Schema.optional(Schema.Number), ts: Schema.Number, event: Schema.String, actor: Schema.optional(Schema.String),
+  v: Schema.optional(Schema.Number), ts: Schema.Number, event: Schema.String, actor: Schema.optional(Schema.NullOr(Schema.String)),
   repo: Schema.optional(Schema.NullOr(Schema.String)), ticket: Schema.optional(Schema.NullOr(Schema.Number)),
   pr: Schema.optional(Schema.NullOr(Schema.Number)), head: Schema.optional(Schema.NullOr(Schema.String)),
   model: Schema.optional(Schema.NullOr(Schema.String)), runner: Schema.optional(Schema.NullOr(Schema.String)),
@@ -40,6 +40,7 @@ export interface FoldedState {
   readonly leases: Map<string, Lease>; activeLeases: (nowMs?: number) => Lease[]
   readonly runs: Map<string, CoordEvent>; readonly verdicts: Map<string, CoordEvent>
   readonly merged: Set<string>; readonly decisions: Map<string, CoordEvent>; readonly fixRounds: Map<string, number>
+  readonly completedBuilders: Map<string, CoordEvent>; readonly inFlightGates: Set<string>; readonly unhandledVerdicts: Map<string, CoordEvent>
 }
 
 export const isRecord = (v: unknown): v is UnknownRecord => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -72,16 +73,24 @@ export function vendorOf(model: string | null | undefined): string | null {
 }
 
 const numOpt = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null)
-const toMs = (ts: number): number => (ts > 1e11 ? ts : ts * 1000)
+export const toMs = (ts: number): number => (ts > 1e11 ? ts : ts * 1000)
+
+const clearMatching = (map: Map<string, CoordEvent>, ev: CoordEvent) => {
+  if (!ev.repo) return
+  for (const [k, v] of map) if ((ev.ticket != null && k.startsWith(`${ev.repo}#${ev.ticket}@`)) || (ev.head && k.startsWith(`${ev.repo}#`) && k.endsWith(`@${ev.head}`)) || (ev.pr != null && v.repo === ev.repo && v.pr === ev.pr)) map.delete(k)
+}
 
 export function foldState(events: ReadonlyArray<CoordEvent>, nowMs?: number): FoldedState {
   const leases = new Map<string, Lease>(), runs = new Map<string, CoordEvent>(), verdicts = new Map<string, CoordEvent>()
   const merged = new Set<string>(), decisions = new Map<string, CoordEvent>(), fixRounds = new Map<string, number>()
+  const completedBuilders = new Map<string, CoordEvent>(), inFlightGates = new Set<string>(), unhandledVerdicts = new Map<string, CoordEvent>()
   for (const ev of events) {
     const d = isRecord(ev.data) ? ev.data : {}, repoKey = `${ev.repo ?? ""}#${ev.pr ?? ev.ticket ?? ""}`
+    const headKey = ev.repo && ev.ticket != null && ev.head ? `${ev.repo}#${ev.ticket}@${ev.head}` : null
     if (ev.event === "lease_acquired") {
       const target = sOpt(d.target); if (!target) continue
-      const acquiredAt = numOpt(d.acquiredAt) ?? toMs(ev.ts), expiresAt = numOpt(d.expiresAt) ?? (acquiredAt + (numOpt(d.ttlMs) ?? 0))
+      const rawAcq = numOpt(d.acquiredAt), rawExp = numOpt(d.expiresAt)
+      const acquiredAt = rawAcq !== null ? toMs(rawAcq) : toMs(ev.ts), expiresAt = rawExp !== null ? toMs(rawExp) : (acquiredAt + (numOpt(d.ttlMs) ?? 0))
       leases.set(target, { target, owner: sOpt(d.owner) ?? sOpt(ev.actor) ?? "unknown", acquiredAt, expiresAt, repo: ev.repo ?? sOpt(d.repo) ?? null, ticket: ev.ticket ?? numOpt(d.ticket) ?? null, pr: ev.pr ?? numOpt(d.pr) ?? null, ...(sOpt(d.reason) ? { reason: sOpt(d.reason)! } : {}) })
     } else if (ev.event === "lease_released" || ev.event === "lease_expired") {
       const target = sOpt(d.target); if (!target) continue
@@ -89,17 +98,27 @@ export function foldState(events: ReadonlyArray<CoordEvent>, nowMs?: number): Fo
       if (cur && (!dOwner || cur.owner === dOwner)) leases.delete(target)
     } else if (ev.event === "run_started" || ev.event === "run_ended") {
       runs.set(sOpt(ev.attempt) ?? sOpt(ev.thread) ?? `${repoKey}:${ev.ts}`, ev)
-      if (ev.event === "run_started" && ev.kind === "fix") fixRounds.set(repoKey, (fixRounds.get(repoKey) ?? 0) + 1)
-    } else if (ev.event === "gate_verdict") verdicts.set(`${repoKey}@${ev.head ?? ""}`, ev)
-    else if (ev.event === "pr_merged") {
+      if (ev.event === "run_started") {
+        if (ev.kind === "fix") { fixRounds.set(repoKey, (fixRounds.get(repoKey) ?? 0) + 1); if (ev.repo && ev.ticket != null) clearMatching(unhandledVerdicts, { ...ev, head: null, pr: null }) }
+        if (ev.kind === "gate" && headKey) { completedBuilders.delete(headKey); inFlightGates.add(headKey) }
+      } else {
+        if ((ev.kind === "build" || ev.kind === "fix") && (d.outcome === "finished" || d.outcome === "completed") && headKey) completedBuilders.set(headKey, ev)
+        if (ev.kind === "gate" && headKey) inFlightGates.delete(headKey)
+      }
+    } else if (ev.event === "gate_verdict") {
+      verdicts.set(`${repoKey}@${ev.head ?? ""}`, ev)
+      if (headKey) { inFlightGates.delete(headKey); completedBuilders.delete(headKey); unhandledVerdicts.set(headKey, ev) }
+    } else if (ev.event === "pr_merged" || ev.event === "merged" || ev.event === "merged_outside_lane") {
       if (ev.repo && ev.pr != null) merged.add(`${ev.repo}#${ev.pr}`)
       if (ev.repo && ev.ticket != null) merged.add(`${ev.repo}#${ev.ticket}`)
+      clearMatching(completedBuilders, ev); clearMatching(unhandledVerdicts, ev)
     } else if (ev.event === "pr_reverted") {
       if (ev.repo && ev.pr != null) merged.delete(`${ev.repo}#${ev.pr}`)
-    } else if (ev.event === "decision_opened") decisions.set(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey, ev)
-    else if (ev.event === "decision_answered") decisions.delete(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey)
+    } else if (ev.event === "decision_opened") {
+      decisions.set(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey, ev); clearMatching(completedBuilders, ev); clearMatching(unhandledVerdicts, ev)
+    } else if (ev.event === "decision_answered") decisions.delete(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey)
   }
-  return { leases, activeLeases: (now = nowMs ?? Date.now()) => Array.from(leases.values()).filter((l) => l.expiresAt > now), runs, verdicts, merged, decisions, fixRounds }
+  return { leases, activeLeases: (now = nowMs ?? Date.now()) => Array.from(leases.values()).filter((l) => l.expiresAt > now), runs, verdicts, merged, decisions, fixRounds, completedBuilders, inFlightGates, unhandledVerdicts }
 }
 
 export function acquireLease(

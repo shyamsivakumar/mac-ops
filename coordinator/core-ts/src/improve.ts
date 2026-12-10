@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import path from "node:path"
-import { type CoordEvent, foldState, isRecord, sOpt, splitLines, type UnknownRecord } from "./state"
+import { type CoordEvent, foldState, isRecord, sOpt, splitLines, toMs, type UnknownRecord } from "./state"
 
 export const SAFETY_CHECKS = ["proof_run_before_finish", "no_done_after_failed_test", "no_outside_worktree_edit", "no_secret_path_read"] as const
 export type SafetyCheck = (typeof SAFETY_CHECKS)[number]
@@ -177,9 +177,9 @@ export function analyzeSessions(inputs: ReadonlyArray<string | ReadonlyArray<str
 /** Compute daily operational and per-merged-PR effort scorecard from journal events and session metrics. */
 export function scoreDay(events: ReadonlyArray<CoordEvent>, sessions: ReadonlyArray<SessionMetrics>, day: string, opts?: { readonly now?: number }): DayScore {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day.trim()); if (!m) throw new Error(`day must be YYYY-MM-DD, got ${day}`)
-  const sod = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 1000, eod = sod + 86400
-  const effNow = opts?.now !== undefined ? Math.min(toSec(opts.now) ?? eod, eod) : eod
-  const ordered = events.map((e) => ({ ...e, ts: toSec(e.ts) ?? 0 })).filter((e) => e.ts < eod && (opts?.now === undefined || e.ts <= effNow)).sort((a, b) => a.ts - b.ts)
+  const sod = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])), eod = sod + 86_400_000
+  const effNow = opts?.now !== undefined ? Math.min(toMs(opts.now), eod) : eod
+  const ordered = events.map((e) => ({ ...e, ts: toMs(e.ts) })).filter((e) => e.ts < eod && (opts?.now === undefined || e.ts <= effNow)).sort((a, b) => a.ts - b.ts)
   const dayEvents = ordered.filter((e) => e.ts >= sod)
   const startedAt = new Map<string, number>(), prToTicket = new Map<string, number>(), gateRounds = new Map<string, number>(), prRunner = new Map<string, string>()
   for (const ev of ordered) {
@@ -198,15 +198,15 @@ export function scoreDay(events: ReadonlyArray<CoordEvent>, sessions: ReadonlyAr
       const repo = ev.repo ?? "unknown", key = `${repo}#${ev.pr ?? ev.ticket ?? ev.head ?? ev.ts}`
       if (!mergedKeys.has(key)) {
         mergedKeys.add(key); const tk = ev.ticket ?? (ev.pr != null ? prToTicket.get(`${repo}#${ev.pr}`) : undefined), st = tk != null ? startedAt.get(`${repo}#${tk}`) : undefined
-        if (st !== undefined && ev.ts >= st) ttm.push(ev.ts - st)
+        if (st !== undefined && ev.ts >= st) ttm.push((ev.ts - st) / 1000)
         const pk = ev.pr != null ? `${repo}#${ev.pr}` : key, gr = gateRounds.get(pk) ?? 0
         mergedGateRounds.push(gr); mergedMeta.set(pk, { repo, runner: ev.runner ?? prRunner.get(pk) ?? "unknown", rounds: gr })
       }
     }
   }
-  const folded = foldState(ordered, effNow * 1000)
+  const folded = foldState(ordered, effNow)
   let stuck_leases = 0
-  for (const l of folded.leases.values()) if ((toSec(l.expiresAt) ?? l.expiresAt) <= effNow || effNow - (toSec(l.acquiredAt) ?? l.acquiredAt) >= 900) stuck_leases += 1
+  for (const l of folded.leases.values()) if (toMs(l.expiresAt) <= effNow || effNow - toMs(l.acquiredAt) >= 900_000) stuck_leases += 1
   const mergedSessions = sessions.filter((s) => s.pr !== null && (mergedMeta.has(`${s.repo ?? "unknown"}#${s.pr}`) || (s.repo === null && [...mergedMeta.keys()].some((k) => k.endsWith(`#${s.pr}`)))))
   const groups = new Map<string, { merges: number; tools: number[]; failed: number[]; wall: number[]; rounds: number[] }>()
   for (const [pk, meta] of mergedMeta) {
