@@ -20,7 +20,7 @@ import { runSelfHealingCapture, type SelfHealOpenTicketFn } from "./self_heal"
 import { appendJournalRows, LIVE_T3_STATUSES, makeT3Adapter, readBoardItems, reconcileBoard, runGh, syncBoardFile, validSessionId, type T3Adapter, type T3SessionStatus } from "./shell"
 import * as start from "./start"
 import { checkGateTamper, type PrSnapshot } from "./tamper"
-import { asFinite, asPosInt, cmpStr, HEAD_RE, isRecord, normRow, REPO_RE, sOpt, type UnknownRecord } from "./util"
+import { asFinite, asPosInt, cmpStr, HEAD_RE, isRecord, normRow, REPO_RE, resolveRepoRoot, sOpt, type UnknownRecord } from "./util"
 
 export const TIERS = ["journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask"] as const
 export const DEFAULT_JOURNAL_DIR = process.env.COORD_JOURNAL_DIR ?? path.join(os.homedir(), ".local", "state", "coordinator", "journal")
@@ -542,10 +542,11 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
 async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArray<string>; readonly jbase: string; readonly startedMs: number; readonly effNow: number; readonly dryRun: boolean }): Promise<TickResult> {
   const { effNow, dryRun, startedMs } = opts
   const emptyErr = (error: string): TickResult => ({ ts: effNow, elapsed_seconds: Math.round(((performance.now() - startedMs) / 1000) * 10000) / 10000, dry_run: dryRun, tiers: [], actions: [], results: [], appended: [], unknown: [], unreadable: 0, counts: {}, error })
-  const cfg = opts.config ?? findJson([process.env.COORDQ_TICKETS_CONFIG, path.join(os.homedir(), ".coordinator", "tickets.json"), path.resolve(process.cwd(), "coordinator", "config", "tickets.json")]) ?? {}
+  const repoRoot = resolveRepoRoot()
+  const cfg = opts.config ?? findJson([process.env.COORDQ_TICKETS_CONFIG, path.resolve(process.cwd(), "coordinator", "config", "tickets.json"), path.join(repoRoot, "coordinator", "config", "tickets.json"), path.join(os.homedir(), ".coordinator", "tickets.json")]) ?? {}
   const effModels = opts.models ?? findJson([path.join(os.homedir(), ".coordinator", "models.json"), path.resolve(process.cwd(), "coordinator", "models.json")]) ?? (route.DEFAULT_MODELS as unknown as Rec)
   const extra = opts.extraState ?? {}
-  const effRunnersCfg = opts.runnersConfig ?? (isRecord(extra.runners_config) ? extra.runners_config : null) ?? findJson([path.join(os.homedir(), ".coordinator", "runners.json"), path.resolve(process.cwd(), "coordinator", "config", "runners.json")]) ?? (isRecord(cfg.runners) ? cfg.runners : (DEFAULT_RUNNERS_CFG as unknown as Rec))
+  const effRunnersCfg = opts.runnersConfig ?? (isRecord(extra.runners_config) ? extra.runners_config : null) ?? findJson([path.resolve(process.cwd(), "coordinator", "config", "runners.json"), path.join(repoRoot, "coordinator", "config", "runners.json"), path.join(os.homedir(), ".coordinator", "runners.json")]) ?? (isRecord(cfg.runners) ? cfg.runners : (DEFAULT_RUNNERS_CFG as unknown as Rec))
   const reposCfg = isRecord(cfg.repos) ? cfg.repos : (start.DEFAULT_REPOS as unknown as Rec)
   const gh: GhFn = opts.gh ?? ((args) => runGh(args))
   const defaultT3 = opts.t3 ?? makeT3Adapter()
@@ -781,7 +782,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     } else if (fd.action === "send-fix" && fd.head && fd.brief && !livePrs.has(k)) {
       const rd = route.pick(routeState, { kind: "fix", now: effNow }), attId = makeRetryAttId("fix", pv.repo, pv.pr, fd.head)
       genWants.push({ kind: "fix", taskType: "fix", repo: pv.repo, pr: pv.pr, head: fd.head, base: pv.base ?? "main", clientRequestId: attId, title: `Fix ${pv.repo}#${pv.pr}`, brief: fd.brief, priority: 2, ...(!rd.fallback && rd.entry_id ? { preferred: rd.entry_id } : {}) })
-      wantExtras[attId] = { fix_reason: fd.reason }
+      wantExtras[attId] = { fix_reason: fd.reason, base: pv.base ?? "main", branch: cur && isRecord(cur.open_prs[k]) ? sOpt(cur.open_prs[k]!.branch) : null }
     } else if (ld.action === "hold" && ld.head && pv.held_reason !== ld.reason) {
       actions.push({ kind: "journal_event", target: k, detail: `hold ${k} (${ld.reason})`, payload: { event: { event: "merge_held", repo: pv.repo, pr: pv.pr, head: ld.head, ticket: ld.ticket ?? pv.ticket, data: { reason: ld.reason } } } })
     } else if (gd.verdict === "none" && !pv.held_reason && !livePrs.has(k)) {
@@ -797,7 +798,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
       const attId = makeRetryAttId("gate", pv.repo, pv.pr, pv.head)
       const uiNote = isUi ? ` Verify UI screenshots via coord ui-evidence verify --dir evidence/<KEY>/ui --head ${pv.head} and end with UI_VISUAL: PASS ${pv.head}.` : ""
       genWants.push({ kind: "gate", taskType: "review", repo: pv.repo, pr: pv.pr, head: pv.head, base: pv.base ?? "main", clientRequestId: attId, title: `Gate ${pv.repo}#${pv.pr}`, brief: `Gate review ${pv.repo}#${pv.pr} head ${pv.head} against ${pv.base ?? "main"}.${uiNote}`, priority: 3, ...(!rd.fallback && rd.entry_id ? { preferred: rd.entry_id } : {}) })
-      wantExtras[attId] = { base: pv.base ?? "main" }
+      wantExtras[attId] = { base: pv.base ?? "main", branch: cur && isRecord(cur.open_prs[k]) ? sOpt(cur.open_prs[k]!.branch) : null, ui_visual: isUi }
     }
     if (fd.action === "give-up" && fd.head && ld.action !== "merge") {
       if (fd.reason === "round_cap" && !pv.round_cap) {
@@ -917,7 +918,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     if (liveTks.has(tk) || (cand.scope.length > 0 && cscope.length === 0) || (cscope.length > 0 && !admitted.has(ticketKey(cand.repo.toLowerCase(), cand.ticket)))) continue
     const rd = route.pick(routeState, { kind: "build", task_type: cand.ticket_type ?? "standard", now: effNow }), attId = `ticket:${cand.repo}#${cand.ticket}:a${cand.attempt}`
     genWants.push({ kind: "build", taskType: cand.ticket_type ?? "standard", repo: cand.repo, ticket: cand.ticket, attempt_num: cand.attempt, clientRequestId: attId, title: `${cand.key ?? `#${cand.ticket}`} build`, brief: `Build ${cand.repo}#${cand.ticket} (attempt ${cand.attempt}).`, priority: 1, ...(!rd.fallback && rd.entry_id ? { preferred: rd.entry_id } : {}), ...(cand.stack_ref ? { workspaceStrategy: { type: "worktree", baseRef: cand.stack_ref, startFromOrigin: true } } : {}) })
-    wantExtras[attId] = { scope: cscope, attempt_num: cand.attempt, lease_seconds: claims.leaseSeconds(claimsState, cand.ticket_type) }
+    wantExtras[attId] = { scope: cscope, attempt_num: cand.attempt, lease_seconds: claims.leaseSeconds(claimsState, cand.ticket_type), base: cand.stack_ref ? cand.stack_ref.replace(/^origin\//, "") : "main" }
     const issLbls = cur && isRecord(cur.open_issues[tk]) && Array.isArray(cur.open_issues[tk]!.labels) ? (cur.open_issues[tk]!.labels as Array<string>) : []
     if (!cur || !issLbls.includes("stage:started")) startLabels[attId] = { kind: "gh_label", target: tk, detail: `label ${tk} stage:started`, payload: { repo: cand.repo, ticket: cand.ticket, label: "stage:started", remove_label: "stage:todo", require_key: attId } }
   }
@@ -1068,6 +1069,8 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
             if (!tid) { failedKeys.add(req.attempt); return { action, ok: false, output: "invalid thread id", events: [], skipped: false } }
             await adapter.send(tid, req.brief, req.attempt); tidOut = tid
           } else {
+            const repoCfg = req.repo && isRecord(reposCfg[req.repo]) ? (reposCfg[req.repo] as Rec) : null
+            const repoCheckout = repoCfg ? sOpt(repoCfg.checkout) : null
             tidOut = await adapter.start({
               attempt: req.attempt,
               title: req.title,
@@ -1081,7 +1084,12 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
               ticket: req.ticket,
               pr: req.pr,
               head: req.head,
-              cwd: sOpt(rExtra.cwd)
+              cwd: sOpt(rExtra.cwd),
+              base: sOpt(rExtra.base),
+              branch: sOpt(rExtra.branch),
+              checkout: repoCheckout,
+              allowedPaths: Array.isArray(rExtra.scope) ? (rExtra.scope as Array<string>) : null,
+              uiVisual: Boolean(rExtra.ui_visual)
             })
           }
         } catch (err) {

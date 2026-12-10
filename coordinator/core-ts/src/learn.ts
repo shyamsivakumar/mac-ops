@@ -14,7 +14,7 @@ import { globToRegExp, validateFindingRule, type FindingRule } from "./ci"
 import * as gate from "./gate"
 import * as props from "./props"
 import { verifyManifestObject } from "./ui_evidence"
-import { isRecord, type UnknownRecord } from "./util"
+import { isRecord, resolveRepoRoot, type UnknownRecord } from "./util"
 
 export const EvalKindSchema = Schema.Literals(["behavioral", "journal", "finding_rule"])
 export type EvalKind = typeof EvalKindSchema.Type
@@ -79,11 +79,11 @@ export interface RunEvalsOptions {
 
 const BEHAVIORAL_CHECKS: ReadonlySet<string> = new Set(CHECKS)
 const PROP_NAMES: ReadonlySet<string> = new Set(["L1", "L2", "L3", "S1", "S2", "S3", "S4", "S5", "S6"])
-const DEFAULT_RULES_PATH = path.resolve(import.meta.dir, "../../../scripts/finding_rules.json")
+const defaultRulesPath = (): string => path.join(resolveRepoRoot(), "scripts", "finding_rules.json")
 
 function findDefaultRulesPath(): string | null {
   for (const cand of [
-    DEFAULT_RULES_PATH,
+    defaultRulesPath(),
     path.resolve(process.cwd(), "scripts", "finding_rules.json"),
     path.join(os.homedir(), "Code", "mac-ops", "scripts", "finding_rules.json"),
   ]) {

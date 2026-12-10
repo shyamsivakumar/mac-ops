@@ -5,6 +5,7 @@ import path from "node:path"
 import { gunzipSync } from "node:zlib"
 import { Cause, Effect, Exit } from "effect"
 import { serveAcpSupervisor } from "./acp"
+import { deliverAcpWorktree, prepareAcpWorktree } from "./acp_delivery"
 import * as ask from "./ask"
 import { evaluateSessions } from "./behavioral"
 import { runCheckSuite } from "./ci"
@@ -33,7 +34,7 @@ import { checkGateTamper, verifyWorktreeDelivery, type PrSnapshot } from "./tamp
 import { DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_RUNNERS_CFG, readTickJournal, runTick, workflowState, type TickResult } from "./tick"
 import { runTicketCli } from "./ticket"
 import { recordManifest, verifyManifest } from "./ui_evidence"
-import { cmpStr, isRecord, splitLines, type UnknownRecord } from "./util"
+import { cmpStr, isRecord, resolveRepoRoot, splitLines, type UnknownRecord } from "./util"
 
 export const CLI_VERSION = "0.1.0"
 const DECIDE_MODULES = ["gate", "land", "claims", "route", "fix", "props", "score"] as const
@@ -129,20 +130,6 @@ const formatHelp = (): string => [
   "  coord ticket <list|view|status|validate|open|close> ...",
   "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--json]"
 ].join("\n")
-
-const resolveRepoRoot = (): string => {
-  const envRoot = process.env.MAC_OPS_ROOT
-  if (envRoot && existsSync(path.join(envRoot, "coordinator", "core-ts", "evals", "cases", "seed-cases.json"))) return path.resolve(envRoot)
-  let cur = path.resolve(process.cwd())
-  while (true) {
-    if (existsSync(path.join(cur, "coordinator", "core-ts", "evals", "cases", "seed-cases.json"))) return cur
-    const parent = path.dirname(cur)
-    if (parent === cur) break
-    cur = parent
-  }
-  const fallback = path.join(os.homedir(), "Code", "mac-ops")
-  return existsSync(fallback) ? fallback : process.cwd()
-}
 
 const collectAutoSessionPaths = (): Array<string> => {
   const home = os.homedir(), out: Array<string> = []
@@ -480,6 +467,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
           journalPath: f.journalDir,
           configPath: f.configPath ?? path.join(resolveRepoRoot(), "coordinator", "config", "acp_runners.json"),
           pollIntervalMs: pPoll.value,
+          workspaceHooks: { prepare: prepareAcpWorktree, deliver: deliverAcpWorktree },
           isolateCommand: (argv, cwd, job) => {
             const kind = (job?.kind ?? "").toLowerCase()
             const taskType = (job?.taskType ?? job?.task_type ?? "").toLowerCase()

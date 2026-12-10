@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { verifyReplayScenario } from "../src/ci"
 import * as land from "../src/land"
-import { detectOutsideFailureTriggers, runSelfHealingCapture } from "../src/self_heal"
+import { detectOutsideFailureTriggers, resolveDefaultScenariosDir, runSelfHealingCapture } from "../src/self_heal"
 import * as start from "../src/start"
 import type { T3Adapter } from "../src/shell"
 import { resolveRepoRunner, runTick, workflowState } from "../src/tick"
@@ -641,5 +641,44 @@ describe("tick.ts live safety guards", () => {
       }
     })
     expect(greenCheck.ok).toBe(true)
+  })
+
+  test("resolveDefaultScenariosDir defaults under ~/.local/state/coordinator/selfheal-pending and honors COORD_SELFHEAL_DIR", () => {
+    const dir = makeTempDir()
+    const prev = process.env.COORD_SELFHEAL_DIR
+    delete process.env.COORD_SELFHEAL_DIR
+    try {
+      const def = resolveDefaultScenariosDir()
+      expect(def).toBe(path.join(os.homedir(), ".local", "state", "coordinator", "selfheal-pending"))
+      expect(def).not.toBe("/replay/scenarios")
+      expect(def).not.toContain(path.join("coordinator", "replay", "scenarios"))
+
+      process.env.COORD_SELFHEAL_DIR = dir
+      expect(resolveDefaultScenariosDir()).toBe(dir)
+    } finally {
+      if (prev === undefined) delete process.env.COORD_SELFHEAL_DIR
+      else process.env.COORD_SELFHEAL_DIR = prev
+    }
+  })
+
+  test("runSelfHealingCapture drops empty-slice auto_revert triggers without opening bogus tickets", async () => {
+    const dir = makeTempDir()
+    const opened: Array<string> = []
+    const emptyRevertEvents = [
+      { v: 1, ts: 200, event: "auto_revert", repo: REPO_MO, pr: 2167, head: null, data: { reverted_pr: 2167, reason: "orphan" } }
+    ]
+    const res = await runSelfHealingCapture(emptyRevertEvents, {
+      scenariosDir: dir,
+      silent: true,
+      openTicketFn: async (input) => {
+        opened.push(input.title)
+        return { ok: true, ticketNumber: 999 }
+      }
+    })
+    expect(opened).toHaveLength(0)
+    expect(res.captured).toHaveLength(0)
+    expect(res.droppedGreen).toHaveLength(1)
+    expect(res.droppedGreen[0]?.detail).toBe("empty_slice")
+    expect(readdirSync(dir)).toHaveLength(0)
   })
 })

@@ -239,7 +239,7 @@ export interface T3SessionStatus {
 export interface T3Adapter {
   readonly name: string
   readonly list: (signal?: AbortSignal) => Promise<Record<string, T3SessionStatus>>
-  readonly start: (req: { readonly attempt: string; readonly title: string; readonly brief: string; readonly runtimeMode?: string; readonly projectId?: string | null; readonly modelSelection?: UnknownRecord | null; readonly workspaceStrategy?: UnknownRecord | null; readonly kind?: string; readonly repo?: string | null; readonly ticket?: number | null; readonly pr?: number | null; readonly head?: string | null; readonly cwd?: string | null }, signal?: AbortSignal) => Promise<string>
+  readonly start: (req: { readonly attempt: string; readonly title: string; readonly brief: string; readonly runtimeMode?: string; readonly projectId?: string | null; readonly modelSelection?: UnknownRecord | null; readonly workspaceStrategy?: UnknownRecord | null; readonly kind?: string; readonly repo?: string | null; readonly ticket?: number | null; readonly pr?: number | null; readonly head?: string | null; readonly cwd?: string | null; readonly base?: string | null; readonly branch?: string | null; readonly checkout?: string | null; readonly allowedPaths?: ReadonlyArray<string> | null; readonly uiVisual?: boolean }, signal?: AbortSignal) => Promise<string>
   readonly send: (sessionId: string, text: string, requestId?: string | null, signal?: AbortSignal) => Promise<string>
   readonly status: (sessionId: string, signal?: AbortSignal) => Promise<T3SessionStatus>
   readonly stop: (sessionId: string, signal?: AbortSignal) => Promise<string>

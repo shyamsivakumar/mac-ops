@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { EVENT_KINDS, JOURNAL_SCHEMA_VERSION } from "./events.generated"
 
 export type UnknownRecord = Record<string, unknown>
@@ -111,4 +114,31 @@ export const normRow = (row: UnknownRecord, now: number, actor = "tick"): Unknow
   }
   out.data = isRecord(out.data) ? { ...out.data } : {}
   return out
+}
+
+const hasTicketsConfig = (root: string): boolean =>
+  existsSync(path.join(root, "coordinator", "config", "tickets.json"))
+
+/** Locate the mac-ops repository root, safe inside compiled Bun binaries (`/$bunfs`). */
+export function resolveRepoRoot(): string {
+  const envRoot = sOpt(process.env.MAC_OPS_ROOT)
+  if (envRoot) {
+    const resolvedEnv = envRoot === "~" ? os.homedir() : envRoot.startsWith("~/") ? path.join(os.homedir(), envRoot.slice(2)) : path.resolve(envRoot)
+    if (hasTicketsConfig(resolvedEnv)) return resolvedEnv
+  }
+  let cur = path.resolve(process.cwd())
+  while (true) {
+    if (hasTicketsConfig(cur)) return cur
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const metaDir = typeof import.meta.dir === "string" ? import.meta.dir : ""
+  if (metaDir && !metaDir.startsWith("/$bunfs")) {
+    const candidate = path.resolve(metaDir, "..", "..", "..")
+    if (hasTicketsConfig(candidate)) return candidate
+  }
+  const fallback = path.join(os.homedir(), "Code", "mac-ops")
+  if (existsSync(fallback)) return fallback
+  return process.cwd()
 }

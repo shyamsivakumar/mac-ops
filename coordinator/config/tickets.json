@@ -6,7 +6,8 @@
     "shyamsivakumar/strategy-replay-workbench": {
       "key": "SRW",
       "uiVisualGate": true,
-      "projectId": "mcp:a187512a-ba4d-430a-826c-e305adc8f72e"
+      "projectId": "mcp:a187512a-ba4d-430a-826c-e305adc8f72e",
+      "runner": "acp"
     },
     "shyamsivakumar/mac-ops": {
       "key": "MO",
@@ -21,7 +22,8 @@
         "coordinator/core-ts/src/tick.ts",
         "coordinator/core-ts/src/ticket.ts"
       ],
-      "projectId": "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33"
+      "projectId": "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33",
+      "runner": "acp"
     },
     "shyamsivakumar/scrapers": {
       "key": "SCR",
@@ -30,7 +32,9 @@
     },
     "shyamsivakumar/sams-llm-wiki": {
       "key": "LMW",
-      "projectId": "mcp:53d72301-944e-470c-aced-9ecbca84bd8e"
+      "checkout": "~/Code/llmwiki",
+      "projectId": "mcp:53d72301-944e-470c-aced-9ecbca84bd8e",
+      "runner": "acp"
     },
     "shyamsivakumar/scripture-scroll": {
       "platform": "ios",
@@ -52,7 +56,8 @@
     },
     "shyamsivakumar/fantasy-football-toolkit": {
       "key": "FFBT",
-      "projectId": "mcp:81c77e25-64b1-48ee-a4ef-1b9ca2b50407"
+      "projectId": "mcp:81c77e25-64b1-48ee-a4ef-1b9ca2b50407",
+      "runner": "acp"
     },
     "shyamsivakumar/openscan": {
       "platform": "ios",

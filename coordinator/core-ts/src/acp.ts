@@ -16,6 +16,7 @@ import {
 import os from "node:os"
 import path from "node:path"
 import { Effect, Schema } from "effect"
+import type { AcpDeliveryMeta, AcpDeliveryResult, PreparedAcpWorktree } from "./acp_delivery"
 import { JOURNAL_SCHEMA_VERSION, type JournalEvent } from "./events.generated"
 import { appendEvent } from "./journal"
 import { DEFAULT_BUILDER_HOME, stripSecretEnv } from "./sandbox"
@@ -57,6 +58,11 @@ export interface AcpJob {
   readonly taskType?: string | null
   readonly task_type?: string | null
   readonly cwd?: string | null
+  readonly base?: string | null
+  readonly branch?: string | null
+  readonly checkout?: string | null
+  readonly allowedPaths?: ReadonlyArray<string> | null
+  readonly uiVisual?: boolean
   readonly extra?: UnknownRecord
 }
 
@@ -100,12 +106,18 @@ export interface AcpRunnerOptions {
   readonly baseEnv?: Record<string, string | undefined>
 }
 
+export interface AcpWorkspaceHooks {
+  readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>
+  readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: JournalEvent) => Promise<AcpDeliveryResult>
+}
+
 export interface AcpSupervisorOptions extends AcpRunnerOptions {
   readonly statePath?: string
   readonly stateDir?: string
   readonly inboxDir?: string
   readonly journalPath?: string
   readonly journalDir?: string
+  readonly workspaceHooks?: AcpWorkspaceHooks
 }
 
 export interface AcpSupervisorServeOptions extends AcpSupervisorOptions {
@@ -133,6 +145,13 @@ interface SessionRecord {
   readonly model: string | null
   readonly title: string | null
   readonly started_at: number
+  readonly base_sha?: string | null
+  readonly base_branch?: string | null
+  readonly target_branch?: string | null
+  readonly checkout?: string | null
+  readonly allowed_paths?: ReadonlyArray<string> | null
+  readonly ui_visual?: boolean
+  readonly is_gate?: boolean
 }
 
 export const DEFAULT_ACP_CONFIG_PATH = path.resolve(import.meta.dir, "../../config/acp_runners.json")
@@ -1148,6 +1167,11 @@ export function makeAcpAdapter(opts?: {
         pr: req.pr ?? null,
         head: req.head ?? null,
         cwd: req.cwd ?? null,
+        base: req.base ?? null,
+        branch: req.branch ?? null,
+        checkout: req.checkout ?? null,
+        allowedPaths: req.allowedPaths ? [...req.allowedPaths] : null,
+        uiVisual: Boolean(req.uiVisual),
         modelSelection: req.modelSelection ?? null,
         workspaceStrategy: req.workspaceStrategy ?? null,
         enqueuedAt: Date.now() / 1000
@@ -1214,6 +1238,7 @@ export class ACPSupervisor {
   readonly journalPath: string
   readonly runner: ACPRunner
   private readonly killPid?: (pid: number) => Promise<void>
+  private readonly workspaceHooks?: AcpWorkspaceHooks
   private readonly records = new Map<string, SessionRecord>()
 
   constructor(opts?: AcpSupervisorOptions) {
@@ -1224,6 +1249,7 @@ export class ACPSupervisor {
     const rawJournal = opts?.journalPath ?? opts?.journalDir ?? DEFAULT_JOURNAL_DIR
     this.journalPath = expandHome(rawJournal)
     this.killPid = opts?.killPid
+    this.workspaceHooks = opts?.workspaceHooks
     this.runner = new ACPRunner({
       name: "acp",
       registry: opts?.registry,
@@ -1252,9 +1278,10 @@ export class ACPSupervisor {
     })
   }
 
-  private recordSession(sid: string, job: AcpJob | null, meta?: UnknownRecord): void {
+  private recordSession(sid: string, job: AcpJob | null, meta?: UnknownRecord & { readonly prepared?: PreparedAcpWorktree }): void {
     const live = this.runner.getSessionMeta(sid)
     const m = meta ?? {}
+    const prep = meta?.prepared
     const cwd = (job ? jobCwd(job) : null) ?? live?.cwd ?? sOpt(m.cwd)
     const model = (job ? jobModel(job) : null) ?? sOpt(m.model)
     const pid = live?.pid ?? asPosInt(m.pid) ?? 0
@@ -1271,7 +1298,16 @@ export class ACPSupervisor {
       head: job?.head ?? sOpt(m.head),
       model,
       title: job?.title ?? sOpt(m.title),
-      started_at: typeof m.started_at === "number" ? m.started_at : Date.now() / 1000
+      started_at: typeof m.started_at === "number" ? m.started_at : Date.now() / 1000,
+      ...(prep ? {
+        base_sha: prep.baseSha,
+        base_branch: prep.baseBranch,
+        target_branch: prep.targetBranch,
+        checkout: prep.checkout,
+        allowed_paths: job?.allowedPaths ?? null,
+        ui_visual: Boolean(job?.uiVisual),
+        is_gate: prep.isGate
+      } : {})
     })
   }
 
@@ -1282,8 +1318,18 @@ export class ACPSupervisor {
   }
 
   async start(job: AcpJob, opts?: { readonly externalSessionId?: string | null }): Promise<string> {
-    const sid = await this.runner.start(job, opts)
-    this.recordSession(sid, job)
+    let effectiveJob = job
+    let prepared: PreparedAcpWorktree | undefined
+    if (this.workspaceHooks?.prepare && sOpt(job.repo)) {
+      prepared = await this.workspaceHooks.prepare(job)
+      effectiveJob = {
+        ...job,
+        cwd: prepared.worktree,
+        brief: `${job.brief}${prepared.promptSuffix}`
+      }
+    }
+    const sid = await this.runner.start(effectiveJob, opts)
+    this.recordSession(sid, effectiveJob, prepared ? { prepared } : undefined)
     this.saveState()
     return sid
   }
@@ -1305,10 +1351,47 @@ export class ACPSupervisor {
     if (ended.length === 0) return []
     const rows: Array<JournalEvent> = []
     for (const ev of ended) {
-      const saved = await this.appendValidatedEvent(ev)
-      rows.push(saved)
-      const data = isRecord(saved.data) ? saved.data : {}
-      const sid = sOpt(data.session) ?? sOpt(saved.thread)
+      const data = isRecord(ev.data) ? ev.data : {}
+      const sid = sOpt(data.session) ?? sOpt(ev.thread)
+      const rec = sid ? this.records.get(sid) : undefined
+      if (this.workspaceHooks?.deliver && rec?.base_sha && rec.checkout && rec.cwd) {
+        const meta: AcpDeliveryMeta = {
+          sessionId: rec.session_id,
+          runner: rec.runner,
+          attempt: rec.attempt,
+          kind: rec.kind,
+          repo: rec.repo,
+          ticket: rec.ticket,
+          pr: rec.pr,
+          head: rec.head,
+          model: rec.model,
+          title: rec.title,
+          worktree: rec.cwd,
+          checkout: rec.checkout,
+          baseSha: rec.base_sha,
+          baseBranch: rec.base_branch ?? "main",
+          targetBranch: rec.target_branch ?? `acp/${rec.session_id}`,
+          allowedPaths: rec.allowed_paths ?? null,
+          uiVisual: Boolean(rec.ui_visual),
+          isGate: Boolean(rec.is_gate)
+        }
+        try {
+          const delivered = await this.workspaceHooks.deliver(meta, ev)
+          rows.push(await this.appendValidatedEvent(delivered.event))
+          for (const extraEv of delivered.extraEvents) {
+            rows.push(await this.appendValidatedEvent(extraEv))
+          }
+        } catch (err) {
+          const failEv = supervisorFailEvent(
+            rec.session_id,
+            rec as unknown as UnknownRecord,
+            `delivery_error:${err instanceof Error ? err.message : String(err)}`
+          )
+          rows.push(await this.appendValidatedEvent(failEv))
+        }
+      } else {
+        rows.push(await this.appendValidatedEvent(ev))
+      }
       if (sid) this.records.delete(sid)
     }
     this.saveState()
@@ -1381,6 +1464,13 @@ export class ACPSupervisor {
           pr: asPosInt(envelope.pr),
           head: sOpt(envelope.head),
           cwd: sOpt(envelope.cwd),
+          base: sOpt(envelope.base),
+          branch: sOpt(envelope.branch),
+          checkout: sOpt(envelope.checkout),
+          allowedPaths: Array.isArray(envelope.allowedPaths)
+            ? envelope.allowedPaths.filter((x): x is string => typeof x === "string")
+            : null,
+          uiVisual: Boolean(envelope.uiVisual),
           modelSelection: isRecord(envelope.modelSelection) ? envelope.modelSelection : null
         }
         try {

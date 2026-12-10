@@ -84,7 +84,13 @@ export interface SelfHealResult {
   readonly events: ReadonlyArray<UnknownRecord>
 }
 
-export const DEFAULT_SCENARIOS_DIR = path.resolve(import.meta.dir, "..", "..", "replay", "scenarios")
+export function resolveDefaultScenariosDir(): string {
+  const envDir = sOpt(process.env.COORD_SELFHEAL_DIR)
+  if (envDir) return path.resolve(envDir.startsWith("~/") ? path.join(os.homedir(), envDir.slice(2)) : envDir)
+  return path.join(os.homedir(), ".local", "state", "coordinator", "selfheal-pending")
+}
+
+export const DEFAULT_SCENARIOS_DIR = resolveDefaultScenariosDir()
 const DEFAULT_TICKET_REPO = "shyamsivakumar/mac-ops"
 const OVERRIDE_LABEL_MODES = new Set([
   "false_positive",
@@ -478,7 +484,7 @@ const buildFixTicketBody = (scenario: SlicedScenario, scenarioDir: string, redDe
     "Scope and non-goals": `In:\n- \`${scopeFile}\`\n\nOut:\n- Unrelated coordinator modules\n\nSize: <= 80 code lines, 1 code file.`,
     "Design fit": `Updates existing TS decider in \`${scopeFile}\` without adding parallel pathways.`,
     "Blocked by": "None",
-    "Acceptance and proof": `1. \`cd coordinator/core-ts && bun test\` passes.\n2. \`verifyReplayScenario("${scenarioDir}")\` turns from RED to GREEN.\n3. \`coord check --full\` passes.`,
+    "Acceptance and proof": `1. \`cd coordinator/core-ts && bun test\` passes.\n2. Copy staged scenario \`${scenarioDir}\` to \`coordinator/replay/scenarios/${scenario.id}/\` once fixed.\n3. \`verifyReplayScenario("coordinator/replay/scenarios/${scenario.id}")\` turns from RED to GREEN.\n4. \`coord check --full\` passes.`,
     "Empirical proof": `Baseline RED before fix (${scenario.id}): ${redDetail}`,
     "CI": "Agent checks only via `coord check --full` (no GitHub Actions or Woodpecker workflows).",
     "Must not cause": "Must not regress existing replay scenarios or break unrelated gate/land decisions.",
@@ -492,6 +498,15 @@ const buildFixTicketBody = (scenario: SlicedScenario, scenarioDir: string, redDe
   return start.DEFAULT_TEMPLATE.map((h) => `## ${h}\n${sections[h] ?? "Ok."}`).join("\n\n")
 }
 
+const hasActionableExpect = (exp: UnknownRecord): boolean => {
+  const keys = Object.keys(exp)
+  if (keys.length === 0) return false
+  if (keys.length === 1 && keys[0] === "must_not") {
+    return isRecord(exp.must_not) && Object.keys(exp.must_not).length > 0
+  }
+  return true
+}
+
 /**
  * Capture outside-label failure triggers into red-first replay scenarios,
  * dropping scenarios already GREEN on current deciders and deduplicating
@@ -502,7 +517,7 @@ export async function runSelfHealingCapture(
   opts?: SelfHealOptions
 ): Promise<SelfHealResult> {
   const dryRun = Boolean(opts?.dryRun)
-  const scenariosDir = path.resolve(opts?.scenariosDir ?? DEFAULT_SCENARIOS_DIR)
+  const scenariosDir = opts?.scenariosDir ? path.resolve(opts.scenariosDir) : resolveDefaultScenariosDir()
   const verifyFn = opts?.verifyFn ?? verifyReplayScenario
   const ticketRepo = opts?.repo ?? DEFAULT_TICKET_REPO
   const effNow = opts?.now ?? Date.now() / 1000
@@ -544,6 +559,19 @@ export async function runSelfHealingCapture(
     seenRunSigs.add(trigger.signature)
 
     const scenario = slicePrScenario(events, trigger)
+    if (scenario.journalEvents.length === 0 || !hasActionableExpect(scenario.expect)) {
+      if (!opts?.silent) {
+        console.log(`[self-heal] dropped empty slice ${scenario.id} (${trigger.signature})`)
+      }
+      droppedGreen.push({
+        id: scenario.id,
+        signature: trigger.signature,
+        trigger: trigger.kind,
+        detail: "empty_slice"
+      })
+      continue
+    }
+
     const journalText = `${scenario.journalEvents.map((r) => JSON.stringify(r)).join("\n")}\n`
     const expectText = `${JSON.stringify(scenario.expect, null, 2)}\n`
 
@@ -557,9 +585,9 @@ export async function runSelfHealingCapture(
       await rm(tmpDir, { recursive: true, force: true })
     }
 
-    if (verifyRes.ok) {
+    if (verifyRes.ok || verifyRes.detail.startsWith("No replay targets found")) {
       if (!opts?.silent) {
-        console.log(`[self-heal] dropped green scenario ${scenario.id} (${trigger.signature}): ${verifyRes.detail}`)
+        console.log(`[self-heal] dropped scenario ${scenario.id} (${trigger.signature}): ${verifyRes.detail}`)
       }
       droppedGreen.push({
         id: scenario.id,
