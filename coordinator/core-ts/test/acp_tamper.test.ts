@@ -360,12 +360,29 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     })
     expect(totalEnded).toBe(cases.length)
 
-    await expect(
-      runner.start(makeJob({ runner: "acp", modelSelection: { instanceId: "cursor", model: "gemini-4-neon" } }))
-    ).rejects.toMatchObject({ code: "runner_disabled" })
+    // Explicit disabled runner fails closed
     await expect(
       runner.start(makeJob({ runner: "cursor", modelSelection: { instanceId: "openai-api", model: "openai/gpt-6.2-astra" } }))
     ).rejects.toMatchObject({ code: "runner_disabled" })
+
+    // Disabled modelSelection instanceId (legacy models.json) falls back to enabled runner cleanly
+    const sidBuildFallback = await runner.start(
+      makeJob({ attempt: "build:fb:1", kind: "fix", runner: "acp", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" } }),
+      { externalSessionId: "acp-fb-build" }
+    )
+    expect(runner.getSessionMeta(sidBuildFallback)?.runner).toBe("claude")
+
+    const sidGateFallback = await runner.start(
+      makeJob({ attempt: "gate:fb:1", kind: "gate", runner: "acp", modelSelection: { instanceId: "cursor", model: "gemini-4-neon" } }),
+      { externalSessionId: "acp-fb-gate" }
+    )
+    expect(runner.getSessionMeta(sidGateFallback)?.runner).toBe("codex")
+
+    let fbEnded = 0
+    await waitFor(() => {
+      fbEnded += runner.drainEnded().length
+      return fbEnded >= 2 ? true : null
+    })
   })
 
   test("ACPRunner isolateCommand passes target worktree to session/new while spawning from /", async () => {

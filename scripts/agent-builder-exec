@@ -112,8 +112,9 @@ def build_seatbelt_profile(
     host_home=HOST_HOME,
     builder_home=BUILDER_HOME,
 ):
+    codex_dir = os.path.join(builder_home, ".codex")
     reads = " ".join("(subpath %s)" % lit(p) for p in (builder_home, scratch, worktree))
-    writes_list = [scratch, worktree] if allow_checkout_write else [scratch]
+    writes_list = [scratch, codex_dir, worktree] if allow_checkout_write else [scratch, codex_dir]
     writes = " ".join("(subpath %s)" % lit(p) for p in writes_list)
     exec_deny = "gh|ssh" if allow_git_exec else "git|gh|ssh"
     checkout_deny = ""

@@ -867,15 +867,12 @@ export class ACPRunner {
   private resolveRunner(job: AcpJob | null, runnerName?: string | null): readonly [string, AcpRunnerSpec] {
     const rawInstance = jobModelInstance(job)
     const mappedInstance = normalizeModelInstanceRunner(rawInstance)
-    const candidates = [
+    const explicitCandidates = [
       runnerName,
       job?.runner,
-      isRecord(job?.extra) ? sOpt(job.extra.acp_runner) : null,
-      mappedInstance,
-      rawInstance,
-      this.name
+      isRecord(job?.extra) ? sOpt(job.extra.acp_runner) : null
     ]
-    for (const c of candidates) {
+    for (const c of explicitCandidates) {
       if (typeof c === "string" && c in this.registry) {
         const spec = this.registry[c]!
         if (spec.enabled === false) {
@@ -888,13 +885,24 @@ export class ACPRunner {
     if (explicit && explicit !== "t3" && explicit !== "acp") {
       throw new AcpError({ code: "unknown_runner", message: `unknown ACP runner: ${explicit}` })
     }
+    for (const c of [mappedInstance, rawInstance, this.name]) {
+      if (typeof c === "string" && c in this.registry) {
+        const spec = this.registry[c]!
+        if (spec.enabled !== false) {
+          return [c, spec]
+        }
+      }
+    }
     const isEnabled = (key: string): boolean => {
       const spec = this.registry[key]
       return Boolean(spec && spec.enabled !== false)
     }
-    const fallbackKey = isEnabled("claude")
-      ? "claude"
-      : Object.keys(this.registry).find((k) => isEnabled(k))
+    const fallbackKey =
+      isGateJob(job) && isEnabled("codex")
+        ? "codex"
+        : isEnabled("claude")
+          ? "claude"
+          : Object.keys(this.registry).find((k) => isEnabled(k))
     if (!fallbackKey) {
       throw new AcpError({ code: "unknown_runner", message: "no enabled ACP runners configured" })
     }
